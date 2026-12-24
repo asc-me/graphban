@@ -145,6 +145,12 @@ def test_review_occupies_the_glob_after_its_reservation_drops(db, monkeypatch):
     review_item = _item(db, "In Review", touchpoints=["backend/app/spanner.py"])
     sibling = _item(db, "Sibling", touchpoints=["backend/app/spanner.py"])
     items_svc.update_item(db, review_item.id, status="review")
+    # A live reviewer: since GRPH-2818 a review member nobody reviews holds none of its files.
+    from app.models import Item
+    row = db.get(Item, review_item.id)
+    row.review_claimed_by = "CORE-A886R"
+    row.review_claimed_at = items_svc.utcnow()
+    db.commit()
 
     agent = Agent(id="CORE-A886", project_id="core", number=1886, label="886",
                   active_role="worker")
@@ -428,6 +434,28 @@ def test_disjoint_symbols_of_one_file_are_different_clusters_and_seat_together(
     assert len(first["items"]) == 1 and len(second["items"]) == 1
     seated = {first["items"][0]["stored_id"], second["items"][0]["stored_id"]}
     assert seated == {foo.id, bar.id}
+
+
+def test_two_private_functions_of_one_file_are_two_clusters(client, auth, db, monkeypatch):
+    """GRPH-2817. `gban codemap` lists a private function as an `owns` edge and no node
+    (cli/tests/test_codemap.py pins that shape), and that alone places `path::_name`.
+
+    Without the edges, the map GRPH-2796 was seated on, both read as the whole file.
+    """
+    _no_code_hits(monkeypatch)
+    path = "backend/app/services/links.py"
+    names = ("_far_meta", "_touching")
+    for title, edges, apart in (
+        ("PrivOwned", [{"src": path, "dst": f"{path}::{n}", "type": "owns"} for n in names], True),
+        ("PrivUnlisted", [], False),
+    ):
+        pid, _agents = _symbol_project(client, auth, db, title)
+        code_graph.describe_code(db, project_id=pid, nodes=[{"path": path, "kind": "file"}],
+                                 edges=edges, prune=False)
+        far, touching = (_next(db, pid, f"edit {n}", [f"{path}::{n}"]) for n in names)
+        want = ({frozenset([far.id]), frozenset([touching.id])} if apart
+                else {frozenset([far.id, touching.id])})
+        assert _cluster_sets(db, pid) == want, title
 
 
 def test_the_same_symbol_or_the_whole_file_stays_one_cluster(client, auth, db, monkeypatch):

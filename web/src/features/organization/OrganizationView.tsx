@@ -11,6 +11,7 @@ import {
   useOrgs,
   useRevokeInvite,
 } from "@/lib/queries";
+import { OrgWatcherOptInDefault } from "@/features/settings/WatcherOptInOnApprovalPanel";
 import { copyText, selectText } from "@/lib/clipboard";
 import { errorDetail } from "@/lib/errors";
 import type { Invite, Org, OrgRole } from "@/lib/types";
@@ -61,6 +62,7 @@ export function OrganizationView() {
 
       <MembersSection org={org} />
       <InvitesSection org={org} />
+      <OrgWatcherOptInDefault org={org} />
     </div>
   );
 }

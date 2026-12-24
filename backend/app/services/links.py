@@ -5,11 +5,11 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, or_, select, update
+from sqlalchemy import Select, delete, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.errors import NotFound, Refused
-from app.models import Item, Link, Organization, Prd, PrdLink, Project, utcnow
+from app.models import Item, Link, Organization, Prd, PrdLink, Project, ProjectLink, utcnow
 from app.security.authz import Forbidden
 from app.services import events as events_svc
 from app.services import keys
@@ -182,6 +182,77 @@ def _touching(project_id: str):
     return or_(Link.project_id == project_id, Link.a.in_(mine), Link.b.in_(mine))
 
 
+class Endpoints:
+    """Link endpoints read together, rendered as `items.render_ref` renders one (GRPH-2796).
+
+    `ids` is a collection of stored ids or a one-column select of them. The items and the
+    requests are read in one statement each, plus one for their projects, and held here: the
+    identity map is weak and would drop a row between two uses. Accepted PRD links are read
+    once, and only when an endpoint is outside `readable`. `readable=None` means the caller
+    decided the viewer may see everything. `items` is rows the caller already read for `ids`."""
+
+    def __init__(self, db: Session, ids, readable: list[str] | None, *,
+                 items: dict[str, Item] | None = None) -> None:
+        from sqlalchemy.orm import selectinload
+
+        from app.models import Request
+
+        self._readable = None if readable is None else set(readable)
+        self.items: dict[str, Item] = {}
+        self.requests: dict[str, Request] = {}
+        self._visible_prds: set[str] = set()
+        named = not isinstance(ids, Select)
+        if named:
+            ids = set(ids)
+            if not ids:
+                return
+        self.items = items if items is not None else {i.id: i for i in db.scalars(
+            select(Item).options(selectinload(Item.project)).where(Item.id.in_(ids)))}
+        wanted = ids - self.items.keys() if named else ids
+        if not named or wanted:
+            self.requests = {r.id: r for r in db.scalars(
+                select(Request).options(selectinload(Request.project))
+                .where(Request.id.in_(wanted)))}
+        if self._readable is None:
+            return
+        far = {i.prd_id for i in self.items.values()
+               if i.prd_id and i.project_id not in self._readable}
+        if far:
+            for link in db.scalars(select(PrdLink).where(
+                    PrdLink.status == "accepted",
+                    or_(PrdLink.prd_a_id.in_(far), PrdLink.prd_b_id.in_(far)))):
+                if link.project_b_id in self._readable:
+                    self._visible_prds.add(link.prd_a_id)
+                if link.project_a_id in self._readable:
+                    self._visible_prds.add(link.prd_b_id)
+
+    def _in_scope(self, row) -> bool:
+        return self._readable is None or row.project_id in self._readable
+
+    def ref(self, stored_id: str) -> str:
+        from app.services import items as items_svc
+
+        row = self.items.get(stored_id) or self.requests.get(stored_id)
+        if row is None:
+            return stored_id
+        if self._in_scope(row) or self.far(stored_id) is not None:
+            return row.key
+        return items_svc.HIDDEN_REF
+
+    def far(self, stored_id: str) -> Item | None:
+        """The item when it is outside `readable` and an accepted PRD link shows its id, title
+        and status (GRPH-1993, `prd_link_visible`); else None."""
+        item = self.items.get(stored_id)
+        if item is None or self._in_scope(item) or item.prd_id not in self._visible_prds:
+            return None
+        return item
+
+    def status(self, stored_id: str) -> str | None:
+        """An item's status when its project is in scope, else None."""
+        item = self.items.get(stored_id)
+        return item.status if item is not None and self._in_scope(item) else None
+
+
 def list_links_rendered(db: Session, project_id: str | None, readable: list[str]) -> list[dict]:
     """`list_links` as the Links page renders it: each endpoint under its project's current
     tag, or `items.HIDDEN_REF` outside the viewer's `readable` scope, and `b_status` — the far
@@ -189,14 +260,7 @@ def list_links_rendered(db: Session, project_id: str | None, readable: list[str]
 
     Batched (GRPH-2212). It rendered each endpoint with `items.render_ref`, a `db.get` per
     endpoint plus a lazy load of its project, and a third read for `b_status`: 5,004
-    statements for 1,000 links, 15.8 s on the box. The endpoints are now read in two
-    statements — the items and the requests the listed links name, each with its project —
-    and held in a dict, so the identity map (weak) cannot drop one between uses."""
-    from sqlalchemy.orm import selectinload
-
-    from app.models import Request
-    from app.services import items as items_svc
-
+    statements for 1,000 links, 15.8 s on the box. `Endpoints` reads them together."""
     rows = list_links(db, project_id)
     if not rows:
         return []
@@ -205,38 +269,10 @@ def list_links_rendered(db: Session, project_id: str | None, readable: list[str]
         ends = select(Link.a).where(_touching(project_id)).union(
             select(Link.b).where(_touching(project_id)))
     ends = ends.subquery()
-    items = {i.id: i for i in db.scalars(
-        select(Item).options(selectinload(Item.project)).where(Item.id.in_(select(ends.c[0]))))}
-    reqs_by_id = {r.id: r for r in db.scalars(
-        select(Request).options(selectinload(Request.project))
-        .where(Request.id.in_(select(ends.c[0]))))}
-    readable_set = set(readable)
-    rendered: dict[str, str] = {}
-
-    def ref(stored_id: str) -> str:
-        """`items.render_ref`, from the rows read above — same order (item, then request),
-        same hidden and PRD-link rules."""
-        if stored_id in rendered:
-            return rendered[stored_id]
-        row = items.get(stored_id) or reqs_by_id.get(stored_id)
-        if row is None:
-            out = stored_id
-        elif row.project_id in readable_set:
-            out = row.key
-        elif stored_id in items and prd_link_visible(db, row, readable):
-            out = row.key  # GRPH-1993: an accepted PRD link grants id/title/status
-        else:
-            out = items_svc.HIDDEN_REF
-        rendered[stored_id] = out
-        return out
-
-    def status(stored_id: str) -> str | None:
-        item = items.get(stored_id)
-        return item.status if item is not None and item.project_id in readable_set else None
-
+    seen = Endpoints(db, select(ends.c[0]), readable)
     return [
-        {"id": l.id, "a": ref(l.a), "b": ref(l.b), "type": l.type,
-         "confidence": l.confidence, "reason": l.reason, "b_status": status(l.b)}
+        {"id": l.id, "a": seen.ref(l.a), "b": seen.ref(l.b), "type": l.type,
+         "confidence": l.confidence, "reason": l.reason, "b_status": seen.status(l.b)}
         for l in rows
     ]
 
@@ -385,13 +421,57 @@ def _pair_link(db: Session, x: str, y: str) -> PrdLink | None:
             (PrdLink.prd_a_id == y) & (PrdLink.prd_b_id == x))))
 
 
+#: `decided_by` on a link a project link accepted (GRPH-2805); the id follows the prefix.
+PROJECT_LINK_DECIDER = "project link "
+
+
+def open_project_link(db: Session, x: str, y: str) -> ProjectLink | None:
+    """The open project link between projects `x` and `y`, in either direction (GRPH-2805).
+
+    Both sides agreed when the projects were first linked, so while that link is open a PRD
+    link between them needs no second decision. A removed link (`removed_at` set) does not
+    count. The oldest open direction is the one named."""
+    return db.scalar(select(ProjectLink).where(
+        ProjectLink.removed_at.is_(None),
+        or_((ProjectLink.from_project_id == x) & (ProjectLink.to_project_id == y),
+            (ProjectLink.from_project_id == y) & (ProjectLink.to_project_id == x)),
+    ).order_by(ProjectLink.created_at, ProjectLink.id).limit(1))
+
+
+def accepted_by_project_link(link: PrdLink) -> str | None:
+    """The project link id that accepted `link` automatically, or None."""
+    if link.status == "accepted" and (link.decided_by or "").startswith(PROJECT_LINK_DECIDER):
+        return link.decided_by[len(PROJECT_LINK_DECIDER):]
+    return None
+
+
+def _accept_by_project_link(db: Session, link: PrdLink, pjl: ProjectLink) -> None:
+    """Accept a pending `link` because `pjl` joins its two projects. Same first-decision-wins
+    write as a person's accept; a link someone decided meanwhile is left as they decided it."""
+    try:
+        _decide_once(db, link, status="accepted", decided_by=PROJECT_LINK_DECIDER + pjl.id,
+                     decision_reason=f"accepted automatically: project link {pjl.id} "
+                     f"({pjl.from_project_id} to {pjl.to_project_id}) is open")
+    except Refused:
+        return
+    # The project link decided, not the requester: audited as a system act naming it.
+    events_svc.record_prd_link(db, None, action="prd_link_accept", link=link,
+                               meta={"project_link": pjl.id, "automatic": True})
+    from app.services import oversight
+    oversight._clear_for_links(db, [link.id])
+
+
 def request_prd_link(db: Session, caller: Caller, a: str, b: str, *, reason: str) -> PrdLink:
     """Request a link from PRD `a` (the caller's, writable) to PRD `b` (another project, same
     org, readable or not — a missing, unreadable or cross-org `b` all get the one refusal).
 
     One link per pair: a pending or accepted pair returns the existing link. A declined or
     unlinked one is reopened as pending under the same id, so its thread stays the pair's one
-    thread."""
+    thread.
+
+    GRPH-2805: when the two projects have an open project link (either direction), the link
+    comes back already accepted, naming that project link — nobody on the receiving side has
+    to decide again. A still-pending pair is accepted the same way on a re-request."""
     reason = (reason or "").strip()
     if not reason:
         raise ValueError("a link request needs a one-line reason")
@@ -410,6 +490,10 @@ def request_prd_link(db: Session, caller: Caller, a: str, b: str, *, reason: str
             "you can write", rule_id=PRD_LINK_WRITE_RULE,
             hint="request the link from a PRD in a project you can write")
     existing = _pair_link(db, pa.id, pb.id)
+    pjl = open_project_link(db, pa.project_id, pb.project_id)
+    if existing is not None and existing.status == "pending" and pjl is not None:
+        _accept_by_project_link(db, existing, pjl)
+        return existing
     if existing is not None and existing.status in ("pending", "accepted"):
         return existing
     if existing is not None:
@@ -429,6 +513,9 @@ def request_prd_link(db: Session, caller: Caller, a: str, b: str, *, reason: str
     db.refresh(link)
     events_svc.record_prd_link(db, caller, action="prd_link_request", link=link,
                                meta={"reason": reason})
+    if pjl is not None:
+        _accept_by_project_link(db, link, pjl)
+        return link
     # GRPH-2668: the receiving project hears about the request now — its Triage reads the
     # pending link directly, and its recipients get a bell notice before the stale sweep.
     from app.services import oversight
@@ -464,17 +551,25 @@ def _decide_once(db: Session, link: PrdLink, **values) -> None:
 
 def accept_prd_link(db: Session, caller: Caller, link_id: str) -> PrdLink:
     """Accept on B's side. By default only a person may; the org setting
-    `prd_link_accept_agents` lets a receiving agent too. An agent refused here gets
-    `needs_person` and the link stays pending for a person."""
+    `prd_link_accept_agents` lets a receiving agent too, and so does an open project link
+    between the two projects (GRPH-2805: both sides agreed when they linked). An agent refused
+    here gets `needs_person` and the link stays pending for a person."""
     link = _pending_for_decision(db, caller, link_id)
+    pjl = None
     if caller.is_agent:
         allowed = db.scalar(select(Organization.prd_link_accept_agents).where(
             Organization.id == _org_of(db, link.project_b_id)))
         if not allowed:
+            pjl = open_project_link(db, link.project_a_id, link.project_b_id)
+        if not allowed and pjl is None:
             _needs_person(f"link {link_id} is waiting for a person with write access to the "
-                          "receiving project; this organization does not let an agent accept")
-    _decide_once(db, link, status="accepted", decided_by=caller.who)
-    events_svc.record_prd_link(db, caller, action="prd_link_accept", link=link)
+                          "receiving project; this organization does not let an agent accept "
+                          "and the two projects have no open project link")
+    _decide_once(db, link, status="accepted", decided_by=caller.who,
+                 **({"decision_reason": f"accepted under open project link {pjl.id}"}
+                    if pjl is not None else {}))
+    events_svc.record_prd_link(db, caller, action="prd_link_accept", link=link,
+                               meta={"project_link": pjl.id} if pjl is not None else None)
     from app.services import oversight
     oversight._clear_for_links(db, [link.id])
     return link
@@ -546,7 +641,9 @@ def render_prd_link(db: Session, caller: Caller, link: PrdLink) -> dict:
         return {"id": p.key}
     return {"id": link.id, "status": link.status, "reason": link.reason,
             "decision_reason": link.decision_reason, "requested_by": link.requested_by,
-            "decided_by": link.decided_by, "from": side(link.prd_a_id, link.project_a_id),
+            "decided_by": link.decided_by,
+            "accepted_by_project_link": accepted_by_project_link(link),
+            "from": side(link.prd_a_id, link.project_a_id),
             "to": side(link.prd_b_id, link.project_b_id),
             "created_at": link.created_at.isoformat() if link.created_at else None,
             "decided_at": link.decided_at.isoformat() if link.decided_at else None}

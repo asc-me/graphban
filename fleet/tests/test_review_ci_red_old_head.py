@@ -22,10 +22,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from gbfleet import propose, until, until_merge
+from gbfleet import worktree as wt_mod
 from gbfleet.until import _ci_attested
 from gbfleet.until_review import ledger_ci
 
 BRANCH = "gb/line-412"
+
+#: The real reader, taken before `conftest.no_asking_the_real_forge_about_a_pr` pins it
+#: (GRPH-2831). The two tests that fake `propose._gh` put it back: they pin the read itself.
+REAL_PR_HEAD_STATE = propose.pr_head_state
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -134,8 +139,9 @@ def _pr_json(*, mergeable: str, status: str, oid: str) -> str:
 
 
 def _gh_after_open(steps: list[str], body: str):
-    """`auth status` until the PR is opened; `pr view` only after that.
+    """`pr view` only after the PR is opened.
 
+    Login is `gh_logged_in`, once per run, not a `propose._gh` call (GRPH-2635).
     The merge-state read is `gh pr view`. Before `propose` the pull request
     does not exist, so that call is not a read of it (GRPH-2591).
     """
@@ -172,6 +178,8 @@ def test_a_box_that_can_open_a_pr_does_so_before_the_wait(git_repo: Path, monkey
     _commit(git_repo, "moved head")
     _git(git_repo, "remote", "add", "origin", "https://example.invalid/acme/widget.git")
     monkeypatch.setattr(propose, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(wt_mod, "gh_logged_in", lambda _repo: True)
+    monkeypatch.setattr(propose, "pr_head_state", REAL_PR_HEAD_STATE)
     monkeypatch.setattr(propose, "_gh", _gh_after_open(
         steps, _pr_json(mergeable="MERGEABLE", status="CLEAN", oid="c" * 40)))
 
@@ -214,7 +222,9 @@ def test_a_pr_opened_for_the_new_head_bounces_when_it_is_dirty(git_repo: Path, m
     _commit(git_repo, "moved head")
     _git(git_repo, "remote", "add", "origin", "https://example.invalid/acme/widget.git")
     monkeypatch.setattr(propose, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(wt_mod, "gh_logged_in", lambda _repo: True)
     monkeypatch.setattr(propose, "rebase_conflicts", lambda *a, **k: ["web/src/App.tsx"])
+    monkeypatch.setattr(propose, "pr_head_state", REAL_PR_HEAD_STATE)
     monkeypatch.setattr(propose, "_gh", _gh_after_open(
         steps, _pr_json(mergeable="CONFLICTING", status="DIRTY", oid="d" * 40)))
 

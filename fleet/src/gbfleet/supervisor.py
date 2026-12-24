@@ -40,8 +40,9 @@ from . import worktree as wt_mod
 from . import adapters
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
+from .cycle_ledger import CycleLedger
 from .client import (Graphban, NotPermitted, ObservationRefused, ProtocolError,
-                     ServerUnreachable, ToolFailed)
+                     ServerUnreachable, ToolFailed, forget_roster)
 from . import drain_outcome as outcome_mod
 from . import headroom as headroom_mod
 from gbagent.config import SetupFailed, prepare
@@ -587,6 +588,9 @@ class Wave:
     #: the open items that are not this wait; None is the same unread.
     cross_project_waits: list[str] | None = None
     cross_project_other: list[str] | None = None
+    #: GRPH-2816. The reads this `until` cycle got no answer to, and why each ready item it
+    #: left was left. A fresh one per cycle; `up` never fills it.
+    cycle: CycleLedger = field(default_factory=CycleLedger)
 
     @property
     def ok(self) -> bool:
@@ -610,13 +614,18 @@ class Wave:
 LaunchFactory = Callable[[Seat, Worktree, Path, "Path | None"], Launch]
 
 
-def _roster(client: Graphban, partition: Partition) -> dict | None:
+def _roster(client: Graphban, partition: Partition, *, fresh: bool = False) -> dict | None:
     """Read the roster, remembering what the server said about presence.
 
     Returns None when the server is unreachable. Every supervisor read of `fleet_status`
     goes through here so the ceiling and the moment of last contact are recorded
     wherever the call happens, rather than at one call site somebody remembers.
+
+    `fresh` asks the server even when this `until` tick already has a roster (GRPH-2791):
+    for the registration poll, which is waiting for the answer to change.
     """
+    if fresh:
+        forget_roster(client)
     try:
         payload = client.fleet_status()
     except ServerUnreachable:
@@ -1377,6 +1386,7 @@ def start_one(
     # fails refuses the spawn (SetupFailed ⊂ ConfigRefused).
     prepare(tree.path)
     launch = launch_factory(seat, tree, _instruction_file(tree, seat, wave_name, limits.subagents), debug_file)
+    _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
     child = spawn(
         launch, tree.path, tree.branch, _logs(workspace, f"{wave_name}-{slot}"), base=tree.base,
         # Built per wave under the workspace, not the worktree: a stub directory inside the
@@ -1397,7 +1407,7 @@ def start_one(
     try:
         await_registration(
             child,
-            lambda: _roster(client, partition) or {},
+            lambda: _roster(client, partition, fresh=True) or {},
             window=registration_window(limits, launch),
         )
     except ToolFailed:
@@ -2179,6 +2189,42 @@ def _logs(workspace: Path, slot: str) -> Path:
     return workspace / "logs" / slot
 
 
+#: Earlier children's logs kept per slot by `_rotate_logs` (GRPH-2787).
+EARLIER_LOGS_KEPT = 5
+
+
+def _rotate_logs(log_dir: Path, keep: int = EARLIER_LOGS_KEPT) -> None:
+    """Move the slot's previous `stdout.log`/`stderr.log` into `earlier/` before a new child.
+
+    GRPH-2787. A slot's log directory is reused by every child spawned on it, and `spawn`
+    opens its files for writing, so the previous child's stdout was gone the moment the next
+    one started. A trace of an `exited 1` grok child then read the NEXT child's result
+    record and its claim of moving the item to review, and the exit-1 run's own output
+    could not be shown at all. The pair is renamed with the stdout file's mtime (when the
+    previous child last wrote, i.e. its exit), and only the newest `keep` pairs are kept,
+    so a long drain does not grow the directory without bound. Never fatal: a rotation
+    that fails leaves the files to be overwritten, as before.
+    """
+    try:
+        stdout = log_dir / "stdout.log"
+        if not stdout.exists():
+            return
+        earlier = log_dir / "earlier"
+        earlier.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.fromtimestamp(stdout.stat().st_mtime, timezone.utc).strftime(
+            "%Y%m%dT%H%M%S.%fZ")
+        for name in ("stdout.log", "stderr.log"):
+            src = log_dir / name
+            if src.exists():
+                src.replace(earlier / f"{stamp}.{name}")
+        stamps = sorted(p.name[:-len(".stdout.log")] for p in earlier.glob("*.stdout.log"))
+        for old in stamps[:-keep] if keep > 0 else stamps:
+            for name in ("stdout.log", "stderr.log"):
+                (earlier / f"{old}.{name}").unlink(missing_ok=True)
+    except OSError:
+        return
+
+
 # Same key grammar and the same person/decision words as items.record_blocker_dependencies
 # (GRPH-1530). The server clears a blocker when the named item reaches done; this pass
 # clears one whose items were already done, which that transition will not see again.
@@ -2671,7 +2717,8 @@ def _absorb_wait(client: Graphban, row: dict, status: str, item_id: str, *,
         return False
     else:
         try:
-            details = client.call("get_item_details", id=item_id) or {}
+            details = client.call(
+                "get_item_details", id=item_id, include_brief=True) or {}
         except (ToolFailed, NotPermitted, ServerUnreachable):
             return False
         if not isinstance(details, dict):
@@ -4240,6 +4287,7 @@ def _publish_in_review(wave: Wave, children: Sequence[Child],
             wave.review_unreadable[child.branch] = list(items)
             if not pushed.skipped:
                 _note_once(wave, f"{child.branch}: {pushed.reason}")
+            _block_unpushable(client, items, pushed, in_review)
 
 
 #: How long a running child's committed-but-unpushed head is left before `ls-remote` is asked
@@ -4562,6 +4610,25 @@ def _move_if_rejected(wave: Wave, client: Graphban | None, repo: Path, branch: s
     return moved
 
 
+def _block_unpushable(client: Graphban | None, items: Sequence[str], pushed: wt_mod.Pushed,
+                      in_review: set[str] | None = None) -> None:
+    """Block items in review whose push the token may never make (GRPH-2824).
+
+    `until` does this for a review row with no PR. A rework whose item already has one is
+    not on that path: its new head stays local and the row waits on CI for ever. Only an
+    item the ledger reads `review` is touched, and only by a client that may write it.
+    """
+    if (client is None or pushed.ok or not wt_mod.needs_workflow_scope(pushed.reason)
+            or "update_item" not in (getattr(client, "allowed", None) or frozenset())):
+        return
+    from .until_merge import block_unpushable
+    if in_review is None:
+        in_review = _ids_in_review(client) or set()
+    for item in items:
+        if item in in_review:
+            block_unpushable(client, item, pushed.branch, pushed.reason)
+
+
 def _first_item_tip(repo: Path, branch: str, base: str,
                     child: Child) -> tuple[str, str, list[str]]:
     """`(sha, owner, later)` when `branch` carries more than one item's commits (GRPH-1407).
@@ -4667,6 +4734,7 @@ def _publish(wave: Wave, tree: Worktree, *, client: Graphban | None = None,
     wave.published[target] = pushed
     if not pushed.ok and not pushed.skipped:
         wave.failures.append(f"{target}: {pushed.reason}")
+        _block_unpushable(client, [item] if item else [], pushed)
     # A diverted push is not the branch the seat advertised, and it is not a PR. Saying
     # "published" about the original ref would hand a reviewer a tip that moved past the
     # fix, which is the push this guard exists to refuse.
@@ -5659,7 +5727,11 @@ class Merger:
     #: The last thing said about the lease, so a refused host logs a change, not every tick.
     lease_said: str = ""
     #: Item ids already discovered as candidates, so we do not re-scan them every tick.
+    #: An id leaves it when a done listing no longer carries the item (GRPH-2833).
     _seen: set[str] = field(default_factory=set, repr=False)
+    #: GRPH-2833. item id -> its PR selector, and the last "merge skipped" line said.
+    _prs: dict[str, str] = field(default_factory=dict, repr=False)
+    _skip_said: dict[str, str] = field(default_factory=dict, repr=False)
     #: JSON of item id → merge receipt. A fresh process loads it so a merge already
     #: verified is not said again (GRPH-1645). None keeps the first-sighting report
     #: the in-process tests already pin.
@@ -5732,6 +5804,7 @@ class Merger:
         # GRPH-2599. The call. A measured list without `gh` does not open a PR and
         # does not take a signed-off item out of `done`. None is not that list.
         if not propose_mod.opens_prs(getattr(wave, "capabilities", None)):
+            self._skip_watched("this host has no gh")
             self._notice_missing_gh(wave)
             return False
         self._notice_missing_gh(wave)
@@ -5748,12 +5821,17 @@ class Merger:
                 # unread rule must not read as an absent one — so nothing is asked.
                 release = self._release()
                 if release is None:
+                    self._skip_watched("the release ref could not be read")
                     break
             # GRPH-2398: asked before EVERY merge, not once a tick — that is the renewal, and
             # a host whose lease lapsed mid-tick stops at the next PR instead of racing the
             # host that took over. Refused or unread: nothing merges and nothing is stamped,
             # so the item is still due the moment this host holds the lease.
             if not self._hold_merge_lease():
+                # The expiry moves at every renewal. Left in, the line would repeat.
+                self._skip_watched(
+                    re.sub(r" \(lease until [^)]*\)", "", self.lease_said)
+                    or "this host does not hold the merger lease")
                 break
             self.asked_at[item_id] = stamp
             got = self._attempt(wave, item_id, release)
@@ -5986,6 +6064,10 @@ class Merger:
         if rows is None:
             return
         listed = {str(r.get("id") or ""): r for r in rows if isinstance(r, dict)}
+        # GRPH-2833. An item that left `done` (bounced, blocked, reopened) is a new
+        # candidate when it is signed off again. Kept in `_seen`, this process would
+        # never ask about its PR again, and nothing would say so.
+        self._seen.intersection_update(listed)
         # A scoped listing does not return a watched item whose scope left the
         # merge set. `_drop_outside_merge_set` needs that row: unread is not a
         # withdrawal, so without the read a turned-off opt-in would keep landing.
@@ -6069,6 +6151,7 @@ class Merger:
             if not propose_mod.pr_selector(row):
                 continue
             self._seen.add(item_id)
+            self._prs[item_id] = propose_mod.pr_selector(row)
             self.watching.setdefault(item_id, str(row.get("branch") or ""))
         self._drop_outside_merge_set(listed)
 
@@ -6128,6 +6211,7 @@ class Merger:
                 return None
             except ToolFailed as exc:
                 if unscoped or not (scoped and _scope_arg_refused(exc)):
+                    observe.emit("merge_unread", detail=f"done items unread: {exc}")
                     return None
                 unscoped = True
                 continue
@@ -6164,6 +6248,7 @@ class Merger:
             if (str(row.get("prd_id") or "") in prds
                     or str(row.get("line_id") or "") in lines):
                 continue
+            self._skip_line(item_id, "its PRD or line left this drain's merge set")
             self.watching.pop(item_id, None)
             self.holds.discard(item_id)
             self._seen.discard(item_id)
@@ -6286,6 +6371,7 @@ class Merger:
             return None
         except (ToolFailed, ServerUnreachable) as exc:
             observe.emit("merge_unread", item=item_id, detail=str(exc))
+            self._skip_line(item_id, f"the item could not be read: {exc}")
             return None
         status = str(item.get("status") or "")
         if status != "done":
@@ -6783,7 +6869,28 @@ class Merger:
     def _said_key(got: "propose_mod.Merged") -> str:
         return f"{got.ok}|{got.pending}|{got.skipped}|{got.reason}|{got.release}"
 
+    def _skip_line(self, item_id: str, reason: str, selector: str = "") -> None:
+        """One log line naming the item, the PR and why it is unmerged (GRPH-2833).
+
+        Said again only when the reason changes."""
+        selector = selector or self._prs.get(item_id, "")
+        line = (f"merge skipped {item_id} {propose_mod._pr_ref(None, selector)}: "
+                f"{' '.join(reason.split())}")
+        if self._skip_said.get(item_id) == line:
+            return
+        self._skip_said[item_id] = line
+        observe.emit("merge_skipped", item=item_id, detail=line)
+
+    def _skip_watched(self, reason: str) -> None:
+        """The pass is stopping short: every PR still watched is named (GRPH-2833)."""
+        for item_id in list(self.watching):
+            self._skip_line(item_id, reason)
+
     def _say(self, item_id: str, got: "propose_mod.Merged") -> None:
+        # A recorded or already-MERGED PR is not one left unmerged.
+        if not (got.ok or got.uncovered or got.checked == ("merge-receipt",)):
+            self._skip_line(item_id, got.reason or "no reason given",
+                            got.url or got.selector)
         key = self._said_key(got)
         if self.said.get(item_id) == key:
             return
@@ -6793,6 +6900,7 @@ class Merger:
                      checked=list(got.checked), release=got.release, detail=got.reason)
 
     def _disable(self, why: str) -> None:
+        self._skip_watched(f"merging disabled: {why}")
         self.disabled_because = why
         observe.emit("merge_disabled", detail=why)
 
@@ -7088,6 +7196,13 @@ def _exit_meaning(child: Child, code: int | None, *,
         meaning = ""
     else:
         meaning = explain_exit(child.adapter, code) or ("ok" if code == 0 else f"exit {code}")
+        # GRPH-2787. The CLI's own reason, read off its exit record: a grok child whose
+        # model API refused a request exits 1 with the whole run's usage beside the
+        # refusal. "exited 1" alone read as a failed build, and the retry escalated.
+        read = getattr(child, "stdout_text", None)
+        detail = adapters.exit_detail(child.adapter, code, read() if callable(read) else "")
+        if detail:
+            meaning = f"{meaning}: {detail}"
     if unreadable:
         names = ", ".join(list(unreadable)[:3])
         note = f"{REVIEW_UNREADABLE}: {names} in review before its branch was readable"
@@ -7638,6 +7753,7 @@ def _record_reaped(wave: Wave, child: Child, reaped: Reaped) -> None:
             list(reaped.salvage.credential_in_history) if reaped.salvage else []
         ),
         touched=wave.touched.get(child.branch, []),
+        log_dir=str(getattr(child, "log_dir", "") or ""),
     ))
 
 

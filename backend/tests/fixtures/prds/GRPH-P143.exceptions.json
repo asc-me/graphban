@@ -1,0 +1,14 @@
+{
+  "exceptions": [
+    {
+      "section": "Spawning through a review hold",
+      "rule": "2",
+      "reason": "Problem glosses the review hold as `_occupy_review_globs`, and the section places `backend/app/services/collision.py` through the `owns` edge `gban codemap` sends for it (GRPH-2821, pinned in test_decompose_glossed_symbols.py). The corpus graph is file nodes only, with no `owns` edges, so nothing defines the name here. Listed until the corpus seeds symbol edges."
+    },
+    {
+      "section": "Telemetry",
+      "rule": "5",
+      "reason": "The dry-run placed only web/src/features/fleet/FleetView.tsx, the fleet status view, and did not set thin. The drain-log counts are a `gbfleet` change the prose names no file for. Listed until the proposal is flagged thin or names a second path."
+    }
+  ]
+}

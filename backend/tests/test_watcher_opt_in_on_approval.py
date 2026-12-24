@@ -1,4 +1,6 @@
 """The project setting "new approvals start opted in to the standing watcher" (GRPH-2406).
+Since GRPH-2726 it is the project's override of an org default that is on; the tests that
+need it off set the override off.
 
 It acts only at the approval transition, never grants merge, changes no PRD that already
 exists, and never overrides a person's own choice on the PRD — an opt-out included."""
@@ -58,10 +60,13 @@ def _login(client, db, uid, role, project_id):
     return {"Authorization": f"Bearer {t}"}
 
 
-def test_the_setting_defaults_off(client, auth, db):
+def test_the_setting_defaults_to_inheriting_on(client, auth, db):
+    """GRPH-2726: a new project sets no override and inherits the default, which is on."""
     p = client.post("/api/projects", json={"name": "Fresh"}, headers=auth).json()
-    assert p["watcher_opt_in_on_approval"] is False
-    assert db.get(Project, p["id"]).watcher_opt_in_on_approval is False
+    assert p["watcher_opt_in_on_approval"] is None
+    assert p["watcher_opt_in_resolved"] is True
+    assert p["watcher_opt_in_on_approval_source"] == "org"
+    assert db.get(Project, p["id"]).watcher_opt_in_on_approval is None
 
 
 def test_with_it_on_a_completed_grill_opts_in_without_merge(client, auth, db, project_id):
@@ -85,6 +90,7 @@ def test_with_it_on_a_completed_grill_opts_in_without_merge(client, auth, db, pr
 
 
 def test_with_it_off_a_completed_grill_stays_opted_out(client, auth, project_id):
+    assert _setting(client, auth, project_id, False).status_code == 200
     pid = _prd(client, auth, project_id)
     approve_id(pid)
     got = _get(client, auth, pid)
@@ -94,6 +100,7 @@ def test_with_it_off_a_completed_grill_stays_opted_out(client, auth, project_id)
 
 
 def test_turning_it_on_changes_no_prd_already_approved(client, auth, project_id):
+    _setting(client, auth, project_id, False)
     pid = _prd(client, auth, project_id)
     approve_id(pid)
     assert _setting(client, auth, project_id).status_code == 200
@@ -134,6 +141,7 @@ def test_an_opt_out_by_hand_survives_a_rebaseline_re_approval(client, auth, db, 
 def test_a_prd_not_set_by_hand_is_opted_in_at_re_approval(client, auth, db, project_id):
     """The control for the opt-out test above: the same rebaseline path, with nobody having
     touched the PRD's opt-in, does take the setting — so it is the hand-set mark that holds."""
+    _setting(client, auth, project_id, False)
     pid = _prd(client, auth, project_id)
     approve_id(pid)
     _setting(client, auth, project_id)
@@ -151,7 +159,7 @@ def test_a_non_admin_person_is_refused(client, auth, db, project_id):
     assert r.status_code == 403, r.text
     assert r.json()["rule_id"] == "project.watcher_opt_in_on_approval_needs_admin"
     db.expire_all()
-    assert db.get(Project, project_id).watcher_opt_in_on_approval is False
+    assert db.get(Project, project_id).watcher_opt_in_on_approval is None
     # The control: an admin who is not the owner may set it.
     admin = _login(client, db, "u_wadm", "admin", project_id)
     assert _setting(client, admin, project_id).status_code == 200
@@ -164,7 +172,7 @@ def test_an_agent_credential_is_refused(client, auth, db, project_id):
         r = _setting(client, hdr, project_id)
         assert r.status_code == 401, r.text
     db.expire_all()
-    assert db.get(Project, project_id).watcher_opt_in_on_approval is False
+    assert db.get(Project, project_id).watcher_opt_in_on_approval is None
     assert _setting(client, auth, project_id).status_code == 200  # control
 
 

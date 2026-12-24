@@ -137,7 +137,7 @@ export function TriageView() {
   );
 
   const run = useCallback(
-    async (action: TriageAction) => {
+    async (action: TriageAction, reason?: string) => {
       if (!sel || busy.current) return;
       busy.current = true;
       setConfirming(null);
@@ -145,7 +145,7 @@ export function TriageView() {
       const i = shown.indexOf(sel);
       const next = shown[i + 1] ?? shown[i - 1] ?? null;
       try {
-        const { result, undo, command, drain, itemId } = await action.run();
+        const { result, undo, command, drain, itemId } = await action.run(reason);
         if (action.stays) {
           // Create-the-line: the request stays `new` and selected.
           setNotice(result);
@@ -160,8 +160,14 @@ export function TriageView() {
       } catch (e) {
         // The row stays: a failed action must not look processed.
         setError(`${action.label} failed — ${e instanceof Error ? e.message : "the request failed"}`);
+        // Somebody else may have decided the link first: re-read rather than keep offering it.
+        if (sel.kind === "prd_link") void refresh();
       } finally {
         busy.current = false;
+        if (sel.kind === "prd_link") {
+          void qc.invalidateQueries({ queryKey: ["link-oversight"] });
+          void qc.invalidateQueries({ queryKey: ["my-alerts"] });
+        }
       }
     },
     [sel, shown, refresh, qc, projectId],
@@ -207,7 +213,7 @@ export function TriageView() {
       if (t && (/^(input|textarea|select)$/i.test(t.tagName) || t.isContentEditable)) return;
       const k = e.key.toLowerCase();
       if (confirming) {
-        if (e.key === "Enter") { if (t?.tagName !== "BUTTON") { e.preventDefault(); void run(confirming); } }
+        if (e.key === "Enter") { if (t?.tagName !== "BUTTON" && !confirming.asksReason) { e.preventDefault(); void run(confirming); } }
         else if (e.key === "Escape") setConfirming(null);
         return;
       }
@@ -458,7 +464,11 @@ export function TriageView() {
       )}
       </div>
 
-      {confirming && (
+      {confirming?.asksReason && (
+        <ReasonDialog action={confirming} onCancel={() => setConfirming(null)}
+          onSend={(reason) => void run(confirming, reason)} />
+      )}
+      {confirming && !confirming.asksReason && (
         <div role="dialog" aria-modal="true" aria-label={`Confirm ${confirming.label}`}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
           <div className="w-[380px] rounded-[13px] border border-line-2 bg-surface-2 p-5">
@@ -477,6 +487,50 @@ export function TriageView() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/** The confirm dialog for an action that needs a reason: an empty one is not sent. */
+function ReasonDialog({ action, onCancel, onSend }: {
+  action: TriageAction;
+  onCancel: () => void;
+  onSend: (reason: string) => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [err, setErr] = useState(false);
+  const send = () => (reason.trim() ? onSend(reason.trim()) : setErr(true));
+  return (
+    <div role="dialog" aria-modal="true" aria-label={`Confirm ${action.label}`}
+      // The page's key handler ignores text fields, so Escape is handled here.
+      onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); onCancel(); } }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+      <div className="w-[380px] rounded-[13px] border border-line-2 bg-surface-2 p-5">
+        <div className="text-lead font-semibold">{action.label}?</div>
+        <p className="mt-2 text-small leading-relaxed text-muted">{action.confirm}</p>
+        <label htmlFor="triage-reason" className="mt-3 block font-mono text-micro uppercase tracking-[0.07em] text-faint-2">
+          Reason
+        </label>
+        <textarea
+          id="triage-reason"
+          autoFocus
+          rows={3}
+          value={reason}
+          onChange={(e) => { setReason(e.target.value); setErr(false); }}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }}
+          className="mt-1 w-full rounded-md border border-control bg-surface px-2 py-1.5 text-small text-fg"
+        />
+        {err && <div role="alert" className="mt-1 text-small text-st-blocked">Type a reason first. The requester sees it.</div>}
+        <div className="mt-4 flex justify-end gap-2">
+          <button onClick={onCancel}
+            className="h-7 rounded-md border border-control px-3 text-small text-muted hover:text-fg">
+            Cancel <kbd className="font-mono">esc</kbd>
+          </button>
+          <button onClick={send} className="h-7 rounded-md bg-accent px-3 text-small font-semibold text-bg">
+            {action.label} <kbd className="font-mono">↵</kbd>
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

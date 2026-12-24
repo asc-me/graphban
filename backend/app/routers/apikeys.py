@@ -7,18 +7,32 @@ from app.db import get_db
 from app.errors import Refused
 from app.mcp_server import manifest_tool_count
 from app.models import ApiKey, Prd, Project, User
-from app.schemas import ApiKeyCreate, ApiKeyCreated, ApiKeyOut, ApiKeyRotate
+from app.schemas import (
+    ApiKeyAdoptConfirmOut,
+    ApiKeyAdoptFailedIn,
+    ApiKeyAdoptIn,
+    ApiKeyAdoptOut,
+    ApiKeyCreate,
+    ApiKeyCreated,
+    ApiKeyOut,
+    ApiKeyRotate,
+)
 from app.security import authz
 from app.security.apikey import (
     SESSION_ORIGINS,
     SETUP_ORIGINS,
+    AdoptionRefused,
     RenewRefused,
+    adopt_key,
     generate_api_key,
+    is_unowned,
     live_setup_key,
     mark_revoked,
     renew_idle_key,
+    report_adoption_failure,
+    revoke_lapsed_keys,
 )
-from app.security.deps import get_current_user
+from app.security.deps import get_agent_key, get_current_user
 from app.services import events as events_svc
 from app.services import keys as keys_svc
 
@@ -31,12 +45,58 @@ def _out(row: ApiKey) -> ApiKeyOut:
     existing key the moment it deploys."""
     out = ApiKeyOut.model_validate(row)
     out.tool_count = manifest_tool_count(row)
+    out.unowned = is_unowned(row)
     return out
 
 
 @router.get("", response_model=list[ApiKeyOut])
 def list_keys(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    # GRPH-2722: a key that lapsed for want of use is revoked before it is listed, so a
+    # key nothing calls any more does not keep reading as live under "No owner".
+    revoke_lapsed_keys(db, user.id)
     return [_out(row) for row in db.scalars(select(ApiKey).where(ApiKey.user_id == user.id))]
+
+
+@router.post("/adopt", response_model=ApiKeyAdoptOut)
+def adopt(body: ApiKeyAdoptIn, request: Request, db: Session = Depends(get_db),
+          user: User = Depends(get_current_user)):
+    """Swap a key minted before owners for one owned by the caller's session (GRPH-2722).
+
+    gban and gbfleet call this with the key from the machine's key file. The old key stays
+    live: the successor's first successful call (`/adopt/confirm`) marks it superseded, and
+    it is revoked once nothing has used it for the idle window (GRPH-2812).
+    `owned` means the key already has an owner and nothing was minted."""
+    try:
+        out = adopt_key(db, user_id=user.id, session_id=getattr(request.state, "session_id", None),
+                        raw=body.key)
+    except AdoptionRefused as exc:
+        raise HTTPException(exc.status, exc.reason)
+    if out["state"] == "minted":
+        events_svc.record_user(db, user, action="adopt_api_key", target_type="api_key",
+                               target_id=out["adopts_key_id"], project_id=None,
+                               meta={"successor_id": out["id"]})
+    return out
+
+
+@router.post("/adopt/failed", response_model=ApiKeyOut)
+def adopt_failed(body: ApiKeyAdoptFailedIn, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
+    """Record why an adoption failed on the OLD key, so the keys page marks it 'adoption
+    failing' with the last error. No retry follows: the next run tries again."""
+    try:
+        row = report_adoption_failure(db, user_id=user.id, raw=body.key, error=body.error)
+    except AdoptionRefused as exc:
+        raise HTTPException(exc.status, exc.reason)
+    return _out(row)
+
+
+@router.post("/adopt/confirm", response_model=ApiKeyAdoptConfirmOut)
+def adopt_confirm(key: ApiKey = Depends(get_agent_key)):
+    """Called WITH the successor key: its first successful call, which supersedes the key it
+    adopts (`verify_api_key` did that before this body ran). The old key keeps working while
+    another machine still uses it. gban writes the new key into the key file only after this
+    answers."""
+    return {"id": key.id, "adopted": key.adopts_key_id}
 
 
 def _assign_owner(body: ApiKeyCreate, db: Session, user: User, request: Request,

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 from . import deps
+from . import cycle_ledger as ledger_mod
 from . import drain_outcome as outcome_mod
 from . import github_rate
 from . import observe
@@ -325,13 +326,16 @@ def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: S
     watch.last_check = clock
     name = drain.name or drain.ref
     left: list[str] = []
+    ledger = ledger_mod.of(wave)
+    if ledger is not None:
+        ledger.keep_scopes(s.key for s in drain.scopes)
     for scope in list(drain.scopes):
         if scope.kind != "prd":
             continue
         key = scope.key
         holds: list[dict] = []
         try:
-            items = _prd_open_items(planner, key, holds)
+            items = _prd_open_items(planner, key, holds, ledger=ledger)
         except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
             observe.emit("drain_scope_unread", detail=f"{key}: {exc}")
             continue
@@ -618,13 +622,26 @@ def _merge_pending(merger, wave: Wave) -> list[str]:
     return lines
 
 
-def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None,
+def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None, *,
+                    ledger: "ledger_mod.CycleLedger | None" = None,
                     ) -> list[outcome_mod.OpenItem]:
-    got = planner.call("search_items", prd_id=prd, fields="full", limit=10_000)
+    """The PRD's items as the classifier needs them. Raises when the listing is unread.
+
+    `ledger` is told which reads got no answer, and which items are ready (GRPH-2816). A
+    dependency that timed out leaves its item `ready` here, as it always has: the caller that
+    decides an exit asks the ledger whether that was read or assumed.
+    """
+    try:
+        got = planner.call("search_items", prd_id=prd, fields="full", limit=10_000)
+    except ServerUnreachable as exc:
+        if ledger is not None:
+            ledger.scope_unread(prd, "search_items", exc)
+        raise
     rows = got.get("results") if isinstance(got, dict) else None
     if not isinstance(rows, list):
         raise ToolFailed("search_items", "error", "PRD listing carried no results list")
     items = []
+    unread: list[dict] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -635,7 +652,7 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
         if ready and item_id:
             # GRPH-1942. `blocker` is free text; a dependency link never sets it. An item
             # whose dependency is not done is held, as the server's clusters hold it.
-            waiting = _dependencies_not_done(planner, item_id)
+            waiting = _dependencies_not_done(planner, item_id, unread)
             if waiting:
                 ready = False
                 if holds is not None:
@@ -652,6 +669,10 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
             missing=_missing_for_build(row) if status != "done" else (),
             held_by=holder,
             ci_red=outcome_mod.ci_red_on_head(row) if status == "review" else ""))
+    if ledger is not None:
+        ledger.note_unread(f"scope:{prd}", [{**row, "scope": prd} for row in unread])
+        ledger.note_ready(prd, (i.id for i in items if i.ready and not i.live
+                                and not i.walk and not i.parked))
     return items
 
 
@@ -841,7 +862,8 @@ def _quiet_prd(planner: Graphban, prd: str | None, merger, wave: Wave,
     return leave("idle", 0, review=[], waits=[])
 
 
-def _dependencies_not_done(planner: Graphban, item_id: str) -> list[dict]:
+def _dependencies_not_done(planner: Graphban, item_id: str,
+                           unread: list[dict] | None = None) -> list[dict]:
     """Dependency rows whose status is not `done`.
 
     `deps.check` only sees done rows: a done-but-unmerged dependency is the gap
@@ -850,10 +872,20 @@ def _dependencies_not_done(planner: Graphban, item_id: str) -> list[dict]:
     not "in base" (GRPH-1605). A failed read is empty — not evidence the work is
     unfinished. A row that does not say its status is not counted: absence is not
     "not done".
+
+    GRPH-2816. Empty is not evidence it is finished either. A read the server never answered
+    is appended to `unread` as `{"read", "items", "error"}`. A refusal is an answer, and one
+    that repeats for ever (a linked project's item), so it is not.
     """
+    def _missed(what: str, exc: BaseException) -> None:
+        if unread is not None and isinstance(exc, ServerUnreachable):
+            unread.append({"read": f"get_item_details({what})", "items": [item_id],
+                           "error": str(exc)})
+
     try:
         got = planner.call("get_item_details", id=item_id) or {}
-    except (ToolFailed, NotPermitted, ServerUnreachable):
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        _missed(item_id, exc)
         return []
     # A dependency link reads `a` depends on `b`. `related_work` returns both
     # directions with no direction field, so it would count an item's dependents as
@@ -871,7 +903,8 @@ def _dependencies_not_done(planner: Graphban, item_id: str) -> list[dict]:
         seen.add(dep_id)
         try:
             row = planner.call("get_item_details", id=dep_id) or {}
-        except (ToolFailed, NotPermitted, ServerUnreachable):
+        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            _missed(dep_id, exc)
             continue
         status = row.get("status") if isinstance(row, dict) else None
         if not isinstance(status, str) or not status or status == "done":

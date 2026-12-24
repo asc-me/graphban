@@ -2,7 +2,13 @@
 
 One pass reads the contract once, then sends due rows (GRPH-1733 ``due``) built by the
 payload serializer (GRPH-1734) through the client (GRPH-1732). The body is gzipped by the
-client. This module counts those compressed bytes against the per-box budget.
+client. This module budgets and caps a batch by the UNCOMPRESSED JSON body, because that is
+what the console charges (GRPH-2803). A ``429`` halves the next batch; each accepted batch
+doubles it back.
+
+A pass works a batch at a time (GRPH-2797): at most ``BATCH_ENTITIES`` rows are read, their
+records are built in a fixed number of statements, and the transaction is committed before
+the next batch is read. No transaction of the pass outlives one batch.
 
 A ``200`` writes ``SyncManifest`` for each stored entity and deletes the outbox row only
 when its version is still the one that was read. A change during the send stays dirty.
@@ -12,21 +18,23 @@ before ``Retry-After`` or the jittered backoff, whichever is later.
 """
 from __future__ import annotations
 
-import gzip
-import json
 import logging
 import random
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import SyncManifest, SyncOutbox, SyncProject
-from app.services.project_sync_client import CONTRACT, DEFAULT_MAX_DELAY, get_contract, push_entities
+from app.services.project_sync_client import (
+    CONTRACT, DEFAULT_MAX_DELAY, RELEASE_BEFORE_REQUEST, encode_body, get_contract,
+    push_entities,
+)
 from app.services.project_sync_outbox import SYNC_LEVEL_SYNC, due, version_in_range
-from app.services.project_sync_payload import entity as payload_entity
+from app.services.project_sync_payload import entities as payload_entities
 from app.services import project_sync_lifecycle as lifecycle
 
 logger = logging.getLogger("graphban.project_sync_flush")
@@ -37,6 +45,8 @@ BATCH_BYTES = 1024 * 1024
 _WINDOW = timedelta(seconds=60)
 _BACKSTOP = timedelta(hours=4)
 _BACKOFF_CAP = 15 * 60
+#: This many ``429``s in a row for one project, none accepted between, is shown as a hold.
+RATE_LIMIT_HELD = 5
 
 
 @dataclass
@@ -46,6 +56,8 @@ class FlushState:
     not_before: datetime | None = None
     failures: int = 0
     sent: list[tuple[datetime, int]] = field(default_factory=list)
+    #: Project id to the most entities its next batch may carry, set by a ``429``.
+    caps: dict[str, int] = field(default_factory=dict)
 
 
 _PROCESS = FlushState()
@@ -64,6 +76,7 @@ def reset_runtime() -> None:
     _PROCESS.not_before = None
     _PROCESS.failures = 0
     _PROCESS.sent.clear()
+    _PROCESS.caps.clear()
 
 
 def _aware(now: datetime) -> datetime:
@@ -139,17 +152,36 @@ def _requests_used(state: FlushState, now: datetime) -> int:
     return len(state.sent)
 
 
-def gzip_size(entities: list[dict]) -> int:
-    """Compressed size of the body ``push_entities`` will send.
+def body_size(entities: list[dict]) -> int:
+    """Bytes of the body ``push_entities`` sends, before gzip: the console's measure."""
+    return len(encode_body(entities))
 
-    The JSON matches the client's: sorted keys, no extra whitespace. The gzip header
-    is a fixed width, so the length does not depend on the clock.
+
+def rate_limit_hold(mapping: SyncProject | None) -> dict | None:
+    """``{count, retry_after}`` when the console has refused this project's pushes as rate
+    limited ``RATE_LIMIT_HELD`` times in a row, else ``None``.
+
+    Read from the row, not from ``_PROCESS``: under several workers only one runs the
+    flush loop, and any of them can answer the status read.
     """
-    raw = json.dumps(
-        {"contract": CONTRACT, "entities": list(entities)},
-        separators=(",", ":"), sort_keys=True,
-    ).encode()
-    return len(gzip.compress(raw))
+    if mapping is None or mapping.sync_level != SYNC_LEVEL_SYNC:
+        return None
+    count = mapping.rate_limit_count or 0
+    if count < RATE_LIMIT_HELD:
+        return None
+    return {"count": count, "retry_after": mapping.rate_limit_retry_after}
+
+
+def _count_rate_limit(mapping: SyncProject | None, result) -> None:
+    """Count consecutive ``429`` answers. Any other answer to a push ends the run."""
+    if mapping is None:
+        return
+    if result.reason == "rate_limited":
+        mapping.rate_limit_count = (mapping.rate_limit_count or 0) + 1
+        mapping.rate_limit_retry_after = result.retry_after
+    else:
+        mapping.rate_limit_count = 0
+        mapping.rate_limit_retry_after = None
 
 
 def _backoff_seconds(failures: int, retry_after: int | None, rng) -> float:
@@ -167,6 +199,18 @@ def _backoff(state: FlushState, now: datetime, retry_after: int | None, rng) -> 
     wait = _backoff_seconds(state.failures, retry_after, rng)
     state.failures += 1
     state.not_before = now + timedelta(seconds=wait)
+
+
+def _store_hold(mapping: SyncProject | None, state: FlushState) -> None:
+    if mapping is not None:
+        mapping.push_held_until = state.not_before
+
+
+def stored_hold(db: Session, now: datetime) -> bool:
+    """Whether any project's row records a wait still in the future. The wait is box-wide,
+    and only the leader worker holds it in memory, so the others read it here."""
+    until = db.scalar(select(func.max(SyncProject.push_held_until)))
+    return until is not None and _aware(now) < _aware(until)
 
 
 def _parked(db: Session) -> list[SyncOutbox]:
@@ -281,9 +325,11 @@ def _mark(mapping: SyncProject | None, *, result: str, reason: str | None, now: 
     mapping.last_push_reason = reason
 
 
-def _confirm(db: Session, row: SyncOutbox, record: dict, now: datetime) -> None:
-    key = (row.project_id, row.entity_type, row.entity_id)
-    manifest = db.get(SyncManifest, key)
+def _confirm(db: Session, row: SyncOutbox, record: dict, now: datetime,
+             manifest: SyncManifest | None) -> None:
+    """Write what the console stored. ``manifest`` is the row ``_stored`` read for this
+    entity, or None when there is none yet: a ``db.get`` here is a statement per entity,
+    and a first confirmation is always a miss."""
     if manifest is None:
         manifest = SyncManifest(
             project_id=row.project_id, entity_type=row.entity_type, entity_id=row.entity_id,
@@ -294,7 +340,8 @@ def _confirm(db: Session, row: SyncOutbox, record: dict, now: datetime) -> None:
     manifest.confirmed_at = now
 
 
-def _afford(ready: list[tuple], state: FlushState, now: datetime) -> list[tuple]:
+def _afford(ready: list[tuple], state: FlushState, now: datetime,
+            cap: int | None = None) -> list[tuple]:
     """The prefix that fits this minute and the batch cap. Empty means send nothing.
 
     Every entity reaching here fits an empty minute on its own (oversized ones are
@@ -305,15 +352,15 @@ def _afford(ready: list[tuple], state: FlushState, now: datetime) -> list[tuple]
     room = _byte_limit() - _bytes_used(state, now)
     if room <= 0:
         return []
+    most = BATCH_ENTITIES if cap is None else min(cap, BATCH_ENTITIES)
     chosen: list[tuple] = []
-    for item in ready:
-        trial = chosen + [item]
-        if len(trial) > BATCH_ENTITIES:
-            break
-        size = gzip_size([record for _, _, record in trial])
+    size = body_size([])
+    for item in ready[:most]:
+        # One record's own bytes, plus the comma ahead of every record but the first.
+        size += body_size([item[2]]) - body_size([]) + (1 if chosen else 0)
         if size > room or size > BATCH_BYTES:
             break
-        chosen = trial
+        chosen.append(item)
     return chosen
 
 
@@ -322,9 +369,75 @@ def _ceiling() -> int:
     return min(_byte_limit(), BATCH_BYTES)
 
 
-def _note_attempts(rows: list[tuple]) -> None:
-    for row, _, _ in rows:
+def _note_attempts(rows: list[SyncOutbox]) -> None:
+    for row in rows:
         row.attempts = (row.attempts or 0) + 1
+
+
+Key = tuple[str, str]  # (entity_type, entity_id): one outbox row of one project
+
+
+def _slices(keys: list[Key]) -> list[list[Key]]:
+    return [keys[i:i + BATCH_ENTITIES] for i in range(0, len(keys), BATCH_ENTITIES)]
+
+
+def _stored(db: Session, model, project_id: str, keys: list[Key]) -> dict[Key, object]:
+    """``model``'s rows for these entities, one statement per entity type and slice.
+
+    ``model`` is ``SyncOutbox`` or ``SyncManifest``. A commit expires every row the session
+    holds, and reading them back one at a time is a statement each; this read also
+    refreshes the ones the session still has. A key with no row is left out.
+    """
+    out: dict[Key, object] = {}
+    for part in _slices(keys):
+        by_type: dict[str, list[str]] = {}
+        for entity_type, entity_id in part:
+            by_type.setdefault(entity_type, []).append(entity_id)
+        for entity_type, ids in by_type.items():
+            for row in db.scalars(select(model).where(
+                    model.project_id == project_id, model.entity_type == entity_type,
+                    model.entity_id.in_(ids))).all():
+                out[(row.entity_type, row.entity_id)] = row
+    return out
+
+
+def _build(db: Session, project_id: str, keys: list[Key], now: datetime) -> list[tuple]:
+    """``(key, seen version, record)`` for the rows of one batch that have something to
+    send. A row whose entity is gone, or whose outbox row is gone, has no entry. A body
+    the console already holds deletes its row, and one no minute can carry parks."""
+    rows = _stored(db, SyncOutbox, project_id, keys)
+    live = [key for key in keys if key in rows]
+    records = payload_entities(db, project_id, live)
+    manifests = _stored(db, SyncManifest, project_id, live)
+    ceiling = _ceiling()
+    out: list[tuple] = []
+    for key in live:
+        row = rows[key]
+        seen = row.version
+        record = records.get(key)
+        if record is None:
+            continue
+        manifest = manifests.get(key)
+        # A hash match on an out-of-range version is not a replica. The console
+        # refused that version, so skipping the send would leave the entity parked
+        # in the manifest and absent from the console.
+        if (manifest is not None and manifest.hash == record["hash"]
+                and version_in_range(manifest.version)):
+            # The console already has this body. Sending it would be a no-op.
+            # A version that moved while we looked is a newer edit, so the row stays.
+            _delete_if_unchanged(db, row, seen)
+            continue
+        if ceiling > 0 and body_size([record]) > ceiling:
+            # No minute can ever carry it. Left in the queue it would sit at the
+            # head forever and block every row behind it, so it parks and the
+            # rest of the project keeps flushing. The 4h backstop and Retry now
+            # offer it again, e.g. after an admin raises the budget.
+            _park([row], reason="too_large", contract=None, now=now)
+            _mark(db.get(SyncProject, project_id), result="refused", reason="too_large",
+                  now=now)
+            continue
+        out.append((key, seen, record))
+    return out
 
 
 #: A 422 naming one of these is the console's stored level refusing holders or a non-home
@@ -332,19 +445,136 @@ def _note_attempts(rows: list[tuple]) -> None:
 _LEVEL_FIELDS = ("assignee", "held_by", "entities")
 
 
-def _rebuild(db: Session, fitted: list[tuple], mapping: SyncProject | None) -> list[tuple]:
+def _rebuild(db: Session, project_id: str, fitted: list[tuple],
+             mapping: SyncProject | None) -> list[tuple]:
     """``fitted`` again, each body rebuilt under the level the console now holds. A
     non-home box that fell to ``summaries`` sends none of them."""
     if mapping is None or (lifecycle.non_home(mapping) and not lifecycle.holders_on(mapping)):
         return []
-    out = []
-    for row, seen, _old in fitted:
-        if lifecycle.non_home(mapping) and row.entity_type != "item":
+    kept = [(key, seen) for key, seen, _old in fitted
+            if key[0] == "item" or not lifecycle.non_home(mapping)]
+    records = payload_entities(db, project_id, [key for key, _ in kept])
+    return [(key, seen, records[key]) for key, seen in kept if key in records]
+
+
+def _send_project(db: Session, project_id: str, keys: list[Key], *, advertised: str,
+                  state: FlushState, now: datetime, transport, rng) -> tuple[int, bool]:
+    """Send one project's due entities. Returns ``(batches accepted, stop)``; ``stop`` ends
+    the pass (the minute is spent, a backoff started, or the console refused the call).
+
+    ``keys`` are plain values, not rows: the transaction is committed after every build
+    and every send, which expires the rows, and each step reads its own batch back in a
+    fixed number of statements. ``ready`` is topped up to ``BATCH_ENTITIES`` before each
+    send, so the requests are the same prefixes one long list would give.
+    """
+    queue = deque(keys)
+    ready: list[tuple] = []
+    sent = 0
+    retried = False
+    while True:
+        while queue and len(ready) < BATCH_ENTITIES:
+            take = min(BATCH_ENTITIES - len(ready), len(queue))
+            ready.extend(_build(db, project_id, [queue.popleft() for _ in range(take)], now))
+            db.commit()
+        if not ready:
+            return sent, False
+        mapping = db.get(SyncProject, project_id)
+        cloud_project_id = mapping.cloud_project_id if mapping is not None else None
+        if not cloud_project_id:
+            db.commit()
+            return sent, False
+        fitted = _afford(ready, state, now, state.caps.get(project_id))
+        if not fitted:
+            db.commit()
+            return sent, True
+        entities = [record for _, _, record in fitted]
+        # Nothing of this pass is open while the request is in flight: the client commits
+        # after it reads the link. The rows are read back once the console has answered.
+        result = push_entities(
+            db, cloud_project_id=cloud_project_id, entities=entities,
+            max_delay=DEFAULT_MAX_DELAY, transport=transport,
+        )
+        state.sent.append((now, body_size(entities)))
+        mapping = db.get(SyncProject, project_id)
+        _count_rate_limit(mapping, result)
+        if result.reason == "rate_limited":
+            # The console may admit less than this box budgets. Down to one entity.
+            state.caps[project_id] = max(1, len(entities) // 2)
+        elif result.status == "ok" and project_id in state.caps:
+            state.caps[project_id] *= 2
+            if state.caps[project_id] >= BATCH_ENTITIES:
+                del state.caps[project_id]
+        rows = _stored(db, SyncOutbox, project_id, [key for key, _, _ in ready])
+        # A row that went while the request was out is no longer owed: nothing is written
+        # for it, whatever the console said.
+        fitted = [entry for entry in fitted if entry[0] in rows]
+        ready = [entry for entry in ready if entry[0] in rows]
+        held = [rows[key] for key, _, _ in fitted]
+        if result.status == "unknown":
+            _note_attempts(held)
+            _mark(mapping, result="unknown", reason=result.reason, now=now)
+            _backoff(state, now, result.retry_after, rng)
+            _store_hold(mapping, state)
+            db.commit()
+            return sent, True
+        if result.status == "refused" and result.reason == "contract":
+            version = result.version or advertised
+            # Everything this project still owes parks, not only the batch that was read.
+            waiting = _stored(db, SyncOutbox, project_id, list(queue))
+            _park(list(rows.values()) + list(waiting.values()),
+                  reason="contract", contract=version, now=now)
+            _mark(mapping, result="refused", reason="contract", now=now)
+            db.commit()
+            return sent, True
+        if (result.status == "refused" and result.field in _LEVEL_FIELDS
+                and not retried):
+            # The console's stored level is not `full` after all. Record it, re-read the
+            # choice, re-report, and send these rows once more under the level now held.
+            retried = True
+            lifecycle.record_refusal(db, mapping, "project-entities", reason=result.reason,
+                                     field=result.field, now=now)
+            lifecycle.refresh(db, transport=transport, now=now)
+            mapping = db.get(SyncProject, project_id)
+            ready = _rebuild(db, project_id, fitted, mapping) + ready[len(fitted):]
+            db.commit()
             continue
-        record = payload_entity(db, row.entity_type, row.entity_id)
-        if record is not None:
-            out.append((row, seen, record))
-    return out
+        if result.status != "ok":
+            _park(held, reason=result.reason or "refused", contract=None, now=now)
+            _mark(mapping, result="refused", reason=result.reason, now=now)
+            db.commit()
+            return sent, True
+        stored = {(row["type"], row["id"]) for row in result.stored}
+        refused = {
+            (row["type"], row["id"]): (row.get("reason") or "refused")
+            for row in result.refused
+        }
+        manifests = _stored(db, SyncManifest, project_id, [key for key, _, _ in fitted])
+        for (key, seen, record), outbox_row in zip(fitted, held):
+            named = (record["type"], record["id"])
+            if named in refused and named not in stored:
+                reason = refused[named]
+                # Stamp the contract on ``invalid`` so the upgrade requeue does not
+                # send the same refusal on the next pass. A contract change still
+                # unparks it, and so does the 4h backstop.
+                _park(
+                    [outbox_row], reason=reason,
+                    contract=advertised if reason == "invalid" else None, now=now,
+                )
+                continue
+            if named not in stored:
+                continue
+            _confirm(db, outbox_row, record, now, manifests.get(key))
+            # The stored version decides, not the attribute: a change committed
+            # during the send keeps the row dirty.
+            _delete_if_unchanged(db, outbox_row, seen)
+        state.failures = 0
+        state.not_before = None
+        _mark(mapping, result="ok", reason=None, now=now)
+        sent += 1
+        ready = ready[len(fitted):]
+        # One transaction per batch: what the console confirmed is kept now, and the
+        # next batch starts on a fresh snapshot.
+        db.commit()
 
 
 def flush_once(db: Session, *, now: datetime, transport=None, state: FlushState | None = None,
@@ -354,7 +584,24 @@ def flush_once(db: Session, *, now: datetime, transport=None, state: FlushState 
     ``state`` carries the budget and the next time a send is allowed. The loop
     omits it and uses the process state. ``rng`` supplies jitter; the default
     is ``random.random``.
+
+    The pass owns ``db``: it commits as it goes, and for its length the client commits
+    before each console request, so the session is never ``idle in transaction`` while a
+    request is in flight (GRPH-2797). Do not hand it a session with a write of your own
+    pending.
     """
+    had = db.info.get(RELEASE_BEFORE_REQUEST)
+    db.info[RELEASE_BEFORE_REQUEST] = True
+    try:
+        return _flush(db, now=now, transport=transport, state=state, rng=rng)
+    finally:
+        if had is None:
+            db.info.pop(RELEASE_BEFORE_REQUEST, None)
+        else:
+            db.info[RELEASE_BEFORE_REQUEST] = had
+
+
+def _flush(db: Session, *, now: datetime, transport, state: FlushState | None, rng) -> int:
     state = _PROCESS if state is None else state
     rng = random.random if rng is None else rng
     now = _aware(now)
@@ -367,6 +614,8 @@ def flush_once(db: Session, *, now: datetime, transport=None, state: FlushState 
     owed = due(db, now)
     if not owed and not _parked(db):
         return 0
+    # Plain ids, taken before the first request: the commit ahead of it expires the rows.
+    owing = list(dict.fromkeys(row.project_id for row in owed))
 
     contract = get_contract(db, transport=transport)
     if contract.status == "ok" and contract.version == CONTRACT:
@@ -376,21 +625,25 @@ def flush_once(db: Session, *, now: datetime, transport=None, state: FlushState 
         _requeue(db, advertised, now)
         db.flush()
         _park(due(db, now), reason="contract", contract=advertised or None, now=now)
-        for pid, _rows in _by_project(owed):
+        for pid in owing:
             _mark(db.get(SyncProject, pid), result="refused", reason="contract", now=now)
         db.commit()
         return 0
     else:
         _backoff(state, now, contract.retry_after, rng)
-        for pid, _rows in _by_project(owed):
+        for pid in owing:
             _mark(db.get(SyncProject, pid), result="unknown", reason=contract.reason, now=now)
+            _store_hold(db.get(SyncProject, pid), state)
         db.commit()
         return 0
 
     _requeue(db, advertised, now)
     db.flush()
     sent = 0
-    for project_id, group in _by_project(due(db, now)):
+    # Plain keys, read once: every commit below expires the rows themselves.
+    plan = [(project_id, [(row.entity_type, row.entity_id) for row in group])
+            for project_id, group in _by_project(due(db, now))]
+    for project_id, keys in plan:
         mapping = db.get(SyncProject, project_id)
         if mapping is None or mapping.sync_level != SYNC_LEVEL_SYNC or not mapping.cloud_project_id:
             continue
@@ -406,107 +659,16 @@ def flush_once(db: Session, *, now: datetime, transport=None, state: FlushState 
                 continue
             # Non-home at `full`: only this box's own `item` records. `prd`, `comment` and
             # `wait` are the home box's and the console answers them `403 not_home`.
-            for row in group:
-                if row.entity_type != "item":
-                    _delete_if_unchanged(db, row, row.version)
-            group = [row for row in group if row.entity_type == "item"]
-        ready: list[tuple] = []
-        for row in group:
-            seen = row.version
-            record = payload_entity(db, row.entity_type, row.entity_id)
-            if record is None:
-                continue
-            manifest = db.get(SyncManifest, (row.project_id, row.entity_type, row.entity_id))
-            # A hash match on an out-of-range version is not a replica. The console
-            # refused that version, so skipping the send would leave the entity parked
-            # in the manifest and absent from the console.
-            if (manifest is not None and manifest.hash == record["hash"]
-                    and version_in_range(manifest.version)):
-                # The console already has this body. Sending it would be a no-op.
-                # A version that moved while we looked is a newer edit, so the row stays.
-                _delete_if_unchanged(db, row, seen)
-                continue
-            ceiling = _ceiling()
-            if ceiling > 0 and gzip_size([record]) > ceiling:
-                # No minute can ever carry it. Left in the queue it would sit at the
-                # head forever and block every row behind it, so it parks and the
-                # rest of the project keeps flushing. The 4h backstop and Retry now
-                # offer it again, e.g. after an admin raises the budget.
-                _park([row], reason="too_large", contract=None, now=now)
-                _mark(mapping, result="refused", reason="too_large", now=now)
-                continue
-            ready.append((row, seen, record))
-        retried = False
-        while ready:
-            fitted = _afford(ready, state, now)
-            if not fitted:
-                db.commit()
-                return sent
-            entities = [record for _, _, record in fitted]
-            result = push_entities(
-                db, cloud_project_id=mapping.cloud_project_id, entities=entities,
-                max_delay=DEFAULT_MAX_DELAY, transport=transport,
-            )
-            size = gzip_size(entities)
-            state.sent.append((now, size))
-            if result.status == "unknown":
-                _note_attempts(fitted)
-                _mark(mapping, result="unknown", reason=result.reason, now=now)
-                _backoff(state, now, result.retry_after, rng)
-                db.commit()
-                return sent
-            if result.status == "refused" and result.reason == "contract":
-                version = result.version or advertised
-                _park([row for row, _, _ in fitted] + [row for row, _, _ in ready[len(fitted):]],
-                      reason="contract", contract=version, now=now)
-                _mark(mapping, result="refused", reason="contract", now=now)
-                db.commit()
-                return sent
-            if (result.status == "refused" and result.field in _LEVEL_FIELDS
-                    and not retried):
-                # The console's stored level is not `full` after all. Record it, re-read the
-                # choice, re-report, and send these rows once more under the level now held.
-                retried = True
-                lifecycle.record_refusal(db, mapping, "project-entities", reason=result.reason,
-                                         field=result.field, now=now)
-                lifecycle.refresh(db, transport=transport, now=now)
-                mapping = db.get(SyncProject, project_id)
-                rebuilt = _rebuild(db, fitted, mapping)
-                ready = rebuilt + ready[len(fitted):]
-                continue
-            if result.status != "ok":
-                _park([row for row, _, _ in fitted], reason=result.reason or "refused", contract=None,
-                      now=now)
-                _mark(mapping, result="refused", reason=result.reason, now=now)
-                db.commit()
-                return sent
-            stored = {(row["type"], row["id"]) for row in result.stored}
-            refused = {
-                (row["type"], row["id"]): (row.get("reason") or "refused")
-                for row in result.refused
-            }
-            for outbox_row, seen, record in fitted:
-                key = (record["type"], record["id"])
-                if key in refused and key not in stored:
-                    reason = refused[key]
-                    # Stamp the contract on ``invalid`` so the upgrade requeue does not
-                    # send the same refusal on the next pass. A contract change still
-                    # unparks it, and so does the 4h backstop.
-                    _park(
-                        [outbox_row], reason=reason,
-                        contract=advertised if reason == "invalid" else None, now=now,
-                    )
-                    continue
-                if key not in stored:
-                    continue
-                _confirm(db, outbox_row, record, now)
-                # The stored version decides, not the attribute: a change committed
-                # during the send keeps the row dirty.
-                _delete_if_unchanged(db, outbox_row, seen)
-            state.failures = 0
-            state.not_before = None
-            _mark(mapping, result="ok", reason=None, now=now)
-            sent += 1
-            ready = ready[len(fitted):]
+            others = [key for key in keys if key[0] != "item"]
+            for row in _stored(db, SyncOutbox, project_id, others).values():
+                _delete_if_unchanged(db, row, row.version)
+            keys = [key for key in keys if key[0] == "item"]
+        accepted, stop = _send_project(
+            db, project_id, keys, advertised=advertised, state=state, now=now,
+            transport=transport, rng=rng,
+        )
+        sent += accepted
+        if stop:
+            return sent
     db.commit()
     return sent

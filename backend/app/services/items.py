@@ -520,6 +520,9 @@ def _stored_prd_id(db: Session, prd_id: str | None, project_id: str | None = Non
     up in this project would find this project's different document and store it
     (GRPH-2741). The call is refused only when that resolve returns None and some other
     project holds the resolved id. A bare id this project holds is this project's row.
+    The owner is the project of the row the key names, not of an arbitrary row holding
+    the stored id (GRPH-2723); only a legacy key whose mapped id is shared names no row,
+    and its id is asked of this project first.
 
     ``resolve_prd`` itself stays global on purpose. It also resolves the entity a call
     *addresses*, and ``prd_coverage("GRPH-P22")`` legitimately crosses projects because the
@@ -535,8 +538,22 @@ def _stored_prd_id(db: Session, prd_id: str | None, project_id: str | None = Non
     if owned is not None:
         return owned
     # None is either a dangling reference or a key that names another project's PRD.
-    # Do not db.get(Prd, (project_id, resolve_prd(...))): resolve_prd drops the project,
-    # and this project may hold the same stored id as a different document.
+    # Do not db.get(Prd, (project_id, resolve_prd(...))) for a key that names a row:
+    # resolve_prd drops the project, and this project may hold the same stored id as a
+    # different document. The owner is the project of the row the key names (GRPH-2723).
+    row = keys.find(db, prd_id, "prd")
+    if row is not None and row.project_id == project_id:
+        # A legacy key naming this project's unique row without being the stored id.
+        return row.id
+    if row is None:
+        # Only a legacy key whose mapped id is shared (or gone) names no row. Its id is
+        # asked of the caller's own project first, which is not a guess (the get_prd rule,
+        # GRPH-2674); an id held only elsewhere still falls to the refusal below.
+        resolved = keys.resolve_prd(db, prd_id)
+        if resolved is not None:
+            here = db.get(Prd, (project_id, resolved))
+            if here is not None:
+                return here.id
     other = _prd_held_by_another_project(db, prd_id, project_id)
     if other:
         raise ValueError(
@@ -544,14 +561,6 @@ def _stored_prd_id(db: Session, prd_id: str | None, project_id: str | None = Non
             "cannot reference a PRD in another project. PRD numbering is per-project, "
             "so this key means a different document here or nothing at all."
         )
-    # A legacy key can name this project's row without being the stored id. resolve_prd_in
-    # reads a display key or the composite (project, ref), so that key came back None even
-    # though no other project holds it.
-    resolved = keys.resolve_prd(db, prd_id)
-    if resolved is not None:
-        here = db.get(Prd, (project_id, resolved))
-        if here is not None:
-            return here.id
     return prd_id
 
 
@@ -1648,6 +1657,27 @@ def newest_pushed_head(item) -> str:
         if sha and not any(same_commit(sha, base) for base in bases):
             found = sha
     return found
+
+
+def superseded_head(item, sha: str | None) -> bool:
+    """Whether `sha` is a push the supervisor recorded before the newest one (GRPH-2827).
+
+    A commit no push note names (a merge CI made, a hand-opened PR's head) is not this case,
+    and neither is the newest push itself. A force-push back to an older commit writes a new
+    note naming it, which makes it the newest again.
+    """
+    named = (sha or "").strip()
+    pushed = newest_pushed_head(item)
+    if not named or not pushed or same_commit(named, pushed):
+        return False
+    bases = cut_from_commits(getattr(item, "evidence", None))
+    for e in getattr(item, "evidence", None) or []:
+        if not isinstance(e, dict):
+            continue
+        got = _detail_push_sha(str(e.get("detail") or ""))
+        if got and same_commit(got, named) and not any(same_commit(got, b) for b in bases):
+            return True
+    return False
 
 
 def _detail_push_sha(detail: str) -> str:
@@ -3288,6 +3318,11 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         effort_update = int(fields["effort"])
         if effort_update < 0:
             raise ValueError(f"negative effort: {effort_update}")
+    if fields.get("head_commit") and superseded_head(item, fields["head_commit"]):
+        # GRPH-2827. A CI run that started on an older push and finished late names the head
+        # it checked out. Writing it would move `head_commit` back, and a NOT YET hold on the
+        # newer head would then read as held on the old one.
+        fields = {**fields, "head_commit": None}
     prev_status = item.status
     prev_prd_id = item.prd_id
     # GRPH-2622. Adding or removing the mark is a person's or a planner's act.
@@ -3311,7 +3346,9 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             if delegation_svc.stale_base_block(str(blocker_text))
             else "blocked"
         )
-        delegation_svc.on_outcome(db, item, outcome)
+        # GRPH-2824: a push hold is the drain's token, not the build. No outcome is written.
+        if not delegation_svc.push_hold_block(str(blocker_text)):
+            delegation_svc.on_outcome(db, item, outcome)
     # THE CALL (GRPH-636). Observe answers live on this write, not a helper the
     # handler might forget. Deleting this leaves PATCH 200 and siblings still waiting.
     from app.services import gitops as gitops_svc
@@ -4278,16 +4315,11 @@ def render_ref(db: Session, stored_id: str, readable: list[str] | None = None) -
 HIDDEN_SHARD_STATUSES = ("retired", "rejected")
 
 
-def _far_meta(db: Session, link, self_id: str, readable: list[str] | None) -> dict:
+def _far_meta(ends, link, self_id: str) -> dict:
     """Title, status and project of a far endpoint that an accepted PRD link made visible
     (GRPH-1993). Metadata only — nothing from the body, evidence or comments."""
-    if readable is None:
-        return {}
-    far = db.get(Item, link.b if link.a == self_id else link.a)
-    if far is None or far.project_id in readable:
-        return {}
-    from app.services import links as links_svc
-    if not links_svc.prd_link_visible(db, far, readable):
+    far = ends.far(link.b if link.a == self_id else link.a)
+    if far is None:
         return {}
     return {"far": {"id": far.key, "title": far.title, "status": far.status,
                     "project": far.project_id}}
@@ -4312,6 +4344,11 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
     reqs = db.scalars(select(Request).where(Request.linked_to == item.id)).all()
     links = db.scalars(select(Link).where(or_(Link.a == item.id, Link.b == item.id))
                        .order_by(Link.id)).all()
+    # Read together, not one `render_ref` per endpoint: 50 links cost 100 lookups (GRPH-2796).
+    # Before `item_dict`, and held: a blocked item's `question_state` gets its dependencies by
+    # id, and finds them in the identity map only while something here references them.
+    from app.services import links as links_svc
+    ends = links_svc.Endpoints(db, {end for link in links for end in (link.a, link.b)}, readable)
     # Built ON the shared renderer, not beside it. This read used to build its own dict, which
     # is how the intent hold, the bounce (GRPH-378/379), the branch (GRPH-752) and then the
     # project, touchpoints and PRD link (GRPH-821) each went missing from the read that calls
@@ -4331,10 +4368,9 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
         # Every edge touching this item, both directions, endpoints rendered. The tool promises
         # "dependencies"; `brief.blocked_by` is one direction of one type, unfinished only.
         # A far endpoint the viewer cannot read stays in the list as `HIDDEN_REF` (GRPH-1063).
-        "links": [{"type": link.type, "a": render_ref(db, link.a, readable),
-                   "b": render_ref(db, link.b, readable),
+        "links": [{"type": link.type, "a": ends.ref(link.a), "b": ends.ref(link.b),
                    "reason": link.reason or "",
-                   **_far_meta(db, link, item.id, readable)} for link in links],
+                   **_far_meta(ends, link, item.id)} for link in links],
         "linked_shards": [{"id": sh.id, "text": sh.text, "source": sh.source} for sh in shards],
         "linked_requests": [{"id": r.key, "title": r.title, "type": r.type} for r in reqs],
     })

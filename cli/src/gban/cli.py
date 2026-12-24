@@ -2574,6 +2574,10 @@ def _poll(args) -> None:
         # `gban mcp` is started by Grok/Codex in whatever repository they open (GRPH-2686):
         # the same rule, and a pack write there would land in every adopted checkout.
         return
+    if args.command == "prd":
+        # `prd export --corpus` writes one file (GRPH-2829). The pack would plant skills and the
+        # receipt in the target checkout, which `git add -A` then commits.
+        return
     if args.command == "clean" and not args.apply:
         return  # a dry run changes nothing, agent files included
     if getattr(args, "dry_run", False):
@@ -2607,9 +2611,31 @@ def _poll(args) -> None:
               file=sys.stdout if args.command == "update" else sys.stderr)
 
 
+#: Commands that never adopt a stored key (GRPH-2722): no session yet or none wanted
+#: (`login`, `logout`), services and stdio servers that must not touch the network or print
+#: on a start (`harness`, `server`, `mcp`), and `setup`, which mints a session-owned key itself.
+NO_ADOPTION = ("login", "logout", "harness", "server", "mcp", "setup")
+
+
+def _adopt_keys(args) -> None:
+    """Adopt `supervisor.json` keys minted before owners. Never fails the command itself."""
+    if args.command in NO_ADOPTION or getattr(args, "dry_run", False):
+        return
+    url = config.resolve(getattr(args, "server", None), config.URL_ENV, "url")
+    if not url:
+        return
+    try:
+        lines = setup_mod.adopt_stored_keys(url)
+    except Exception as exc:  # noqa: BLE001 — adoption is a side job; the command still runs
+        lines = [f"key adoption skipped: {exc}"]
+    for line in lines:
+        print(f"{PROG}: {line}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     _poll(args)
+    _adopt_keys(args)
     try:
         return COMMANDS[args.command](args)
     except NoSession as exc:

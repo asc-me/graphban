@@ -1,0 +1,9 @@
+{
+  "exceptions": [
+    {
+      "section": "Blocks from the code graph",
+      "rule": "2",
+      "reason": "The clause names a migration as what the decomposed PRD spans. The section's own work is in services/prds.py, which prose places from symbol edges, and the corpus graph has none."
+    }
+  ]
+}

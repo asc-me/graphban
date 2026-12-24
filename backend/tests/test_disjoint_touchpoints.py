@@ -120,6 +120,12 @@ def _review_cluster(db):
     before = _with(collision.clusters_for_project(db, "core"), r.id)
     assert {r.id, b.id, c.id} <= set(before["items"]), "the fixture must start as one cluster"
     items_svc.update_item(db, r.id, status="review")
+    # A live reviewer: since GRPH-2818 a review member nobody reviews holds none of its files.
+    from app.models import Item
+    row = db.get(Item, r.id)
+    row.review_claimed_by = "GRPH-A9520"
+    row.review_claimed_at = items_svc.utcnow()
+    db.commit()
     return r, b, c
 
 
@@ -173,7 +179,11 @@ def test_a_review_stand_in_without_claim_columns_is_unclaimed():
     assert reason["live_holder"] is None
     assert reason["lapse"] is None
     assert reason["lapses_in"] is None
-    assert "S" in reason["held"]
+    # No claim, so no live reviewer: it holds nothing and S is said as an overlap (GRPH-2818).
+    assert reason["held"] == []
+    freed = _with(out, "s")
+    assert not freed.get("held_by")
+    assert [o["by"] for o in freed["soft_overlap"]] == ["R"]
 
 
 def _review_reason(clusters, item_id):

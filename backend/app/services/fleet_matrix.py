@@ -289,6 +289,31 @@ def overrides_for(db: Session | None, project_id: str | None) -> dict:
     return {"overrides": out, "overridden": bool(out)}
 
 
+def effective_model(packaged: str, override: str | None) -> str:
+    """The model a cell runs: the project's override when it has one, else the packaged one."""
+    return packaged if override is None else override
+
+
+def _packaged_models() -> dict[tuple[str, str], str]:
+    """Each cell's packaged model: its FIRST catalog row, empty model included. qwen-code/cheap
+    runs the binary's own default (order 4) even though qwen3.8-max (order 5) may be pinned."""
+    out: dict[tuple[str, str], str] = {}
+    for row in ROWS:
+        out.setdefault((str(row["harness"]), str(row["tier"])), str(row.get("model") or ""))
+    return out
+
+
+def models_for_tier(db: Session | None, project_id: str | None, tier: str) -> set[str]:
+    """`harness:model` for every cell of `tier` that names a model, read from the stored
+    overrides and the catalog alone (GRPH-2796). `payload` also grades and measures each cell,
+    which rebuilds the whole attempt matrix to answer a question that does not use it."""
+    saved = {(o["harness"], o["tier"]): o["model"]
+             for o in overrides_for(db, project_id)["overrides"]}
+    cells = {cell: effective_model(packaged, saved.get(cell))
+             for cell, packaged in _packaged_models().items() if cell[1] == tier}
+    return {f"{harness}:{model}" for (harness, _tier), model in cells.items() if model}
+
+
 def _latest_listings(db: Session | None, project_id: str | None) -> dict[str, dict]:
     """Newest inventory row per harness across machines, however old (GRPH-2280)."""
     if db is None or not project_id:
@@ -330,11 +355,7 @@ def payload(db: Session | None = None, project_id: str | None = None) -> dict:
     graded = _graded(db, project_id)
     pooled = _measured_by_model(db, project_id)
     vendor_of = {(str(r["harness"]), str(r.get("model") or "")): str(r["vendor"]) for r in ROWS}
-    # The packaged model is the cell's FIRST catalog row, empty model included: qwen-code/cheap
-    # runs the binary's own default (order 4) even though qwen3.8-max (order 5) may be pinned.
-    packaged_of: dict[tuple[str, str], str] = {}
-    for row in ROWS:
-        packaged_of.setdefault((str(row["harness"]), str(row["tier"])), str(row.get("model") or ""))
+    packaged_of = _packaged_models()
     cells: list[dict] = []
     latest = _latest_listings(db, project_id)
     for cell in _packaged():
@@ -345,7 +366,7 @@ def payload(db: Session | None = None, project_id: str | None = None) -> dict:
         # catalog offers for the cell's tier: inheriting anything else would write an override
         # `set_overrides` must refuse, so the button would look like it worked and save nothing.
         best = graded.get(cell["harness"])
-        effective = packaged if override is None else override
+        effective = effective_model(packaged, override)
         agg = pooled.get((vendor_of.get((cell["harness"], effective), ""), effective)) if effective else None
         measured = None if agg is None else {
             "runs": agg["runs"],

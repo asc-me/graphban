@@ -129,6 +129,13 @@ def register_project(db: Session, *, tag: str, name: str,
     return SyncResult(status="ok", cloud_project_id=cloud_id, tag=answered_tag, adopted=flag)
 
 
+def encode_body(entities: list[Entity]) -> bytes:
+    """The uncompressed ``POST /api/sync/project-entities`` body. The console charges this
+    length against its ceiling, so the flusher budgets by it too (GRPH-2803)."""
+    return json.dumps({"contract": CONTRACT, "entities": list(entities)},
+                      separators=(",", ":"), sort_keys=True).encode()
+
+
 def push_entities(db: Session, *, cloud_project_id: str, entities: list[Entity],
                   max_delay: int = DEFAULT_MAX_DELAY,
                   transport: httpx.BaseTransport | None = None) -> SyncResult:
@@ -140,8 +147,7 @@ def push_entities(db: Session, *, cloud_project_id: str, entities: list[Entity],
     were refused — the flusher parks those and counts the rest as stored.
     """
     try:
-        raw = json.dumps({"contract": CONTRACT, "entities": list(entities)},
-                         separators=(",", ":"), sort_keys=True).encode()
+        raw = encode_body(entities)
     except (TypeError, ValueError):
         return SyncResult(status="unknown", reason="unreadable_entity")
     result, resp = _call(
@@ -256,6 +262,12 @@ def report_outcomes(db: Session, *, project: str, outcomes: list[Outcome],
 
 # ---- wire -------------------------------------------------------------------------------
 
+#: Set in ``session.info`` by a background pass that owns its session (the flush loop): the
+#: session's transaction is committed before each request goes out. Unset for everyone
+#: else. A request handler calling the console in the middle of its own write keeps its
+#: transaction, and its commit, to itself.
+RELEASE_BEFORE_REQUEST = "gb_release_before_request"
+
 def _call(db: Session, method: str, path: str, *, json_body: dict | None = None,
           content: bytes | None = None, params: dict | None = None,
           extra_headers: dict | None = None, etag: str | None = None,
@@ -270,6 +282,10 @@ def _call(db: Session, method: str, path: str, *, json_body: dict | None = None,
     except NotLinked:
         _logged(method, path, "unknown")
         return SyncResult(status="unknown", reason="not_linked"), None
+    if db.info.get(RELEASE_BEFORE_REQUEST):
+        # The link was just read on this session. Left open, that transaction is `idle in
+        # transaction` for the whole request, up to TIMEOUT (GRPH-2797).
+        db.commit()
     headers = {**auth, "X-Sync-Contract": CONTRACT, **(extra_headers or {})}
     if etag:
         headers["If-None-Match"] = etag

@@ -167,7 +167,7 @@ def test_prompt_is_embedded_only_when_approved_to_build(db, pid, monkeypatch):
 def test_search_does_not_write_an_unindexed_baseline(db, pid):
     from app.models import DocumentChunk
     prd = _baselined(db, pid)
-    docs.drop_prd_chunks(db, prd.id)  # as if frozen before the index existed
+    docs.drop_prd_chunks(db, prd)  # as if frozen before the index existed
     r = docs.search_docs(db, pid, "teal")
     assert r["results"][0]["source_id"] == prd.id and r["results"][0]["status"] == "baseline"
     assert r["ranking"] == "lexical"
@@ -399,3 +399,126 @@ def test_superseded_chunks_only_with_include_drafts(db, pid):
     db.commit()
     r = docs.search_docs(db, pid, "teal", include_drafts=True)
     assert any(h["status"] == "superseded" for h in r["results"])
+
+
+# ---- GRPH-2804: a chunk without a vector is findable by its words ----
+
+def _embedded_and_not(db, pid, monkeypatch, *, plain: int = 1):
+    """Six embedded chunks, plus `plain` baselined PRDs stored with no vector."""
+    from app.config import settings
+    from app.models import DocumentChunk
+    import app.embeddings as emb
+
+    body = "".join(f"## Part {i}\nordinary words\n\n### Acceptance\n- it works\n\n" for i in range(6))
+    vec_prd = _baselined(db, pid, title="Embedded", body=body)
+    for c in db.scalars(select(DocumentChunk).where(DocumentChunk.prd_id == vec_prd.id)):
+        c.embedding = _vec()
+    db.commit()
+    prds = [_baselined(db, pid, title=f"Plain {i}",
+                       body="## Diagrams\nA wombat sketch.\n\n### Acceptance\n- it draws\n")
+            for i in range(plain)]
+    monkeypatch.setattr(settings, "embed_provider", "openai")
+    monkeypatch.setattr(emb, "safe_embed", lambda t: _vec())
+    return prds
+
+
+@pytest.mark.parametrize("top_k", [1, 2, 3])
+def test_a_chunk_without_a_vector_is_returned_within_top_k(db, pid, monkeypatch, top_k):
+    (plain,) = _embedded_and_not(db, pid, monkeypatch)
+    r = docs.search_docs(db, pid, "wombat", top_k=top_k)
+    assert r["ranking"] == "mixed" and len(r["results"]) == top_k
+    hit = next(h for h in r["results"] if h["prd_id"] == plain.id)
+    assert hit["match"] == "text" and "wombat" in hit["text"]
+    assert r["text_matches_cut"] == 0 and "cut by top_k" not in r["ranking_note"]
+
+
+def test_text_matches_do_not_displace_the_best_vector_hit(db, pid, monkeypatch):
+    """Both sides hold the query's word: the vector side leads and the two alternate."""
+    _embedded_and_not(db, pid, monkeypatch, plain=3)
+    r = docs.search_docs(db, pid, "acceptance", top_k=4)
+    assert [h["match"] for h in r["results"]] == ["vector", "text", "vector", "text"]
+
+
+def test_the_reply_counts_text_matches_cut_by_top_k(db, pid, monkeypatch):
+    _embedded_and_not(db, pid, monkeypatch, plain=4)
+    r = docs.search_docs(db, pid, "wombat", top_k=3)
+    returned = sum(h["match"] == "text" for h in r["results"])
+    assert returned == 2 and r["text_matches_cut"] == 4 - returned
+    assert "2 substring match(es) were cut by top_k" in r["ranking_note"]
+
+
+def test_text_ranking_prefers_the_chunk_with_every_term(db, pid):
+    _baselined(db, pid, title="Noise",
+               body="## Noise\n" + "scene " * 40 + "\n\n### Acceptance\n- ok\n")
+    want = _baselined(db, pid, title="Exact",
+                      body="## Exact\nfreeform scene fence\n\n### Acceptance\n- ok\n")
+    r = docs.search_docs(db, pid, "freeform scene fence", top_k=1)
+    assert r["results"][0]["prd_id"] == want.id and r["text_matches_cut"] == 1
+
+
+def _shared_id_prd(db, pid, other_body):
+    """Two projects holding one stored id, neither equal to its display key. Returns
+    (ours, theirs), both drafts."""
+    from app.models import Prd, Project
+
+    oid = "other-holder"
+    db.add(Project(id=oid, name="Other holder", tag="OTHR"))
+    db.commit()
+    rows = []
+    for project_id, body in ((pid, BODY), (oid, other_body)):
+        row = Prd(id="PRD-9002", number=9100 + len(rows), project_id=project_id, title="Shared",
+                  status="draft", version="v0.1", body=body, linked=[])
+        db.add(row)
+        rows.append(row)
+    db.commit()
+    return rows
+
+
+def _chunks(db, prd):
+    from app.models import DocumentChunk
+    return list(db.scalars(select(DocumentChunk).where(
+        DocumentChunk.project_id == prd.project_id, DocumentChunk.prd_id == prd.id,
+        DocumentChunk.governing.is_(True))))
+
+
+def test_a_baseline_under_a_shared_stored_id_is_indexed_with_vectors(db, pid, monkeypatch):
+    from app.config import settings
+    from app.models import Prd
+    import app.embeddings as emb
+
+    ours, theirs = _shared_id_prd(
+        db, pid, "## Other\nplatypus\n\n### Acceptance\n- it swims\n")
+    assert db.get(Prd, "PRD-9002") is None  # the bare id names nobody
+    monkeypatch.setattr(settings, "embed_provider", "openai")
+    monkeypatch.setattr(emb, "safe_embed", lambda t: _vec())
+    prd_svc.freeze_baseline(db, ours)
+    prd_svc.freeze_baseline(db, theirs)
+
+    for prd, word in ((ours, "teal"), (theirs, "platypus")):
+        rows = _chunks(db, prd)
+        assert rows and all(c.embedding is not None for c in rows)
+        assert any(word in c.text for c in rows)
+        r = docs.search_docs(db, prd.project_id, word)
+        assert r["ranking"] == "semantic" and any(word in h["text"] for h in r["results"])
+
+    # Dropping one project's chunks leaves the other's, and a backfill restores them.
+    docs.drop_prd_chunks(db, ours)
+    assert not _chunks(db, ours) and _chunks(db, theirs)
+    r = docs.search_docs(db, pid, "teal")  # unindexed: read from its OWN baseline
+    assert r["results"] and all("platypus" not in h["text"] for h in r["results"])
+    docs.backfill_embeddings(db)
+    assert all(c.embedding is not None for c in _chunks(db, ours)) and _chunks(db, ours)
+
+
+def test_documents_cite_a_prd_whose_stored_id_is_shared(db, pid):
+    ours, theirs = _shared_id_prd(
+        db, pid, "## Other\nplatypus\n\n### Acceptance\n- it swims\n")
+    prd_svc.freeze_baseline(db, ours)
+    prd_svc.freeze_baseline(db, theirs)
+    from app.hashing import content_hash
+    pre = docs.put_document(db, project_id=pid, kind="preamble", body="Be calm.",
+                            prd_id="PRD-9002", created_by=KEY)
+    assert pre["prd_hash"] == content_hash(ours.body)
+    ref = docs.put_document(db, project_id=pid, kind="reference", title="Review", body="notes",
+                            prd_id="PRD-9002", created_by=KEY)
+    assert ref["prd_id"] == "PRD-9002"

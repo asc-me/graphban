@@ -5406,8 +5406,14 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
             # The latest grill_prd round's questions no answer has reached (GRPH-2184).
             # Non-empty holds `complete` false whatever the dimensions say.
             "outstanding_questions": done["outstanding_questions"],
-            "body_absorbed": absorption["absorbed"],
-            "answers_body_has_not_absorbed": absorption["answers_behind"],
+            # Not `true` while an answer the exit needs word for word is paraphrased
+            # (GRPH-2802): the edit-ordering check alone said absorbed through 78 answers
+            # of a grill that could not complete. `unfolded_answers` names them.
+            "body_absorbed": absorption["absorbed"] and not done["unfolded_answers"],
+            "answers_body_has_not_absorbed": len(
+                set(absorption["behind_seqs"]) | {u["seq"] for u in done["unfolded_answers"]}),
+            "answers_not_in_body": done["answers_not_in_body"],
+            "unfolded_answers": done["unfolded_answers"],
             # Declared in this tool's outputSchema and promised by its description since
             # GRPH-485, and dropped here until the conformance ratchet (GRPH-495) noticed.
             # Without them a relaying agent still cannot tell a grader outage from a thin
@@ -5472,6 +5478,9 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
                 "complete": done["complete"],
                 "completed_because": done["completed_because"],
                 "optional_followups": done["optional_followups"],
+                # What holds the folded-answers exit shut, by answer (GRPH-2802).
+                "answers_not_in_body": done["answers_not_in_body"],
+                "unfolded_answers": done["unfolded_answers"],
                 "records_answers": False}
     if name == "prd_acceptance":
         prd = _readable_prd(db, args["prd_id"], readable, key=key, tool=name)

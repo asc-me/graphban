@@ -301,6 +301,13 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "a person, a person's or the org's key, and a key already renewed are refused "
          "(GRPH-P137, GRPH-2721).",
          "enforced", _src("app/routers/apikeys.py", "renew_key"), "code", risk="standard"),
+    Rule("keys.fleet_mint_within_asking_key", "build",
+         "A key mints a fleet key only within what it holds",
+         "An API key that asks for a fleet key gets no role and no scope it does not hold "
+         "itself, and a fleet wave key cannot mint at all. The minted key keeps the asking "
+         "key's owner, its PRD limit and its expiry (GRPH-2779).",
+         "enforced", _src("app/services/fleet.py", "FleetMintRefused"), "code",
+         risk="standard"),
     Rule("keys.prd_limited", "build", "A key limited to one PRD claims only that PRD's work",
          "A key minted with prd_id is pinned to the PRD's project, its agents claim and review "
          "only that PRD's items, it writes (update_item, bounce, sign_off, release_item, "
@@ -332,8 +339,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "enforced", _src("app/services/links.py", "Refused"), "code", risk="standard"),
     Rule("prd_links.person_decides", "plan", "A person decides a PRD link by default",
          "Accepting or declining an incoming PRD link is a person's act unless the organization "
-         "lets a receiving agent; unlinking is always a person's (needs_person). The first decision wins; a later one is "
-         "refused already_decided.",
+         "lets a receiving agent; unlinking is always a person's (needs_person). While the two "
+         "projects have an open project link (either direction), a PRD link between them is "
+         "accepted on request, naming that project link, and a receiving agent may accept one "
+         "still pending; a removed project link does not count (GRPH-2805). The first decision "
+         "wins; a later one is refused already_decided.",
          "enforced", _src("app/services/links.py", "_needs_person"), "code", scope="org",
          risk="standard"),
     Rule("reach.deploy_not_delegable", "plan", "Deploy-reach work is not delegated",

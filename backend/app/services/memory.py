@@ -880,6 +880,23 @@ _REVIEW_SYSTEM = (
 _REVIEW_QUESTION = "Score this candidate for a human reviewer. Return only the JSON object."
 
 
+#: Set on a session by `refresh_judgements`: its transaction may be ended before a model
+#: is asked. Unset everywhere else — `judge_verdict` also runs inside request writes that
+#: own their commit, and those must not be committed halfway by a judge.
+_RELEASE_BEFORE_MODEL = "gb_release_before_model_call"
+
+
+def _release_before_model_call(db: Session) -> None:
+    """End the background pass's transaction just before a judge model is asked (GRPH-2797).
+
+    The pass reads its shards and then waits on a model, three samples a shard. Left open,
+    its connection sits `idle in transaction` for every one of those calls and pins the
+    snapshot the reads took. Call this with every input already in a local: touching a row
+    between here and the call would begin a transaction again."""
+    if db.info.get(_RELEASE_BEFORE_MODEL):
+        db.commit()
+
+
 def _resolved_decider(db: Session, project_id: str | None):
     """A live Decider adapter, or None. Never raises — a broken pointer degrades."""
     from app.services import platform as platform_svc  # lazy: avoid import cycle
@@ -929,6 +946,7 @@ def _decider_judge(db: Session, resolved, shard: MemoryShard) -> tuple[dict | No
     text = " ".join((shard.text or "").split())
     try:
         with llm_meter.llm_context(feature="memory.decide", project_id=shard.project_id or ""):
+            _release_before_model_call(db)
             decision = resolved.decider.decide(
                 state=_decider_keep_state(text),
                 questions=_decider_keep_questions(),
@@ -1044,6 +1062,7 @@ def _decider_review_judge(
         return None, "capped"
     try:
         with llm_meter.llm_context(feature="memory.decide", project_id=shard.project_id or ""):
+            _release_before_model_call(db)
             decision = resolved.decider.decide(
                 state=context,
                 questions=_decider_review_questions(pubs),
@@ -1132,6 +1151,7 @@ def judge_verdict(db: Session, shard: MemoryShard) -> tuple[dict | None, str]:
     from app.providers import llm_meter
     with llm_meter.llm_context(feature="memory.judge", project_id=shard.project_id or ""):
         for _ in range(JUDGE_SAMPLES):
+            _release_before_model_call(db)
             try:
                 raw = model.chat(system=_JUDGE_SYSTEM, context=text,
                                  question=_JUDGE_QUESTION, temperature=0)
@@ -1380,6 +1400,7 @@ def review_judge(db: Session, shard: MemoryShard, *,
     from app.providers import llm_meter
     with llm_meter.llm_context(feature="memory.review_judge", project_id=shard.project_id or ""):
         for _ in range(JUDGE_SAMPLES):
+            _release_before_model_call(db)
             try:
                 raw = model.chat(system=_REVIEW_SYSTEM, context=context,
                                  question=_REVIEW_QUESTION, temperature=0)
@@ -3202,39 +3223,84 @@ def stale_list(db: Session, project_id: str | None) -> list[dict]:
 
 # Postgres advisory-lock key for the judge refresh: one runner across every API worker.
 _JUDGE_REFRESH_LOCK = 1242
+#: What `pg_stat_activity` shows for the connection that holds that lock.
+JUDGE_REFRESH_APPLICATION = "graphban:judge_refresh"
 
 
 def refresh_judgements(db: Session, project_id: str | None = None) -> int:
     """Judge what the memory pages show, off the request path (GRPH-1242). For each project
     with the LLM judge on: stale rows get a keep/quality verdict (STALE_JUDGE_MAX calls) and
     candidates a review verdict (the queue's own budget). Both reuse current stored verdicts,
-    so a pass over an already-judged queue costs no model calls. Returns projects visited."""
+    so a pass over an already-judged queue costs no model calls. Returns projects visited.
+
+    This is a background pass on its own session, and it commits before every model call."""
     stmt = select(Project.id).where(Project.memory_llm_judge.is_(True))
     if project_id:
         stmt = stmt.where(Project.id == project_id)
     pids = list(db.scalars(stmt).all())
-    for pid in pids:
-        recommendations(db, stale_or_wrong(db, pid), pid, judge=True)
-        score_candidates(db, project_id=pid, judge=True)
+    # The pass's session holds no transaction while a model answers (GRPH-2797): each judge
+    # call commits first. Rows stay loaded across those commits; expiring them would read
+    # every remaining shard back one statement at a time.
+    expire, db.expire_on_commit = db.expire_on_commit, False
+    db.info[_RELEASE_BEFORE_MODEL] = True
+    try:
+        for pid in pids:
+            recommendations(db, stale_or_wrong(db, pid), pid, judge=True)
+            score_candidates(db, project_id=pid, judge=True)
+    finally:
+        db.info.pop(_RELEASE_BEFORE_MODEL, None)
+        db.expire_on_commit = expire
     return len(pids)
 
 
 def run_judge_refresh(db: Session) -> int:
-    """`refresh_judgements` behind a single-runner guard. On Postgres a transaction-scoped
-    advisory lock held on its OWN connection: a second worker's pass finds it taken and does
-    nothing, and the lock cannot outlive the pass (closing the connection ends the
-    transaction) even though the judges commit on the session's connection meanwhile.
+    """`refresh_judgements` behind a single-runner guard. On Postgres a SESSION-level
+    advisory lock on its OWN connection: a second worker's pass finds it taken and does
+    nothing, and the judges commit on the session's connection meanwhile.
+
+    The lock is the session's, not a transaction's (GRPH-2797). The transaction-scoped one
+    this replaced kept its connection `idle in transaction` for as long as the judge models
+    took, which holds a snapshot open on the hottest tables and is exactly what
+    `idle_in_transaction_session_timeout` exists to end. Here the try-lock is committed at
+    once, so the connection sits plain `idle`, named `JUDGE_REFRESH_APPLICATION`, and the
+    `finally` gives the lock back whether the pass returned or raised. A process that dies
+    drops the connection, and Postgres drops the lock with it.
     SQLite is one process; nothing to arbitrate."""
     bind = db.get_bind()
     if bind.dialect.name != "postgresql":
         return refresh_judgements(db)
-    with bind.connect() as lock_conn, lock_conn.begin():
-        got = lock_conn.execute(
-            text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _JUDGE_REFRESH_LOCK}
-        ).scalar()
-        if not got:
-            return 0
-        return refresh_judgements(db)
+    with bind.connect() as lock_conn:
+        got = False
+        try:
+            lock_conn.execute(text(f"SET application_name = '{JUDGE_REFRESH_APPLICATION}'"))
+            got = bool(lock_conn.execute(
+                text("SELECT pg_try_advisory_lock(:k)"), {"k": _JUDGE_REFRESH_LOCK}
+            ).scalar())
+            lock_conn.commit()  # no transaction stays open under the lock
+            return refresh_judgements(db) if got else 0
+        finally:
+            _release_judge_lock(lock_conn, got)
+
+
+def _release_judge_lock(lock_conn, got: bool) -> None:
+    """Unlock and un-name the lock connection before the pool takes it back.
+
+    Closing a pooled connection does not end its Postgres session, so a lock or a name left
+    on it would outlive the pass: the next pass on another connection would find the lock
+    taken for good. If the release itself fails the connection is invalidated, which closes
+    the session and frees the lock that way. The release never replaces the pass's own error.
+    """
+    try:
+        lock_conn.rollback()
+        if got:
+            lock_conn.execute(
+                text("SELECT pg_advisory_unlock(:k)"), {"k": _JUDGE_REFRESH_LOCK})
+        lock_conn.execute(text("RESET application_name"))
+        lock_conn.commit()
+    except Exception:  # noqa: BLE001 — see the docstring
+        logger.warning("judge refresh lock release failed; dropping its connection",
+                       exc_info=True)
+        lock_conn.invalidate()
 
 
 def queue_counts(db: Session, project_id: str | None) -> dict:

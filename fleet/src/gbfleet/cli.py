@@ -314,7 +314,9 @@ def build_parser() -> argparse.ArgumentParser:
             "reloads the unit already written for X — the command `status` prints when "
             "that unit is installed but not loaded — and refuses when no such unit exists.\n\n"
             "`restart <name>` reloads that unit with bootout and bootstrap and returns "
-            "in a few seconds. `launchctl kickstart -k` on a job in \"spawn scheduled\" "
+            "in a few seconds, or once a busy drain has stopped its children (it waits up to "
+            f"{service_mod.UNLOAD_WINDOW:.0f}s, then exits 1 and says the unit is not loaded). "
+            "`launchctl kickstart -k` on a job in \"spawn scheduled\" "
             "hangs until ThrottleInterval (the poll) elapses, with no `until` process; "
             "do not use it.\n\n"
             "The API key is read from $" + API_KEY_ENV + " at install time and written to an "
@@ -395,7 +397,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="attempt ids the watcher's notice named; one call clears every id given")
     svc_remove = svc_do.add_parser(
         "uninstall",
-        help="stop it and remove the unit AND the key file it wrote (never a borrowed one)")
+        help="revoke the key minted for it (never a borrowed one, nor your own), then stop "
+             "it and remove the unit AND the key file it wrote; exits 1, keeping the file, "
+             "when that key could not be revoked")
     svc_remove.add_argument("--name", default=service_mod.DEFAULT_NAME)
 
     drn = sub.add_parser(
@@ -643,7 +647,9 @@ def build_parser() -> argparse.ArgumentParser:
             "work, a process has the clone open, or the repository lock is held. Unknown is a\n"
             "refusal too. `.gbfleet/servers` and uv.lock drift do not block.\n\n"
             "There is no --force: push or discard, then run it again.\n\n"
-            "Then, in order: uninstall the service (unit + key file), retire the wave's seats,\n"
+            "Then, in order: retire the wave's seats, revoke the key minted for this drain (a\n"
+            "borrowed key, or one gbfleet has no record of minting, is never revoked),\n"
+            "uninstall the service (unit + key file; the file is kept if the revoke fails),\n"
             "reap every registered worktree, delete <clone>-gbfleet/ and the clone."
         ),
     )
@@ -1428,12 +1434,187 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
 DRY_RUN_DEADLINE_S = 120.0
 
 
+#: Fingerprints of service keys that need no adoption (already owned, or dead on the server),
+#: so a service restarting every few minutes asks once per key, not once per run (GRPH-2722).
+SETTLED_KEYS_FILE = "settled-keys.json"
+
+
+def _key_print(key: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def _settled_keys() -> list[str]:
+    try:
+        loaded = json.loads((service_mod.CONFIG_DIR / SETTLED_KEYS_FILE).read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [str(x) for x in loaded] if isinstance(loaded, list) else []
+
+
+def _settle_key(key: str) -> None:
+    have = _settled_keys()
+    mark = _key_print(key)
+    if mark in have:
+        return
+    try:
+        service_mod.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        (service_mod.CONFIG_DIR / SETTLED_KEYS_FILE).write_text(
+            json.dumps((have + [mark])[-200:]), "utf-8")
+    except OSError:
+        pass  # only a cache: the next run asks the server again
+
+
+def _file_holds_key(path: Path, key: str) -> bool | None:
+    """True if `path` contains `key`, False if it does not, None if it cannot be read.
+
+    An unreadable file is a copy we cannot rule out — treating it as absent would swap
+    the key those callers still hold."""
+    try:
+        if not path.is_file():
+            return False
+        return key in path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _harness_config_paths(repo: Path | None) -> list[Path]:
+    """Harness files `gban setup` writes a supervisor key into, user and repo."""
+    home = Path.home()
+    paths = [
+        Path(os.environ.get("CLAUDE_CONFIG_PATH") or (home / ".claude.json")),
+        Path(os.environ.get("GROK_CONFIG_PATH") or (home / ".grok" / "config.toml")),
+        (Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME")
+         else home / ".codex") / "config.toml",
+        home / ".cursor" / "mcp.json",
+    ]
+    if repo is not None:
+        paths.extend([
+            repo / ".mcp.json",
+            repo / ".cursor" / "mcp.json",
+            repo / ".grok" / "config.toml",
+            repo / ".grok" / "mcp.json",
+        ])
+    return paths
+
+
+def _other_copies(api_key: str, *, except_env: Path, repo: Path | None = None) -> list[str]:
+    """Where else on this machine `api_key` is written: `supervisor.json`, other gbfleet
+    `*.env` files, and harness configs. Swapping only this service's env file would leave
+    those on a superseded key (GRPH-2722). Copies on OTHER machines are not visible from
+    here: the server keeps the old key valid while anything still calls with it (GRPH-2812)."""
+    from .client import gban_home
+
+    found: list[str] = []
+    supervisor = gban_home() / "supervisor.json"
+    held = _file_holds_key(supervisor, api_key)
+    if held is True:
+        found.append("supervisor.json")
+    elif held is None:
+        found.append("supervisor.json (unreadable)")
+
+    try:
+        env_files = sorted(service_mod.CONFIG_DIR.glob("*.env"))
+    except OSError:
+        env_files = []
+        found.append(f"{service_mod.CONFIG_DIR} (unreadable)")
+    except_resolved = except_env.resolve() if except_env.exists() else except_env
+    for env_path in env_files:
+        try:
+            same = env_path.resolve() == except_resolved
+        except OSError:
+            same = env_path == except_env
+        if same:
+            continue
+        held = _file_holds_key(env_path, api_key)
+        if held is True:
+            found.append(f"drain {env_path.stem}")
+        elif held is None:
+            found.append(f"drain {env_path.stem} (unreadable)")
+
+    for path in _harness_config_paths(repo):
+        held = _file_holds_key(path, api_key)
+        if held is True:
+            found.append(f"a harness config ({path})")
+        elif held is None:
+            found.append(f"a harness config ({path}, unreadable)")
+    return found
+
+
+def _record_adoption_failure(server: str, key: str, error: str) -> None:
+    from .client import LedgerSession, NoSession, ServerUnreachable, ToolFailed
+
+    try:
+        LedgerSession.open(server).report_adoption_failure(key, error)
+    except (NoSession, ServerUnreachable, ToolFailed):
+        pass  # the run carries on with the old key; the next start tries again
+
+
+def _adopt_service_key(args, api_key: str) -> str:
+    """GRPH-2722: a service's key minted before owners is swapped for one owned by this
+    machine's `gban` session, in place, as `until` starts.
+
+    Only when this run is an installed service whose env file holds the key it was started
+    with — the file decides which key is used, so a key exported by hand is left alone.
+    The successor is written into that file only after its first successful call, and this
+    run continues on it; a failed swap keeps the old key and is retried on the next start.
+    A key that is also written into `supervisor.json`, another drain env, or a harness
+    config is not swapped: the copies would be left on a superseded key. One held by another
+    machine is safe to swap: the server revokes it only once it goes unused (GRPH-2812).
+    Never fails the run."""
+    name = os.environ.get(service_mod.SERVICE_NAME_ENV, "").strip()
+    server = (getattr(args, "server", "") or "").strip()
+    if not name or not server or _key_print(api_key) in _settled_keys():
+        return api_key
+    try:
+        kind = service_mod.host().kind
+        path = (service_mod.credential_path(name, kind) if kind
+                else service_mod.env_path_for(name))
+    except Exception:  # noqa: BLE001 — a host we cannot read is a run without adoption
+        return api_key
+    if drain_mod._read_key(path) != api_key:
+        return api_key
+
+    repo_arg = (getattr(args, "repo", "") or "").strip()
+    repo = Path(repo_arg).resolve() if repo_arg else None
+    copies = _other_copies(api_key, except_env=path, repo=repo)
+    if copies:
+        error = (f"this key is also written into {', '.join(copies)}; run `gban setup` "
+                 "there to replace it, then reload the drains")
+        _record_adoption_failure(server, api_key, error)
+        print(f"gbfleet until: key adoption failed: {error}", file=sys.stderr)
+        return api_key
+
+    from types import SimpleNamespace
+
+    from .client import adopt_in_place
+
+    def write(new_key: str) -> None:
+        for warning in service_mod.write_env(SimpleNamespace(env_path=path), new_key):
+            print(f"WARNING {warning}", file=sys.stderr)
+
+    result = adopt_in_place(server, api_key, write)
+    if result.state in ("owned", "dead"):
+        _settle_key(api_key)
+    elif result.state == "adopted":
+        _settle_key(result.key)
+        print(f"gbfleet until: adopted this service's key (minted before owners) for this "
+              f"machine's session; {path} now holds the new key", file=sys.stderr)
+    elif result.state in ("failed", "unsaved"):
+        print(f"gbfleet until: key adoption {result.state}: {result.detail}", file=sys.stderr)
+    if result.key != api_key:
+        os.environ[API_KEY_ENV] = result.key
+    return result.key
+
+
 def _until(args) -> int:
     """Planner loop. Two clients, one key: minting never goes through ALLOWED_TOOLS."""
     api_key = os.environ.get(API_KEY_ENV)
     if not api_key:
         print(f"gbfleet until: ${API_KEY_ENV} is not set", file=sys.stderr)
         return 2
+    api_key = _adopt_service_key(args, api_key)
 
     if args.strict_spend and not args.on:
         print("gbfleet until: --strict-spend needs --on: it changes a standing watcher's "
@@ -2061,15 +2242,20 @@ def _service(args) -> int:
         if found.kind:
             drain_mod.release_record(args.name, found.kind)
         try:
-            removed = service_mod.uninstall(args.name)
+            # GRPH-2697: the key minted for this service is revoked before its file goes.
+            done = service_mod.uninstall_revoking(args.name)
         except service_mod.Refused as exc:
             print(f"gbfleet service: {exc}", file=sys.stderr)
             return 2
-        for path in removed:
+        for line in done.lines:
+            print(line)
+        for path in done.removed:
             print(f"removed {path}")
-        if not removed:
+        if not done.removed:
             print(f"nothing to remove for {args.name!r}")
-        return 0
+        for problem in done.problems:
+            print(f"gbfleet service: {problem}", file=sys.stderr)
+        return 0 if done.ok else 1
 
     rest = [a for a in (args.rest or []) if a != "--"]
     if getattr(args, "drain", "") and rest and "--drain" not in rest \
@@ -2145,6 +2331,11 @@ def _service(args) -> int:
         # Not idle, and not a crash either: say which, and do not fail the install.
         print(f"{done.state.line()}. Next run in {plan.every}s")
         return 0
+    if done.state is not None and done.state.not_loaded:
+        # GRPH-2790. No job at all, so there is no last exit and no log to send anyone to.
+        print(service_mod.not_loaded_line(plan.name, plan.kind, plan.unit_path, done.detail),
+              file=sys.stderr)
+        return 1
     code = "unknown" if done.state is None or done.state.last_exit is None \
         else done.state.last_exit
     # GRPH-1312: the err log's last line is the drain's own reason; the loader's output
@@ -2937,7 +3128,7 @@ def _scripting(args: argparse.Namespace) -> int:
         if name == "prd-coverage":
             result = client.prd_coverage(args.prd_id)
         elif name == "fleet-status":
-            result = client.fleet_status()
+            result = client.fleet_status(view="lean")
         else:
             result = client.decompose_preview(args.prd_id)
     except ToolFailed as exc:

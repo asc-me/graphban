@@ -14,6 +14,7 @@ The P141 proposal no longer contains ``prds.py``. Stop blanking quoted spans in
 ``_named_things`` and the example symbols come back as touchpoints. Drop
 ``skipped_examples`` from the proposal and the skip is not listed.
 """
+from pathlib import Path
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
@@ -138,3 +139,64 @@ def test_p141_blocks_section_proposes_decompose_not_the_example_symbols(
     assert skipped["rotate_key"] == "skipped because it is an example"
     evidence = " ".join(e["evidence"] for e in blocks["touchpoint_evidence"])
     assert "in prose" in evidence, blocks["touchpoint_evidence"]
+
+
+# GRPH-2808. The corpus copy of GRPH-P136, against the files its dry run was given.
+_P136 = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P136.md"
+_MODELS = "backend/app/models/__init__.py"
+_RULE_PACK = "backend/app/services/rule_pack.py"
+_RULE_PACK_TEST = "backend/tests/test_rule_pack.py"
+_LOCK = "fleet/src/gbfleet/lock.py"
+
+
+def test_p136_origin_is_reported_with_no_touchpoints_not_given_unrelated_files(
+        client, auth, monkeypatch):
+    """"The wire contract names the Origin app JWT" is not `rule_pack.contract`.
+
+    Origin also reads `expires_at` and gives `repo_url` a value, which changes no model.
+    Nothing else places a file, so the section is listed in ``no_touchpoints``. "A drain
+    whose holder returns 403" is the same noun case under "Drains and CI".
+    Sabotage: drop the `_CLAUSE_OPENS` check and rule_pack.py is back; drop the
+    `_field_only_read` call and the models file is, so Origin leaves ``no_touchpoints``.
+    """
+    _quiet_search(monkeypatch)
+    body = _P136.read_text(encoding="utf-8").split("\n\n", 1)[1]
+    prd = client.post("/api/prds", json={"title": "Marketplace", "body": body},
+                      headers=auth).json()
+    files = [_MODELS, _RULE_PACK, _RULE_PACK_TEST, _LOCK]
+    _describe(prd["id"], [{"path": p, "kind": "file", "summary": ""} for p in files], [
+        {"src": _RULE_PACK, "dst": f"{_RULE_PACK}::contract", "type": "owns"},
+        {"src": _LOCK, "dst": f"{_LOCK}::holder", "type": "owns"},
+        {"src": _MODELS, "dst": f"{_MODELS}::Project.repo_url", "type": "owns"},
+        {"src": _MODELS, "dst": f"{_MODELS}::ApiKey.expires_at", "type": "owns"},
+    ])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = {p["section"]: p for p in dry["proposals"]}
+    assert by["Origin"]["touchpoints"] == [], by["Origin"]["touchpoint_evidence"]
+    assert "Origin" in dry["no_touchpoints"]
+    assert _LOCK not in by["Drains and CI"]["touchpoints"]
+    # The installation stores `repo_url` on a grant: that mention is still work.
+    assert _MODELS in by["The installation"]["touchpoints"]
+
+
+def test_a_plain_word_is_the_function_only_where_it_opens_its_clause():
+    names = prd_svc._prose_subsystem_names
+    for text in ("decompose lists the symbols.", "- Decompose says so.",
+                 "When a symbol is missing, decompose says so.",
+                 "The reply is empty when decompose returns nothing."):
+        assert [n.lower() for n in names(text)] == ["decompose"], text
+    for text in ("The wire contract names the JWT.", "A contract holds it.",
+                 "A drain whose holder returns 403 stops.", "Its `x` contract says so."):
+        assert names(text) == [], text
+    # Not an English word, so a modifier before it changes nothing.
+    assert names("The service run_drain returns it.") == ["run_drain"]
+
+
+def test_a_model_field_is_read_only_when_every_mention_is_a_value():
+    read = prd_svc._field_only_read
+    assert read("A `repo_url` of `cursor.com/x` fails. It keeps `repo_url` on the host.",
+                "repo_url")
+    assert read("It mints past `expires_at`.", "expires_at")
+    assert not read("It mints past `expires_at`. Add `expires_at` to the token.", "expires_at")
+    assert not read("Rename `repo_url` to `remote`.", "repo_url")
+    assert not read("Nothing names the field.", "repo_url")

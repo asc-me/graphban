@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Collection
+from . import cycle_ledger as ledger_mod
 from . import drain_outcome as outcome_mod
 from . import propose as propose_mod
 from . import worktree as wt_mod
@@ -139,6 +140,9 @@ class Report:
     reservation_waits: dict | None = None
 
     def as_json(self) -> dict:
+        ledger = ledger_mod.of(self.wave)
+        left = ledger.left() if ledger is not None else []
+        unread = ledger.unread_rows() if ledger is not None else []
         payload = {
             # GRPH-1346. A wave whose records were refused is not clean, whatever the loop said.
             "ok": self.ok and not (self.wave.observations_refused if self.wave else 0),
@@ -204,6 +208,10 @@ class Report:
             # "another repo", which is how a wrong path sat for hours with no notice.
             "touchpoints_missing": [dict(row) for row in (
                 self.wave.touchpoints_missing if self.wave else [])],
+            # GRPH-2816. Only when non-empty: the reads this cycle got no answer to, with
+            # the items each left unread, and the ready items it did not delegate, with why.
+            **({"unread": unread} if unread else {}),
+            **({"left": left} if left else {}),
             "headroom_bytes": self.wave.headroom_at_start if self.wave else None,
             # PRD-41 D21 / criterion 24: every stage of every resolution. Always present;
             # empty means this run resolved nothing, not that the record was not kept.
@@ -321,7 +329,7 @@ def _prd_stuck(planner: Graphban, prd: str, wave: Wave, waits: list[str],
     """
     holds: list[dict] = []
     try:
-        items = _prd_open_items(planner, prd, holds)
+        items = _prd_open_items(planner, prd, holds, ledger=ledger_mod.of(wave))
     except (NotPermitted, ToolFailed, ServerUnreachable):
         return None
     stuck = outcome_mod.unfinished(
@@ -431,33 +439,33 @@ def _wave_prs(repo: Path) -> list[dict] | None:
     """Every PR's state and head, or None when `gh` cannot answer (GRPH-2234).
 
     None is "unknown", and the prune then deletes nothing: an unread listing is not
-    "no open PR".
+    "no open PR". Read over conditional REST (GRPH-2635): a 304 reuses the rows this
+    run already has and spends no GraphQL points and no REST quota.
     """
-    from . import github_rate, github_token
-    # GRPH-2633. A spent GraphQL budget is not asked again before the reset (the pr
-    # lookups speak GraphQL, GRPH-1752's rule). The gate's answer reads as the same limit,
-    # so this is an unread listing — the prune deletes nothing.
-    if github_rate.gate(repo, limit="graphql") is not None:
-        return None
-    try:
+    from . import github_budget, github_rate, github_token
+
+    def _run(argv, timeout=120.0):
+        # GRPH-2633. The listing is a conditional REST read (GRPH-2635), so it draws on
+        # the REST core quota: a spent REST budget is not asked again before the reset.
+        # The gate's answer reads as the same limit, so this is an unread listing — the
+        # prune deletes nothing.
+        blocked = github_rate.gate(repo, limit="rest")
+        if blocked is not None:
+            return blocked
         done = subprocess.run(
-            ["gh", "pr", "list", "--state", "all", "--limit", str(PRUNE_PR_LIMIT),
-             "--json", "state,headRefName,headRefOid"],
-            cwd=str(repo), capture_output=True, text=True, timeout=120,
-            env=github_token.env(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    github_rate.note(done, repo=repo)
-    if done.returncode != 0:
-        return None
+            argv, cwd=str(repo), capture_output=True, text=True, timeout=timeout,
+            env=github_token.env())
+        github_rate.note(done, repo=repo)
+        github_budget.note_call(argv)
+        github_budget.note_result(done)
+        return done
+
     try:
-        rows = json.loads(done.stdout or "[]")
-    except ValueError:
+        rows, _line = github_budget.listing(
+            repo, "all", "state,headRefName,headRefOid", PRUNE_PR_LIMIT, run=_run)
+    except (OSError, subprocess.SubprocessError):
         return None
-    if not isinstance(rows, list):
-        return None
-    return [r for r in rows if isinstance(r, dict)]
+    return rows
 
 
 def notify_worktree_unavailable(planner: Graphban, *, item: str, path: str,
@@ -880,7 +888,10 @@ def _count_pass(planner: Graphban, wave: Wave, path: Path, record: dict, progres
     # or claimed is progress whatever they say, and one that spawned nothing is not counted.
     rows = {}
     if wave.spawned and not (commits or merges or claims):
-        rows = {item: row for item in items if (row := _details(planner, item)) is not None}
+        # `review_refusal` reads each row's unfinished dependencies.
+        blockers = ReviewBlockers(planner)
+        rows = {item: blockers.onto(row) for item in items
+                if (row := _details(planner, item)) is not None}
     known = record.get("statuses") or {}
     spent = spend_mod.totals(wave.spend, len(wave.spawned))
     facts = outcome_mod.PassFacts(
@@ -1339,6 +1350,6 @@ def _wait_ids(planner: Graphban) -> list[str]:
 
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name
 # above is bound before a sibling that is still loading asks for it (GRPH-2455).
-from .until_review import (no_progress_hold, review_needs_person, review_refusal,
+from .until_review import (ReviewBlockers, no_progress_hold, review_needs_person, review_refusal,
                            REVIEW_REFUSED)
 from .until_merge import _latest_refusal

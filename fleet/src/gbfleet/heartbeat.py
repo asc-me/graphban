@@ -474,6 +474,8 @@ class DrainLeases:
         self._kept_at = 0.0
         self._kept_key: tuple | None = None
         self._said: dict[str, str] = {}
+        #: Why the last `acquire` got no answer; "" when it got one (GRPH-2816).
+        self.unread = ""
 
     def _say(self, key: str, event: str, detail: str, **kw) -> None:
         """Once per change per key: the loop polls every second (the GRPH-817 rule)."""
@@ -488,10 +490,13 @@ class DrainLeases:
             got = self.client.post_cluster_lease(agent_id=self.agent_id, drain=self.drain,
                                                  items=items, host=self.host, **limited, **kw)
         except Exception as exc:  # noqa: BLE001 — unread is not granted
+            # GRPH-2816. No status is no answer; a 4xx is one, and repeats for ever.
+            self.unread = str(exc) if getattr(exc, "status", None) is None else ""
             self._say("unread", "cluster_lease_unread",
                       f"cluster lease on drain {self.drain!r} not read ({exc}); "
                       "seating nothing until it answers")
             return None
+        self.unread = ""
         self._said.pop("unread", None)
         return got if isinstance(got, dict) else None
 
@@ -533,6 +538,7 @@ class DrainLeases:
 
     def acquire(self, seed: str, items: list[str]) -> bool:
         """Lease the cluster `items` (seated under `seed`) for this host. True when granted."""
+        self.unread = ""
         if self.id_blocked:
             return False
         # GRPH-2599. The call. An explicit list without `push` seats nothing,
