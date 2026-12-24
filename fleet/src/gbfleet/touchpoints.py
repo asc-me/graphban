@@ -23,6 +23,7 @@ import re
 import subprocess
 from dataclasses import replace
 
+from . import ts_symbols
 from .worktree import Worktree, default_ref, is_ancestor, is_seat_relative, remote_for
 
 # New-side hunk: `@@ -old +start[,count] @@`. A count of 0 is a deletion.
@@ -201,15 +202,18 @@ def _new_side_lines(diff: str) -> list[int]:
         start = int(match.group(1))
         count = int(match.group(2)) if match.group(2) is not None else 1
         if count <= 0:
-            if start > 0:
-                lines.append(start)
+            # 0 when the file's first lines went: outside every symbol, so the whole file.
+            # Dropping it let an import removed beside an edit in `foo` read as `foo` alone.
+            lines.append(start)
             continue
         lines.extend(range(start, start + count))
     return lines
 
 
-def _symbol_ranges(text: str) -> list[tuple[str, int, int]] | None:
+def _symbol_ranges(path: str, text: str) -> list[tuple[str, int, int]] | None:
     """Top-level functions and classes as `(name, start, end)`, or None on a parse error.
+
+    A TS/JS file is read by `ts_symbols`, which also names exported consts (GRPH-2923).
 
     Private ones count too (GRPH-2813): skipping a leading `_` made a change in one private
     helper reserve its whole file. This records what changed; whether the code map can place
@@ -217,6 +221,8 @@ def _symbol_ranges(text: str) -> list[tuple[str, int, int]] | None:
     belongs to its class. None means the file could not be parsed, which the caller records
     as the whole file.
     """
+    if path.lower().endswith(ts_symbols.SUFFIXES):
+        return ts_symbols.ranges(path, text)
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
@@ -231,18 +237,19 @@ def _symbol_ranges(text: str) -> list[tuple[str, int, int]] | None:
 
 
 def diff_symbols(tree: Worktree) -> list[str] | None:
-    """`path::name` (or the whole file) for each Python file this branch changed.
+    """`path::name` (or the whole file) for each Python, TypeScript or JavaScript file this
+    branch changed.
 
     None when the diff cannot be read. The caller records nothing then: a failed read
     must not look like "no symbols changed" (GRPH-2609). An empty list means the diff
-    was read and no Python file in it changed a symbol — non-Python files are the file
-    measure's job, not this one's.
+    was read and no such file is in it — every other file is the file measure's job, not
+    this one's.
 
-    A changed line inside a top-level function or class, private or not, records `path::name`,
-    the tightest such range. A changed line outside every one of them, a file that does
-    not parse, or a file with no such symbol records the whole file. The code map has
-    no line numbers, so the mapping is local; a name the map cannot place is the whole
-    file again when the server clusters.
+    A changed line inside a top-level function or class, private or not, or an exported TS/JS
+    const, records `path::name`, the tightest such range. A changed line outside every one of
+    them, a file that does not parse, or a file with no such symbol records the whole file.
+    The code map has no line numbers, so the mapping is local; a name the map cannot place is
+    the whole file again when the server clusters.
     """
     if not tree.base:
         return None
@@ -264,7 +271,8 @@ def diff_symbols(tree: Worktree) -> list[str] | None:
             out.append(path)
 
     for path in changed:
-        if is_seat_relative(path) or not path.endswith(".py"):
+        if is_seat_relative(path) or not path.lower().endswith(
+                (".py", *ts_symbols.SUFFIXES)):
             continue
         diff = subprocess.run(
             ["git", "diff", "-U0", spec, "--", path],
@@ -279,7 +287,7 @@ def diff_symbols(tree: Worktree) -> list[str] | None:
         if show.returncode != 0:
             add(path)
             continue
-        ranges = _symbol_ranges(show.stdout)
+        ranges = _symbol_ranges(path, show.stdout)
         lines = _new_side_lines(diff.stdout)
         if ranges is None or not ranges or not lines:
             add(path)
