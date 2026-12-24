@@ -4365,9 +4365,15 @@ def item_versions(db: Session, items: list[Item],
     documents; and this item's own delegations and attempts, which the brief reports.
 
     NOT covered: what the brief says about the project or the caller rather than the item —
-    `measured_for_lane`, `mix`, `spend.period_*`, `policy`, `profile`, `guidance` and the rule
-    modes. Any attempt in the project moves those, and a version that followed them would send
-    every supervisor back to re-reading every item. A caller choosing on them reads the item.
+    `tier` when a decider suggests it (basis `decider`, `holdout`, or `none` when the decider
+    did not answer: its configuration and whether it was reachable are not the item's),
+    `lane` and `checklist` where the project's path classes decide them, `measured_for_lane`,
+    `mix`, `spend.period_*`, `policy`, `profile`, `guidance`, and the rule modes (`test_scope`,
+    `found_bug`, and the `text` that states them). Any attempt in the project moves some of
+    those, and a version that followed them would send every supervisor back to re-reading
+    every item. So equal versions vouch for the read WITHOUT its brief (`include_brief:
+    false`) and for nothing in the brief beyond the item's own parts. A caller choosing on the
+    brief reads it: gbfleet never reuses a read that carries one (`item_cache.ItemCache.holds`).
 
     `readable` is the viewer's scope, as for `render_ref`: a far item it hides goes in as the
     placeholder, without its key or title. Compare versions read with one credential only.

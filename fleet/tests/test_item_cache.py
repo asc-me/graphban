@@ -5,22 +5,25 @@ requests that left the process and not what the cache believes.
 
 Sabotage: make `ItemCache.answer` return None (ignore the version, always read) and
 `test_two_ticks_read_only_what_changed` counts 40. Make it ignore the version and always
-answer, and the same test hands back the old title.
+answer, and the same test hands back the old title. Make `ItemCache.holds` answer True (keep
+a read with its brief) and the spawn's mix, through the drain and through `gbfleet mcp`, and
+the drain's tier are the ones an earlier tick read.
 """
 from __future__ import annotations
 
 import json
 from collections import Counter
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from gbfleet import events, item_cache, supervisor, until_delegate
+from gbfleet import events, item_cache, mcp, supervisor, until_delegate
 from gbfleet.client import OBSERVATIONS_PATH, Graphban
 from gbfleet.item_cache import TRUST_S, ItemCache
 
 TOOLS = frozenset({"search_items", "get_item_details", "update_item", "heartbeat",
-                   "fleet_status"})
+                   "fleet_status", "collision_clusters", "related_work", "delegate"})
 
 
 class Board:
@@ -28,8 +31,13 @@ class Board:
 
     def __init__(self, n: int = 20, *, versions: bool = True) -> None:
         self.versions = versions
-        self.items = {f"X-{i}": {"id": f"X-{i}", "title": "t", "status": "next"}
+        self.items = {f"X-{i}": {"id": f"X-{i}", "title": "t", "status": "next", "blocker": ""}
                       for i in range(n)}
+        #: What the brief suggests. About the project's decider, not the item: changing it
+        #: moves no version.
+        self.tier = {"value": "cheap", "basis": "none"}
+        #: (item, tier) of every delegation written.
+        self.delegations: list[tuple[str, str]] = []
         self.revs = dict.fromkeys(self.items, 0)
         self.calls: Counter = Counter()
         self.requeued: list[str] = []
@@ -61,9 +69,22 @@ class Board:
             if self.on_list:
                 self.on_list()
         elif tool == "get_item_details":
-            got = {**self._row(args["id"]), "brief": {"mix": {"n": self.calls[tool]}}}
+            got = self._row(args["id"])
+            if args.get("include_brief") is not False:
+                got["brief"] = {"mix": {"n": self.calls[tool]}, "tier": dict(self.tier),
+                                "lane": {"value": "backend"}, "blocked_by": [],
+                                "cross_project_waits": []}
         elif tool == "fleet_status":
             got = {"agents": [], "requeued": self.requeued}
+        elif tool == "collision_clusters":
+            got = {"clusters": [{"items": [i for i, row in self.items.items()
+                                           if row["status"] == "next"]}]}
+        elif tool == "related_work":
+            got = {"results": []}
+        elif tool == "delegate":
+            self.delegations.append((args["id"], args["tier"]))
+            self.write(args["id"], status="in_progress")
+            got = {"enrolment_code": "WORKER-X", "bound_only": True}
         else:
             self.write(args["id"], **{k: v for k, v in args.items() if k == "status"})
             got = self._row(args["id"])
@@ -140,14 +161,33 @@ def test_a_different_question_is_not_answered_from_the_cache():
     board = Board(1)
     client = board.client()
     _tick(client)
-    client.call("get_item_details", id="X-0", include_brief=False)
+    client.call("get_item_details", id="X-0", project_id="another")
     assert board.calls["get_item_details"] == 2
+
+
+def test_a_read_with_its_brief_always_asks_the_server():
+    """`version` follows the item. The brief also says things about the project."""
+    board = Board(1)
+    client = board.client()
+    for _ in range(3):
+        _tick(client)
+        assert "brief" in client.call("get_item_details", id="X-0", include_brief=True)
+    assert board.calls["get_item_details"] == 1 + 3
+
+
+def test_a_client_that_asks_for_the_brief_by_default_is_read_every_time():
+    """`gbagent` turns light reads off: its reads are the model's own, brief and all."""
+    board = Board(2)
+    client = board.client(light_reads=False)
+    _tick(client)
+    _tick(client)
+    assert board.calls["get_item_details"] == 4
 
 
 def test_editing_an_answer_does_not_edit_the_next_one():
     client = Board(1).client()
-    _tick(client)["X-0"]["brief"]["mix"]["n"] = "edited"
-    assert client.call("get_item_details", id="X-0")["brief"]["mix"]["n"] == 1
+    _tick(client)["X-0"]["title"] = "edited"
+    assert client.call("get_item_details", id="X-0")["title"] == "t"
 
 
 @pytest.mark.parametrize("act, read_again", [
@@ -200,10 +240,35 @@ def test_the_wake_poll_sees_a_change_the_last_list_does_not_show():
     assert [e.ref for e in source.read(interest)] == ["X-0"]
 
 
-def test_a_spawn_reads_the_mix_as_it_is_now():
-    client = Board(1).client()
-    first = _tick(client)["X-0"]["brief"]["mix"]["n"]
-    assert until_delegate._item_brief(client, "X-0")["mix"]["n"] == first + 1
+@pytest.mark.parametrize("brief_of", [
+    until_delegate._item_brief,
+    lambda client, item: mcp._brief_for(SimpleNamespace(client=client), item),
+], ids=["the drain", "gbfleet mcp"])
+def test_a_spawn_reads_the_mix_as_it_is_now(brief_of):
+    """Both spawn paths pick the harness from this brief. A mix held from an earlier spawn
+    would send every child of the wave to the same one."""
+    board = Board(1)
+    client = board.client()
+    _tick(client)
+    first = brief_of(client, "X-0")["mix"]["n"]
+    _tick(client)  # nothing wrote the item: its version stands and the list row vouches
+    assert brief_of(client, "X-0")["mix"]["n"] > first
+
+
+def test_the_drain_asks_for_the_tier_the_decider_gives_now(tmp_path):
+    """The decider was down when the drain first read the item, so the brief said cheap. It
+    is back by the next tick. Nothing wrote the item, so its version has not moved, and the
+    delegation still asks for what the decider says now."""
+    board = Board(1)
+    client = board.client()
+    _tick(client)
+    assert until_delegate._member_details(client, "X-0")["brief"]["tier"]["value"] == "cheap"
+    board.tier = {"value": "frontier", "basis": "decider"}
+    before = _tick(client)["X-0"]["version"]
+    seed, _code, _want = until_delegate._delegate_next(
+        client, "GRPH-A1", "w", set(), None, repo=tmp_path, base="", bound_out={})
+    assert seed == "X-0" and before == "v0"
+    assert board.delegations == [("X-0", "frontier")]
 
 
 @pytest.mark.parametrize("reap", [supervisor._reap_exited, supervisor._reap_all])

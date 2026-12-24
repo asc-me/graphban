@@ -45,9 +45,16 @@ agent's writes are identical to a user's and appear instantly in the UI.
   title and status at the far end), linked memory, requests and documents, and the item's
   own delegations and attempts; also when a lease, review hold or bounce pin lapses on the
   clock. A heartbeat moves it, because `claimed_at` moves. It does **not** move for the
-  parts of `brief` that are about the project or the caller: `measured_for_lane`, `mix`,
-  `spend.period_*`, `policy`, `profile`, `guidance` and the rule modes. Read the item
-  when you decide on those. Compare for equality only; the value has no order.
+  parts of `brief` that are about the project or the caller: `tier` when a decider suggests
+  it (basis `decider`, `holdout`, or `none` when the decider did not answer — a decider
+  that comes back, or a changed threshold, moves the suggestion and not the version),
+  `lane` and `checklist` where the project's path classes decide them, `measured_for_lane`,
+  `mix`, `spend.period_*`, `policy`, `profile`, `guidance`, and the rule modes
+  (`test_scope`, `found_bug`, and the `text` that states them). So equal versions vouch
+  for the read **without its brief** (`include_brief: false`); read the brief whenever you
+  decide on it. gbfleet does exactly that: it reuses a held answer only for a read that
+  left the brief out, and every read that asks for the brief reaches the server. Compare
+  for equality only; the value has no order.
 
 ## Connecting clients
 

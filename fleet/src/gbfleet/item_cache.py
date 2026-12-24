@@ -19,9 +19,13 @@ says what was true when the page was read, and vouches for an item only until th
 An answer with no `version` (a server older than this) is never kept, and a row with none
 never vouches, so such a server is read exactly as before.
 
-The part of the brief that is about the project rather than the item (`mix`, `measured_for_lane`,
-`policy`, period spend) does not move `version`. A caller choosing a harness on those calls
-`distrust` first: a cached mix would send every child of a wave to the same harness.
+Only a read WITHOUT its brief is ever held (`include_brief=False`, which a supervisor's client
+asks for by default). The brief is advice built from the item and from the project as it is at
+that moment: the tier a decider suggests, the lane and checklist the path classes give, `mix`,
+`measured_for_lane`, `policy`, period spend, guidance. `version` follows the item, not those.
+A held brief would hand a wave the tier a decider outage produced hours ago, or send every
+child to the same harness. So a read that asks for the brief always reaches the server, and no
+caller has to remember to say so.
 
 Memory only, per process: a restart holds nothing, and an item never read is never here.
 """
@@ -76,8 +80,8 @@ class ItemCache:
 
     @staticmethod
     def _key(arguments: dict[str, Any]) -> tuple[str, str]:
-        # `include_brief: false` is a different answer from the default, so the arguments are
-        # part of the key and not only the id.
+        # Another project or view is a different answer, so the arguments are part of the
+        # key and not only the id.
         rest = {k: v for k, v in arguments.items() if k != "id"}
         return str(arguments.get("id") or ""), json.dumps(rest, sort_keys=True, default=str)
 
@@ -86,8 +90,16 @@ class ItemCache:
         with self._lock:
             return self._epoch, self._clock()
 
+    @staticmethod
+    def holds(arguments: dict[str, Any]) -> bool:
+        """Whether this question's answer may be kept: only a read that leaves the brief out.
+        `version` does not cover what the brief says about the project."""
+        return arguments.get("include_brief") is False
+
     def answer(self, arguments: dict[str, Any]) -> dict | None:
         """The held answer, when a list row still vouches for it. None: read the server."""
+        if not self.holds(arguments):
+            return None
         key = self._key(arguments)
         with self._lock:
             held, row = self._answers.get(key), self._listed.get(key[0])
@@ -100,6 +112,8 @@ class ItemCache:
             return copy.deepcopy(held[1])
 
     def store(self, arguments: dict[str, Any], reply: dict) -> None:
+        if not self.holds(arguments):
+            return
         version = reply.get("version")
         key = self._key(arguments)
         with self._lock:

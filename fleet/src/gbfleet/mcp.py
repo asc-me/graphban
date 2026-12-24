@@ -54,7 +54,6 @@ from .seat import Seat
 from .spawn import Child, LaunchFailed, Reason, stop
 from .progress import NEVER_WROTE
 from . import adopt as adopt_mod
-from . import item_cache
 from . import observe
 from .supervisor import (
     Limits, LaunchFactory, Partition, Wave, WaveBase, _reap_exited, _tree_for, item_status,
@@ -510,8 +509,8 @@ def _brief_for(fleet: "Fleet", item_id: str | None) -> dict | None:
     because fleet_status is read once at launch and a mix frozen there cannot rebalance."""
     if not item_id or fleet.client is None:
         return None
-    # GRPH-2795: the item's `version` does not cover the project-wide mix this read is for.
-    item_cache.distrust(fleet.client, item_id)
+    # A read WITH the brief is never answered from the cross-tick cache (GRPH-2795,
+    # `ItemCache.holds`): the item's `version` does not cover the mix this read is for.
     try:
         details = fleet.client.call("get_item_details", id=item_id, include_brief=True)
     except Exception:  # noqa: BLE001
