@@ -9,7 +9,7 @@ Sabotage, each against this file:
 (a) `_spawn_one` drops its `warm.seat_rows` call: the unread-board, blank-branch, empty-branch
     and foreign-branch tests are cut from the base and fail.
 (b) `factory` passes no `earlier`: both unreadable-head tests fail.
-(c) `seat_rows` drops its "start over" test: the start-over test resumes the old branch.
+(c) `seat_rows` drops its "start over" test: the fresh branch is thrown away and cut again.
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from tests.test_bounced_retry_base import (  # noqa: F401 - `bounced` is a fixtu
     BRANCH, ITEM, _brief, _commit, _contains, _git, bounced,
 )
 from tests.test_supervisor import KEY, _factory, _server
+from tests.test_warm_rework import NOW, SESSION, _session, fake  # noqa: F401 - a fixture
 
 RED = "gbfleet CI red: failing check: Fleet tests (Windows) (1/3)"
 
@@ -151,10 +152,19 @@ def test_an_unreadable_earlier_head_is_named_to_a_fresh_child(bounced, drain):  
     assert any(n == "rework_without_earlier_work" for n, _kw in drain.events)
 
 
-def test_an_unreadable_earlier_head_is_named_to_a_resumed_session():
-    turn = warm.resume_turn(warm.Rework(item=ITEM, reason=RED), worktree="/w", branch="gb/w-16",
-                            earlier="That work is on `gb/w-14`.", conflicts=["a.py"])
-    assert turn.index("gb/w-14") < turn.index("the merge conflict") < turn.index(RED)
+def test_an_unreadable_earlier_head_is_named_to_a_resumed_session(
+    bounced, drain, fake, monkeypatch,  # noqa: F811
+):
+    """The incident's child was the builder's own session, resumed on an empty branch."""
+    repo, _head, _move = bounced
+    monkeypatch.setattr(warm, "_now", lambda: NOW.timestamp())
+    details = _details(GONE, branch="", at="gb/w-14")
+    details["brief"]["session"] = _session()
+    child, _wave = drain(repo, details, {})
+    turn = _brief(child)
+    assert [sid for sid, _cwd in fake.calls] == [SESSION]
+    assert turn.index("You are being resumed") < turn.index(f"on `gb/w-14` at `{GONE}`")
+    assert turn.index(GONE) < turn.index(RED), "where the work is comes before the rework"
 
 
 def test_a_start_over_bounce_does_not_go_back_to_the_earlier_head(bounced, drain):  # noqa: F811
@@ -166,7 +176,7 @@ def test_a_start_over_bounce_does_not_go_back_to_the_earlier_head(bounced, drain
     _git(repo, "worktree", "remove", "--force", str(first.worktree))
     details = _details(head, reason=reason, branch=first.branch)
     second, _ = drain(repo, details, _row(details))
-    assert second.branch != BRANCH
+    assert second.branch == first.branch, "the fresh branch is continued, not cut again"
     assert not _contains(Path(second.worktree), head, "HEAD")
     assert "does NOT hold the earlier work" not in _brief(second)
 
