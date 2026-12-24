@@ -777,3 +777,20 @@ def delete_org(db: Session, org_id: str) -> dict:
     db.delete(org)
     db.commit()
     return {"id": org_id, "keys_revoked": revoked}
+
+
+def set_watcher_opt_in_on_approval(db: Session, org: Organization, on: bool, *,
+                                   actor: User) -> bool:
+    """The org default for "opt approved PRDs in to the standing watcher" (GRPH-2726): on
+    unless an org owner/admin turns it off. Every project that sets no override of its own
+    inherits it. Owner/admin is the caller's check (the REST route). Changes no PRD — it is
+    read only at approval. Returns whether it changed."""
+    from app.services import events as events_svc
+
+    if bool(org.watcher_opt_in_on_approval) == bool(on):
+        return False
+    org.watcher_opt_in_on_approval = bool(on)
+    db.commit()
+    events_svc.record_user(db, actor, action="watcher_opt_in_on_approval", target_type="org",
+                           target_id=org.id, meta={"value": bool(on), "by": actor.id})
+    return True
