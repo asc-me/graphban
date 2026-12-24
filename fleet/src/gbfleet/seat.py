@@ -273,6 +273,16 @@ CI_RECEIPT = (
     "and hand off. Do not rerun both full suites in parallel before handing off.\n"
 )
 
+#: GRPH-2906. A child's context grew from 71k tokens on the first turn to 80k-220k by the end
+#: of a run, and every later turn reads it all again. The growth was tool output: pytest printed
+#: in full, unbounded `git log` and `git diff`, the same file read whole again.
+OUTPUT_BUDGET = (
+    "Tool output stays in your context for the rest of the run, so keep it small. Run pytest "
+    "with `-q --tb=short`, keep only the failure summary (pipe it through `tail -n 30`), and "
+    "rerun only the failing node ids. Bound `git log` with `-n`, run `git diff --stat` before "
+    "opening the diff of one file, and read files by line range instead of whole or twice.\n"
+)
+
 #: GRPH-1025. The supervisor withholds a PR from a branch that changed a file outside every
 #: declared touchpoint (GRPH-949), and nothing ever told a child to declare. A planner files
 #: the source path; the acceptance then asks for a test, a migration or a regenerated README,
@@ -338,7 +348,8 @@ INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET + BLOCK_REVIEW +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + OUTPUT_BUDGET + DECLARE + NOT_YET
+    + BLOCK_REVIEW +
     "Call claim_review with wait_seconds=0. If there is nothing to review, call "
     "claim_cluster with wait_seconds=0 to take the next ready non-colliding cluster. "
     "EXIT when both are empty — exiting on an empty queue is the normal end of your "
@@ -356,7 +367,8 @@ BOUND_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET + BLOCK_REVIEW +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + OUTPUT_BUDGET + DECLARE + NOT_YET
+    + BLOCK_REVIEW +
     "This seat is BOUND to {item}: registering on it claims that item for you. Read the "
     "reply's `assigned`. If `assigned.state` is `claimed`, you HOLD {item} — read it with "
     "get_item_details, build it, COMMIT it, then move it to review with evidence. Then, "
@@ -408,7 +420,7 @@ BOUND_ONLY_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + OUTPUT_BUDGET + DECLARE + NOT_YET +
     "This seat is BOUND to {item} and it is bound-only. Read the reply's `assigned`. If "
     "`assigned.state` is `claimed`, you HOLD {item} — read it with get_item_details, build "
     "it, COMMIT it, then move it to review with evidence. Then EXIT. Do NOT call "
@@ -462,7 +474,8 @@ BATCH_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id on any "
     "registration — you have no parent. Declaring one would make you and your reviewer "
     "count as one call tree, and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET + BLOCK_REVIEW +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + OUTPUT_BUDGET + DECLARE + NOT_YET
+    + BLOCK_REVIEW +
     "This seat is a BATCH of {count} items that share files, to build in this order: "
     "{items}. Each item has its own bound seat, and registering on a seat claims its item "
     "for you. The registration above is for {item}; the `agent_id` in its reply is your "

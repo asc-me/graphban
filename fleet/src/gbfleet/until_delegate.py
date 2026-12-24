@@ -2053,8 +2053,12 @@ def _carries_prior_work(details: dict,
     repository and so is the caller's to supply). Such an item is resumed on THAT branch by
     a seat of its own. As a batch mate it would be built on a new branch cut from the trunk:
     reviewed work rebuilt from nothing and a second PR opened for it (GRPH-1031).
+
+    A bounce saying "start over" is still not a mate (GRPH-2904): its own seat cuts the
+    fresh branch and marks it (`worktree.mark_restarted`), which a batch cut does not.
     """
-    if wt_mod.bounce_branch_of(details):
+    if (str(details.get("bounce_reason") or "").strip()
+            and str(details.get("branch") or "").strip()):
         return True
     return bool(prior is not None and prior(details))
 

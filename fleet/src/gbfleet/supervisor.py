@@ -1843,6 +1843,10 @@ def _start(
             # stable. Resuming the item's main branch, or cutting from the wave
             # base, opens a PR into main that the merger will not land.
             resume_base = base
+            # GRPH-2904. A bounce saying "start over" takes neither the recorded branch nor
+            # a salvage of it below; the fresh cut is marked so that its own work is
+            # continued if this child stops short of review.
+            restart = wt_mod.starts_over(row, repo)
             conflict_branch, conflict_base = conflict_backport_resume(repo, row)
             if conflict_branch and not conflict_base:
                 wave.resume_misses.append(
@@ -1853,7 +1857,7 @@ def _start(
                 bounced = conflict_branch
                 resume_base = conflict_base
             else:
-                bounced = wt_mod.bounce_branch_of(row)
+                bounced = wt_mod.bounce_branch_of(row, repo)
                 if not bounced:
                     # GRPH-1390: a committed or salvaged prior attempt is continued, never
                     # rebuilt from the base. GRPH-2735: a `--late` divert whose tip descends
@@ -1962,7 +1966,7 @@ def _start(
                 # Bound seats resume only the salvage that names their item. An unbound
                 # seat still walks the list, skipping branches this wave already took.
                 orphan = None
-                while True:
+                while not restart:
                     candidate = wt_mod.take_resume(resumes, seat.item)
                     if candidate is None:
                         break
@@ -2093,6 +2097,8 @@ def _start(
                         raise _slots_exhausted(wave_name, local_taken, remote_taken)
                     continue
                 break
+            if restart and tree.branch not in wave.resumed:
+                wt_mod.mark_restarted(repo, tree.branch, row)
             def remember(child: Child) -> None:
                 started.append(child)
                 wave.spawned.append(child)
