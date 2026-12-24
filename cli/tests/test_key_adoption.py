@@ -107,6 +107,35 @@ def test_a_failed_first_call_keeps_the_old_key_and_reports(home, monkeypatch):
     assert config.stored_supervisor_key("core") == NEW
 
 
+def test_an_unwritable_key_file_mints_nothing(home, monkeypatch):
+    """GRPH-2812: the old key outlives the swap, so a swap that can never be saved would
+    otherwise mint another successor on every command."""
+    box = _box(monkeypatch)
+
+    def refuse(path, blob):
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(config, "_write", refuse)
+    with pytest.raises(OSError):
+        setup_mod.adopt_stored_keys(URL)
+    assert "/api/api-keys/adopt" not in box.paths()
+
+
+def test_a_new_key_that_cannot_be_saved_keeps_the_old_and_waits(home, monkeypatch):
+    box = _box(monkeypatch)
+
+    def refuse(project, old, new):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(config, "replace_supervisor_key", refuse)
+    lines = setup_mod.adopt_stored_keys(URL, now=100_000.0)
+    assert config.stored_supervisor_key("core") == OLD
+    assert any("disk full" in line and "old key stays in use" in line for line in lines)
+    box.calls.clear()
+    assert setup_mod.adopt_stored_keys(URL, now=100_000.0 + 60) == []
+    assert box.calls == []
+
+
 def test_an_owned_key_is_settled_without_a_swap(home, monkeypatch):
     box = _box(monkeypatch, adopt=(200, {"state": "owned", "id": "k1"}))
     assert setup_mod.adopt_stored_keys(URL) == []
