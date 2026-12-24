@@ -324,6 +324,7 @@
 "tests/test_infra_identity.py": 4.22,
 "tests/test_ingest_attribution.py": 3.12,
 "tests/test_install_layout.py": 1.01,
+"tests/test_installation_sync.py": 5.53,
 "tests/test_installations_record.py": 1.06,
 "tests/test_instance_update.py": 15.1,
 "tests/test_intent_baseline.py": 3.53,

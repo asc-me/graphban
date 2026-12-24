@@ -273,3 +273,46 @@ def test_watch_tick_calls_propose_on_push():
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
     assert "_propose_on_push" in calls
     assert calls.index("_publish_in_review") < calls.index("_propose_on_push")
+
+
+def _conflicting_trunk(tree, tmp_path: Path) -> str:
+    """The trunk gains a `feature.py` of its own, so the pushed branch conflicts with it."""
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", "-b", "main", str(tmp_path / "origin.git"),
+                    str(other)], check=True)
+    _git(other, "config", "user.email", "t@example.test")
+    _git(other, "config", "user.name", "t")
+    (other / "feature.py").write_text("print('the trunk')\n", encoding="utf-8")
+    _git(other, "add", "-A")
+    _git(other, "commit", "-qm", "the trunk adds it too")
+    _git(other, "push", "-q", "origin", "main")
+    _git(tree.path, "fetch", "-q", "origin")
+    _git(tree.path, "remote", "set-head", "origin", "main")
+    return _git(other, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("resolved", [True, False])
+def test_a_resumed_childs_push_is_not_judged_by_the_last_attempts_conflict(
+        pushed, monkeypatch, tmp_path, resolved):
+    """GRPH-2839. The branch is on the remote when the next child starts, so this ran at
+    once with the last reap's conflict, and the send-back took the live child's claim.
+
+    Resolved: the PR opens. Not resolved yet: no PR, and the child keeps its claim.
+    Sabotage: drop `_behind_before_push_propose` from `_propose_on_push` and both fail.
+    """
+    child, _bare, _head, tree = pushed
+    _conflicting_trunk(tree, tmp_path)
+    opened = _propose_ok(monkeypatch)
+    sent: list = []
+    monkeypatch.setattr(sup, "_observe", lambda *a, **kw: sent.append(kw.get("kind")))
+    wave = Wave()
+    sup._note_staleness(wave, tree)
+    assert child.branch in wave.behind_conflict
+    if resolved:
+        _git(tree.path, "merge", "-q", "-X", "ours", "origin/main")
+        _git(tree.path, "push", "-q", "origin", tree.branch)
+
+    sup._propose_on_push(wave, [child], _server())
+
+    assert bool(opened) is resolved, wave.proposed.get(child.branch)
+    assert "behind_conflict" not in sent

@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+from . import block as block_mod
 from . import drain_outcome as outcome_mod
 from . import observe
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
@@ -746,6 +747,54 @@ def _review_rows(planner: Graphban) -> list[dict]:
     if not isinstance(rows, list):
         raise ToolFailed("search_items", "error", "review listing carried no results list")
     return [r for r in rows if isinstance(r, dict) and r.get("id")]
+
+
+def _return_unfinished_blocks(planner: Graphban, rows: list[dict], repo: Path,
+                              waits: list[str], agent_id: str = "") -> list[dict]:
+    """`rows` without the blocks that are not finished, which go back to `next` (GRPH-2839).
+
+    The supervisor holds a block its own child moved to review too early. A row whose child
+    is gone, or that another host built, reaches the drain with no such check, and the next
+    step here opens its PR. A branch that cannot be read is left in: nothing says it is
+    unfinished, and the review path already names an unreadable branch. A bounce, not the
+    supervisor's `block_held`: the server takes that only for an item this wave seated, and
+    this row may be another host's. It is a delivery bounce, not a verdict. One the server
+    refused is added to `waits`: the row is still in review and nobody is staffed for it.
+    """
+    kept = []
+    for row in rows:
+        item, branch = str(row.get("id") or ""), str(row.get("branch") or "").strip()
+        why = ""
+        if not branch:
+            kept.append(row)
+            continue
+        try:
+            block = block_mod.block_of(row)
+            if block is not None:
+                ref = wt_mod.branch_ref(repo, branch)
+                if block_mod.done_pieces(repo, item, block, ref) is not None:
+                    why = block_mod.unfinished_reason(repo, item, block, ref)
+        except block_mod.BlockUnreadable as exc:
+            why = f"{item}'s block record cannot be read ({exc})"
+        except wt_mod.GitError as exc:
+            observe.emit("block_unread", item=item, branch=branch,
+                         detail=f"{item}: its block's finished pieces were not read: {exc}")
+        if not why:
+            kept.append(row)
+            continue
+        args = {"id": item, "reason": why, "failure_class": "delivery"}
+        if agent_id:
+            args["agent_id"] = agent_id
+        try:
+            planner.call("bounce", **args)
+        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            observe.emit("block_hold_refused", item=item, branch=branch,
+                         detail=f"{item}: {why}; sending it back was refused: {exc}")
+            if why not in waits:
+                waits.append(why)
+            continue
+        observe.emit("block_held", item=item, branch=branch, detail=why)
+    return kept
 
 
 def _staff_every_row(planner: Graphban) -> bool:

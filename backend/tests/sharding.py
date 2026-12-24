@@ -214,6 +214,16 @@ the median of the three.
 - `tests/test_sessions.py`: 8.120/6.627/2.986s, scaled 3.299/4.982/2.282, median 3.30.
 - `tests/test_shard_refresh_item.py`: 4.199/4.198/1.953s, scaled 1.706/3.156/1.493, median 1.71.
 - `tests/test_watcher_opt_in_default.py`: 4.225/3.075/1.562s, scaled 1.716/2.312/1.194, median 1.72.
+
+On 2026-12-24 `tests/test_installation_sync.py` (GRPH-2846) was the one file on main
+with no entry (GRPH-2907). Main's count was 3 then, not over 25: that file plus two
+measured files sitting on the median 2.9. Three serial Postgres passes beside the same
+34 reference files (committed sum 63.18), `tests/test_get_prd.py` collected first, 322
+passed each pass: 6.182/8.526/7.554s. The references ran at 1.2209x, 1.5385x and
+1.3667x, so each pass divided by that pass's ratio is 5.064/5.542/5.527, median 5.53.
+The entry makes the table 720 long, so its median moves from 2.9 to 2.91 and the count
+is 2: `tests/test_tls_ca.py` and `tests/test_watcher_opt_in_on_approval.py`, both
+measured in the 2026-12-11 refresh.
 """
 from __future__ import annotations
 
