@@ -469,6 +469,8 @@ def refresh(repo: Path, call, mode: str, stack_post=None, project: str = "", sca
         if repair and result.get("reason") == repair:
             rec["repair"] = repair
         rec.update(outcome="ok", map="ok", nodes=progress.get("total", 0))
+        if result.get("planned", {}).get("symbols") is not None:
+            rec["symbols"] = result["planned"]["symbols"]  # a full run only: it read every file
         if result.get("planned", {}).get("too_large"):
             rec["too_large"] = len(result["planned"]["too_large"])
         if stack_post is not None:
@@ -577,9 +579,20 @@ def status_lines(repo: Path, kind: str = "") -> list[str]:
             lines.append(f"behind by {n} commits")
     else:
         lines.append("no run has completed; the map is not known to be current")
+    lines.append(_symbols_line(records))
     lines.extend(_stack_line(records))
     lines.extend(_scans_line(records))
     return [*lines, *head]
+
+
+def _symbols_line(records: list[dict]) -> str:
+    """Which languages the map holds symbols for, as the last full run posted them. An hourly
+    run reads only what changed, so it has no total to give (GRPH-2923)."""
+    for rec in reversed(records):
+        if rec.get("symbols") is not None:
+            return (f"{codemap.symbol_line(rec['symbols'])} "
+                    f"(full run at {str(rec.get('sha', ''))[:12]})")
+    return "symbols by language: not counted yet; the next nightly full run counts them"
 
 
 def _stack_line(records: list[dict]) -> list[str]:

@@ -18,6 +18,7 @@ from . import drain_outcome as outcome_mod
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
+from . import warm as warm_mod
 from . import watchdog as watchdog_mod
 from . import watcher as watcher_mod
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
@@ -1407,6 +1408,35 @@ def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
     return True
 
 
+def _unpushed_tip_past(repo: Path | None, branch: str, head: str) -> str:
+    """The branch tip when it descends strictly past `head`, else "" (GRPH-2777, GRPH-2920).
+
+    That tip is work the remote does not carry yet: a rework the builder committed and
+    handed back unpushed, or the supervisor's merge of the base before it proposes. A CI
+    verdict on `head` is the older head's, never the tip's.
+    """
+    head = (head or "").strip()
+    if repo is None or not branch or not head:
+        return ""
+    tip = _tip(repo, branch)
+    if not tip or _same_tip(tip, head) or not wt_mod.is_ancestor(repo, head, tip):
+        return ""
+    return tip
+
+
+def _wait_on_unpushed_tip(item: str, tip: str, red_head: str, job: str,
+                          logged: set) -> None:
+    """Log once per tip that a red on an older head is not charged to the tip (GRPH-2920)."""
+    key = ("review_waits_on_ci", item, tip)
+    if key in logged:
+        return
+    logged.add(key)
+    observe.emit("review_waits_on_ci", item=item, commit=tip, detail=(
+        f"{item}: branch tip {tip[:12]} is ahead of {red_head[:12]}, the head CI failed at "
+        f"({job or 'unknown check'}); that red is the old head's and is not charged to "
+        "this item — no reopen and no reviewer until the tip is pushed and CI answers it"))
+
+
 def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
                  logged: set, *, repo: Path | None = None, branch: str = "",
                  planner: Graphban | None = None,
@@ -1447,7 +1477,14 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
         head = watcher_mod.review_head(row, tip=tip)
     if ledger == "red":
         m = _LEDGER_JOBS.search(detail)
-        return "red", head, (m.group(1).strip() if m else "") or job or "suite_green"
+        jobs = (m.group(1).strip() if m else "") or job or "suite_green"
+        # GRPH-2920. The red is on the head GitHub names; a tip past it is a rework the
+        # remote does not carry yet. Reopening now charges the old head's red to it.
+        past = _unpushed_tip_past(repo, branch, github_head)
+        if past:
+            _wait_on_unpushed_tip(item, past, github_head, jobs, logged)
+            return "pending", past, jobs
+        return "red", head, jobs
     if (ledger == "green" and github_head and tip
             and not _same_tip(tip, github_head)
             and wt_mod.is_ancestor(repo, github_head, tip)):
@@ -1690,6 +1727,13 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
             # reviewable; the same red head N times is a named hold, never a bounce.
             _take_external_red(row, item, head, job, logged, planner, agent_id,
                                ready, waiting, blocked)
+            continue
+        if state == "red" and (past := _unpushed_tip_past(repo, branch, head)):
+            # GRPH-2920. GitHub's red is on the remote head; the item reached review on a
+            # newer local tip nobody has pushed yet. Wait for that tip by name: only a red
+            # on the head under review sends the item back.
+            _wait_on_unpushed_tip(item, past, head, job, logged)
+            waiting.append(row)
             continue
         if state == "red":
             key = ("review_ci_red", item, head)
@@ -2135,11 +2179,18 @@ def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = 
 REVIEW_CI_RED = "gbfleet.review_ci_red"
 
 
-def ci_red_reopen_note(head: str, job: str, tests: str = "") -> str:
-    """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471)."""
+def ci_red_reopen_note(head: str, job: str, tests: str = "", *, standing: str = "") -> str:
+    """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471).
+
+    `standing` is the item's bounce reason when this note is a hold and not a bounce
+    (GRPH-2920). The note then names it (`warm.hold_mark`), before the test names so a cut
+    note keeps it: the next spawn reads from that whether the hold or the bounce came last.
+    """
     lead = (f"{REVIEW_CI_RED}: CI red at {head[:12]} — failing check: {job}. "
             "gbfleet held review until the branch is green; fix on the branch, then move "
             "back to review.")
+    if standing:
+        lead = f"{lead} {warm_mod.hold_mark(standing)}"
     if tests:
         return f"{lead}\nFailing tests:\n{tests}"
     return lead
@@ -2173,7 +2224,8 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
             details = None
         reason = details.get("bounce_reason") if isinstance(details, dict) else ""
     if str(reason or "").startswith(CI_RED_BOUNCE):
-        return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch)
+        return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch,
+                             standing=str(reason))
     tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
     args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {ci_red_blocker(head, job, tests)}",
                   "failure_class": "delivery"}
@@ -2190,14 +2242,18 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
 
 
 def _block_ci_red(planner: Graphban, item: str, head: str, job: str, agent_id: str,
-                  *, repo: Path | None = None, branch: str = "") -> bool:
+                  *, repo: Path | None = None, branch: str = "",
+                  standing: str = "") -> bool:
     """Reopen a review row to `next` when its CI is red. False when the write was refused.
 
     GRPH-1471: a free-text `blocked` blocker is not claimable — the builder must get the item
     back with the failing tests named, not a sentence that nothing hands out.
+
+    `standing` is the bounce reason the item carried when this hold was decided
+    (GRPH-2920); the note names it so the next spawn is told the hold, not that bounce.
     """
     tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    note = ci_red_reopen_note(head, job, tests)
+    note = ci_red_reopen_note(head, job, tests, standing=standing)
     args: dict = {
         "id": item,
         "status": "next",

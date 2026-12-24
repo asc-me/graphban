@@ -11,6 +11,9 @@ import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
+from gbfleet import ts_symbols
 from gbfleet.supervisor import Wave, _record_build_outcome, _record_changed_symbols
 from gbfleet.touchpoints import diff_symbols
 from gbfleet.worktree import Disposition, Reaped, Worktree
@@ -81,6 +84,51 @@ def test_a_deleted_python_file_records_the_file(git_repo: Path):
     _git(git_repo, "commit", "-qm", "remove")
     tree = Worktree(path=git_repo, branch="gb/item", repo=git_repo, base=base)
     assert diff_symbols(tree) == ["pkg/a.py"]
+
+
+def test_an_import_removed_beside_a_function_edit_records_the_file(git_repo: Path):
+    """Git reports the removed first line at new-side line 0. It was dropped, and the file
+    read as `foo` alone."""
+    before = "import os\n" + _FOO_BAR
+    after = _FOO_BAR.replace("return 1", "return 9")
+    assert diff_symbols(_branch_with(git_repo, "pkg/a.py", before, after)) == ["pkg/a.py"]
+
+
+_TSX = """import { b } from "./b"
+
+export function Foo() {
+  return <p>Don't {b}</p>
+}
+
+function Bar() {
+  return 2
+}
+
+export const useBaz = () => {
+  return 3
+}
+"""
+
+
+@pytest.mark.parametrize(("old", "new", "want"), [
+    ("Don't", "Do", ["web/a.tsx::Foo"]),
+    ("return 2", "return 9", ["web/a.tsx::Bar"]),
+    ("return 3", "return 9", ["web/a.tsx::useBaz"]),
+    ('"./b"', '"./c"', ["web/a.tsx"]),
+    ('import { b } from "./b"\n', "", ["web/a.tsx"]),
+    ("  return 3\n}", "  return 3", ["web/a.tsx"]),  # no longer parses
+])
+def test_a_tsx_change_is_named_by_its_declaration(git_repo: Path, old, new, want):
+    """GRPH-2923. An import line is outside every declaration, so it is the whole file."""
+    tree = _branch_with(git_repo, "web/a.tsx", _TSX, _TSX.replace(old, new))
+    assert diff_symbols(tree) == want
+
+
+def test_gban_ships_the_same_scanner():
+    """The code map places names with gban's copy; this measures changes with the fleet's."""
+    ours = Path(ts_symbols.__file__).read_text(encoding="utf-8")
+    gban = Path(__file__).resolve().parents[2] / "cli/src/gban/ts_symbols.py"
+    assert gban.read_text(encoding="utf-8") == ours
 
 
 def test_a_readme_only_diff_names_no_symbol(git_repo: Path):

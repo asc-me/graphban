@@ -451,6 +451,50 @@ def test_a_connector_this_box_does_not_know_makes_no_call(db, console, linked):
     assert "jira" in out.detail and console.token_calls() == []
 
 
+def test_a_pulled_jira_row_is_read_only_and_unsupported_and_asks_for_no_token(db, console, linked):
+    """GRPH-2849 acceptance: the console validates a publish, so a connector this box does not
+    know came from a newer console. The pull keeps it, shows it read-only, and mints nothing."""
+    console.put("ins_j", connector="jira", shelf="tracker")
+    view = _pull(db, console)
+
+    row = next(r for r in view["shelves"]["tracker"] if r["id"] == "ins_j")
+    assert row["connector"] == "jira" and row["supported"] is False
+    assert row["read_only"] is True and row["unsupported_label"] == svc.UNSUPPORTED_LABEL
+    assert _token(db, console, "ins_j").reason == "unsupported_connector"
+    assert console.token_calls() == []
+
+
+def _stored(db, ins_id: str) -> dict:
+    inst = db.get(Installation, ins_id)
+    return {c.name: getattr(inst, c.name) for c in Installation.__table__.columns}
+
+
+def test_an_upgrade_that_learns_the_connector_shows_the_cached_row_as_normal(
+        db, console, linked, monkeypatch):
+    """GRPH-2850 acceptance: unsupported is worked out when the row is shown and is never
+    stored. Once the known list names the connector, the same cached row reads as a normal
+    installation — no re-link, no refresh, and not one stored column changes."""
+    console.put("ins_j", connector="jira", shelf="tracker")
+    _pull(db, console)
+    before = _stored(db, "ins_j")
+    row = next(r for r in sync.catalog_view(db)["shelves"]["tracker"] if r["id"] == "ins_j")
+    assert row["supported"] is False and row["read_only"] is True
+    requests_before = len(console.requests)
+
+    # The upgrade: this version now knows jira. Nothing is pulled and nothing is linked again.
+    monkeypatch.setattr(svc, "KNOWN_CONNECTORS", (*svc.KNOWN_CONNECTORS, "jira"))
+    db.expire_all()
+    row = next(r for r in sync.catalog_view(db)["shelves"]["tracker"] if r["id"] == "ins_j")
+
+    assert row["connector"] == "jira" and row["supported"] is True
+    assert row["read_only"] is False and row["unsupported_label"] is None
+    assert _stored(db, "ins_j") == before
+    assert len(console.requests) == requests_before
+    # The token function reads the same list, so the row is no longer refused before a call.
+    out = _token(db, console, "ins_j")
+    assert out.reason != "unsupported_connector" and len(console.token_calls()) == 1
+
+
 @pytest.mark.parametrize("code,detail", [(409, "org_secret_missing"),
                                          (404, "unknown_installation")])
 def test_a_lost_org_secret_stops_further_pulls_and_says_so(db, console, linked, code, detail):
