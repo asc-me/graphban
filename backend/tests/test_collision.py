@@ -145,6 +145,12 @@ def test_review_occupies_the_glob_after_its_reservation_drops(db, monkeypatch):
     review_item = _item(db, "In Review", touchpoints=["backend/app/spanner.py"])
     sibling = _item(db, "Sibling", touchpoints=["backend/app/spanner.py"])
     items_svc.update_item(db, review_item.id, status="review")
+    # A live reviewer: since GRPH-2818 a review member nobody reviews holds none of its files.
+    from app.models import Item
+    row = db.get(Item, review_item.id)
+    row.review_claimed_by = "CORE-A886R"
+    row.review_claimed_at = items_svc.utcnow()
+    db.commit()
 
     agent = Agent(id="CORE-A886", project_id="core", number=1886, label="886",
                   active_role="worker")

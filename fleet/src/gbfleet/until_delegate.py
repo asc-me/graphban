@@ -1191,14 +1191,23 @@ def _overlapping(free: list[dict]) -> str:
     Soft is the default: git reports a real conflict at merge time, and a conflict there
     bounces the item naming the files, so the drain spawns rather than idling. Said, so the
     log shows two waves sharing a file on purpose rather than a lock that failed to hold.
+
+    GRPH-2818: an overlap the server marks `review` is a review member nobody is reviewing
+    (waiting on CI, say). It holds nothing, so it is said the same way, as "in review with
+    no live reviewer" rather than as a lease.
     """
     shared = [c for c in free if c.get("soft_overlap")]
-    holders = sorted({str(o.get("by")) for c in shared for o in c["soft_overlap"]
-                      if isinstance(o, dict)})
-    pairs = [f"{o.get('reserved')} vs {o.get('area')}" for c in shared
-             for o in c["soft_overlap"] if isinstance(o, dict)][:3]
-    return (f"{len(shared)} cluster(s) overlap soft leases held by "
-            f"{', '.join(holders) or 'another agent'} ({', '.join(pairs)}). Spawning anyway: "
+    rows = [o for c in shared for o in c["soft_overlap"] if isinstance(o, dict)]
+    leases = sorted({str(o.get("by")) for o in rows if not o.get("review")})
+    reviews = sorted({str(o.get("by")) for o in rows if o.get("review")})
+    pairs = [f"{o.get('reserved')} vs {o.get('area')}" for o in rows][:3]
+    whom = []
+    if leases:
+        whom.append(f"soft leases held by {', '.join(leases)}")
+    if reviews:
+        whom.append(f"items in review with no live reviewer ({', '.join(reviews)})")
+    whom_said = " and ".join(whom) or "soft leases held by another agent"
+    return (f"{len(shared)} cluster(s) overlap {whom_said} ({', '.join(pairs)}). Spawning anyway: "
             "git reports a real conflict at merge, and a conflict bounces the item")
 
 
