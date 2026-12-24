@@ -957,7 +957,9 @@ jobs:
           GRAPHBAN_GATE_KEY: ${{ secrets.GRAPHBAN_GATE_KEY }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/shard_weight_refresh.py --base "$BASE_SHA" --head "$HEAD_SHA"
+        # GRPH-2908: the PR base above can predate main's tip, so the script fetches main
+        # itself and judges main's count there. The base only names the PR's new files.
+        run: python3 scripts/shard_weight_refresh.py --base "$BASE_SHA" --head "$HEAD_SHA" --main-remote origin --main-branch main
       # BEFORE the attestation and unconditionally, which is the whole point (GRPH-555).
       # A failing run writes no receipt — but it must still move the head, or the last
       # PASSING attestation goes on opening the gate for code that has since broken. That is

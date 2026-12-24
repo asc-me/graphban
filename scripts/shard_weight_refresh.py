@@ -15,8 +15,14 @@ Called from a step in the `ci` gate job, after the checkout (`fetch-depth: 0`).
 An empty `--base` means this tree is main (a push, not a pull request): there
 are no "new" files, and the count is the tree's own.
 
+GRPH-2908. For a pull request, `--base` is the base recorded on the PR event,
+which can predate main's current tip. It names the PR's own new files only.
+Main's count comes from main's tip, fetched here from `--main-remote` /
+`--main-branch`. If that tip cannot be read, main is not judged and nothing is
+filed: a stale base once refiled a refresh that had already merged.
+
     GRAPHBAN_URL=... GRAPHBAN_GATE_KEY=... python3 scripts/shard_weight_refresh.py \
-        --base "$BASE_SHA" --head "$HEAD_SHA"
+        --base "$BASE_SHA" --head "$HEAD_SHA" --main-remote origin --main-branch main
 """
 from __future__ import annotations
 
@@ -34,6 +40,15 @@ import urllib.request
 #: title plus the `shard-weight` tag, then stores the canonical row.
 TITLE = "Refresh backend shard weights"
 TAGS = ["bug", "maintenance", "shard-weight"]
+
+
+#: Where the fetched main tip is kept. A private ref, deleted before each fetch,
+#: so a failed fetch cannot leave an older tip to be read as current.
+MAIN_TIP_REF = "refs/shard-weight/main-tip"
+
+#: The summary line when main's tip could not be read.
+MAIN_NOT_JUDGED = ("Main was not judged: could not read the current tip of main "
+                   "({why}). No refresh item was looked up or filed.")
 
 
 class Unreadable(Exception):
@@ -92,11 +107,49 @@ def _weights_at(sha: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def judge(base: str, head: str, sharding):
+def fetch_main_tip(remote: str, branch: str) -> tuple[str | None, str | None]:
+    """`(sha, None)` for main's current tip, or `(None, why)` if it cannot be read.
+
+    Fetched into `MAIN_TIP_REF`, which is deleted first: a remote-tracking ref
+    from the checkout could be older than main and must not stand in for it.
+    """
+    remote = (remote or "").strip()
+    branch = (branch or "").strip()
+    if not remote or not branch:
+        return None, "no main remote or branch was given"
+    _git(["update-ref", "-d", MAIN_TIP_REF])
+    got = _git(["fetch", "--no-tags", "--quiet", remote,
+                f"+refs/heads/{branch}:{MAIN_TIP_REF}"])
+    if got.returncode != 0:
+        detail = (got.stderr or "").strip().splitlines()
+        tail = f": {detail[-1]}" if detail else ""
+        return None, f"git fetch {remote} {branch} failed{tail}"
+    sha = _git(["rev-parse", "--verify", "--quiet", f"{MAIN_TIP_REF}^{{commit}}"])
+    if sha.returncode != 0 or not sha.stdout.strip():
+        return None, f"{remote}/{branch} did not resolve to a commit"
+    return sha.stdout.strip(), None
+
+
+def _main_count(main: str, sharding) -> dict:
+    """Main's count and limit verdict, from the tree at `main` alone."""
+    files = _files_at(main)
+    weights = _weights_at(main)
+    v = sharding.pr_weight_verdict(files, files, weights, weights)
+    return {"main_unweighted_count": v["main_unweighted_count"],
+            "main_over_limit": v["main_over_limit"]}
+
+
+def judge(base: str, head: str, sharding, *, main: str | None = None,
+          main_error: str | None = None):
     """The verdict for this run. Raises `Unreadable` rather than guessing.
 
     An unreadable base must not be treated as "every file is new", and must not
     file off a count taken from the wrong tree.
+
+    For a pull request (`base` set), new files are named against `base` and
+    main's count is taken from `main`, the current tip of main. With no `main`
+    the verdict carries `main_judged: False` and is never over the limit, so
+    nothing is filed off the PR's possibly stale base (GRPH-2908).
     """
     head = (head or "").strip() or "HEAD"
     base = (base or "").strip()
@@ -112,8 +165,27 @@ def judge(base: str, head: str, sharding):
     if not _commit_exists(base):
         raise Unreadable(
             "could not read the base tree, so this run did not judge shard weights")
-    return sharding.pr_weight_verdict(
+    verdict = sharding.pr_weight_verdict(
         _files_at(base), head_files, _weights_at(base), head_weights)
+    main = (main or "").strip()
+    why = main_error
+    if main and not _commit_exists(main):
+        why = f"main tip {main} is not a readable commit"
+        main = ""
+    if not main:
+        verdict.update(main_judged=False, main_over_limit=False,
+                       main_unweighted_count=None,
+                       main_error=why or "main's tip was not read")
+        return verdict
+    try:
+        verdict.update(_main_count(main, sharding))
+    except Unreadable:
+        verdict.update(main_judged=False, main_over_limit=False,
+                       main_unweighted_count=None,
+                       main_error=f"could not read the tree at main tip {main}")
+        return verdict
+    verdict["main_judged"] = True
+    return verdict
 
 
 def outcome(verdict, *, ledger: bool, found, filed, error) -> tuple[str | None, str | None]:
@@ -211,12 +283,30 @@ def _main(argv: list[str] | None) -> int:
                     help="pull request base sha; empty means this tree is main")
     ap.add_argument("--head", default="",
                     help="head sha; defaults to HEAD")
+    ap.add_argument("--main-remote", default="origin",
+                    help="remote to fetch main's current tip from (pull requests only)")
+    ap.add_argument("--main-branch", default="main",
+                    help="branch whose tip is main (pull requests only)")
     args = ap.parse_args(argv)
     sharding = load_sharding()
+    main_sha = main_error = None
+    if (args.base or "").strip():
+        main_sha, main_error = fetch_main_tip(args.main_remote, args.main_branch)
     try:
-        verdict = judge(args.base, args.head, sharding)
+        verdict = judge(args.base, args.head, sharding,
+                        main=main_sha, main_error=main_error)
     except Unreadable as exc:
         print(f"::warning title=Shard weights not judged::{exc}")
+        return 0
+    if verdict.get("main_judged") is False:
+        # Main's count is unknown. Neither file nor look up: an answer off the
+        # PR's base is the stale count this guards against (GRPH-2908).
+        why = verdict.get("main_error") or "unknown"
+        print(f"::warning title=Main shard weights not judged::{why}")
+        text = sharding.weight_summary(verdict)
+        note = MAIN_NOT_JUDGED.format(why=why)
+        text = f"{text}\n{note}".strip() if text else note
+        publish(text, verdict.get("new_unweighted") or [])
         return 0
 
     url = os.environ.get("GRAPHBAN_URL", "").strip()

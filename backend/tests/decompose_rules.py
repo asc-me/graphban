@@ -57,8 +57,9 @@ RULE_NAMES = {
 }
 _SLUGS = {slug: number for number, slug in RULE_NAMES.items()}
 
+# "A user API key is refused" names a credential, not an API (GRPH-2886).
 _NAMES_API = re.compile(
-    r"\bAPI\b|`(?:GET|POST|PUT|PATCH|DELETE)\s+/[^`\n]+`",
+    r"\bAPI\b(?![\s-]+keys?\b)|`(?:GET|POST|PUT|PATCH|DELETE)\s+/[^`\n]+`",
     re.IGNORECASE,
 )
 _NAMES_STORED_FIELD = re.compile(

@@ -1192,21 +1192,68 @@ def test_a_held_item_past_the_s_cap_is_refused_as_held_and_not_parked(client, ke
     assert dsvc._s_cap_waits(db, stored) == []
 
 
-def test_a_released_s_attempt_counts_toward_the_s_cap(client, key, db):
-    """The cap is on finished S delegations that were not signed off, whatever ended them:
-    a lost lease keeps the tier (`tier_for`) and still spent an S attempt."""
+def test_lost_leases_stale_bases_and_delivery_bounces_spend_no_s_attempt(client, key, db):
+    """GRPH-2902. The cap counts S attempts that failed on the work. A lost lease, a
+    stale-base block, and a bounce stored as `delivery` (a base conflict, a false-positive
+    scan) each finished unsigned, and none of them is refused with `s_attempt_cap`.
+
+    Sabotage: drop the `_work_failure` filter from `_unsigned_s_attempts`. The second
+    S delegation below is refused with `s_attempt_cap=2` and this fails.
+    """
     planner = _agent(client, key, "planner")
-    item = _item(client, key, "s released twice")
-    for n in (1, 2):
-        _ok(_delegate(client, key, item, planner, tier="s"))
-        child = _child(client, key, planner, label=f"child-rel-{n}", instance=f"rel-{n}",
-                       model="fable", tier="s")
-        assert items_svc.claim_item(db, item, child) is not None
-        _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
-    assert _details(client, key, item)["brief"]["tier"] == {"value": "s", "basis": "previous"}
+    item = _item(client, key, "s not on the work")
+    # A lost lease.
+    _ok(_delegate(client, key, item, planner, tier="s"))
+    child = _child(client, key, planner, label="child-rel", instance="rel",
+                   model="fable", tier="s")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
+    # A reviewer bounce for a conflict with the base, classed as delivery.
+    _finish_s(client, key, db, planner, item, n=1,
+              bounce_reason="conflict with origin/main in docs/mcp.md",
+              failure_class="delivery")
+    # Two such attempts: the next S delegation is not refused.
+    _ok(_delegate(client, key, item, planner, tier="s"))
+    child = _child(client, key, planner, label="child-stale-s", instance="stale-s",
+                   model="fable", tier="s")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "update_item", {
+        "id": item, "agent_id": child, "status": "blocked",
+        "blocker": "needs a person/supervisor to re-cut this item's branch from current main",
+    }))
+    stored = _stored(db, item)
+    stored.status, stored.blocker = "next", ""
+    stored.claimed_by, stored.assignee = None, ""
+    db.commit()
+    _finish_s(client, key, db, planner, item, n=2,
+              bounce_reason="bandit B105 false positive", failure_class="delivery")
+    outcomes = sorted((r.outcome, r.failure_class) for r in _rows(db)
+                      if r.item_id == _stored(db, item).id and r.outcome)
+    assert outcomes == [("bounced", "delivery"), ("bounced", "delivery"),
+                        ("released", None), (dsvc.STALE_BASE_OUTCOME, None)]
+    assert dsvc._unsigned_s_attempts(db, _stored(db, item)) == []
+    _ok(_delegate(client, key, item, planner, tier="s"))
+    stored = _stored(db, item)
+    assert stored.status != "blocked" and dsvc._s_cap_waits(db, stored) == []
+
+
+def test_two_work_bounces_still_reach_the_s_cap_after_a_delivery_bounce(client, key, db):
+    """GRPH-2902. A delivery bounce between them changes nothing for the two work
+    bounces: the third call is refused and the wait lists only the work attempts."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "s work twice")
+    _finish_s(client, key, db, planner, item, n=1, bounce_reason="first S miss",
+              failure_class="work")
+    _finish_s(client, key, db, planner, item, n=2, bounce_reason="base conflict only",
+              failure_class="delivery")
+    _finish_s(client, key, db, planner, item, n=3, bounce_reason="second S miss",
+              failure_class="work")
     err = _err(_delegate(client, key, item, planner, tier="s"))
-    assert "S attempt cap of 2" in err["message"]
-    assert err["message"].count("s / fable / released") == 2
+    assert "s_attempt_cap=2" in err["message"]
+    assert "base conflict only" not in err["message"]
+    wait = items_svc.get_item(db, _stored(db, item).blocker)
+    assert "wait:decision" in (wait.tags or [])
+    assert "second S miss" in wait.description and "base conflict only" not in wait.description
 
 
 def test_a_needs_tier_s_bounce_sends_the_next_attempt_to_s(client, key, db):

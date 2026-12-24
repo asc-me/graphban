@@ -243,3 +243,143 @@ def test_an_unreadable_base_does_not_judge_or_file(capsys):
     out = capsys.readouterr().out
     assert "could not read the base tree" in out
     assert "nothing to report" not in out
+
+
+# GRPH-2908: main's count comes from main's current tip, not the PR event's base.
+
+def _g(cwd, *args):
+    import subprocess
+    out = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    return out.stdout.strip()
+
+
+def _commit_tree(repo, files, weights, msg):
+    """Replace `backend/tests` with `files` (names) and the table `weights`."""
+    import json
+    import shutil
+    tests = repo / "backend" / "tests"
+    if tests.exists():
+        shutil.rmtree(tests)
+    tests.mkdir(parents=True)
+    for name in files:
+        (tests / name).write_text("def test_x():\n    pass\n")
+    (tests / "shard_weights.json").write_text(json.dumps(weights))
+    _g(repo, "add", "-A")
+    _g(repo, "commit", "-q", "-m", msg)
+    return _g(repo, "rev-parse", "HEAD")
+
+
+def _repos(tmp_path):
+    """An origin whose main moved past a PR's base, and a clone holding the PR.
+
+    `stale` has 30 unweighted files (over the limit of 25). `tip` weighs all 30.
+    The PR head is cut from `stale` and adds one unweighted file. The clone's
+    `origin/main` is left at `stale`, as a checkout made before the refresh.
+    """
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _g(origin, "init", "-q", "-b", "main")
+    _g(origin, "config", "user.email", "t@example.invalid")
+    _g(origin, "config", "user.name", "t")
+    old = [f"test_old_{i}.py" for i in range(30)]
+    measured = {f"tests/test_w_{i}.py": float(i + 1) for i in range(10)}
+    base_files = [*old, *(p.split("/")[1] for p in measured)]
+    stale = _commit_tree(origin, base_files, measured, "stale")
+    clone = tmp_path / "clone"
+    _g(tmp_path, "clone", "-q", str(origin), str(clone))
+    _g(clone, "config", "user.email", "t@example.invalid")
+    _g(clone, "config", "user.name", "t")
+    _g(clone, "checkout", "-q", "-b", "pr", stale)
+    head = _commit_tree(clone, [*base_files, "test_added_by_pr.py"], measured, "pr")
+    refreshed = {**measured, **{f"tests/{n}": float(100 + i) for i, n in enumerate(old)}}
+    tip = _commit_tree(origin, base_files, refreshed, "refresh")
+    return origin, clone, stale, head, tip
+
+
+def _run(mod, monkeypatch, cwd, argv, *, ledger=True):
+    calls = []
+
+    def fake(url, key, name, arguments, **_kw):
+        calls.append(name)
+        if name == "create_item":
+            return {"id": "GRPH-77", "created": True}
+        return {"results": [], "has_more": False}
+
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(mod, "call_tool", fake)
+    if ledger:
+        monkeypatch.setenv("GRAPHBAN_URL", "http://ledger.invalid")
+        monkeypatch.setenv("GRAPHBAN_GATE_KEY", "k")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    assert mod.main(argv) == 0
+    return calls
+
+
+def test_a_stale_pr_base_over_the_limit_does_not_file_when_main_moved(
+        tmp_path, monkeypatch, capsys):
+    """The case GRPH-2907 came from: base over, main's tip under.
+
+    Sabotage: in `judge`, keep the base's `main_over_limit` (skip `_main_count`)
+    and `create_item` is called here.
+    """
+    mod = _script()
+    _origin, clone, stale, head, tip = _repos(tmp_path)
+    monkeypatch.chdir(clone)
+    # The PR base alone would file: that is the bug's precondition.
+    assert mod.judge(stale, head, mod.load_sharding(), main=stale)["main_over_limit"]
+    calls = _run(mod, monkeypatch, clone, ["--base", stale, "--head", head])
+    assert "create_item" not in calls
+    out = capsys.readouterr().out
+    # The PR's own new file is still named against the PR base.
+    assert "tests/test_added_by_pr.py" in out
+    assert "test_old_" not in out
+    verdict = mod.judge(stale, head, mod.load_sharding(), main=tip)
+    assert verdict["main_judged"] is True
+    assert verdict["main_over_limit"] is False
+    assert verdict["new_unweighted"] == ["tests/test_added_by_pr.py"]
+
+
+def test_a_main_tip_over_the_limit_still_files_the_one_item(tmp_path, monkeypatch, capsys):
+    mod = _script()
+    origin, clone, stale, head, _tip = _repos(tmp_path)
+    # Main goes back over the limit after the refresh.
+    _commit_tree(origin, [f"test_new_{i}.py" for i in range(26)], {}, "regress")
+    calls = _run(mod, monkeypatch, clone, ["--base", stale, "--head", head])
+    assert calls == ["create_item"]
+    out = capsys.readouterr().out
+    assert "Refresh item: GRPH-77" in out
+    assert "tests/test_added_by_pr.py" in out
+
+
+def test_an_unreadable_main_tip_files_nothing_and_says_so(tmp_path, monkeypatch, capsys):
+    """Even with the PR base over the limit and a stale `origin/main` present."""
+    mod = _script()
+    _origin, clone, stale, head, _tip = _repos(tmp_path)
+    assert _g(clone, "rev-parse", "origin/main") == stale
+    calls = _run(mod, monkeypatch, clone,
+                 ["--base", stale, "--head", head, "--main-remote", "no-such-remote"])
+    assert calls == []
+    out = capsys.readouterr().out
+    assert "Main was not judged" in out
+    assert "No refresh item was looked up or filed" in out
+    assert "tests/test_added_by_pr.py" in out
+
+
+def test_a_failed_fetch_does_not_read_an_earlier_tip(tmp_path, monkeypatch):
+    """A tip fetched by an earlier run is deleted before the next fetch."""
+    mod = _script()
+    _origin, clone, _stale, _head, tip = _repos(tmp_path)
+    monkeypatch.chdir(clone)
+    assert mod.fetch_main_tip("origin", "main") == (tip, None)
+    sha, why = mod.fetch_main_tip("origin", "no-such-branch")
+    assert sha is None and "no-such-branch" in why
+
+
+def test_a_push_to_main_counts_its_own_tree_without_fetching(tmp_path, monkeypatch):
+    mod = _script()
+    _origin, clone, stale, _head, _tip = _repos(tmp_path)
+    monkeypatch.setattr(mod, "fetch_main_tip",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("fetched")))
+    calls = _run(mod, monkeypatch, clone, ["--base", "", "--head", stale])
+    assert calls == ["create_item"]

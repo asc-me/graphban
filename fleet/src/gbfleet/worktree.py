@@ -17,6 +17,7 @@ the tool this PRD refused, running slower.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -2662,16 +2663,56 @@ def resume(repo: Path, path: Path, orphan: Orphan) -> Worktree:
     return Worktree(path=path, branch=orphan.branch, repo=repo, base=sha)
 
 
-def bounce_branch_of(row: dict | None) -> str:
+def _restart_key(branch: str) -> str:
+    return f"branch.{branch}.gbfleetstartover"
+
+
+def _reason_digest(row: dict) -> str:
+    reason = str(row.get("bounce_reason") or "").strip()
+    return hashlib.sha256(reason.encode("utf-8")).hexdigest()[:16]
+
+
+def starts_over(row: dict | None, repo: Path | str | None = None) -> bool:
+    """Does this item's bounce ask for a fresh branch, and has it not had one yet?
+
+    A bounce reason saying "start over" is the explicit choice to drop the recorded
+    branch. The ledger never clears `bounce_reason` (GRPH-378), so the words are still
+    there once the fresh branch has been cut and built on. `mark_restarted` records on
+    that branch which reason it answered; with `repo`, a recorded branch that already
+    answered this reason is continued like any other. The mark is in this clone's git
+    config, so another host that picks the item up cuts once more; no commit is deleted.
+    """
+    if not row or "start over" not in str(row.get("bounce_reason") or "").lower():
+        return False
+    branch = str(row.get("branch") or "").strip()
+    if repo is None or not branch:
+        return True
+    marked = _git(repo, "config", "--get", _restart_key(branch), check=False).strip()
+    return marked != _reason_digest(row)
+
+
+def mark_restarted(repo: Path | str, branch: str, row: dict) -> None:
+    """Record that `branch` is the fresh cut `row`'s "start over" bounce asked for.
+
+    Deleting the branch deletes the mark with it. Best effort: without the mark the next
+    delegation cuts fresh again.
+    """
+    _git(repo, "config", _restart_key(branch), _reason_digest(row), check=False)
+
+
+def bounce_branch_of(row: dict | None, repo: Path | str | None = None) -> str:
     """The recorded branch of a bounced item, or "".
 
     A bounce of a pushed PR is not a salvage: `bounce_reason` is what `was_bounced`
     reads, and `branch` is the head the next spawn must resume. Either missing is
-    not a bounce-resume — cutting from the base is then the first-spawn path.
+    not a bounce-resume — cutting from the base is then the first-spawn path. So is a
+    bounce that says "start over" (`starts_over`, GRPH-2904).
     """
     if not row:
         return ""
     if not str(row.get("bounce_reason") or "").strip():
+        return ""
+    if starts_over(row, repo):
         return ""
     return str(row.get("branch") or "").strip()
 
@@ -2835,7 +2876,7 @@ def prior_resume(repo: Path | str, row: dict | None, base: str, item: str = "") 
     """
     if not row or str(row.get("status") or "") in ("done", "review"):
         return PriorResume("")
-    if "start over" in str(row.get("bounce_reason") or "").lower():
+    if starts_over(row, repo):
         return PriorResume("")
     branch = str(row.get("branch") or "").strip()
     if not branch or not base:
@@ -2983,9 +3024,10 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
     `next`, and `create` would cut a sibling from main — which is how reviewed work
     was rebuilt and regressed. Never force, never auto-suffix, never rebase.
 
-    Merge conflicts stay in the tree. The history is this item's own work; the child
-    is told so and resolves them. Aborting to a fresh cut from `base` is the defect
-    this exists to close.
+    A merge that would conflict is not left half done: the worktree stays at the bounced
+    head and `behind_conflicts` names the files, which the child's brief repeats. The
+    history is this item's own work, so the child merges and resolves. Falling back to a
+    fresh cut from `base` is the defect this exists to close.
     """
     repo = Path(repo)
     path = Path(path)
@@ -3040,8 +3082,18 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
             subprocess.run(["git", "merge", "--abort"], cwd=str(path),
                            capture_output=True, text=True)
             raise ResumeFailed(f"regeneration failed: {reason}")
-        subprocess.run(["git", "merge", "--abort"], cwd=str(path),
-                       capture_output=True, text=True)
+        # GRPH-2904. `conflicts` is None when merge-tree could not be asked (a git older
+        # than 2.38), so the merge itself is what finds the conflict. Read the files before
+        # the abort: the child is told them, the same as when merge-tree named them.
+        clashed = sorted({ln.strip() for ln in _git(
+            path, "diff", "--name-only", "--diff-filter=U", check=False).splitlines()
+            if ln.strip()})
+        aborted = subprocess.run(["git", "merge", "--abort"], cwd=str(path),
+                                 capture_output=True, text=True)
+        if clashed and aborted.returncode == 0:
+            return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
+                            behind_ref=merge_from, behind_conflicts=clashed,
+                            resumed_head=head)
         raise ResumeFailed(
             f"{branch}: merge of {merge_from} failed ({proc.stderr.strip() or proc.returncode})"
         )
