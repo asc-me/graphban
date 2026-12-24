@@ -5727,7 +5727,11 @@ class Merger:
     #: The last thing said about the lease, so a refused host logs a change, not every tick.
     lease_said: str = ""
     #: Item ids already discovered as candidates, so we do not re-scan them every tick.
+    #: An id leaves it when a done listing no longer carries the item (GRPH-2833).
     _seen: set[str] = field(default_factory=set, repr=False)
+    #: GRPH-2833. item id -> its PR selector, and the last "merge skipped" line said.
+    _prs: dict[str, str] = field(default_factory=dict, repr=False)
+    _skip_said: dict[str, str] = field(default_factory=dict, repr=False)
     #: JSON of item id → merge receipt. A fresh process loads it so a merge already
     #: verified is not said again (GRPH-1645). None keeps the first-sighting report
     #: the in-process tests already pin.
@@ -5800,6 +5804,7 @@ class Merger:
         # GRPH-2599. The call. A measured list without `gh` does not open a PR and
         # does not take a signed-off item out of `done`. None is not that list.
         if not propose_mod.opens_prs(getattr(wave, "capabilities", None)):
+            self._skip_watched("this host has no gh")
             self._notice_missing_gh(wave)
             return False
         self._notice_missing_gh(wave)
@@ -5816,12 +5821,17 @@ class Merger:
                 # unread rule must not read as an absent one — so nothing is asked.
                 release = self._release()
                 if release is None:
+                    self._skip_watched("the release ref could not be read")
                     break
             # GRPH-2398: asked before EVERY merge, not once a tick — that is the renewal, and
             # a host whose lease lapsed mid-tick stops at the next PR instead of racing the
             # host that took over. Refused or unread: nothing merges and nothing is stamped,
             # so the item is still due the moment this host holds the lease.
             if not self._hold_merge_lease():
+                # The expiry moves at every renewal. Left in, the line would repeat.
+                self._skip_watched(
+                    re.sub(r" \(lease until [^)]*\)", "", self.lease_said)
+                    or "this host does not hold the merger lease")
                 break
             self.asked_at[item_id] = stamp
             got = self._attempt(wave, item_id, release)
@@ -6054,6 +6064,10 @@ class Merger:
         if rows is None:
             return
         listed = {str(r.get("id") or ""): r for r in rows if isinstance(r, dict)}
+        # GRPH-2833. An item that left `done` (bounced, blocked, reopened) is a new
+        # candidate when it is signed off again. Kept in `_seen`, this process would
+        # never ask about its PR again, and nothing would say so.
+        self._seen.intersection_update(listed)
         # A scoped listing does not return a watched item whose scope left the
         # merge set. `_drop_outside_merge_set` needs that row: unread is not a
         # withdrawal, so without the read a turned-off opt-in would keep landing.
@@ -6137,6 +6151,7 @@ class Merger:
             if not propose_mod.pr_selector(row):
                 continue
             self._seen.add(item_id)
+            self._prs[item_id] = propose_mod.pr_selector(row)
             self.watching.setdefault(item_id, str(row.get("branch") or ""))
         self._drop_outside_merge_set(listed)
 
@@ -6196,6 +6211,7 @@ class Merger:
                 return None
             except ToolFailed as exc:
                 if unscoped or not (scoped and _scope_arg_refused(exc)):
+                    observe.emit("merge_unread", detail=f"done items unread: {exc}")
                     return None
                 unscoped = True
                 continue
@@ -6232,6 +6248,7 @@ class Merger:
             if (str(row.get("prd_id") or "") in prds
                     or str(row.get("line_id") or "") in lines):
                 continue
+            self._skip_line(item_id, "its PRD or line left this drain's merge set")
             self.watching.pop(item_id, None)
             self.holds.discard(item_id)
             self._seen.discard(item_id)
@@ -6354,6 +6371,7 @@ class Merger:
             return None
         except (ToolFailed, ServerUnreachable) as exc:
             observe.emit("merge_unread", item=item_id, detail=str(exc))
+            self._skip_line(item_id, f"the item could not be read: {exc}")
             return None
         status = str(item.get("status") or "")
         if status != "done":
@@ -6849,7 +6867,28 @@ class Merger:
     def _said_key(got: "propose_mod.Merged") -> str:
         return f"{got.ok}|{got.pending}|{got.skipped}|{got.reason}|{got.release}"
 
+    def _skip_line(self, item_id: str, reason: str, selector: str = "") -> None:
+        """One log line naming the item, the PR and why it is unmerged (GRPH-2833).
+
+        Said again only when the reason changes."""
+        selector = selector or self._prs.get(item_id, "")
+        line = (f"merge skipped {item_id} {propose_mod._pr_ref(None, selector)}: "
+                f"{' '.join(reason.split())}")
+        if self._skip_said.get(item_id) == line:
+            return
+        self._skip_said[item_id] = line
+        observe.emit("merge_skipped", item=item_id, detail=line)
+
+    def _skip_watched(self, reason: str) -> None:
+        """The pass is stopping short: every PR still watched is named (GRPH-2833)."""
+        for item_id in list(self.watching):
+            self._skip_line(item_id, reason)
+
     def _say(self, item_id: str, got: "propose_mod.Merged") -> None:
+        # A recorded or already-MERGED PR is not one left unmerged.
+        if not (got.ok or got.uncovered or got.checked == ("merge-receipt",)):
+            self._skip_line(item_id, got.reason or "no reason given",
+                            got.url or got.selector)
         key = self._said_key(got)
         if self.said.get(item_id) == key:
             return
@@ -6859,6 +6898,7 @@ class Merger:
                      checked=list(got.checked), release=got.release, detail=got.reason)
 
     def _disable(self, why: str) -> None:
+        self._skip_watched(f"merging disabled: {why}")
         self.disabled_because = why
         observe.emit("merge_disabled", detail=why)
 
