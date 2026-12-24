@@ -160,14 +160,17 @@ class WatcherOptInRefused(PermissionError):
     pass
 
 
-# `Prd.watcher_opt_in_source` (GRPH-2406): who set the opt-in last.
+# `Prd.watcher_opt_in_source` (GRPH-2406, GRPH-2726): who set the opt-in last.
 WATCHER_SOURCE_PERSON = "person"
 WATCHER_SOURCE_PROJECT = "project_setting"
+WATCHER_SOURCE_ORG = "org_setting"
 
 
-def apply_watcher_opt_in_on_approval(db: Session, prd: Prd) -> bool:
+def apply_watcher_opt_in_on_approval(db: Session, prd: Prd) -> str | None:
     """At the moment a PRD reaches `approved`, opt it in to the standing watcher when its
-    project's `watcher_opt_in_on_approval` is on (GRPH-2406). Returns True when it changed.
+    project's resolved setting is on (GRPH-2406, GRPH-2726). Returns the source it recorded
+    (`project_setting` for the project's own override, `org_setting` when the project inherits
+    the org default) or None when nothing changed.
 
     Never touches a PRD whose opt-in a person set by hand — their opt-out survives a
     rebaseline's re-approval — and never turns on `watcher_merge`. Called only from the
@@ -176,13 +179,17 @@ def apply_watcher_opt_in_on_approval(db: Session, prd: Prd) -> bool:
     from app.models import Project
 
     if prd.watcher_opt_in_source == WATCHER_SOURCE_PERSON or prd.watcher_opt_in:
-        return False
+        return None
     project = db.get(Project, prd.project_id)
-    if project is None or not project.watcher_opt_in_on_approval:
-        return False
+    if project is None:
+        return None
+    on, where = project.watcher_opt_in_view()
+    if not on:
+        return None
+    source = WATCHER_SOURCE_PROJECT if where == "project" else WATCHER_SOURCE_ORG
     prd.watcher_opt_in = True
-    prd.watcher_opt_in_source = WATCHER_SOURCE_PROJECT
-    return True
+    prd.watcher_opt_in_source = source
+    return source
 
 
 def watcher_opt_in_refusal(db: Session, prd: Prd, user_id: str) -> str | None:
@@ -205,8 +212,9 @@ def set_watcher_opt_in(db: Session, prd: Prd, *, user_id: str, opt_in: bool,
 
     A person's act: the caller is a user id, never an agent key. Only the PRD's owner (the
     creating user) or an owner/admin of the PRD's project may set it; any other person is
-    refused. The one project-wide input is `Project.watcher_opt_in_on_approval` (GRPH-2406),
-    which opts a PRD in only as it is approved; a choice made here is recorded as the person's
+    refused. The one project-wide input is the project's resolved opt-in-on-approval
+    (GRPH-2406, GRPH-2726: its own override, else the org default), which opts a PRD in only
+    as it is approved; a choice made here is recorded as the person's
     and that setting never overrides it."""
     refusal = watcher_opt_in_refusal(db, prd, user_id)
     if refusal is not None:
@@ -4276,7 +4284,7 @@ def sync_status(db: Session, prd: Prd) -> Prd:
             target = "review"
     if target != prd.status:
         prd.status = target
-        opted_in = target == "approved" and apply_watcher_opt_in_on_approval(db, prd)
+        opted_in = apply_watcher_opt_in_on_approval(db, prd) if target == "approved" else None
         db.commit()
         db.refresh(prd)
         # Approval is the moment the spec was agreed, so the baseline freezes HERE
@@ -4285,10 +4293,10 @@ def sync_status(db: Session, prd: Prd) -> Prd:
             freeze_baseline(db, prd)
             if opted_in:
                 events_svc.record(
-                    db, actor_type="system", actor_label="project_setting", surface="system",
+                    db, actor_type="system", actor_label=opted_in, surface="system",
                     action="watcher_opt_in", target_type="prd", target_id=prd.id,
                     project_id=prd.project_id,
-                    meta={"opt_in": True, "source": WATCHER_SOURCE_PROJECT})
+                    meta={"opt_in": True, "source": opted_in})
             # Publishing is already on or it isn't. A failed push leaves this approval.
             from app.services import sync_storage
             sync_storage.publish_if_on(db)
@@ -4832,6 +4840,10 @@ _PROSE_SECTIONS = {
     # and decompose routes its clauses onto them (GRPH-1688); read as work it was a gap
     # no item could close, and a section `close_prd` demanded a disposition for.
     "acceptance", "acceptancecriteria", "donecriteria",
+    # What the work needs from elsewhere, not work to build (GRPH-2793). GBC-P28 was
+    # refused by `add_to_drain` with "sections with no task: Dependencies", a gap no
+    # item could close. "Dependencies and risks" is framing through the "and" rule below.
+    "dependencies", "dependson",
 }
 # A heading that joins two or more of these keys with "and" or "&" is framing even
 # when the concatenated key is not listed. "Goals and non-goals" keys to
@@ -4887,6 +4899,25 @@ def _joined_framing_keys(title: str) -> list[str] | None:
     return keys
 
 
+def _is_pending_decisions_heading(title: str) -> bool:
+    """A decisions heading that says the decisions are proposed or await the grill.
+
+    "Decisions (proposed, to be settled in the grill)" is the pre-grill twin of
+    `## Decisions from grilling`, which is framing; GBC-P29 was kept off its drain because
+    this one read as a gap (GRPH-2793). `_section_key` drops parentheticals, so that
+    heading keys to plain `decisions` — which must stay buildable, since a section called
+    "Decisions" may be design decisions that need building. So this reads a key that KEEPS
+    the parenthetical, and only a heading that starts with "decisions" qualifies.
+    """
+    cleaned = _SECTION_NUMBER.sub("", title or "")
+    key = re.sub(r"[^a-z0-9]+", "", cleaned.lower())
+    if not key.startswith("decisions"):
+        return False
+    return (key.startswith("decisionsproposed")
+            or "tobesettled" in key or "pendinggrill" in key
+            or "pendingthegrill" in key)
+
+
 #: An explicit declaration a PRD author can put anywhere inside a section's body. It BEATS
 #: the name-based guess in both directions, which is the whole point — see
 #: `classify_section`.
@@ -4932,6 +4963,8 @@ def classify_section(title: str, body: str = "") -> tuple[bool, str]:
         return True, "marked <!-- buildable -->"
     if _section_key(title) in _PROSE_SECTIONS:
         return False, "a conventional framing heading"
+    if _is_pending_decisions_heading(title):
+        return False, "decisions proposed for the grill, not yet settled"
     joined = _joined_framing_keys(title)
     if joined:
         return False, "framing headings joined by and or &: " + ", ".join(joined)

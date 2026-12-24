@@ -289,6 +289,19 @@ def _forget_held_waiting():
 
 
 @pytest.fixture(autouse=True)
+def _forget_measured_cache():
+    # GRPH-2792: `measured` and `probe_suggestions` are held in-process per project, keyed
+    # on a watermark of the project's attempts. Every test restores the same template, so
+    # two tests can share a watermark — drop the memo so one test never reads another's
+    # matrix. Rollups and priors are not in the watermark; a restored database must not
+    # keep the previous test's cells for the ceiling.
+    from app.services import delegation
+
+    delegation.forget_measured_cache()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_ci_deployment(monkeypatch):
     # GRPH-1633: on a deployment with CI (a non-zero `pr_cooldown_seconds`), an item whose work
     # is on a branch needs a linked PR, and the PR `suite_green`, before `done`. Most tests sign

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -21,6 +22,7 @@ from sqlalchemy.orm import Session
 from app.models import (
     Event, Item, Prd, Project, Request, RequestComment, SyncManifest, SyncOutbox, User,
 )
+from app import tagging
 from app.services.project_sync_outbox import version_in_range, wire_version
 from app.services import items as items_svc
 from app.services import prds as prds_svc
@@ -86,22 +88,25 @@ def _project_id(db: Session, type: str, row) -> str:
     return row.project_id or ""
 
 
-def _assigned_version(db: Session, project_id: str, type: str, entity_id: str,
-                      body_hash: str) -> int:
+def _assigned_version(bulk: "_Bulk", type: str, entity_id: str, body_hash: str) -> int:
     """A version in ``0..2^53-1`` that climbs when the body changes.
 
     The hash of the body stays in ``hash`` and is the no-op skip. The version
     is not that hash: a 63-bit hash is above the console's safe integer, and
     an unordered hash would let a newer edit sort below the stored one.
+
+    The confirmed and the pending row come from ``bulk``, which read them for the whole
+    build (GRPH-2797). A ``db.get`` each was two statements per entity, and a miss is
+    never answered from the identity map.
     """
-    if not project_id:
+    if not bulk.project_id:
         return wire_version(0, 1)
-    manifest = db.get(SyncManifest, (project_id, type, entity_id))
+    manifest = bulk.manifests.get((type, entity_id))
     if (manifest is not None and manifest.hash == body_hash
             and version_in_range(manifest.version)):
         return int(manifest.version)
     confirmed = int(manifest.version) if manifest is not None else 0
-    pending = db.get(SyncOutbox, (project_id, type, entity_id))
+    pending = bulk.pending.get((type, entity_id))
     captures = int(pending.version) if pending is not None and pending.version else 1
     return wire_version(confirmed, captures)
 
@@ -121,7 +126,29 @@ def entity(db: Session, type: str, id: str) -> dict | None:
     row = _load(db, type, id)
     if row is None:
         return None
-    return _record(db, type, row)
+    return _records(db, _project_id(db, type, row), [(type, row)])[0]
+
+
+def entities(db: Session, project_id: str,
+             refs: list[tuple[str, str]]) -> dict[tuple[str, str], dict]:
+    """``{(type, id): record}`` for many entities of one project (GRPH-2797).
+
+    The record is the one ``entity`` builds. The reads are not: rows, links, status
+    history, actors, holders and versions are each fetched once for the whole list, so
+    the statement count does not grow with ``len(refs)``. A PRD's body is still built
+    per PRD. A ref that names nothing in this project has no key in the answer, which
+    is ``entity``'s None. A type outside the contract raises, as it does there.
+    """
+    for type, _id in refs:
+        if type not in BODY_ALLOW:
+            raise ValueError(
+                f"unknown sync entity type {type!r}; the contract types are "
+                f"{', '.join(ENTITY_TYPES)}"
+            )
+    rows = _load_many(db, project_id, refs)
+    found = [ref for ref in dict.fromkeys(refs) if ref in rows]
+    records = _records(db, project_id, [(ref[0], rows[ref]) for ref in found])
+    return dict(zip(found, records))
 
 
 def backfill(db: Session, project_id: str) -> list[dict] | None:
@@ -133,18 +160,25 @@ def backfill(db: Session, project_id: str) -> list[dict] | None:
     """
     if db.get(Project, project_id) is None:
         return None
-    records: list[dict] = []
     items = _items(db, project_id)
-    for item in items:
-        records.append(_record(db, "item", item))
-    for prd in _prds(db, project_id):
-        records.append(_record(db, "prd", prd))
-    for comment in _comments(db, project_id):
-        records.append(_record(db, "comment", comment))
-    for item in items:
-        if _is_wait(item):
-            records.append(_record(db, "wait", item))
-    return records
+    pairs: list[tuple[str, object]] = [("item", item) for item in items]
+    pairs += [("prd", prd) for prd in _prds(db, project_id)]
+    pairs += [("comment", comment) for comment in _comments(db, project_id)]
+    pairs += [("wait", item) for item in items if _is_wait(item)]
+    return _records(db, project_id, pairs, whole=True)
+
+
+def _records(db: Session, project_id: str, pairs: list[tuple[str, object]], *,
+             whole: bool = False) -> list[dict]:
+    """One record per ``(type, row)``, in order. Every payload build ends here, so every
+    one reads through ``_Bulk``. ``whole`` says ``pairs`` is the entire project."""
+    items = list({row.id: row for type, row in pairs if type in ("item", "wait")}.values())
+    prds = [row for type, row in pairs if type == "prd"]
+    comments = [row for type, row in pairs if type == "comment"]
+    bulk = _Bulk(db, project_id, items, prds, comments, whole=whole,
+                 versions=[(type, _public_id(type, row)) for type, row in pairs])
+    with bulk.rendering(db):
+        return [_record(db, type, row, bulk) for type, row in pairs]
 
 
 def backfill_bytes(db: Session, project_id: str) -> bytes | None:
@@ -172,15 +206,17 @@ def entity_hashes(db: Session, project_id: str) -> list[tuple[str, str, str]] | 
     comments = _comments(db, project_id)
     bulk = _Bulk(db, project_id, items, prds, comments)
     out: list[tuple[str, str, str]] = []
-    for item in items:
-        out.append(("item", item.key, content_hash(_body(db, "item", item, bulk))))
-    for prd in prds:
-        out.append(("prd", prd.key, content_hash(_body(db, "prd", prd))))
-    for comment in comments:
-        out.append(("comment", comment.id, content_hash(_body(db, "comment", comment, bulk))))
-    for item in items:
-        if _is_wait(item):
-            out.append(("wait", item.key, content_hash(_body(db, "wait", item))))
+    with bulk.rendering(db):
+        for item in items:
+            out.append(("item", item.key, content_hash(_body(db, "item", item, bulk))))
+        for prd in prds:
+            out.append(("prd", prd.key, content_hash(_body(db, "prd", prd))))
+        for comment in comments:
+            out.append(("comment", comment.id,
+                        content_hash(_body(db, "comment", comment, bulk))))
+        for item in items:
+            if _is_wait(item):
+                out.append(("wait", item.key, content_hash(_body(db, "wait", item))))
     return out
 
 
@@ -193,15 +229,25 @@ def _chunks(values) -> list[list]:
 
 
 class _Bulk:
-    """What one project's item and comment bodies read, fetched ahead in a fixed number of
+    """What one build's item and comment bodies read, fetched ahead in a fixed number of
     statements. Every lookup a body does goes to a dict here instead of a query. Loading a
     row also puts it in the session's identity map, so the model's own ``key``-style
-    lookups (``prd_key``, ``line_key``, ``project``) find it without a statement."""
+    lookups (``prd_key``, ``line_key``, ``project``) find it without a statement — while
+    ``rendering`` is open and this object holds the rows (the map keeps them weakly).
+
+    ``whole`` says ``items`` is the entire project: status history is then one read of the
+    project's item events. A part of the project (one entity, one flush batch) reads only
+    the events of its own items, so a batch does not load the project's whole ledger.
+    ``versions`` names the ``(type, id)`` records that need a version: their confirmed and
+    pending rows are read here too. None reads neither (``entity_hashes`` has no version).
+    """
 
     def __init__(self, db: Session, project_id: str, items: list[Item], prds: list[Prd],
-                 comments: list[RequestComment]) -> None:
+                 comments: list[RequestComment], *, whole: bool = True,
+                 versions: list[tuple[str, str]] | None = None) -> None:
         from app.models import Agent, ApiKey, Line, Link
 
+        self.project_id = project_id
         self.links: dict[str, list] = {}
         endpoints: set[str] = set()
         ids = [item.id for item in items]
@@ -229,16 +275,46 @@ class _Bulk:
         # Item before request, as ``render_ref`` tries them; an unknown id stands for itself.
 
         self.events: dict[str, list] = {}
-        for row in db.scalars(select(Event).where(
-                Event.target_type == "item", Event.project_id == project_id,
-        ).order_by(Event.id)).all():
-            self.events.setdefault(row.target_id, []).append(row)
+        history = select(Event).where(
+            Event.target_type == "item", Event.project_id == project_id)
+        if whole:
+            scopes = [history]
+        else:
+            # An event names its item by stored id or by key, as ``_status_history`` reads.
+            targets = {item.id for item in items} | {item.key for item in items}
+            scopes = [history.where(Event.target_id.in_(chunk)) for chunk in _chunks(targets)]
+        for scope in scopes:
+            for row in db.scalars(scope.order_by(Event.id)).all():
+                self.events.setdefault(row.target_id, []).append(row)
 
-        # The identity map answers ``prd_key`` and ``line_key`` from here on.
+        # The identity map answers ``prd_key`` and ``line_key`` while these are held. The
+        # PRD read takes EVERY row holding these ids, whatever its project: a stored PRD id
+        # can be shared by two projects, and ``rendering`` registers the set as complete.
+        self._held: list = [db.get(Project, project_id)] if project_id else []
         for chunk in _chunks({i.line_id for i in items if i.line_id}):
-            db.scalars(select(Line).where(Line.id.in_(chunk))).all()
-        for chunk in _chunks({i.prd_id for i in items if i.prd_id} - {p.id for p in prds}):
-            db.scalars(select(Prd).where(Prd.id.in_(chunk))).all()
+            self._held += db.scalars(select(Line).where(Line.id.in_(chunk))).all()
+        self._prd_ids = {i.prd_id for i in items if i.prd_id}
+        for chunk in _chunks(self._prd_ids):
+            self._held += db.scalars(select(Prd).where(Prd.id.in_(chunk))).all()
+
+        self.manifests: dict[tuple[str, str], SyncManifest] = {}
+        self.pending: dict[tuple[str, str], SyncOutbox] = {}
+        if versions is not None and project_id:
+            for model, into in ((SyncManifest, self.manifests), (SyncOutbox, self.pending)):
+                stored = select(model).where(model.project_id == project_id)
+                if whole:
+                    scopes = [stored]
+                else:
+                    by_type: dict[str, set[str]] = {}
+                    for type, entity_id in versions:
+                        by_type.setdefault(type, set()).add(entity_id)
+                    scopes = [
+                        stored.where(model.entity_type == type, model.entity_id.in_(chunk))
+                        for type, ids in sorted(by_type.items()) for chunk in _chunks(ids)
+                    ]
+                for scope in scopes:
+                    for row in db.scalars(scope).all():
+                        into[(row.entity_type, row.entity_id)] = row
 
         self.holders_on = holders_allowed(db, project_id)
         self.people: dict[str, User] = {}
@@ -246,7 +322,6 @@ class _Bulk:
         self.api_keys: dict[str, object] = {}
         self.users: dict[str, User] = {}
         self._handles: dict[str, str] = {}
-        self._project_id = project_id
         user_ids = {row.actor_id for rows in self.events.values() for row in rows if row.actor_id}
         user_ids.update(c.author_user_id for c in comments if c.author_user_id)
         if self.holders_on:
@@ -272,8 +347,25 @@ class _Bulk:
         from app.services import handles
 
         if user.id not in self._handles:
-            self._handles[user.id] = handles.project_handle(db, user, self._project_id) or ""
+            self._handles[user.id] = handles.project_handle(db, user, self.project_id) or ""
         return self._handles[user.id]
+
+    @contextmanager
+    def rendering(self, db: Session):
+        """Open while bodies are built. ``LedgerSession.get(Prd, stored_id)`` answers a
+        string id from the identity map only while the session says the map holds every
+        row with that id; outside this it is a statement per item that names a PRD."""
+        complete = db.info.setdefault("gb_complete_ids", {})
+        before = complete.get(Prd)
+        # An outer registration still holds its own rows, so both sets stay complete.
+        complete[Prd] = self._prd_ids if before is None else (set(before) | self._prd_ids)
+        try:
+            yield self
+        finally:
+            if before is None:
+                complete.pop(Prd, None)
+            else:
+                complete[Prd] = before
 
 
 def allow(source: dict, type: str) -> dict:
@@ -290,20 +382,23 @@ def allow(source: dict, type: str) -> dict:
     return {key: source[key] for key in keys}
 
 
-def _record(db: Session, type: str, row) -> dict:
-    body = _body(db, type, row)
+def _record(db: Session, type: str, row, bulk: "_Bulk") -> dict:
+    body = _body(db, type, row, bulk)
     digest = content_hash(body)
     entity_id = _public_id(type, row)
     return {
         "type": type,
         "id": entity_id,
-        "version": _assigned_version(db, _project_id(db, type, row), type, entity_id, digest),
+        "version": _assigned_version(bulk, type, entity_id, digest),
         "hash": digest,
         "body": body,
     }
 
 
 def _body(db: Session, type: str, row, bulk: "_Bulk | None" = None) -> dict:
+    # No build passes ``bulk=None`` (GRPH-2797): ``_records`` and ``entity_hashes`` are the
+    # only callers. The per-row reads below it stay as the reference the bulk test compares
+    # against, and because ``holders`` is also read one item at a time by the digest.
     if type == "item":
         return _item_body(db, row, bulk)
     if type == "prd":
@@ -314,23 +409,24 @@ def _body(db: Session, type: str, row, bulk: "_Bulk | None" = None) -> dict:
 
 
 def _item_body(db: Session, item: Item, bulk: "_Bulk | None" = None) -> dict:
-    # Built from the item read, then cut to the allow-list. Returning
-    # ``item_dict`` itself puts assignee and claimed_by on the wire; the leak
-    # test is the check that this cut happened.
-    rendered = items_svc.item_dict(item)
+    # The item read's values, field by field, then cut to the allow-list. Not
+    # ``item_dict`` itself: it also renders ``found_during`` and ``question_state``, a
+    # statement or two per item for fields this body drops (GRPH-2797), and returning it
+    # whole puts assignee and claimed_by on the wire. The leak test is the check that the
+    # cut happened; the bulk test pins these eight to ``item_dict``'s.
     source = {
-        "title": rendered["title"],
+        "title": item.title,
         "description": item.description or "",
         "acceptance": _acceptance(item),
-        "evidence": list(rendered.get("evidence") or []),
+        "evidence": list(item.evidence or []),
         "blocker": item.blocker or "",
         "links": _links(db, item, bulk),
-        "tags": list(rendered.get("tags") or []),
-        "touchpoints": list(rendered.get("touchpoints") or []),
-        "status": rendered["status"],
-        "kind": rendered.get("kind") or "",
-        "prd_id": rendered.get("prd_id"),
-        "line_id": rendered.get("line_id"),
+        "tags": list(item.tags or []),
+        "touchpoints": list(item.touchpoints or []),
+        "status": item.status,
+        "kind": item.kind or "",
+        "prd_id": item.prd_key,
+        "line_id": item.line_key,
         "status_history": _status_history(db, item, bulk),
     }
     body = allow(source, "item")
@@ -614,6 +710,56 @@ def _load(db: Session, type: str, id: str):
     if type == "comment":
         return db.get(RequestComment, id)
     return None
+
+
+def _load_many(db: Session, project_id: str,
+               refs: list[tuple[str, str]]) -> dict[tuple[str, str], object]:
+    """``_load`` for many refs of one project: ``{(type, id): row}``, misses left out.
+
+    A key in the project's current tag is read by number, one statement per kind and
+    chunk. Anything else (a retired tag, a legacy key, a stored id) goes to ``_load`` one
+    at a time, and counts only when the row is this project's.
+    """
+    project = db.get(Project, project_id)
+    if project is None:
+        return {}
+    out: dict[tuple[str, str], object] = {}
+    slow: list[tuple[str, str]] = []
+    numbered: dict[str, dict[int, list[tuple[str, str]]]] = {"item": {}, "prd": {}}
+    comment_ids: set[str] = set()
+    for ref in dict.fromkeys(refs):
+        type, id = ref
+        if type == "comment":
+            comment_ids.add(id)
+            continue
+        kind = "prd" if type == "prd" else "item"
+        parsed = tagging.parse(id)
+        if parsed and parsed[0] == (project.tag or "").upper() and parsed[1] == kind:
+            numbered[kind].setdefault(parsed[2], []).append(ref)
+        else:
+            slow.append(ref)
+    for kind, model in (("item", Item), ("prd", Prd)):
+        wanted = numbered[kind]
+        found: set[int] = set()
+        for chunk in _chunks(wanted):
+            for row in db.scalars(select(model).where(
+                    model.project_id == project_id, model.number.in_(chunk))).all():
+                found.add(row.number)
+                for ref in wanted[row.number]:
+                    out[ref] = row
+        slow += [ref for number, named in wanted.items() if number not in found
+                 for ref in named]
+    for chunk in _chunks(comment_ids):
+        for row in db.scalars(
+                select(RequestComment)
+                .join(Request, Request.id == RequestComment.request_id)
+                .where(Request.project_id == project_id, RequestComment.id.in_(chunk))).all():
+            out[("comment", row.id)] = row
+    for ref in slow:
+        row = _load(db, *ref)
+        if row is not None and _project_id(db, ref[0], row) == project_id:
+            out[ref] = row
+    return {ref: row for ref, row in out.items() if ref[0] != "wait" or _is_wait(row)}
 
 
 def _public_id(type: str, row) -> str:

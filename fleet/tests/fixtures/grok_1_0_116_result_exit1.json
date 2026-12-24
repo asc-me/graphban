@@ -1,0 +1,42 @@
+{
+  "text": "GRPH-2778 is back in **review** at `06676fd58` on `gb/line-81b7ab9d21fb6412-97`. [prose trimmed for the fixture]",
+  "stopReason": "end_turn",
+  "sessionId": "01a2a415-6568-7bc3-b0ee-133cf2979e8a",
+  "requestId": "a5cfa911-1b1d-437e-8662-d5776ae6061b",
+  "cwd": "/private/tmp/gbfleet-ws/line-97-bounce",
+  "thought": "[trimmed for the fixture]",
+  "usage": {
+    "input_tokens": 113989,
+    "cache_read_input_tokens": 1782912,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 31174,
+    "reasoning_tokens": 27271,
+    "total_tokens": 1928075,
+    "inputTokens": 113989,
+    "outputTokens": 31174,
+    "cacheReadTokens": 1782912,
+    "cacheWriteTokens": 0,
+    "reasoningTokens": 27271
+  },
+  "num_turns": 23,
+  "total_cost_usd": 1.306478,
+  "total_cost_usd_ticks": 13064780000,
+  "modelUsage": {
+    "grok-4.7-build": {
+      "inputTokens": 113989,
+      "outputTokens": 31174,
+      "cacheReadInputTokens": 1782912,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 23,
+      "costUSD": 1.306478
+    }
+  },
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 453595,
+  "duration_api_ms": 453595,
+  "result": "GRPH-2778 is back in **review** at `06676fd58` on `gb/line-81b7ab9d21fb6412-97`. [prose trimmed for the fixture]",
+  "session_id": "01a2a415-6568-7bc3-b0ee-133cf2979e8a",
+  "request_id": "a5cfa911-1b1d-437e-8662-d5776ae6061b"
+}

@@ -89,6 +89,9 @@ class Server:
             if self.pack is None:
                 raise Refused(404, "no pack", "")
             return self.pack
+        if method == "GET" and path == "/api/api-keys":
+            return [{"prefix": key[:10], "unowned": False, "revoked": False}
+                    for key in sorted(self.issued)]
         if path == "/api/api-keys" and method == "POST":
             self.minted.append(body)
             fresh = f"gb_sk_new{len(self.minted)}"

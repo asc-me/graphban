@@ -174,6 +174,12 @@ nearest 1.88s (committed sum 63.18). `tests/test_get_prd.py` was collected
 first, so session setup landed on a reference. 263 passed each pass:
 0.703/0.764/0.756s. The references ran at 0.8503x, 0.8080x and 0.8213x, so
 each pass divided by that pass's ratio is 0.827/0.945/0.920, median 0.92.
+
+On 2026-12-22 `tests/test_item_prd_shared_stored_id.py` was the file that put
+the unweighted count at 26. Three serial Postgres passes beside the same 34
+reference files (committed sum 63.26), 265 passed each pass: 3.532/2.952/2.971s.
+The references ran at 0.7641x, 0.7826x and 0.7694x, so each pass divided by
+that pass's ratio is 4.623/3.772/3.861, median 3.86.
 """
 from __future__ import annotations
 

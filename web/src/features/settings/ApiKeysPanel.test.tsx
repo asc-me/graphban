@@ -23,6 +23,7 @@ import { ApiKeysPanel } from "@/features/settings/ApiKeysPanel";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { settingsPath } from "@/lib/routes";
 import type { ApiKey, Project, Session } from "@/lib/types";
+import { isExpiredKey } from "@/lib/workingKeys";
 
 const key = (over: Partial<ApiKey> = {}): ApiKey => ({
   id: "key_a", name: "a key", prefix: "gb_abc", scopes: ["read", "write"],
@@ -107,6 +108,11 @@ async function keysTab() {
   return user;
 }
 
+/** Reveal every group's expired / revoked rows. */
+async function revealDead(user: ReturnType<typeof userEvent.setup>) {
+  for (const b of await screen.findAllByRole("button", { name: /^Show \d+ expired \/ revoked$/ })) await user.click(b);
+}
+
 /** Open a kind's form on Set up, pick its project where one is needed, name it, mint. */
 async function mint(kind: "Agent key" | "Link key" | "Gate key", name = "github-actions", project = "core") {
   const user = userEvent.setup();
@@ -122,6 +128,7 @@ async function mint(kind: "Agent key" | "Link key" | "Gate key", name = "github-
 }
 
 beforeEach(() => {
+  sessionStorage.clear();
   keyList = [];
   listFails = null;
   sessionList = [];
@@ -196,7 +203,9 @@ describe("tabs", () => {
     expect(await screen.findByRole("heading", { name: "core and All projects" })).toBeInTheDocument();
     expect(screen.getByText("mine-key")).toBeInTheDocument();
     expect(screen.getByText("global-key")).toBeInTheDocument();
-    // A revoked key for this project stays visible. It is not a working key.
+    // A revoked key for this project is one click away. It is not a working key.
+    expect(screen.queryByText("dead-key")).toBeNull();
+    await revealDead(user);
     expect(screen.getByText("dead-key")).toBeInTheDocument();
     expect(screen.queryByText("other-key")).toBeNull();
     expect(badgeDigits()).toBe("2");
@@ -401,7 +410,7 @@ describe("Keys tab", () => {
       key({ id: "e", name: "old", expires_at: "2020-01-01T00:00:00Z" }),
     ];
     view();
-    await keysTab();
+    await revealDead(await keysTab());
     expect(await screen.findByText(/wave-1 · swept by End wave/)).toBeInTheDocument();
     expect(screen.getByText("via gban setup")).toBeInTheDocument();
     expect(screen.getByText("via gban swamp setup")).toBeInTheDocument();
@@ -434,7 +443,7 @@ describe("Keys tab", () => {
   it("greys a revoked row, tags it, and gives it no actions", async () => {
     keyList = [key({ id: "r", name: "dead-key", revoked: true }), key({ id: "l", name: "live-key" })];
     view();
-    await keysTab();
+    await revealDead(await keysTab());
     const dead = (await screen.findByText("dead-key")).closest("div")!.parentElement!;
     expect(dead.className).toMatch(/opacity-50/);
     expect(within(dead).getByText("revoked")).toBeInTheDocument();
@@ -503,12 +512,12 @@ describe("owner grouping (GRPH-2724)", () => {
       owned("revoked-one", { revoked: true }),
     ];
     view();
-    await keysTab();
+    const user = await keysTab();
     const g = await screen.findByRole("region", { name: "laptop" });
     expect(within(g).getByLabelText("laptop live keys")).toHaveTextContent("1");
     const dead = within(g).getByTestId("owner-dead-keys");
-    expect(dead).toHaveTextContent("Revoked / expired (2)");
-    expect(dead).not.toHaveAttribute("open");
+    expect(within(dead).queryByText("expired-one")).toBeNull();
+    await user.click(within(dead).getByRole("button", { name: "Show 2 expired / revoked", expanded: false }));
     expect(within(dead).getByText("expired-one")).toBeInTheDocument();
     expect(within(dead).getByText("revoked-one")).toBeInTheDocument();
     // the live row is NOT inside the collapsed history
@@ -522,7 +531,7 @@ describe("owner grouping (GRPH-2724)", () => {
     const g = await screen.findByRole("region", { name: "You" });
     expect(within(g).getByLabelText("You live keys")).toHaveTextContent("0");
     expect(within(g).getByText("None live")).toBeInTheDocument();
-    expect(within(g).getByTestId("owner-dead-keys")).toHaveTextContent("Revoked / expired (1)");
+    expect(within(within(g).getByTestId("owner-dead-keys")).getByRole("button", { name: "Show 1 expired / revoked" })).toBeInTheDocument();
   });
 
   it("a session group shows its kind, person and last activity", async () => {
@@ -845,7 +854,7 @@ describe("design-audit gaps (GRPH-1313)", () => {
       key({ id: "new", name: "new-live", created_at: "2026-06-01T00:00:00Z" }),
     ];
     view();
-    await keysTab();
+    await revealDead(await keysTab());
     await screen.findByText("new-live");
     const names = ["new-live", "old-live", "revoked-one"].map((n) => screen.getByText(n));
     const order = [...document.querySelectorAll("span")].filter((e) => names.includes(e));
@@ -927,7 +936,7 @@ describe("row layout (GRPH-2696)", () => {
       key({ id: "r", name: "revoked-one", revoked: true, prefix: "gb_sk_rev12345" }),
     ];
     view();
-    await keysTab();
+    await revealDead(await keysTab());
     await screen.findByText("web-agent");
     for (const n of ["web-agent", "setup-agent", "wave-agent", "link-one", "gate-one", "revoked-one"]) {
       const first = rowOf(n).querySelector('[data-line="first"]') as HTMLElement;
@@ -963,5 +972,154 @@ describe("row layout (GRPH-2696)", () => {
       await user.click(minted);
       await user.click(toggle);
     }
+  });
+});
+
+describe("ApiKeysPanel — keys minted before owners (GRPH-2722)", () => {
+  beforeEach(() => {
+    keyList = [];
+    listFails = null;
+    revokeApiKey.mockClear();
+  });
+
+  it("lists a live unowned key under No owner, once, with last used, origin and only Revoke", async () => {
+    keyList = [
+      key({ id: "u", name: "agentledger delegation", unowned: true, origin: "gban_setup",
+            last_used: new Date().toISOString() }),
+      key({ id: "o", name: "owned-agent", owner_kind: "person", owner_id: "usr_1" }),
+    ];
+    view();
+    await keysTab();
+    const section = await screen.findByRole("region", { name: "No owner (minted before sessions)" });
+    const row = within(section).getByTestId("unowned-key");
+    expect(within(row).getByText("agentledger delegation")).toBeInTheDocument();
+    expect(within(row).getByText("via gban setup")).toBeInTheDocument();
+    expect(within(row).queryByText("never used")).toBeNull();
+    expect(within(row).getAllByRole("button").map((b) => b.textContent)).toEqual(["Revoke"]);
+    expect(within(section).queryByText("owned-agent")).toBeNull();
+    // Listed once: not again under an owner group.
+    expect(screen.getAllByText("agentledger delegation")).toHaveLength(1);
+    expect(screen.queryByRole("region", { name: "No owner recorded" })).toBeNull();
+    expect(within(screen.getByRole("region", { name: "You" })).getByText("owned-agent")).toBeInTheDocument();
+  });
+
+  it("marks an unowned key 'adoption failing' with the last error", async () => {
+    keyList = [key({ id: "u", name: "laptop key", unowned: true,
+                     adoption_error: "the new key's first call failed: timed out",
+                     adoption_failed_at: "2026-12-22T10:00:00Z" })];
+    view();
+    await keysTab();
+    const row = await screen.findByTestId("unowned-key");
+    expect(within(row).getByText("adoption failing")).toBeInTheDocument();
+    expect(within(row).getByText(/Last error: the new key's first call failed: timed out/)).toBeInTheDocument();
+  });
+
+  it("revokes an unowned key through the revoke dialog", async () => {
+    keyList = [key({ id: "u", name: "old key", unowned: true })];
+    view();
+    const user = await keysTab();
+    const row = await screen.findByTestId("unowned-key");
+    await user.click(within(row).getByRole("button", { name: "Revoke" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Revoke key" }));
+    await waitFor(() => expect(revokeApiKey).toHaveBeenCalledWith("u"));
+  });
+
+  it("never lists a key whose owner ended under No owner, and says why it was revoked", async () => {
+    keyList = [key({ id: "e", name: "ended-key", unowned: false, owner_kind: "person",
+                     revoked: true, revoked_act: "owner_ending" })];
+    view();
+    await revealDead(await keysTab());
+    await screen.findByText("ended-key");
+    expect(screen.queryByRole("region", { name: "No owner (minted before sessions)" })).toBeNull();
+    expect(screen.getByText("revoked · owner ended")).toBeInTheDocument();
+  });
+});
+
+describe("working keys by default (GRPH-2695)", () => {
+  const rowOf = (n: string) => screen.getByText(n).closest("div")!.parentElement!;
+  const PAST = "2020-08-29T12:00:00Z";
+  const mixed = () => [
+    key({ id: "l", name: "live-key" }),
+    key({ id: "e", name: "expired-key", expires_at: PAST }),
+    key({ id: "r", name: "revoked-key", revoked: true }),
+  ];
+
+  it("lists and counts only the working key; revealing shows the others greyed below it", async () => {
+    keyList = mixed();
+    view();
+    const user = await keysTab();
+    await screen.findByText("live-key");
+    expect(screen.queryByText("expired-key")).toBeNull();
+    expect(screen.queryByText("revoked-key")).toBeNull();
+    expect(screen.getByLabelText("No owner recorded live keys")).toHaveTextContent(/^1$/);
+    expect(badgeDigits()).toBe("1");
+
+    await user.click(screen.getByRole("button", { name: "Show 2 expired / revoked", expanded: false }));
+    expect(rowOf("live-key").className).not.toMatch(/opacity-50/);
+    for (const n of ["expired-key", "revoked-key"]) {
+      expect(rowOf(n).className).toMatch(/opacity-50/);
+      expect(screen.getByText("live-key").compareDocumentPosition(screen.getByText(n)))
+        .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    // Revealing does not change what counts.
+    expect(screen.getByLabelText("No owner recorded live keys")).toHaveTextContent(/^1$/);
+    await user.click(screen.getByRole("button", { name: "Hide 2 expired / revoked", expanded: true }));
+    expect(screen.queryByText("expired-key")).toBeNull();
+  });
+
+  it("reveals one group at a time and remembers the choice for the session", async () => {
+    keyList = [...mixed(), key({ id: "g", name: "old-gate", scopes: ["read", "write", "gate"], expires_at: PAST,
+                                 owner_kind: "org", owner_id: "org_1" })];
+    const first = view();
+    const user = await keysTab();
+    const agent = await screen.findByRole("region", { name: "No owner recorded" });
+    await user.click(within(agent).getByRole("button", { name: /^Show 2/ }));
+    expect(screen.getByText("expired-key")).toBeInTheDocument();
+    expect(screen.queryByText("old-gate")).toBeNull();
+    first.unmount();
+    view();
+    await keysTab();
+    expect(await screen.findByText("expired-key")).toBeInTheDocument();
+    expect(screen.queryByText("old-gate")).toBeNull();
+  });
+
+  it("an expired key is dated, has no amber never-used label, and offers only Revoke", async () => {
+    keyList = [
+      key({ id: "a", name: "exp-agent", origin: "web", expires_at: PAST }),
+      key({ id: "s", name: "exp-setup", origin: "gban_setup", expires_at: PAST }),
+      key({ id: "k", name: "exp-link", scopes: ["sync"], expires_at: PAST }),
+      key({ id: "g", name: "exp-gate", scopes: ["read", "write", "gate"], expires_at: PAST }),
+      key({ id: "l", name: "live-unused" }),
+    ];
+    view();
+    const user = await keysTab();
+    await revealDead(user);
+    for (const n of ["exp-agent", "exp-setup", "exp-link", "exp-gate"]) {
+      const row = rowOf(n);
+      expect(within(row).getByText("Aug 29, 2020")).toBeInTheDocument();
+      expect(within(row).getByText("never used").className).not.toMatch(/amber/);
+      expect(within(row).getAllByRole("button").map((b) => b.textContent)).toEqual(["Minted with", "Revoke"]);
+    }
+    // The warning still marks a forgotten key that works.
+    expect(within(rowOf("live-unused")).getByText("never used").className).toMatch(/amber/);
+    await user.click(within(rowOf("exp-setup")).getByRole("button", { name: "Revoke" }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent(/already expired/);
+    await user.click(within(dialog).getByRole("button", { name: "Revoke key" }));
+    await waitFor(() => expect(revokeApiKey).toHaveBeenCalledWith("s"));
+  });
+
+  it("an expired unowned key is not listed under No owner, whose keys still work", async () => {
+    keyList = [key({ id: "u", name: "old-unowned", unowned: true, expires_at: PAST })];
+    view();
+    await revealDead(await keysTab());
+    expect(screen.queryByRole("region", { name: "No owner (minted before sessions)" })).toBeNull();
+    expect(within(screen.getByRole("region", { name: "No owner recorded" })).getByText("old-unowned")).toBeInTheDocument();
+  });
+
+  it("reads an expiry without an offset as UTC", () => {
+    const naive = (ms: number) => new Date(Date.now() + ms).toISOString().replace("Z", "");
+    expect(isExpiredKey({ expires_at: naive(60_000) })).toBe(false);
+    expect(isExpiredKey({ expires_at: naive(-60_000) })).toBe(true);
   });
 });

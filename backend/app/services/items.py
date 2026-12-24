@@ -520,6 +520,9 @@ def _stored_prd_id(db: Session, prd_id: str | None, project_id: str | None = Non
     up in this project would find this project's different document and store it
     (GRPH-2741). The call is refused only when that resolve returns None and some other
     project holds the resolved id. A bare id this project holds is this project's row.
+    The owner is the project of the row the key names, not of an arbitrary row holding
+    the stored id (GRPH-2723); only a legacy key whose mapped id is shared names no row,
+    and its id is asked of this project first.
 
     ``resolve_prd`` itself stays global on purpose. It also resolves the entity a call
     *addresses*, and ``prd_coverage("GRPH-P22")`` legitimately crosses projects because the
@@ -535,8 +538,22 @@ def _stored_prd_id(db: Session, prd_id: str | None, project_id: str | None = Non
     if owned is not None:
         return owned
     # None is either a dangling reference or a key that names another project's PRD.
-    # Do not db.get(Prd, (project_id, resolve_prd(...))): resolve_prd drops the project,
-    # and this project may hold the same stored id as a different document.
+    # Do not db.get(Prd, (project_id, resolve_prd(...))) for a key that names a row:
+    # resolve_prd drops the project, and this project may hold the same stored id as a
+    # different document. The owner is the project of the row the key names (GRPH-2723).
+    row = keys.find(db, prd_id, "prd")
+    if row is not None and row.project_id == project_id:
+        # A legacy key naming this project's unique row without being the stored id.
+        return row.id
+    if row is None:
+        # Only a legacy key whose mapped id is shared (or gone) names no row. Its id is
+        # asked of the caller's own project first, which is not a guess (the get_prd rule,
+        # GRPH-2674); an id held only elsewhere still falls to the refusal below.
+        resolved = keys.resolve_prd(db, prd_id)
+        if resolved is not None:
+            here = db.get(Prd, (project_id, resolved))
+            if here is not None:
+                return here.id
     other = _prd_held_by_another_project(db, prd_id, project_id)
     if other:
         raise ValueError(
@@ -544,14 +561,6 @@ def _stored_prd_id(db: Session, prd_id: str | None, project_id: str | None = Non
             "cannot reference a PRD in another project. PRD numbering is per-project, "
             "so this key means a different document here or nothing at all."
         )
-    # A legacy key can name this project's row without being the stored id. resolve_prd_in
-    # reads a display key or the composite (project, ref), so that key came back None even
-    # though no other project holds it.
-    resolved = keys.resolve_prd(db, prd_id)
-    if resolved is not None:
-        here = db.get(Prd, (project_id, resolved))
-        if here is not None:
-            return here.id
     return prd_id
 
 

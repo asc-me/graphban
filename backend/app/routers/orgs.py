@@ -53,6 +53,7 @@ from app.schemas import (
     OrgHandleIn,
     OrgOut,
     OrgRequestCreate,
+    OrgWatcherOptInWrite,
     OrgRequestOut,
     UserOut,
 )
@@ -95,7 +96,8 @@ def list_orgs(db: Session = Depends(get_db), user: User = Depends(get_current_us
     for seat in seats:
         org = db.get(Organization, seat.org_id)
         if org is not None:
-            out.append(OrgOut(id=org.id, name=org.name, plan=org.plan, role=seat.role,
+            out.append(OrgOut(id=org.id, name=org.name, plan=org.plan,
+                  watcher_opt_in_on_approval=bool(org.watcher_opt_in_on_approval), role=seat.role,
                               handle=seat.handle if seat.handle and seat.handle != user.handle else None))
     return out
 
@@ -124,7 +126,8 @@ def create_org(
             db.refresh(org)
     events_svc.record_user(db, user, action="create_org", target_type="org",
                            target_id=org.id, meta={"name": org.name, "plan": org.plan})
-    return OrgOut(id=org.id, name=org.name, plan=org.plan, role="owner")
+    return OrgOut(id=org.id, name=org.name, plan=org.plan,
+                  watcher_opt_in_on_approval=bool(org.watcher_opt_in_on_approval), role="owner")
 
 
 @router.post("/orgs/requests", response_model=OrgRequestOut, status_code=201)
@@ -232,6 +235,32 @@ def patch_org_destination(org_id: str, body: DestinationIn, db: Session = Depend
         db, user, action="update_destination", target_type="org", target_id=org_id,
         meta={"url": out["url"], "branch": out["branch"], "state": out["state"]})
     return out
+
+
+@router.get("/orgs/{org_id}/watcher-opt-in-on-approval")
+def get_org_watcher_opt_in(org_id: str, db: Session = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """The org default for opting approved PRDs in to the standing watcher (GRPH-2726). Any
+    seat can read it."""
+    authz.require_org_member(db, user.id, org_id)
+    org = db.get(Organization, org_id)
+    if org is None:
+        raise HTTPException(404, "organization not found")
+    return {"on": bool(org.watcher_opt_in_on_approval)}
+
+
+@router.put("/orgs/{org_id}/watcher-opt-in-on-approval")
+def put_org_watcher_opt_in(org_id: str, body: OrgWatcherOptInWrite,
+                           db: Session = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """Turn the org default on or off (GRPH-2726). Owner or admin only; a member is refused.
+    Every project without its own override follows it; no PRD already approved changes."""
+    authz.require_org_admin(db, user.id, org_id)
+    org = db.get(Organization, org_id)
+    if org is None:
+        raise HTTPException(404, "organization not found")
+    orgs_svc.set_watcher_opt_in_on_approval(db, org, body.on, actor=user)
+    return {"on": bool(org.watcher_opt_in_on_approval)}
 
 
 @router.get("/orgs/{org_id}/overview")
@@ -577,7 +606,8 @@ def accept_invite(
     seat = db.scalar(select(OrgMembership).where(
         OrgMembership.org_id == org.id, OrgMembership.user_id == user.id))
     handle = seat.handle if seat and seat.handle != user.handle else None
-    return OrgOut(id=org.id, name=org.name, plan=org.plan, role=role, handle=handle)
+    return OrgOut(id=org.id, name=org.name, plan=org.plan,
+                  watcher_opt_in_on_approval=bool(org.watcher_opt_in_on_approval), role=role, handle=handle)
 
 
 @router.patch("/orgs/{org_id}/me/handle", response_model=OrgOut)
@@ -595,7 +625,8 @@ def set_my_org_handle(
     seat = orgs_svc.set_org_handle(db, org, user, body.handle)
     events_svc.record_user(db, user, action="set_org_handle", target_type="org", target_id=org_id,
                            meta={})
-    return OrgOut(id=org.id, name=org.name, plan=org.plan, role=seat.role,
+    return OrgOut(id=org.id, name=org.name, plan=org.plan,
+                  watcher_opt_in_on_approval=bool(org.watcher_opt_in_on_approval), role=seat.role,
                   handle=seat.handle if seat.handle != user.handle else None)
 
 

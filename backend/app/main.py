@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from sqlalchemy import text
+from sqlalchemy import event, text
 from starlette.routing import Match
 
 import logging
@@ -97,6 +97,18 @@ async def lifespan(app: FastAPI):
                     logger.info("seed: loaded Graphban prototype dataset")
             finally:
                 db.close()
+
+        # SQLite create_all never runs 0301's stamp; start the unowned window here so a
+        # key minted before owners still authenticates on the day this ships (GRPH-2722).
+        db = SessionLocal()
+        try:
+            from app.security.apikey import stamp_unowned_idle_windows
+
+            stamp_unowned_idle_windows(db)
+        except Exception:  # noqa: BLE001
+            logger.warning("unowned idle window stamp failed", exc_info=True)
+        finally:
+            db.close()
 
     # The installed rule pack (GRPH-1329): every worker re-verifies and registers it, since
     # the library is per-process. Never fatal: a pack that no longer verifies is refused with
@@ -341,6 +353,26 @@ async def lifespan(app: FastAPI):
         leader.release_background_leader()
 
 
+def _loop_session(name: str):
+    """A session for one background pass, named for the loop that owns it (GRPH-2797).
+
+    On Postgres every transaction it opens sets `application_name` to `graphban:<name>`, so
+    `pg_stat_activity` names the loop behind a long or idle transaction instead of showing
+    one more anonymous backend. `SET LOCAL` ends with the transaction: the pooled connection
+    goes back unnamed, and the request that takes it next is not blamed for a loop's work.
+    """
+    db = SessionLocal()
+    db.info["application_name"] = f"graphban:{name}"
+    event.listen(db, "after_begin", _name_transaction)
+    return db
+
+
+def _name_transaction(session, _transaction, connection) -> None:
+    if connection.dialect.name == "postgresql":
+        connection.exec_driver_sql(
+            f"SET LOCAL application_name = '{session.info['application_name']}'")
+
+
 def _one_background_pass() -> int:
     """One pass of the background work, session included. Runs inside a worker thread.
 
@@ -354,7 +386,7 @@ def _one_background_pass() -> int:
     """
     from app.services import credential_retry, reindex
 
-    db = SessionLocal()
+    db = _loop_session("credential_retry")
     try:
         did = credential_retry.run_once(db)
         try:
@@ -369,7 +401,7 @@ def _one_background_pass() -> int:
 def _plan_grant_pass(startup: bool) -> None:
     from app.services import plan_grant
 
-    db = SessionLocal()
+    db = _loop_session("plan_grant")
     try:
         plan_grant.refresh_if_due(db, startup=startup)
     finally:
@@ -379,7 +411,7 @@ def _plan_grant_pass(startup: bool) -> None:
 def _question_sweep_pass() -> None:
     from app.services import waits as waits_svc
 
-    db = SessionLocal()
+    db = _loop_session("question_sweep")
     try:
         waits_svc.sweep_questions(db)
     finally:
@@ -388,7 +420,7 @@ def _question_sweep_pass() -> None:
     # what lapsed and tell a person- or org-key's owner 7 days ahead. A failure is logged.
     from app.security import apikey as apikey_sec
 
-    db = SessionLocal()
+    db = _loop_session("idle_key_sweep")
     try:
         apikey_sec.sweep_idle(db)
     except Exception:  # noqa: BLE001
@@ -399,7 +431,7 @@ def _question_sweep_pass() -> None:
     # session; its failure is logged and never stops the question sweep.
     from app.services import oversight as oversight_svc
 
-    db = SessionLocal()
+    db = _loop_session("prd_link_sweep")
     try:
         oversight_svc.sweep(db)
     except Exception:  # noqa: BLE001
@@ -423,7 +455,7 @@ async def _question_sweep_loop() -> None:
 def _tls_sync_pass() -> None:
     from app.services import tls_ca
 
-    db = SessionLocal()
+    db = _loop_session("tls_sync")
     try:
         tls_ca.sync_leaf(db)
     finally:
@@ -448,7 +480,7 @@ def _project_sync_flush_pass() -> int:
 
     from app.services import project_sync_flush as flush
 
-    db = SessionLocal()
+    db = _loop_session("project_sync_flush")
     try:
         return flush.flush_once(db, now=datetime.now(timezone.utc))
     finally:
@@ -460,7 +492,7 @@ def _proposal_poll_pass() -> None:
 
     from app.services import project_sync_proposals as proposals
 
-    db = SessionLocal()
+    db = _loop_session("proposal_poll")
     try:
         proposals.run_due(db, datetime.now(timezone.utc))
     finally:
@@ -485,7 +517,7 @@ def _ci_pull_pass() -> None:
     """One GitHub check-run pull, session included. Runs inside a worker thread (GRPH-535)."""
     from app.services import ci_pull
 
-    db = SessionLocal()
+    db = _loop_session("ci_pull")
     try:
         ci_pull.run_once(db)
     finally:
@@ -496,7 +528,7 @@ def _registration_send_pass() -> None:
     """One registration outbox drain, session included (GRPH-2108)."""
     from app.services import registration
 
-    db = SessionLocal()
+    db = _loop_session("registration_send")
     try:
         registration.send_due(db)
     finally:
@@ -519,7 +551,7 @@ def _registration_forward_pass() -> None:
     """One intake → sheet/audience forward, session included (GRPH-2115)."""
     from app.services import registration_intake
 
-    db = SessionLocal()
+    db = _loop_session("registration_forward")
     try:
         registration_intake.forward_due(db)
     finally:
@@ -659,7 +691,7 @@ def _one_log_export_pass() -> int:
     """
     from app.services import logexport
 
-    db = SessionLocal()
+    db = _loop_session("log_export")
     try:
         return logexport.run_once(db)
     finally:
@@ -688,7 +720,7 @@ def _one_memory_judge_pass() -> int:
     for the reason `_one_background_pass` does (GRPH-535)."""
     from app.services import memory as mem_svc
 
-    db = SessionLocal()
+    db = _loop_session("judge_refresh")
     try:
         return mem_svc.run_judge_refresh(db)
     finally:
@@ -712,7 +744,7 @@ def _one_auto_update_pass() -> dict:
     """One tick, session included. Runs inside a worker thread (GRPH-535)."""
     from app.services import auto_update
 
-    db = SessionLocal()
+    db = _loop_session("auto_update")
     try:
         return auto_update.tick(db)
     finally:

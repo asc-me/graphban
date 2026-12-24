@@ -17,7 +17,7 @@ import { keys, useApiKeys, useSessions } from "@/lib/queries";
 import { relTime } from "@/lib/relTime";
 import { settingsPath } from "@/lib/routes";
 import type { ApiKey, Session } from "@/lib/types";
-import { countWorkingKeys, keysForProject } from "@/lib/workingKeys";
+import { countWorkingKeys, isExpiredKey, isWorkingKey, keyExpiry, keysForProject } from "@/lib/workingKeys";
 
 /**
  * Settings → API keys (2026-11-04 design).
@@ -587,7 +587,7 @@ function MintedWith({ k, projectName }: { k: ApiKey; projectName: (id: string | 
         </div>
         <div className="flex items-baseline gap-3">
           <span className={label}>Expires</span>
-          <span className="text-fg-2">{k.expires_at ? shortDate(new Date(k.expires_at)) : "No expiry"}</span>
+          <span className="text-fg-2">{k.expires_at ? shortDate(keyExpiry(k)!) : "No expiry"}</span>
         </div>
       </div>
     </div>
@@ -682,7 +682,7 @@ function KeyDialog({ dlg, projectName, onClose, onRelink }: {
         {summary}
         <p className="mb-2 text-[12px] text-muted">Mint a new secret and revoke this one.</p>
         <p className="mb-1 text-[12px] text-muted">
-          Now <span className="text-fg-2">{k.expires_at ? dateLabel(new Date(k.expires_at)) : "No expiry"}</span>
+          Now <span className="text-fg-2">{k.expires_at ? dateLabel(keyExpiry(k)!) : "No expiry"}</span>
         </p>
         <label className="mb-1 block font-mono text-[10px] uppercase tracking-wide text-faint" htmlFor="rotate-expiry">New key expiry</label>
         <div className="mb-3 flex items-center gap-3">
@@ -782,7 +782,7 @@ function KeyDialog({ dlg, projectName, onClose, onRelink }: {
     <Modal title={`Revoke “${k.name}”?`}>
       {summary}
       <p className="text-body text-fg-2">
-        {REVOKE_WHAT[kind]} This cannot be undone — the row stays in the list, greyed, as history.
+        {isExpiredKey(k) ? "This key has already expired; revoking it retires it for good." : REVOKE_WHAT[kind]} This cannot be undone — the row stays under “expired / revoked”, greyed, as history.
       </p>
       <p className="mt-1 text-[12px] text-muted" data-testid="revoke-count">This revokes 1 key.</p>
       {errorLine}
@@ -800,11 +800,8 @@ function KeyDialog({ dlg, projectName, onClose, onRelink }: {
 }
 
 /** A key that is live NOW: not revoked and not past its own expiry. The owner groups
- *  count only these — an expired key is history, the same as a revoked one (GRPH-2724).
- *  Deliberately not `isWorkingKey`: the badge's expired-key count is GRPH-2695's own fix. */
-export function isLiveKey(k: Pick<ApiKey, "revoked" | "expires_at">): boolean {
-  return !k.revoked && !(k.expires_at && new Date(k.expires_at) <= new Date());
-}
+ *  count only these — an expired key is history, the same as a revoked one (GRPH-2724). */
+export const isLiveKey = isWorkingKey;
 
 type OwnerKind = "session" | "person" | "org" | "unknown";
 
@@ -891,20 +888,23 @@ function KeyRow({ k, projectName, onAction }: {
   const [details, setDetails] = React.useState(false);
   const [connect, setConnect] = React.useState(false);
   const kind = kindOf(k);
-  const expired = k.expires_at ? new Date(k.expires_at) <= new Date() : false;
+  const expiry = keyExpiry(k);
+  const expired = isExpiredKey(k);
+  const working = isWorkingKey(k);
 
   // Which actions a row gets follows from what made it: a wave key is swept by End wave, a
   // link key is a deployment identity, and a gban-minted key is stored somewhere only that
   // command knows how to update. One revoke entry per row (GRPH-2696): on a gban-minted key
   // it opens the revoke-and-rerun dialog — the rerun step lives there, not in a second button.
   let actions: Array<[string, DialogKind]>;
-  if (k.fleet_wave) actions = [["Revoke", "revoke"]];
+  // An expired key has nothing to replace or rerun: Revoke only retires it for good.
+  if (expired || k.fleet_wave) actions = [["Revoke", "revoke"]];
   else if (kind === "sync") actions = [["Unlink and relink…", "relink"], ["Revoke", "revoke"]];
   else if (k.origin === "gban_setup" || k.origin === "gban_swamp_setup") actions = [["Revoke", "rerun"]];
   else actions = [["Rotate", "rotate"], ["Revoke", "revoke"]];
 
   return (
-    <div className={cn("rounded-[11px] border border-line-2 bg-surface-2", k.revoked && "opacity-50")}>
+    <div className={cn("rounded-[11px] border border-line-2 bg-surface-2", !working && "opacity-50")}>
       {/* Line 1 is identity only (GRPH-2696): the prefix and last-used never shrink or
           truncate — the actions that used to squeeze them (GRPH-1552) sit on the actions
           line below, so flex-none is safe here. Only the name yields, and it has a title.
@@ -915,7 +915,7 @@ function KeyRow({ k, projectName, onAction }: {
         <span className={cn(chip, "flex-none", k.project_id ? "border-line-2 text-muted" : "border-[rgba(167,139,250,0.3)] text-purple-2")}>
           {k.project_id ? projectName(k.project_id) : "All projects"}
         </span>
-        <span className={cn("ml-auto flex-none whitespace-nowrap font-mono text-[10px]", k.last_used ? "text-faint-2" : "text-amber-400")} title={k.last_used ?? undefined}>
+        <span className={cn("ml-auto flex-none whitespace-nowrap font-mono text-[10px]", k.last_used || !working ? "text-faint-2" : "text-amber-400")} title={k.last_used ?? undefined}>
           {lastUsedLabel(k.last_used)}
         </span>
       </div>
@@ -929,14 +929,14 @@ function KeyRow({ k, projectName, onAction }: {
           <ChevronRight size={12} aria-hidden className={cn("transition-transform", details && "rotate-90")} />
           Minted with
         </button>
-        {!k.revoked && kind === "agent" && (
+        {working && kind === "agent" && (
           <button aria-expanded={connect} onClick={() => setConnect(!connect)}
                   title="Connect an agent (MCP setup)" className={rowToggle(connect)}>
             <Plug size={12} aria-hidden />
             Connect
           </button>
         )}
-        {!k.revoked && kind === "gate" && (
+        {working && kind === "gate" && (
           <button aria-expanded={connect} onClick={() => setConnect(!connect)} className={rowToggle(connect)}>
             <ShieldCheck size={12} aria-hidden />
             CI secrets
@@ -944,7 +944,9 @@ function KeyRow({ k, projectName, onAction }: {
         )}
         <span className="ml-auto flex flex-wrap items-center gap-1.5">
           {k.revoked ? (
-            <span className="font-mono text-meta uppercase tracking-wide text-faint">revoked</span>
+            <span className="font-mono text-meta uppercase tracking-wide text-faint">
+              {REVOKED_BY[k.revoked_act ?? ""] ?? "revoked"}
+            </span>
           ) : (
             actions.map(([label, type]) => (
               <Button key={label} size="sm" variant={type === "revoke" || type === "rerun" ? "danger" : "outline"}
@@ -962,8 +964,8 @@ function KeyRow({ k, projectName, onAction }: {
           {kind === "agent" ? "agent" : kind === "sync" ? "link" : "gate"}
         </span>
         <span className={cn("font-mono text-meta uppercase tracking-wide", expired ? "text-st-blocked" : "text-faint-2")}
-              title={k.expires_at ? `Expires ${shortDate(new Date(k.expires_at))}` : undefined}>
-          {!k.expires_at ? "no expiry" : expired ? <>expired <span>{shortDate(new Date(k.expires_at!))}</span></> : `expires ${shortDate(new Date(k.expires_at))}`}
+              title={expiry ? `Expires ${shortDate(expiry)}` : undefined}>
+          {!expiry ? "no expiry" : expired ? <>expired <span>{shortDate(expiry)}</span></> : `expires ${shortDate(expiry)}`}
         </span>
         {k.fleet_wave && (
           <span className="font-mono text-meta uppercase tracking-wide text-[color:var(--color-st-review)]"
@@ -989,12 +991,90 @@ function KeyRow({ k, projectName, onAction }: {
   );
 }
 
+/** What revoked a key, in the words the row shows (GRPH-2720 acts). Unknown = plain "revoked". */
+const REVOKED_BY: Record<string, string> = {
+  sign_out: "revoked · signed out",
+  idle: "revoked · idled out",
+  adoption: "revoked · replaced by adoption",
+  owner_ending: "revoked · owner ended",
+  person: "revoked by hand",
+};
+
+const ORIGIN_LABEL: Record<string, string> = {
+  web: "minted on the web",
+  gban_setup: "via gban setup",
+  gban_swamp_setup: "via gban swamp setup",
+  fleet: "via gbfleet",
+  quickstart: "via quick start",
+};
+
+/** A working key minted before owners (GRPH-2722). Only these are listed under "No owner": a key
+ *  whose owner ended was revoked with it, and an expired one no longer works, so both stay in
+ *  their kind group, saying so. */
+const isUnownedLive = (k: ApiKey) => k.unowned === true && isWorkingKey(k);
+
+/** One "No owner" row: name, last used, origin, and Revoke — the only act the page has, since
+ *  it cannot write a key file on somebody's machine; gban or gbfleet there adopts it. */
+function UnownedRow({ k, projectName, onRevoke }: {
+  k: ApiKey; projectName: (id: string | null) => string; onRevoke: () => void;
+}) {
+  return (
+    <div className="rounded-[11px] border border-line-2 bg-surface-2 px-3 py-2.5" data-testid="unowned-key">
+      <div className="flex items-center gap-x-3">
+        <span className="min-w-0 truncate text-[13px] text-fg-2" title={k.name}>{k.name}</span>
+        <code className="flex-none whitespace-nowrap font-mono text-small text-faint">{k.prefix}…</code>
+        <span className={cn(chip, "flex-none border-line-2 text-muted")}>
+          {k.project_id ? projectName(k.project_id) : "All projects"}
+        </span>
+        <span className={cn("ml-auto flex-none whitespace-nowrap font-mono text-[10px]", k.last_used ? "text-faint-2" : "text-amber-400")} title={k.last_used ?? undefined}>
+          {lastUsedLabel(k.last_used)}
+        </span>
+        <Button size="sm" variant="danger" className="whitespace-nowrap" onClick={onRevoke}>Revoke</Button>
+      </div>
+      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className={cn(chip, "border-line-2 text-muted")}>{ORIGIN_LABEL[k.origin ?? ""] ?? "origin unknown"}</span>
+        {k.adoption_error && (
+          <span role="status" className="font-mono text-meta uppercase tracking-wide text-st-blocked"
+                title={k.adoption_failed_at ? `Last tried ${k.adoption_failed_at}` : undefined}>
+            adoption failing
+          </span>
+        )}
+      </div>
+      {k.adoption_error && (
+        <p className="mt-1 text-[11.5px] text-muted">Last error: {k.adoption_error}</p>
+      )}
+    </div>
+  );
+}
+
+/** Which groups show their expired / revoked rows, remembered for the browser session. */
+const DEAD_SHOWN_KEY = "graphban.apiKeys.deadShown";
+
+function useDeadShown() {
+  const [shown, setShown] = React.useState<string[]>(() => {
+    try {
+      return (sessionStorage.getItem(DEAD_SHOWN_KEY) ?? "").split(",").filter(Boolean);
+    } catch {
+      return []; // storage blocked: the choice lasts as long as the tab is mounted
+    }
+  });
+  const toggle = (kind: string) => {
+    const next = shown.includes(kind) ? shown.filter((s) => s !== kind) : [...shown, kind];
+    setShown(next);
+    try {
+      sessionStorage.setItem(DEAD_SHOWN_KEY, next.join(","));
+    } catch { /* storage blocked */ }
+  };
+  return [shown, toggle] as const;
+}
+
 function KeysTab({ rows, loading, error, onRetry, projectName, onAction, onSignOut }: {
   rows: ApiKey[]; loading: boolean; error: string | null; onRetry: () => void;
   projectName: (id: string | null) => string; onAction: (k: ApiKey, type: DialogKind) => void;
   onSignOut: (s: Session) => void;
 }) {
   const sessionsQ = useSessions();
+  const [deadShown, toggleDead] = useDeadShown();
   if (loading || sessionsQ.isPending) {
     return (
       <div role="status" aria-label="Loading keys" className="space-y-2">
@@ -1017,16 +1097,36 @@ function KeysTab({ rows, loading, error, onRetry, projectName, onAction, onSignO
   // A failed sessions read degrades the labels and hides Sign out — it must not read as
   // "no sessions", and it must not hide the keys themselves.
   const sessions = sessionsQ.isSuccess ? sessionsQ.data : null;
-  const groups = groupKeysByOwner(rows, sessions);
+  // A live key minted before owners (GRPH-2722) is listed once, under "No owner", not in an owner group.
+  const groups = groupKeysByOwner(rows.filter((k) => !isUnownedLive(k)), sessions);
+  const unowned = rows.filter(isUnownedLive)
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
   return (
     <div>
+      {unowned.length > 0 && (
+        <section className="mb-5" aria-label="No owner (minted before sessions)">
+          <div className="mb-1 flex items-center gap-2">
+            <h3 className="text-lead font-semibold text-fg">No owner (minted before sessions)</h3>
+            <span className="font-mono text-[10px] text-faint" aria-label="No owner count">{unowned.length}</span>
+          </div>
+          <p className="mb-2.5 max-w-[74ch] text-[11.5px] leading-relaxed text-muted">
+            These keys still work. The next gban or gbfleet run on the machine that holds one swaps it for a key owned by
+            that machine’s session; one nothing uses for 30 days is revoked. Revoke any you do not recognise.
+          </p>
+          <div className="space-y-2">
+            {unowned.map((k) => (
+              <UnownedRow key={k.id} k={k} projectName={projectName} onRevoke={() => onAction(k, "revoke")} />
+            ))}
+          </div>
+        </section>
+      )}
       {sessionsQ.isError && (
         <p role="status" data-testid="sessions-unavailable" className="mb-3 rounded-[11px] border border-st-review/40 p-3 text-[12px] text-muted">
           Sessions could not be loaded — machine labels, last activity and Sign out are unavailable here.
           Keys are still grouped by their recorded owner.
         </p>
       )}
-      {groups.length === 0 && (
+      {groups.length === 0 && unowned.length === 0 && (
         <div className="rounded-[11px] border border-dashed border-line-2 p-3" data-testid="keys-empty">
           <span className="mr-2 font-mono text-[10px] uppercase tracking-wide text-faint">None</span>
           <span className="text-[12px] text-muted">
@@ -1071,16 +1171,17 @@ function KeysTab({ rows, loading, error, onRetry, projectName, onAction, onSignO
           {/* Revoked and expired rows stay (greyed) — dropping them would make a deliberately
               revoked credential look like one that never existed — collapsed, and never counted. */}
           {g.dead.length > 0 && (
-            <details className="mt-2" data-testid="owner-dead-keys">
-              <summary className="cursor-pointer font-mono text-[10px] uppercase tracking-wide text-faint">
-                Revoked / expired ({g.dead.length})
-              </summary>
-              <div className="mt-2 space-y-2">
-                {g.dead.map((k) => (
-                  <KeyRow key={k.id} k={k} projectName={projectName} onAction={(t) => onAction(k, t)} />
-                ))}
-              </div>
-            </details>
+            <div className="mt-2 space-y-2" data-testid="owner-dead-keys">
+              <button type="button" aria-expanded={deadShown.includes(`${g.kind}:${g.id}`)}
+                      onClick={() => toggleDead(`${g.kind}:${g.id}`)}
+                      className="flex items-center gap-1 text-[12px] text-muted transition-colors hover:text-fg-2">
+                <ChevronRight size={12} aria-hidden className={cn("transition-transform", deadShown.includes(`${g.kind}:${g.id}`) && "rotate-90")} />
+                {deadShown.includes(`${g.kind}:${g.id}`) ? "Hide" : "Show"} {g.dead.length} expired / revoked
+              </button>
+              {deadShown.includes(`${g.kind}:${g.id}`) && g.dead.map((k) => (
+                <KeyRow key={k.id} k={k} projectName={projectName} onAction={(t) => onAction(k, t)} />
+              ))}
+            </div>
           )}
         </section>
       ))}

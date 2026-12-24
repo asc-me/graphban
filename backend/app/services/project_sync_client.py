@@ -256,6 +256,12 @@ def report_outcomes(db: Session, *, project: str, outcomes: list[Outcome],
 
 # ---- wire -------------------------------------------------------------------------------
 
+#: Set in ``session.info`` by a background pass that owns its session (the flush loop): the
+#: session's transaction is committed before each request goes out. Unset for everyone
+#: else. A request handler calling the console in the middle of its own write keeps its
+#: transaction, and its commit, to itself.
+RELEASE_BEFORE_REQUEST = "gb_release_before_request"
+
 def _call(db: Session, method: str, path: str, *, json_body: dict | None = None,
           content: bytes | None = None, params: dict | None = None,
           extra_headers: dict | None = None, etag: str | None = None,
@@ -270,6 +276,10 @@ def _call(db: Session, method: str, path: str, *, json_body: dict | None = None,
     except NotLinked:
         _logged(method, path, "unknown")
         return SyncResult(status="unknown", reason="not_linked"), None
+    if db.info.get(RELEASE_BEFORE_REQUEST):
+        # The link was just read on this session. Left open, that transaction is `idle in
+        # transaction` for the whole request, up to TIMEOUT (GRPH-2797).
+        db.commit()
     headers = {**auth, "X-Sync-Contract": CONTRACT, **(extra_headers or {})}
     if etag:
         headers["If-None-Match"] = etag
