@@ -1226,6 +1226,11 @@ conflict at merge time. A project that still has a single-writer path lists it o
 instead of "Not spawning". Refusals that do fire (`claim_cluster`, a bound seat) name only
 the hard pairs.
 
+An item in `review` is treated the same way (GRPH-2841): a sibling that shares its files is
+spawned, with or without a live reviewer, and the `contention` line names the item, the files and
+the reviewer. Only a path on the project's `plan.review_holds` list (migrations and generated
+files by default) keeps the sibling waiting until the item leaves review.
+
 With `--merge`, a PR that is `BEHIND` its base is rebased (`gh pr update-branch --rebase`)
 and left for CI to attest the new head before merging. When that PR's new migration has a
 stale `down_revision`, or its revision id or numbered filename collides with the base, the
