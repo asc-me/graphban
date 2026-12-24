@@ -9,9 +9,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from gbfleet import supervisor as sup
 from gbfleet.client import Graphban
-from gbfleet.seat import BOUND_INSTRUCTION, BOUND_ONLY_INSTRUCTION, CI_RECEIPT, INSTRUCTION
+from gbfleet.seat import (
+    BOUND_INSTRUCTION, BOUND_ONLY_INSTRUCTION, CI_RECEIPT, INSTRUCTION, Seat, instruction_for,
+)
 
 
 def _child(items):
@@ -74,3 +78,27 @@ def test_brief_says_ci_is_the_full_suite_receipt():
     assert "CI is the full-suite receipt" in CI_RECEIPT
     for tmpl in (INSTRUCTION, BOUND_INSTRUCTION, BOUND_ONLY_INSTRUCTION):
         assert CI_RECEIPT in tmpl
+
+
+#: Every seat that builds, with the longest its rendered text may be. GRPH-2906: there was no
+#: length test before this one. The bounds are the sizes measured when the output paragraph
+#: (about 370 characters) was added, rounded up, so that later growth is a decision.
+_BUILDER_SEATS = {
+    "unbound": ({}, 3900),
+    "bound": ({"item": "GRPH-1"}, 4300),
+    "bound_only": ({"item": "GRPH-1", "bound_only": True}, 4200),
+    "batch": ({"item": "GRPH-1",
+               "batch": (("GRPH-1", "WORKER-AAAAAA"), ("GRPH-2", "WORKER-BBBBBB"))}, 6300),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_BUILDER_SEATS))
+def test_every_builder_seat_is_told_to_keep_output_small(kind):
+    kwargs, bound = _BUILDER_SEATS[kind]
+    seat = Seat(code="WORKER-AAAAAA", server_url="u", api_key="k", **kwargs)
+    text = instruction_for(seat, Path("/w"), "b")
+    for said in ("`-q --tb=short`", "keep only the failure summary", "`tail -n 30`",
+                 "rerun only the failing node ids", "`git log` with `-n`", "`git diff --stat`",
+                 "by line range"):
+        assert said in text, said
+    assert len(text) <= bound, len(text)
