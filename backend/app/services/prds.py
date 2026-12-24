@@ -6833,6 +6833,13 @@ _PROSE_ACTOR_STOP = frozenset({
     "subagent", "subagents", "watcher", "nothing", "something", "anyone",
     "someone", "everyone", "decompose_prd",
 })
+#: What may stand before a function written as the subject: the start of a line or a
+#: clause, or a word that opens one ("when decompose lists"). Anything else before a
+#: plain word makes it a noun in a phrase: "The wire contract names" (GRPH-2808).
+_CLAUSE_OPENS = re.compile(
+    r"(?:^|[^\w\s]|(?<![A-Za-z0-9_])(?:and|or|but|so|then|when|while|if|unless|that|which|"
+    r"because|since|once|until|after|before|where|what|how|whether|as|than))\s*$",
+    re.IGNORECASE)
 
 
 def _prose_subsystem_names(text: str) -> list[str]:
@@ -6842,6 +6849,12 @@ def _prose_subsystem_names(text: str) -> list[str]:
     "decompose says …" and never backticks the function. Quoted examples and
     backticked names are removed first: an example is not the subsystem, and a
     backticked name is already `_named_things`'s.
+
+    GRPH-2808. A plain word is the function only when it opens its clause, as a name
+    does. "The wire contract names the Origin app JWT" and "a drain whose holder
+    returns 403" use a common noun: a determiner, a possessive or a modifier stands
+    before it, and it only happens to equal a symbol somewhere in the repository.
+    `run_drain` and `buildPack` are not English, so they need no such reading.
     """
     body = _blank_quoted_spans(_FENCED_BLOCK.sub(" ", text or ""))
     body = _BACKTICK_SPAN.sub(lambda m: " " * (m.end() - m.start()), body)
@@ -6852,6 +6865,10 @@ def _prose_subsystem_names(text: str) -> list[str]:
         low = token.lower()
         if low in seen or low in _PROSE_ACTOR_STOP:
             continue
+        if not _is_symbol_name(token):
+            line = body[body.rfind("\n", 0, match.start()) + 1:match.start()]
+            if not _CLAUSE_OPENS.search(line):
+                continue
         seen.add(low)
         out.append(token)
     return out
@@ -7323,6 +7340,31 @@ def _edge_symbols(edges) -> list[tuple[str, str]]:
     return out
 
 
+#: A field's value after the field: "`repo_url` of `cursor.com/…`", "is still `github.com`".
+_FIELD_VALUE_AFTER = re.compile(r"^`\s+(?:of|on|from|to|is(?:\s+(?:still|now|not))?)\s+`")
+#: A field compared against or left alone: "past `expires_at`", "keeps `repo_url` on the host".
+_FIELD_READ_BEFORE = re.compile(
+    r"\b(?:(?:past|until|before|after)|keeps?\s+(?:(?:its|the|their)\s+)?)\s*`$", re.IGNORECASE)
+
+
+def _field_only_read(text: str, token: str) -> bool:
+    """Whether every backticked mention of a model field gives or compares its value.
+
+    GRPH-2808. P136's Origin says "a `repo_url` of `cursor.com/codebase/…`", "keeps its
+    `repo_url` on `github.com`" and "past `expires_at`". The section branches on what the
+    field holds; the model that defines it does not change. One mention of any other kind,
+    or a section that reshapes a field ("add a column"), keeps the model file. False when
+    the token is not backticked.
+    """
+    body = _FENCED_BLOCK.sub(" ", text or "")
+    if _SHAPE_CHANGE.search(body):
+        return False
+    mentions = list(re.finditer(rf"`({re.escape(token)})`", body, re.IGNORECASE))
+    return bool(mentions) and all(
+        _FIELD_VALUE_AFTER.match(body[m.end(1):]) or _FIELD_READ_BEFORE.search(body[:m.start(1)])
+        for m in mentions)
+
+
 def _migration_tables(described: list[tuple[str, str]], field: str) -> dict[str, str]:
     """`{table: migration}` for each migration whose entry names `table.field` (GRPH-2514).
 
@@ -7494,6 +7536,8 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 # GRPH-2513. A field the graph holds as a model's member (`repo_url` on
                 # `Project`), or a function an entry says its file defines.
                 fields = sorted({p for p in members.get(low, []) if _is_model_path(p)})
+                if fields and _field_only_read(text, token):
+                    continue
                 if fields:
                     model_field(token, fields[0],
                                 f"the section names `{token}`, a field of a model this "
@@ -9609,6 +9653,8 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     double-quoted example is not evidence (GRPH-2756); the proposal lists it as
     skipped because it is an example. A function the section names in prose as the
     thing that does the work, defined by one source file, places that file.
+    A common noun that equals a symbol ("the wire contract names") does not, and
+    neither does a model field the section only compares or gives a value (GRPH-2808).
     A section that names a new library also gets that
     area's manifest and lockfile when the project's graph has them; one that says the
     box answers, resolves or serves a request gets the router directory the graph's
@@ -10815,6 +10861,11 @@ def _common_word_heading(title: str) -> bool:
     return len(words) == 1 and words[0].lower() in _COMMON_HEADING_WORDS
 
 
+#: One entry of "the GitHub, GitLab and Origin sections": up to three words.
+_LISTED_HEADING = r"[A-Za-z0-9][\w-]*(?:[ \t]+[\w-]+){0,2}"
+_LIST_JOIN = r"(?:\s*,\s*(?:and\s+|or\s+)?|\s+(?:and|or)\s+)"
+
+
 def _cited_as_heading(text: str, title: str) -> re.Match[str] | None:
     """The match when `text` names `title` as a heading, else None.
 
@@ -10831,9 +10882,57 @@ def _cited_as_heading(text: str, title: str) -> re.Match[str] | None:
         text or "", re.IGNORECASE)
     if quoted:
         return quoted
+    return _cited_as_section(text, inner)
+
+
+def _cited_as_section(text: str, inner: str) -> re.Match[str] | None:
+    """"the GitHub section", or its place in "the GitHub and GitLab sections"."""
     return re.search(
-        rf"(?<![A-Za-z0-9])the\s+({inner})\s+section(?![A-Za-z0-9])",
+        rf"(?<![A-Za-z0-9])the\s+(?:{_LISTED_HEADING}{_LIST_JOIN}){{0,6}}({inner})"
+        rf"(?:{_LIST_JOIN}{_LISTED_HEADING}){{0,6}}\s+sections?(?![A-Za-z0-9])",
         text or "", re.IGNORECASE)
+
+
+def _heading_span(match: re.Match[str]) -> tuple[int, int]:
+    """Where the heading itself sits in a match, without the words that cite it.
+
+    "the Test and Auth tokens sections" cites both. Measured whole, the citation of
+    `Test` would swallow `Auth tokens` under longest-heading-wins (GRPH-2808).
+    """
+    return match.span(1) if match.re.groups else match.span()
+
+
+def _product_name_heading(title: str, texts) -> bool:
+    """True when a one-word heading is also the name of a product or connector (GRPH-2808).
+
+    P136's connector sections are headed GitHub, GitLab and Origin, and every other
+    section says those words about the product: "one hour out for GitHub and GitLab", "as
+    GitHub does for a GitHub App". The PRD itself says which headings are such names. The
+    word is written with a capital inside it (`GitHub`), or the PRD gives it as a stored
+    value, backticked in lower case (`origin` in the list of connectors).
+    """
+    words = _heading_words(title)
+    if len(words) != 1:
+        return False
+    word = words[0]
+    if any(c.isupper() for c in word[1:]) and any(c.islower() for c in word):
+        return True
+    return word[:1].isupper() and any(f"`{word.lower()}`" in (t or "") for t in texts)
+
+
+def _cited_product_section(text: str, title: str) -> re.Match[str] | None:
+    """The match when `text` refers to the SECTION a product name heads, else None.
+
+    "the GitHub section", "as in GitHub", "see GitHub", "GitHub above", or the heading in
+    quotes as it is written. A backticked `github` is a stored value and "GitHub and
+    GitLab" is two products; neither says this section builds on that one.
+    """
+    word = re.escape(_heading_words(title)[0])
+    return _cited_as_section(text, word) or re.search(
+        rf"""["\u201c]{word}["\u201d]"""
+        rf"|(?<![A-Za-z0-9])(?:[Aa]s in|[Ss]ee|[Ss]ection)\s+{word}(?=\s*(?:[.,;:)]|$))"
+        rf"|(?<![A-Za-z0-9]){word}\s+(?:above|below)\b",
+        text or "", re.MULTILINE)
 
 
 def _heading_matcher(title: str) -> re.Pattern[str] | None:
@@ -10978,6 +11077,7 @@ def propose_section_links(
     for section in order:
         defined[section].sort(key=lambda triple: triple[0].lower())
     matchers = {s: _heading_matcher(s) for s in order}
+    products = {s for s in order if _product_name_heading(s, bodies.values())}
     rank = {s: i for i, s in enumerate(order)}
     subjects: dict[str, re.Pattern[str]] = {}
     for section in order:
@@ -11003,19 +11103,23 @@ def propose_section_links(
                 continue
             # GRPH-2767. A one-word common heading ("Test") is ordinary prose
             # unless the body names it as a heading.
-            if _common_word_heading(other):
+            if other in products:
+                # GRPH-2808. Neither is a product's name in a list or a comparison.
+                cited = _cited_product_section(text, other)
+                found = [cited] if cited else []
+            elif _common_word_heading(other):
                 cited = _cited_as_heading(text, other)
                 found = [cited] if cited else []
             else:
                 found = list(matcher.finditer(text))
             if found:
                 matches[other] = found
-                spans.extend((m.start(), m.end()) for m in found)
+                spans.extend(map(_heading_span, found))
         heading_hit: dict[str, str] = {}
         for other, found in matches.items():
             for m in found:
-                length = m.end() - m.start()
-                if any(s <= m.start() and m.end() <= e and (e - s) > length
+                start, end = _heading_span(m)
+                if any(s <= start and end <= e and (e - s) > end - start
                        for s, e in spans):
                     continue
                 heading_hit[other] = m.group(0)
