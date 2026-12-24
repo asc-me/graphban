@@ -286,6 +286,19 @@ DECLARE = (
     "declares them.\n"
 )
 
+#: GRPH-2903. Three of four failed passes on 2026-12-24 were visible before review: a branch
+#: that conflicted with the trunk, and a bandit finding CI's `scans_clean` failed. Each cost a
+#: review cycle and an attempt. The check runs here, while the child is alive, so it fixes them
+#: in the same pass; a gate after the child exits can only send the item back to `next`.
+PREREVIEW = (
+    "Before you move the item to review, run `gbfleet prereview` in your worktree. It fetches "
+    "the trunk, checks your branch merges into it, and runs the bandit scan CI runs on the "
+    "files you changed. Exit 1 names conflicted files, or findings as file:line rule: merge "
+    "the trunk in and resolve, or fix the finding, commit, and run it again — do NOT move to "
+    "review until it passes. Exit 2 means a check could not run: say which in the item's "
+    "evidence when you hand off.\n"
+)
+
 
 #: GRPH-987. The reviewer half of the same race. A child says its work is done by moving the
 #: item to `review`, which makes it visible to every reviewer everywhere — but the branch is
@@ -323,7 +336,7 @@ INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + PREREVIEW + NOT_YET +
     "Call claim_review with wait_seconds=0. If there is nothing to review, call "
     "claim_cluster with wait_seconds=0 to take the next ready non-colliding cluster. "
     "EXIT when both are empty — exiting on an empty queue is the normal end of your "
@@ -341,7 +354,7 @@ BOUND_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + PREREVIEW + NOT_YET +
     "This seat is BOUND to {item}: registering on it claims that item for you. Read the "
     "reply's `assigned`. If `assigned.state` is `claimed`, you HOLD {item} — read it with "
     "get_item_details, build it, COMMIT it, then move it to review with evidence. Then, "
@@ -393,7 +406,7 @@ BOUND_ONLY_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id — you have "
     "no parent. Declaring one would make you and your reviewer count as one call tree, "
     "and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + PREREVIEW + NOT_YET +
     "This seat is BOUND to {item} and it is bound-only. Read the reply's `assigned`. If "
     "`assigned.state` is `claimed`, you HOLD {item} — read it with get_item_details, build "
     "it, COMMIT it, then move it to review with evidence. Then EXIT. Do NOT call "
@@ -447,7 +460,7 @@ BATCH_INSTRUCTION = (
     "You are a SEPARATE PROCESS, not a subagent. Do NOT set parent_agent_id on any "
     "registration — you have no parent. Declaring one would make you and your reviewer "
     "count as one call tree, and review across this fleet would stop meaning anything.\n"
-    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + NOT_YET +
+    + BOUNDARY + DEPENDENCY + OWN_WORK + COMMIT + CI_RECEIPT + DECLARE + PREREVIEW + NOT_YET +
     "This seat is a BATCH of {count} items that share files, to build in this order: "
     "{items}. Each item has its own bound seat, and registering on a seat claims its item "
     "for you. The registration above is for {item}; the `agent_id` in its reply is your "

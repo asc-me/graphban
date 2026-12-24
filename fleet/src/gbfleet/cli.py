@@ -680,6 +680,22 @@ def build_parser() -> argparse.ArgumentParser:
     chk.add_argument("--item", default="", help="the item id, for the printed update_item call")
     chk.add_argument("--path", default=".", help="the checkout to measure (default: here)")
 
+    pre = sub.add_parser(
+        "prereview",
+        help="before moving an item to review: trunk conflicts and the bandit scan CI runs",
+        description=(
+            "Fetches the trunk and runs `git merge-tree --write-tree` of HEAD against it, then\n"
+            "runs bandit (at each component's [tool.bandit] config) on the python files this\n"
+            "checkout changed (GRPH-2903). Exit 1 names the conflicted files or each finding\n"
+            "as file:line rule; fix them before update_item status=review. Exit 2 when a check\n"
+            "could not run: that is not clean, say so in the item's evidence. 0 when clean."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pre.add_argument("--path", default=".", help="the checkout to check (default: here)")
+    pre.add_argument("--base", default="",
+                     help="the trunk ref, e.g. origin/main (default: the remote's HEAD)")
+
     qled = sub.add_parser(
         "qwen-ledger",
         help="back-fill unreported qwen-code tokens from Qwen's usage ledger",
@@ -2640,6 +2656,35 @@ def _recover(args) -> int:
     return 0
 
 
+def _prereview(args) -> int:
+    """`gbfleet prereview` (GRPH-2903). 0 clean, 1 something to fix, 2 a check did not run."""
+    from . import worktree as wt_mod
+
+    got = wt_mod.prereview(Path(args.path), args.base)
+    print(prereview_report(got))
+    if got.blocked:
+        return 1
+    return 2 if got.not_run else 0
+
+
+def prereview_report(got) -> str:
+    """What the child reads. Every line names a file, or a check that did not run."""
+    lines: list[str] = []
+    if got.conflicts:
+        lines.append(f"prereview: HEAD conflicts with {got.ref} in {len(got.conflicts)} file(s); "
+                     f"merge {got.ref} in and resolve before moving to review: "
+                     + ", ".join(got.conflicts))
+    if got.findings:
+        lines.append(f"prereview: bandit has {len(got.findings)} finding(s) CI's scans_clean "
+                     "would fail; fix each or add `# nosec <rule>` with its reason:")
+        lines.extend(f"  {f}" for f in got.findings)
+    for why in got.not_run:
+        lines.append(f"prereview: NOT RUN — {why}")
+    if not lines:
+        lines.append(f"prereview: merges clean into {got.ref}; no bandit findings")
+    return "\n".join(lines)
+
+
 def _check_touchpoints(args) -> int:
     from . import touchpoints as tp_mod
     from .supervisor import is_generated
@@ -3260,6 +3305,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "check-touchpoints":
         return _check_touchpoints(args)
+    if args.command == "prereview":
+        return _prereview(args)
 
     if args.command == "qwen-ledger":
         return _qwen_ledger(args)
