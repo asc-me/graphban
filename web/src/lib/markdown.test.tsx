@@ -21,6 +21,7 @@ import {
   citationHref,
   citationsIn,
   diagramCitationTokens,
+  documentCitationTokens,
   extractCitationTokens,
   parseSketch,
   sectionAnchor,
@@ -933,5 +934,160 @@ describe("GRPH-2709 diagram modes", () => {
     render(<EditorHarness initial={unclosed} />);
     expect(screen.getByTestId("diagram-editor-note").textContent).toContain("could not parse");
     expect(screen.queryByTestId("diagram-editor")).toBeNull();
+  });
+});
+
+describe("GRPH-3003 citations in every body", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const WHOLE_PRD = "@prd:PRD-3";
+  const DOC = "@doc:DOC-7";
+  /** Every kind, each with the route it must link to from a flat page. */
+  const KINDS: [string, string][] = [
+    [RESOLVED, "/code?sel=web%2Fsrc%2FApp.tsx"],
+    [RESOLVED_ITEM, "/tracker?select=GRPH-1"],
+    [WHOLE_PRD, "/prds/PRD-3"],
+    [RESOLVED_PRD, "/prds/PRD-2#diagram-blocks"],
+    [RESOLVED_STACK, "/stack?component=web"],
+    [DOC, "/prds/documents/DOC-7"],
+  ];
+  const ALL_RESOLVED: Record<string, CitationVerdict> = Object.fromEntries(
+    KINDS.map(([raw]) => [raw, { resolved: true }]),
+  );
+
+  it("links @prd:<id> to the whole PRD and @doc:<id> to the document reader, under a project tag too", () => {
+    expect(citationHref(token(WHOLE_PRD), "/p/GRPH/tracker")).toBe("/p/GRPH/prds/PRD-3");
+    expect(citationHref(token(DOC), "/p/GRPH/prds")).toBe("/p/GRPH/prds/documents/DOC-7");
+    expect(token(WHOLE_PRD)).toMatchObject({ kind: "prd", target: "PRD-3" });
+    expect(token(WHOLE_PRD).section).toBeUndefined();
+  });
+
+  it("renders every kind as a link to its route in a paragraph, a list item, a heading and a diagram label", () => {
+    const prose = `See ${KINDS.map(([raw]) => raw).filter((raw) => raw !== RESOLVED_PRD).join(", ")} and ${RESOLVED_PRD}.`;
+    const label = KINDS.map(([raw]) => raw).join(" ");
+    const source = [
+      `## Cites ${RESOLVED_ITEM}`,
+      "",
+      prose,
+      "",
+      ...KINDS.map(([raw]) => `- item ${raw}`),
+      "",
+      citedSketch(label),
+    ].join("\n");
+    const { container } = render(<Markdown source={source} citationVerdicts={ALL_RESOLVED} />);
+    const paragraph = container.querySelector("p")!;
+    const list = container.querySelector("ul")!;
+    const heading = container.querySelector("h2")!;
+    const drawing = container.querySelector("[data-testid=sketch-drawing]")!;
+    for (const [raw, href] of KINDS) {
+      expectCitationLink(paragraph, raw, href, "resolved");
+      expectCitationLink(list, raw, href, "resolved");
+      expectCitationLink(drawing, raw, href, "resolved");
+    }
+    expectCitationLink(heading, RESOLVED_ITEM, "/tracker?select=GRPH-1", "resolved");
+    expect(paragraph.querySelectorAll("a[data-citation]")).toHaveLength(KINDS.length);
+    expect(list.querySelectorAll("a[data-citation]")).toHaveLength(KINDS.length);
+    // The sentence goes on after the tokens: their punctuation is not part of a link.
+    expect(paragraph.textContent).toContain(`${RESOLVED}, ${RESOLVED_ITEM}`);
+  });
+
+  it("renders every kind in a mermaid node label as a link to its route", async () => {
+    const source = ["```mermaid", "flowchart LR", ...KINDS.map(([raw], i) => `  N${i}["${raw}"]`), "```"].join("\n");
+    const { container } = render(<Markdown source={source} citationVerdicts={ALL_RESOLVED} />);
+    const diagram = await within(container).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    for (const [raw, href] of KINDS) expectCitationLink(diagram, raw, href, "resolved");
+  });
+
+  it("a heading in prose ends at a sentence mark or the end of its line, not at the end of the paragraph", () => {
+    expect(documentCitationTokens("See @prd:PRD-2#Goals, then the rest.")).toEqual(["@prd:PRD-2#Goals"]);
+    expect(documentCitationTokens("Per @prd:PRD-2#Non-goals\nthe next line is prose.")).toEqual(["@prd:PRD-2#Non-goals"]);
+    expect(documentCitationTokens("(cites @prd:PRD-2#Storage port) and @prd:PRD-4.")).toEqual([
+      "@prd:PRD-2#Storage port",
+      "@prd:PRD-4",
+    ]);
+    // A diagram label still runs to its end, as before.
+    expect(extractCitationTokens("@prd:PRD-2#Failure and switching, part 2")).toEqual([
+      "@prd:PRD-2#Failure and switching, part 2",
+    ]);
+  });
+
+  it("a token in a code span or a non-diagram fence is text and is not sent for resolving", async () => {
+    const gate = hold<DiagramCitationBatch>();
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    const resolve = vi.spyOn(api, "resolveDiagramCitations").mockReturnValue(gate.promise);
+    const source = [
+      "Cites @item:GRPH-1 but not `@item:GRPH-5` in code.",
+      "",
+      "- also not `@doc:DOC-9`",
+      "",
+      "```text",
+      "@item:GRPH-6 @prd:PRD-8",
+      "```",
+    ].join("\n");
+    const { container } = renderDocument(source);
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+    expect(resolve.mock.calls[0][1]).toEqual(["@item:GRPH-1"]);
+    expect(documentCitationTokens(source)).toEqual(["@item:GRPH-1"]);
+    for (const raw of ["@item:GRPH-5", "@doc:DOC-9", "@item:GRPH-6", "@prd:PRD-8"]) {
+      expect(container.querySelector(`a[data-citation="${raw}"]`), raw).toBeNull();
+      expect(container.textContent).toContain(raw);
+    }
+    expect(container.querySelector('a[data-citation="@item:GRPH-1"]')).not.toBeNull();
+  });
+
+  it("a prose citation reads checking, then resolved or unresolved with its reason, from the one request", async () => {
+    const gate = hold<DiagramCitationBatch>();
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    const resolve = vi.spyOn(api, "resolveDiagramCitations").mockReturnValue(gate.promise);
+    const { container } = renderDocument("Cites @item:GRPH-1 and @item:NO-SUCH.");
+    const state = (raw: string) => container.querySelector(`a[data-citation="${raw}"]`)!.getAttribute("data-citation-state");
+    expect(state("@item:GRPH-1")).toBe("checking");
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+    expect(state("@item:NO-SUCH")).toBe("checking");
+
+    gate.resolve({
+      citations: [
+        { token: "@item:GRPH-1", status: "resolved", reason: "" },
+        { token: "@item:NO-SUCH", status: "unresolved", reason: "no such item" },
+      ],
+    });
+    await waitFor(() => expect(state("@item:GRPH-1")).toBe("resolved"));
+    expect(state("@item:NO-SUCH")).toBe("unresolved");
+    const missing = container.querySelector('a[data-citation="@item:NO-SUCH"]')!;
+    expect(missing.getAttribute("data-reason")).toBe("no such item");
+    // The route reads the browser path, as diagram links do; MemoryRouter leaves it at "/".
+    expect(missing.getAttribute("href")).toBe("/tracker?select=NO-SUCH");
+    expect(container.textContent).toContain("unresolved: no such item");
+  });
+
+  it("a failed request leaves a prose citation could not check, never resolved or unresolved", async () => {
+    const gate = hold<DiagramCitationBatch>();
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    const resolve = vi.spyOn(api, "resolveDiagramCitations").mockReturnValue(gate.promise);
+    const { container } = renderDocument("- Cites @code:web/src/App.tsx");
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+    gate.reject(new Error("down"));
+    const link = () => container.querySelector('a[data-citation="@code:web/src/App.tsx"]')!;
+    await waitFor(() => expect(link().getAttribute("data-citation-state")).toBe("could-not-check"));
+    expect(link().getAttribute("title")).toBe("could not check");
+    expect(container.textContent).not.toContain("unresolved");
+  });
+
+  it("prose and two diagrams resolve in one request", async () => {
+    const gate = hold<DiagramCitationBatch>();
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    const resolve = vi.spyOn(api, "resolveDiagramCitations").mockReturnValue(gate.promise);
+    renderDocument(["Intro cites @doc:DOC-7.", "", SEVERAL].join("\n"));
+    await waitFor(() => expect(resolve).toHaveBeenCalledTimes(1));
+    expect(resolve.mock.calls[0][1]).toEqual([
+      "@doc:DOC-7",
+      "@item:GRPH-1",
+      "@code:web/src/lib/markdown.tsx",
+      "@prd:PRD-2#Rendering and failure states",
+    ]);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(resolve).toHaveBeenCalledTimes(1);
   });
 });
