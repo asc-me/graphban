@@ -91,6 +91,11 @@ _UNREADABLE = "the box could not read the stored CI pull observation"
 #: `refusal_clause` reads them for an item that has no head of its own to match.
 PULL_KEY_PREFIX = "pull/"
 HEAD_NOT_FOUND = "the box could not find the pull request's head commit"
+#: GRPH-2873 (P136 Origin). An item whose repository is `cursor.com/…` named Origin as its
+#: source of truth. The box does not ask GitHub about it — not with a token, not without
+#: one — and with no Origin installation that is the stated reason, before any call.
+ORIGIN_NO_INSTALLATION = ("the box does not read GitHub checks for an Origin repository "
+                          "(cursor.com), and no Origin installation is in use")
 
 
 def last_error() -> str | None:
@@ -226,7 +231,12 @@ def _poll_gap() -> float:
 def _poll(db: Session, clock: float) -> None:
     if clock < _read_backoff():
         return
-    candidates, headless = _candidates(db)
+    candidates, headless, origin = _candidates(db)
+    if origin:
+        # Named before the token is even read: an Origin item never reaches GitHub, so
+        # whether a token is set says nothing about it.
+        _blame_all(db, [row for row in origin if len(row) == 4], ORIGIN_NO_INSTALLATION)
+        _blame_pulls(db, [row for row in origin if len(row) == 5], ORIGIN_NO_INSTALLATION)
     token = (settings.github_token or "").strip()
     if not token:
         # Unauthenticated REST is 60 calls/hour shared with the update check.
@@ -728,7 +738,8 @@ def _name(run, default: str = "check") -> str:
     return str(run.get("name") or default)
 
 
-def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tuple]]:
+def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tuple],
+                                      list[tuple]]:
     """Review items with a linked GitHub PR and no passing `suite_green` yet,
     split by whether the server knows the head.
 
@@ -740,23 +751,32 @@ def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tup
     which `_lookup_head` asks GitHub about first (GRPH-1925). Dropping those was
     the defect: a PR that would never be polled looked exactly like one waiting
     for CI.
+
+    The third list holds the rows, in either shape, of items whose repository is
+    Origin (`cursor.com/…`, GRPH-2873): none of them is asked about on GitHub.
     """
+    from app.services import projects as projects_svc
+
     rows = db.scalars(select(Item).where(Item.status == "review")).all()
     known: list[tuple[Item, str, str, str]] = []
     unknown: list[tuple] = []
+    origin: list[tuple] = []
     for item in rows:
         url = _pull_url(item)
         match = _GH_PR.search(url or "")
         if match is None:
             continue
+        on_origin = projects_svc.is_origin_repo(items_svc.item_repo(db, item))
         sha = _head(item)
         if not sha:
-            unknown.append((item, match.group(1), match.group(2), match.group(3), url))
+            row = (item, match.group(1), match.group(2), match.group(3), url)
+            (origin if on_origin else unknown).append(row)
             continue
         if _answered(item, sha):
             continue
-        known.append((item, sha, match.group(1), match.group(2)))
-    return known, unknown
+        row = (item, sha, match.group(1), match.group(2))
+        (origin if on_origin else known).append(row)
+    return known, unknown, origin
 
 
 def _pull_key(owner: str, repo: str, number: str) -> str:

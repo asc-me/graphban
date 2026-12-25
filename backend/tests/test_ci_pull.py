@@ -1112,3 +1112,73 @@ def test_the_pull_route_and_its_token_scope_are_documented():
     assert "Do not open a tunnel" in exposure
     assert "CI_PULL_SECONDS" in config
     assert "does not fall through" in config
+
+
+# ---- an Origin repository (GRPH-2873) ------------------------------------------------
+
+@pytest.fixture()
+def origin_project(db):
+    """The project's `repo_url` changed to `cursor.com/…`, put back afterwards."""
+    from app.models import Project
+    from app.services import projects as projects_svc
+    project = db.get(Project, "core")
+    before = list(project.repos or [])
+    projects_svc.set_repo_url(project, "https://cursor.com/codebase/graphban.git")
+    db.commit()
+    yield project
+    projects_svc.set_repos(project, before)
+    db.commit()
+
+
+@pytest.mark.parametrize("token", ["test-token", ""])
+def test_changing_repo_url_to_cursor_com_makes_no_github_call(db, monkeypatch, origin_project,
+                                                              token):
+    monkeypatch.setattr(settings, "github_token", token, raising=False)
+    head = _sha("origin-head")
+    item = _item(db, head=head)
+    calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
+    ci_pull.run_once(db, now=0)
+    assert calls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    with pytest.raises(items_svc.MissingAttestation) as exc:
+        items_svc.update_item(db, item.id, status="done")
+    assert ci_pull.ORIGIN_NO_INSTALLATION in str(exc.value)
+
+
+def test_an_origin_pr_with_no_head_is_not_looked_up_on_github(db, monkeypatch, origin_project):
+    item = _item(db, head=_sha("x"))
+    item.head_commit = ""
+    db.commit()
+    assert ci_pull._head(item) == ""
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, {"head": {"sha": _sha("y")}}))
+    ci_pull.run_once(db, now=0)
+    assert calls == []
+
+
+def test_an_item_naming_an_origin_repo_is_skipped_while_its_neighbour_is_polled(db, monkeypatch):
+    origin = _item(db, head=_sha("on-origin"))
+    origin.repo = "cursor.com/codebase/graphban"
+    db.commit()
+    github = _item(db, head=_sha("on-github"))
+    calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
+    ci_pull.run_once(db, now=0)
+    assert [c["url"] for c in calls if _sha("on-origin") in c["url"]] == []
+    assert any(_sha("on-github") in c["url"] for c in calls)
+    db.refresh(github)
+    assert _suite(github)
+
+
+@pytest.mark.parametrize("url,origin", [
+    ("cursor.com/codebase/app", True),
+    ("https://cursor.com/codebase/app.git", True),
+    ("git@cursor.com:codebase/app", True),
+    ("github.com/acme/app", False),
+    ("notcursor.com/acme/app", False),
+    ("", False),
+    (None, False),
+    ("not a url", False),
+])
+def test_is_origin_repo(url, origin):
+    from app.services import projects as projects_svc
+    assert projects_svc.is_origin_repo(url) is origin

@@ -78,7 +78,99 @@ def _call_limit(args: tuple[str, ...]) -> str:
     return "graphql"
 
 
+#: GRPH-2873 (P136 Origin). A checkout whose remote is on this host names Origin as its source
+#: of truth: gbfleet does not call `gh` for it, mirror or not. backend/app/services/projects.py:
+#: ORIGIN_HOST is the same rule on the box (a separate distribution cannot import it).
+ORIGIN_HOST = "cursor.com"
+ORIGIN_NO_INSTALLATION = ("this repository is on Origin (cursor.com): gbfleet does not call "
+                          "GitHub or gh for it, and no Origin installation is in use")
+_REMOTE_HOST = re.compile(r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)|(?:[^@/]*@)?([^/:]+):)",
+                          re.IGNORECASE)
+_origin_remotes: dict[str, bool] = {}
+
+
+def _remote_host(url: str) -> str:
+    """The host of a git remote URL (`https://h/o/r`, `ssh://git@h:22/o/r`, `git@h:o/r`), or ''."""
+    match = _REMOTE_HOST.match((url or "").strip())
+    if match is None:
+        return ""
+    return (match.group(1) or match.group(2) or "").lower()
+
+
+def is_origin_remote(url: str) -> bool:
+    host = _remote_host(url)
+    return bool(host) and (host == ORIGIN_HOST or host.endswith("." + ORIGIN_HOST))
+
+
+def _git_config_file(repo: Path) -> Path | None:
+    """The config file of the repository `repo` sits in: `.git/config`, or for a worktree the
+    common directory's (`.git` is then a `gitdir:` file and `commondir` points home)."""
+    for here in (repo, *repo.parents):
+        dot = here / ".git"
+        if dot.is_dir():
+            return dot / "config"
+        if dot.is_file():
+            text = dot.read_text(errors="replace").strip()
+            if not text.startswith("gitdir:"):
+                return None
+            gitdir = Path(text[len("gitdir:"):].strip())
+            if not gitdir.is_absolute():
+                gitdir = (here / gitdir).resolve()
+            common = gitdir / "commondir"
+            if common.is_file():
+                target = Path(common.read_text(errors="replace").strip())
+                gitdir = target if target.is_absolute() else (gitdir / target).resolve()
+            return gitdir / "config"
+    return None
+
+
+_REMOTE_SECTION = re.compile(r'^\s*\[\s*remote\s+"([^"]*)"\s*\]\s*$')
+_SECTION = re.compile(r"^\s*\[")
+_URL_LINE = re.compile(r"^\s*url\s*=\s*(.*?)\s*$", re.IGNORECASE)
+
+
+def _remote_url(repo: Path) -> str:
+    """`origin`'s URL, else the first remote's, read from the git config FILE — no network and
+    no subprocess (so a stubbed `gh` sees no extra call). '' when it cannot be read."""
+    try:
+        config = _git_config_file(Path(repo))
+        text = config.read_text(errors="replace") if config is not None else ""
+    except OSError:
+        return ""
+    urls: dict[str, str] = {}
+    current = None
+    for line in text.splitlines():
+        section = _REMOTE_SECTION.match(line)
+        if section:
+            current = section.group(1)
+            continue
+        if _SECTION.match(line):
+            current = None
+            continue
+        url = _URL_LINE.match(line)
+        if current is not None and url and current not in urls:
+            urls[current] = url.group(1).strip('"')
+    return urls.get("origin") or next(iter(urls.values()), "")
+
+
+def origin_refusal(repo: Path | str) -> str:
+    """ORIGIN_NO_INSTALLATION when `repo`'s remote is an Origin repository, else ''.
+
+    Read once per path. A remote that cannot be read is not Origin — the call goes on and
+    fails, or not, as it did before.
+    """
+    key = str(repo)
+    if key not in _origin_remotes:
+        _origin_remotes[key] = is_origin_remote(_remote_url(Path(key)))
+    return ORIGIN_NO_INSTALLATION if _origin_remotes[key] else ""
+
+
 def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
+    # GRPH-2873. An Origin repository fails here, before gh, the rate gate or its login probe:
+    # the refusal reads as a failed call whose stderr names why.
+    refused = origin_refusal(repo)
+    if refused:
+        return subprocess.CompletedProcess(["gh", *args], 1, "", refused)
     # GRPH-2633. The identity's budget gates every gh call: while a rate limit holds the
     # budget this call draws on, no real call is made before the reset — the answer reads
     # as the same limit, so the caller waits exactly as it would on a real one. A call that

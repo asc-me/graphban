@@ -675,6 +675,29 @@ def normalize_repo_url(raw: str | None) -> str | None:
     return f"{m.group(1) or m.group(2)}/{path}".lower()
 
 
+#: GRPH-2873 (P136 Origin). A `repo_url` on this host names Origin as the source of truth.
+#: Whether such a repository is also mirrored on GitHub is not decided here: the person keeps
+#: `repo_url` on the host that is the source of truth, and the box does not call GitHub or
+#: `gh` for it. fleet/src/gbfleet/propose.py:ORIGIN_HOST is the same rule on the drain side.
+ORIGIN_HOST = "cursor.com"
+
+
+def is_origin_repo(repo_url: str | None) -> bool:
+    """Whether `repo_url` is an Origin repository (`cursor.com/…`, any spelling of a remote).
+
+    Blank or unparseable is False: "cannot tell" is not Origin, so nothing that worked before
+    stops on a malformed value it never parsed.
+    """
+    try:
+        norm = normalize_repo_url(repo_url)
+    except ValueError:
+        return False
+    if not norm:
+        return False
+    host = norm.split("/", 1)[0]
+    return host == ORIGIN_HOST or host.endswith("." + ORIGIN_HOST)
+
+
 def set_repos(project: Project, raw: list[str] | None) -> list[str]:
     """Replace the project's repositories (GRPH-2689). Each normalized; duplicates dropped,
     first spelling's position kept; `repo_url` becomes the first entry (None when empty), so
