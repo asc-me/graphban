@@ -7568,6 +7568,128 @@ def _registered_command(program: str, sub: str, dirs: list[str],
     return None
 
 
+def prd_commands(text: str) -> dict[str, str]:
+    """`{sub: "program sub"}` for each backticked `program sub` the text names (GRPH-3061).
+
+    A subcommand two programs both have (P151's `gban doctor` beside `gbfleet doctor`) is the
+    program's the text names the most commands of; on a tie it says nothing about which
+    program a bare word means, and is left out.
+    """
+    seen: dict[str, set[str]] = {}
+    for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", text or "")):
+        match = _CLI_COMMAND.match(" ".join(span.group(1).split()))
+        if match:
+            seen.setdefault(match.group(2).lower(), set()).add(match.group(1).lower())
+    weight: dict[str, int] = {}
+    for progs in seen.values():
+        for prog in progs:
+            weight[prog] = weight.get(prog, 0) + 1
+    out: dict[str, str] = {}
+    for sub, progs in seen.items():
+        ranked = sorted(progs, key=lambda p: -weight[p])
+        if len(ranked) == 1 or weight[ranked[0]] > weight[ranked[1]]:
+            out[sub] = f"{ranked[0]} {sub}"
+    return out
+
+
+#: Spaces and tabs with at most one line break among them: a list that wraps onto the next
+#: line of its paragraph is one list. Never a blank line, which ends the paragraph: the
+#: break is not taken when the line after it is empty or only spaces, so two gaps in a row
+#: (after a comma, and after its `and`) cannot cross one between them.
+_RUN_GAP = r"[ \t]*(?:\n(?![ \t]*\n)[ \t]*)?"
+
+#: A run of backticked tokens joined by commas, `and`, `or` or a slash: "`seats`, `agents` and
+#: `keys`", anywhere on a line. Group 1 is the list marker when the run opens its line (and
+#: is unset for a run in mid-sentence), group 2 the run. The `^` is inside the optional
+#: group: outside it, only a run at the start of a line matched at all. The joiner crosses a
+#: line break (`_RUN_GAP`), so "`seats`, `agents` and\n  `keys`" in a hard-wrapped PRD is one
+#: run; the next token must still be a backticked word, so a new list item's marker ends it.
+_TICK_RUN = re.compile(
+    r"(?m)(^[ \t]*(?:[-*+]|\d+[.)])?[ \t]*)?"
+    r"(`[^`\n]+`(?:" + _RUN_GAP
+    + r"(?:," + _RUN_GAP + r"(?:(?:and|or)(?=[ \t\n]))?|and|or|/|&)" + _RUN_GAP
+    + r"`[^`\n]+`)*)")
+
+
+def listed_command_words(text: str, commands: dict[str, str]) -> dict[str, str]:
+    """`{word: "program word"}` for a bare backticked word the text lists as a command.
+
+    GRPH-3061, from P151's Commands section: "- `seats`, `agents` and `keys`: live entries
+    are listed by default". The PRD names `gban keys`, and these are its commands, not
+    `backend/app/services/keys.py`. A bare word is a command only when `commands` (the PRD's
+    `prd_commands`) has it and the text lists it as one: at the head of a list item, or in
+    a run of backticked words two of which are the PRD's commands. A command the run gives
+    in full counts as one of the two: in "`gban seats` and `keys` list" the bare `keys` is
+    a command as well.
+    """
+    out: dict[str, str] = {}
+    if not commands:
+        return out
+    body = _blank_quoted_spans(_FENCED_BLOCK.sub(" ", text or ""))
+    for match in _TICK_RUN.finditer(body):
+        words = [" ".join(w.split()) for w in _BACKTICK_SPAN.findall(match.group(2))]
+        hits = [w for w in words if _PLAIN_WORD.fullmatch(w.lower()) and w.lower() in commands]
+        full = [w for w in words if (named := _CLI_COMMAND.match(w))
+                and commands.get(named.group(2).lower())
+                == f"{named.group(1).lower()} {named.group(2).lower()}"]
+        lead = match.group(1) or ""
+        heads_item = bool(lead.strip()) and bool(
+            re.match(r"[ \t]*[:—–-]", body[match.end():]))
+        if hits and (heads_item or len(hits) + len(full) >= 2):
+            for w in hits:
+                out.setdefault(w.lower(), commands[w.lower()])
+    return out
+
+
+def command_home(nodes, edges, command: str) -> tuple[str, str] | None:
+    """`(path, evidence)` for the existing file the code graph says implements or registers
+    the command `program sub`; None when the graph does not know it (GRPH-3061).
+
+    The same placement a section's touchpoints use, never a create: a command the graph does
+    not hold is still unplaced.
+    """
+    for order, path, evidence, create in _resolve_named_things(nodes, f"`{command}`", edges):
+        if order == 3 and not create:
+            return path, evidence
+    return None
+
+
+#: How `program_home`'s evidence opens, so `_thin_reason` can tell its one touchpoint apart.
+_PROGRAM_HOME_WHY = "the section names no file;"
+
+
+def program_home(nodes, text: str, prd_body: str, title: str) -> tuple[str, str] | None:
+    """`(directory, evidence)` of the one program a section with no file is about (GRPH-3061).
+
+    P151 is about gban's printed output: "Terminal behaviour" names no file, no symbol and no
+    command, yet every word of it is gban's. The programs are those the PRD names commands of
+    (`gban doctor`); the section's own words say which, else the PRD's title does. Two, or
+    none, say nothing.
+    """
+    programs: set[str] = set()
+    for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", prd_body or "")):
+        match = _CLI_COMMAND.match(" ".join(span.group(1).split()))
+        if match:
+            programs.add(match.group(1).lower())
+    homes = {p: d for p in programs
+             if (d := [x for x in _sibling_dirs(nodes, p) if not _is_dot_path(x)])}
+
+    def said(where: str) -> list[str]:
+        return [p for p in homes
+                if re.search(rf"(?<![\w-]){re.escape(p)}(?![\w-])", where or "", re.IGNORECASE)]
+
+    for where, whose in ((text, "the section"), (title, "the PRD's title")):
+        named = said(where)
+        if len(named) == 1:
+            program = named[0]
+            return homes[program][0], (
+                f"{_PROGRAM_HOME_WHY} {whose} says it is about `{program}`, whose "
+                f"commands the PRD names and whose code the graph puts here")
+        if named:
+            return None
+    return None
+
+
 #: A bare program, the first word of a command: `gbfleet`, `gban`.
 _PROGRAM_TOKEN = re.compile(r"^[A-Za-z][\w.-]*$")
 
@@ -7785,6 +7907,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
                           creates: dict[str, str] | None = None,
                           qualifiers: dict[str, str] | None = None,
                           unplaced: list[str] | None = None,
+                          commands: dict[str, str] | None = None,
                           ) -> list[tuple[int, str, str, bool]]:
     """`(order, path, evidence, create)` for the names in `text` the graph can place.
 
@@ -7813,6 +7936,9 @@ def _resolve_named_things(nodes, text: str, edges=None,
     exactly one file holds it (GRPH-2922), and a plain word among them places only when the
     section names its home beside the word (GRPH-2671). A name written as a call (`foo()`)
     is not a plain word.
+
+    `commands`, when given, is `listed_command_words` for `text`: a bare word the section
+    lists among the PRD's commands (`keys` beside `gban keys`) is that command (GRPH-3061).
     """
     symbols: dict[str, list[str]] = {}
     members: dict[str, list[str]] = {}
@@ -7898,6 +8024,8 @@ def _resolve_named_things(nodes, text: str, edges=None,
     #: GRPH-2922. Names the section writes as a call: `foo()` is a function, not English.
     called = {m.group(1).lower() for m in _CALL_SPAN.finditer(_FENCED_BLOCK.sub(" ", text or ""))}
     for token, kind in _named_things(text):
+        if kind == "name" and token.lower() in (commands or {}):
+            token, kind = commands[token.lower()], "command"
         if kind == "name":
             low = token.lower()
             plain = _PLAIN_WORD.fullmatch(token) is not None and low not in called
@@ -10541,8 +10669,13 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     found: dict[str, dict] = {}
 
     creates: dict[str, str] = {}
+    #: Every path a placement rule offered, kept or not. A name that resolved and was then
+    #: left out (a read, a web path in a backend piece) is still a name the text gave.
+    offered: list[str] = []
 
     def add(path: str, evidence: str, create: bool = False, outright: bool = False) -> None:
+        if path:
+            offered.append(path)
         if (not create and not outright and "web" in example_layers and not describes_ui
                 and touchpoint_area(path).lower() == "web"):
             return
@@ -10591,8 +10724,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     surface_paths: set[str] = set()
     unchanged_files: set[str] = set()
     described_web: set[str] = set()
+    listed_commands = listed_command_words(raw, prd_commands(getattr(prd, "body", "") or ""))
     for _order, path, evidence, create in _resolve_named_things(nodes, raw, edges, creates,
-                                                                qualifiers):
+                                                                qualifiers,
+                                                                commands=listed_commands):
+        offered.append(path)
         named_here = _NAMES_BACKTICK.search(evidence or "")
         if not create and named_here and _unchanged_read_path(raw, named_here.group(1)):
             # GRPH-2680. The section named the tool as a path that already exists and
@@ -10689,6 +10825,21 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         add(entry["path"], entry["evidence"], entry["create"])
         if entry.get("records") and entry["path"] in found:
             found[entry["path"]].setdefault("records", []).extend(entry["records"])
+    # GRPH-3061. P151's "Terminal behaviour" names no file and no command, and nothing in
+    # it resolves; the PRD is about gban's output, so the section's work is gban's code, and
+    # a search hit outside it (a backend file whose summary also says "output") is not.
+    # Only when the text gave the graph nothing at all. P127's "the `gbfleet mcp` entry …
+    # unchanged" resolves `mcp.py` and leaves it out, and P138's web piece names `gban
+    # harness test <name>` as what the page prints: neither is a section with nothing
+    # named, and a split piece like those keeps its section's list.
+    program_dir = None
+    if not found and not offered and not listed_commands and not any(
+            kind == "command" for _token, kind in _named_things(raw)):
+        program_dir = program_home(nodes, raw, getattr(prd, "body", "") or "",
+                                   getattr(prd, "title", "") or "")
+        if program_dir:
+            surface_paths.add(f"{program_dir[0]}/")
+            add(f"{program_dir[0]}/", program_dir[1])
     _lap("graph", graph_clock)
     with _phase("search"):
         try:
@@ -10700,6 +10851,8 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         # `named`, not `found`: a container dropped for shadowing must not come back
         # on a score, which would put the crowding GRPH-1910 was filed for back.
         if path in named:
+            continue
+        if program_dir and not path.startswith(f"{program_dir[0]}/"):
             continue
         if path in unchanged_files and path not in found:
             # The only reason this file is near the section is a tool the section
@@ -13893,6 +14046,10 @@ def _names_past_the_command(text: str, command: str) -> str:
 
 def _thin_reason(text: str, evidence: list[dict]) -> str:
     """Why a command-only proposal is thin, or "" when it is not (GRPH-2725)."""
+    if len(evidence) == 1 and (evidence[0].get("evidence") or "").startswith(_PROGRAM_HOME_WHY):
+        # GRPH-3061. The section names no file; its one touchpoint is its program's tree.
+        return (f"only touchpoint {evidence[0].get('path') or ''} is the program's directory; "
+                "the section names no file or command, and no name the code graph places")
     command = _one_command_touchpoint(evidence)
     if not command:
         return ""
@@ -14935,7 +15092,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     blocks, unplaced_symbols = blocks_svc.propose(
         [(pr["section"], bodies.get(pr["section"], ""), pr["_all_clauses"])
          for pr in proposals],
-        live_nodes, graph_edges, gone_files)
+        live_nodes, graph_edges, gone_files, prd_text=prd.body or "")
     for pr in proposals:
         pr["blocks"] = [b["id"] for b in blocks if pr["section"] in b["sections"]]
         pr["unplaced_symbols"] = unplaced_symbols[pr["section"]]
@@ -14984,7 +15141,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     item = _file_beside_blocks(
                         db, prd, pr, rest, filed[pr["section"]], context,
                         blocks_svc.place(rest, bodies.get(pr["section"], ""),
-                                         live_nodes, graph_edges, gone_files))
+                                         live_nodes, graph_edges, gone_files,
+                                         prd_text=prd.body or ""))
                     created.append(item.id)
                     filed[pr["section"]].append((item.id, item.key))
                     behaviour_ids[pr["section"]].append(item.id)

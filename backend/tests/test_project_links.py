@@ -537,3 +537,61 @@ def test_a_person_reads_and_writes_the_contract_through_the_link(client, auth):
     assert owner_read.json()["reporter"]["name"] == "Tess Lee"
     linker_read = client.get(f"/api/items/{filed['id']}", headers=linker)
     assert linker_read.status_code == 404, linker_read.text
+
+
+def test_a_person_not_on_the_owner_proposes_through_the_link_and_a_rule_refuses(client, auth):
+    source = _project(client, auth, "Propose Source")
+    target = _project(client, auth, "Propose Target")
+    link_id = client.post(
+        f"/api/projects/{source}/links", json={"to_project_id": target}, headers=auth,
+    ).json()["id"]
+    linker = _register(client, "Pia Lee", "pia-propose@example.com", "piapropose")
+    pia = client.get("/api/auth/me", headers=linker).json()["id"]
+    s = SessionLocal()
+    try:
+        s.add(Membership(user_id=pia, project_id=source, role="member", access="write"))
+        s.commit()
+        from app.services import lines as lines_svc
+        lines_svc.create_line(s, target)
+    finally:
+        s.close()
+
+    url = f"/api/project-links/{link_id}/contract"
+    # Pia is not a member of the owning project.
+    s = SessionLocal()
+    try:
+        assert s.scalar(select(Membership).where(
+            Membership.user_id == pia, Membership.project_id == target)) is None
+    finally:
+        s.close()
+
+    r = client.put(url, json={"body": "Contract from Pia"}, headers=linker)
+    assert r.status_code == 200, r.text
+    filed = r.json()["filed"]
+    assert filed["project_id"] == target
+    item = client.get(f"/api/items/{filed['id']}", headers=auth).json()
+    assert f"user:{pia}" in item["description"]
+    assert link_id in item["description"]
+
+    # A rule that drops `file` refuses the proposal, names itself, files nothing.
+    from app.models import Item
+    s = SessionLocal()
+    try:
+        before = len(list(s.scalars(select(Item).where(Item.project_id == target))))
+    finally:
+        s.close()
+    mp = pytest.MonkeyPatch()
+    mp.setattr(project_links_svc, "_active_link_rules", lambda db, lk: [
+        ("custom.nofile", frozenset({"read", "edit", "withdraw", "note"}))])
+    try:
+        refused = client.put(url, json={"body": "Another contract"}, headers=linker)
+    finally:
+        mp.undo()
+    assert refused.status_code == 403, refused.text
+    assert "custom.nofile" in refused.text
+    s = SessionLocal()
+    try:
+        after = len(list(s.scalars(select(Item).where(Item.project_id == target))))
+    finally:
+        s.close()
+    assert after == before

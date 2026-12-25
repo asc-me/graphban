@@ -26,10 +26,10 @@ from app.services import events as events_svc
 _REVERTIBLE = {"update_item", "update_prd", "grill_apply", "edit_diagram"}  # prior_value can be re-applied
 
 
-def _ctx(db: Session, thread: AssistantThread, user_id: str) -> at.ToolContext:
+def _ctx(db: Session, thread: AssistantThread, user_id: str, defer=None) -> at.ToolContext:
     return at.ToolContext(db=db, user_id=user_id, project_id=thread.project_id,
                           entity_type=thread.entity_type, entity_id=thread.entity_id,
-                          thread_id=thread.id)
+                          thread_id=thread.id, defer=defer)
 
 
 def process_call(
@@ -92,7 +92,8 @@ def list_pending(db: Session, thread_id: str) -> list[AssistantProposedAction]:
     return [a for a in _thread_actions(db, thread_id) if a.status == "pending"]
 
 
-def apply(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantProposedAction | None, str]:
+def apply(db: Session, action_id: str, *, user_id: str,
+          defer=None) -> tuple[AssistantProposedAction | None, str]:
     """Execute a pending proposal: authz-re-checked, prior value captured, audited. Returns
     (action, result_text). Non-pending or unauthorized → an error string, no state change."""
     action = db.get(AssistantProposedAction, action_id)
@@ -101,7 +102,7 @@ def apply(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantPropos
     if action.status != "pending":
         return action, f"already {action.status}"
     thread = db.get(AssistantThread, action.thread_id)
-    ctx = _ctx(db, thread, user_id)
+    ctx = _ctx(db, thread, user_id, defer)
 
     prior = _capture_prior(db, ctx, action)  # snapshot BEFORE the change, for revert
     result = at.dispatch(ctx, ToolCall(id=action.id, name=action.tool, input=action.args))
