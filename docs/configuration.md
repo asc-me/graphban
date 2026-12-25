@@ -85,6 +85,13 @@ in-app alert works whether or not push does.
 | `LOG_JSON` | `false` | Structured logs. On for anything with log search |
 | `REDIS_URL` | *(empty)* | Empty keeps rate-limit state in process, which is per-worker rather than per-deployment |
 | `SYNC_DIR` | `/data/sync` | Directory the file sync writes to (blobs go under `blobs/` in it) unless a sync target configured in the app names its own folder. Default `/data/sync`; it must exist and be writable by the API, so mount a volume there |
+| `SPEC_STORE` | `local` | GRPH-3016. Which storage adapter holds documents, read once at start. `local` keeps today's folders under `SYNC_DIR` (and the blob directory set in the app). `s3` uses any S3-compatible store (AWS S3, MinIO, Cloudflare R2, Ceph) configured by the `S3_*` settings below; document blobs are stored at `<S3_PREFIX>/blobs/<sha256>`. Any other value stops start-up with an error naming it. Switching does not copy bytes already stored. |
+| `S3_ENDPOINT` | _(empty)_ | GRPH-3016. Base URL of the S3-compatible store, e.g. `https://s3.us-east-1.amazonaws.com` or `http://minio:9000`. Requests are path-style (`<endpoint>/<bucket>/<key>`). Required when `SPEC_STORE=s3`. |
+| `S3_BUCKET` | _(empty)_ | GRPH-3016. Bucket documents are kept in. Required when `SPEC_STORE=s3`. |
+| `S3_PREFIX` | _(empty)_ | GRPH-3016. Key prefix inside the bucket, so several boxes can share one bucket. |
+| `S3_REGION` | `us-east-1` | GRPH-3016. Region used to sign requests (SigV4). Most non-AWS stores accept `us-east-1`. |
+| `S3_ACCESS_KEY_ID` | _(empty)_ | GRPH-3016. Access key for the store; `AWS_ACCESS_KEY_ID` is read when this is unset. |
+| `S3_SECRET_ACCESS_KEY` | _(empty)_ | GRPH-3016. Secret key for the store; `AWS_SECRET_ACCESS_KEY` is read when this is unset. |
 | `SYNC_CLOUD_URL`, `SYNC_API_KEY` | *(empty)* | Local → console code-graph push. Point the URL at the Graphban console. Until `cloud.graphban.dev` is that console, use `https://graphban-console-console-production-ascme-labs.unkey.app` |
 | `WORK_SUMMARY_PUSH` | `true` | GRPH-P121. The one switch for the weekly work summary a linked box sends to the console (`POST /api/sync/work-summary`): weekly sums of attempts, tokens, time and items per mapped project, no ids, titles or names. It is sent on each sync only after the console's box-push receipt lists `work_summary`. `false` sends nothing. |
 | `UPSTREAM_FEEDBACK_URL` | `https://feedback.asc-me.dev/api/public/requests` | Where `report_graphban_issue` sends |
