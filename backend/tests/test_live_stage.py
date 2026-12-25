@@ -211,6 +211,28 @@ def test_stages_endpoint(client, auth):
     assert client.get("/api/live/stages?project_id=core").status_code in (401, 403)
 
 
+def test_online_agents_is_who_is_on_not_the_sum_of_stages(db, proj, owner_key):
+    """GRPH-2936: one agent holding a ticket in build and one in review counts at both stages,
+    so the strip sums to 2 while one agent is on. An online agent holding nothing counts at no
+    stage but is on. The Dashboard reads `online_agents`, never the strip's sum."""
+    busy = fleet.register_agent(db, project_id=proj, api_key=owner_key, label="busy")
+    building = _item(db, proj, status="in_progress")
+    reviewing = _item(db, proj, status="review")
+    building.claimed_by = busy.id
+    reviewing.claimed_by = busy.id
+    db.commit()
+
+    got = stage_svc.project_stage_counts(db, proj)
+    stages = {s["stage"]: s["agents"] for s in got["stages"]}
+    assert stages["build"] == 1 and stages["review"] == 1
+    assert got["online_agents"] == 1
+
+    fleet.register_agent(db, project_id=proj, api_key=owner_key, label="idle")
+    got = stage_svc.project_stage_counts(db, proj)
+    assert sum(s["agents"] for s in got["stages"]) == 2
+    assert got["online_agents"] == 2
+
+
 def _taken(read: dict) -> datetime:
     at = datetime.fromisoformat(read["served_at"])
     assert at.tzinfo is not None
