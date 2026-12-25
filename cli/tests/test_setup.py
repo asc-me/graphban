@@ -1385,6 +1385,7 @@ def test_no_match_is_an_error_not_a_fallback(tmp_path):
 
     assert "unable to resolve a project" in str(exc.value)
     assert "core" in str(exc.value), "did not say what it could have matched"
+    assert "gban adopt" in str(exc.value)
 
 
 def test_a_stored_default_is_refused_and_named(tmp_path):
@@ -1401,6 +1402,7 @@ def test_a_stored_default_is_refused_and_named(tmp_path):
     said = str(exc.value)
     assert "deliberately NOT used" in said
     assert "--project a" in said, "refused without saying how to proceed"
+    assert "gban adopt" in said, "refused without naming the verb that creates a project"
 
 
 def test_a_directory_matching_two_projects_is_refused(tmp_path):
