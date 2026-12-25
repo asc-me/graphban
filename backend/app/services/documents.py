@@ -53,6 +53,9 @@ REFERENCE = "reference"
 BLOB_STATUSES = ("none", "pending", "stored")
 # Bumped when chunking changes. Stored on every chunk; re-extraction is explicit.
 EXTRACTOR_VERSION = "1"
+# A vector match below this cosine is a weak neighbour, not a hit: a chunk whose text holds
+# every query term ranks ahead of it (GRPH-3001).
+SIMILARITY_FLOOR = 0.3
 
 
 def new_id() -> str:
@@ -419,8 +422,9 @@ def to_dict(doc: Document) -> dict:
 
 
 def default_backend(db: Session | None = None):
-    """The box's blob directory (GRPH-1320: `sync_storage_config.blob_dir`, default
-    `<SYNC_DIR>/blobs`). Changing it does not move bytes already stored."""
+    """The blob store of the configured adapter (GRPH-3017): `SPEC_STORE=s3`, the bucket at
+    `blobs/<sha256>`; `local`, the box's blob directory (GRPH-1320: `sync_storage_config.blob_dir`,
+    default `<SYNC_DIR>/blobs`). Changing either does not move bytes already stored."""
     from app.services.sync_storage import blob_backend
 
     return blob_backend(db)
@@ -588,7 +592,8 @@ def search_docs(
     Ranked by vector when the query and a chunk both have one; a chunk stored without a vector
     is matched by substring (`match: "text"`). A cosine and a term count do not compare, so
     the two rankings alternate: appending one to the other cut every text match off at `top_k`
-    (GRPH-2804). `text_matches_cut` counts the text matches `top_k` still left out. A hit is not the spec: open the section
+    (GRPH-2804). A chunk whose text holds every query term ranks ahead of any vector match
+    below `SIMILARITY_FLOOR` (GRPH-3001). `text_matches_cut` counts the text matches `top_k` still left out. A hit is not the spec: open the section
     with `get_prd` / `get_document`.
     """
     from app.embeddings import cosine_similarity
@@ -710,12 +715,30 @@ def search_docs(
     # does; then the exact match is returned even at top_k=1.
     text_leads = bool(text_ranked) and text_ranked[0][0][0] > vector_terms
     first, second = (lexical_hits, semantic) if text_leads else (semantic, lexical_hits)
-    merged = [h for pair in zip_longest(first, second) for h in pair if h is not None]
+    alternated = [h for pair in zip_longest(first, second) for h in pair if h is not None]
+    # A vector match below the floor waits until every chunk holding all the query's terms
+    # has been placed; a partial text match still alternates with it.
+    n_terms = len(set(terms))
+    full_left = sum(1 for r, _ in text_ranked if r[0] == n_terms)
+    merged: list[dict] = []
+    weak: list[dict] = []
+    for h in alternated:
+        if h["match"] == "vector" and h["score"] < SIMILARITY_FLOOR and full_left:
+            weak.append(h)
+            continue
+        merged.append(h)
+        if h["match"] == "text" and lexical(h)[0] == n_terms:
+            full_left -= 1
+            if not full_left:
+                merged.extend(weak)
+                weak = []
+    merged.extend(weak)
     k = max(1, int(top_k))
     hits = merged[:k]
     text_cut = sum(1 for h in merged[k:] if h["match"] == "text")
     ranking = ("lexical" if not semantic else "semantic" if not lexical_hits else "mixed")
     out = {"results": hits, "ranking": ranking, "text_matches_cut": text_cut,
+           "similarity_floor": SIMILARITY_FLOOR,
            "include_drafts": include_drafts, "include_design": include_design,
            "include_reference": include_reference, "kinds": list(search)}
     if status is not None:
@@ -728,7 +751,9 @@ def search_docs(
                                if ranking == "lexical" else
                                "some chunks have no vector; those were matched by substring "
                                "(match: text, score: occurrences) and alternate with the "
-                               "vector-ranked ones (match: vector, score: cosine)")
+                               "vector-ranked ones (match: vector, score: cosine); a chunk "
+                               f"holding every query term ranks ahead of a vector match "
+                               f"below cosine {SIMILARITY_FLOOR}")
         if text_cut:
             out["ranking_note"] += f"; {text_cut} substring match(es) were cut by top_k"
     if not hits:

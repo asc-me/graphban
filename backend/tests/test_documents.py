@@ -447,6 +447,57 @@ def test_the_reply_counts_text_matches_cut_by_top_k(db, pid, monkeypatch):
     assert "2 substring match(es) were cut by top_k" in r["ranking_note"]
 
 
+# ---- GRPH-3001: a chunk holding every term ranks ahead of a weak vector match ----
+
+def _weakly_embedded(db, pid, monkeypatch, *, plain: int):
+    """Six embedded chunks orthogonal to the query (cosine 0, below the floor) that still
+    contain "acceptance", so the vector side is not out-termed; plus `plain` PRDs with no
+    vector whose chunks contain every query term."""
+    from app.config import settings
+    from app.models import DocumentChunk
+    import app.embeddings as emb
+
+    body = "".join(f"## Part {i}\nordinary words\n\n### Acceptance\n- it works\n\n" for i in range(6))
+    vec_prd = _baselined(db, pid, title="Embedded", body=body)
+    far = [0.0, 1.0] + [0.0] * (int(settings.embed_dim) - 2)
+    for c in db.scalars(select(DocumentChunk).where(DocumentChunk.prd_id == vec_prd.id)):
+        c.embedding = far
+    db.commit()
+    prds = [_baselined(db, pid, title=f"Plain {i}",
+                       body="## Diagrams\nA wombat sketch.\n\n### Acceptance\n- it draws\n")
+            for i in range(plain)]
+    monkeypatch.setattr(settings, "embed_provider", "openai")
+    monkeypatch.setattr(emb, "safe_embed", lambda t: _vec())
+    return prds
+
+
+def test_every_term_text_match_ranks_ahead_of_a_vector_match_below_the_floor(db, pid, monkeypatch):
+    plains = _weakly_embedded(db, pid, monkeypatch, plain=3)
+    r = docs.search_docs(db, pid, "acceptance", top_k=3)
+    assert r["ranking"] == "mixed" and r["similarity_floor"] == docs.SIMILARITY_FLOOR
+    assert [h["match"] for h in r["results"]] == ["text"] * 3
+    assert {h["prd_id"] for h in r["results"]} == {p.id for p in plains}
+    assert r["text_matches_cut"] == 0
+    r = docs.search_docs(db, pid, "acceptance", top_k=5)
+    assert [h["match"] for h in r["results"]] == ["text"] * 3 + ["vector"] * 2
+    assert all(h["score"] < docs.SIMILARITY_FLOOR for h in r["results"][3:])
+
+
+def test_a_partial_text_match_still_alternates_with_a_weak_vector_match(db, pid, monkeypatch):
+    """Only a chunk with every term jumps the floor: no chunk holds "zebra", so the plain
+    chunk is a partial match and alternates with the weak vector matches as before."""
+    _weakly_embedded(db, pid, monkeypatch, plain=1)
+    r = docs.search_docs(db, pid, "acceptance zebra", top_k=4)
+    assert [h["match"] for h in r["results"]] == ["vector", "text", "vector", "vector"]
+
+
+def test_the_floor_cut_count_is_reported(db, pid, monkeypatch):
+    _weakly_embedded(db, pid, monkeypatch, plain=4)
+    r = docs.search_docs(db, pid, "acceptance", top_k=2)
+    assert [h["match"] for h in r["results"]] == ["text", "text"]
+    assert r["text_matches_cut"] == 2 and "2 substring match(es) were cut by top_k" in r["ranking_note"]
+
+
 def test_text_ranking_prefers_the_chunk_with_every_term(db, pid):
     _baselined(db, pid, title="Noise",
                body="## Noise\n" + "scene " * 40 + "\n\n### Acceptance\n- ok\n")

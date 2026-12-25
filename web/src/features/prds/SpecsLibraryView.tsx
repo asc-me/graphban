@@ -18,7 +18,7 @@ import { cn } from "@/lib/cn";
 import { useSpecLibrary, useSyncStorage } from "@/lib/queries";
 
 import type { ConflictRecordState } from "./ConflictRecordView";
-import { prdStatusMeta } from "./meta";
+import { PRD_STATUS_ORDER, prdStatusMeta } from "./meta";
 import { HashChip, PROMPT_WORD } from "./SpecReaderView";
 import { PublicationPanel } from "./PublicationPanel";
 import { SpecSearch } from "./SpecSearch";
@@ -134,6 +134,7 @@ export function SpecsLibraryView() {
   const sync = useSyncStorage(activeId);
   const navigate = useNavigate();
   const [filter, setFilter] = React.useState("");
+  const [status, setStatus] = React.useState<string>("all");
   const [selected, setSelected] = React.useState<Selection | null>(null);
   const [sort, setSort] = React.useState<PrdSort>("updated");
   const data = lib.data;
@@ -173,6 +174,7 @@ export function SpecsLibraryView() {
       <LibraryBody
         data={data}
         filter={filter}
+        status={status}
         selected={selected}
         onSelect={setSelected}
         sort={sort}
@@ -186,7 +188,7 @@ export function SpecsLibraryView() {
     <div className="flex h-full min-h-0 flex-col" data-testid="specs-library">
       <PlaceHeader
         viewName="Specs"
-        purpose="PRDs, the preamble, design-set documents, reference documents and contracts. The filter narrows this list by id and title; the search box searches their text."
+        purpose="PRDs, the preamble, design-set documents, reference documents and contracts. The filter narrows this list by id and title; the status chips narrow the PRDs; the search box searches their text."
         action={
           <div className="flex items-center gap-3">
             {data && (
@@ -208,6 +210,9 @@ export function SpecsLibraryView() {
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
         />
+        {data && data.prds.length > 0 && (
+          <StatusChips prds={data.prds} value={status} onChange={setStatus} />
+        )}
         {activeId && (
           <div className="mt-2.5">
             <SpecSearch projectId={activeId} />
@@ -241,6 +246,7 @@ export function SpecsLibraryView() {
 function LibraryBody({
   data,
   filter,
+  status = "all",
   selected,
   onSelect,
   sort,
@@ -249,6 +255,7 @@ function LibraryBody({
 }: {
   data: SpecLibrary;
   filter: string;
+  status?: string;
   selected: Selection | null;
   onSelect: (s: Selection) => void;
   sort: PrdSort;
@@ -258,7 +265,10 @@ function LibraryBody({
   const q = filter.trim();
   const preambleHit = data.preamble != null && hit(q, data.preamble.title, [data.preamble.id]);
   const showPreambleAbsence = data.preamble == null && !q;
-  const prds = sortPrds(data.prds.filter((p) => hit(q, p.title, [p.id])), sort);
+  const prds = sortPrds(
+    data.prds.filter((p) => (status === "all" || p.status === status) && hit(q, p.title, [p.id])),
+    sort,
+  );
   const constraints = data.documents.filter(
     (d) => d.kind === "constraints" && hit(q, d.title, [d.set_id, d.prd_id]),
   );
@@ -397,6 +407,44 @@ function LibraryBody({
         )}
       </div>
       <Detail data={data} selected={selected} onOpenConflict={onOpenConflict} />
+    </div>
+  );
+}
+
+/** The PRD status filter (GRPH-3002). It narrows the PRD list only: the preamble, design-set
+ *  documents, references and contracts carry statuses of their own kind, not a PRD's. */
+function StatusChips({
+  prds,
+  value,
+  onChange,
+}: {
+  prds: SpecLibraryPrd[];
+  value: string;
+  onChange: (s: string) => void;
+}) {
+  const count = (st: string) => prds.filter((p) => st === "all" || p.status === st).length;
+  return (
+    <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Filter PRDs by status">
+      {["all", ...PRD_STATUS_ORDER].map((st) => (
+        <button
+          key={st}
+          type="button"
+          aria-pressed={value === st}
+          onClick={() => onChange(st)}
+          className={cn(
+            "inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1 text-[12px] transition-colors",
+            value === st
+              ? "border-control-hover bg-surface-4 text-fg"
+              : "border-control bg-surface-2 text-muted hover:text-fg-2",
+          )}
+        >
+          {st !== "all" && (
+            <span className="h-1.5 w-1.5 rounded-full" style={{ background: prdStatusMeta(st).color }} />
+          )}
+          {st === "all" ? "All" : prdStatusMeta(st).label}
+          <span className="font-mono text-meta text-faint">{count(st)}</span>
+        </button>
+      ))}
     </div>
   );
 }
