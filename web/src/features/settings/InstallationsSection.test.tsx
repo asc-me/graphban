@@ -6,14 +6,15 @@ import { describe, expect, it, vi } from "vitest";
 import { InstallationsSection } from "@/features/settings/SettingsView";
 import type { InstallationView, InstallationsPage } from "@/lib/api";
 
-const { installationsSpy, installOriginAppSpy, rotateGitLabSpy } = vi.hoisted(() => ({
+const { installationsSpy, installOriginAppSpy, rotateGitLabSpy, gitlabConsentSpy } = vi.hoisted(() => ({
   installationsSpy: vi.fn(), installOriginAppSpy: vi.fn(), rotateGitLabSpy: vi.fn(),
+  gitlabConsentSpy: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
   api: {
     installations: installationsSpy, installationsPull: vi.fn(), installOriginApp: installOriginAppSpy,
-    rotateGitLabToken: rotateGitLabSpy,
+    rotateGitLabToken: rotateGitLabSpy, gitlabConsent: gitlabConsentSpy,
   },
 }));
 
@@ -267,5 +268,55 @@ describe("GitLab token on the installations page (GRPH-2859)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Rotate token" }));
     await waitFor(() => expect(rotateGitLabSpy).toHaveBeenCalledWith(
       "ins_g", { current_fingerprint: "SHA256:AB:CD" }));
+  });
+});
+
+describe("GitLabConsentForm (GRPH-2861)", () => {
+  const empty: InstallationsPage = {
+    catalog: { state: "known", reason: null, revision: 1, pulled_at: null, failed_at: null },
+    shelves: { forge: [] }, other: [],
+  } as InstallationsPage;
+  const TOKEN = "any-token-shape-gitlab-decides";
+
+  it.each([
+    ["group", { projects: "p1 acme/app", token: TOKEN }],
+    ["projects", { group: "acme", token: TOKEN }],
+    ["token", { group: "acme", projects: "p1 acme/app" }],
+  ])("refuses a submit with the %s missing, names it, and sends nothing", async (field, filled) => {
+    const user = userEvent.setup();
+    gitlabConsentSpy.mockReset();
+    renderWith(empty);
+    const f = filled as { group?: string; projects?: string; token?: string };
+    if (f.group) await user.type(await screen.findByLabelText("Top-level group"), f.group);
+    if (f.projects) await user.type(await screen.findByLabelText("Projects"), f.projects);
+    if (f.token) await user.type(await screen.findByLabelText("Service account token"), f.token);
+    fireEvent.submit(await screen.findByTestId("gitlab-consent"));
+    const shown = await screen.findByTestId("gitlab-consent-failure");
+    expect(shown).toHaveTextContent(`Missing: ${field}.`);
+    expect(gitlabConsentSpy).not.toHaveBeenCalled();
+  });
+
+  it("shows GitLab's refusal naming the project, saves nothing, and drops the token", async () => {
+    const user = userEvent.setup();
+    gitlabConsentSpy.mockReset();
+    const detail = "GitLab says the service account 'svc' is not a member of the project "
+      + "'gitlab.com/acme/secret'. Add it to that project in GitLab, or leave the project out. "
+      + "Nothing was saved.";
+    gitlabConsentSpy.mockRejectedValueOnce(new Error(JSON.stringify({
+      detail, rule_id: "installation.gitlab_consent_membership",
+    })));
+    renderWith(empty);
+    await user.type(await screen.findByLabelText("Top-level group"), "acme");
+    await user.type(screen.getByLabelText("Projects"), "p1 acme/app{enter}p1 acme/secret");
+    await user.type(screen.getByLabelText("Service account token"), TOKEN);
+    await user.click(screen.getByRole("button", { name: "Connect" }));
+    expect(await screen.findByTestId("gitlab-consent-failure")).toHaveTextContent("gitlab.com/acme/secret");
+    expect(gitlabConsentSpy.mock.calls[0][0]).toEqual({
+      group: "acme", token: TOKEN,
+      projects: [{ project_id: "p1", repo_url: "acme/app" }, { project_id: "p1", repo_url: "acme/secret" }],
+    });
+    expect(screen.getByLabelText("Service account token")).toHaveValue("");
+    expect(screen.getByLabelText("Top-level group")).toHaveValue("acme");
+    expect(screen.queryByTestId("gitlab-consent-saved")).toBeNull();
   });
 });
