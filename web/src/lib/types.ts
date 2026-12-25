@@ -3527,6 +3527,9 @@ export interface LiveStageCount {
 export interface LiveStages {
   served_at: string;
   project_id: string;
+  /** Who is on now (GRPH-2936). Not the sum of `stages`: one agent can work at two stages,
+   *  or at none. Absent from a server that predates it — unknown, never 0. */
+  online_agents?: number;
   stages: LiveStageCount[];
 }
 
