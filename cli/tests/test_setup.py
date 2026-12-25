@@ -1385,6 +1385,7 @@ def test_no_match_is_an_error_not_a_fallback(tmp_path):
 
     assert "unable to resolve a project" in str(exc.value)
     assert "core" in str(exc.value), "did not say what it could have matched"
+    assert "gban adopt" in str(exc.value)
 
 
 def test_a_stored_default_is_refused_and_named(tmp_path):
@@ -1401,6 +1402,7 @@ def test_a_stored_default_is_refused_and_named(tmp_path):
     said = str(exc.value)
     assert "deliberately NOT used" in said
     assert "--project a" in said, "refused without saying how to proceed"
+    assert "gban adopt" in said, "refused without naming the verb that creates a project"
 
 
 def test_a_directory_matching_two_projects_is_refused(tmp_path):
@@ -1973,13 +1975,14 @@ def test_the_bounced_install_line_is_rejected_by_the_check():
     assert not all(len(p) == 1 for p in packages)
 
 
-def test_the_old_subcommand_flag_order_is_still_rejected():
-    """Sabotage for the test above: the bounced strings must fail to parse, or it proves nothing."""
+def test_a_command_with_an_unknown_flag_or_verb_is_rejected():
+    """Sabotage for the quick-start parse test: a wrong string must fail to parse, or it proves
+    nothing. The flag after the verb was the wrong string here until GRPH-3046 accepted it."""
     import pytest
 
     from gban.cli import _parser
 
-    for argv in (["login", "--server", "https://x"], ["setup", "--project", "core"]):
+    for argv in (["login", "--sever", "https://x"], ["set-up", "--project", "core"]):
         with pytest.raises(SystemExit):
             _parser().parse_args(argv)
 
