@@ -49,6 +49,8 @@ export const keys = {
   specPreamble: (projectId: string) => ["spec-preamble", projectId] as const,
   specDesignSet: (setId: string) => ["spec-design-set", setId] as const,
   specLibrary: (projectId: string) => ["spec-library", projectId] as const,
+  specDocument: (projectId: string, docId: string) => ["spec-document", projectId, docId] as const,
+  linkContract: (projectId: string, linkId: string) => ["link-contract", projectId, linkId] as const,
   prdRequests: (id: string) => ["prd-requests", id] as const,
   prdSuggestions: (id: string) => ["prd-request-suggestions", id] as const,
   closeReport: (id: string) => ["close-report", id] as const,
@@ -673,6 +675,27 @@ export function useSpecDesignSet(setId: string) {
     queryKey: keys.specDesignSet(setId),
     queryFn: () => api.specDesignSet(setId),
     enabled: !!setId,
+    retry: false,
+  });
+}
+
+/** One reference document (GRPH-2998). A 404 is "not found", which the reader says. */
+export function useSpecDocument(projectId: string, docId: string) {
+  return useQuery({
+    queryKey: keys.specDocument(projectId, docId),
+    queryFn: () => api.specDocument(projectId, docId),
+    enabled: !!projectId && !!docId,
+    retry: false,
+  });
+}
+
+/** The contract on one project link (GRPH-2998). Keyed on the project the reader is in: the
+ *  same link reads from either end, and each end has its own cache. */
+export function useLinkContract(projectId: string, linkId: string) {
+  return useQuery({
+    queryKey: keys.linkContract(projectId, linkId),
+    queryFn: () => api.linkContract(linkId),
+    enabled: !!projectId && !!linkId,
     retry: false,
   });
 }

@@ -31,7 +31,12 @@ import { InviteAcceptPage } from "@/features/onboarding/InviteAcceptPage";
 import { PrdEditorView } from "@/features/prds/PrdEditorView";
 import { ConflictRecordView } from "@/features/prds/ConflictRecordView";
 import { SpecsLibraryView } from "@/features/prds/SpecsLibraryView";
-import { PreambleReaderView, SetConstraintsReaderView } from "@/features/prds/SpecReaderView";
+import {
+  ContractReaderView,
+  PreambleReaderView,
+  ReferenceReaderView,
+  SetConstraintsReaderView,
+} from "@/features/prds/SpecReaderView";
 import { ProfileView } from "@/features/profile/ProfileView";
 import { ProjectHome } from "@/features/projecthome/ProjectHome";
 import { useProjectCtx } from "@/features/ProjectContext";
@@ -105,6 +110,8 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["prds/conflict/:id", <ConflictRecordView />],
   ["prds/preamble", <PreambleReaderView />],
   ["prds/constraints/:setId", <SetConstraintsReaderView />],
+  ["prds/documents/:docId", <ReferenceReaderView />],
+  ["prds/contracts/:linkId", <ContractReaderView />],
   ["prds/:id", <PrdEditorView />],
   ["feedback-kit", <FeedbackKitView />],
 ];

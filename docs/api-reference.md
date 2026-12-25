@@ -1015,8 +1015,8 @@ serve the route, and nothing is reported. A failed push never fails the sync.
 
 ## Spec reader (GRPH-1319 / GRPH-P66)
 
-The reader's surface over the preamble, set constraints and design sets, which were MCP-only
-before. Reads are assembled in `services/specs.py`; writes go to `services/design_sets.py`. A
+The reader's surface over the preamble, set constraints, design sets and reference documents,
+which were MCP-only before. Reads are assembled in `services/specs.py`; writes go to `services/design_sets.py`. A
 document body comes with `body_state`: `stored` (the text, hash-checked, possibly empty),
 `pending`, `unreadable`, or `absent`. `body` is null unless it is `stored`.
 
@@ -1030,6 +1030,7 @@ is not `search_docs`.
 | GET | `/api/specs/prds/{prd_id}` | JWT (read) | With `project_id`: the PRD's live `content_hash`, `baseline_hash` (null = no baseline) and its design set, if it has one |
 | GET | `/api/specs/preamble` | JWT (read) | The governing preamble, its versions, and the design sets that pin an older version. 404 when the project has none |
 | PUT | `/api/specs/preamble` | JWT (write) | `put_preamble` as the signed-in person: a new version, which stales the sets that pinned the old one (`stale_reason` preamble) |
+| GET | `/api/specs/documents/{doc_id}` | JWT (read) | With `project_id`: one reference document for the reader (GRPH-2998). `id`, `kind` (`reference`), `title`, `version`, `content_hash`, `created_by`, `body_state` and `body`, the row's `sections` (`heading`, `text`), and `history`: every version of that title, oldest first, each with `id`, `version`, `content_hash`, `created_by` and `current` (true on the newest). `body` is the text only when it hashes to the row (`stored`); for `pending` and `unreadable` it is null, never an empty string, and `sections` still carries what the row holds. Read-only. 404 for an id that is not a reference document of this project: another project's document, a contract (read through its link) or the preamble |
 | GET | `/api/specs/design-sets/{set_id}` | JWT (read) | Set constraints body and acceptance, plus each screen's prompt state (`none` / `compiled` / `accepted` / `stale`) and why a compile is refused |
 | POST | `/api/specs/design-sets/{set_id}/accept-constraints` | JWT (write) | Accept the stored constraints hash as the person in this session. A later constraints put clears it |
 | POST | `/api/specs/design-sets/{set_id}/compile` | JWT (write) | `compile_prompts` for one `screen` (or all). 422 while the constraints are not accepted or a tier is unconfirmed |
