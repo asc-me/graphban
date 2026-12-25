@@ -878,6 +878,8 @@ _KEPT_PROJECT_REFS = {
     ("items", "filed_from_project_id"):
         "provenance of an item filed through a link: the linking project can be deleted "
         "and the filed item keeps where it came from (GRPH-2577)",
+    ("prds", "filed_from_project_id"):
+        "provenance of a PRD filed through a link, kept for the same reason (GRPH-2914)",
 }
 
 # JSON columns keyed by project id: _purge_unlinked removes the key and the row stays (it is a

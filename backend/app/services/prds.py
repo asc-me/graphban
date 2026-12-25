@@ -113,7 +113,11 @@ def create_prd(
     project_id: str = "core",
     body: str | None = None,
     created_by: str | None = None,
+    through_link: dict | None = None,
 ) -> Prd:
+    """`through_link` (GRPH-2914) is `{project_id, agent_id, key_id}` of the project that
+    files this PRD across a project link; the boundary decides whether it may."""
+    filed = through_link or {}
     # An imported markdown body wins over the template.
     imported = body is not None
     if imported:
@@ -129,7 +133,10 @@ def create_prd(
     prd_id, number, provisional = spec_ids.allocate_for_create(db, project_id)
     prd = Prd(id=prd_id, number=number, project_id=project_id, title=title, status="draft",
               version="v0.1", body=content, linked=[], created_by=created_by,
-              spec_id_provisional=provisional)
+              spec_id_provisional=provisional,
+              filed_from_project_id=filed.get("project_id"),
+              filed_by_agent_id=filed.get("agent_id"),
+              filed_by_key_id=filed.get("key_id"))
     db.add(prd)
     db.flush()
     db.add(PrdVersion(prd_id=prd.id, project_id=project_id, version="v0.1", date="just now",
@@ -3512,6 +3519,48 @@ def close_prd(
         meta={"mode": ready["mode"], "dispositions": len(recorded)},
     )
     return prd.close_record
+
+
+def taken_up(db: Session, prd: Prd) -> bool:
+    """Whether the receiving project has started on a PRD filed through a link (GRPH-2914).
+
+    True once it is off `draft`, a grill has asked or recorded anything, or an item is
+    filed on it. From then the filing project may read it and no longer change it."""
+    if prd.status != "draft" or prd.close_record is not None or prd.grill_round:
+        return True
+    if grill_turns(db, prd.id, project_id=prd.project_id):
+        return True
+    return db.scalar(select(Item.id).where(
+        Item.project_id == prd.project_id, Item.prd_id == prd.id).limit(1)) is not None
+
+
+def withdraw_filed_prd(db: Session, prd: Prd, *, closed_by: str) -> Prd:
+    """Take back a PRD filed through a link, before the receiving project took it up.
+
+    A PRD has no tag to hold the take-back, and `closed` already means what is needed: it
+    is terminal, off the open list, and readable. `mode: withdrawn` is what tells it from
+    a delivered one. There is no baseline yet, so no section needs a disposition. The
+    boundary checks the window and writes the audit event on both ledgers."""
+    prd.close_record = {
+        "closed_at": utcnow().isoformat(),
+        "closed_by": closed_by,
+        "mode": "withdrawn",
+        "baseline_version": "",
+        "verdict": "",
+        "disclosure": (
+            f"withdrawn through the link from {prd.filed_from_project_id} before this "
+            "project took it up; nothing was delivered or judged"),
+        "dispositions": [],
+    }
+    prd.status = "closed"
+    db.commit()
+    from app.services import design_sets as design_svc
+    from app.services import oversight as oversight_svc
+
+    design_svc.freeze_for_prd(db, prd.id, project_id=prd.project_id)
+    oversight_svc.on_prd_closed(db, prd.id)
+    db.refresh(prd)
+    return prd
 
 
 class MalformedVerdict(ValueError):

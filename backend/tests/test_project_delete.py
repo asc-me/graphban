@@ -320,7 +320,9 @@ def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, a
                 # the one about to be deleted, and that row is not the doomed
                 # project's to lose (GRPH-2577). project_id is a real foreign key, so
                 # the generic row builder leaves it out.
-                if (name, column) == ("items", "filed_from_project_id"):
+                # A filed PRD is the same (GRPH-2914).
+                if (name, column) in (("items", "filed_from_project_id"),
+                                      ("prds", "filed_from_project_id")):
                     extra["project_id"] = "core"
                     extra["number"] = 880_000 + n
                 row = _row_for(tables[name], column, pid)
@@ -342,11 +344,12 @@ def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, a
             assert _count(db, tables[name], column, other) == 1, \
                 f"{name}: the delete took another project's row"
         # Kept on purpose, by name: the spend, the withdrawal the next sync owes
-        # the console, and a filed item's provenance of the linking project.
+        # the console, and a filed item's or PRD's provenance of the linking project.
         for name in ("llm_call_spans", "spec_publish"):
             assert _count(db, tables[name], "project_id", walk["pid"]) == 1, name
-        assert _count(db, tables["items"], "filed_from_project_id", walk["pid"]) == 1
-        assert _count(db, tables["items"], "filed_from_project_id", other) == 1
+        for name in ("items", "prds"):
+            assert _count(db, tables[name], "filed_from_project_id", walk["pid"]) == 1, name
+            assert _count(db, tables[name], "filed_from_project_id", other) == 1, name
         assert db.get(Installation, "ins_probe") is not None  # only its grant went
     finally:
         db.close()
