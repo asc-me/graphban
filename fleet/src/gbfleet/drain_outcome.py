@@ -975,6 +975,9 @@ def note_stages(record: dict | None, seen: dict[str, str], now: float, *,
             "ready": verification["ready"], "unread": verification["unread"],
             "items": {item: _verification_item(row) for item, row in rows.items()},
         }
+        if verification.get("merged"):
+            # Merged since the last pass: no row was read, the merger's verdict names the PR.
+            new["verification"]["merged"] = dict(verification["merged"])
     return new, this_pass, completed
 
 
@@ -1163,12 +1166,24 @@ def _epoch(value) -> float | None:
     return None
 
 
-def _measure_attempt(run: dict, start: float, end: float) -> dict:
+def _measure_attempt(run: dict, start: float, end: float,
+                     charged: dict | None = None) -> dict:
     """One Actions attempt. Clip capacity at both boundaries. Elapsed time follows
     the latest prerequisite at each join, independent of how much fan-out it had.
     A missing dependency prevents claiming a critical path but needn't discard
     known occupied minutes of a different job.
+
+    "Re-run failed jobs" lists every job it did NOT run again under the new attempt: a
+    new job id, the new `run_attempt` and a new `created_at`, with the runner, start and
+    end of the execution that already happened. Such a row is `carried`. `charged` maps
+    each execution of the window to the attempt that charged it, so a runner's minutes
+    are charged once per run however many attempts list them, also when only the later
+    attempt was exported. A carried job did not queue or run in this attempt: on its
+    path it is a prerequisite already met. Callers pass attempts oldest first.
     """
+    attempt = str(run["run_attempt"])
+    retry = attempt.isdigit() and int(attempt) > 1
+    charged = {} if charged is None else charged
     jobs = {}
     errors = set()
     for job in run.get("jobs") or []:
@@ -1184,11 +1199,12 @@ def _measure_attempt(run: dict, start: float, end: float) -> dict:
     occupied = Counter()
     times = {}
     dependencies = {}
+    carried = set()
     skipped = {k for k, j in jobs.items() if j and j.get("conclusion") == "skipped"}
     for key, job in jobs.items():
         if not job or key in skipped:
             continue
-        if str(job.get("run_attempt", run["run_attempt"])) != str(run["run_attempt"]):
+        if str(job.get("run_attempt", attempt)) != attempt:
             errors.add("mixed attempts")
             continue
         created, began, done = map(_epoch, (job.get("created_at"), job.get("started_at"),
@@ -1196,19 +1212,30 @@ def _measure_attempt(run: dict, start: float, end: float) -> dict:
         if began is None or done is None or done < began:
             errors.add("incomplete timing")
             continue
-        pool = job.get("pool")
-        labels = [str(s).lower() for s in job.get("labels") or []]
-        if not pool:
-            if "graphban-ci" in labels:
-                pool = "linux"
-            elif "graphban-ledger" in labels:
-                pool = "ledger"
-            elif any(label.startswith("windows") for label in labels):
-                pool = "windows"
-        if pool not in {"linux", "ledger", "windows"}:
-            pool = "unknown"
-            errors.add("unknown pool")
-        occupied[pool] += max(0, min(end, done) - max(start, began))
+        # A job with no name is told apart by its id only, so it is never another
+        # attempt's execution: two rows are one execution when the same job of the same
+        # run was on the same runner over the same seconds.
+        execution = (run.get("repository"), str(run.get("id")),
+                     job.get("name") or ("job", key), job.get("runner_name"), began, done)
+        first = charged.setdefault(execution, attempt)
+        if first != attempt or retry and created is not None and began < created >= done:
+            carried.add(key)
+        if first == attempt:
+            pool = job.get("pool")
+            labels = [str(s).lower() for s in job.get("labels") or []]
+            if not pool:
+                if "graphban-ci" in labels:
+                    pool = "linux"
+                elif "graphban-ledger" in labels:
+                    pool = "ledger"
+                elif any(label.startswith("windows") for label in labels):
+                    pool = "windows"
+            if pool not in {"linux", "ledger", "windows"}:
+                pool = "unknown"
+                errors.add("unknown pool")
+            occupied[pool] += max(0, min(end, done) - max(start, began))
+        if key in carried:
+            continue
         if created is None or created > began or created < run["created_at"]:
             errors.add("inconsistent timing")
             continue
@@ -1217,6 +1244,7 @@ def _measure_attempt(run: dict, start: float, end: float) -> dict:
             continue
         times[key] = created, began, done
         dependencies[key] = set(map(str, job["needs"])) - skipped
+    dependencies = {key: needs - carried for key, needs in dependencies.items()}
 
     # Jobs can be created before their dependencies finish. Time blocked on a
     # prerequisite is already on its path and must not be counted as queue twice.
@@ -1241,7 +1269,8 @@ def _measure_attempt(run: dict, start: float, end: float) -> dict:
     if terminal not in paths and not errors:
         errors.add("missing terminal")
     return {"occupied": occupied, "jobs": max(len(jobs), run.get("job_count") or 0),
-            "timed": len(times), "skipped": len(skipped), "errors": sorted(errors),
+            "timed": len(times), "skipped": len(skipped), "carried": len(carried),
+            "errors": sorted(errors),
             "path": paths[terminal] if not errors else None}
 
 
@@ -1271,9 +1300,18 @@ def _verification_window(window, prs, runs, cycles):
             pending += 1
 
     ready, reviews, accepted = {}, defaultdict(set), defaultdict(set)
+    landed = defaultdict(set)
     for event in cycles:
         at = _epoch(event.get("at"))
-        if at is None or at >= end:
+        if at is None:
+            continue
+        # A merge is seen by the pass after it, which can be past this window's end. The
+        # PR it names is what places it in a window, so the time of the pass does not.
+        for item, url in (event.get("merged") or {}).items():
+            match = re.search(r"/([^/]+/[^/]+)/pull/(\d+)$", str(url))
+            if match:
+                landed[match[1], match[2]].add(item)
+        if at >= end:
             continue
         if inside(at):
             if event.get("unread"):
@@ -1293,9 +1331,17 @@ def _verification_window(window, prs, runs, cycles):
                     if (run and run.get("event") == "pull_request"
                             and run.get("head_sha") == head and run.get("conclusion") == "success"):
                         accepted[ref[0], head].add(item)
+    # The drain's merger takes only a `done` item whose sign-off names the commit, and the
+    # server refuses a builder's own sign-off. Its merge still counts only beside a
+    # passing pull-request run on the head that landed, like an acceptance read from a row.
+    green = {(run["repository"], run.get("head_sha")) for run in runs.values()
+             if run.get("event") == "pull_request" and run.get("conclusion") == "success"}
     items = set()
     for pr in merged:
-        matches = accepted.get((pr["repository"], pr.get("head_sha")), set())
+        at_head = pr["repository"], pr.get("head_sha")
+        matches = set(accepted.get(at_head, ()))
+        if at_head in green:
+            matches |= landed.get((pr["repository"], str(pr.get("number"))), set())
         if not matches:
             issues["unmatched merge"] += 1
         items.update(matches)
@@ -1305,8 +1351,12 @@ def _verification_window(window, prs, runs, cycles):
     queue, execution = [], []
     started = set()
     cost_known = window.get("complete") is True
-    jobs = timed = skipped = 0
-    for (repo, rid, attempt), run in sorted(runs.items()):
+    jobs = timed = skipped = carried = 0
+    charged: dict = {}
+    # Oldest attempt first ("10" sorts before "2" as text): the attempt that ran a job is
+    # the one that is charged for it and that has it on its path.
+    for (repo, rid, attempt), run in sorted(runs.items(), key=lambda kv: (
+            kv[0][0], kv[0][1], int(kv[0][2]) if kv[0][2].isdigit() else math.inf, kv[0][2])):
         created = run["created_at"]
         if created is None:
             cost_known = False
@@ -1319,7 +1369,7 @@ def _verification_window(window, prs, runs, cycles):
             starts[run["event"]] += 1
         if created >= end or (created < start and (_epoch(run.get("updated_at")) or end) < start):
             continue
-        measured = _measure_attempt(run, start, end)
+        measured = _measure_attempt(run, start, end, charged)
         costs.update(measured["occupied"])
         if (not inside(created) and not measured["errors"]
                 and not sum(measured["occupied"].values())):
@@ -1327,6 +1377,7 @@ def _verification_window(window, prs, runs, cycles):
         jobs += measured["jobs"]
         timed += measured["timed"]
         skipped += measured["skipped"]
+        carried += measured["carried"]
         issues.update(measured["errors"])
         if measured["errors"]:
             cost_known = False
@@ -1370,7 +1421,7 @@ def _verification_window(window, prs, runs, cycles):
         "execution_seconds": sum(execution) if execution else None,
         "runner_minutes": minutes if timed or any(minutes.values()) else None,
         "runner_minutes_per_merge": per_merge,
-        "coverage": {"jobs": jobs, "timed": timed, "skipped": skipped,
+        "coverage": {"jobs": jobs, "timed": timed, "skipped": skipped, "carried": carried,
                      "attempts": attempts.total(), "measured": len(queue),
                      "ready_samples": len(ready), "incomplete": dict(issues)},
         "controls": controls,
@@ -1393,7 +1444,15 @@ def verification_report(capture: dict, events=()) -> dict:
     overlapping runs. Jobs are Actions jobs augmented with needs (job IDs, []
     for roots) and pool (linux/ledger/windows) when labels don't identify it.
     Use job_count for paginated results or error for unavailable/rate-limited
-    attempts. events are verification_cycle records from fleet logs. Repeat
+    attempts. A job that "re-run failed jobs" carried into a later attempt (new
+    id and created_at, the runner, start and end of the run it already had) is
+    charged once per run and is a met prerequisite of that attempt: give it
+    name and runner_name as Actions does, and let needs name the job rows of
+    the same attempt. events are verification_cycle records from fleet logs.
+    An item is accepted when a pass read it done and independently signed off
+    on the head a passing pull-request run names, or when the drain's own
+    merger merged its PR between two passes (the event's merged map: no row is
+    read for it, so its last reviewer is not observed). Repeat
     reviews count additional distinct reviewers observed per item and head.
     Coverage errors mean the observed totals are partial. In particular no
     cost per merge is inferred from a sample or an incomplete timing export.

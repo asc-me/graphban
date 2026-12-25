@@ -999,12 +999,16 @@ def time_stages(planner: Graphban, wave: Wave, path: Path, progress: dict, *,
     verdicts = getattr(wave, "merged", None) or {}
     seen: dict[str, str] = {}
     rows: dict[str, dict] = {}
+    landed: dict[str, str] = {}
     unread = 0
     for item in _pass_items(wave, progress, record):
         got = verdicts.get(item)
         if getattr(got, "ok", False):
-            # Merged this pass. The row could add nothing, so it is not read.
+            # Merged this pass. The row could add nothing, so it is not read. An item
+            # signed off and merged between two passes was never read `done`, so the
+            # verdict the merger already holds is its acceptance: the PR it merged.
             seen[item] = outcome_mod.COMPLETE
+            landed[item] = str(getattr(got, "url", "") or "")
             continue
         try:
             row = _details(planner, item)
@@ -1037,6 +1041,8 @@ def time_stages(planner: Graphban, wave: Wave, path: Path, progress: dict, *,
             "rows": {i: row for i, row in rows.items()
                      if row.get("project_id") == project and (
                          not scopes or row.get("prd_id") in scopes or row.get("line_id") in scopes)},
+            # No row to scope by: the merger takes this run's scopes and what holds them.
+            "merged": {i: url for i, url in landed.items() if url},
         }
     new, this_pass, completed = outcome_mod.note_stages(
         record, seen, clock(), verification=verification)
