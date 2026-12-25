@@ -11,7 +11,9 @@ beside the existing workflow and calls this script to record, for the run:
 
 This is an experiment and nothing else. It writes a JSON record and a job summary. It never
 attests, never reads or holds the gate key, and the job that runs it is outside `ci.needs`
-with `continue-on-error`, so the required `CI` verdict cannot depend on it. Changing a
+with `continue-on-error`, so the required `CI` verdict cannot depend on it. The job runs on
+trunk pushes only: the fleet reads a pull request head through one check rollup that would
+count a queued, running or failed advisory job, so on a PR the job is skipped. Changing a
 required gate is a separate owner decision.
 
 Rules, conservative in every direction:
@@ -20,6 +22,9 @@ Rules, conservative in every direction:
     an uncomputed diff) blocks promotion: the map is incomplete.
   - A missing result, from the shadow run or any job it is compared with, is `unresolved`
     and blocks promotion. A missing measurement is unknown, never a pass.
+  - The record names the tree each side ran on. Two different trees, or a tree that was not
+    recorded, are `unresolved`: a pass and a failure on different commits disagree about
+    nothing.
   - A full-gate failure the selection did not see is `missed` and blocks promotion. Reproduce
     the named failure on the same head and engine. No automatic revert, no flake waiver.
   - A selection failure the full gate did not see is `extra`: the full gate stays
@@ -94,13 +99,19 @@ def cost(jobs: list[dict], shadow_seconds: float | None) -> dict:
 
 
 def compare(plan: dict, needs: dict, shadow: str, *, jobs: list[dict] | None = None,
-            shadow_seconds: float | None = None) -> dict:
-    """The record for one run. `shadow` is `success`, `failure` or anything else (not run)."""
+            shadow_seconds: float | None = None, shadow_tree: str = "",
+            full_tree: str = "") -> dict:
+    """The record for one run. `shadow` is `success`, `failure` or anything else (not run).
+
+    `shadow_tree` is the commit the selection ran on, `full_tree` the one the compared jobs
+    ran on.
+    """
     reasons = list(plan.get("reasons") or [])
     record = {"plan": plan.get("mode", "unknown"), "tests": plan.get("tests", []),
               "engine": ENGINE, "reasons": reasons, "shadow": shadow,
               "results": {n: (needs.get(n) or {}).get("result", "missing")
                           for n in (*FULL_JOBS, *COMMON_JOBS)},
+              "tree": {"shadow": shadow_tree or "unrecorded", "full": full_tree or "unrecorded"},
               "suite_green": "never emitted by this experiment"}
     record["cost"] = cost(jobs or [], shadow_seconds if plan.get("mode") == "shadow" else None)
 
@@ -115,6 +126,10 @@ def compare(plan: dict, needs: dict, shadow: str, *, jobs: list[dict] | None = N
             return done("full_path", False, f"not a fleet-only change: {why}")
         return done("full_path", True, f"selection could not classify its input: {why}")
 
+    if not shadow_tree or not full_tree or shadow_tree != full_tree:
+        return done("unresolved", True,
+                    f"the two sides did not run one recorded tree: the selection on "
+                    f"{record['tree']['shadow']}, the full gate on {record['tree']['full']}")
     missing = sorted(n for n, r in record["results"].items() if r not in ("success", "failure"))
     if missing:
         return done("unresolved", True,
@@ -138,6 +153,8 @@ def _summary(record: dict) -> str:
     lines = [f"## Fleet-only shadow selection: `{record['verdict']}` (advisory)", "",
              "Not a required check. Emits no `suite_green`; the `CI` gate decides this run.", "",
              f"- plan: {record['plan']} ({record['engine']}), shadow result: {record['shadow']}",
+             f"- tree: selection on {record['tree']['shadow']}, full gate on "
+             f"{record['tree']['full']}",
              f"- blocks promotion: {record['blocks_promotion']}",
              f"- why: {record['why']}",
              f"- net runner seconds: {record['cost']['net_seconds']}"]
@@ -151,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--plan-file", required=True)
     ap.add_argument("--needs-json", required=True)
     ap.add_argument("--shadow", default="not-run")
+    ap.add_argument("--shadow-tree", default="", help="commit the selection ran on")
+    ap.add_argument("--full-tree", default="", help="commit the compared jobs ran on")
     ap.add_argument("--jobs-file", default="")
     ap.add_argument("--started", default="", help="epoch seconds the shadow job started")
     ap.add_argument("--finished", default="", help="epoch seconds the selection finished")
@@ -179,7 +198,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError:
         seconds = None
 
-    record = compare(plan, needs, args.shadow, jobs=jobs, shadow_seconds=seconds)
+    record = compare(plan, needs, args.shadow, jobs=jobs, shadow_seconds=seconds,
+                     shadow_tree=args.shadow_tree.strip(), full_tree=args.full_tree.strip())
     text = json.dumps(record, indent=2, sort_keys=True)
     print(text)
     if args.out:

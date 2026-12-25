@@ -682,8 +682,45 @@ def test_ci_gate_covers_every_job():
         "the shadow job must wait for exactly the jobs scripts/fleet_shadow.py compares")
 
 
+def test_the_shadow_never_runs_on_a_pull_request_and_cannot_conclude_red():
+    """GRPH-2953: the required verdict the FLEET reads is one check rollup of the PR head.
+
+    `propose.ci_rollup` has no notion of an advisory job: an Actions job queued or running
+    on a PR head reads `pending`, so review and merge wait for it, and a failed or timed-out
+    one reads `red` and returns the item. The shadow job starts after the suites, so on a
+    pull request it would hold every fleet-touching head for its whole wall time. It is
+    therefore a trunk-push job: on a PR its `if` is false and the forge reports SKIPPED.
+    fleet/tests/test_ci_shadow_off_pr_head.py pins what the fleet reads for that.
+
+    Sabotage: drop the `github.event_name == 'push'` conjunct, or OR it with anything, and
+    this fails; so does removing `continue-on-error` from any step.
+    """
+    shadow = _workflow()["jobs"][SHADOW]
+    condition = str(shadow.get("if") or "")
+    # A flat conjunction: no `||` and no parenthesised group that could admit a PR.
+    assert "||" not in condition and "(" not in condition.replace("always()", ""), condition
+    conjuncts = [c.strip() for c in condition.split("&&")]
+    assert "github.event_name == 'push'" in conjuncts, (
+        f"`{SHADOW}` must run on trunk pushes only, never on a pull request head: {condition}")
+    assert "pull_request" not in yaml.safe_dump(shadow), (
+        f"`{SHADOW}` reads a pull_request value, so something in it expects to run on one")
+    # No step but the TMPDIR one can fail the job. That one must be able to (GRPH-2956,
+    # `_temp_dir_problem`): a quiet failure there sends pytest's files to the host's /tmp.
+    fallible = [step.get("name") or step.get("uses") or step.get("run")
+                for step in shadow["steps"] if step.get("continue-on-error") is not True]
+    assert fallible == ["Temp files in this job's own directory"], (
+        f"`{SHADOW}` step(s) can fail the job: {fallible}")
+    # A failed install does not stop the job, so the selection must wait for the lock check.
+    selection = next(s for s in shadow["steps"] if "pytest" in str(s.get("run", "")))
+    assert "steps.lock_check.outcome == 'success'" in str(selection.get("if")), selection.get("if")
+    # The default ref: on a push that is the commit every compared job ran.
+    checkout = next(s for s in shadow["steps"] if str(s.get("uses", "")).startswith("actions/checkout"))
+    assert "ref" not in (checkout.get("with") or {}), "the shadow must run the tree the suites ran"
+
+
 _GREEN = {name: {"result": "success"} for name in
           ("changes", *fleet_shadow.FULL_JOBS, *fleet_shadow.COMMON_JOBS)}
+_TREE = "618787de5c0ffee"
 _SHADOW_PLAN = {"mode": "shadow", "tests": ["backend/tests/test_blocks.py"],
                 "reasons": ["fleet/src/gbfleet/block.py -> blocks"], "cost": "unmeasured"}
 
@@ -718,7 +755,7 @@ def test_the_shadow_blocks_promotion_on_any_gap(plan, needs, shadow, verdict):
     Sabotage: drop the missing-result check in fleet_shadow.compare, or compare only the
     SQLite job, and a row above turns `agree` (or stops blocking).
     """
-    record = fleet_shadow.compare(plan, needs, shadow)
+    record = fleet_shadow.compare(plan, needs, shadow, shadow_tree=_TREE, full_tree=_TREE)
     assert record["verdict"] == verdict, record
     assert record["blocks_promotion"] is True, record
     assert record["counts_toward_promotion"] is False, record
@@ -727,14 +764,33 @@ def test_the_shadow_blocks_promotion_on_any_gap(plan, needs, shadow, verdict):
 
 
 def test_only_agreement_counts_and_mixed_changes_are_just_ineligible():
-    agree = fleet_shadow.compare(_SHADOW_PLAN, _GREEN, "success")
+    agree = fleet_shadow.compare(_SHADOW_PLAN, _GREEN, "success", shadow_tree=_TREE,
+                                 full_tree=_TREE)
+    assert agree["tree"] == {"shadow": _TREE, "full": _TREE}
     assert (agree["verdict"], agree["blocks_promotion"], agree["counts_toward_promotion"]) == (
         "agree", False, True)
     mixed = fleet_shadow.compare(
         {"mode": "full", "tests": [], "reasons": ["outside fleet: backend/app/main.py"]},
-        _GREEN, "skipped")
+        _GREEN, "skipped", shadow_tree=_TREE, full_tree=_TREE)
     assert (mixed["verdict"], mixed["blocks_promotion"], mixed["counts_toward_promotion"]) == (
         "full_path", False, False)
+
+
+@pytest.mark.parametrize("shadow_tree, full_tree", [
+    (_TREE, "another0tree"),  # the base moved between the two sides
+    ("", _TREE),              # the selection's tree was never recorded
+    (_TREE, ""),
+])
+def test_two_trees_are_never_compared(shadow_tree, full_tree):
+    """A pass and a failure on different commits disagree about nothing, so an all-green
+    run on two trees is not agreement. The record names the tree each side ran on."""
+    record = fleet_shadow.compare(_SHADOW_PLAN, _GREEN, "success", shadow_tree=shadow_tree,
+                                  full_tree=full_tree)
+    assert (record["verdict"], record["blocks_promotion"], record["counts_toward_promotion"]) == (
+        "unresolved", True, False), record
+    assert record["tree"] == {"shadow": shadow_tree or "unrecorded",
+                              "full": full_tree or "unrecorded"}
+    assert record["tree"]["shadow"] in record["why"] and record["tree"]["full"] in record["why"]
 
 
 def test_the_shadow_cost_counts_overhead_and_unknown_stays_unmeasured():
@@ -745,7 +801,8 @@ def test_the_shadow_cost_counts_overhead_and_unknown_stays_unmeasured():
     jobs += [job(f"Backend tests (Postgres + pgvector) ({i}/3)", "00:00", "06:00") for i in (1, 2, 3)]
     jobs += [job("Backend every-tool ratchet (SQLite shards merged)", "06:00", "07:00"),
              job("Backend wheel installs (non-editable)", "00:00", "04:00")]
-    measured = fleet_shadow.compare(_SHADOW_PLAN, _GREEN, "success", jobs=jobs, shadow_seconds=300)
+    measured = fleet_shadow.compare(_SHADOW_PLAN, _GREEN, "success", jobs=jobs,
+                                    shadow_seconds=300, shadow_tree=_TREE, full_tree=_TREE)
     assert measured["cost"]["net_seconds"] == (900 + 1080 + 60 + 240) - 300
     # The shadow job's own seconds are the whole job, from before checkout: overhead included.
     assert "overhead" in measured["cost"]["includes"]

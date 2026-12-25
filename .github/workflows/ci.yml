@@ -926,20 +926,31 @@ jobs:
   # GRPH-2953 (GRPH-P145): run GRPH-2952's cheaper fleet-only selection BESIDE the full path
   # and record whether it would have reached the same answer, and at what runner cost.
   # An experiment, never enforcement:
-  #   - NOT in `ci.needs` and `continue-on-error: true`, so nothing it does can change the
-  #     required `CI` verdict. `test_ci_shape` keeps it out of the gate.
-  #   - It holds no gate key and never calls attest_ci.py: it cannot emit `suite_green`.
+  #   - TRUNK PUSHES ONLY, never a pull request. The fleet reads a PR head through one check
+  #     rollup (`propose.ci_rollup`) that has no notion of an advisory job: any Actions job
+  #     still queued or running there reads `pending` (review and merge wait, and the forge
+  #     does not report CLEAN), and one that failed or timed out reads `red` and returns the
+  #     item. This job starts after the suites, so on a PR it would hold every fleet-touching
+  #     head for its whole wall time. On a pull request its `if` is false, the forge reports
+  #     it SKIPPED the moment the suites finish, and SKIPPED reads as passing. A merged
+  #     commit's run is read only through the `CI` check by name and the gate's attestation.
+  #     `test_ci_shape` pins the condition; fleet/tests/test_ci_shadow_off_pr_head.py pins
+  #     the reading.
+  #   - NOT in `ci.needs`, `continue-on-error: true` on the job AND on every step but the
+  #     temp-directory one, so a broken install or selection cannot make the job conclude
+  #     anything but success. `test_ci_shape` holds both.
+  #   - It holds no gate key and never calls the attestation script: it cannot attest.
   #   - It removes no job. Every job it compares with still runs and still gates.
   # It waits for the full backend path and the existing fleet and Windows checks (part of
-  # both plans) so it can compare finished results; the gate does not wait for it, so it adds
-  # no time to the required check. scripts/fleet_shadow.py holds the rules: mixed changes are
-  # not eligible, an unclassified input, a missing result or a failure only the full suite saw
-  # blocks promotion. A selection that changed in this diff (scan_ci.py, or this workflow)
-  # lands outside fleet/, so it keeps the full path.
+  # both plans) so it can compare finished results. On a push both sides run the same tree,
+  # `github.sha`, and the record names it. scripts/fleet_shadow.py holds the rules: mixed
+  # changes are not eligible; an unclassified input, a missing result or a failure only the
+  # full suite saw blocks promotion. A selection that changed in this diff (scan_ci.py, or
+  # this workflow) lands outside fleet/, so it keeps the full path.
   fleet-shadow:
     name: Fleet-only shadow selection (advisory)
     needs: [changes, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, fleet, windows-fleet, windows-shard-check]
-    if: always() && needs.changes.outputs.fleet == 'true' && needs.changes.outputs.stamp_only != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: always() && github.event_name == 'push' && needs.changes.outputs.fleet == 'true' && needs.changes.outputs.stamp_only != 'true'
     runs-on: [self-hosted, graphban-ci]
     continue-on-error: true
     # The selection is a handful of backend test files; the plan alone is under a second.
@@ -952,13 +963,17 @@ jobs:
       # First, before checkout, so the measured cost includes this job's own overhead.
       - name: Start the cost clock
         id: clock
+        continue-on-error: true
         working-directory: .
         run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+      # The default ref: on a push that is `github.sha`, the tree every compared job ran.
       - uses: actions/checkout@v4
+        continue-on-error: true
         with:
-          # The HEAD, as scan_ci.py's --fleet-plan refuses a checkout that is not the head.
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+      # Not the host's shared /tmp (GRPH-2956). The one step here that may fail the job: its
+      # guard refuses a TMPDIR step that can be skipped or fail quietly, because pytest
+      # would then write to /tmp. It is a mkdir and an echo.
       - name: Temp files in this job's own directory
         shell: bash
         run: |
@@ -966,32 +981,46 @@ jobs:
           echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - name: Propose the selection
         id: plan
+        continue-on-error: true
         working-directory: .
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
+          echo "tree=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           python3 scripts/scan_ci.py --fleet-plan --base "$BASE_SHA" --head "$HEAD_SHA" > "$RUNNER_TEMP/fleet-plan.json"
           cat "$RUNNER_TEMP/fleet-plan.json"
           python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print("mode=" + p["mode"]); print("tests=" + " ".join(t.removeprefix("backend/") for t in p["tests"]))' "$RUNNER_TEMP/fleet-plan.json" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@v5
         if: steps.plan.outputs.mode == 'shadow'
+        continue-on-error: true
         with:
           enable-cache: ${{ runner.environment == 'github-hosted' }}
           cache-local-path: ~/.cache/uv
           cache-dependency-glob: backend/pyproject.toml
-      - if: steps.plan.outputs.mode == 'shadow'
+      # Held to uv.lock like every backend install (GRPH-1932). A step that fails here does
+      # not fail the job, so the selection runs only when the lock check itself passed: it
+      # is never run against a half-built or floating venv.
+      - id: venv
+        if: steps.plan.outputs.mode == 'shadow'
+        continue-on-error: true
         run: uv venv --python 3.12 .venv
-      - if: steps.plan.outputs.mode == 'shadow'
+      - id: lock_write
+        if: steps.plan.outputs.mode == 'shadow' && steps.venv.outcome == 'success'
+        continue-on-error: true
         run: python3 scripts/lock_constraints.py write uv.lock "$RUNNER_TEMP/lock-constraints.txt"
-      - if: steps.plan.outputs.mode == 'shadow'
+      - id: install
+        if: steps.plan.outputs.mode == 'shadow' && steps.lock_write.outcome == 'success'
+        continue-on-error: true
         run: uv pip install -e ".[dev]" -c "$RUNNER_TEMP/lock-constraints.txt"
       - name: The suite's venv equals uv.lock
-        if: steps.plan.outputs.mode == 'shadow'
+        id: lock_check
+        if: steps.plan.outputs.mode == 'shadow' && steps.install.outcome == 'success'
+        continue-on-error: true
         run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
       - name: pytest (the shadow selection only)
         id: selection
-        if: steps.plan.outputs.mode == 'shadow'
+        if: steps.plan.outputs.mode == 'shadow' && steps.lock_check.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 15
         env:
@@ -1003,6 +1032,7 @@ jobs:
           scripts/stackdump_watchdog.sh 540,690 -- .venv/bin/python -m pytest -q -n auto $SELECTED
       - name: Compare with the full gate and record the cost
         if: always()
+        continue-on-error: true
         working-directory: .
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1010,6 +1040,8 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
           SHADOW: ${{ steps.selection.outcome }}
           STARTED: ${{ steps.clock.outputs.started }}
+          SHADOW_TREE: ${{ steps.plan.outputs.tree }}
+          FULL_TREE: ${{ github.sha }}
         run: |
           FINISHED=$(date +%s)
           gh run view "$RUN_ID" --json jobs > "$RUNNER_TEMP/jobs.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/jobs.json"
@@ -1017,12 +1049,14 @@ jobs:
             --plan-file "$RUNNER_TEMP/fleet-plan.json" \
             --needs-json "$NEEDS_JSON" \
             --shadow "${SHADOW:-not-run}" \
+            --shadow-tree "$SHADOW_TREE" --full-tree "$FULL_TREE" \
             --jobs-file "$RUNNER_TEMP/jobs.json" \
             --started "$STARTED" --finished "$FINISHED" \
             --out "$RUNNER_TEMP/fleet-shadow.json" \
             --summary "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: fleet-shadow
           path: ${{ runner.temp }}/fleet-shadow.json
