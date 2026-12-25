@@ -2452,7 +2452,7 @@ function readFleet(projectId?: string): FleetRead {
   return slot.queued;
 }
 
-export function useFleet(projectId?: string) {
+export function useFleet(projectId?: string, paused = false) {
   // Polled: presence is derived from last contact, so the roster only changes when time
   // passes. Without a refetch an agent that died stays green until somebody navigates away.
   return useQuery({
@@ -2462,7 +2462,8 @@ export function useFleet(projectId?: string) {
     // so an ungated call renders another project's fleet for a frame before the real
     // one arrives. Harmless-looking, and exactly the class of thing D1 deleted.
     enabled: !!projectId,
-    refetchInterval: 15000,
+    // `paused` (GRPH-2937): Live's Pause stops this observer's poll.
+    refetchInterval: paused ? false : 15000,
   });
 }
 
@@ -2520,7 +2521,7 @@ export function useClearFleetTierMap(projectId: string) {
  * Observe Live board (PRD-33 D7). Polls at the interval the SERVER reports — same
  * contract as presence. Asking faster than agents heartbeat is fake freshness.
  */
-export function useLive(projectId?: string, user?: string | null) {
+export function useLive(projectId?: string, user?: string | null, paused = false) {
   const [intervalMs, setIntervalMs] = React.useState(50_000);
   return useQuery({
     queryKey: ["live", projectId, user ?? ""],
@@ -2531,7 +2532,9 @@ export function useLive(projectId?: string, user?: string | null) {
       }
       return res;
     },
-    refetchInterval: intervalMs,
+    // `paused` (GRPH-2937): Live's Pause stops this observer's poll. The sidebar's own
+    // observer of the same key is not Live's to stop.
+    refetchInterval: paused ? false : intervalMs,
     enabled: !!projectId,
   });
 }
@@ -2642,13 +2645,15 @@ export function useApiKeys() {
 }
 
 /** The bell's feed. Polled so a hand-off shows up without a reload; a failure stays an error. */
-export function useMyAlerts() {
+export function useMyAlerts(paused = false) {
   return useQuery({
     queryKey: ["my-alerts"],
     queryFn: () => api.myAlerts(),
-    refetchInterval: 30_000,
+    // `paused` (GRPH-2937): Live's Pause stops this observer's poll; the bell's own observer
+    // of the same key keeps its interval.
+    refetchInterval: paused ? false : 30_000,
     // A backgrounded tab pauses the interval; refetch on return (this query only, GRPH-1654).
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: !paused,
   });
 }
 

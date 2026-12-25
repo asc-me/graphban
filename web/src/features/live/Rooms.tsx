@@ -29,7 +29,18 @@ function useMovedTickets(rooms: LiveRoom[]): Set<string> {
   return moved;
 }
 
-const NEEDS_PERSON: AlertRow["kind"][] = ["response_needed"];
+/** Each alert kind's own word. Only `response_needed` says a person is needed. No kind is
+ *  called handled: the alerts read does not say whether an unstick seat is live on a stuck
+ *  drain, so the list claims nothing it cannot show. */
+const ALERT_WORD: Record<AlertRow["kind"], string> = {
+  response_needed: "Needs a person",
+  drain_drained: "Drain drained",
+  drain_stalled: "Drain stalled",
+  drain_stuck: "Drain stuck",
+  watcher_cap: "Watcher cap",
+  watcher_refused: "Watcher refused",
+  watcher_notice: "Watcher notice",
+};
 
 /** The alerts of every room in the filter, hidden rooms included: hiding a room hides its
  *  stages, never what needs a person. */
@@ -42,9 +53,15 @@ export function RoomAlerts({ rooms, alerts }: { rooms: LiveRoom[]; alerts: Alert
       <h2 className="text-[13px] font-semibold">Alerts</h2>
       <ul className="mt-1.5 space-y-1">
         {mine.map((a) => (
-          <li key={a.id} data-testid="live-alert" data-project={a.project} className="text-[11.5px]">
-            <span className={NEEDS_PERSON.includes(a.kind) ? "text-st-blocked" : "text-muted"}>
-              {NEEDS_PERSON.includes(a.kind) ? "Needs a person" : "Handled"}
+          <li
+            key={a.id}
+            data-testid="live-alert"
+            data-project={a.project}
+            data-kind={a.kind}
+            className="text-[11.5px]"
+          >
+            <span className={a.kind === "response_needed" ? "text-st-blocked" : "text-muted"}>
+              {ALERT_WORD[a.kind] ?? a.kind}
             </span>{" "}
             <span className="text-faint">{names.get(a.project)}</span>{" "}
             <span className="text-fg-2">{a.title || a.question}</span>

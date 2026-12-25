@@ -123,6 +123,9 @@ function setReducedMotion(on: boolean) {
 
 describe("Live rooms (GRPH-2937)", () => {
   beforeEach(() => {
+    // Reset here, not at the end of the test that changed it: a failing test must not leak
+    // its implementation into the next.
+    vi.mocked(api.liveRooms).mockReset().mockImplementation(async () => rooms);
     alerts = [];
     rooms = {
       served_at: "2026-12-25T12:00:10Z", project_id: "core",
@@ -284,6 +287,131 @@ describe("Live rooms (GRPH-2937)", () => {
     await waitFor(() => expect(vi.mocked(api.liveRooms).mock.calls.map((c) => c[0])).toContain("side"));
     await waitFor(() => expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project")))
       .toEqual(["core", "side"]));
-    vi.mocked(api.liveRooms).mockImplementation(async () => rooms);
+  });
+
+  const alert = (over: Partial<AlertRow>): AlertRow => ({
+    id: "al", kind: "response_needed", project: "core", title: "t", question: "", body: "",
+    wait: null, ticket: null, prd: null, asked_by: null, created_at: null, read: false, ...over,
+  });
+
+  it("a blocked ticket needs you only on response_needed; checking is handled, anything else is plainly blocked", async () => {
+    rooms.rooms[0] = room("core", "Core", board([
+      agent("a1", [holding("CORE-1", "build", { status: "blocked", blocked: true, question_state: "response_needed" })]),
+      agent("a2", [holding("CORE-2", "build", { status: "blocked", blocked: true, question_state: "checking" })]),
+      // A dependency wait: status still in_progress, a blocker recorded, nobody asked.
+      agent("a3", [holding("CORE-3", "build", { status: "in_progress", blocked: true, question_state: null })]),
+      // A gate wait: status blocked, and an old server that sends no question_state at all.
+      agent("a4", [holding("CORE-4", "build", { status: "blocked", blocked: true })]),
+    ]));
+    renderLive();
+    const core = await roomEl("Core");
+    fireEvent.click(core.getByRole("button", { name: "Open Core" }));
+    const queue = core.getAllByTestId("room-queue").find((q) => q.getAttribute("data-stage") === "build")!;
+    const states = Object.fromEntries(within(queue).getAllByTestId("queue-row").map((r) => [
+      r.getAttribute("data-ticket"),
+      within(r).getByTestId("ticket-status").getAttribute("data-state"),
+    ]));
+    expect(states).toEqual({
+      "CORE-1": "blocked_needs_you", "CORE-2": "blocked_unstick", "CORE-3": "blocked", "CORE-4": "blocked",
+    });
+    // Only the one a person must answer says so, and only it carries the pulsing ring.
+    expect(within(queue).getAllByText("blocked (needs you)")).toHaveLength(1);
+    expect(within(queue).getAllByTestId("ticket-status-ring")).toHaveLength(1);
+    expect(within(queue).getAllByText("blocked")).toHaveLength(2);
+  });
+
+  it("names each alert by its own kind and calls none of them handled", async () => {
+    alerts = [
+      alert({ id: "a1", kind: "drain_stuck", title: "drain wave-a is stuck" }),
+      alert({ id: "a2", kind: "watcher_refused", title: "watcher refused to start" }),
+      alert({ id: "a3", kind: "response_needed", title: "Pick a schema" }),
+    ];
+    renderLive();
+    const list = within(await screen.findByRole("region", { name: "Alerts" }));
+    const words = list.getAllByTestId("live-alert").map((li) => [li.getAttribute("data-kind"), li.textContent]);
+    expect(words).toEqual([
+      ["drain_stuck", expect.stringMatching(/^Drain stuck Core drain wave-a is stuck$/)],
+      ["watcher_refused", expect.stringMatching(/^Watcher refused Core watcher refused to start$/)],
+      ["response_needed", expect.stringMatching(/^Needs a person Core Pick a schema$/)],
+    ]);
+    expect(list.queryByText(/handled/i)).not.toBeInTheDocument();
+  });
+
+  const selfRooms = (id: string): LiveRooms => ({
+    served_at: "", project_id: id,
+    rooms: [room(id, id === "core" ? "Core" : "Side", board([]))],
+  });
+
+  async function chooseAllProjects() {
+    renderLive();
+    await roomEl("Core");
+    vi.mocked(api.liveRooms).mockClear();
+    fireEvent.change(screen.getByLabelText("Project filter"), { target: { value: "__all__" } });
+  }
+
+  it("All projects: when every read fails, Retry retries each project and never an undefined one", async () => {
+    renderLive();
+    await roomEl("Core");
+    vi.mocked(api.liveRooms).mockImplementation(async () => {
+      throw new Error("boom");
+    });
+    fireEvent.change(screen.getByLabelText("Project filter"), { target: { value: "__all__" } });
+    expect(await screen.findByText("The live rooms could not be loaded: Core, Side.")).toBeInTheDocument();
+    vi.mocked(api.liveRooms).mockClear();
+    vi.mocked(api.liveRooms).mockImplementation(async (id: string) => selfRooms(id));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getAllByTestId("live-room")).toHaveLength(2));
+    const asked = vi.mocked(api.liveRooms).mock.calls.map((c) => c[0]);
+    expect([...asked].sort()).toEqual(["core", "side"]);
+  });
+
+  it("All projects: a project whose read fails is named, the rest still render, and Retry asks only for it", async () => {
+    vi.mocked(api.liveRooms).mockImplementation(async (id: string) => {
+      if (id === "side") throw new Error("boom");
+      return id === "core" && !screen.queryByLabelText("Project filter") ? rooms : selfRooms(id);
+    });
+    await chooseAllProjects();
+    const failed = await screen.findByTestId("rooms-failed");
+    expect(failed).toHaveTextContent("Could not load: Side.");
+    expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project"))).toEqual(["core"]);
+    vi.mocked(api.liveRooms).mockClear();
+    vi.mocked(api.liveRooms).mockImplementation(async (id: string) => selfRooms(id));
+    fireEvent.click(within(failed).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getAllByTestId("live-room")).toHaveLength(2));
+    expect(screen.queryByTestId("rooms-failed")).not.toBeInTheDocument();
+    expect(vi.mocked(api.liveRooms).mock.calls.map((c) => c[0])).toEqual(["side"]);
+  });
+
+  it("Pause stops every poll the page owns, and Resume starts them again", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderLive();
+      await roomEl("Core");
+      const polled = [api.live, api.liveRooms, api.myAlerts, api.fleet].map((f) => vi.mocked(f));
+      // Unpaused, the reads repeat: this is what Pause has to stop.
+      polled.forEach((f) => f.mockClear());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000);
+      });
+      expect(polled.map((f) => f.mock.calls.length > 0)).toEqual([true, true, true, true]);
+
+      fireEvent.click(screen.getByRole("button", { name: /Pause/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      polled.forEach((f) => f.mockClear());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300_000);
+      });
+      expect(polled.map((f) => f.mock.calls.length)).toEqual([0, 0, 0, 0]);
+
+      fireEvent.click(screen.getByRole("button", { name: /Resume/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000);
+      });
+      expect(polled.map((f) => f.mock.calls.length > 0)).toEqual([true, true, true, true]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

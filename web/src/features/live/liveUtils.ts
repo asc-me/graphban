@@ -295,6 +295,7 @@ export interface RoomTicket {
   bounces: number;
   escalated: boolean;
   blocked: boolean;
+  questionState: "checking" | "response_needed" | null;
   sortOrder: number | null;
   number: number | null;
   prd: string | null;
@@ -328,6 +329,7 @@ export function roomTickets(board: LiveBoard): RoomTicket[] {
           bounces: h.bounces ?? 0,
           escalated: !!h.escalated,
           blocked: !!h.blocked,
+          questionState: h.question_state ?? null,
           sortOrder: h.sort_order ?? null,
           number: h.number ?? keyNumber(h.id),
           prd: h.prd ?? null,
@@ -414,10 +416,23 @@ export function roomCounts(board: LiveBoard, tickets: RoomTicket[]): RoomCounts 
   };
 }
 
-/** The kit status of a held ticket, from the tracker's own status. */
-export function ticketStatusState(t: RoomTicket): TicketStatusState {
+/** A block the read does not attribute: a dependency, a gate, a blocker note. The kit has
+ *  two blocked states and each makes a claim; this one makes neither. */
+export const PLAIN_BLOCKED = "blocked";
+
+/**
+ * The status of a held ticket. A blocked ticket reads from `question_state`, the server's one
+ * definition of who a wait is on: `response_needed` needs you, `checking` is being handled,
+ * and anything else is plainly blocked. `blocked` is true for any recorded blocker, so on its
+ * own it never tells a person to act.
+ */
+export function ticketStatusState(t: RoomTicket): TicketStatusState | typeof PLAIN_BLOCKED {
+  if (t.blocked || t.status === "blocked") {
+    if (t.questionState === "response_needed") return "blocked_needs_you";
+    if (t.questionState === "checking") return "blocked_unstick";
+    return PLAIN_BLOCKED;
+  }
   if (t.escalated) return "escalated";
-  if (t.blocked || t.status === "blocked") return "blocked_needs_you";
   switch (t.status) {
     case "in_progress":
       return "working";

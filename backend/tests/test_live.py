@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import pytest
 
 from app.mcp_server import TOOLS
-from app.models import Agent, ApiKey, Item, Project, User
+from app.models import Agent, ApiKey, Item, Line, Prd, Project, User
 from app.services import fleet
 from app.services import live as live_svc
 
@@ -458,4 +458,96 @@ def test_holding_carries_tracker_order_and_prd(db, proj):
     found, gone = got["users"][0]["agents"][0]["holdings"]
     assert (found["sort_order"], found["number"], found["kind"]) == (3, 7, "fix")
     assert found["prd"] is None and found["line"] is None
+    assert found["question_state"] is None
     assert gone["sort_order"] is None and gone["number"] is None
+    assert gone["question_state"] is None
+
+
+def _holdings_of(items):
+    return [{"id": f"LV-{it.number}", "stored_id": it.id, "title": it.title,
+             "status": it.status, "phase": "building", "phase_basis": "x"} for it in items]
+
+
+def _held(db, proj, items):
+    """The board with one agent holding `items`, on an injected roster."""
+    return _board_holding(db, proj, _holdings_of(items))
+
+
+def _board_holding(db, proj, holdings):
+    return live_svc.board(
+        db, proj,
+        list_agents=lambda *a, **k: [_agent_dict(holdings=holdings)],
+        held_areas=lambda *a, **k: {"held": [], "off_map": []},
+    )
+
+
+def test_holding_renders_prd_and_line_keys_from_the_current_tag(db, proj):
+    """GRPH-2937: `prd` and `line` are rendered keys, not stored ids; a reference with no row
+    degrades to the stored id."""
+    db.add(Prd(id="prd_x", project_id=proj, number=4, title="P"))
+    db.add(Line(id="line_x", project_id=proj, number=1))
+    items = [
+        Item(id="it_p", project_id=proj, number=1, title="a", status="in_progress", prd_id="prd_x"),
+        Item(id="it_l", project_id=proj, number=2, title="b", status="in_progress", line_id="line_x"),
+        Item(id="it_d", project_id=proj, number=3, title="c", status="in_progress", prd_id="gone"),
+    ]
+    db.add_all(items)
+    db.commit()
+    with_prd, with_line, dangling = _held(db, proj, items)["users"][0]["agents"][0]["holdings"]
+    assert (with_prd["prd"], with_prd["line"]) == ("LV-P4", None)
+    assert (with_line["prd"], with_line["line"]) == (None, "LV-L1")
+    assert dangling["prd"] == "gone"
+
+
+def test_holding_question_state_tells_needs_a_person_from_handled_from_plain_blocked(db, proj):
+    """GRPH-2937 rework: `blocked` is true for any recorded blocker, so it cannot say a person
+    is needed. `question_state` can: response_needed, checking, or None for a plain block."""
+    asked = Item(id="it_ask", project_id=proj, number=1, title="ask", status="blocked",
+                 tags=["wait:decision"], decision={"question": "q", "needs_person_at": "2026-12-25"})
+    checking = Item(id="it_chk", project_id=proj, number=2, title="chk", status="blocked",
+                    tags=["wait:decision"], decision={"question": "q"})
+    plain = Item(id="it_dep", project_id=proj, number=3, title="dep", status="in_progress",
+                 blocker="waiting on LV-9")
+    db.add_all([asked, checking, plain])
+    db.commit()
+    rows = _held(db, proj, [asked, checking, plain])["users"][0]["agents"][0]["holdings"]
+    assert [r["question_state"] for r in rows] == ["response_needed", "checking", None]
+    assert [r["blocked"] for r in rows] == [True, True, True]
+
+
+def _statements(db, fn):
+    from sqlalchemy import event
+
+    seen = []
+    engine = db.get_bind()
+    hook = lambda conn, cur, stmt, *a: seen.append(stmt)  # noqa: E731
+    event.listen(engine, "before_cursor_execute", hook)
+    try:
+        fn()
+    finally:
+        event.remove(engine, "before_cursor_execute", hook)
+    return len(seen)
+
+
+def test_board_statements_do_not_grow_with_held_prds(db, proj):
+    """GRPH-2937 rework: the board is read per room on every poll, so a held ticket's PRD key
+    must not cost a statement of its own. Asserted as "does not grow" — the absolute count
+    differs by engine — between 2 held PRDs and 12."""
+    def seed(n, offset):
+        items = []
+        for i in range(offset, offset + n):
+            db.add(Prd(id=f"prd_{i}", project_id=proj, number=i, title="P"))
+            items.append(Item(id=f"it_{i}", project_id=proj, number=i, title="t",
+                              status="blocked" if i % 2 else "in_progress", prd_id=f"prd_{i}"))
+        db.add_all(items)
+        db.commit()
+        return items
+
+    few, many = _holdings_of(seed(2, 100)), _holdings_of(seed(12, 200))
+
+    def count(holdings):
+        db.expunge_all()  # nothing in the identity map: every row the board needs is a read
+        return _statements(db, lambda: _board_holding(db, proj, holdings))
+
+    count(few)  # warm whatever the first read of a session costs once
+    assert count(many) == count(few)

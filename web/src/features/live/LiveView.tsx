@@ -7,7 +7,7 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import { useReducedMotion } from "@/components/kit/shapes";
 import { useConfig, useFleet, useLive, useLiveFeed, useLiveProjectFeed, useLiveRooms, useLiveRoomsAll, useMyAlerts } from "@/lib/queries";
 import { projectPath } from "@/lib/routes";
-import type { LiveBoard, LiveRoom } from "@/lib/types";
+import type { AlertRow, LiveBoard, LiveRoom } from "@/lib/types";
 
 import { AgentBoard } from "./AgentBoard";
 import { CensusChips } from "./CensusChips";
@@ -49,14 +49,17 @@ export function LiveView() {
   const [filter, setFilter] = React.useState<string | null>(null);
   const filterId = filter ?? activeId ?? "";
   const [hidden, setHidden] = React.useState<Set<string>>(() => new Set());
-  const { data, isLoading, isError, refetch } = useLive(activeId, user);
-  const { data: fleet } = useFleet(activeId);
+  // Pause stops every poll this page owns: the board, the fleet, the rooms, the alerts and
+  // the feeds. The shell's sidebar badge and bell observe two of the same reads with their
+  // own interval; that is theirs, so what Live draws while paused is a snapshot.
+  const [paused, setPaused] = React.useState(false);
+  const { data, isLoading, isError, refetch } = useLive(activeId, user, paused);
+  const { data: fleet } = useFleet(activeId, paused);
   const fleetTo = config?.hosted_mode && active?.tag
     ? projectPath(active.tag, "fleet")
     : "/fleet";
   const trackerTo = config?.hosted_mode && active?.tag ? projectPath(active.tag, "tracker") : "/tracker";
 
-  const [paused, setPaused] = React.useState(false);
   const allMode = filterId === ALL_PROJECTS;
   const roomsOne = useLiveRooms(view !== "agents" && !allMode ? filterId : undefined, paused);
   const roomsAll = useLiveRoomsAll(
@@ -70,8 +73,20 @@ export function LiveView() {
   // Pending, not only fetching: before the project resolves the read has not started, and an
   // empty room list then would read as "no rooms" rather than "not loaded yet".
   const roomsLoading = allMode ? roomsAll.some((q) => q.isPending) && rooms.length === 0 : roomsOne.isPending;
-  const roomsError = allMode ? roomsAll.length > 0 && roomsAll.every((q) => q.isError) : roomsOne.isError;
-  const { data: alertsFeed } = useMyAlerts();
+  // "All projects": a project whose read failed has no room, so it is named rather than
+  // dropped. `roomsAll` is index-aligned with `projects`.
+  const failedProjects = allMode ? projects.filter((_, i) => roomsAll[i]?.isError) : [];
+  const roomsError = allMode
+    ? projects.length > 0 && failedProjects.length === projects.length
+    : roomsOne.isError;
+  const failedNames = failedProjects.map((p) => p.name).join(", ");
+  function retryRooms() {
+    if (allMode) roomsAll.forEach((q) => q.isError && void q.refetch());
+    else void roomsOne.refetch();
+  }
+  const { data: liveAlerts } = useMyAlerts(paused);
+  const [alertsSnapshot, setAlertsSnapshot] = React.useState<AlertRow[] | null>(null);
+  const alerts = paused && alertsSnapshot ? alertsSnapshot : liveAlerts?.alerts ?? [];
   const [snapshot, setSnapshot] = React.useState<LiveBoard | null>(null);
   const [focusId, setFocusId] = React.useState<string | null>(null);
   const board = paused && snapshot ? snapshot : data;
@@ -110,6 +125,7 @@ export function LiveView() {
 
   function togglePause() {
     if (!paused && data) setSnapshot(data);
+    if (!paused) setAlertsSnapshot(liveAlerts?.alerts ?? []);
     setPaused((p) => !p);
   }
 
@@ -198,10 +214,29 @@ export function LiveView() {
           roomsLoading ? (
             <LiveBoardSkeleton />
           ) : roomsError ? (
-            <PlannerError message="The live rooms could not be loaded." onRetry={() => roomsOne.refetch()} />
+            <PlannerError
+              message={
+                allMode
+                  ? `The live rooms could not be loaded: ${failedNames}.`
+                  : "The live rooms could not be loaded."
+              }
+              onRetry={retryRooms}
+            />
           ) : (
             <div className="space-y-4 p-5">
-              <RoomAlerts rooms={rooms} alerts={alertsFeed?.alerts ?? []} />
+              {failedProjects.length > 0 && (
+                <div
+                  role="status"
+                  data-testid="rooms-failed"
+                  className="flex items-center gap-3 rounded-[11px] border border-st-blocked/30 bg-st-blocked/[0.06] px-3.5 py-2 text-[11.5px] text-st-blocked"
+                >
+                  <span>Could not load: {failedNames}.</span>
+                  <button type="button" onClick={retryRooms} className="underline hover:text-fg-2">
+                    Retry
+                  </button>
+                </div>
+              )}
+              <RoomAlerts rooms={rooms} alerts={alerts} />
               <PlannerStrip rooms={rooms.filter((r) => !hidden.has(r.project_id))} />
               <Rooms
                 rooms={rooms}

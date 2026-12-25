@@ -3652,6 +3652,10 @@ export interface LiveAgent {
     kind?: string | null;
     prd?: string | null;
     line?: string | null;
+    /** `waits.question_state` for the ticket: a person is needed, an agent is checking
+     *  context, or null — a plain block (a dependency, a gate) that claims neither.
+     *  `blocked` alone is true for any recorded blocker and cannot tell these apart. */
+    question_state?: "checking" | "response_needed" | null;
   }[];
 }
 

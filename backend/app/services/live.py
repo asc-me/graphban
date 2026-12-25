@@ -11,7 +11,8 @@ from datetime import datetime, timezone
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import Agent, ApiKey, Item, Project, User
+from app import tagging
+from app.models import Agent, ApiKey, Item, Line, Prd, Project, User
 from app.services import agent_calls as calls_svc
 from app.services import delegation as delegation_svc
 from app.services import fleet as fleet_svc
@@ -19,6 +20,7 @@ from app.services import handles
 from app.services import hold_reasons as hold_svc
 from app.services import items as items_svc
 from app.services import live_stage as stage_svc
+from app.services import waits as waits_svc
 
 # D9: hard cap on agents in the payload. Census (`user_counts`) is still the
 # full set. No number in the PRD; match presence's board size, not a page.
@@ -55,12 +57,49 @@ def _holding_pr(item: Item | None) -> dict:
     return {"state": "unrecorded"}
 
 
-def _holding_order(item: Item | None) -> dict:
-    """Tracker order and grouping for one held ticket (GRPH-2937). Null when not stored."""
+def _rendered_keys(db: Session, model, kind: str, ids: set[str], project_id: str) -> dict[str, str]:
+    """`{stored id: rendered key}` for PRDs or lines, in ONE statement whatever `ids` holds.
+
+    A key renders from its project's CURRENT tag (PRD-13), so the tag is joined in rather
+    than read per row. A stored PRD id can be shared by two projects (GRPH-2537): the row
+    in the board's own project wins, a lone row elsewhere is used, and two rows elsewhere
+    are an ambiguity left as the stored id.
+    """
+    if not ids:
+        return {}
+    found: dict[str, list[tuple[str, str]]] = {}
+    for stored, number, owner, tag in db.execute(
+            select(model.id, model.number, model.project_id, Project.tag)
+            .join(Project, Project.id == model.project_id).where(model.id.in_(ids))):
+        found.setdefault(stored, []).append((owner, tagging.render(tag, kind, number)))
+    out: dict[str, str] = {}
+    for stored, rows in found.items():
+        own = [key for owner, key in rows if owner == project_id]
+        if own:
+            out[stored] = own[0]
+        elif len(rows) == 1:
+            out[stored] = rows[0][1]
+    return out
+
+
+def _holding_order(item: Item | None, prd_keys: dict[str, str], line_keys: dict[str, str],
+                   questions: dict[str, str | None]) -> dict:
+    """Tracker order, grouping and question state for one held ticket (GRPH-2937).
+
+    Null when not stored. The keys and states are looked up in maps the board built once for
+    all its items: `Item.prd_key` / `line_key` / `question_state` each query per row, and the
+    board is read per room on every poll. A reference with no row degrades to the stored id,
+    as `_key_of` does.
+    """
     if item is None:
-        return {"sort_order": None, "number": None, "kind": None, "prd": None, "line": None}
+        return {"sort_order": None, "number": None, "kind": None, "prd": None, "line": None,
+                "question_state": None}
     return {"sort_order": item.sort_order or 0, "number": item.number, "kind": item.kind or None,
-            "prd": item.prd_key, "line": item.line_key}
+            "prd": prd_keys.get(item.prd_id, item.prd_id) if item.prd_id else None,
+            "line": line_keys.get(item.line_id, item.line_id) if item.line_id else None,
+            # `checking` | `response_needed` | None, as `waits.question_state` decides it:
+            # `blocked` alone does not say whether a person is needed.
+            "question_state": questions.get(item.id)}
 
 
 def _files_for(agent_id: str, areas: dict) -> list[dict]:
@@ -282,6 +321,13 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
     # GRPH-P144: stage, bounces and escalation for every held ticket, in one batch.
     staged = stage_svc.for_items(db, list(items.values()))
     no_stage = {"stage": None, "blocked": False, "bounces": 0, "escalated": False}
+    # GRPH-2937: PRD keys, line keys and question states for the same set, each batched, so
+    # the read costs the same statements however many PRDs are held.
+    prd_keys = _rendered_keys(db, Prd, "prd", {i.prd_id for i in items.values() if i.prd_id},
+                              project_id)
+    line_keys = _rendered_keys(db, Line, "line", {i.line_id for i in items.values() if i.line_id},
+                               project_id)
+    questions = waits_svc.question_states(db, list(items.values()))
 
     # PRD-34 D6/D19: two statements for the whole board, never one per agent. The board
     # composes; it does not query the feed table itself (PRD-33 A12 extended, A16).
@@ -311,7 +357,7 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
             **staged.get(h.get("stored_id") or "", no_stage),
             # GRPH-2937: the room's queues sort in tracker order and group by PRD, with a
             # maintenance line for work that has none.
-            **_holding_order(items.get(h.get("stored_id"))),
+            **_holding_order(items.get(h.get("stored_id")), prd_keys, line_keys, questions),
         } for h in holdings_in]
         state = a.get("state") or "offline"
         # Quarantine is a verdict, not presence: it passes through the roster whatever the
