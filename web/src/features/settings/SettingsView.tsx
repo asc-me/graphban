@@ -353,6 +353,15 @@ export function InstallationsSection() {
               <div className="mt-0.5 text-faint">Read-only: {r.unsupported_label}.</div>
             )}
             {r.token_stop && <div className="mt-0.5 text-danger">{r.token_stop.detail}</div>}
+            {r.derived === "linear_link" && (
+              <div className="mt-0.5 text-faint" data-testid={`installation-${r.id}-linear`}>
+                From this box's Linear link; the token stays on this box
+                {r.key_fingerprint && <> · <span className="font-mono">{r.key_fingerprint}</span></>}.
+                {r.grants.length === 0
+                  ? " No Linear team sends issues to a project yet."
+                  : " " + r.grants.map((g) => `${g.team_name || g.team_id} → ${g.project_id}`).join(", ") + "."}
+              </div>
+            )}
           </li>
         ))}
       </ul>
