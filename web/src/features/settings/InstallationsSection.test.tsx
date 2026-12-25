@@ -112,4 +112,64 @@ describe("OriginAppInstallForm (GRPH-2867)", () => {
     expect(installOriginAppSpy.mock.calls[1][0]).toMatchObject({ app_id: "app_1", private_key: KEY_B });
     expect(await screen.findByTestId("origin-app-saved")).toBeInTheDocument();
   });
+
+  // GRPH-2869. The box's own sentences, as `_install_origin_app` sends them.
+  const UNREACHED = "Origin could not be reached (ReadTimeout). Try again. Nothing was saved, "
+    + "and Origin did not reject the app id or the key.";
+  const UNREACHED_5XX = "Origin could not be reached (it answered 503). Try again. Nothing was "
+    + "saved, and Origin did not reject the app id or the key.";
+  const REJECTED = "The test token mint failed, so nothing was saved. Origin refused the app JWT "
+    + '(401). Origin said: "app app_1 is not installed in this namespace". Check the app id and '
+    + "that the App is still installed in the namespace.";
+  const refusal = (detail: string) =>
+    new Error(JSON.stringify({ detail, rule_id: "installation.origin_test_mint" }));
+
+  async function attempt(user: ReturnType<typeof userEvent.setup>, failure: Error) {
+    installOriginAppSpy.mockReset();
+    installOriginAppSpy.mockRejectedValueOnce(failure);
+    renderWith(empty);
+    const appId = await screen.findByLabelText("App id");
+    await user.type(appId, "app_1");
+    await user.type(screen.getByLabelText("Origin installation id"), "oin_1");
+    const file = screen.getByLabelText("Private key") as HTMLInputElement;
+    await user.upload(file, pem(KEY_A, "a.pem"));
+    await screen.findByTestId("origin-app-key-name");
+    await user.click(screen.getByRole("button", { name: "Install" }));
+    const shown = await screen.findByTestId("origin-app-failure");
+    return { appId, file, shown };
+  }
+
+  it.each([
+    ["a timeout", UNREACHED],
+    ["a 5xx", UNREACHED_5XX],
+  ])("after %s says Origin could not be reached and to try again, and keeps the app id", async (_, detail) => {
+    const { appId, file, shown } = await attempt(userEvent.setup(), refusal(detail));
+    expect(shown).toHaveTextContent("Origin could not be reached");
+    expect(shown).toHaveTextContent("Try again.");
+    // Not the rejection's message: nothing says the mint failed or quotes Origin.
+    expect(shown).not.toHaveTextContent("The test token mint failed");
+    expect(shown).not.toHaveTextContent("Origin said");
+    expect(appId).toHaveValue("app_1");
+    expect(screen.getByLabelText("Origin installation id")).toHaveValue("oin_1");
+    expect(file.value).toBe("");
+    expect(screen.queryByTestId("origin-app-saved")).toBeNull();
+  });
+
+  it("after a rejection shows Origin's error text, not the unreachable message, and keeps the app id", async () => {
+    const { appId, shown } = await attempt(userEvent.setup(), refusal(REJECTED));
+    expect(shown).toHaveTextContent("app app_1 is not installed in this namespace");
+    expect(shown).not.toHaveTextContent("could not be reached");
+    expect(shown).not.toHaveTextContent("Try again");
+    expect(appId).toHaveValue("app_1");
+  });
+
+  it("keeps the app id after a failure that is not the box's refusal at all", async () => {
+    // The box itself did not answer: `request()` throws the proxy's one-line reason.
+    const { appId, file, shown } = await attempt(
+      userEvent.setup(), new Error("the API is unreachable (502 from the proxy)"));
+    expect(shown).toHaveTextContent("the API is unreachable (502 from the proxy)");
+    expect(appId).toHaveValue("app_1");
+    expect(file.value).toBe("");
+    expect(document.body.innerHTML).not.toContain("first-key");
+  });
 });
