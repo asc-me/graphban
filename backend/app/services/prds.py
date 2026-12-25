@@ -13335,7 +13335,8 @@ def _file_block(db: Session, prd: Prd, block: dict, prs: list[dict], context: st
     The record is what a drain recognises a block by (`gbfleet.block.block_of`). An
     unplaced piece does not block the item: its parent places it (P141). A design gate on
     any of its sections does. Touchpoints are the block's, and any the caller typed for
-    one of its sections.
+    one of its sections. When a piece is unplaced, the graph did not place every clause:
+    its sections' own paths are added too, as `_file_beside_blocks` does (GRPH-3056).
     """
     from app.services import blocks as blocks_svc
 
@@ -13347,6 +13348,7 @@ def _file_block(db: Session, prd: Prd, block: dict, prs: list[dict], context: st
         f"## {section}\n\n{text}" for section, text in texts.items())
     in_body = {c for text in texts.values() for c in parse_acceptance_text(text)}
     names = ", ".join(pr["section"] for pr in prs)
+    unplaced = any(piece["unplaced"] for piece in block["pieces"])
     # The section text may quote a block. An item carries one record, and it is ours.
     description = _compose_task(
         prd, blocks_svc.unfenced(body), [c for c in block["clauses"] if c not in in_body],
@@ -13358,7 +13360,8 @@ def _file_block(db: Session, prd: Prd, block: dict, prs: list[dict], context: st
         section=prs[0]["section"],
         fidelity="high" if any(pr["fidelity"] == "high" for pr in prs) else "low",
         touchpoints=list(dict.fromkeys(
-            [*block["touchpoints"], *(t for pr in prs for t in pr["_given"])])),
+            [*block["touchpoints"], *(t for pr in prs for t in pr["_given"]),
+             *(t for pr in prs for t in pr["touchpoints"] if unplaced)])),
         blocker="\n".join(dict.fromkeys(
             pr["_gate_blocker"] for pr in prs if pr["_gate_blocker"])))
 
