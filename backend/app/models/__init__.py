@@ -1063,6 +1063,16 @@ class Item(Base):
     project: Mapped[Project] = relationship()
 
     @property
+    def holder(self) -> dict | None:
+        """`{agent, vendor, model}` for whoever holds this item, or None (GRPH-2942).
+        `items.holder_identity` decides; a detached item looks nothing up."""
+        if not self.claimed_by:
+            return None
+        from app.services import items
+
+        return items.holder_identity(object_session(self), self)
+
+    @property
     def question_state(self) -> str | None:
         """`checking` | `response_needed` | None (GRPH-P75 D1); `waits.question_state` decides.
         None when detached: serialization must not raise over a field absent on most rows."""

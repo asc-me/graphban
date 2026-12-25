@@ -1017,6 +1017,12 @@ export interface FiledFrom {
   withdrawn?: boolean;
 }
 
+export interface ItemHolder {
+  agent: string;
+  vendor: string;
+  model: string;
+}
+
 export interface Item {
   id: string;
   project_id: string;
@@ -1036,6 +1042,9 @@ export interface Item {
   has_attestation?: boolean;
   assignee: string;
   claimed_by: string | null;
+  /** Who holds it and what they declared (GRPH-2942). Absent when nobody holds it; a vendor
+   *  or model never declared reads `undeclared`. Drawn as the row's Agent Face. */
+  holder?: ItemHolder;
   /** Who signed it off independently (GRPH-2312); null/absent until then. A CI attestation is not a sign-off. */
   reviewed_by?: string | null;
   prd_id: string | null;

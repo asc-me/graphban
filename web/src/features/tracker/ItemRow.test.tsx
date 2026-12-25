@@ -114,3 +114,44 @@ describe("ItemRow tags (GRPH-2208)", () => {
     expect(fitTags([huge])).toEqual({ shown: [], hidden: 1 });
   });
 });
+
+describe("ItemRow Agent Face and Ticket Status (GRPH-2942)", () => {
+  it("draws the holder's Agent Face on a claimed row", () => {
+    renderRow(
+      item({
+        status: "in_progress",
+        claimed_by: "GRPH-A1",
+        holder: { agent: "GRPH-A1", vendor: "anthropic", model: "opus" },
+      }),
+    );
+    const faces = screen.getAllByTestId("agent-face");
+    expect(faces).toHaveLength(1);
+    expect(faces[0].getAttribute("data-family")).toBe("Anthropic");
+    expect(faces[0].getAttribute("aria-label")).toContain("GRPH-A1");
+  });
+
+  it("draws no Agent Face on an unclaimed row", () => {
+    renderRow(item({ claimed_by: null }));
+    expect(screen.queryByTestId("agent-face")).toBeNull();
+  });
+
+  it("still draws a face for a holder that declared nothing", () => {
+    renderRow(item({ status: "in_progress", claimed_by: "GRPH-A2" }));
+    expect(screen.getAllByTestId("agent-face")).toHaveLength(1);
+  });
+
+  it("shows the row's Ticket Status with its word", () => {
+    renderRow(item({ status: "review", claimed_by: "GRPH-A1" }));
+    const status = screen.getByTestId("ticket-status");
+    expect(status.getAttribute("data-state")).toBe("in_review");
+    expect(status.textContent).toContain("in review");
+  });
+
+  it("maps blocked by whether anyone holds it", () => {
+    const { unmount } = renderRow(item({ status: "blocked", claimed_by: null }));
+    expect(screen.getByTestId("ticket-status").getAttribute("data-state")).toBe("blocked_needs_you");
+    unmount();
+    renderRow(item({ status: "blocked", claimed_by: "GRPH-A1" }));
+    expect(screen.getByTestId("ticket-status").getAttribute("data-state")).toBe("blocked_unstick");
+  });
+});

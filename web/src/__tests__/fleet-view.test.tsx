@@ -1768,3 +1768,59 @@ describe("Fleet view: review siblings", () => {
     expect(screen.getByText(/No item in review is waiting/)).toBeInTheDocument();
   });
 });
+
+describe("kit on the Fleet page (GRPH-2942)", () => {
+  beforeEach(() => {
+    fleet.isError = false;
+  });
+
+  it("renders a Ticket Chip per held ticket and the agent's face on a roster row", () => {
+    fleet.data = { ...BASE, online: 1, total: 1, agents: [{
+      ...AGENT, capabilities: { vendor: "anthropic", model: "opus" },
+      holdings: [
+        { id: "GB-1", title: "one", status: "in_progress", phase: "editing", phase_basis: "", bounced: false },
+        { id: "GB-2", title: "two", status: "in_progress", phase: "testing", phase_basis: "", bounced: false },
+      ],
+    }] };
+    renderView();
+    const row = screen.getByTestId("agent-row");
+    const chips = within(row).getAllByTestId("ticket-chip");
+    expect(chips).toHaveLength(2);
+    expect(chips.map((c) => within(c).getByTestId("ticket-chip-id").textContent)).toEqual(["GB-1", "GB-2"]);
+    // The row's own face, plus one on each chip — all the same family.
+    const faces = within(row).getAllByTestId("agent-face");
+    expect(faces).toHaveLength(3);
+    expect(new Set(faces.map((f) => f.getAttribute("data-family")))).toEqual(new Set(["Anthropic"]));
+  });
+
+  it("a review-queue row with no reviewer renders a Hand-off to no one yet", async () => {
+    fleet.data = { ...BASE, agents: [{ ...AGENT, capabilities: { vendor: "openai", model: "gpt-5" } }],
+                   review_queue: [{
+      id: "i1", key: "GB-12", title: "Add the guard", branch: "feat/x",
+      built_by: "GB-A1", built_by_label: "gpt @ box", reviewed_by: null,
+      held_for_seconds: null, holder_state: null, review_takes: 0, lapsed_holder: null,
+    }] };
+    renderView();
+    await openWork(userEvent.setup());
+    const handOff = screen.getByTestId("hand-off");
+    expect(within(handOff).getByTestId("hand-off-no-reviewer")).toHaveTextContent("no one yet");
+    expect(within(handOff).getByTestId("hand-off-builder").getAttribute("data-vendor")).toBe("OpenAI");
+  });
+
+  it("a review-queue row with a reviewer draws both faces", async () => {
+    fleet.data = { ...BASE, agents: [
+      { ...AGENT, capabilities: { vendor: "openai", model: "gpt-5" } },
+      { ...AGENT, id: "GB-A2", key: "GB-A2", capabilities: { vendor: "anthropic", model: "opus" } },
+    ], review_queue: [{
+      id: "i1", key: "GB-12", title: "Add the guard", branch: "feat/x",
+      built_by: "GB-A1", built_by_label: null, reviewed_by: "GB-A2",
+      held_for_seconds: 60, holder_state: "reviewing", review_takes: 1, lapsed_holder: null,
+    }] };
+    renderView();
+    await openWork(userEvent.setup());
+    const handOff = screen.getByTestId("hand-off");
+    expect(within(handOff).queryByTestId("hand-off-no-reviewer")).toBeNull();
+    expect(within(handOff).getByTestId("hand-off-builder").getAttribute("data-vendor")).toBe("OpenAI");
+    expect(within(handOff).getByTestId("hand-off-reviewer").getAttribute("data-vendor")).toBe("Anthropic");
+  });
+});

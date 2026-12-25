@@ -1,6 +1,8 @@
 import { ArrowDown, ArrowUp, Github, GripVertical, MoreHorizontal } from "lucide-react";
 import * as React from "react";
 
+import { AgentFace } from "@/components/kit/AgentFace";
+import { TicketStatus, type TicketStatusState } from "@/components/kit/TicketStatus";
 import { Dot } from "@/components/ui/badge";
 import {
   DropdownMenu,
@@ -9,6 +11,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/cn";
+import { UNDECLARED } from "@/lib/modelFamily";
 import { filedFromSentence } from "./ItemDetailPanel";
 import { LineBadges, NeedsLine, type LineInfo } from "./LineBadges";
 import { QuestionStateBadge } from "./QuestionStateBadge";
@@ -49,6 +52,27 @@ function ghRef(url: string): string {
     return new URL(url).hostname.replace(/^www\./, "");
   } catch {
     return "link";
+  }
+}
+
+/**
+ * The kit Ticket Status for a tracker row (GRPH-2942). The six statuses map one to one, except
+ * blocked: with somebody holding it, they are on it; with nobody, it waits on a person.
+ */
+export function rowTicketState(item: Pick<Item, "status" | "claimed_by">): TicketStatusState {
+  switch (item.status) {
+    case "in_progress":
+      return "working";
+    case "review":
+      return "in_review";
+    case "next":
+      return "next";
+    case "backlog":
+      return "queued";
+    case "done":
+      return "done";
+    case "blocked":
+      return item.claimed_by ? "blocked_unstick" : "blocked_needs_you";
   }
 }
 
@@ -162,6 +186,7 @@ export function ItemRow({
       <span className="w-16 flex-none font-mono text-small text-faint">{item.id}</span>
 
       <span className="flex min-w-0 flex-1 items-center gap-2.5">
+        <TicketStatus state={rowTicketState(item)} className="flex-none whitespace-nowrap" />
         <span className="min-w-0 truncate text-[13.5px] text-fg-2">{item.title}</span>
         {item.filed_from && (
           <span
@@ -256,8 +281,14 @@ export function ItemRow({
             className="flex min-w-0 items-center gap-1 rounded-md border border-[rgba(198,242,78,0.3)] bg-[rgba(198,242,78,0.06)] px-1.5 py-0.5 font-mono text-meta text-accent"
             title={`Claimed by ${item.claimed_by}`}
           >
-            <span className="blink h-1.5 w-1.5 rounded-full bg-accent" />
-            <span className="max-w-[80px] truncate">{item.claimed_by}</span>
+            <span className="blink h-1.5 w-1.5 flex-none rounded-full bg-accent" />
+            <AgentFace
+              size={12}
+              vendor={item.holder?.vendor ?? UNDECLARED}
+              model={item.holder?.model ?? UNDECLARED}
+              name={item.claimed_by}
+            />
+            <span className="max-w-[64px] truncate">{item.claimed_by}</span>
           </span>
         ) : item.assignee ? (
           <span
