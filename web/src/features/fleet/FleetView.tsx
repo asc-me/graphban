@@ -2,6 +2,9 @@ import { Check, Copy, Users } from "lucide-react";
 import * as React from "react";
 import { Link } from "react-router-dom";
 
+import { AgentFace } from "@/components/kit/AgentFace";
+import { HandOff, type HandOffParty } from "@/components/kit/HandOff";
+import { TicketChip } from "@/components/kit/TicketChip";
 import { Button } from "@/components/ui/button";
 import { Preferences } from "@/features/harness/Preferences";
 import { McpInstall } from "@/features/settings/McpInstall";
@@ -21,6 +24,7 @@ import { ReservationWaits } from "./reservationWaits";
 import { WatchersPanel } from "./WatchersPanel";
 import type { FleetAgent, FleetDrain, FleetDrainHost, FleetReviewSiblings } from "@/lib/types";
 import { formatCount } from "@/lib/format";
+import { UNDECLARED } from "@/lib/modelFamily";
 
 /**
  * Fleet.v1 — the original roster / wave / connections page (PRD-17 D5).
@@ -291,6 +295,26 @@ export function rosterOrder(agents: FleetAgent[]): FleetAgent[] {
     .map(({ a }) => a);
 }
 
+/**
+ * An agent's declared vendor and model, from the capabilities it registered with (GRPH-2942).
+ * Anything it did not declare reads `undeclared`, the word the Live roster uses.
+ */
+export function agentIdentity(caps: Record<string, unknown> | null | undefined): { vendor: string; model: string } {
+  const word = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : UNDECLARED);
+  return { vendor: word(caps?.vendor), model: word(caps?.model) };
+}
+
+/** A Hand-off party for an agent id, drawn from the roster; an agent the roster does not carry
+ *  is still named, with an undeclared face. */
+export function handOffParty(
+  id: string | null | undefined, label: string | null | undefined, roster: FleetAgent[],
+): HandOffParty {
+  // No recorded builder is still a party: undeclared, and unnamed unless a label says who.
+  const a = id ? roster.find((x) => x.id === id || x.key === id) : undefined;
+  const name = label || a?.key || id || undefined;
+  return { ...agentIdentity(a?.capabilities), ...(name ? { name } : {}) };
+}
+
 function AgentRow({ a, onDismiss, onRetask, roles = [], dismissed }: {
   a: FleetAgent; onDismiss?: (id: string, undo?: boolean) => void;
   onRetask?: (id: string, role: string) => void; roles?: string[]; dismissed?: boolean;
@@ -311,6 +335,7 @@ function AgentRow({ a, onDismiss, onRetask, roles = [], dismissed }: {
         quarantined && "border-[color:var(--color-st-blocked)]/50",
       )}
     >
+      <AgentFace size={24} {...agentIdentity(a.capabilities)} name={a.key} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <span className="font-mono text-small text-faint">{a.key}</span>
@@ -402,12 +427,15 @@ function AgentRow({ a, onDismiss, onRetask, roles = [], dismissed }: {
           {heartbeatLabel(a.last_seen_at)}
         </span>
       </div>
-      <div className="w-40 text-right text-small text-muted">
+      <div className="w-48 text-right text-small text-muted">
         {a.holdings.length === 0
           ? <span className="text-faint">holding nothing</span>
           : a.holdings.map((h) => (
-              <div key={h.id} className="truncate">
-                {h.id}{" "}
+              <div key={h.id} className="flex items-center justify-end gap-1.5 truncate">
+                {/* GRPH-2942: each held ticket is a kit Ticket Chip — the holder's face and the
+                    ticket id. Rework stays in the phase text: the roster carries "bounced",
+                    not a count, so the chip's bounce count is left out rather than guessed. */}
+                <TicketChip face={{ ...agentIdentity(a.capabilities), name: a.key }} id={h.id} />
                 {/* The phase is an INFERENCE, so the title carries the signal that produced
                     it — a derived label nobody can check is one they have to trust. `stale`
                     is dimmed rather than coloured: it means the agent is gone and these
@@ -1312,6 +1340,14 @@ export function FleetView() {
                 <div key={r.id} className="flex items-center gap-3 rounded-[11px] border border-line-2 bg-surface-2 px-3 py-2.5">
                   <span className="font-mono text-small text-faint">{r.key}</span>
                   <span className="min-w-0 flex-1 truncate text-[13px] text-fg-2">{r.title}</span>
+                  {/* GRPH-2942: the kit Hand-off — builder's face, arrow, reviewer's face, or
+                      "no one yet" while nobody holds the review.
+                      Every row, including one with no recorded builder: that builder is drawn
+                      undeclared rather than the Hand-off being dropped. */}
+                  <HandOff
+                    builder={handOffParty(r.built_by, r.built_by_label, agents)}
+                    reviewer={r.reviewed_by ? handOffParty(r.reviewed_by, null, agents) : null}
+                  />
                   {/* The ban rendered as a NEGATIVE on the item, not as a list of who is
                       eligible. The refusal belongs to the item, and saying it this way makes
                       the invariant legible at a glance. */}
