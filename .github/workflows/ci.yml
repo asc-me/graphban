@@ -139,6 +139,9 @@ jobs:
               # and runs the server's real rule on them. A fleet-only PR that adds a writer
               # skipped it and turned main red on the next backend PR.
               - 'fleet/src/gbfleet/*.py'
+              # GRPH-2967: test_ci_shape holds ruff.toml's rule selection, so a PR that
+              # touches only the lint config must run it; scripts/scan_ci.py maps it too.
+              - 'ruff.toml'
             frontend:
               - 'web/**'
               - '.github/workflows/ci.yml'
