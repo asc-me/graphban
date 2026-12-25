@@ -253,13 +253,19 @@ export interface GitHubAppView {
  *  from the box's known list when the row is shown, never stored. An unsupported row is
  *  `read_only` and carries `unsupported_label`: the box shows it, and never mints, calls or
  *  saves for it (GRPH-2848). */
-export interface InstallationGrant { project_id: string; repo_url: string; reach: string }
+/** A tracker grant (GRPH-2879) also names the Linear team whose issues reach the project. */
+export interface InstallationGrant {
+  project_id: string; repo_url: string; reach: string; team_id?: string; team_name?: string;
+}
 export interface InstallationView {
   id: string; shelf: string; connector: string; supported: boolean; read_only: boolean;
   unsupported_label: string | null; account_label: string; permissions: string[];
   key_fingerprint: string | null; holder: string; holder_deployment_id: string | null;
   local_copy: boolean; holders: string[]; grants: InstallationGrant[]; base_hash: string | null;
   token_stop: { reason: string; detail: string; at: string | null } | null;
+  /** `linear_link`: the existing Linear OAuth link shown on the tracker shelf (GRPH-2879).
+   *  Derived on read — never saved, published or transferred from this page. */
+  derived?: string;
 }
 /** `catalog.state` is `unknown` until a pull succeeds and after one fails; the cached rows are
  *  still listed then, so an empty shelf under `unknown` is not "nothing installed". */
