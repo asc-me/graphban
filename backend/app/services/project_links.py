@@ -421,6 +421,7 @@ def _point_at(link: ProjectLink, doc_id: str) -> None:
 def put_contract(
     db: Session, *, home_project_id: str, counterparty_project_id: str, body: str,
     link_id: str | None = None, agent_id: str | None = None, key_id: str | None = None,
+    user_id: str | None = None,
 ) -> dict:
     """Write the contract, or file the change on the project that owns it.
 
@@ -437,7 +438,8 @@ def put_contract(
     if owner:
         doc, wrote = _documents().write_contract_version(
             db, project_id=link.to_project_id, set_id=link.id, body=body,
-            created_by=(f"agent:{agent_id}" if agent_id else f"key:{key_id or ''}"),
+            created_by=(f"user:{user_id}" if user_id else
+                        f"agent:{agent_id}" if agent_id else f"key:{key_id or ''}"),
         )
         _point_at(link, doc.id)
         db.commit()
@@ -491,7 +493,7 @@ def put_contract(
         reporter={"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
     )
     reason = (
-        f"an agent on {link.from_project_id} cannot edit the contract; "
+        f"{'a person' if user_id else 'an agent'} on {link.from_project_id} cannot edit the contract; "
         f"the change was filed on {link.to_project_id}")
     contract = (
         _contract_payload(
