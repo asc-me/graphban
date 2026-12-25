@@ -117,6 +117,27 @@ def test_the_manifest_goes_to_the_operators_own_org(client, auth):
                           f"?state={out['state']}")
 
 
+def test_an_app_can_be_created_under_a_personal_account(client, auth):
+    """GRPH-3051: an outside builder creates the App that posts review verdicts under their
+    own account. No organization is named; GitHub creates it under whoever is signed in, and
+    the App stays private. Sabotage: always build the organizations URL, and this fails."""
+    r = client.post(f"{BASE}/manifest", json={"name": "My reviewer", "account": "user"},
+                    headers=auth)
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["url"] == f"https://github.com/settings/apps/new?state={out['state']}"
+    assert out["account"] == "user"
+    assert out["manifest"]["public"] is False
+    assert out["manifest"]["default_permissions"]["pull_requests"] == "write"
+
+
+def test_an_organization_app_still_needs_the_organization(client, auth):
+    r = client.post(f"{BASE}/manifest", json={"name": "x", "org": ""}, headers=auth)
+    assert r.status_code == 422 and "personal account" in r.text
+    r = client.post(f"{BASE}/manifest", json={"name": "x", "account": "team"}, headers=auth)
+    assert r.status_code == 422
+
+
 def test_the_manifest_asks_for_no_webhook(client, auth):
     """Nothing here needs one: the box reads CI by polling, and a box behind NAT has no
     inbound route GitHub could reach. Sabotage: add `hook_attributes` and this fails."""

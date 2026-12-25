@@ -272,6 +272,14 @@ def run_once(db: Session, *, now: float | None = None) -> None:
     except Exception:  # noqa: BLE001 — a GitHub fault must not kill the loop
         logger.warning("merge state pass failed", exc_info=True)
         db.rollback()
+    # GRPH-3051. Outside-review verdicts whose post to the pull request failed are posted
+    # again here; the verdict itself already stands.
+    try:
+        from app.services import pr_verdict
+        pr_verdict.retry_failed(db)
+    except Exception:  # noqa: BLE001 — a GitHub fault must not kill the loop
+        logger.warning("verdict post retry pass failed", exc_info=True)
+        db.rollback()
     # GRPH-2871. Origin heads are their own pass: no GitHub token, backoff or fault
     # holds them, and nothing in it asks GitHub.
     try:
