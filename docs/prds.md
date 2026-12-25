@@ -160,8 +160,10 @@ Neither refuses the write.
 
 - **Library.** `GET /specs/library` lists PRDs, the preamble, design-set documents and, in
   `documents_other`, each reference document (newest version per title) and each contract on
-  a live link this project is an end of (`kind` `reference` or `contract`). The Specs page
-  shows both kinds under their own headings with counts, and the Spec reader opens each.
+  a live link this project is an end of (`kind` `reference` or `contract`). A reference row's
+  `prd_id` is the key of the PRD it is filed against, or null. The Specs page shows both kinds
+  under their own headings with counts, a PRD row shows how many references it has, the PRD
+  editor lists them, and the Spec reader opens each.
 - **Search.** `GET /specs/search?project_id=&q=&kinds=&status=` is the REST form of
   `search_docs` and backs the Specs page search box. `kinds` defaults to PRD baselines and
   draft PRDs; `preamble`, `reference` and `contract` are searched only when named. Every hit

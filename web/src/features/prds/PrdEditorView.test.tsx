@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   prdCoverage: vi.fn(),
   items: vi.fn(),
   prdRenumbers: vi.fn(),
+  specLibrary: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -37,6 +38,7 @@ vi.mock("@/lib/api", () => ({
     prdCoverage: mocks.prdCoverage,
     items: mocks.items,
     prdRenumbers: mocks.prdRenumbers,
+    specLibrary: mocks.specLibrary,
   },
 }));
 
@@ -116,6 +118,7 @@ afterEach(async () => {
 beforeEach(() => {
   Object.values(mocks).forEach((m) => m.mockReset());
   mocks.prdRenumbers.mockResolvedValue([]);
+  mocks.specLibrary.mockResolvedValue({ prds: [], preamble: null, documents: [], conflict_ids: [], documents_other: [] });
 });
 
 describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
@@ -128,6 +131,22 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     expect(within(list).getByText("Build S1")).toBeInTheDocument();
     expect(within(list).getByText("Build S2")).toBeInTheDocument();
     expect(within(list).queryByText("Elsewhere")).toBeNull();
+  });
+
+  it("lists the PRD's reference documents with a link to the reader (GRPH-2999)", async () => {
+    mocks.specLibrary.mockResolvedValue({
+      prds: [], preamble: null, documents: [], conflict_ids: [],
+      documents_other: [
+        { kind: "reference", id: "doc-1", title: "Runbook", version: 2, content_hash: "h", prd_id: "GRPH-P103" },
+        { kind: "reference", id: "doc-2", title: "Other PRD's notes", version: 1, content_hash: "h", prd_id: "GRPH-P9" },
+      ],
+    });
+    await show("approved");
+    await openTab("Linked");
+    const list = screen.getByTestId("prd-reference-documents");
+    expect(await within(list).findByText(/Reference documents · 1/)).toBeInTheDocument();
+    expect(within(list).getByTestId("prd-reference-doc-1")).toHaveAttribute("href", "/prds/documents/doc-1");
+    expect(within(list).queryByText("Other PRD's notes")).toBeNull();
   });
 
   it("counts demanding sections only and names the framing it left out", async () => {

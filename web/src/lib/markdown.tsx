@@ -47,11 +47,13 @@ import { lastProjectTag, projectPath, tagFromPath } from "@/lib/routes";
  *  never a blank drawing. A ```mermaid fence is drawn by mermaid in strict security
  *  mode, and only when a fence is on the page. One that does not parse, is empty,
  *  or whose renderer fails to load shows its source and the reason — never a blank
- *  diagram. A node label in either kind may carry `@code:`, `@item:`,
- *  `@prd:<id>#<section>` and `@stack:` citations. Each one links to that thing.
- *  A verdict of unresolved is drawn as unresolved, with its reason, and listed
- *  above the diagram — never as a resolved link. A document resolves every
- *  diagram citation in one request. While that request has not answered, each
+ *  diagram. A node label in either kind, a paragraph, a list item and a heading
+ *  may carry `@code:`, `@item:`, `@prd:<id>`, `@prd:<id>#<section>`, `@stack:`
+ *  and `@doc:<id>` citations. Each one links to that thing. Text in a code span
+ *  or a non-diagram fence is never read for tokens. A verdict of unresolved is
+ *  drawn as unresolved, with its reason (in a diagram, also listed above it) —
+ *  never as a resolved link. A document resolves every citation, prose and
+ *  diagrams together, in one request. While that request has not answered, each
  *  citation reads as checking, and the diagram is already drawn. A failed
  *  request reads as could not check, which is neither resolved nor unresolved.
  *  React escapes text. */
@@ -219,15 +221,15 @@ export function serialiseSketch(scene: SketchScene): string {
   return JSON.stringify({ shapes, arrows }, null, 2);
 }
 
-export type CitationKind = "code" | "item" | "prd" | "stack";
+export type CitationKind = "code" | "item" | "prd" | "stack" | "doc";
 
 export interface CitationToken {
   /** The token as written, including the `@kind:` prefix. */
   raw: string;
   kind: CitationKind;
-  /** Path, item id, PRD id, or stack component id. */
+  /** Path, item id, PRD id, stack component id, or document id. */
   target: string;
-  /** Heading text after `#`, only for `@prd:`. */
+  /** Heading text after `#`, only for `@prd:`. Absent cites the whole PRD. */
   section?: string;
 }
 
@@ -243,42 +245,71 @@ const UNRESOLVED_REASON: Record<CitationKind, string> = {
   item: "missing item",
   prd: "renamed section",
   stack: "removed component",
+  doc: "missing document",
 };
 
+function fallbackReason(token: CitationToken): string {
+  if (token.kind === "prd" && !token.section) return "missing PRD";
+  return UNRESOLVED_REASON[token.kind];
+}
+
+const PRD_ID = "[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*";
+const NEXT_TOKEN = "\\s+@(?:code|item|stack|prd|doc):";
+
 /**
- * `@prd:` keeps the section heading, which may contain spaces, through the end of
- * the label or up to the next citation. The other kinds stop at whitespace.
- * A `%%` mermaid comment is not a node label; callers drop those lines first.
+ * Where a token is read decides where a `@prd:<id>#<section>` heading ends; the
+ * other kinds stop at whitespace in both places.
+ *
+ * - `label`: a diagram node label. The heading, which may contain spaces, runs
+ *   through the end of the label or up to the next citation.
+ * - `prose`: a paragraph, list item or heading. The heading also ends at the end
+ *   of a line, at a closing bracket, and at `. , ; : ! ?` followed by a space or
+ *   the end, so a sentence can go on after it.
+ *
+ * `@prd:<id>` with no `#` cites the whole PRD. A `%%` mermaid comment is not a
+ * node label; callers drop those lines first.
  */
-const CITATION_RE =
-  /@(?:code|item|stack):[^\s"'[\](){}|]+|@prd:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*#(?:(?!\s+@(?:code|item|stack|prd):)[^"'[\]|\n])+/g;
+export type CitationContext = "label" | "prose";
+
+const SIMPLE_TOKEN = "@(?:code|item|stack|doc):[^\\s\"'`[\\](){}|]+";
+const CITATION_SOURCE: Record<CitationContext, string> = {
+  label: `${SIMPLE_TOKEN}|@prd:${PRD_ID}(?:#(?:(?!${NEXT_TOKEN})[^"'[\\]|\\n])+)?`,
+  prose:
+    `${SIMPLE_TOKEN}|@prd:${PRD_ID}` +
+    `(?:#(?:(?!${NEXT_TOKEN}|[.,;:!?](?:\\s|$))[^"'\`[\\](){}|\\n])+)?`,
+};
+
+function citationRe(context: CitationContext): RegExp {
+  return new RegExp(CITATION_SOURCE[context], "g");
+}
 
 /** Drop a trailing sentence mark the regex consumed. A path's own dot stays. */
 function matchedRaw(re: RegExp, m: RegExpExecArray): string {
-  const raw = m[0].replace(/\s+$/u, "").replace(/[.,;:]+$/u, "");
+  const raw = m[0].replace(/\s+$/u, "").replace(/[.,;:!?]+$/u, "");
   if (raw.length < m[0].length) re.lastIndex = m.index + raw.length;
   return raw;
 }
 
 function tokenFromRaw(raw: string): CitationToken | null {
-  const simple = /^@(code|item|stack):(\S+)$/.exec(raw);
+  const simple = /^@(code|item|stack|doc):(\S+)$/.exec(raw);
   if (simple) {
     const target = simple[2];
     if (!target) return null;
     return { raw, kind: simple[1] as CitationKind, target };
   }
-  const prd = /^@prd:([^#]+)#(.+)$/.exec(raw);
+  const prd = /^@prd:([^#\s]+)(?:#(.+))?$/.exec(raw);
   if (!prd) return null;
+  if (prd[2] === undefined) return { raw, kind: "prd", target: prd[1] };
   const section = prd[2].trim();
-  if (!prd[1] || !section) return null;
+  if (!section) return null;
   return { raw, kind: "prd", target: prd[1], section };
 }
 
 /** Citation tokens in `text`, in order, de-duplicated by their raw spelling. */
-export function citationsIn(text: string): CitationToken[] {
+export function citationsIn(text: string, context: CitationContext = "label"): CitationToken[] {
   const out: CitationToken[] = [];
   const seen = new Set<string>();
-  const re = new RegExp(CITATION_RE.source, "g");
+  const re = citationRe(context);
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
     const raw = matchedRaw(re, m);
@@ -292,10 +323,10 @@ export function citationsIn(text: string): CitationToken[] {
 
 type LabelPart = { text: string; token: null } | { text: null; token: CitationToken };
 
-/** Split a node label into plain runs and citation tokens. */
-export function splitLabel(text: string): LabelPart[] {
+/** Split a node label (or, with `prose`, a run of prose) into plain runs and citation tokens. */
+export function splitLabel(text: string, context: CitationContext = "label"): LabelPart[] {
   const parts: LabelPart[] = [];
-  const re = new RegExp(CITATION_RE.source, "g");
+  const re = citationRe(context);
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
@@ -332,7 +363,11 @@ export function citationHref(token: CitationToken, pathname?: string): string {
     case "item":
       return under(`tracker?${PALETTE_ITEM_PARAM}=${encodeURIComponent(token.target)}`);
     case "prd":
-      return under(`prds/${encodeURIComponent(token.target)}#${sectionAnchor(token.section ?? "")}`);
+      return token.section === undefined
+        ? under(`prds/${encodeURIComponent(token.target)}`)
+        : under(`prds/${encodeURIComponent(token.target)}#${sectionAnchor(token.section)}`);
+    case "doc":
+      return under(`prds/documents/${encodeURIComponent(token.target)}`);
     case "stack":
       return under(`stack?component=${encodeURIComponent(token.target)}`);
   }
@@ -350,7 +385,7 @@ function verdictFor(
   const found = verdicts?.[token.raw];
   if (!found) return { state: "unchecked" };
   if (found.resolved) return { state: "resolved" };
-  const reason = found.reason?.trim() || UNRESOLVED_REASON[token.kind];
+  const reason = found.reason?.trim() || fallbackReason(token);
   return { state: "unresolved", reason };
 }
 
@@ -402,22 +437,92 @@ function fenceCitationTokens(lang: string, body: string): string[] {
   return [];
 }
 
-/** Every citation in the document's diagrams, once, in first-seen order. */
-export function diagramCitationTokens(source: string): string[] {
+type Block =
+  | { kind: "fence"; lang: string; body: string; index: number }
+  | { kind: "heading"; level: number; text: string }
+  | { kind: "rule" }
+  | { kind: "ol"; start: number; items: string[] }
+  | { kind: "ul"; items: string[] }
+  | { kind: "p"; text: string };
+
+/** The document's blocks. The renderer and the citation reader both walk this, so they read the same text. */
+function parseBlocks(source: string): Block[] {
   const lines = stripComments(source).split("\n");
-  const found: string[] = [];
+  const blocks: Block[] = [];
   let i = 0;
+  let fenceIndex = 0;
   while (i < lines.length) {
-    if (!lines[i].startsWith("```")) {
+    const line = lines[i];
+    if (line.startsWith("```")) {
+      const lang = fenceLang(line);
+      const buf: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
+      i++; // closing fence
+      blocks.push({ kind: "fence", lang, body: buf.join("\n"), index: fenceIndex++ });
+      continue;
+    }
+    const h = /^(#{1,3})\s+(.*)$/.exec(line);
+    if (h) {
+      blocks.push({ kind: "heading", level: h[1].length, text: h[2] });
       i++;
       continue;
     }
-    const lang = fenceLang(lines[i]);
+    if (line.trim() === "---") {
+      blocks.push({ kind: "rule" });
+      i++;
+      continue;
+    }
+    if (ORDERED.test(line)) {
+      const items: string[] = [];
+      const start = Number(/\d+/.exec(line)![0]);
+      while (i < lines.length && ORDERED.test(lines[i])) items.push(lines[i++].replace(ORDERED, ""));
+      blocks.push({ kind: "ol", start, items });
+      continue;
+    }
+    if (BULLET.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && BULLET.test(lines[i])) items.push(lines[i++].replace(BULLET, ""));
+      blocks.push({ kind: "ul", items });
+      continue;
+    }
+    if (line.trim() === "") {
+      i++;
+      continue;
+    }
+    // Paragraph: gather consecutive plain lines. The line breaks are kept, so a
+    // `@prd:` heading in prose ends with its line; HTML draws them as spaces.
     const buf: string[] = [];
-    i++;
-    while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
-    i++;
-    found.push(...fenceCitationTokens(lang, buf.join("\n")));
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !/^(#{1,3}\s|[-*]\s|```)/.test(lines[i]) &&
+      !ORDERED.test(lines[i])
+    ) {
+      buf.push(lines[i++]);
+    }
+    blocks.push({ kind: "p", text: buf.join("\n") });
+  }
+  return blocks;
+}
+
+/** Every citation in the document's diagrams, once, in first-seen order. */
+export function diagramCitationTokens(source: string): string[] {
+  return uniqueTokens(
+    parseBlocks(source).flatMap((block) => (block.kind === "fence" ? fenceCitationTokens(block.lang, block.body) : [])),
+  );
+}
+
+/** Every citation in the document — prose, list items, headings and diagram labels — once, in first-seen order.
+ *  A code span and a non-diagram fence are not read. This is the list the one resolve request carries. */
+export function documentCitationTokens(source: string): string[] {
+  const found: string[] = [];
+  for (const block of parseBlocks(source)) {
+    if (block.kind === "fence") found.push(...fenceCitationTokens(block.lang, block.body));
+    else if (block.kind === "heading" || block.kind === "p") found.push(...proseCitationTokens(block.text));
+    else if (block.kind === "ol" || block.kind === "ul") {
+      for (const item of block.items) found.push(...proseCitationTokens(item));
+    }
   }
   return uniqueTokens(found);
 }
@@ -534,28 +639,114 @@ function CitationText({
   );
 }
 
-function inline(text: string, keyBase: string): React.ReactNode[] {
-  const nodes: React.ReactNode[] = [];
+type InlineSegment = { kind: "text" | "strong" | "em" | "code"; text: string };
+
+/** Split prose into plain, bold, italic and code-span runs. A code span is never read for tokens. */
+function inlineSegments(text: string): InlineSegment[] {
+  const out: InlineSegment[] = [];
   const re = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
   let last = 0;
   let m: RegExpExecArray | null;
-  let i = 0;
   while ((m = re.exec(text))) {
-    if (m.index > last) nodes.push(text.slice(last, m.index));
+    if (m.index > last) out.push({ kind: "text", text: text.slice(last, m.index) });
     const tok = m[0];
-    const key = `${keyBase}-${i++}`;
-    if (tok.startsWith("**")) nodes.push(<strong key={key}>{tok.slice(2, -2)}</strong>);
-    else if (tok.startsWith("`"))
-      nodes.push(
-        <code key={key} className="rounded bg-surface-4 px-1 py-0.5 font-mono text-[12px] text-accent">
-          {tok.slice(1, -1)}
-        </code>,
-      );
-    else nodes.push(<em key={key}>{tok.slice(1, -1)}</em>);
+    if (tok.startsWith("**")) out.push({ kind: "strong", text: tok.slice(2, -2) });
+    else if (tok.startsWith("`")) out.push({ kind: "code", text: tok.slice(1, -1) });
+    else out.push({ kind: "em", text: tok.slice(1, -1) });
     last = m.index + tok.length;
   }
-  if (last < text.length) nodes.push(text.slice(last));
-  return nodes;
+  if (last < text.length) out.push({ kind: "text", text: text.slice(last) });
+  return out;
+}
+
+/** Citation tokens in a run of prose, as written. Code spans are skipped. Same reader as its links. */
+export function proseCitationTokens(text: string): string[] {
+  return inlineSegments(text)
+    .filter((segment) => segment.kind !== "code")
+    .flatMap((segment) => citationsIn(segment.text, "prose").map((token) => token.raw));
+}
+
+interface CitationLookup {
+  /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  /** Per-token check from the one document request. */
+  byToken?: ReadonlyMap<string, CitationView>;
+}
+
+const CitationLookupContext = React.createContext<CitationLookup>({});
+
+type ProseVerdict = { state: CitationState | "unchecked"; reason: string };
+
+function proseVerdict(token: CitationToken, lookup: CitationLookup): ProseVerdict {
+  const view = lookup.byToken?.get(token.raw);
+  if (view) {
+    if (view.state === "unresolved") return { state: "unresolved", reason: view.reason.trim() || fallbackReason(token) };
+    return { state: view.state, reason: "" };
+  }
+  const verdict = verdictFor(token, lookup.citationVerdicts);
+  if (verdict.state === "unresolved") return verdict;
+  return { state: verdict.state, reason: "" };
+}
+
+/** A citation in prose: a link in one of the four states, never drawn as resolved before the check says so. */
+function ProseCitation({ token }: { token: CitationToken }) {
+  const lookup = React.useContext(CitationLookupContext);
+  const verdict = proseVerdict(token, lookup);
+  const phrase =
+    verdict.state === "unchecked"
+      ? "not checked"
+      : verdict.state === "unresolved"
+        ? `unresolved: ${verdict.reason}`
+        : CITATION_PHRASE[verdict.state];
+  return (
+    <>
+      <a
+        href={citationHref(token)}
+        data-citation={token.raw}
+        data-citation-state={verdict.state}
+        data-reason={verdict.state === "unresolved" ? verdict.reason : undefined}
+        title={phrase}
+        className={
+          verdict.state === "resolved"
+            ? "font-mono text-[12px] text-accent underline"
+            : verdict.state === "unresolved"
+              ? "font-mono text-[12px] text-danger underline decoration-wavy"
+              : "font-mono text-[12px] text-fg-2 underline decoration-dotted"
+        }
+      >
+        {token.raw}
+      </a>
+      {verdict.state === "unresolved" ? (
+        <span data-citation-mark="unresolved" className="text-[12px] text-danger">
+          {` — unresolved: ${verdict.reason}`}
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+function proseRuns(text: string, keyBase: string): React.ReactNode[] {
+  return splitLabel(text, "prose").map((part, i) =>
+    part.token ? <ProseCitation key={`${keyBase}-c${i}`} token={part.token} /> : part.text,
+  );
+}
+
+function inline(text: string, keyBase: string): React.ReactNode[] {
+  return inlineSegments(text).flatMap((segment, i): React.ReactNode[] => {
+    const key = `${keyBase}-${i}`;
+    if (segment.kind === "code") {
+      return [
+        <code key={key} className="rounded bg-surface-4 px-1 py-0.5 font-mono text-[12px] text-accent">
+          {segment.text}
+        </code>,
+      ];
+    }
+    if (segment.kind === "strong") return [<strong key={key}>{proseRuns(segment.text, key)}</strong>];
+    if (segment.kind === "em") return [<em key={key}>{proseRuns(segment.text, key)}</em>];
+    return proseRuns(segment.text, key).map((node, j) =>
+      typeof node === "string" ? node : <React.Fragment key={`${key}-${j}`}>{node}</React.Fragment>,
+    );
+  });
 }
 
 function centerOf(shape: SketchShape): { x: number; y: number } {
@@ -1422,23 +1613,13 @@ function MarkdownBody({
   /** An approved PRD: the visual editor names the rebaseline action and does not write. */
   diagramLocked?: { prdId: string };
 }) {
-  const lines = stripComments(source).split("\n");
-  const blocks: React.ReactNode[] = [];
-  let i = 0;
+  const nodes: React.ReactNode[] = [];
   let key = 0;
-  let fenceIndex = 0;
 
-  while (i < lines.length) {
-    const line = lines[i];
-
-    if (line.startsWith("```")) {
-      const lang = fenceLang(line);
-      const thisFence = fenceIndex++;
-      const buf: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
-      i++; // closing fence
-      const body = buf.join("\n");
+  for (const block of parseBlocks(source)) {
+    if (block.kind === "fence") {
+      const { lang, body } = block;
+      const thisFence = block.index;
       // A locked diagram still offers the editor so the refusal is visible on the
       // control the person used. The write is dropped; the body stays the baseline.
       const writeBody = onChange
@@ -1452,7 +1633,7 @@ function MarkdownBody({
         : null;
       const fenceCitations = byToken ? viewsFor(fenceCitationTokens(lang, body), byToken) : undefined;
       const place = (node: React.ReactNode) => {
-        blocks.push(
+        nodes.push(
           refusal
             ? <div key={key++}>{refusal}{node}</div>
             : <React.Fragment key={key++}>{node}</React.Fragment>,
@@ -1479,47 +1660,38 @@ function MarkdownBody({
         }
         continue;
       }
-      blocks.push(<CodeFence key={key++} text={body} />);
+      nodes.push(<CodeFence key={key++} text={body} />);
       continue;
     }
 
-    const h = /^(#{1,3})\s+(.*)$/.exec(line);
-    if (h) {
-      const level = h[1].length;
+    if (block.kind === "heading") {
+      const level = block.level;
       const cls =
         level === 1
           ? "mt-4 mb-2 text-[19px] font-bold tracking-tight"
           : level === 2
             ? "mt-4 mb-1.5 text-[15px] font-semibold text-fg"
             : "mt-3 mb-1 text-[13px] font-semibold text-muted-2";
-      const content = inline(h[2], `h${key}`);
-      blocks.push(
-        React.createElement(`h${level}`, { key: key++, id: sectionAnchor(h[2]), className: cls }, content),
+      const content = inline(block.text, `h${key}`);
+      nodes.push(
+        React.createElement(`h${level}`, { key: key++, id: sectionAnchor(block.text), className: cls }, content),
       );
-      i++;
       continue;
     }
 
-    if (line.trim() === "---") {
-      blocks.push(<hr key={key++} className="my-4 border-line-2" />);
-      i++;
+    if (block.kind === "rule") {
+      nodes.push(<hr key={key++} className="my-4 border-line-2" />);
       continue;
     }
 
-    if (ORDERED.test(line)) {
-      const items: string[] = [];
-      const start = Number(/\d+/.exec(line)![0]);
-      while (i < lines.length && ORDERED.test(lines[i])) {
-        items.push(lines[i].replace(ORDERED, ""));
-        i++;
-      }
-      blocks.push(
+    if (block.kind === "ol") {
+      nodes.push(
         <ol
           key={key++}
-          start={start === 1 ? undefined : start}
+          start={block.start === 1 ? undefined : block.start}
           className="my-2 list-decimal space-y-1 pl-5 text-[13px] text-fg-2"
         >
-          {items.map((it, idx) => (
+          {block.items.map((it, idx) => (
             <li key={idx}>{inline(it, `ol${key}-${idx}`)}</li>
           ))}
         </ol>,
@@ -1527,15 +1699,10 @@ function MarkdownBody({
       continue;
     }
 
-    if (BULLET.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && BULLET.test(lines[i])) {
-        items.push(lines[i].replace(BULLET, ""));
-        i++;
-      }
-      blocks.push(
+    if (block.kind === "ul") {
+      nodes.push(
         <ul key={key++} className="my-2 list-disc space-y-1 pl-5 text-[13px] text-fg-2">
-          {items.map((it, idx) => (
+          {block.items.map((it, idx) => (
             <li key={idx}>{inline(it, `li${key}-${idx}`)}</li>
           ))}
         </ul>,
@@ -1543,29 +1710,18 @@ function MarkdownBody({
       continue;
     }
 
-    if (line.trim() === "") {
-      i++;
-      continue;
-    }
-
-    // Paragraph: gather consecutive plain lines.
-    const buf: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() !== "" &&
-      !/^(#{1,3}\s|[-*]\s|```)/.test(lines[i]) &&
-      !ORDERED.test(lines[i])
-    ) {
-      buf.push(lines[i++]);
-    }
-    blocks.push(
+    nodes.push(
       <p key={key++} className="my-2 text-[13px] leading-relaxed text-fg-2">
-        {inline(buf.join(" "), `p${key}`)}
+        {inline(block.text, `p${key}`)}
       </p>,
     );
   }
 
-  return <div>{blocks}</div>;
+  return (
+    <CitationLookupContext.Provider value={{ citationVerdicts, byToken }}>
+      <div>{nodes}</div>
+    </CitationLookupContext.Provider>
+  );
 }
 
 function useCitationProjectId(): { projectId: string; pending: boolean } {
@@ -1652,7 +1808,7 @@ export function Markdown({
   /** An approved PRD: the visual editor names the rebaseline action and does not write. */
   diagramLocked?: { prdId: string };
 }) {
-  const tokens = React.useMemo(() => diagramCitationTokens(source), [source]);
+  const tokens = React.useMemo(() => documentCitationTokens(source), [source]);
   // A caller that already holds verdicts, or a document with nothing to check, draws
   // without a request and without looking up the project.
   if (citationVerdicts || tokens.length === 0) {
