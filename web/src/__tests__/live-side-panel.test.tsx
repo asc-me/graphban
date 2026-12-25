@@ -1,0 +1,196 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { LiveView } from "@/features/live/LiveView";
+import { ProjectProvider } from "@/features/ProjectContext";
+import type { AlertRow, LiveAgent, LiveBoard, LiveFeed, LiveFeedRow, LiveRoom, LiveRooms, LiveStage } from "@/lib/types";
+import { LIVE_STAGES } from "@/lib/types";
+
+/** GRPH-2941 (PRD GRPH-P144 "Live side panel"): alerts in two groups, a stream a ticket id
+ *  filters, and the project chat scoped to the filter. */
+
+const base = {
+  visibility: "private", description: "", share_global_memory: false, auto_extract: true,
+  mcp_enabled: true, embed_model: "", credential_id: null, model_override: "",
+  memory_auto_reject: true, memory_write_mode: "review", memory_llm_judge: false,
+  agent_adjudication: false, allow_self_review: false,
+};
+const projects = [
+  { ...base, id: "core", tag: "CORE", name: "Core", accent: "#c6f24e" },
+  { ...base, id: "side", tag: "SIDE", name: "Side", accent: "#7ca2ff" },
+];
+
+type Holding = LiveAgent["holdings"][number];
+
+function holding(id: string, stage: LiveStage | null, over: Partial<Holding> = {}): Holding {
+  return {
+    id, title: `title ${id}`, status: "in_progress", phase: "building", phase_basis: "x",
+    pr: { state: "unrecorded" }, stage, blocked: false, bounces: 0, escalated: false,
+    sort_order: 0, number: Number(id.split("-")[1]), kind: "feature", prd: null, line: null,
+    ...over,
+  };
+}
+
+function agent(id: string, holdings: Holding[], over: Partial<LiveAgent> = {}): LiveAgent {
+  return {
+    id, key: id.toUpperCase(), label: `agent-${id}`, role: "worker", vendor: "anthropic",
+    model: "opus", state: "working", last_seen_at: "2026-12-25T12:00:00Z", worktree: null,
+    branch: null, branch_orphaned: false, last_call: null, calls_in_window: 0,
+    silence_seconds: null, call_state: "never", status: null, status_state: "unreported",
+    file_state: "leased", files: [], holdings, ...over,
+  };
+}
+
+function board(agents: LiveAgent[], over: Partial<LiveBoard> = {}): LiveBoard {
+  return {
+    served_at: "2026-12-25T12:00:10Z", heartbeat_interval_seconds: 50, presence_ttl_seconds: 150,
+    truncated: false, total_agents: agents.length, online_agents: agents.length,
+    unattributed_count: 0, by_role: {}, roles: ["planner", "worker", "reviewer"],
+    window_seconds: 500, retention_days: 7,
+    users: agents.length
+      ? [{ user_id: "u1", label: "Blair", initials: "BL", color: null, online: agents.length,
+           total: agents.length, unattributed_calls: 0, unattributed_by_key: [], agents }]
+      : [],
+    user_counts: [],
+    stages: LIVE_STAGES.map((stage) => ({ stage, agents: 0 })),
+    ...over,
+  };
+}
+
+function room(project_id: string, name: string, b: LiveBoard, direction: LiveRoom["direction"] = "self"): LiveRoom {
+  return { project_id, name, direction, board: b };
+}
+
+let rooms: LiveRooms;
+let alerts: AlertRow[] = [];
+let feed: LiveFeed = { served_at: "", retention_days: 7, state: "never", rows: [] };
+
+vi.mock("@/lib/api", () => ({
+  setActiveProjectId: vi.fn(),
+  api: {
+    projects: vi.fn(async () => projects),
+    config: vi.fn(async () => ({ hosted_mode: false, signup_mode: "closed" })),
+    live: vi.fn(async () => rooms.rooms[0]?.board ?? board([])),
+    liveRooms: vi.fn(async () => rooms),
+    liveFeed: vi.fn(async () => ({ served_at: "", retention_days: 7, state: "never", rows: [] })),
+    liveProjectFeed: vi.fn(async () => feed),
+    fleet: vi.fn(async () => ({
+      agents: [], online: 0, total: 0, by_role: {}, posture: "single-agent", roles: [],
+      presence_ttl_seconds: 150, heartbeat_interval_seconds: 50, review_queue: [], clusters: [],
+      seats: [], credentials: [], waves: [], profile: null, policy: null, measured: [],
+    })),
+    myAlerts: vi.fn(async () => ({ unread: alerts.length, alerts })),
+    chatStream: vi.fn(async () => undefined),
+  },
+}));
+
+let qc: QueryClient;
+
+function renderLive(path = "/live") {
+  qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[path]}>
+        <ProjectProvider>
+          <Routes>
+            <Route path="/live" element={<LiveView />} />
+          </Routes>
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+function row(id: number, target: string, over: Partial<LiveFeedRow> = {}): LiveFeedRow {
+  return {
+    id, at: "2026-12-25T12:00:00Z", source: "observed", tool: "update_item", target, ok: true,
+    write: true, agent_id: "a1", agent_label: "agent-a1", ...over,
+  };
+}
+
+function needsPerson(id: string, project: string, title: string): AlertRow {
+  return {
+    id, kind: "response_needed", project, title, question: "", body: "", wait: null, ticket: null,
+    prd: null, asked_by: null, created_at: null, read: false,
+  };
+}
+
+describe("Live side panel (GRPH-2941)", () => {
+  beforeEach(() => {
+    alerts = [];
+    feed = { served_at: "2026-12-25T12:00:10Z", retention_days: 7, state: "ok", rows: [] };
+    rooms = {
+      served_at: "2026-12-25T12:00:10Z", project_id: "core",
+      rooms: [
+        room("core", "Core", board([agent("a1", [
+          holding("CORE-1", "build", { status: "blocked", blocked: true, question_state: "response_needed" }),
+          holding("CORE-2", "build", { status: "blocked", blocked: true, question_state: "checking" }),
+          holding("CORE-12", "build"),
+        ])])),
+        room("side", "Side", board([]), "out"),
+      ],
+    };
+  });
+
+  it("a ticket whose question_state is response_needed is under needs a person; checking is under being handled", async () => {
+    renderLive();
+    const list = within(await screen.findByRole("region", { name: "Alerts" }));
+    const person = within(list.getByRole("region", { name: "Needs a person" }));
+    const handled = within(list.getByRole("region", { name: "Being handled" }));
+    expect(person.getAllByTestId("alert-ticket").map((li) => li.getAttribute("data-ticket"))).toEqual(["CORE-1"]);
+    expect(handled.getAllByTestId("alert-ticket").map((li) => li.getAttribute("data-ticket"))).toEqual(["CORE-2"]);
+    // A held ticket with no question is in neither group.
+    expect(list.queryByText("title CORE-12")).not.toBeInTheDocument();
+  });
+
+  it("an alert that already names a ticket is that ticket's one row under needs a person", async () => {
+    alerts = [{ ...needsPerson("al1", "core", "Pick a schema"), ticket: "CORE-1" }];
+    renderLive();
+    const list = within(await screen.findByRole("region", { name: "Alerts" }));
+    const person = within(list.getByRole("region", { name: "Needs a person" }));
+    expect(person.getAllByTestId("live-alert")).toHaveLength(1);
+    expect(person.queryAllByTestId("alert-ticket")).toHaveLength(0);
+  });
+
+  it("clicking a ticket id in a room filters the stream to that ticket's events", async () => {
+    feed.rows = [
+      row(1, "CORE-1"),
+      row(2, "CORE-2 note"),
+      row(3, "CORE-12"),
+      row(4, "x CORE-1 status", { tool: "heartbeat" }),
+    ];
+    renderLive();
+    const stream = within(await screen.findByRole("region", { name: "Stream" }));
+    await waitFor(() => expect(stream.getAllByRole("listitem")).toHaveLength(4));
+    const core = within(await screen.findByRole("region", { name: "Room Core" }));
+    fireEvent.click(core.getByRole("button", { name: "Filter the stream to CORE-1" }));
+    expect(stream.getByTestId("stream-ticket-filter")).toHaveTextContent("Stream filtered to CORE-1");
+    const targets = stream.getAllByRole("listitem").map((li) => li.textContent ?? "");
+    expect(targets).toHaveLength(2);
+    expect(targets[0]).toContain("CORE-1");
+    expect(targets[1]).toContain("x CORE-1 status");
+    // CORE-12 is not CORE-1.
+    expect(targets.some((t) => t.includes("CORE-12") || t.includes("CORE-2"))).toBe(false);
+    fireEvent.click(stream.getByRole("button", { name: "Clear" }));
+    expect(stream.getAllByRole("listitem")).toHaveLength(4);
+  });
+
+  it("with a filter set and one needs-a-person alert outside it, the chat header shows a badge reading 1", async () => {
+    alerts = [needsPerson("in1", "core", "Core asks"), needsPerson("out1", "far", "Far asks")];
+    renderLive();
+    const chat = within(await screen.findByRole("region", { name: "Chat" }));
+    await waitFor(() => expect(chat.getByTestId("chat-outside-badge")).toHaveTextContent(/^1$/));
+    expect(chat.getByTestId("chat-header")).toHaveTextContent("Filtered to Core and linked");
+  });
+
+  it("with no needs-a-person alert outside the filter the chat says filtered and shows no badge", async () => {
+    alerts = [needsPerson("in1", "core", "Core asks")];
+    renderLive();
+    const chat = within(await screen.findByRole("region", { name: "Chat" }));
+    expect(chat.getByTestId("chat-header")).toHaveTextContent("Filtered to Core and linked");
+    await screen.findByText("Core asks");
+    expect(chat.queryByTestId("chat-outside-badge")).not.toBeInTheDocument();
+  });
+});
