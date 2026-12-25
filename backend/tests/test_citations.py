@@ -92,3 +92,176 @@ def test_item_description_writes_carry_feedback(client, mcp_key):
     # A write with no description has no body to check.
     plain = _call(client, mcp_key, "update_item", id=item["id"], title="T2")
     assert "diagram_problems" not in plain
+
+
+# --- Stored citations (GRPH-3007) ------------------------------------------------------
+
+import importlib.util  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from sqlalchemy import delete, select  # noqa: E402
+
+from app.hashing import content_hash  # noqa: E402
+from app.models import Citation, CitationIndexState  # noqa: E402
+from app.services import citations as citations_svc  # noqa: E402
+from app.services import documents as documents_svc  # noqa: E402
+from app.services import items as items_svc  # noqa: E402
+from app.services import prds as prds_svc  # noqa: E402
+
+
+@pytest.fixture()
+def db(client):
+    from app.db import SessionLocal
+    s = SessionLocal()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def _rows(db, kind, source_id):
+    return list(db.scalars(select(Citation).where(
+        Citation.source_kind == kind, Citation.source_id == source_id).order_by(Citation.id)))
+
+
+def _three(db):
+    item = items_svc.create_item(db, project_id="core", title="cited")
+    other = prds_svc.create_prd(db, title="Other", project_id="core", body="## Goals\n\nx\n")
+    return item, other, (f"## Goals\n\nSee @item:{item.key} and @prd:{other.key}#Goals.\n\n"
+                         "Also @code:no/such/file.py here.\n")
+
+
+def test_a_prd_save_writes_one_row_per_citation_and_a_resave_replaces_them(db):
+    item, other, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Cites", project_id="core", body="## Goals\n\nnone\n")
+    assert _rows(db, "prd", prd.id) == []
+    prds_svc.update_prd(db, prd.id, body=body)
+    rows = _rows(db, "prd", prd.id)
+    assert [r.token for r in rows] == [
+        f"@item:{item.key}", f"@prd:{other.key}#Goals", "@code:no/such/file.py"]
+    assert [(r.target_kind, r.target_ref, r.target_section) for r in rows] == [
+        ("item", item.key, ""), ("prd", other.key, "Goals"), ("code", "no/such/file.py", "")]
+    assert [r.status for r in rows] == ["resolved", "resolved", "unresolved"]
+    assert rows[2].reason and rows[2].checked_at is not None
+    assert {r.source_hash for r in rows} == {content_hash(body)}
+    assert {r.project_id for r in rows} == {"core"}
+
+    trimmed = body.replace(f" and @prd:{other.key}#Goals", "")
+    prds_svc.update_prd(db, prd.id, body=trimmed)
+    rows = _rows(db, "prd", prd.id)
+    assert [r.token for r in rows] == [f"@item:{item.key}", "@code:no/such/file.py"]
+    assert {r.source_hash for r in rows} == {content_hash(trimmed)}
+
+
+def test_create_prd_and_item_descriptions_write_rows(db):
+    item, other, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Imported", project_id="core", body=body)
+    assert len(_rows(db, "prd", prd.id)) == 3
+    it = items_svc.create_item(db, project_id="core", title="t",
+                               description=f"needs @prd:{other.key}")
+    assert [r.token for r in _rows(db, "item", it.id)] == [f"@prd:{other.key}"]
+    items_svc.update_item(db, it.id, description="no citations now")
+    assert _rows(db, "item", it.id) == []
+
+
+def test_a_new_reference_version_replaces_the_older_versions_rows(db):
+    item, other, _ = _three(db)
+    v1 = documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                                    title="Review", body=f"cites @item:{item.key}",
+                                    created_by="key:t")
+    assert [r.token for r in _rows(db, "reference", v1["id"])] == [f"@item:{item.key}"]
+    v2 = documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                                    title="Review", body=f"now @prd:{other.key}",
+                                    created_by="key:t")
+    assert v2["id"] != v1["id"]
+    assert _rows(db, "reference", v1["id"]) == []
+    assert [r.token for r in _rows(db, "reference", v2["id"])] == [f"@prd:{other.key}"]
+
+
+def test_a_contract_version_writes_rows(db):
+    item, _, _ = _three(db)
+    doc, wrote = documents_svc.write_contract_version(
+        db, project_id="core", set_id="link-1", body=f"## Terms\n\nSee @item:{item.key}\n",
+        created_by="key:t")
+    db.commit()
+    assert wrote and [r.token for r in _rows(db, "contract", doc.id)] == [f"@item:{item.key}"]
+
+
+def test_a_failure_writing_rows_never_refuses_the_save(db, monkeypatch):
+    _, _, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Cites", project_id="core", body="## Goals\n\nx\n")
+
+    def boom(*a, **k):
+        raise RuntimeError("citation table unavailable")
+
+    monkeypatch.setattr(citations_svc, "_replace", boom)
+    saved = prds_svc.update_prd(db, prd.id, body=body)
+    db.expire_all()
+    assert saved.body == body
+    assert prds_svc.get_prd(db, prd.id).body == body
+
+
+def test_a_save_while_not_built_is_stored_writes_rows_and_leaves_not_built(db):
+    _, _, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Cites", project_id="core", body="## Goals\n\nx\n")
+    citations_svc.set_state(db, citations_svc.NOT_BUILT, "rebuild in progress")
+    db.commit()
+    prds_svc.update_prd(db, prd.id, body=body)
+    db.expire_all()
+    assert prds_svc.get_prd(db, prd.id).body == body
+    assert len(_rows(db, "prd", prd.id)) == 3
+    assert citations_svc.cited_by_state(db) == "not_built"
+
+
+def test_no_state_row_reads_not_built_and_a_rebuild_reads_built(db):
+    _, _, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Cites", project_id="core", body=body)
+    db.execute(delete(CitationIndexState))  # a failed backfill writes no `built` row
+    db.commit()
+    assert citations_svc.cited_by_state(db) == "not_built"
+    db.execute(delete(Citation))
+    db.commit()
+    out = citations_svc.rebuild(db)
+    assert out["cited_by_state"] == "built" and citations_svc.cited_by_state(db) == "built"
+    assert len(_rows(db, "prd", prd.id)) == 3
+
+
+def _migration():
+    path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0318_citations.py"
+    spec = importlib.util.spec_from_file_location("migration_0318", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_migration_backfills_prds_reference_documents_and_item_descriptions(db):
+    item, other, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Old", project_id="core", body=body)
+    ref = documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                                     title="Old review", body=f"## Notes\n\n@prd:{other.key}\n",
+                                     created_by="key:t")
+    it = items_svc.create_item(db, project_id="core", title="old",
+                               description=f"see @item:{item.key}")
+    # Stored before the table existed: no rows.
+    db.execute(delete(Citation))
+    db.commit()
+    mod = _migration()
+    with db.get_bind().begin() as conn:
+        written = mod.backfill(conn)
+        mod.set_state(conn, "built")
+    assert written >= 5
+    db.expire_all()
+    prd_rows = _rows(db, "prd", prd.id)
+    assert [r.token for r in prd_rows] == [
+        f"@item:{item.key}", f"@prd:{other.key}#Goals", "@code:no/such/file.py"]
+    assert {r.status for r in prd_rows} == {"unchecked"}
+    assert {r.source_hash for r in prd_rows} == {content_hash(body)}
+    assert [(r.target_kind, r.target_ref) for r in _rows(db, "reference", ref["id"])] == [
+        ("prd", other.key)]
+    assert [r.token for r in _rows(db, "item", it.id)] == [f"@item:{item.key}"]
+    assert citations_svc.cited_by_state(db) == "built"
+    # Idempotent: a second run replaces rather than duplicates.
+    with db.get_bind().begin() as conn:
+        assert mod.backfill(conn) == written
+    db.expire_all()
+    assert len(_rows(db, "prd", prd.id)) == 3

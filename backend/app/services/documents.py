@@ -272,6 +272,7 @@ def put_reference(
     for c in doc.chunks:
         c.governing = False
     db.add(doc)
+    citations_svc.record_document(db, doc)  # GRPH-3007; never refuses the write
     db.commit()
     return to_dict(doc)
 
@@ -357,6 +358,7 @@ def _put_document_row(
         status="active", content_hash=digest, governing=True, created_by=created_by)
     _chunk(doc, body)
     db.add(doc)
+    citations_svc.record_document(db, doc)  # GRPH-3007; never refuses the write
     db.commit()
     from app.services import design_sets as design_svc
 
@@ -411,6 +413,7 @@ def write_contract_version(
     _chunk(doc, text)
     db.add(doc)
     db.flush()
+    citations_svc.record_document(db, doc)  # GRPH-3007; never refuses the write
     return doc, True
 
 
