@@ -1963,6 +1963,16 @@ def normalize_remote(raw: str) -> str:
     return f"{m.group(1) or m.group(2)}/{path}".lower() if "/" in path else ""
 
 
+def in_checkout(here: Path) -> bool:
+    """Whether `here` is inside a git work tree. False when git is absent or fails."""
+    try:
+        got = subprocess.run(["git", "-C", str(here), "rev-parse", "--is-inside-work-tree"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return got.returncode == 0 and got.stdout.strip() == "true"
+
+
 def git_remotes(here: Path) -> list[str]:
     """Normalized URLs of every remote of the checkout at `here`, `origin` first. [] when it is
     not a checkout or git is absent — which is "no signal", and falls through to the name match."""
@@ -2156,5 +2166,7 @@ def match_directory(rows, here: Path, stored: str = "") -> tuple[str, str]:
         + (f". A default of {stored!r} is stored from `gban login`, and is deliberately NOT "
            f"used here — this directory is not its repository. Pass --project {stored} if you "
            "mean it" if stored else "")
-        + (". Name one with --project" if not stored else ""),
+        + (". Name one with --project" if not stored else "")
+        # GRPH-3038: a refusal that offered only --project read as "gban cannot make one".
+        + ". Or run `gban adopt` here to create a project for this checkout",
         here.name, remotes[0] if remotes else None)
