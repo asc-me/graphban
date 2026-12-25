@@ -6,7 +6,7 @@ import { PLAIN_BLOCKED, type RoomTicket, ticketStatusState, ticketsByStage } fro
 
 /** A ticket's status: the kit's mark and word, or a still square and the word "blocked" for
  *  a block the read attributes to nobody. */
-function QueueStatus({ t }: { t: RoomTicket }) {
+export function QueueStatus({ t }: { t: RoomTicket }) {
   const state = ticketStatusState(t);
   if (state !== PLAIN_BLOCKED) return <TicketStatus state={state} compact />;
   return (

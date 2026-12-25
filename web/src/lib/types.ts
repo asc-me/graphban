@@ -3645,6 +3645,10 @@ export interface LiveAgent {
     id: string;
     title: string;
     status: string;
+    /** Which claim this row is: the build lease or a review claim (GRPH-1001). A ticket
+     *  in review appears on its builder's row as `build` and its reviewer's as `review`.
+     *  Absent on a server that predates it; read as `build`. */
+    hold?: "build" | "review";
     phase: string;
     phase_basis: string;
     pr: { state: "recorded" | "unrecorded"; url?: string };

@@ -292,6 +292,10 @@ export interface RoomTicket {
   holderLabel: string;
   vendor: string;
   model: string;
+  /** The agent holding the build lease, when it is on a board in the read. */
+  builder: RoomParty | null;
+  /** The agent holding the review claim; null when no reviewer has claimed it. */
+  reviewer: RoomParty | null;
   bounces: number;
   escalated: boolean;
   blocked: boolean;
@@ -303,6 +307,14 @@ export interface RoomTicket {
   kind: string | null;
 }
 
+/** One side of a hand-off: who, and the `vendor : model` pair the kit derives a face from. */
+export interface RoomParty {
+  id: string;
+  label: string;
+  vendor: string;
+  model: string;
+}
+
 /** The trailing number of a key (`CORE-12` → 12), for a server that does not send `number`. */
 function keyNumber(id: string): number | null {
   const m = /(\d+)$/.exec(id);
@@ -310,13 +322,34 @@ function keyNumber(id: string): number | null {
 }
 
 /** Every ticket held on a board, once. A ticket held by two agents (a builder and its
- *  reviewer) keeps its first holder. */
+ *  reviewer) appears once: the builder is its holder, and the reviewer rides along for the
+ *  Hand-off. A ticket only a reviewer holds on this board has no builder to show. */
 export function roomTickets(board: LiveBoard): RoomTicket[] {
   const seen = new Map<string, RoomTicket>();
   for (const u of board.users) {
     for (const a of u.agents) {
+      const party: RoomParty = {
+        id: a.id,
+        label: a.label,
+        vendor: a.vendor ?? "undeclared",
+        model: a.model ?? "undeclared",
+      };
       for (const h of a.holdings) {
-        if (seen.has(h.id)) continue;
+        const review = h.hold === "review";
+        const prior = seen.get(h.id);
+        if (prior) {
+          if (review) {
+            prior.reviewer ??= party;
+          } else if (!prior.builder) {
+            // The first row seen was the reviewer's; the builder takes over as holder.
+            prior.builder = party;
+            prior.holderId = party.id;
+            prior.holderLabel = party.label;
+            prior.vendor = party.vendor;
+            prior.model = party.model;
+          }
+          continue;
+        }
         seen.set(h.id, {
           id: h.id,
           title: h.title,
@@ -324,8 +357,10 @@ export function roomTickets(board: LiveBoard): RoomTicket[] {
           stage: h.stage ?? null,
           holderId: a.id,
           holderLabel: a.label,
-          vendor: a.vendor ?? "undeclared",
-          model: a.model ?? "undeclared",
+          vendor: party.vendor,
+          model: party.model,
+          builder: review ? null : party,
+          reviewer: review ? party : null,
           bounces: h.bounces ?? 0,
           escalated: !!h.escalated,
           blocked: !!h.blocked,

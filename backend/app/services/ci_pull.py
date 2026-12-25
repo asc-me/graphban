@@ -54,6 +54,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import CiPullNote, Installation, InstallationGrant, Item, Project, utcnow
+from app.services import flow_ci
 from app.services import items as items_svc
 
 logger = logging.getLogger("graphban.ci_pull")
@@ -389,6 +390,7 @@ def _poll(db: Session, clock: float) -> None:
                         run_ref=fetched.run_ref)
         if verdict.kind in ("pass", "fail"):
             for item, exact in groups[key]:
+                _store_timings(db, item, exact, fetched.runs)
                 _write(db, item, exact, verdict)
             _clear_observation(db, key)
         else:
@@ -1137,6 +1139,19 @@ def _write(db: Session, item: Item, sha: str, verdict: _Verdict, *,
     }])
 
 
+def _store_timings(db: Session, item: Item, sha: str, runs) -> None:
+    """Keep the finished run's job times (GRPH-2979) from the read this loop already made.
+
+    Never in the way of the gate: a timing that cannot be stored is dropped, and the
+    `suite_green` write that follows still happens.
+    """
+    try:
+        flow_ci.store(db, item, sha, runs or [])
+    except Exception:  # noqa: BLE001 - a timing must never cost a verdict
+        db.rollback()
+        logger.warning("ci_pull: could not store CI timings for %s", item.id, exc_info=True)
+
+
 def _headers(token: str) -> dict:
     return {
         "Accept": "application/vnd.github+json",
@@ -1458,6 +1473,7 @@ def _poll_origin(db: Session, clock: float) -> None:
         verdict = judge(fetched.runs or [], noun="Origin check-runs", one="check")
         if verdict.kind in ("pass", "fail"):
             for item, exact in members:
+                _store_timings(db, item, exact, fetched.runs)
                 _write(db, item, exact, verdict, adapter=ORIGIN_ADAPTER)
             _clear_observation(db, key)
         else:

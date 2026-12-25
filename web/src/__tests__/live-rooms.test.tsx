@@ -151,6 +151,40 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(within(stageCell(core, "build")).getByText("CORE-1")).toBeInTheDocument();
   });
 
+  it("a ticket at Review with no reviewer draws a Hand-off reading no one yet; a ticket at Build draws none", async () => {
+    rooms.rooms[0] = room("core", "Core", board([
+      agent("a1", [holding("CORE-1", "build"), holding("CORE-2", "review", { status: "review" })]),
+    ]));
+    renderLive();
+    const core = await roomEl("Core");
+    const review = within(stageCell(core, "review"));
+    expect(review.getByTestId("hand-off")).toBeInTheDocument();
+    expect(review.getByTestId("hand-off-no-reviewer")).toHaveTextContent("no one yet");
+    expect(review.getByTestId("hand-off-builder")).toHaveAttribute("data-vendor", "Anthropic");
+    const build = within(stageCell(core, "build"));
+    expect(build.getByText("CORE-1")).toBeInTheDocument();
+    expect(build.getByTestId("ticket-status")).toBeInTheDocument();
+    expect(build.queryByTestId("hand-off")).toBeNull();
+  });
+
+  it("a ticket at Review hands off from its builder to the agent holding the review claim", async () => {
+    // The reviewer's row comes first: the builder is still the holder and the reviewer the
+    // far side of the Hand-off, on one chip.
+    rooms.rooms[0] = room("core", "Core", board([
+      agent("r1", [holding("CORE-2", "review", { status: "review", hold: "review" })],
+        { vendor: "openai", model: "gpt-5" }),
+      agent("b1", [holding("CORE-2", "review", { status: "review", hold: "build" })]),
+    ]));
+    renderLive();
+    const core = await roomEl("Core");
+    const review = within(stageCell(core, "review"));
+    expect(review.getAllByTestId("room-ticket")).toHaveLength(1);
+    expect(review.getByTestId("hand-off-builder")).toHaveAttribute("title", expect.stringContaining("agent-b1"));
+    expect(review.getByTestId("hand-off-reviewer")).toHaveAttribute("title", expect.stringContaining("agent-r1"));
+    expect(review.queryByTestId("hand-off-no-reviewer")).toBeNull();
+    expect(review.getByTestId("room-ticket")).toHaveAttribute("title", expect.stringContaining("agent-b1"));
+  });
+
   it("renders a stage's agent count from the read, and the Release stage empty", async () => {
     rooms.rooms[0] = room("core", "Core", board(
       [agent("a1", [holding("CORE-1", "build")]), agent("a2", [holding("CORE-2", "build")])],
