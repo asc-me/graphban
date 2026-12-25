@@ -366,7 +366,8 @@ def _mint_origin_here(db: Session, inst: Installation, repo_name: str,
 def _mint_gitlab_here(db: Session, inst: Installation, repo_name: str,
                       transport: httpx.BaseTransport | None) -> TokenResult:
     """This box holds the GitLab service account's token: it mints a project access token
-    with it, capped at one hour, and the console is not asked (GRPH-2859)."""
+    with it, and the console is not asked (GRPH-2859). The token is handed out for 55 minutes
+    and `gitlab.mint` records it so it is revoked at GitLab inside the hour."""
     if repo_name not in {g.repo_url for g in inst.grants}:
         return TokenResult(status="refused", reason="repo_not_granted",
                            detail=f"{repo_name} is not granted to installation {inst.id!r}")
@@ -397,7 +398,7 @@ def installation_token(db: Session, *, installation_id: str, repo: str,
     An Origin installation whose App key this box holds is minted here (`origin_app.mint`):
     an `oit_` token, never the key, and no console call (GRPH-2864). A GitLab installation
     whose service-account token this box holds is minted here too (`gitlab.mint`): a project
-    access token handed out for at most one hour (GRPH-2859).
+    access token handed out for 55 minutes and revoked at GitLab inside the hour (GRPH-2859).
     """
     inst = db.get(Installation, installation_id)
     if inst is None:

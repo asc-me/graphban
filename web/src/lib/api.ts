@@ -278,6 +278,11 @@ export interface GitLabAccountView {
   base_url: string; group: string; account_username: string; token_fingerprint: string;
   /** `null`: GitLab named no expiry for the token. */
   token_expires_at: string | null; token_expired: boolean;
+  /** Project tokens this box handed out and has not yet seen revoked at GitLab. */
+  minted_tokens_outstanding: number;
+  /** Of those, the ones past their window whose revocation GitLab has not accepted: each is
+   *  still live at GitLab until GitLab's own expiry, the next midnight UTC. */
+  minted_revocations_failed: number;
 }
 /** POST /api/settings/installations/{id}/gitlab/rotate. Rotation names the current token by
  *  its fingerprint; without `token`, GitLab rotates the stored token itself. */

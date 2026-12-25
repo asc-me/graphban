@@ -381,7 +381,9 @@ export function InstallationsSection() {
  * The GitLab service account's token on a box-held GitLab row (GRPH-2859): its expiry and
  * fingerprint, never the token, and a rotation that names the current token by that
  * fingerprint. GitLab rotates the stored token itself; a stale fingerprint is refused (409)
- * and nothing changes.
+ * and nothing changes. A project token this box handed out is revoked at GitLab inside an
+ * hour; when GitLab has not accepted a revocation, the row says so, because that token is
+ * still live there.
  */
 export function GitLabTokenRow({ installationId, account }: {
   installationId: string; account: GitLabAccountView;
@@ -409,6 +411,14 @@ export function GitLabTokenRow({ installationId, account }: {
         </span>
       </div>
       <div className="font-mono text-small text-faint">Token {account.token_fingerprint}</div>
+      {account.minted_revocations_failed > 0 && (
+        <div className="text-body text-danger" data-testid="gitlab-revocations-failed">
+          {account.minted_revocations_failed === 1
+            ? "1 handed-out token is past its hour and GitLab has not revoked it."
+            : `${account.minted_revocations_failed} handed-out tokens are past their hour and GitLab has not revoked them.`}
+          {" "}Each stays live at GitLab until the next midnight UTC. The box keeps trying.
+        </div>
+      )}
       <Button size="sm" variant="outline" disabled={rotate.isPending} onClick={onRotate}>
         {rotate.isPending ? "Rotating…" : "Rotate token"}
       </Button>

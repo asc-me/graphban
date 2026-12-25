@@ -13,11 +13,26 @@ account is not a member of is `unreachable`, and anything GitLab did not decide 
 `unknown`. The check runs when the token is stored and when it is rotated.
 
 **Minting.** The holder creates a project access token on the granted project with the stored
-service-account token on every mint (`POST /projects/:id/access_tokens`). GitLab counts a
-project token's expiry in whole days, so it would let the token live until tomorrow; the
-holder never hands it out for longer than `TOKEN_MAX_TTL` (one hour). The handed-out
-`expires_at` is the earlier of the two, and the box's cache (`installation_sync.forge_token`)
-keeps it no longer than that.
+service-account token on every mint (`POST /projects/:id/access_tokens`). GitLab takes a
+project token's expiry as a date, so GitLab itself would let the token live until the next
+midnight UTC. GitLab has no shorter expiry, so **the holder revokes the token itself**
+(`DELETE /projects/:id/access_tokens/:token_id`):
+
+- every mint writes a `gitlab_minted_tokens` row with GitLab's id for the token (never the
+  token), committed before the token is returned. A token whose id GitLab did not give, or
+  whose row could not be written, is not handed out;
+- the handed-out `expires_at` is `TOKEN_MAX_TTL - REVOKE_SLACK` after the mint (55 minutes),
+  or GitLab's own expiry when that is earlier. The box's cache
+  (`installation_sync.forge_token`) keeps the token no longer than that;
+- `revoke_due` revokes at GitLab every token whose `expires_at` has passed and deletes its
+  row once GitLab answered. It runs on the leader's sweep timer (`main._question_sweep_pass`,
+  every `QUESTION_SWEEP_SECONDS`, 60 by default) and at the start of every mint, so tokens
+  do not pile up on the project even with the timer off. `REVOKE_SLACK` is the room the
+  timer has: with it running, the credential is dead at GitLab inside `TOKEN_MAX_TTL` (one
+  hour) of the mint;
+- a revocation GitLab did not accept keeps its row and is tried again with a backoff until
+  GitLab's own expiry passes. `account_view` counts those rows, so the page can say that a
+  handed-out token is past its hour and still live.
 
 A group access token and a person's PAT are not this connector; refusing them at consent is
 GRPH-2860. The token never travels in the catalog body: it arrives on the credential call.
@@ -25,28 +40,41 @@ GRPH-2860. The token never travels in the catalog body: it arrives on the creden
 from __future__ import annotations
 
 import hashlib
+import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote, urlsplit
 
 import httpx
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.models import GitLabServiceAccount, Installation, utcnow
+from app.models import GitLabMintedToken, GitLabServiceAccount, Installation, utcnow
 from app.security import secrets
 from app.services import projects
 
 DEFAULT_BASE_URL = "https://gitlab.com"
 API_PREFIX = "/api/v4"
 TIMEOUT = 10.0
-#: A token the holder hands out never outlives this, counted from the mint.
+#: A token the holder hands out is dead at GitLab within this, counted from the mint.
 TOKEN_MAX_TTL = timedelta(hours=1)
+#: The room the revocation timer has inside `TOKEN_MAX_TTL`: a token is handed out for this
+#: much less than the hour, and its revocation is due the moment that passes.
+REVOKE_SLACK = timedelta(minutes=5)
+#: Minutes before a failed revocation is tried again: the first retry, the second, … The last
+#: value repeats until GitLab's own expiry ends the token.
+REVOKE_BACKOFF_MINUTES = (1, 2, 4, 8, 15)
+#: Revocations one `revoke_due` pass makes at most. What is left is due on the next pass.
+REVOKE_BATCH = 50
 #: What a minted project access token may do: push branches and open merge requests.
 MINT_SCOPES = ("api", "write_repository")
 #: Developer: can push a branch and open a merge request, cannot change the project.
 MINT_ACCESS_LEVEL = 30
 #: GitLab's own error text is quoted up to this many characters.
 GITLAB_ERROR_MAX = 300
+
+log = logging.getLogger(__name__)
 
 UNREACHABLE = "gitlab_unreachable"
 RATE_LIMITED = "gitlab_rate_limited"
@@ -362,6 +390,11 @@ def account_view(db: Session, installation_id: str, *, now: datetime | None = No
         return None
     now = _aware(now or utcnow())
     expires = _aware(row.token_expires_at) if row.token_expires_at else None
+    minted = GitLabMintedToken
+    outstanding = db.scalar(select(func.count()).select_from(minted).where(
+        minted.installation_id == installation_id)) or 0
+    failed = db.scalar(select(func.count()).select_from(minted).where(
+        minted.installation_id == installation_id, minted.attempts > 0)) or 0
     return {
         "base_url": row.base_url,
         "group": row.group_path,
@@ -370,6 +403,11 @@ def account_view(db: Session, installation_id: str, *, now: datetime | None = No
         # None: GitLab named no expiry for the token.
         "token_expires_at": _iso(expires),
         "token_expired": bool(expires and expires <= now),
+        # Project tokens this box handed out and has not yet seen revoked at GitLab.
+        "minted_tokens_outstanding": outstanding,
+        # Of those, the ones past their window whose revocation GitLab has not accepted:
+        # each is still live at GitLab until GitLab's own expiry (the next midnight UTC).
+        "minted_revocations_failed": failed,
     }
 
 
@@ -389,22 +427,36 @@ def mint(db: Session, *, installation_id: str, repo_url: str,
          now: datetime | None = None) -> GitLabToken:
     """Create a project access token on `repo_url` with the stored service-account token.
 
-    GitLab takes a project token's expiry as a date, so the earliest it allows is tomorrow;
-    the handed-out `expires_at` is never later than `TOKEN_MAX_TTL` after the mint, whatever
-    GitLab would allow. Raises `GitLabError` naming why when there is no token, the token no
-    longer opens, the repository is on another host, or GitLab does not return a token.
+    GitLab takes a project token's expiry as a date, so the earliest it allows is tomorrow.
+    The handed-out `expires_at` is `TOKEN_MAX_TTL - REVOKE_SLACK` after the mint, or GitLab's
+    own expiry when that is earlier, and the token is revoked at GitLab when it passes
+    (`revoke_due`). The row that revocation is made from is **committed here**, before the
+    token is returned: a caller's rollback must not lose the record of a credential that is
+    live at GitLab. Tokens of this installation that are already past their window are
+    revoked first.
+
+    Raises `GitLabError` naming why when there is no token, the token no longer opens, the
+    repository is on another host, GitLab does not return a token and its id, or the row
+    could not be written. In the last case the new token is revoked at once and not returned.
     """
     now = _aware(now or utcnow())
     row = db.get(GitLabServiceAccount, installation_id)
     if row is None:
         raise GitLabError("gitlab_token_missing",
                           f"this box holds no GitLab token for {installation_id!r}")
-    path = _project_path(row.base_url, repo_url)
+    base_url = row.base_url
+    path = _project_path(base_url, repo_url)
     if path is None:
-        raise GitLabError("gitlab_other_host", f"{repo_url} is not on {_host(row.base_url)}")
+        raise GitLabError("gitlab_other_host", f"{repo_url} is not on {_host(base_url)}")
     token = _stored_token(row)
+    try:
+        revoke_due(db, installation_id=installation_id, now=now, transport=transport)
+    except SQLAlchemyError:  # what is still due stays on record for the timer
+        db.rollback()
+        log.warning("gitlab: revoking the due tokens of %s before a mint failed",
+                    installation_id, exc_info=True)
     asked = (now + timedelta(days=1)).date()
-    resp = _call("POST", row.base_url, f"/projects/{quote(path, safe='')}/access_tokens", token,
+    resp = _call("POST", base_url, f"/projects/{quote(path, safe='')}/access_tokens", token,
                  json_body={"name": f"graphban-{installation_id}",
                             "scopes": list(MINT_SCOPES), "access_level": MINT_ACCESS_LEVEL,
                             "expires_at": asked.isoformat()},
@@ -415,8 +467,131 @@ def mint(db: Session, *, installation_id: str, repo_url: str,
     minted = data.get("token")
     if not isinstance(minted, str) or not minted:
         raise GitLabError("gitlab_error", "GitLab answered without a project access token")
-    expires_at = min(_gitlab_expiry(data.get("expires_at")) or now + TOKEN_MAX_TTL,
-                     now + TOKEN_MAX_TTL)
+    token_id = data.get("id")
+    if isinstance(token_id, bool) or not isinstance(token_id, (int, str)) or token_id == "":
+        # Without GitLab's id the token cannot be revoked when its window ends, so it would
+        # live until GitLab's own expiry. It is dropped here and nobody receives it.
+        raise GitLabError("gitlab_error",
+                          "GitLab answered without the project access token's id, so the "
+                          "token could not be revoked within the hour. It was not handed out.")
+    token_id = str(token_id)
+    gitlab_expiry = _gitlab_expiry(data.get("expires_at"))
+    window_end = now + TOKEN_MAX_TTL - REVOKE_SLACK
+    expires_at = min(gitlab_expiry or window_end, window_end)
     if expires_at <= now:
         raise GitLabError("gitlab_error", "GitLab answered with a token that has already expired")
+    db.add(GitLabMintedToken(installation_id=installation_id, base_url=base_url,
+                             project_path=path, gitlab_token_id=token_id, minted_at=now,
+                             revoke_at=expires_at, gitlab_expires_at=gitlab_expiry))
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        gone, why = _revoke(base_url, path, token_id, token, transport)
+        log.error("gitlab: the minted token %s on %s could not be recorded for revocation; "
+                  "revoked at once: %s", token_id, path, "yes" if gone else f"no ({why})")
+        raise GitLabError("gitlab_mint_not_recorded",
+                          "the new project access token could not be recorded for "
+                          "revocation, so it was not handed out"
+                          + ("." if gone else f", and revoking it at GitLab failed ({why}). "
+                                              "GitLab ends it at the next midnight UTC.")
+                          ) from None
     return GitLabToken(token=minted, expires_at=expires_at)
+
+
+# ---- revoking what was handed out -----------------------------------------------------------
+
+
+def _revoke(base_url: str, path: str, token_id: str, sa_token: str,
+            transport: httpx.BaseTransport | None) -> tuple[bool, str]:
+    """Revoke one project access token at GitLab with the service-account token.
+
+    `(True, "")` when GitLab says the token is gone: it revoked it (204), or it has no such
+    token (404, already revoked). `(False, code)` for everything else, a 404 that names the
+    *project* included: a project the service account no longer sees says nothing about the
+    token, which is still live.
+    """
+    try:
+        resp = _call("DELETE", base_url, f"/projects/{quote(path, safe='')}/access_tokens/"
+                                         f"{quote(token_id, safe='')}", sa_token,
+                     transport=transport)
+    except GitLabError as e:
+        return False, e.code
+    if resp.status_code in (200, 202, 204):
+        return True, ""
+    if resp.status_code == 404:
+        said = gitlab_error_text(resp, never=(sa_token,)).lower()
+        if "project not found" in said:
+            return False, "gitlab_project_not_visible"
+        return True, ""
+    return False, f"gitlab_answered_{resp.status_code}"
+
+
+def _retry_after(attempts: int) -> timedelta:
+    index = min(max(attempts, 1), len(REVOKE_BACKOFF_MINUTES)) - 1
+    return timedelta(minutes=REVOKE_BACKOFF_MINUTES[index])
+
+
+def revoke_due(db: Session, *, installation_id: str | None = None,
+               now: datetime | None = None,
+               transport: httpx.BaseTransport | None = None) -> dict:
+    """Revoke at GitLab every handed-out token whose window has passed (`revoke_at <= now`),
+    for one installation or for all. **Commits** after each token, so a later failure does
+    not undo a revocation GitLab already made.
+
+    A token GitLab revoked, or no longer has, loses its row. A token past GitLab's own expiry
+    loses its row without a call. A revocation that failed keeps its row with `attempts`,
+    `last_error` and a `retry_at`, and is counted in `failed`; when GitLab did not answer, was
+    rate-limiting, or refused the service-account token, the installation's other tokens
+    wait for the next pass. Never raises for a GitLab answer.
+
+    Returns `{"revoked", "lapsed", "failed"}`.
+    """
+    now = _aware(now or utcnow())
+    # Plain rows, read once: each token below ends in a commit, and another worker's pass may
+    # delete a row in the meantime, so nothing here is a loaded object that would be re-read.
+    query = select(GitLabMintedToken.__table__).where(GitLabMintedToken.revoke_at <= now)
+    if installation_id is not None:
+        query = query.where(GitLabMintedToken.installation_id == installation_id)
+    due = db.execute(query.order_by(GitLabMintedToken.revoke_at, GitLabMintedToken.id)
+                     .limit(REVOKE_BATCH)).all()
+    out = {"revoked": 0, "lapsed": 0, "failed": 0}
+    waiting: set[str] = set()  # installations whose GitLab gave no usable answer this pass
+    for minted in due:
+        row_id, iid = minted.id, minted.installation_id
+        if minted.gitlab_expires_at and _aware(minted.gitlab_expires_at) <= now:
+            outcome, why = "lapsed", ""
+        elif iid in waiting or (minted.retry_at and _aware(minted.retry_at) > now):
+            continue
+        else:
+            account = db.get(GitLabServiceAccount, iid)
+            gone, why = False, ""
+            if account is None:
+                why = "gitlab_token_missing"
+            elif account.base_url != minted.base_url:
+                why = "gitlab_other_host"
+            else:
+                try:
+                    sa_token = _stored_token(account)
+                except GitLabError as e:
+                    why = e.code
+                else:
+                    gone, why = _revoke(minted.base_url, minted.project_path,
+                                        minted.gitlab_token_id, sa_token, transport)
+            outcome = "revoked" if gone else "failed"
+        if outcome == "failed":
+            attempts = minted.attempts + 1
+            db.execute(update(GitLabMintedToken).where(GitLabMintedToken.id == row_id).values(
+                attempts=attempts, last_error=why, retry_at=now + _retry_after(attempts)))
+            if why in (UNREACHABLE, RATE_LIMITED, "gitlab_refused", "gitlab_token_missing",
+                       "gitlab_token_unreadable", "gitlab_other_host"):
+                waiting.add(iid)
+            log.warning("gitlab: revoking minted token %s on %s for %s failed (%s), attempt "
+                        "%d; it is live at GitLab until %s", minted.gitlab_token_id,
+                        minted.project_path, iid, why, attempts,
+                        _iso(minted.gitlab_expires_at) or "GitLab's own expiry")
+        else:
+            db.execute(delete(GitLabMintedToken).where(GitLabMintedToken.id == row_id))
+        out[outcome] += 1
+        db.commit()
+    return out

@@ -5874,6 +5874,36 @@ class GitLabServiceAccount(Base):
                                                  onupdate=utcnow)
 
 
+class GitLabMintedToken(Base):
+    """A project access token this box handed out and has not yet seen revoked (GRPH-2859).
+
+    GitLab takes a project token's expiry as a date, so GitLab itself would let the token
+    live until the next midnight UTC. The holder hands it out for less than an hour and
+    revokes it at GitLab when that passes (`DELETE /projects/:id/access_tokens/:token_id`);
+    this row is what the revocation is made from. It holds GitLab's id for the token, never
+    the token. `revoke_at` is the `expires_at` the caller was given; `gitlab_expires_at` is
+    when GitLab stops the token on its own. A row is deleted once GitLab answered the
+    revocation, or once `gitlab_expires_at` has passed. A revocation that failed stays, with
+    `attempts`, `last_error` and the `retry_at` before which it is not tried again.
+    """
+
+    __tablename__ = "gitlab_minted_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.id", ondelete="CASCADE"), index=True)
+    base_url: Mapped[str] = mapped_column(String)
+    project_path: Mapped[str] = mapped_column(String)
+    gitlab_token_id: Mapped[str] = mapped_column(String)
+    minted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    revoke_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    gitlab_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                               nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str] = mapped_column(String, default="", server_default="")
+
+
 class OriginAppKey(Base):
     """The Origin App's Ed25519 private key, held by this box for one installation (GRPH-2864).
 

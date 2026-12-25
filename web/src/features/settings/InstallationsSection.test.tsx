@@ -227,12 +227,13 @@ describe("OriginAppInstallForm (GRPH-2867)", () => {
 });
 
 describe("GitLab token on the installations page (GRPH-2859)", () => {
-  const gitlabRow = (expired: boolean) => row({
+  const gitlabRow = (expired: boolean, revocationsFailed = 0) => row({
     id: "ins_g", connector: "gitlab", holder: "box", holders: ["box"],
     gitlab: {
       base_url: "https://gitlab.com", group: "acme", account_username: "svc_graphban",
       token_fingerprint: "SHA256:AB:CD", token_expires_at: "2027-03-01T00:00:00Z",
-      token_expired: expired,
+      token_expired: expired, minted_tokens_outstanding: revocationsFailed,
+      minted_revocations_failed: revocationsFailed,
     },
   });
   const page = (r: InstallationView): InstallationsPage => ({
@@ -245,6 +246,18 @@ describe("GitLab token on the installations page (GRPH-2859)", () => {
     const box = await screen.findByTestId("gitlab-token-ins_g");
     expect(screen.getByTestId("gitlab-token-expiry").textContent).toBe("expires 2027-03-01T00:00:00Z");
     expect(box.textContent).toContain("SHA256:AB:CD");
+  });
+
+  it("says when a handed-out token is past its hour and still live at GitLab", async () => {
+    renderWith(page(gitlabRow(false, 2)));
+    expect((await screen.findByTestId("gitlab-revocations-failed")).textContent).toContain(
+      "2 handed-out tokens are past their hour and GitLab has not revoked them.");
+  });
+
+  it("says nothing about revocations when none failed", async () => {
+    renderWith(page(gitlabRow(false)));
+    await screen.findByTestId("gitlab-token-ins_g");
+    expect(screen.queryByTestId("gitlab-revocations-failed")).toBeNull();
   });
 
   it("rotation sends the current fingerprint", async () => {
