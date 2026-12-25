@@ -401,7 +401,7 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(within(queue).getAllByText("blocked")).toHaveLength(2);
   });
 
-  it("names each alert by its own kind and calls none of them handled", async () => {
+  it("names each notice by its own kind and calls no alert row handled (GRPH-2941 groups)", async () => {
     alerts = [
       alert({ id: "a1", kind: "drain_stuck", title: "drain wave-a is stuck" }),
       alert({ id: "a2", kind: "watcher_refused", title: "watcher refused to start" }),
@@ -410,12 +410,18 @@ describe("Live rooms (GRPH-2937)", () => {
     renderLive();
     const list = within(await screen.findByRole("region", { name: "Alerts" }));
     const words = list.getAllByTestId("live-alert").map((li) => [li.getAttribute("data-kind"), li.textContent]);
+    // The one a person must answer sits under Needs a person; the rest are notices under their
+    // own word. The alerts read cannot say an unstick seat is live, so no alert is handled.
     expect(words).toEqual([
+      ["response_needed", expect.stringMatching(/^Core Pick a schema$/)],
       ["drain_stuck", expect.stringMatching(/^Drain stuck Core drain wave-a is stuck$/)],
       ["watcher_refused", expect.stringMatching(/^Watcher refused Core watcher refused to start$/)],
-      ["response_needed", expect.stringMatching(/^Needs a person Core Pick a schema$/)],
     ]);
-    expect(list.queryByText(/handled/i)).not.toBeInTheDocument();
+    const person = within(list.getByRole("region", { name: "Needs a person" }));
+    expect(person.getAllByTestId("live-alert").map((li) => li.getAttribute("data-kind"))).toEqual(["response_needed"]);
+    const handled = within(list.getByRole("region", { name: "Being handled" }));
+    expect(handled.queryAllByTestId("live-alert")).toHaveLength(0);
+    expect(list.getAllByTestId("live-alert").some((li) => /handled/i.test(li.textContent ?? ""))).toBe(false);
   });
 
   const selfRooms = (id: string): LiveRooms => ({
