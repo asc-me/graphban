@@ -583,7 +583,9 @@ def _seed_big(client, auth, db):
     proj = client.post("/api/projects", json={"name": "Big"}, headers=auth).json()["id"]
     now = dsvc._now()
     old = now - timedelta(days=30)
-    db.execute(insert(Agent), [
+    # A Core executemany on the table, not the ORM bulk insert: the same rows and column
+    # defaults, without the mapper's per-row pass over 50,000 dicts (GRPH-2968).
+    db.connection().execute(Agent.__table__.insert(), [
         dict(id=f"{proj}-A{i}", project_id=proj, number=i, label=f"a{i} @ host{i % 7}",
              capabilities={"vendor": "v", "model": "m"}, registered_at=old,
              last_seen_at=now if i <= BIG_ONLINE else old)

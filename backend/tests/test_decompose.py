@@ -11,6 +11,7 @@ import threading
 import time
 
 from app.db import SessionLocal
+from app.providers import llm_meter
 from app.services import code_graph
 from app.services import decompose as decompose_svc
 from app.services import items as items_svc
@@ -60,9 +61,13 @@ def _seed_graph(project_id: str, files: int = 1500, symbols: int = 4) -> int:
                      for k in range(symbols))
         if i:
             edges.append({"src": path, "dst": nodes[0]["path"], "type": "imports"})
+    # The seed is input, not the call under test: its 7,500 embeds still run (search reads
+    # their vectors), but without one `llm_call_spans` row and commit each, which was most
+    # of the seed's time and nothing here reads (GRPH-2968).
     db = SessionLocal()
     try:
-        code_graph.describe_code(db, project_id=project_id, nodes=nodes, edges=edges)
+        with llm_meter.spans_unpersisted():
+            code_graph.describe_code(db, project_id=project_id, nodes=nodes, edges=edges)
         db.commit()
     finally:
         db.close()
@@ -147,7 +152,10 @@ def _slow_decompose(monkeypatch, gate: threading.Event, calls: list):
         return real(db, prd, create=create, **kwargs)
 
     monkeypatch.setattr(prd_svc, "decompose", slow)
-    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.2)
+    # The gate, not this wait, is what keeps a job pending: every POST before `gate.set()`
+    # answers pending whatever the wait is, so a shorter one only stops each of them
+    # sitting out 0.2 s (GRPH-2968).
+    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.05)
 
 
 def test_a_decompose_past_the_inline_wait_answers_pending_and_resumes(
@@ -421,7 +429,7 @@ def test_a_failure_on_another_worker_is_reported_not_swallowed(client, auth, mon
         raise ValueError("splits names a heading the section does not have")
 
     monkeypatch.setattr(prd_svc, "decompose", broken)
-    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.2)
+    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.05)
     url = f"/api/prds/{prd['id']}/decompose"
 
     job = client.post(url, headers=auth).json()["job"]
