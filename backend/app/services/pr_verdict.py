@@ -40,8 +40,11 @@ _TRIES = 3
 #: Total tries (this call and `retry_failed`) before a post is left for a person.
 MAX_ATTEMPTS = 10
 _PR = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)/?$", re.I)
-#: A finding: a changed file and a line on it, anywhere on a line of the bounce reason.
-_FINDING = re.compile(r"`?(?P<path>[\w.\-/]+\.[\w]+)`?:(?P<line>\d+)")
+#: A finding: a path and a line on it (`path:42`), anywhere on a line of the bounce reason.
+#: The path is any run of path characters starting a token, so a dot-file (`.gitignore`,
+#: `.github/workflows/ci.yml`) and a file with no extension (`Makefile`) are both read; which
+#: candidate is a file is decided in `findings`, against the PR's changed files.
+_FINDING = re.compile(r"(?<![\w.\-/:`])`?(?P<path>[\w.\-/]+)`?:(?P<line>\d+)")
 #: The commit a bounce reason names: "commit abc1234", "at abc1234", "head abc1234".
 _REASON_COMMIT = re.compile(r"\b(?:commit|at|head|sha)\s+`?([0-9a-f]{7,40})\b", re.I)
 
@@ -83,19 +86,25 @@ def reviewed_commit(item: Item, commit: str | None = None, reason: str = "") -> 
 
 def findings(reason: str, files: list[str] | None = None) -> list[dict]:
     """One `{path, line, body}` per line of `reason` naming a file and line. When the PR's
-    changed files are known, a path outside them is left in the body: GitHub refuses a thread
-    on a file the pull request does not change."""
-    known = {f.lower() for f in (files or [])}
+    changed files are known, the path must be one of them — GitHub refuses a thread on a file
+    the pull request does not change, so any other finding is left in the body — and the
+    thread carries the path as the PR spells it. Only a leading `./` is dropped: a leading
+    dot is part of the name (`.github/…`, `.gitignore`). With no file list, a candidate has
+    to look like a path (a `/` or a `.` in it) so that `12:30` is not read as a file."""
+    known = {f.lower(): f for f in (files or [])}
     out: list[dict] = []
     for raw in (reason or "").splitlines():
         text = raw.strip().lstrip("-*").strip()
-        m = _FINDING.search(text)
-        if not m:
-            continue
-        path = m.group("path").lstrip("./")
-        if known and path.lower() not in known:
-            continue
-        out.append({"path": path, "line": int(m.group("line")), "side": "RIGHT", "body": text})
+        for m in _FINDING.finditer(text):
+            path = m.group("path").removeprefix("./")
+            if known:
+                path = known.get(path.lower(), "")
+            elif "/" not in path and "." not in path:
+                path = ""
+            if path:
+                out.append({"path": path, "line": int(m.group("line")), "side": "RIGHT",
+                            "body": text})
+                break
     return out
 
 

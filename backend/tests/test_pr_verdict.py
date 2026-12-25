@@ -77,6 +77,10 @@ class FakeGitHub:
         """The reviews GitHub accepted, oldest first (a refused or failed POST is not one)."""
         return list(self.reviews.values())
 
+    def sent_events(self) -> list[str]:
+        """The `event` of every review POST that was SENT, refused ones included."""
+        return [b["event"] for m, p, b in self.calls if m == "POST" and p.endswith("/reviews")]
+
     def open_threads(self) -> set[str]:
         return {t["id"] for t in self.threads if not t["isResolved"]}
 
@@ -220,16 +224,32 @@ def test_a_sign_off_resolves_the_threads_graphban_opened_and_no_others(client, r
 
 
 def test_when_the_app_is_the_prs_author_a_comment_is_posted_instead(client, request_, gh):
-    """GitHub refuses an approval from the PR's own author. Sabotage: always send APPROVE,
-    and the fake GitHub's 422 leaves the verdict failed."""
+    """GitHub refuses an approval from the PR's own author, and the author is known before
+    anything is sent: the only review POST is the comment. Sabotage: force `as_author = False`
+    in `_send`, and an APPROVE is sent first (the 422 fallback then recovers, which is why
+    the events SENT are asserted and not only the review that landed)."""
     item_id, rk, agent = request_
     gh.author = APP
     _sign_off(client, rk, agent, item_id)
+    assert gh.sent_events() == ["COMMENT"]
     review = gh.posted()[-1]
     assert review["event"] == "COMMENT"
     assert "posted as a comment" in review["body"] and "approve" in review["body"]
     v = _item(item_id)["pr"]["verdict"]
     assert v["state"] == "posted" and v["as_author"] is True
+
+
+def test_when_the_app_is_the_prs_author_a_bounce_never_sends_a_request_for_changes(
+        client, request_, gh):
+    """The same up-front detection on the other verdict: no REQUEST_CHANGES goes out."""
+    item_id, rk, agent = request_
+    gh.author = APP
+    _bounce(client, rk, agent, item_id)
+    assert gh.sent_events() == ["COMMENT"]
+    review = gh.posted()[-1]
+    assert "posted as a comment" in review["body"] and "request changes" in review["body"]
+    assert [(c["path"], c["line"]) for c in review["comments"]] == [
+        ("src/a.py", 12), ("tests/test_a.py", 3)]
 
 
 def test_a_refusal_for_the_authors_own_pr_falls_back_to_a_comment(client, request_, gh,
@@ -241,6 +261,7 @@ def test_a_refusal_for_the_authors_own_pr_falls_back_to_a_comment(client, reques
     _bounce(client, rk, agent, item_id)
     events = [r["event"] for r in gh.posted()]
     assert events == ["COMMENT"]
+    assert gh.sent_events() == ["REQUEST_CHANGES", "COMMENT"]  # refused, then the comment
     assert gh.posted()[0]["comments"]  # the threads still land on a comment review
 
 
@@ -337,3 +358,52 @@ def test_findings_name_a_file_and_line_on_the_pr():
     got = pr_verdict.findings(REASON, ["src/a.py", "tests/test_a.py"])
     assert [(f["path"], f["line"]) for f in got] == [("src/a.py", 12), ("tests/test_a.py", 3)]
     assert pr_verdict.findings("no file named here", ["src/a.py"]) == []
+
+
+@pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".gitignore", ".env.example",
+                                  "Makefile", "docker/Dockerfile"])
+def test_a_finding_on_a_dot_file_or_a_file_with_no_extension_gets_its_thread(path):
+    """A leading dot is part of the name. Sabotage: `lstrip("./")` in place of
+    `removeprefix("./")` strips it, the path stops matching the PR's files, and the finding
+    silently gets no thread."""
+    got = pr_verdict.findings(f"- {path}:12 is wrong", [path, "src/a.py"])
+    assert [(f["path"], f["line"]) for f in got] == [(path, 12)]
+    # Without the PR's file list the thread still names the path as written, dot included.
+    if "/" in path or "." in path:
+        assert [f["path"] for f in pr_verdict.findings(f"`{path}`:12 is wrong")] == [path]
+
+
+def test_a_finding_is_read_as_the_pr_spells_the_path_and_only_dot_slash_is_dropped():
+    files = [".github/workflows/CI.yml", "src/a.py"]
+    got = pr_verdict.findings("./.github/workflows/ci.yml:7 pins nothing\n./src/a.py:2 x", files)
+    assert [(f["path"], f["line"]) for f in got] == [(".github/workflows/CI.yml", 7),
+                                                     ("src/a.py", 2)]
+
+
+def test_a_time_or_an_address_is_not_read_as_a_finding():
+    assert pr_verdict.findings("ran at 12:30, see https://example.com:8080/x and a:1") == []
+    # With the PR's files known, only a changed file counts, wherever it sits on the line.
+    got = pr_verdict.findings("at 12:30 the run hit src/a.py:9", ["src/a.py"])
+    assert [(f["path"], f["line"]) for f in got] == [("src/a.py", 9)]
+
+
+def test_a_bounce_on_a_workflow_file_opens_its_thread(client, auth, monkeypatch, gh):
+    """End to end through the MCP `bounce`: a PR that changes `.github/workflows/ci.yml`
+    gets a thread on that exact path."""
+    monkeypatch.setattr(outside_review, "fetch_changed_files",
+                        lambda db, pid, o, r, n: [".github/workflows/ci.yml"])
+    monkeypatch.setattr(outside_review, "fetch_head_repo", lambda db, pid, o, r, n: f"{o}/{r}")
+    client.post("/api/projects", json={"name": "Alpha"}, headers=auth)
+    client.patch("/api/projects/alpha", json={"repo_url": "https://github.com/acme/widgets"},
+                 headers=auth)
+    out = _mcp(client, _key(client, auth, "outside"), "request_review",
+               {"pr": PR, "acceptance": ["ci runs"]})
+    rk = _key(client, auth, "reviewer")
+    agent = _mcp(client, rk, "register_agent", {"role_hint": "worker"})["agent_id"]
+    _mcp(client, rk, "claim_review", {"agent_id": agent, "wait_seconds": 0})
+    _bounce(client, rk, agent, out["id"],
+            reason="- .github/workflows/ci.yml:12 the job never runs the tests")
+    review = gh.posted()[0]
+    assert review["event"] == "REQUEST_CHANGES"
+    assert [(c["path"], c["line"]) for c in review["comments"]] == [
+        (".github/workflows/ci.yml", 12)]
