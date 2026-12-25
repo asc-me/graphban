@@ -170,6 +170,10 @@ async def lifespan(app: FastAPI):
 
         with SessionLocal() as _rdb:
             runs_svc.purge_expired(_rdb)
+        from app.services import flow_stages as flow_stages_svc
+
+        with SessionLocal() as _fdb:
+            flow_stages_svc.purge_expired(_fdb)
     except Exception:  # noqa: BLE001
         logger.warning("llm span retention pass failed; spans keep accumulating until "
                        "the next boot", exc_info=True)
