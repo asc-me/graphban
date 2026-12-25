@@ -2997,6 +2997,12 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                           ok=bool(commit), checked=tuple(checked) + ("merged",),
                           reason="" if commit else "merged, but gh reported no merge commit")
         tail = (done.stderr or done.stdout or "").strip().splitlines()
+        if auto_merge_not_allowed(_gh_text(done)):
+            # GRPH-3032. A repository with "Allow auto-merge" off refuses `--auto` whenever
+            # GitHub does not see the PR as mergeable this instant. That is a setting, not a
+            # defect in the item: ask once more as a plain merge, still pinned to the
+            # reviewed head, and if the forge is not ready either, hold for a later tick.
+            return _merge_without_auto(repo, item_id, selector, url, method, pin, checked)
         return Merged(item=item_id, selector=selector, url=url, skipped=True,
                       checked=tuple(checked),
                       reason=f"gh pr merge failed: {tail[-1][:200] if tail else done.returncode}")
@@ -3010,6 +3016,45 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                   checked=tuple(checked) + ("auto-merge-armed",),
                   reason="auto-merge enabled; the forge merges when its requirements are met"
                          + (f" ({err})" if err else ""))
+
+
+#: GitHub's refusal when `--auto` is asked of a repository with "Allow auto-merge" off:
+#: `GraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)`.
+_AUTO_MERGE_NOT_ALLOWED = re.compile(
+    r"auto[- ]?merge is not allowed|enablePullRequestAutoMerge", re.IGNORECASE)
+
+
+def auto_merge_not_allowed(text: str) -> bool:
+    """True when `gh pr merge --auto` failed because the repository disallows auto-merge."""
+    return bool(_AUTO_MERGE_NOT_ALLOWED.search(text or ""))
+
+
+def _merge_without_auto(repo: Path, item_id: str, selector: str, url: str, method: str,
+                        pin: list[str], checked: list[str]) -> Merged:
+    """Merge with no `--auto`, pinned like the first try; a refusal is a hold (GRPH-3032).
+
+    Neither `skipped` nor a leave-done marker: the item keeps its sign-off and no builder is
+    handed a repository setting. The next tick asks again, and merges once the PR is ready.
+    The forge's own words are not quoted into the reason, so none of them can read as a
+    leave-done marker.
+    """
+    hold = ("the repository does not allow auto-merge, and the PR is not mergeable at once; "
+            "the merge is tried again on a later tick")
+    try:
+        _gh(repo, "pr", "merge", selector,
+            f"--{method if method in MERGE_METHODS else 'squash'}", *pin, timeout=120.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Merged(item=item_id, selector=selector, url=url,
+                      checked=tuple(checked) + ("auto-merge=disallowed",),
+                      reason=f"{hold} (gh could not run: {exc})")
+    after, _ = view(repo, selector)
+    if after is not None and str(after.get("state") or "").upper() == "MERGED":
+        commit = _merge_commit(after)
+        return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
+                      checked=tuple(checked) + ("auto-merge=disallowed", "merged"),
+                      reason="" if commit else "merged, but gh reported no merge commit")
+    return Merged(item=item_id, selector=selector, url=url,
+                  checked=tuple(checked) + ("auto-merge=disallowed",), reason=hold)
 
 
 # --- backport onto stable (GRPH-2622) -----------------------------------------------------------

@@ -1256,3 +1256,91 @@ def test_a_store_error_names_the_endpoint_without_its_credential(client, auth, m
         assert "pl41nsecret" not in r.text and "AKIDLEAK" not in r.text
     assert got.json()["folder"]["ok"] is False and "minio.test:9000" in got.json()["folder"]["error"]
     assert ran.json()["last_run"]["export_status"] == "failed"
+
+
+# ---- GRPH-3021: the stored layout — preamble, references, owned contracts, one manifest ----
+
+from app.models import ProjectLink  # noqa: E402
+
+
+def _link(link_id, frm, to, body):
+    db = SessionLocal()
+    db.add(ProjectLink(id=link_id, from_project_id=frm, to_project_id=to))
+    db.flush()
+    doc, _ = docs_svc.write_contract_version(
+        db, project_id=to, set_id=link_id, body=body, created_by="user:u")
+    doc_id = doc.id
+    db.commit()
+    db.close()
+    return doc_id
+
+
+def test_sync_writes_preamble_references_owned_contracts_and_the_manifest(client, auth):
+    _project(client, auth)
+    client.post("/api/projects", json={"name": "Other"}, headers=auth)  # id: other
+    pid = _prd("Alpha", "# Alpha\n\nbody\n")
+    db = SessionLocal()
+    pre = docs_svc.put_document(db, project_id="sync", kind="preamble",
+                                body="The preamble.\n", prd_id=None, created_by="user:u")
+    docs_svc.put_reference(db, project_id="sync", title="Audit: Q4 / sync",
+                           body="first take\n", created_by="user:u")
+    ref = docs_svc.put_reference(db, project_id="sync", title="Audit: Q4 / sync",
+                                 body="second take\n", created_by="user:u")
+    db.close()
+    owned = _link("pjl_owned", "other", "sync", "What sync promises other.\n")
+    _link("pjl_theirs", "sync", "other", "What other promises sync.\n")
+
+    mem = MemoryStore()
+    db = SessionLocal()
+    rep = drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    assert rep["export_status"] == "ok"
+
+    assert mem.objects["preamble.md"].decode().strip() == "The preamble."
+    ref_paths = [p for p in mem.objects if p.startswith("references/")]
+    assert ref_paths == ["references/Audit Q4  sync.md"]
+    assert mem.objects[ref_paths[0]].decode().strip() == "second take"  # the newest version
+    assert mem.objects["contracts/pjl_owned.md"].decode().strip() == "What sync promises other."
+    # A contract this project does not own is not written to its folder.
+    assert "contracts/pjl_theirs.md" not in mem.objects
+    assert [p for p in mem.objects if p.startswith("contracts/")] == ["contracts/pjl_owned.md"]
+
+    assert mem.puts[-1] == "manifest.json"
+    manifest = json.loads(mem.objects["manifest.json"])
+    by_path = {d["path"]: d for d in manifest["documents"]}
+    assert set(by_path) == {"preamble.md", ref_paths[0], "contracts/pjl_owned.md",
+                            next(p for p in mem.objects if p.startswith("PRDs/"))}
+    for d in manifest["documents"]:
+        assert set(d) >= {"id", "kind", "title", "version", "content_hash", "path"}
+        assert d["path"] in mem.objects
+    assert by_path["preamble.md"]["id"] == pre["id"]
+    assert by_path["preamble.md"]["kind"] == "preamble"
+    assert by_path[ref_paths[0]]["id"] == ref["id"] and by_path[ref_paths[0]]["version"] == 2
+    assert by_path[ref_paths[0]]["content_hash"] == ref["content_hash"]
+    assert by_path["contracts/pjl_owned.md"]["id"] == owned
+    assert by_path["contracts/pjl_owned.md"]["kind"] == "contract"
+    prd_entry = next(d for d in manifest["documents"] if d["kind"] == "prd")
+    assert prd_entry["id"] == pid
+
+    # The other project's sync is the one that writes the contract it owns.
+    other = MemoryStore()
+    db = SessionLocal()
+    drive_sync.sync(db, "other", backend=other)
+    db.close()
+    assert [p for p in other.objects if p.startswith("contracts/")] == ["contracts/pjl_theirs.md"]
+
+
+def test_a_contract_on_a_removed_link_is_not_written(client, auth):
+    from app.models import utcnow
+
+    _project(client, auth)
+    client.post("/api/projects", json={"name": "Other"}, headers=auth)
+    _link("pjl_gone", "other", "sync", "Old promise.\n")
+    db = SessionLocal()
+    db.get(ProjectLink, "pjl_gone").removed_at = utcnow()
+    db.commit()
+    mem = MemoryStore()
+    drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    assert not any(p.startswith("contracts/") for p in mem.objects)
+    assert json.loads(mem.objects["manifest.json"])["documents"] == []

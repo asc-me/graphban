@@ -318,6 +318,22 @@ This is enforced at the MCP boundary, not in the service: the REST caller is a h
 a textarea they are looking at, and demanding a token from them would break the UI for no
 safety gain.
 
+**A write that carries a body says what in it will not draw or resolve** (GRPH-3011). The
+replies to `update_prd`, `create_prd`, `put_document`, `put_contract`, and to `create_item` /
+`update_item` when the call carries a `description`, include two lists:
+
+- `diagram_problems` — one `{block, lang, reason}` per ```` ```mermaid ```` or ```` ```sketch ````
+  block that cannot be drawn. `block` counts diagram blocks only, from 1. A sketch is checked
+  by the renderer's scene rules; a Mermaid block for an empty body, an unclosed fence and an
+  unknown diagram type on its first line (the full grammar is not parsed on the server).
+- `unresolved_citations` — one `{token, reason}` per `@code:`/`@item:`/`@prd:`/`@stack:`/`@doc:`
+  citation that does not resolve, read the way the page reads them (not in code spans, links
+  or non-diagram fences).
+
+Both are always present on those replies; an empty list means checked and clean. Neither ever
+refuses the write: the body is stored either way. Service: `app/services/citations.py`
+(`write_feedback`) and `app/services/diagrams.py`.
+
 **Annotations say only what differs from the spec default** (GRPH-48). MCP defines defaults
 for all four `ToolAnnotations` hints — `readOnlyHint` false, `destructiveHint` true,
 `idempotentHint` false, `openWorldHint` true — and an absent field means exactly that value.

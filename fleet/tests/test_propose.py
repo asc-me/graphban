@@ -252,6 +252,10 @@ MOVED = "b" * 40
 MERGE_OID = "c" * 40
 
 
+AUTO_MERGE_REFUSAL = ("GraphQL: Auto merge is not allowed for this repository "
+                      "(enablePullRequestAutoMerge)")
+
+
 class _Forge:
     """A recorded `gh` that holds one PR's state and moves it the way GitHub does.
 
@@ -263,8 +267,11 @@ class _Forge:
                  status="CLEAN", fork=False, has_pr=True, merge_ok=True, ready_ok=True,
                  lands=True, url="https://github.com/o/r/pull/9", listed=None, base="main",
                  files=(), merge_err="GraphQL: Base branch was modified",
-                 lands_on_error=False, checks=None):
+                 lands_on_error=False, checks=None, auto_allowed=True, ready_now=True):
         self.merge_err, self.lands_on_error = merge_err, lands_on_error
+        # GRPH-3032: a repository with "Allow auto-merge" off. `gh` only asks for auto-merge
+        # when GitHub does not consider the PR mergeable at once (`ready_now=False`).
+        self.auto_allowed, self.ready_now = auto_allowed, ready_now
         self.pr = {"number": 9, "url": url, "state": state, "isDraft": draft,
                    "mergeable": mergeable, "mergeStateStatus": status, "headRefOid": head,
                    "headRefName": "gb/w-1", "baseRefName": base, "isCrossRepository": fork,
@@ -300,6 +307,13 @@ class _Forge:
             self.pr["isDraft"] = False
             return subprocess.CompletedProcess(argv, 0, "", "")
         if verb == "pr merge":
+            if not self.ready_now:
+                if "--auto" in argv and not self.auto_allowed:
+                    return subprocess.CompletedProcess(argv, 1, "", AUTO_MERGE_REFUSAL)
+                if "--auto" not in argv:
+                    return subprocess.CompletedProcess(
+                        argv, 1, "", "X Pull request o/r#9 is not mergeable: the base branch "
+                                     "policy prohibits the merge.")
             if not self.merge_ok:
                 if self.lands_on_error:
                     self.pr["state"] = "MERGED"
@@ -705,6 +719,70 @@ def test_a_failed_merge_whose_pr_is_still_open_keeps_the_forge_reason(gh):
     assert got.skipped and not got.ok and not got.commit
     assert got.reason == ("gh pr merge failed: "
                           "GraphQL: Merge already in progress (mergePullRequest)")
+
+
+def test_a_repository_without_auto_merge_holds_the_item_signed_off(gh):
+    """GRPH-3032. "Allow auto-merge" off: `gh pr merge --auto` on a PR GitHub does not see as
+    mergeable at once fails with enablePullRequestAutoMerge. A repository setting is not a
+    defect: the item stays signed off (no leave-done marker, not skipped, no bounce) and the
+    hold says the merge is tried again on a later tick.
+
+    Sabotage: drop the auto-merge branch in `_merge` — this returns skipped with "gh pr
+    merge failed", which the supervisor reopens to `next`."""
+    from gbfleet import supervisor as sup_mod
+
+    forge = _Forge(draft=False, auto_allowed=False, ready_now=False)
+
+    got = _merge(forge, gh)
+
+    assert not got.ok and not got.skipped and not got.pending, got.reason
+    assert not got.conflicts and not got.rereview
+    assert "does not allow auto-merge" in got.reason
+    assert "tried again on a later tick" in got.reason
+    assert not sup_mod._should_leave_done(got)
+    merges = [c for c in forge.calls if c[1:3] == ["pr", "merge"]]
+    assert "--auto" in merges[0] and "--auto" not in merges[1]
+    assert all(c[c.index("--match-head-commit") + 1] == REVIEWED for c in merges)
+
+
+def test_a_later_tick_merges_pinned_once_ready_with_auto_merge_still_off(gh):
+    forge = _Forge(draft=False, auto_allowed=False, ready_now=False)
+    assert not _merge(forge, gh).ok
+
+    forge.ready_now = True
+    forge.calls.clear()
+    got = _merge(forge, gh)
+
+    assert got.ok and got.commit == MERGE_OID, got.reason
+    merge_argv = next(c for c in forge.calls if c[1:3] == ["pr", "merge"])
+    assert merge_argv[merge_argv.index("--match-head-commit") + 1] == REVIEWED
+    assert not forge.auto_allowed
+
+
+def test_a_plain_merge_that_lands_after_the_auto_refusal_is_merged(gh):
+    """The forge's readiness can move between the `--auto` refusal and the plain retry."""
+    forge = _Forge(draft=False, auto_allowed=False, ready_now=False)
+    real = forge.__call__
+
+    def flip(argv, **kw):
+        out = real(argv, **kw)
+        if argv[1:3] == ["pr", "merge"] and "--auto" in argv:
+            forge.ready_now = True
+        return out
+    gh(flip)
+    got = propose_mod.merge(REPO, "SA-417", "gb/w-1", reviewed=REVIEWED, green={REVIEWED})
+
+    assert got.ok and got.commit == MERGE_OID, got.reason
+    assert "auto-merge=disallowed" in got.checked
+
+
+def test_a_merge_refused_for_another_reason_still_leaves_done(gh):
+    from gbfleet import supervisor as sup_mod
+
+    got = _merge(_Forge(draft=False, merge_ok=False), gh)
+
+    assert got.skipped and "gh pr merge failed" in got.reason
+    assert sup_mod._should_leave_done(got)
 
 
 def test_not_clean_is_reported_with_the_status_named(gh):

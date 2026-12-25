@@ -57,12 +57,51 @@ class _Resp:
         return self._body
 
 
-def _github(monkeypatch, responder):
-    calls = []
+class _Calls(list):
+    """The calls a test's responder answered. `owed` holds the ones answered here."""
+
+    def __init__(self):
+        super().__init__()
+        self.owed = []
+
+
+def _github(monkeypatch, responder, *, owed=True):
+    """Serve GitHub from `responder`.
+
+    A green head is asked what it still owes before a pass is written (GRPH-3031): its
+    workflow runs, the pull request's base, and what that branch requires. With `owed` left
+    True those are answered here, as a head that owes nothing, and kept out of the returned
+    calls, so a test about something else states only its own route. The tests of that read
+    pass `owed=False` and answer all of it.
+    """
+    calls = _Calls()
+    green: set[str] = set()   # heads whose check-runs route answered 200
+    last = {"runs": False}
+
+    def nothing_owed(url):
+        after_runs, last["runs"] = last["runs"], False
+        if "/actions/runs?head_sha=" in url:
+            if url.split("head_sha=")[1].split("&")[0] not in green:
+                return None   # the Actions fallback: the responder's
+            last["runs"] = True
+            return _Resp(200, {"total_count": 0, "workflow_runs": []})
+        if "/pulls/" in url and after_runs:
+            return _Resp(200, {"base": {"ref": "main"}})
+        if "/branches/" in url:
+            return _Resp(200, {"name": "main", "protection": {"enabled": False}})
+        return None
 
     def get(url, headers=None, timeout=None):
-        calls.append({"url": url, "headers": headers or {}, "timeout": timeout})
-        return responder(url, headers or {})
+        call = {"url": url, "headers": headers or {}, "timeout": timeout}
+        answer = nothing_owed(url) if owed else None
+        if answer is not None:
+            calls.owed.append(call)
+            return answer
+        calls.append(call)
+        answer = responder(url, headers or {})
+        if "/check-runs" in url and answer.status_code == 200:
+            green.add(url.split("/commits/")[1].split("/")[0])
+        return answer
 
     monkeypatch.setattr(ci_pull.httpx, "get", get)
     return calls
@@ -629,7 +668,7 @@ def test_a_403_on_check_runs_falls_through_to_actions_and_attests_green(db, monk
     assert items_svc.CI_PREDICATE in items_svc.attested_predicates(done.evidence, commit=head)
 
 
-def test_a_token_that_reads_check_runs_never_calls_actions(db, monkeypatch):
+def test_a_token_that_reads_check_runs_never_reads_actions_jobs(db, monkeypatch):
     item = _item(db, head=_sha("classic-token"))
     calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
     ci_pull.run_once(db, now=0)
@@ -639,6 +678,9 @@ def test_a_token_that_reads_check_runs_never_calls_actions(db, monkeypatch):
                       "detail": "all 1 check-runs completed and none failed"}]
     assert len(calls) == 1
     assert "actions" not in calls[0]["url"]
+    # The head's runs are listed (GRPH-3031); no run is opened for its jobs.
+    assert any("/actions/runs?head_sha=" in call["url"] for call in calls.owed)
+    assert not any("/jobs" in call["url"] for call in calls.owed)
 
 
 @pytest.mark.parametrize("conclusion", sorted(ci_pull.FAIL_CONCLUSIONS))
@@ -764,6 +806,247 @@ def test_a_token_that_can_read_neither_route_names_the_permission(db, client, mo
     # Both routes were tried, so the sentence is about the token and not a guess.
     assert any("/check-runs" in call["url"] for call in calls)
     assert any("/actions/runs?" in call["url"] for call in calls)
+
+
+# ---- what a green-looking head still owes (GRPH-3031) --------------------------------
+#
+# The head shows the entries that have registered, not the ones it owes. `overlap` can
+# finish before the CI workflow has created a job, and that head is not green.
+
+OVERLAP_URL = "https://github.com/asc-me/graphban/actions/runs/66"
+
+
+def _listed(run, *, number=1822, base="main"):
+    """A workflow run that lists the pull request it ran for, with its base."""
+    return {**run, "pull_requests": [{"number": number, "base": {"ref": base}}]}
+
+
+def _owing(monkeypatch, *, checks=None, runs=(), jobs=None, required=("CI",), statuses=(),
+           refuse=(), status=403, base="main"):
+    """Every route the owed read uses. `checks` None is a token that cannot read check-runs,
+    so `jobs` (run id -> jobs) is read. `refuse` names routes that answer `status`."""
+    def responder(url, headers):
+        path = url.split("api.github.com/repos/asc-me/graphban")[1].split("?")[0]
+        route = next((name for name, hit in (
+            ("checks", path.endswith("/check-runs")),
+            ("statuses", path.endswith("/status")),
+            ("jobs", path.endswith("/jobs")),
+            ("runs", path == "/actions/runs"),
+            ("pulls", path.startswith("/pulls/")),
+            ("branches", path.startswith("/branches/"))) if hit), None)
+        assert route, f"unexpected call {url}"
+        if route in refuse:
+            return _Resp(status, {})
+        if route == "checks":
+            return _Resp(403, {}) if checks is None else _Resp(200, _body(*checks))
+        if route == "statuses":
+            return _Resp(200, {"state": "pending", "statuses": list(statuses)})
+        if route == "jobs":
+            return _Resp(200, _jobs_body(*jobs[int(path.split("/")[-2])]))
+        if route == "runs":
+            return _Resp(200, _runs_body(*runs))
+        if route == "pulls":
+            return _Resp(200, {"base": {"ref": base}})
+        assert path == f"/branches/{base}"
+        return _Resp(200, {"name": base, "protection": {
+            "enabled": bool(required),
+            "required_status_checks": {"contexts": list(required), "checks": []}}})
+
+    return _github(monkeypatch, responder, owed=False)
+
+
+def _refusal(db, item) -> str:
+    with pytest.raises(items_svc.MissingAttestation) as exc:
+        items_svc.update_item(db, item.id, status="done")
+    return str(exc.value)
+
+
+def _pulled(db, item, now=0):
+    ci_pull.run_once(db, now=now)
+    db.refresh(item)
+    return [preds[0] for _, preds in _suite(item)]
+
+
+def test_a_lone_overlap_check_waits_for_the_required_ci(db, monkeypatch):
+    item = _item(db, head=_sha("owed-overlap"))
+    _owing(monkeypatch, checks=[_check("overlap")], runs=[_run(66, name="overlap")])
+    assert _pulled(db, item) == []
+    assert "waiting for required check CI" in _refusal(db, item)
+    # A head that is waiting is not a fault in the token.
+    assert ci_pull.last_error() == ""
+
+
+def test_the_actions_route_waits_for_the_required_ci_too(db, monkeypatch):
+    item = _item(db, head=_sha("owed-overlap-actions"))
+    _owing(monkeypatch, runs=[_run(66, name="overlap")], jobs={66: [_check("overlap")]})
+    assert _pulled(db, item) == []
+    refusal = _refusal(db, item)
+    assert "waiting for required check CI" in refusal
+    # A check posted by another app is invisible to this token, so the wait says so.
+    assert "Checks: Read" in refusal
+
+
+@pytest.mark.parametrize("state", ["queued", "pending", "waiting", "requested", "in_progress"])
+def test_a_workflow_run_with_no_jobs_yet_holds_the_pass(db, monkeypatch, state):
+    item = _item(db, head=_sha(f"owed-{state}"))
+    _owing(monkeypatch, checks=[_check("overlap")], required=(), runs=[
+        _run(66, name="overlap"), _run(77, status=state, conclusion=None)])
+    assert _pulled(db, item) == []
+    assert f"waiting for workflow run ci ({state})" in _refusal(db, item)
+
+
+def test_an_actions_run_whose_visible_jobs_are_done_but_is_still_going_holds_the_pass(
+        db, monkeypatch):
+    """A job behind `needs:` is not listed until what it needs has finished."""
+    item = _item(db, head=_sha("owed-needs"))
+    _owing(monkeypatch, required=(), jobs={77: [_check("changes")]},
+           runs=[_run(77, status="in_progress", conclusion=None)])
+    assert _pulled(db, item) == []
+    assert "waiting for workflow run ci (in_progress)" in _refusal(db, item)
+
+
+@pytest.mark.parametrize("route", ["checks", "actions"])
+def test_a_head_that_owes_nothing_is_written_as_before(db, monkeypatch, route):
+    item = _item(db, head=_sha(f"owed-none-{route}"))
+    entries = [_check("overlap"), _check("CI")]
+    runs = [_listed(_run(66, name="overlap", url=OVERLAP_URL)), _listed(_run(77))]
+    if route == "checks":
+        calls = _owing(monkeypatch, checks=entries, runs=runs)
+        noun = "check-runs"
+    else:
+        calls = _owing(monkeypatch, runs=runs, jobs={66: entries[:1], 77: entries[1:]})
+        noun = "jobs"
+    assert _pulled(db, item) == [{"name": "suite_green", "passed": True,
+                                  "detail": f"all 2 {noun} completed and none failed"}]
+    assert ci_pull.last_error() == ""
+    # The runs named the base, so the pull request was not asked for it, and the runs the
+    # Actions route had already listed were not listed twice.
+    assert not any("/pulls/" in call["url"] for call in calls)
+    assert sum("/actions/runs?" in call["url"] for call in calls) == 1
+    assert items_svc.update_item(db, item.id, status="done").status == "done"
+
+
+def test_the_pass_is_written_once_ci_registers_and_finishes(db, monkeypatch):
+    item = _item(db, head=_sha("owed-then-green"))
+    _owing(monkeypatch, checks=[_check("overlap")], runs=[_run(66, name="overlap")])
+    assert _pulled(db, item) == []
+    _owing(monkeypatch, checks=[_check("overlap"), _check("CI")],
+           runs=[_run(66, name="overlap"), _run(77)])
+    assert [p["passed"] for p in _pulled(db, item, now=60)] == [True]
+
+
+def test_neither_read_writes_nothing_and_names_the_permission(db, client, monkeypatch):
+    item = _item(db, head=_sha("owed-unread"))
+    _owing(monkeypatch, checks=[_check("overlap")], refuse=("runs", "branches"))
+    assert _pulled(db, item) == []
+    error = client.get("/health").json()["ci_pull"]["last_error"]
+    assert "Actions: Read" in error and "Contents: Read" in error
+    assert error in _refusal(db, item)
+
+
+def test_a_base_nobody_can_name_is_a_named_permission(db, monkeypatch):
+    item = _item(db, head=_sha("owed-no-base"))
+    _owing(monkeypatch, checks=[_check("overlap")], refuse=("runs", "pulls"))
+    assert _pulled(db, item) == []
+    assert "Actions: Read" in ci_pull.last_error()
+    assert "Pull requests: Read" in ci_pull.last_error()
+
+
+def test_an_unprotected_base_does_not_vouch_for_a_head_whose_runs_are_unread(db, monkeypatch):
+    """Requiring nothing is not evidence that nothing is missing."""
+    item = _item(db, head=_sha("owed-unprotected"))
+    _owing(monkeypatch, checks=[_check("overlap")], required=(), refuse=("runs",))
+    assert _pulled(db, item) == []
+    assert "Actions: Read" in ci_pull.last_error()
+
+
+@pytest.mark.parametrize("refused", ["runs", "branches", "pulls"])
+def test_one_readable_source_is_enough(db, monkeypatch, refused):
+    item = _item(db, head=_sha(f"owed-one-{refused}"))
+    _owing(monkeypatch, checks=[_check("overlap"), _check("CI")], refuse=(refused,),
+           runs=[_run(66, name="overlap"), _run(77)])
+    assert [p["passed"] for p in _pulled(db, item)] == [True]
+    assert ci_pull.last_error() == ""
+
+
+def test_the_projects_base_branch_answers_when_the_pull_request_is_unread(db, monkeypatch):
+    from app.models import Project
+    item = _item(db, head=_sha("owed-project-base"))
+    db.get(Project, "core").gitops_base_branch = "stable"
+    db.commit()
+    calls = _owing(monkeypatch, checks=[_check("overlap")], refuse=("pulls",), base="stable",
+                   runs=[_run(66, name="overlap")])
+    assert _pulled(db, item) == []
+    assert any(call["url"].endswith("/branches/stable") for call in calls)
+    assert "waiting for required check CI" in _refusal(db, item)
+
+
+@pytest.mark.parametrize("route", ["checks", "actions"])
+def test_a_failed_required_check_is_still_a_failed_suite(db, monkeypatch, route):
+    item = _item(db, head=_sha(f"owed-red-{route}"))
+    red = [_check("overlap"), _check("CI", conclusion="failure")]
+    runs = [_run(77, conclusion="failure")]
+    if route == "checks":
+        _owing(monkeypatch, checks=red, runs=runs)
+    else:
+        _owing(monkeypatch, runs=runs, jobs={77: red})
+    [pred] = _pulled(db, item)
+    assert pred["passed"] is False and "CI (failure)" in pred["detail"]
+
+
+def test_a_workflow_that_failed_without_a_job_is_a_failed_suite(db, monkeypatch):
+    item = _item(db, head=_sha("owed-startup"))
+    _owing(monkeypatch, checks=[_check("overlap")], required=(), runs=[
+        _run(66, name="overlap"), _run(77, conclusion="startup_failure")])
+    [pred] = _pulled(db, item)
+    assert pred == {"name": "suite_green", "passed": False,
+                    "detail": "failing workflow run: ci (startup_failure)"}
+
+
+@pytest.mark.parametrize("state,passed", [
+    ("success", [True]), ("failure", [False]), ("error", [False]), ("pending", [])])
+def test_a_required_commit_status_is_read_where_it_lives(db, monkeypatch, state, passed):
+    """A required context can be a commit status, which no check-run carries. Without this
+    read such a head would wait forever."""
+    item = _item(db, head=_sha(f"owed-status-{state}"))
+    _owing(monkeypatch, checks=[_check("overlap")], runs=[_run(66, name="overlap")],
+           required=("ci/circle",), statuses=[{"context": "ci/circle", "state": state}])
+    assert [p["passed"] for p in _pulled(db, item)] == passed
+
+
+@pytest.mark.parametrize("route", ["runs", "pulls", "branches", "statuses"])
+def test_a_fault_that_is_not_a_permission_waits_for_the_next_poll(db, monkeypatch, route):
+    item = _item(db, head=_sha(f"owed-502-{route}"))
+    _owing(monkeypatch, checks=[_check("overlap")], refuse=(route,), status=502,
+           runs=[_run(66, name="overlap")])
+    assert _pulled(db, item) == []
+    assert "502" in ci_pull.last_error()
+
+
+def test_a_budget_spent_on_the_check_runs_page_is_not_a_pass(db, monkeypatch):
+    item = _item(db, head=_sha("owed-budget"))
+    calls = _github(monkeypatch, lambda url, headers: _Resp(
+        200, _body(_check("overlap")), {"Retry-After": "120"}), owed=False)
+    assert _pulled(db, item) == []
+    assert len(calls) == 1
+    assert "rate limited" in ci_pull.last_error()
+
+
+def test_heads_on_one_base_read_its_required_checks_once(db, monkeypatch):
+    items = [_item(db, head=_sha(f"owed-shared-{n}")) for n in range(3)]
+    calls = _owing(monkeypatch, checks=[_check("CI")], runs=[_listed(_run(77))])
+    ci_pull.run_once(db, now=0)
+    for item in items:
+        db.refresh(item)
+        assert len(_suite(item)) == 1
+    assert sum("/branches/" in call["url"] for call in calls) == 1
+
+
+def test_what_a_head_owes_is_documented():
+    flat = " ".join((ROOT / "docs" / "ci-runners.md").read_text().split())
+    config = (ROOT / "docs" / "configuration.md").read_text()
+    assert "required status checks" in flat and "Contents: Read" in flat
+    assert "required status checks" in config
 
 
 # ---- a PR whose head the server was never told (GRPH-1925) ---------------------------

@@ -53,6 +53,7 @@ from app.services import clustering as cluster_svc
 from app.services import code_graph as code_svc
 from app.services import design_sets as design_sets_svc
 from app.services import documents as documents_svc
+from app.services import citations as citations_svc
 from app.services import drains as drains_svc
 from app.services import handles
 from app.services import flow as flow_svc
@@ -3998,7 +3999,9 @@ def tool_put_contract(call: ToolCall) -> Any:
                 db, key, action=result["audit_action"], target_type="project_link",
                 target_id=link_id or "", project_id=project_id, meta=meta,
             )
-    return {k: result[k] for k in ("edited", "reason", "contract", "filed")}
+    out = {k: result[k] for k in ("edited", "reason", "contract", "filed")}
+    # GRPH-3011: the body as sent, checked whether or not it was stored.
+    return out | citations_svc.write_feedback(db, pid, args.get("body") or "")
 
 
 def tool_get_contract(call: ToolCall) -> Any:
@@ -4149,6 +4152,9 @@ def tool_create_item(call: ToolCall) -> Any:
     tw = touchpoint_check.warnings(db, item.project_id, args.get("touchpoints"))
     if tw:
         out["touchpoint_warnings"] = tw
+    if args.get("description") is not None:
+        # GRPH-3011: a description is a body; its diagrams and citations are checked.
+        out.update(citations_svc.write_feedback(db, item.project_id, item.description))
     if filing is not None:
         # One event on each ledger. record_key commits; the item already has.
         meta = {
@@ -4324,6 +4330,9 @@ def tool_update_item(call: ToolCall) -> Any:
         tw = touchpoint_check.warnings(db, item.project_id, args["touchpoints"])
         if tw:
             out["touchpoint_warnings"] = tw
+    if args.get("description") is not None:
+        # GRPH-3011: a description is a body; its diagrams and citations are checked.
+        out.update(citations_svc.write_feedback(db, item.project_id, item.description))
     return out
 
 
@@ -5673,6 +5682,7 @@ def tool_create_prd(call: ToolCall) -> Any:
     out = _prd_dict(prd)
     if filing:
         _record_prd_through_link(db, key, prd, "file_through_link", filing["agent_id"])
+    out.update(citations_svc.write_feedback(db, prd.project_id, prd.body))  # GRPH-3011
     return out
 
 
@@ -5793,7 +5803,8 @@ def tool_update_prd(call: ToolCall) -> Any:
         updated = prd_svc.withdraw_filed_prd(
             db, updated, closed_by=f"agent:{agent_id or key.name or key.id}")
         _record_prd_through_link(db, key, updated, "withdraw_through_link", agent_id)
-    return _prd_dict(updated)
+    # GRPH-3011: what the stored body does not draw or resolve. Never a refusal.
+    return _prd_dict(updated) | citations_svc.write_feedback(db, updated.project_id, updated.body)
 
 
 def tool_answer_grill(call: ToolCall) -> Any:
