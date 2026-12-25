@@ -985,3 +985,43 @@ def test_endpoint_shown_keeps_a_plain_endpoint_and_drops_userinfo_without_a_sche
     assert _endpoint_shown("http://minio:9000/") == "http://minio:9000"
     assert _endpoint_shown("user:pass@minio:9000") == "minio:9000"
     assert _endpoint_shown("") == ""
+
+
+def test_endpoint_shown_drops_a_password_that_holds_a_slash_question_mark_or_hash():
+    """A secret key may hold `/`, `?` or `#` unencoded (AWS keys commonly hold `/`): the
+    userinfo is cut at the last `@` before the path, query and fragment are (GRPH-3018 bounce)."""
+    from app.services.sync_storage import _endpoint_shown
+
+    assert _endpoint_shown("https://u:se/cret@host/base") == "https://host/base"
+    assert _endpoint_shown("https://u:p?x@host") == "https://host"
+    assert _endpoint_shown("https://u:se#cret@host") == "https://host"
+    assert _endpoint_shown("https://AKID:a/b?c#d@minio.test:9000/base/?q=1#f") == \
+        "https://minio.test:9000/base"
+    # No scheme, and a `://` inside the password: still only the host is left.
+    assert _endpoint_shown("u:se/cret@minio:9000") == "minio:9000"
+    assert _endpoint_shown("u:p://x@minio:9000") == "minio:9000"
+    assert _endpoint_shown("https://u:p://x@host") == "https://host"
+    # An `@` in the path or query shows less, never the part before it.
+    assert _endpoint_shown("https://host/base?sig=left@right") == "https://right"
+
+
+def test_a_secret_with_a_slash_question_mark_or_hash_in_the_endpoint_is_not_shown(
+        client, auth, tmp_path, monkeypatch):
+    _project(client, auth)
+    for secret in ("sEcReT/probe+key", "sEcReT?probe+key", "sEcReT#probe+key",
+                   "sE/cR?eT#probe+key"):
+        _s3_settings(monkeypatch, s3_endpoint=f"https://AKIDPROBE:{secret}@minio.test:9000")
+        replies = [
+            client.get(f"{URL}?project_id=sync", headers=auth),
+            client.put(f"{URL}?project_id=sync", json={"folder_path": str(tmp_path)},
+                       headers=auth),
+            client.post(f"{URL}/run?project_id=sync", headers=auth),
+        ]
+        for r in replies:
+            assert r.status_code == 200, r.text
+            assert r.json()["store"] == {"adapter": "s3", "endpoint": "https://minio.test:9000",
+                                         "bucket": "specs-bucket"}
+            # No piece of the userinfo either: a cut at the wrong mark leaves the front of it.
+            for piece in ("AKIDPROBE", "sEcReT", "sE", "probe+key", "@"):
+                assert piece not in r.json()["store"]["endpoint"]
+            assert "AKIDPROBE" not in r.text and "probe+key" not in r.text

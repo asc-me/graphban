@@ -17,6 +17,7 @@ through `drive_sync.classify` rather than restating.
 from __future__ import annotations
 
 import os
+import re
 from datetime import timezone
 
 from sqlalchemy import func, select
@@ -107,17 +108,26 @@ def blob_backend(db: Session | None = None):
     return drive_sync.LocalFolderBackend(settings.sync_dir, blob_root=blob_dir(row))
 
 
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*\Z")
+
+
 def _endpoint_shown(endpoint: str) -> str:
     """The endpoint as a person may read it: no `user:password@`, no query, no fragment. A key
-    can be written into any of the three, and the panel shows none of them."""
+    can be written into any of the three, and the panel shows none of them.
+
+    The userinfo goes first, as everything up to the LAST `@` after the scheme: a secret key
+    may hold `/`, `?` or `#` unencoded, so cutting the path, query or fragment before it would
+    leave part of the key in place. An `@` in a path or query therefore shows less, never more.
+    """
     value = (endpoint or "").strip()
     scheme, sep, rest = value.partition("://")
-    if not sep:
-        scheme, rest = "", value
+    if not sep or not _SCHEME.match(scheme):
+        # No scheme, or a `://` that sits inside the userinfo: all of it is scrubbed as one.
+        scheme, sep, rest = "", "", value
+    rest = rest.rsplit("@", 1)[-1]
     for mark in ("?", "#"):
         rest = rest.partition(mark)[0]
-    authority, slash, path = rest.partition("/")
-    return f"{scheme}{sep}{authority.rsplit('@', 1)[-1]}{slash}{path}".rstrip("/")
+    return f"{scheme}{sep}{rest}".rstrip("/")
 
 
 def store_fact() -> dict:
