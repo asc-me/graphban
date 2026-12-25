@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 493 of the 493. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 494 of the 494. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -487,6 +487,7 @@ failure the propose-only boundary exists to prevent.
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
 | GET | `/api/live` | JWT | Observe Live board: humans → agents → leases → recorded PRs. `project_id` required; `user` filters. `online_agents` counts by the shell badge's `live_agents` rule (heartbeat inside the presence TTL, not quarantined): a quarantined agent is always `state: offline` and carries `quarantined: true`. JWT only, same posture as `/api/fleet/presence`. No MCP tool. |
+| GET | `/api/live/rooms` | JWT | The Live rooms for `project_id`: that project plus every project linked to it in either direction, one link deep (a project reached only through a link of a link has no room). Removed links add nothing. Each room carries `project_id`, `name`, `direction` (`self`, `out`, `in`, `both`) and the full `/api/live` board; the home room is first. A linked project the caller cannot read is left out entirely. `served_at` is the time of the read. Same posture as `/api/live`. No MCP tool. |
 | GET | `/api/live/stages` | JWT | The Dashboard's Stage Strip for `project_id`: `stages` lists every stage in order (spec, plan, build, review, merge, release, learn) with how many online agents work at it now, composed from the Live board's own roster. `release` is always 0. Same posture as `/api/live`. No MCP tool. |
 | GET | `/api/live/feed` | JWT | The project-wide stream: the last calls across every agent on `project_id`, newest first, each row naming `agent_id` and `agent_label`. Unattributed calls are not in it. `limit` ≤ 200. `state: never` is the empty. |
 | GET | `/api/live/{agent_id}/feed` | JWT | What one agent did, newest first (PRD-34): every MCP call it made, reads included, `source: observed`, or `reported` from a heartbeat that carried a status. Each row says `write` by the dispatcher's own read-only set. `project_id` required; `limit` ≤ 200. `state: never` is the empty. 404 for an agent off this project. |
