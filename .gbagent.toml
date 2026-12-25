@@ -27,8 +27,5 @@ commands = [
     # GRPH-870 added this hook to prevent — skips it and reports green from an unbuilt
     # tree. `--frozen-lockfile` because web/ is pnpm-locked and a plain install drifts
     # transitives. Measured 1s: pnpm hardlinks from its content-addressable store.
-    #
-    # Run FROM web/ (GRPH-2974): corepack picks pnpm's version from the directory it starts
-    # in, and the repo root has no package.json, so `--dir web` ran corepack's global default.
-    { run = "pnpm install --frozen-lockfile", cwd = "web" },
+    "pnpm --dir web install --frozen-lockfile",
 ]
