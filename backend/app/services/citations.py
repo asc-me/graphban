@@ -19,13 +19,13 @@ from sqlalchemy.orm import Session
 from app.services.diagram_edit import DiagramError, _fences, _parse_sketch
 
 _PRD_ID = r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*"
-_NEXT_TOKEN = r"\s+@(?:code|item|stack|prd|doc):"
+_NEXT_CITE = r"\s+@(?:code|item|stack|prd|doc):"
 _SIMPLE = r"@(?:code|item|stack|doc):[^\s\"'`\[\](){}|]+"
 _LABEL_RE = re.compile(
-    rf"{_SIMPLE}|@prd:{_PRD_ID}(?:#(?:(?!{_NEXT_TOKEN})[^\"'\[\]|\n])+)?")
+    rf"{_SIMPLE}|@prd:{_PRD_ID}(?:#(?:(?!{_NEXT_CITE})[^\"'\[\]|\n])+)?")
 _PROSE_RE = re.compile(
     rf"{_SIMPLE}|@prd:{_PRD_ID}"
-    rf"(?:#(?:(?!{_NEXT_TOKEN}|[.,;:!?](?:\s|$))[^\"'`\[\](){{}}|\n])+)?")
+    rf"(?:#(?:(?!{_NEXT_CITE}|[.,;:!?](?:\s|$))[^\"'`\[\](){{}}|\n])+)?")
 # Code spans, links, bold and italic: the same split the reader's inline renderer makes.
 _INLINE = re.compile(
     r"(`[^`]+`|\[[^\]\n]+\]\((?:[^()\s]|\([^()\s]*\))+\)|\*\*[^*]+\*\*|\*[^*]+\*)")
