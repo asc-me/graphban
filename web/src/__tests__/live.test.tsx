@@ -103,10 +103,15 @@ vi.mock("@/lib/api", () => ({
     liveFeed: vi.fn(async () => feed),
     liveProjectFeed: vi.fn(async () => feed),
     fleet: vi.fn(async () => fleet),
+    // GRPH-2937: the rooms views read these; this file tests the agent board view.
+    liveRooms: vi.fn(async () => ({ served_at: board.served_at, project_id: "core", rooms: [] })),
+    myAlerts: vi.fn(async () => ({ unread: 0, alerts: [] })),
   },
 }));
 
+/** GRPH-2937: Live opens on the rooms; the agent board is its third view, kept as it is. */
 function renderLive(path = "/live") {
+  path = path.includes("?") ? `${path}&view=agents` : `${path}?view=agents`;
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
