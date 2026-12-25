@@ -299,6 +299,84 @@ The ledger is the other half: the Live page shows the children registering, clai
 heartbeating. A drain that reports `idle between runs` forever while the backlog is not empty is
 not idle — read `.err.log`, and look at whether the items are actually `next`.
 
+### Verify the running fleet package
+
+Start with the [verified wheel](release.md#verify-a-fleet-release). On each host,
+include every service that can take over merging, even when several share one
+installation. Record the previous working version and commit **before** changing it.
+If the rollback target is unknown, establish it before proceeding.
+
+As the service owner on Linux, list the units with
+`systemctl --user list-unit-files 'gbfleet-*.service'`. Set `version`, `cut` and
+`digest` from the package receipt (version, full commit and `propose.py` SHA-256).
+For each active unit, substitute its service name below. This reads the first
+two arguments of a standard uv launch and checks the interpreter against the
+live process. Keep the virtual environment path when calling Python. Resolving
+its symlink can select the system interpreter instead.
+
+```bash
+(
+  set -euo pipefail
+  : "${version:?set the package version}" "${cut:?set the commit}" "${digest:?set the module hash}"
+  name=drain
+  unit="gbfleet-$name.service"
+  systemctl --user show "$unit" -p ActiveState -p MainPID -p ExecMainStartTimestamp
+  pid=$(systemctl --user show "$unit" -p MainPID --value)
+  test "$pid" -gt 0
+  mapfile -d '' -n 2 -t cmd < "/proc/$pid/cmdline"
+  [[ ${cmd[0]} = /*/bin/python* && ${cmd[1]} = /*/bin/gbfleet ]]
+  [[ ${cmd[0]} -ef /proc/$pid/exe && ${cmd[1]} -ef "${cmd[0]%/*}/gbfleet" ]]
+  printf '%s\n' "${cmd[@]}"
+  event=$(grep -F '"event": "gbfleet_source"' "$HOME/.config/gbfleet/logs/$name.log" | tail -1)
+  "${cmd[0]}" -IB - "$version" "$cut" "$digest" "$event" <<'PY'
+import json, sys
+from hashlib import sha256
+from pathlib import Path
+from gbfleet import __version__, propose, source_commit
+version, cut, digest, event = sys.argv[1:]
+stamp = source_commit.running()
+path = Path(propose.__file__)
+actual = sha256(path.read_bytes()).hexdigest()
+startup = json.loads(event)["detail"]
+print(__version__, stamp, path, actual, startup, sep="\n")
+if not stamp.commit or stamp.local:
+    sys.exit("Unknown package source")
+if (__version__, stamp.commit, actual) != (version, cut, digest):
+    sys.exit("Installed package differs from the selected release")
+if startup != f"gbfleet {version} from source commit {cut[:12]}":
+    sys.exit("Drain startup differs from the selected release")
+PY
+  test "$pid" = "$(systemctl --user show "$unit" -p MainPID --value)"
+)
+```
+
+The Python probe reads **disk**. The `gbfleet_source` event comes from the
+**running drain**. Logs append across starts and these lines have no timestamp.
+For positive verification, watch the unit's stdout log with `tail -n 0 -F`
+before the next start and match the fresh event to that start. Wait for an idle
+unit's next run. A previous line alone cannot certify the current PID.
+
+Record one row per host and service with observation time, PID/start, launcher,
+previous pin, installed version and full commit, `propose.py` SHA-256, startup
+version and commit, and cycle result. Compare with the approved package.
+
+- **Verified** requires matching bytes and version, a clean source stamp
+  (`local=False`), and a fresh startup commit prefix identifying that same cut.
+- **Stale** includes an older process still running after a disk upgrade. For
+  example, `fleet-v0.18.78rc17` at `21f0614383ec` predates the GRPH-3032 fix
+  even on a fully updated API.
+- **Unknown** includes a failed probe, changing PID, missing event, local changes
+  or unrecorded source. Hold rollout on any mismatch or unknown result.
+
+With operator approval, pin the [exact package](upgrading.md#roll-back-to-a-pinned-version)
+on the canary with `uv tool install "graphban-fleet==$version"`. Wait for children
+to finish on all affected services first. Let each service start afresh or use
+`gbfleet service restart <name>` in the approved window. If verification or the
+[canary cycle](releasing.md#roll-out-a-new-gbfleet-one-canary-host-first) fails,
+stop expansion. Set `version`, `cut` and `digest` to the recorded previous release,
+restore that pin the same way, repeat the startup and cycle checks, and record
+the rollback. A return to a version missing the fix leaves that rollout pending.
+
 ### Check the machine in: `gbfleet doctor` does not
 
 **`gbfleet doctor` does not check the machine in.** It reports the harness surface to the
