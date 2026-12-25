@@ -340,7 +340,26 @@ def search(db: Session, project_id: str, q: str, kinds: str | None = None,
     `kinds` defaults to PRD baselines and draft PRDs. `preamble`, `reference` and `contract`
     are searched only when named, and every hit carries its `kind`, so a non-governing
     document is never read as the spec. A hit carries the document id and the heading the
-    reader opens at.
+    reader opens at, plus `title` and, for a PRD, `prd_key`.
     """
     named = documents_svc.parse_kinds(kinds) or documents_svc.DEFAULT_SEARCH_KINDS
-    return documents_svc.search_docs(db, project_id, q, top_k=top_k, kinds=named, status=status)
+    out = documents_svc.search_docs(db, project_id, q, top_k=top_k, kinds=named, status=status)
+    # What the page needs to draw a hit beside the list: the PRD's rendered key (the id its
+    # row and its reader route use) and the document's title. `search_docs` carries neither.
+    from app.models import Prd
+
+    prds: dict[str, Prd | None] = {}
+    docs: dict[str, Document | None] = {}
+    for hit in out["results"]:
+        prd_id, doc_id = hit.get("prd_id"), hit.get("document_id")
+        if prd_id:
+            if prd_id not in prds:
+                prds[prd_id] = db.get(Prd, prd_id)
+            if prds[prd_id] is not None:
+                hit["prd_key"], hit["title"] = prds[prd_id].key, prds[prd_id].title
+        elif doc_id:
+            if doc_id not in docs:
+                docs[doc_id] = db.get(Document, doc_id)
+            if docs[doc_id] is not None:
+                hit["title"] = docs[doc_id].title
+    return out

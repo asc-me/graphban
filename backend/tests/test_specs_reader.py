@@ -377,6 +377,11 @@ def test_specs_search_names_each_hit_kind_and_searches_contracts_only_when_named
     teal = search(q="teal accent")["results"]
     assert [(h["kind"], h["status"], h["prd_id"], h["heading"]) for h in teal] == [
         ("prd", "baseline", base.id, "Tokens")]
+    # The page draws a hit beside the list: a PRD hit carries its rendered key and its title,
+    # a document hit its title.
+    assert (teal[0]["prd_key"], teal[0]["title"]) == (base.key, "Visual system")
+    assert named["results"][0]["title"] == "Contract" and "prd_key" not in named["results"][0]
+    assert named["results"][0]["link_id"]
     # `status` filters by the hit's status.
     assert search(q="okapi", status="baseline")["results"] == []
 

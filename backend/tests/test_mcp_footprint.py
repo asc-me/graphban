@@ -296,7 +296,10 @@ CEILING = 20643
 # 20628 -> 20636 (GRPH-2914): `update_prd` gains `withdraw`, a bare boolean, for the PRD a
 # project filed on another through a link. CEILING does not move. Headroom 7.
 # 20636 -> 20635 (GRPH-2964): `related_work` says which rows are full items. Headroom 8.
-MEASURED_TOKENS = 20635  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 20635 -> 20641 (GRPH-3000): `search_docs` takes `kinds` and `status`, two bare strings, paid
+# partly by a shorter description. On the opt-in `prd` tier (TIER_TOKENS["prd"] 3884 -> 3890);
+# CORE_TOKENS and CEILING do not move. Headroom 2.
+MEASURED_TOKENS = 20641  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

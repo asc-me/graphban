@@ -21,6 +21,7 @@ import type { ConflictRecordState } from "./ConflictRecordView";
 import { prdStatusMeta } from "./meta";
 import { HashChip, PROMPT_WORD } from "./SpecReaderView";
 import { PublicationPanel } from "./PublicationPanel";
+import { SpecSearch } from "./SpecSearch";
 import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
 
 /**
@@ -36,6 +37,8 @@ import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
  *
  * GRPH-2999: reference documents and link contracts list under their own headings, each with
  * its count, and open in the Spec reader. A PRD row with reference documents says how many.
+ *
+ * GRPH-3000: the search box under the filter searches the text of specs (`SpecSearch`).
  */
 
 /** The selected row's highlight. Shared by every row so the panel's subject is never in doubt. */
@@ -183,7 +186,7 @@ export function SpecsLibraryView() {
     <div className="flex h-full min-h-0 flex-col" data-testid="specs-library">
       <PlaceHeader
         viewName="Specs"
-        purpose="PRDs, the preamble, design-set documents, reference documents and contracts. The filter narrows this list by id and title."
+        purpose="PRDs, the preamble, design-set documents, reference documents and contracts. The filter narrows this list by id and title; the search box searches their text."
         action={
           <div className="flex items-center gap-3">
             {data && (
@@ -205,6 +208,11 @@ export function SpecsLibraryView() {
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
         />
+        {activeId && (
+          <div className="mt-2.5">
+            <SpecSearch projectId={activeId} />
+          </div>
+        )}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {body}

@@ -141,3 +141,43 @@ def test_mcp_agent_key_round_trip(client, auth, db, pid):
     call("put_document", {"kind": "reference", "title": "I", "body": "y", "item_id": item.id}, 6)
     det = call("get_item_details", {"id": item.id}, 7)["result"]["structuredContent"]
     assert [r["title"] for r in det["reference_documents"]] == ["I"]
+
+
+def test_mcp_search_docs_takes_kinds_and_status(client, auth, db, pid):
+    """GRPH-3000: the tool takes the same `kinds` as `GET /specs/search`, and `status`."""
+    key = client.post("/api/api-keys", json={"name": "kinds-e2e"}, headers=auth).json()["plaintext"]
+
+    def search(**args):
+        res = client.post("/api/mcp", headers={"X-API-Key": key}, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "search_docs", "arguments": {**args, "project_id": pid}}},
+        ).json()["result"]
+        return res
+
+    def kinds_of(**args):
+        return [h["kind"] for h in search(**args)["structuredContent"]["results"]]
+
+    _ref(db, pid, "## Findings\nThe quokka audit.", title="Audit")
+    docs.put_document(db, project_id=pid, kind="preamble", body="## Tone\nThe quokka is calm.",
+                      prd_id=None, created_by="user:owner")
+    prd_svc.create_prd(db, title="Draft", project_id=pid, body="## Plan\nA quokka draft.\n")
+
+    # No `kinds`: the flags decide, as before — a draft, a reference and the preamble are out.
+    assert kinds_of(query="quokka") == []
+    assert kinds_of(query="quokka", kinds="preamble") == ["preamble"]
+    assert kinds_of(query="quokka", kinds="reference") == ["reference"]
+    assert sorted(kinds_of(query="quokka", kinds="prd,draft,preamble,reference")) == [
+        "prd", "preamble", "reference"]
+    # `kinds` wins over a flag it does not name.
+    assert kinds_of(query="quokka", kinds="preamble", include_reference=True) == ["preamble"]
+    both = search(query="quokka", kinds="draft,reference", status="draft")["structuredContent"]
+    assert [(h["kind"], h["status"]) for h in both["results"]] == [("prd", "draft")]
+    assert both["kinds"] == ["draft", "reference"] and both["status"] == ["draft"]
+    bad = search(query="quokka", kinds="everything")
+    assert bad["isError"] is True
+    assert bad["structuredContent"]["error"]["code"] == "validation"
+    # The manifest advertises both arguments: an agent cannot pass what it cannot see.
+    from app.mcp_server import TOOLS
+
+    props = next(t for t in TOOLS if t["name"] == "search_docs")["inputSchema"]["properties"]
+    assert {"kinds", "status"} <= set(props)

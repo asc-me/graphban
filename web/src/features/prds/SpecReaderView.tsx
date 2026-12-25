@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import * as React from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
 import { useProjectCtx } from "@/features/ProjectContext";
@@ -90,6 +90,27 @@ function isNotFound(e: unknown): boolean {
   return (e as { status?: number } | null)?.status === 404;
 }
 
+/** Open the reader at the heading the address names (GRPH-3000): `#<sectionAnchor(heading)>`,
+ *  the id `Markdown` gives a heading. A search hit and a `@prd:` citation both link that way.
+ *  `ready` is false until the body is drawn; the scroll happens once per address. */
+export function useOpenAtHeading(ready: boolean) {
+  const { hash } = useLocation();
+  const done = React.useRef("");
+  React.useEffect(() => {
+    if (!ready || hash.length < 2 || done.current === hash) return;
+    let id = hash.slice(1);
+    try {
+      id = decodeURIComponent(id);
+    } catch {
+      // not an encoded id — use it as written
+    }
+    const el = document.getElementById(id);
+    if (!el) return;
+    done.current = hash;
+    el.scrollIntoView?.({ block: "start" });
+  }, [ready, hash]);
+}
+
 /** A body that is not `stored` is said, never drawn as a blank document. */
 export function BodyView({ state, body, absent }: { state: SpecBodyState; body: string | null; absent: string }) {
   if (state === "pending") {
@@ -149,6 +170,7 @@ export function PreambleReaderView() {
   const [cites, setCites] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [err, setErr] = React.useState("");
+  useOpenAtHeading(!!pre && tab === "preview" && !editing);
 
   if (isLoading) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
   if (error && !isNotFound(error)) {
@@ -284,6 +306,7 @@ export function ReferenceReaderView() {
   const navigate = useNavigate();
   const { data: doc, error, isLoading } = useSpecDocument(activeId, docId);
   const [tab, setTab] = React.useState<DocTab>("preview");
+  useOpenAtHeading(!!doc && tab === "preview");
 
   if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
   if (!doc) {
@@ -366,6 +389,7 @@ export function ContractReaderView() {
   const { activeId } = useProjectCtx();
   const { data: contract, error, isLoading } = useLinkContract(activeId, linkId);
   const [tab, setTab] = React.useState<DocTab>("preview");
+  useOpenAtHeading(!!contract && tab === "preview");
 
   if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
   if (!contract) {
