@@ -3,56 +3,77 @@ import { useEffect, useState } from "react";
 import { modelVendor, UNDECLARED } from "@/lib/modelFamily";
 
 /**
- * Agent Face shapes (PRD-144, Kit components). Shape names the model family — the line of
- * models a vendor ships — so two faces of one family read alike before their colour does.
- * Paths are drawn in a 20×20 box. Nothing here paints a colour: callers fill with a token.
+ * Agent Face shapes (PRD-144, Kit components and Bot theme). Shape names the model family —
+ * the line of models one vendor ships (Claude, GPT, Gemini, …) — so two faces of one family
+ * read alike before their colour does. Nothing here paints a colour: callers fill with a token.
+ *
+ * `SHAPES` is the one registry. Adding a shape is one entry here; Agent Face draws whatever
+ * the registry holds and needs no change. Paths are drawn in a 20×20 box.
  */
-export type FaceShape =
-  | "circle"
-  | "square"
-  | "diamond"
-  | "hexagon"
-  | "triangle"
-  | "pentagon"
-  | "octagon"
-  | "squircle"
-  | "drop"
-  | "shield"
-  | "ring";
-
-export const SHAPE_BY_VENDOR: Record<string, FaceShape> = {
-  Anthropic: "circle",
-  OpenAI: "square",
-  xAI: "diamond",
-  Google: "hexagon",
-  Alibaba: "triangle",
-  DeepSeek: "pentagon",
-  Cursor: "squircle",
-  Meta: "octagon",
-  Mistral: "drop",
-  Graphban: "shield",
-  [UNDECLARED]: "ring",
-};
-
-/** The shape for a `vendor : model` pair. A family with no shape of its own reads as undeclared. */
-export function faceShape(vendor: string, model: string): FaceShape {
-  return SHAPE_BY_VENDOR[modelVendor(vendor, model)] ?? "ring";
+export interface FaceShapeDef {
+  /** The shape's name as a theme list shows it. */
+  label: string;
+  /** SVG path data in a 20×20 viewBox. */
+  path: string;
 }
 
-/** SVG path data for each shape, in a 20×20 viewBox. */
-export const SHAPE_PATH: Record<FaceShape, string> = {
-  circle: "M10 1a9 9 0 1 0 0 18a9 9 0 1 0 0-18z",
-  square: "M2 2h16v16H2z",
-  diamond: "M10 0.5L19.5 10L10 19.5L0.5 10z",
-  hexagon: "M10 1L18 5.5v9L10 19L2 14.5v-9z",
-  triangle: "M10 1.5L19 18H1z",
-  pentagon: "M10 1L19 7.6L15.6 18H4.4L1 7.6z",
-  octagon: "M6.3 1h7.4L19 6.3v7.4L13.7 19H6.3L1 13.7V6.3z",
-  squircle: "M10 1C17 1 19 3 19 10S17 19 10 19S1 17 1 10S3 1 10 1z",
-  drop: "M10 1C10 1 18 9 18 13a8 6 0 0 1-16 0C2 9 10 1 10 1z",
-  shield: "M10 1L18 4v6c0 4.5-3.5 7.8-8 9c-4.5-1.2-8-4.5-8-9V4z",
-  ring: "M10 1a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM10 5a5 5 0 1 1 0 10a5 5 0 1 1 0-10z",
+export const SHAPES = {
+  square: { label: "Square", path: "M2 2h16v16H2z" },
+  circle: { label: "Circle", path: "M10 1a9 9 0 1 0 0 18a9 9 0 1 0 0-18z" },
+  diamond: { label: "Diamond", path: "M10 0.5L19.5 10L10 19.5L0.5 10z" },
+  hex: { label: "Hex", path: "M10 1L18 5.5v9L10 19L2 14.5v-9z" },
+  triangle: { label: "Triangle", path: "M10 1.5L19 18H1z" },
+  pentagon: { label: "Pentagon", path: "M10 1L19 7.6L15.6 18H4.4L1 7.6z" },
+  star: {
+    label: "Star",
+    path: "M10 1L12.4 7.3L19.1 7.6L13.9 11.9L15.6 18.4L10 14.7L4.4 18.4L6.1 11.9L0.9 7.6L7.6 7.3z",
+  },
+} satisfies Record<string, FaceShapeDef>;
+
+export type FaceShape = keyof typeof SHAPES;
+
+/** Every registered shape, in registry order — what a theme's shape list offers. */
+export const FACE_SHAPES = Object.keys(SHAPES) as FaceShape[];
+
+/** What a vendor with no entry of its own draws: "every other vendor a hex". */
+export const OTHER_VENDOR_SHAPE: FaceShape = "hex";
+
+/**
+ * The default shape per vendor, keyed by `modelVendor()`'s names: Claude is a square, GPT and
+ * Cursor a circle, Gemini a diamond, and every other vendor a hex. Each vendor behind
+ * `canonical_vendor()` (`VENDOR_BY_HARNESS`) is its own entry, so a theme can give Grok,
+ * Qwen, DeepSeek or gbagent a shape of its own.
+ */
+export const DEFAULT_SHAPE_BY_VENDOR: Record<string, FaceShape> = {
+  Anthropic: "square",
+  OpenAI: "circle",
+  Cursor: "circle",
+  Google: "diamond",
+  xAI: OTHER_VENDOR_SHAPE,
+  Alibaba: OTHER_VENDOR_SHAPE,
+  DeepSeek: OTHER_VENDOR_SHAPE,
+  Graphban: OTHER_VENDOR_SHAPE,
 };
+
+/**
+ * What an agent that declared neither vendor nor model draws. It is not a registry shape and
+ * no theme offers it: a missing field is not a vendor, so it does not borrow a vendor's hex.
+ */
+export const UNDECLARED_SHAPE = "undeclared";
+export const UNDECLARED_PATH =
+  "M10 1a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM10 5a5 5 0 1 1 0 10a5 5 0 1 1 0-10z";
+
+/** The default shape for a `vendor : model` pair; `undeclared` when the pair names nothing. */
+export function faceShape(vendor: string, model: string): FaceShape | typeof UNDECLARED_SHAPE {
+  const company = modelVendor(vendor, model);
+  if (company === UNDECLARED) return UNDECLARED_SHAPE;
+  return DEFAULT_SHAPE_BY_VENDOR[company] ?? OTHER_VENDOR_SHAPE;
+}
+
+/** Path data for a shape name: a registry entry, else the undeclared mark. */
+export function shapePath(shape: string): string {
+  return (SHAPES as Record<string, FaceShapeDef>)[shape]?.path ?? UNDECLARED_PATH;
+}
 
 export const FACE_MIN = 10;
 export const FACE_MAX = 40;
