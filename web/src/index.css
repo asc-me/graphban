@@ -97,12 +97,43 @@
   --color-st-review: #e0b34a;
   --color-st-done: #5fd07a;
   --color-st-blocked: #ff6b6b;
+  /* Kit states (PRD-144). A state colour always appears with its word: st-needs_you shares
+     its hex with ty-bug on purpose, and the word beside it is what tells them apart. */
+  --color-st-unstick: #6fe0c8;
+  --color-st-escalated: #ff9f6b;
+  --color-st-needs_you: #ff8f8f;
   --color-danger: var(--color-st-blocked);
 
   --color-ty-bug: #ff8f8f;
   --color-ty-feature: #c6f24e;
   --color-ty-enhancement: #7ca2ff;
   --color-ty-feedback: #c9b8ff;
+
+  /* Identity colours name a thing and never change with its state. Faces are the default
+     colour of an agent's model vendor (lib/modelFamily.ts); none may equal an st-* token —
+     the design's GPT face was st-unstick's hex, so OpenAI takes a different default. */
+  --color-face-anthropic: #e8a27c;
+  --color-face-openai: #9ad1ff;
+  --color-face-xai: #d0d6dc;
+  --color-face-google: #8ab4f8;
+  --color-face-alibaba: #b79cff;
+  --color-face-deepseek: #6c8cff;
+  --color-face-cursor: #f2c94c;
+  --color-face-meta: #5fb3f0;
+  --color-face-mistral: #ffb547;
+  --color-face-graphban: #b8e05a;
+  --color-face-undeclared: #6e7780;
+
+  /* Harness row swatches (features/harness/look.ts): assigned per vendor:model pair. */
+  --color-swatch-1: #c6f24e;
+  --color-swatch-2: #a78bfa;
+  --color-swatch-3: #7ca2ff;
+  --color-swatch-4: #e0b34a;
+  --color-swatch-5: #5fd07a;
+  --color-swatch-6: #ff8f8f;
+  --color-swatch-7: #5fd0c8;
+  --color-swatch-8: #f0a35e;
+  --color-tier-warn: #f0b450;
 
   /* Operator plane (PRD-21). A separate, cooler chrome so the cross-tenant console is
      never mistaken for a tenant view — the tenant surfaces are warm/green-black, this
@@ -131,6 +162,9 @@
   --duration-press: 120ms;
   --duration-ui: 180ms;
   --duration-overlay: 240ms;
+  /* Travel (PRD-144): only a ticket changing stage and a hand-off use it. Under
+     prefers-reduced-motion it is 0ms — travel becomes a cut. */
+  --duration-travel: 1100ms;
 
   --animate-fade: alFade var(--duration-ui) var(--ease-out) both;
   --animate-slide-up: alSlideUp var(--duration-overlay) var(--ease-out) both;
@@ -305,6 +339,7 @@ body::before {
    moving, rather than hiding presence from anyone who asked for less motion.
    Spatial transforms go to 0 everywhere; opacity/colour ≤200ms may remain. */
 @media (prefers-reduced-motion: reduce) {
+  :root { --duration-travel: 0ms; }
   .blink { animation: none; }
   .hold-pulse { animation: none; opacity: 0.575; }
 

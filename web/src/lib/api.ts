@@ -1800,10 +1800,11 @@ export const api = {
     request<ReindexStatus>(`/platform/reindex${projectQuery(projectId)}`),
   saveProviders: (projectId: string, body: { active_chat_provider?: string; providers?: Record<string, ProviderConfigUpdate> }) =>
     request<PlatformConfig>(`/platform${projectQuery(projectId)}`, { method: "PATCH", body: JSON.stringify(body) }),
-  githubConnect: (projectId: string, account: string, repo: string) =>
-    request<PlatformConfig>(`/platform/github/connect${projectQuery(projectId)}`, { method: "POST", body: JSON.stringify({ account, repo }) }),
-  githubDisconnect: (projectId: string) =>
-    request<PlatformConfig>(`/platform/github/disconnect${projectQuery(projectId)}`, { method: "POST" }),
+  /** The installations granted onto one project (GRPH-P136). GitHub is connected for a
+   *  project only when a GitHub installation is listed here — never from the old
+   *  `github_connected` / `github_account` strings, which no longer have a form. */
+  projectInstallations: (projectId: string) =>
+    request<{ project_id: string; installations: InstallationView[] }>(`/platform/installations${projectQuery(projectId)}`),
   gdriveConnect: (projectId: string, account: string, folder: string) =>
     request<PlatformConfig>(`/platform/gdrive/connect${projectQuery(projectId)}`, { method: "POST", body: JSON.stringify({ account, folder }) }),
   gdriveDisconnect: (projectId: string) =>
