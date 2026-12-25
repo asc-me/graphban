@@ -128,6 +128,9 @@ TOOL_TIERS: dict[str, str] = {
         "get_rule_toggles",
         # P91 S3: suggesting a rule is rare and never mid-task; a person adopts.
         "propose_rule",
+        # GRPH-2986: where a project's build time goes is a planner's question between
+        # tasks, never on the path of one.
+        "get_flow",
     )},
 }
 
