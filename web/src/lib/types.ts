@@ -3503,8 +3503,10 @@ export interface LiveStageCount {
   agents: number;
 }
 
-/** GET /live/stages — the Dashboard's Stage Strip for one project. */
+/** GET /live/stages — the Dashboard's Stage Strip for one project. Like every Live read it is
+ *  the state as of `served_at`, the time the read was taken; it may trail the rooms by a poll. */
 export interface LiveStages {
+  served_at: string;
   project_id: string;
   stages: LiveStageCount[];
 }

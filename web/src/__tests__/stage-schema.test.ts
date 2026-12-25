@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
-import { LIVE_STAGES, type LiveBoard, type LiveRoom, type LiveRooms } from "@/lib/types";
+import { LIVE_STAGES, type LiveBoard, type LiveRoom, type LiveRooms, type LiveStages } from "@/lib/types";
 
 const backend = resolve(dirname(fileURLToPath(import.meta.url)), "../../../backend");
 
@@ -38,6 +38,12 @@ describe("Live stage schema", () => {
     const room: Record<keyof LiveRoom, true> = { project_id: true, name: true, direction: true, board: true };
     for (const k of Object.keys(room)) expect(svc).toContain(`"${k}": `);
     const read: Record<keyof LiveRooms, true> = { served_at: true, project_id: true, rooms: true };
+    for (const k of Object.keys(read)) expect(svc).toContain(`"${k}": `);
+  });
+
+  it("types the stage strip read with the time it was taken (GRPH-2933)", () => {
+    const svc = readFileSync(resolve(backend, "app/services/live_stage.py"), "utf8");
+    const read: Record<keyof LiveStages, true> = { served_at: true, project_id: true, stages: true };
     for (const k of Object.keys(read)) expect(svc).toContain(`"${k}": `);
   });
 });

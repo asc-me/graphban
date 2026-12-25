@@ -209,3 +209,44 @@ def test_stages_endpoint(client, auth):
     assert r.status_code == 200, r.text
     assert [s["stage"] for s in r.json()["stages"]] == list(stage_svc.STAGES)
     assert client.get("/api/live/stages?project_id=core").status_code in (401, 403)
+
+
+def _taken(read: dict) -> datetime:
+    at = datetime.fromisoformat(read["served_at"])
+    assert at.tzinfo is not None
+    return at
+
+
+def test_stages_endpoint_carries_the_time_it_was_taken(client, auth):
+    """GRPH-2933: every Live read carries the time it was taken — the strip as well."""
+    before = datetime.now(timezone.utc)
+    body = client.get("/api/live/stages?project_id=core", headers=auth).json()
+    after = datetime.now(timezone.utc)
+    assert before <= _taken(body) <= after
+
+
+def test_each_read_is_the_state_as_of_that_read(db, proj, owner_key):
+    """GRPH-2933: a ticket that moved twice between polls shows once, at the stage it is at
+    now — no intermediate stage is replayed — and each read says when it was taken."""
+    agent = fleet.register_agent(db, project_id=proj, api_key=owner_key, label="m",
+                                 capabilities={"vendor": "anthropic", "model": "opus"})
+    it = _item(db, proj, status="in_progress")
+    it.claimed_by = agent.id
+    db.commit()
+
+    def held(read):
+        return [(h["id"], h["stage"], h["blocked"]) for u in read["users"]
+                for a in u["agents"] if a["id"] == agent.id for h in a["holdings"]]
+
+    first = live_svc.board(db, proj)
+    assert held(first) == [(it.key, "build", False)]
+    it.status = "review"            # moved once: Review ...
+    db.commit()
+    it.status = "blocked"           # ... and again: blocked, held for build
+    db.commit()
+    second = live_svc.board(db, proj)
+    assert held(second) == [(it.key, "build", True)]
+    assert _taken(second) >= _taken(first)
+    strip = stage_svc.project_stage_counts(db, proj)
+    assert _taken(strip) >= _taken(second)
+    assert sum(s["agents"] for s in strip["stages"]) == 1
