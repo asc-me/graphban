@@ -3271,13 +3271,11 @@ def _with_versions(db: Session, page: dict, items: list, readable: list[str]) ->
     """Put each item's `version` on a page of `search_items` rows (GRPH-2795).
 
     After paging, on the page's rows alone: a version costs a read of the item's links and
-    attempts, and the rows a caller did not ask for should not pay it. `items` is the full
-    list the page was cut from, in the same order. `readable` is the scope `get_item_details`
-    renders with, so the two answers are comparable."""
-    start = page["offset"]
-    shown = items[start:start + page["limit"]]
-    versions = items_svc.item_versions(db, shown, readable)
-    for row, item in zip(page["results"], shown):
+    attempts, and the rows a caller did not ask for should not pay it. `items` is the page's
+    items, in the same order. `readable` is the scope `get_item_details` renders with, so the
+    two answers are comparable."""
+    versions = items_svc.item_versions(db, items, readable)
+    for row, item in zip(page["results"], items):
         row["version"] = versions[item.id]
     if "fields" in page:
         page["fields"].append("version")
@@ -4334,36 +4332,42 @@ def tool_search_items(call: ToolCall) -> Any:
     rows = items_svc.search_items(
         db, args.get("query", ""), status=args.get("status"), project_id=pid,
         tags=args.get("tags"), limit=10_000, prd_id=stored_prd,
-        line_id=stored_line, scopes_union=scope, statuses=open_statuses,
+        line_id=stored_line, scopes_union=scope, statuses=open_statuses, light=True,
     )
-    if args.get("hold"):
-        # GRPH-2639. One context for the page, no brief. This is the read a
-        # --line cycle uses for stale review holds and line membership.
-        from app.services import prioritization
-
-        block_scope = readable if pid in readable else [*readable, pid]
-        ctx = prioritization.context(db, pid) if rows else None
-        shaped = [_hold_item(db, item, ctx, block_scope) for item in rows] if ctx else []
-        return _with_versions(db, _paginate(shaped, args, fields=HOLD_FIELDS), rows,
-                              block_scope)
-    lean = not _full(args)
-    # GRPH-1182: the full row carries `blocker`, the field this search matches on. Without
-    # it a hit on blocker text read as unblocked, and `gbfleet until` adopted no hold.
-    shape = _lean_item if lean else (lambda i: {**_item_dict(i), "blocker": i.blocker or ""})
-    shaped = [_with_filed_from(shape(i), i) for i in rows]
+    hold, lean = bool(args.get("hold")), not _full(args)
+    fields = HOLD_FIELDS if hold else (LEAN_FIELDS if lean else None)
+    # Named when any row of the result carries it, on this page or not.
+    if not hold and fields and any(i.filed_from_project_id for i in rows):
+        fields = (*fields, "filed_from")
+    # GRPH-2972. The page is cut first, and only its rows are loaded whole and rendered: this
+    # rendered every match, so `limit=1` cost what the whole project does.
+    page = _paginate(rows, args, fields=fields)
+    shown = page["results"]
+    items_svc.load_whole(db, shown)
+    scope_ids = readable if pid in readable else [*readable, pid]
     # One context for the page, not one brief per row. `delegation.brief` is what
     # made a drain's wait pass take ~7.5s times every open item (GRPH-2614).
-    if args.get("cross_project_waits") and rows:
+    ctx = None
+    if shown and (hold or args.get("cross_project_waits")):
         from app.services import prioritization
 
-        ctx = prioritization.context(db, pid)
-        for shaped_row, item in zip(shaped, rows):
-            shaped_row["cross_project_waits"] = prioritization.cross_project_waits(
-                ctx, item)
-    return _with_versions(
-        db, _paginate(shaped, args, fields=_fields_with_filing(
-            LEAN_FIELDS if lean else None, shaped)),
-        rows, readable if pid in readable else [*readable, pid])
+        ctx = prioritization.context(
+            db, pid, open_only=all(i.status != "done" for i in shown))
+    with items_svc.batched_row_lookups(db, shown):
+        if hold:
+            # GRPH-2639. No brief. This is the read a --line cycle uses for stale
+            # review holds and line membership.
+            page["results"] = [_hold_item(db, item, ctx, scope_ids) for item in shown]
+            return _with_versions(db, page, shown, scope_ids)
+        # GRPH-1182: the full row carries `blocker`, the field this search matches on. Without
+        # it a hit on blocker text read as unblocked, and `gbfleet until` adopted no hold.
+        shape = _lean_item if lean else (
+            lambda i: {**_item_dict(i), "blocker": i.blocker or ""})
+        page["results"] = [_with_filed_from(shape(i), i) for i in shown]
+        if args.get("cross_project_waits"):
+            for row, item in zip(page["results"], shown):
+                row["cross_project_waits"] = prioritization.cross_project_waits(ctx, item)
+        return _with_versions(db, page, shown, scope_ids)
 
 
 def tool_add_memory(call: ToolCall) -> Any:
