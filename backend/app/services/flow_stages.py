@@ -17,14 +17,21 @@ stage it is already in writes nothing, so a repeated update is not a second row.
 
 `backfill()` rebuilds rows from the event log for history written before the recorder
 existed. Those rows are marked `derived`, and a second run writes nothing new.
+
+RETENTION (GRPH-2978). A closed row is kept `flow_stage_retention_days` (180) after it ends,
+then `purge_expired()` deletes it and writes the horizon it purged to into the event log. A
+period that starts before the record's horizon (`coverage`) reports not measured: before the
+retention horizon its rows are gone, and before the first event the log holds there was
+nothing to backfill from. Neither is a zero.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import event, inspect, select
+from sqlalchemy import delete, event, func, inspect, select
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.models import Delegation, Enrolment, Event, FlowStage, Item, utcnow
 
 READY = "ready"
@@ -302,6 +309,7 @@ def backfill(db: Session, *, project_id: str | None = None) -> int:
     stmt = select(Item)
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
+    horizon = retention_horizon(db)
     written = 0
     for item in db.scalars(stmt).all():
         rows = rows_for(db, item.id)
@@ -335,6 +343,10 @@ def backfill(db: Session, *, project_id: str | None = None) -> int:
             if stage is None:
                 continue
             end = steps[i + 1][0] if i + 1 < len(steps) else cutoff
+            if horizon is not None and end is not None and end < horizon:
+                # Past retention: the purge would delete it, so writing it would only bring
+                # back a row the record already reports as not measured.
+                continue
             new_rows.append(FlowStage(project_id=item.project_id, item_id=item.id,
                                       stage=stage, started_at=ts, ended_at=end, derived=True))
         if new_rows and new_rows[-1].ended_at is None and cutoff is None:
@@ -348,3 +360,93 @@ def backfill(db: Session, *, project_id: str | None = None) -> int:
         written += len(new_rows)
     db.commit()
     return written
+
+
+# ---- retention ---------------------------------------------------------------------------
+
+#: The audit action the purge writes. Its `meta.horizon` is the instant before which rows
+#: were deleted, so raising the setting later cannot make a purged period read as measured.
+PURGED = "flow_stages_purged"
+
+
+def retention_days() -> int:
+    return int(getattr(settings, "flow_stage_retention_days", 180))
+
+
+def _retention_cutoff(now: datetime | None = None) -> datetime | None:
+    days = retention_days()
+    if days <= 0:
+        return None
+    return (now or utcnow()) - timedelta(days=days)
+
+
+def _purged_horizon(db: Session) -> datetime | None:
+    """The latest horizon a purge recorded, or None if no row was ever purged."""
+    best = None
+    for meta in db.scalars(select(Event.meta).where(Event.action == PURGED)).all():
+        raw = meta.get("horizon") if isinstance(meta, dict) else None
+        if not raw:
+            continue
+        try:
+            at = _aware(datetime.fromisoformat(raw))
+        except (TypeError, ValueError):
+            continue
+        if best is None or at > best:
+            best = at
+    return best
+
+
+def retention_horizon(db: Session, *, now: datetime | None = None) -> datetime | None:
+    """Before this instant the record no longer holds every row: the later of the current
+    setting's cutoff and the latest horizon a purge actually deleted to. None: nothing lost."""
+    marks = [m for m in (_retention_cutoff(now), _purged_horizon(db)) if m is not None]
+    return max(marks) if marks else None
+
+
+def purge_expired(db: Session, *, now: datetime | None = None) -> int:
+    """Delete closed stage rows that ended before the retention cutoff. Returns rows deleted.
+
+    An open row is never deleted: the item is still in that stage. When anything is deleted
+    the horizon is written to the event log, so `coverage` keeps reporting the period as not
+    measured even if the setting is raised afterwards. Commits.
+    """
+    cutoff = _retention_cutoff(now)
+    if cutoff is None:
+        return 0
+    res = db.execute(delete(FlowStage).where(FlowStage.ended_at.is_not(None),
+                                             FlowStage.ended_at < cutoff))
+    deleted = int(res.rowcount or 0)
+    if deleted:
+        db.add(Event(actor_type="system", actor_label="flow_stages", surface="system",
+                     action=PURGED, target_type="flow_stages",
+                     meta={"horizon": cutoff.isoformat(), "deleted": deleted,
+                           "retention_days": retention_days()}))
+    db.commit()
+    return deleted
+
+
+def coverage(db: Session, project_id: str, start: datetime, end: datetime | None = None, *,
+             now: datetime | None = None) -> dict:
+    """Whether the stage record measures the period `[start, end)` for a project.
+
+    `measured_from` is the later of the retention horizon and the start of what the record
+    could ever know: the first event the log holds for the project or its first stage row,
+    whichever is earlier. A period starting before it is not measured, and `reason` says why
+    (`retention`: its rows were deleted; `log`: the log no longer covers it). A reader shows
+    such a period as not measured, never as zero hours.
+    """
+    first_event = db.scalar(select(func.min(Event.ts)).where(Event.project_id == project_id))
+    first_row = db.scalar(select(func.min(FlowStage.started_at))
+                          .where(FlowStage.project_id == project_id))
+    known = [t for t in (_aware(first_event), _aware(first_row)) if t is not None]
+    log_from = min(known) if known else None
+    horizon = retention_horizon(db, now=now)
+    start = _aware(start)
+    measured_from, reason = log_from, "log"
+    if horizon is not None and log_from is not None and horizon > log_from:
+        measured_from, reason = horizon, "retention"
+    measured = log_from is not None and start >= measured_from
+    return {"measured": measured,
+            "measured_from": measured_from.isoformat() if measured_from else None,
+            "reason": None if measured else reason,
+            "start": start.isoformat(), "end": _aware(end).isoformat() if end else None}

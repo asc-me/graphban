@@ -471,3 +471,86 @@ def test_backfill_stops_where_the_live_record_starts(client, key, db):
     assert [r.stage for r in derived] == [fs.STARTING]
     assert _aware(derived[0].ended_at) == live_start
     assert [r.stage for r in rows if not r.derived] == [fs.READY]
+
+
+# ---- retention (GRPH-2978) ---------------------------------------------------------------
+
+def _closed_row(db, item, stage, start, end, derived=False):
+    db.add(FlowStage(project_id=item.project_id, item_id=item.id, stage=stage,
+                     started_at=start, ended_at=end, derived=derived))
+
+
+def test_retention_is_180_days_by_default():
+    from app.config import Settings
+
+    assert Settings.model_fields["flow_stage_retention_days"].default == 180
+
+
+def test_rows_past_retention_are_deleted_and_their_period_is_not_measured(
+        client, key, db, monkeypatch):
+    monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 180)
+    now = datetime(2026, 12, 25, 12, tzinfo=timezone.utc)
+    it = db.get(Item, _item(client, key, "old work"))
+    old = now - timedelta(days=200)
+    recent = now - timedelta(days=10)
+    _closed_row(db, it, fs.BUILDING, old, old + timedelta(hours=2))
+    _closed_row(db, it, fs.REVIEWING, recent, recent + timedelta(hours=1))
+    # Started before the cutoff but ended after it: still covers measured time, kept.
+    _closed_row(db, it, fs.BLOCKED, now - timedelta(days=181), now - timedelta(days=179))
+    db.commit()
+    assert fs.coverage(db, it.project_id, old, old + timedelta(days=1), now=now)["measured"] \
+        is False  # past the setting's cutoff, even before the purge runs
+
+    assert fs.purge_expired(db, now=now) == 1
+    kept = [(r.stage, _aware(r.started_at)) for r in _rows(db, it.id)]
+    assert (fs.BUILDING, old) not in kept
+    assert (fs.REVIEWING, recent) in kept
+    # An open row is never purged, however old it is.
+    assert any(r.ended_at is None for r in _rows(db, it.id))
+
+    gone = fs.coverage(db, it.project_id, old, old + timedelta(days=1), now=now)
+    assert gone["measured"] is False and gone["reason"] == "retention"
+    here = fs.coverage(db, it.project_id, recent, recent + timedelta(days=1), now=now)
+    assert here["measured"] is True and here["reason"] is None
+
+    # Raising the setting afterwards does not bring the purged period back as measured.
+    monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 365)
+    assert fs.coverage(db, it.project_id, old, now=now)["measured"] is False
+    assert db.scalars(select(Event).where(Event.action == fs.PURGED)).first() is not None
+
+
+def test_retention_zero_keeps_everything(client, key, db, monkeypatch):
+    monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 0)
+    it = db.get(Item, _item(client, key, "kept"))
+    long_ago = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    _closed_row(db, it, fs.BUILDING, long_ago, long_ago + timedelta(hours=1))
+    db.commit()
+    assert fs.purge_expired(db) == 0
+    assert any(_aware(r.started_at) == long_ago for r in _rows(db, it.id))
+
+
+def test_a_period_the_log_does_not_cover_is_not_measured(client, key, db, monkeypatch):
+    monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 0)
+    it = db.get(Item, _item(client, key, "fresh"))
+    first = min(_aware(t) for t in db.scalars(
+        select(Event.ts).where(Event.project_id == it.project_id)).all())
+    before = fs.coverage(db, it.project_id, first - timedelta(days=3))
+    assert before["measured"] is False and before["reason"] == "log"
+    assert fs.coverage(db, it.project_id, first)["measured"] is True
+
+
+def test_backfill_does_not_restore_rows_past_retention(client, key, db, monkeypatch):
+    monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 180)
+    it = db.get(Item, _item(client, key, "ancient"))
+    db.query(FlowStage).filter(FlowStage.item_id == it.id).delete()
+    it.status = "done"
+    db.commit()
+    db.query(FlowStage).filter(FlowStage.item_id == it.id).delete()
+    db.commit()
+    t0 = datetime.now(timezone.utc) - timedelta(days=400)
+    _event(db, it, "claim_next", t0)
+    _event(db, it, "update_item", t0 + timedelta(hours=1), status="review")
+    _event(db, it, "sign_off", t0 + timedelta(hours=2))
+    db.commit()
+    assert fs.backfill(db, project_id=it.project_id) == 0
+    assert _rows(db, it.id) == []
