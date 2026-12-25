@@ -950,6 +950,25 @@ _CONNECTION_MARKERS = (
 REMOTE_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 10.0)
 
 
+#: GRPH-3037. Sleeps between asking the remote again after it answered "denied to deploy
+#: key". GitHub refuses a deploy key that may write now and then (four times in ~72,000
+#: lines of one drain log, the next six dry runs over the same key all passing), so one
+#: such answer is not proof the key is read-only. Bounded: a key that really is read-only
+#: is refused on every attempt and still stops the drain (GRPH-2640) after
+#: `len(DEPLOY_KEY_RETRY_DELAYS) + 1` asks. The push preflight and the slot claim share it.
+#: A test sets it to zeros.
+DEPLOY_KEY_RETRY_DELAYS: tuple[float, ...] = (3.0, 10.0)
+
+
+def deploy_key_refused(text: str) -> bool:
+    """True when the remote refused a push as a deploy key without write access.
+
+    GitHub's words: "Permission to <repo> denied to deploy key". Worth asking again within
+    `DEPLOY_KEY_RETRY_DELAYS`: the same answer has been seen for a key that may write.
+    """
+    return "denied to deploy key" in (text or "").lower()
+
+
 def connection_failed(text: str) -> bool:
     """True when `text` is ssh failing to reach the remote, never the remote refusing.
 
@@ -972,8 +991,10 @@ def _pause(seconds: float) -> None:
 def _note_retry(branch: str, attempt: int, why: str) -> None:
     from . import observe
 
+    said = ("remote refused the deploy key" if deploy_key_refused(why)
+            else "remote did not answer")
     observe.emit("git_remote_retry", branch=branch, attempt=attempt,
-                 detail=f"{branch}: remote did not answer ({why[:160]}); asking again")
+                 detail=f"{branch}: {said} ({why[:160]}); asking again")
 
 
 def _claim_remote_ref(repo: Path | str, remote: str, ref: str, claim: str,
@@ -988,14 +1009,29 @@ def _claim_remote_ref(repo: Path | str, remote: str, ref: str, claim: str,
     refused by this clone's own claim and read as another clone's: the name skipped, and
     the slot held until `SLOT_CLAIM_TTL` with nobody to drop it. A refusal (`[rejected]`,
     permission denied) is returned on the first answer.
+
+    "denied to deploy key" is the one refusal asked again, within `DEPLOY_KEY_RETRY_DELAYS`
+    (GRPH-3037): GitHub has answered it for a key that may write, and the next push over
+    the same key went through. Its own budget, apart from the connection retries.
     """
-    for attempt, delay in enumerate((*REMOTE_RETRY_DELAYS, None), start=1):
+    connection = iter(REMOTE_RETRY_DELAYS)
+    deploy_key = iter(DEPLOY_KEY_RETRY_DELAYS)
+    attempt = 0
+    while True:
+        attempt += 1
         ok, err = _create_remote_ref(repo, remote, ref, claim)
-        if ok or delay is None or not connection_failed(err):
+        if ok:
+            return ok, err
+        if connection_failed(err):
+            delay = next(connection, None)
+        elif deploy_key_refused(err):
+            delay = next(deploy_key, None)
+        else:
+            return ok, err
+        if delay is None:
             return ok, err
         _note_retry(branch, attempt, err)
         _pause(delay)
-    return ok, err  # pragma: no cover — the loop always returns
 
 
 def _read_remote_name(repo: Path | str, branch: str) -> RemoteName:

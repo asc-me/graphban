@@ -35,7 +35,8 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import __version__, headroom, hostos, server_compat, source_commit
@@ -400,6 +401,9 @@ class PushProbe:
     cause: str
     detail: str
     remedy: str = ""
+    #: How many times the remote was asked (GRPH-3037). More than one only when it answered
+    #: "denied to deploy key" and was asked again.
+    attempts: int = 1
 
     @property
     def ok(self) -> bool:
@@ -410,7 +414,8 @@ class PushProbe:
 PROBE_REF = "refs/heads/gbfleet/push-probe"
 
 
-def probe_push(root: Path, remote: str) -> PushProbe:
+def probe_push(root: Path, remote: str, *,
+               sleep: Callable[[float], None] | None = None) -> PushProbe:
     """GRPH-2640. Can this clone create a NEW branch on `remote`?
 
     A dry-run push of HEAD to a ref that does not exist, which is what every new-branch
@@ -418,7 +423,29 @@ def probe_push(root: Path, remote: str) -> PushProbe:
     has no upstream answers "no upstream" without asking the remote anything, and an
     up-to-date branch answers "Everything up-to-date". GitHub refuses a read-only deploy
     key at the receive-pack handshake, so a dry run is enough to hear it.
+
+    GRPH-3037. "denied to deploy key" is asked again, up to
+    `worktree.DEPLOY_KEY_RETRY_DELAYS`, before it is reported: GitHub has given that answer
+    for a key that may write, and six dry runs right after it passed. A key that really is
+    read-only is refused every time and still reported, with `attempts` saying how often
+    the remote was asked. Every other answer is reported on the first ask.
     """
+    from . import worktree as wt_mod
+    pause = sleep if sleep is not None else wt_mod._pause
+    attempts = 0
+    delays = iter(wt_mod.DEPLOY_KEY_RETRY_DELAYS)
+    while True:
+        attempts += 1
+        probe, text = _probe_push_once(root, remote)
+        delay = next(delays, None) if probe.cause == PUSH_READ_ONLY \
+            and wt_mod.deploy_key_refused(text) else None
+        if delay is None:
+            return replace(probe, attempts=attempts)
+        pause(delay)
+
+
+def _probe_push_once(root: Path, remote: str) -> tuple[PushProbe, str]:
+    """One dry-run push of HEAD to `PROBE_REF`: the probe and git's text (never echoed)."""
     # GRPH-2632. The drain's push probe uses the same App token as the pushes that
     # follow it: a host with no personal SSH key still builds when the App covers
     # the repository. `git_env` is None when there is nothing to overlay.
@@ -432,8 +459,9 @@ def probe_push(root: Path, remote: str) -> PushProbe:
     except (OSError, subprocess.TimeoutExpired) as exc:
         return PushProbe(PUSH_OTHER,
                          f"git push --dry-run could not run ({type(exc).__name__})",
-                         "run `gbfleet doctor` in the clone")
-    return explain_push(proc.returncode, proc.stdout + proc.stderr)
+                         "run `gbfleet doctor` in the clone"), ""
+    text = proc.stdout + proc.stderr
+    return explain_push(proc.returncode, text), text
 
 
 def explain_push(returncode: int, text: str) -> PushProbe:
