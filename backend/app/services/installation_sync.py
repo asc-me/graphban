@@ -730,6 +730,35 @@ def unpublish_installation(db: Session, *, installation_id: str,
     return UnpublishResult(status="refused", reason=_detail(resp))
 
 
+def release_on_unlink(db: Session) -> dict:
+    """Unlinking the deployment: the org's record stays where it is, and this box lets go of
+    what the org gave it. Every cached token of a row the org holds is dropped: the org minted
+    it. A row the org holds goes, unless `local_copy` is set: then the copy a person kept is
+    the only key here, so the row becomes box-held (its org-minted tokens still go, and the
+    next call mints with the kept key). A row this box holds stays as it is, with the tokens
+    this box minted for it. Nothing is sent to the console. Does not commit; the caller's
+    request does."""
+    from app.services.registration import deployment_id
+    here = deployment_id(db)  # read once, before anything is pending: it may flush
+    dropped = kept = tokens = 0
+    for inst in list(db.scalars(select(Installation).where(Installation.holder == "org"))):
+        for t in list(db.scalars(select(InstallationToken).where(
+                InstallationToken.installation_id == inst.id))):
+            db.delete(t)
+            tokens += 1
+        db.flush()
+        if inst.local_copy:
+            inst.holder, inst.holder_deployment_id = "box", here
+            inst.local_copy = False
+            inst.token_stop, inst.token_stopped_at = None, None
+            kept += 1
+        else:
+            db.delete(inst)
+            dropped += 1
+    db.flush()
+    return {"tokens_dropped": tokens, "rows_dropped": dropped, "keys_kept": kept}
+
+
 # ---- the on-demand token cache (GRPH-2870) ---------------------------------------------------
 
 def _expiry(raw: str | None) -> datetime | None:
