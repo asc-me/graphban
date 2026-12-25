@@ -69,6 +69,8 @@ function show() {
           <Where />
           <Routes>
             <Route path="/prds/:id" element={<div>prd reader</div>} />
+            <Route path="/prds/documents/:docId" element={<div>reference reader</div>} />
+            <Route path="/prds/contracts/:linkId" element={<div>contract reader</div>} />
             <Route path="/prds" element={<SpecsLibraryView />} />
           </Routes>
         </ProjectProvider>
@@ -143,5 +145,57 @@ describe("Specs PRD list (GRPH-2156)", () => {
     expect(within(changed).getByTestId("hash-baseline")).toBeInTheDocument();
     expect(within(changed).getByTestId("hash-live")).toBeInTheDocument();
     expect(within(changed).getByTestId("hash-changed")).toHaveTextContent("changed");
+  });
+});
+
+describe("Specs lists reference documents and contracts (GRPH-2999)", () => {
+  function withOthers(): SpecLibrary {
+    return {
+      ...library(),
+      documents_other: [
+        { kind: "reference", id: "doc-r1", title: "Runbook", version: 2, content_hash: H("e"), prd_id: "GRPH-P9" },
+        { kind: "reference", id: "doc-r2", title: "Glossary", version: 1, content_hash: H("f"), prd_id: "GRPH-P9" },
+        { kind: "reference", id: "doc-r3", title: "Loose notes", version: 1, content_hash: H("1"), prd_id: null },
+        {
+          kind: "contract", id: "doc-c1", title: "Contract", version: 1, content_hash: H("2"),
+          link_id: "lnk-1", from_project_id: "partner", to_project_id: "core", owner: true,
+        },
+      ],
+    };
+  }
+
+  it("lists each kind under its own heading with its count", async () => {
+    mocks.specLibrary.mockResolvedValue(withOthers());
+    show();
+    const refs = await screen.findByRole("region", { name: /Reference documents/ });
+    expect(within(refs).getByTestId("specs-group-reference-documents-count")).toHaveTextContent("3");
+    expect(within(refs).getByText("Runbook")).toBeInTheDocument();
+    expect(within(refs).getByText("Loose notes")).toBeInTheDocument();
+    expect(within(refs).queryByText("Contract")).toBeNull();
+
+    const cons = screen.getByRole("region", { name: /Contracts/ });
+    expect(within(cons).getByTestId("specs-group-contracts-count")).toHaveTextContent("1");
+    expect(within(cons).getByTestId("spec-row-contract-lnk-1")).toHaveTextContent("owned here");
+  });
+
+  it("says on a PRD row how many reference documents it has, and nothing on a row with none", async () => {
+    mocks.specLibrary.mockResolvedValue(withOthers());
+    show();
+    expect(await screen.findByTestId("row-refs-GRPH-P9")).toHaveTextContent("2 references");
+    expect(screen.queryByTestId("row-refs-GRPH-P110")).toBeNull();
+  });
+
+  it("opens a reference document and a contract in the reader", async () => {
+    mocks.specLibrary.mockResolvedValue(withOthers());
+    show();
+    await userEvent.setup().click(await screen.findByTestId("spec-row-reference-doc-r1"));
+    expect(screen.getByTestId("where")).toHaveTextContent("/prds/documents/doc-r1");
+  });
+
+  it("shows no heading for a kind the project has none of", async () => {
+    show();
+    await screen.findByTestId("spec-row-prd-GRPH-P9");
+    expect(screen.queryByRole("region", { name: /Reference documents/ })).toBeNull();
+    expect(screen.queryByRole("region", { name: /Contracts/ })).toBeNull();
   });
 });

@@ -305,7 +305,7 @@ def test_library_lists_reference_documents_and_live_link_contracts(client, auth,
     rows = r.json()["documents_other"]
     refs = [x for x in rows if x["kind"] == "reference"]
     assert refs == [{"kind": "reference", "id": newer["id"], "title": "Runbook", "version": 2,
-                     "content_hash": content_hash("second text")}]
+                     "content_hash": content_hash("second text"), "prd_id": None}]
     cons = [x for x in rows if x["kind"] == "contract"]
     assert cons == [{"kind": "contract", "id": contract["id"], "title": "Contract", "version": 1,
                      "content_hash": content_hash("We answer within a day."),
@@ -318,6 +318,23 @@ def test_library_lists_reference_documents_and_live_link_contracts(client, auth,
     links_svc.remove(db, from_project_id="prj_partner", to_project_id=pid, key_id=KEY)
     after = client.get("/api/specs/library", params={"project_id": pid}, headers=auth).json()
     assert [x["kind"] for x in after["documents_other"]] == ["reference"]
+
+
+def test_library_reference_row_names_its_prd_by_rendered_key(client, auth, db, pid):
+    """GRPH-2999: a reference filed against a PRD carries that PRD's key, as its PRD row shows it.
+
+    Retagged so the rendered key is not the frozen id: the row must carry the key."""
+    from app.services import documents as doc_svc
+    from app.services import projects as project_svc
+
+    prd = _prd(db, pid, title="Has notes")
+    doc_svc.put_reference(db, project_id=pid, title="Notes", body="n", prd_id=prd.id)
+    project_svc.retag_project(db, pid, "ZQ")
+    db.expire_all()
+    out = client.get("/api/specs/library", params={"project_id": pid}, headers=auth).json()
+    key = next(p["id"] for p in out["prds"] if p["title"] == "Has notes")
+    refs = [x for x in out["documents_other"] if x["kind"] == "reference"]
+    assert key != prd.id and [(x["title"], x["prd_id"]) for x in refs] == [("Notes", key)]
 
 
 def specs_library(db, project_id):
