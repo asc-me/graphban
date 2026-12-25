@@ -5814,6 +5814,31 @@ class OriginAppKey(Base):
                                                  onupdate=utcnow)
 
 
+class InstallationToken(Base):
+    """The box's cached short-lived token for one installation and repository (GRPH-2870).
+
+    On demand, never on a timer: a forge call mints when this row is missing or `expires_at`
+    has passed, and every other call reuses it. A caller that already holds a token keeps it;
+    nothing here rotates a token out from under a call in progress. `token` is encrypted with
+    `app.security.secrets`. `repo` is `host/owner/name`.
+    """
+
+    __tablename__ = "installation_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.id", ondelete="CASCADE"), index=True)
+    repo: Mapped[str] = mapped_column(String)
+    token: Mapped[str] = mapped_column(Text)
+    forge: Mapped[str | None] = mapped_column(String, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    minted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("installation_id", "repo", name="uq_installation_token"),
+    )
+
+
 class PrdLinkRead(Base):
     """What a PRD has read on one link (GRPH-P104 S3). Delivery is to the PRD, not a session:
     the first agent working the PRD to be handed a request or message advances the PRD's cursor,

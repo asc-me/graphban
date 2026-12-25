@@ -389,6 +389,23 @@ def test_rooms_do_not_follow_a_link_of_a_link(client, auth, db):
     assert "lrC" not in str(body)
 
 
+def test_rooms_do_not_follow_a_link_of_a_link_in_any_direction(client, auth, db):
+    """B←A with C→B and B→C, and D→C: whichever way the second hop points, the read for A
+    never reaches C (readable by the caller) or D, and the read for B does reach C."""
+    from app.services import live as live_svc
+
+    _rooms_fixture(db, member_of=("lrB", "lrC", "lrD"))
+    _link(db, "lrB", "core")
+    _link(db, "lrC", "lrB")
+    _link(db, "lrB", "lrC")
+    _link(db, "lrD", "lrC")
+    body = _room_ids(client, auth)
+    assert [r["project_id"] for r in body["rooms"]] == ["core", "lrB"]
+    assert "lrC" not in str(body) and "lrD" not in str(body)
+    assert live_svc.linked_set(db, "core") == {"core": "self", "lrB": "in"}
+    assert live_svc.linked_set(db, "lrB") == {"lrB": "self", "core": "out", "lrC": "both"}
+
+
 def test_rooms_drop_a_linked_project_the_caller_cannot_read(client, auth, db):
     """Linked both ways, but the caller is no member of D: D has no room and is not named."""
     _rooms_fixture(db)
