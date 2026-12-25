@@ -189,3 +189,135 @@ def test_copy_refuses_the_same_adapter_and_an_unconfigured_s3(capsys):
 
     with pytest.raises(ValueError, match="S3_ENDPOINT and S3_BUCKET"):
         spec_store.blob_store_for("s3", _Unset())
+
+
+# --- GRPH-3020: the conformance suite -----------------------------------------------------------
+#
+# The port's behavior, stated once. Every adapter runs the same tests: the local folder, the
+# in-memory adapter that ships with the suite, and the S3 adapter against an S3-compatible fake
+# (`FakeS3`, httpx MockTransport — no network, so CI runs it on every push). An adapter is
+# `(store, spoil, body_reads)`: `spoil(path)` makes a held object unreadable the way that store
+# would fail, and `body_reads()` counts object-body reads where the adapter can be observed.
+
+import httpx  # noqa: E402
+
+from tests.test_spec_store_s3 import FakeS3  # noqa: E402
+
+
+class _SpoilableS3(FakeS3):
+    """FakeS3 that refuses GET on named keys with 403 — held, not readable."""
+
+    def __init__(self):
+        super().__init__()
+        self.fail_keys: set[str] = set()
+
+    def __call__(self, request):
+        key = request.url.path.split("/", 2)[2] if request.url.path.count("/") > 1 else ""
+        if request.method == "GET" and key in self.fail_keys:
+            self.requests.append((request.method, key))
+            return httpx.Response(403, text="<Error><Code>AccessDenied</Code></Error>")
+        return super().__call__(request)
+
+
+def _local(tmp_path):
+    store = LocalFolderStore(tmp_path / "root")
+
+    def spoil(path):
+        f = tmp_path / "root" / path
+        f.unlink()
+        f.mkdir()  # there, but not readable as an object
+
+    return store, spoil, None
+
+
+def _memory(tmp_path):
+    store = spec_store.MemoryStore()
+    return store, store.unreadable.add, None
+
+
+def _s3(tmp_path):
+    fake = _SpoilableS3()
+    store = spec_store.S3Store(endpoint="http://s3.test", bucket="specs", prefix="box1",
+                               access_key="AK", secret_key="SK",
+                               transport=httpx.MockTransport(fake))
+
+    def body_reads():
+        return sum(1 for m, k in fake.requests if m == "GET" and k)
+
+    return store, lambda path: fake.fail_keys.add(f"box1/{path}"), body_reads
+
+
+@pytest.fixture(params=[_local, _memory, _s3], ids=["local", "memory", "s3"])
+def adapter(request, tmp_path):
+    return request.param(tmp_path)
+
+
+def test_conformance_list_names_path_hash_size_and_carries_no_body(adapter):
+    store, _spoil, body_reads = adapter
+    assert store.list() == []
+    store.put("PRDs/a.md", b"alpha")
+    store.put("PRDs/sub/b.md", b"bravo!")
+    store.put("other/c.md", b"c")
+    before = body_reads() if body_reads else None
+    got = store.list("PRDs/")
+    assert got == [
+        {"path": "PRDs/a.md", "hash": content_hash(b"alpha"), "size": 5},
+        {"path": "PRDs/sub/b.md", "hash": content_hash(b"bravo!"), "size": 6},
+    ]
+    assert {o["path"] for o in store.list()} == {"PRDs/a.md", "PRDs/sub/b.md", "other/c.md"}
+    assert store.list("missing/") == []
+    if body_reads:
+        assert body_reads() == before  # the hash came from metadata; no object was fetched
+
+
+def test_conformance_get_tells_absent_from_unreadable(adapter):
+    store, spoil, _ = adapter
+    store.put("held.md", b"held")
+    store.put("ok.md", b"fine")
+    assert store.get("absent.md") is None
+    assert store.exists("ok.md") and not store.exists("absent.md")
+    spoil("held.md")
+    with pytest.raises(Unreadable):
+        store.get("held.md")
+    assert store.get("absent.md") is None  # absent is still absent, never an error
+    assert store.get("ok.md") == b"fine"  # one unreadable object does not spoil the rest
+
+
+def test_conformance_put_with_a_wrong_if_hash_is_refused(adapter):
+    store, _spoil, _ = adapter
+    h1 = store.put("x.md", b"one")
+    assert h1 == content_hash(b"one") and store.get("x.md") == b"one"
+    with pytest.raises(HashMismatch) as ei:
+        store.put("x.md", b"two", if_hash=content_hash(b"stale"))
+    assert ei.value.actual == h1 and store.get("x.md") == b"one"
+    assert store.put("x.md", b"two", if_hash=h1) == content_hash(b"two")
+    assert store.get("x.md") == b"two"
+    with pytest.raises(HashMismatch) as absent:
+        store.put("new.md", b"n", if_hash=h1)  # an absent object has no hash to match
+    assert absent.value.actual is None and store.get("new.md") is None
+
+
+def test_conformance_delete_removes_and_an_absent_delete_is_not_an_error(adapter):
+    store, _spoil, _ = adapter
+    store.put("d.md", b"d")
+    store.put("keep.md", b"k")
+    store.delete("d.md")
+    assert store.get("d.md") is None
+    assert [o["path"] for o in store.list()] == ["keep.md"]
+    store.delete("d.md")
+    store.delete("never.md")
+
+
+@pytest.mark.parametrize("bad", ["", "/abs", "../up", "a/../b", "a//b", "./a", "a\\b"])
+def test_conformance_a_path_that_could_leave_the_root_is_refused(adapter, bad):
+    store, _spoil, _ = adapter
+    for call in (lambda: store.get(bad), lambda: store.put(bad, b"x"), lambda: store.delete(bad)):
+        with pytest.raises(ValueError):
+            call()
+    assert store.list() == []
+
+
+def test_conformance_the_same_bytes_are_the_same_hash_in_every_adapter(tmp_path):
+    hashes = {make(tmp_path / make.__name__)[0].put("same.md", b"same bytes")
+              for make in (_local, _memory, _s3)}
+    assert hashes == {content_hash(b"same bytes")}

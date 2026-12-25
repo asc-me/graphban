@@ -39,6 +39,7 @@ import { lastProjectTag, projectPath, tagFromPath } from "@/lib/routes";
 /** Markdown renderer for PRD bodies, spec documents and item descriptions.
  *  Supports: # ## ### headings, - lists, 1. ordered lists, ``` code fences,
  *  ```mermaid diagrams, ```sketch scenes, `inline code`, **bold**, *italic*, --- rules,
+ *  `[text](https://…)` links (opened in a new tab; any scheme but http/https is plain text),
  *  and paragraphs. HTML comments (`<!-- framing -->`) outside code fences are dropped,
  *  as a markdown renderer would.
  *  A ```sketch fence is a freeform scene — shapes and arrows — drawn as SVG this module
@@ -639,18 +640,35 @@ function CitationText({
   );
 }
 
-type InlineSegment = { kind: "text" | "strong" | "em" | "code"; text: string };
+type InlineSegment =
+  | { kind: "text" | "strong" | "em" | "code"; text: string }
+  | { kind: "link"; text: string; href: string | null };
 
-/** Split prose into plain, bold, italic and code-span runs. A code span is never read for tokens. */
+/** A `[text](address)` link. The address may hold one level of balanced parentheses. */
+const LINK = /^\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)$/;
+
+/** The address when it is `http` or `https`; any other scheme (or none) is not a link. */
+export function safeLinkHref(address: string): string | null {
+  try {
+    const url = new URL(address);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Split prose into plain, bold, italic, code-span and link runs. A code span or a link is never read for tokens. */
 function inlineSegments(text: string): InlineSegment[] {
   const out: InlineSegment[] = [];
-  const re = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
+  const re = /(`[^`]+`|\[[^\]\n]+\]\((?:[^()\s]|\([^()\s]*\))+\)|\*\*[^*]+\*\*|\*[^*]+\*)/g;
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) {
     if (m.index > last) out.push({ kind: "text", text: text.slice(last, m.index) });
     const tok = m[0];
-    if (tok.startsWith("**")) out.push({ kind: "strong", text: tok.slice(2, -2) });
+    const link = LINK.exec(tok);
+    if (link) out.push({ kind: "link", text: link[1], href: safeLinkHref(link[2]) });
+    else if (tok.startsWith("**")) out.push({ kind: "strong", text: tok.slice(2, -2) });
     else if (tok.startsWith("`")) out.push({ kind: "code", text: tok.slice(1, -1) });
     else out.push({ kind: "em", text: tok.slice(1, -1) });
     last = m.index + tok.length;
@@ -662,7 +680,7 @@ function inlineSegments(text: string): InlineSegment[] {
 /** Citation tokens in a run of prose, as written. Code spans are skipped. Same reader as its links. */
 export function proseCitationTokens(text: string): string[] {
   return inlineSegments(text)
-    .filter((segment) => segment.kind !== "code")
+    .filter((segment) => segment.kind !== "code" && segment.kind !== "link")
     .flatMap((segment) => citationsIn(segment.text, "prose").map((token) => token.raw));
 }
 
@@ -739,6 +757,21 @@ function inline(text: string, keyBase: string): React.ReactNode[] {
         <code key={key} className="rounded bg-surface-4 px-1 py-0.5 font-mono text-[12px] text-accent">
           {segment.text}
         </code>,
+      ];
+    }
+    if (segment.kind === "link") {
+      if (segment.href === null) return [segment.text];
+      return [
+        <a
+          key={key}
+          href={segment.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          data-link="external"
+          className="text-accent underline"
+        >
+          {segment.text}
+        </a>,
       ];
     }
     if (segment.kind === "strong") return [<strong key={key}>{proseRuns(segment.text, key)}</strong>];

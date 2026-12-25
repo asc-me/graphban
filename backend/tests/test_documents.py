@@ -573,3 +573,37 @@ def test_documents_cite_a_prd_whose_stored_id_is_shared(db, pid):
     ref = docs.put_document(db, project_id=pid, kind="reference", title="Review", body="notes",
                             prd_id="PRD-9002", created_by=KEY)
     assert ref["prd_id"] == "PRD-9002"
+
+
+def test_prose_and_two_diagrams_resolve_in_one_request(client, auth, db, pid, monkeypatch):
+    """GRPH-3005 — one POST carries a document's prose and both diagrams' citations."""
+    from app.models import CodeNode
+    from app.services import items as items_svc
+
+    item = items_svc.create_item(db, title="cited", project_id=pid)
+    prd = prd_svc.create_prd(db, title="Cited", project_id=pid, body="## Storage port\n\nx\n")
+    ref = docs.put_reference(db, project_id=pid, title="Notes", body="n", created_by=KEY)
+    db.add(CodeNode(id="cn_3005", project_id=pid, path="web/src/lib/markdown.tsx", kind="file", fresh=True))
+    db.commit()
+    prose = [f"@prd:{prd.id}", f"@doc:{ref['id']}"]
+    diagram_one = [f"@item:{item.id}", "@code:web/src/lib/markdown.tsx"]
+    diagram_two = [f"@prd:{prd.id}#Storage port", f"@item:{item.id}", "@code:gone.py"]
+    tokens = prose + diagram_one + diagram_two
+
+    calls: list[list[str]] = []
+    looked_up: list[str] = []
+    real = docs.resolve_citations
+    real_item = prd_svc._resolve_item
+    monkeypatch.setattr(docs, "resolve_citations", lambda db_, p, t: calls.append(list(t)) or real(db_, p, t))
+    monkeypatch.setattr(prd_svc, "_resolve_item",
+                        lambda db_, p, ref_: looked_up.append(ref_) or real_item(db_, p, ref_))
+
+    res = client.post("/api/documents/citations/resolve", headers=auth,
+                      json={"project_id": pid, "citations": tokens})
+    assert res.status_code == 200, res.text
+    assert calls == [tokens]  # one request, every token in it
+    rows = res.json()["citations"]
+    assert [r["token"] for r in rows] == tokens
+    assert [r["status"] for r in rows] == ["resolved"] * 6 + ["unresolved"], rows
+    assert rows[-1]["reason"] == "not in the code graph"
+    assert looked_up == [item.id]  # an item cited in both diagrams is looked up once
