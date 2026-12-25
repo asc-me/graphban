@@ -3448,6 +3448,20 @@ class TlsCustom(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class McpSignin(Base):
+    """The one address MCP clients sign in at (GRPH-3068, P148 Discovery). One row under the
+    fixed id `box`, like `tls_custom`. `address` is the https origin an admin chose in
+    Settings, HTTPS; empty means "the HTTPS address the box reports". Every address in the
+    OAuth metadata is built from it, never from a request's Host header."""
+
+    __tablename__ = "mcp_signin"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    address: Mapped[str] = mapped_column(String(300), default="")
+    updated_by: Mapped[str] = mapped_column(String, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class GitHubApp(Base):
     """The org's own GitHub App, connected to this box (GRPH-2631, P134). ONE row under the
     fixed id `box`, like `TlsAuthority`: the App is a fact about the deployment, not about a
