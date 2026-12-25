@@ -272,6 +272,13 @@ def run_once(db: Session, *, now: float | None = None) -> None:
     except Exception:  # noqa: BLE001 — a GitHub fault must not kill the loop
         logger.warning("merge state pass failed", exc_info=True)
         db.rollback()
+    # GRPH-3050. Outside items' pull requests: a push after a send-back, and a merge or close
+    # before a verdict. Its own pass, for the reason the merge pass gives.
+    try:
+        _poll_outside(db, clock)
+    except Exception:  # noqa: BLE001 — a GitHub fault must not kill the loop
+        logger.warning("outside review pass failed", exc_info=True)
+        db.rollback()
     # GRPH-2871. Origin heads are their own pass: no GitHub token, backoff or fault
     # holds them, and nothing in it asks GitHub.
     try:
@@ -764,6 +771,178 @@ def _poll_merges(db: Session, clock: float) -> None:
         # A note, not a merge receipt: the drain did not make this merge.
         items_svc.update_item(db, item.id, evidence=[{
             "kind": "note", "detail": fs.forge_note(number, state, at), "url": url}])
+
+
+# ---- outside items (GRPH-3050, GRPH-P149 "Outside items and the drains") -------------------
+#
+# An item `request_review` filed for a pull request built somewhere else. Its builder fixes a
+# send-back where it was built and pushes to the same pull request, so a new head there is
+# what returns the item to review: no drain builds it and no tool call announces the push.
+# This pass reads `GET /pulls/{n}` for every outside item not yet closed, including bounced
+# ones (no longer in `review`, so `_candidates` never sees them), and the PR's state with it.
+
+#: GitHub reads this pass makes at most, so a project with many outside items cannot spend
+#: the rate limit the CI pass above shares.
+OUTSIDE_READS_PER_PASS = 25
+OUTSIDE_NOTE_PREFIX = "outside/"
+#: The blocker an outside item carries once its send-backs reach the limit. A person clearing
+#: it (or moving the item to review) is the release.
+OUTSIDE_HOLD = ("outside review: sent back {n} times; a new push does not return it to "
+                "review until a person releases it (clear this blocker)")
+_OUTSIDE_OPEN = ("review", "next", "in_progress", "backlog", "blocked")
+
+
+def _outside_candidates(db: Session) -> list[Item]:
+    """Outside items with a pull request that are not closed, oldest first."""
+    rows = db.scalars(select(Item).where(Item.status.in_(_OUTSIDE_OPEN),
+                                         Item.github_url.isnot(None))
+                      .order_by(Item.created_at, Item.id)).all()
+    return [it for it in rows if items_svc.is_outside(it) and _GH_PR.search(it.github_url or "")]
+
+
+def _outside_note(item: Item, detail: str) -> None:
+    item.evidence = items_svc.append_evidence(item.evidence, [{
+        "kind": "note", "detail": detail, "url": item.github_url or ""}])
+
+
+def close_not_reviewed(db: Session, item: Item, state: str, at: datetime | None,
+                       head: str = "") -> None:
+    """The pull request merged or closed before a verdict: the item closes as not reviewed.
+
+    `done` with `resolution.kind = not_reviewed`, and no reviewer, so it never reads as
+    signed off. A request after the pull request is reopened restarts the review
+    (`outside_review.request_review`)."""
+    pr = dict(item.pr or {})
+    if head:
+        pr["head"] = head
+    pr["closed"] = state
+    item.pr = pr
+    item.status = "done"
+    item.done_at = utcnow()
+    item.resolution = {"kind": items_svc.NOT_REVIEWED, "pr_state": state,
+                       "at": at.isoformat() if at else None,
+                       "reason": f"the pull request was {state} before a verdict"}
+    item.reviewed_by = None
+    item.reviewed_by_capabilities = None
+    item.review_claimed_by = None
+    item.review_claimed_at = None
+    item.claimed_by = None
+    item.claimed_at = None
+    item.bounce_pinned_to = None
+    item.bounce_pinned_until = None
+    item.blocker = ""
+    _outside_note(item, f"outside review: the pull request was {state} before a verdict; "
+                        "closed as not reviewed, with no sign-off")
+
+
+def _back_to_review(item: Item, head: str) -> None:
+    pr = dict(item.pr or {})
+    pr["head"] = head
+    item.pr = pr
+    item.status = "review"
+    item.blocker = ""
+    item.claimed_by = None
+    item.claimed_at = None
+    item.assignee = ""
+    item.bounce_pinned_to = None
+    item.bounce_pinned_until = None
+    item.review_claimed_by = None
+    item.review_claimed_at = None
+    item.review_takes = 0
+    _outside_note(item, f"outside review: a push to the pull request after the send-back; "
+                        f"back to review, head is {head}")
+
+
+def apply_outside_pull(db: Session, item: Item, *, head: str,
+                       outcome: tuple[str, datetime] | None) -> str:
+    """Act on one read of an outside item's pull request. Returns what happened:
+    `closed`, `returned`, `held`, `recorded` or `unchanged`. Does not commit."""
+    if item.status == "done":
+        return "unchanged"
+    if outcome is not None:
+        close_not_reviewed(db, item, outcome[0], outcome[1], head)
+        return "closed"
+    pr = dict(item.pr or {})
+    if not head:
+        return "unchanged"
+    if item.status == "review":
+        if pr.get("head") == head:
+            return "unchanged"
+        pr["head"] = head
+        item.pr = pr
+        return "recorded"
+    # Sent back. The head it was sent back at, or the first one read after, is the baseline.
+    bounced = str(pr.get("bounced_head") or "")
+    if not bounced:
+        pr["bounced_head"] = head
+        item.pr = pr
+        return "recorded"
+    if head == bounced:
+        return "unchanged"
+    n = int(pr.get("bounces") or 0)
+    if n >= items_svc.OUTSIDE_BOUNCE_LIMIT and int(pr.get("released_for") or 0) < n:
+        hold = OUTSIDE_HOLD.format(n=n)
+        if int(pr.get("held_for") or 0) == n and (item.blocker or "") != hold:
+            # The hold was written for these send-backs and a person took it off.
+            pr["released_for"] = n
+            item.pr = pr
+        else:
+            if (item.blocker or "") != hold:
+                pr["held_for"] = n
+                item.pr = pr
+                item.blocker = hold
+                _outside_note(item, f"outside review: a push after send-back {n} waits "
+                                    "for a person before it is reviewed again")
+            return "held"
+    _back_to_review(item, head)
+    return "returned"
+
+
+def _poll_outside(db: Session, clock: float) -> None:
+    """Read the pull request of every open outside item; see `apply_outside_pull`."""
+    if clock < _read_backoff():
+        return
+    holders: dict[tuple[str, str, str], _Holder] = {}
+    reads = 0
+    for item in _outside_candidates(db):
+        key = f"{OUTSIDE_NOTE_PREFIX}{item.id}"
+        if not _due(key, clock):
+            continue
+        if reads >= OUTSIDE_READS_PER_PASS:
+            break
+        owner, repo, number = _GH_PR.search(item.github_url or "").groups()
+        hk = (str(item.project_id or ""), owner.lower(), repo.lower())
+        if hk not in holders:
+            holders[hk] = _github_token(db, hk[0], owner, repo)
+        holder = holders[hk]
+        if holder.backoff:
+            _set_backoff(clock + holder.backoff)
+            _record_rate_limit(db, f"app:{hk[1]}/{hk[2]}", holder.rate, holder.backoff)
+            return
+        _mark_polled(key, clock)
+        if holder.problem:
+            _upsert(db, key, holder.problem)
+            db.commit()
+            continue
+        reads += 1
+        got, fault = _send(f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}",
+                           holder.token)
+        if fault is not None:
+            if fault.backoff:
+                _set_backoff(clock + fault.backoff)
+                _record_rate_limit(db, holder.key or _LEGACY, fault.rate, fault.backoff)
+                return
+            if fault.status == 401:
+                _forget_holder_token(db, holder)
+            _upsert(db, key, f"outside review: GitHub answered {fault.status}"
+                    if fault.status else fault.problem)
+            db.commit()
+            continue
+        _clear_observation(db, key)
+        body = got[0] if isinstance(got[0], dict) else {}
+        head = _nested_sha(body.get("head"))
+        apply_outside_pull(db, item, head=head, outcome=pull_outcome(body))
+        db.commit()
 
 
 # ---- the GitHub holder (GRPH-2857, GRPH-P136 "GitHub") -------------------------------------
