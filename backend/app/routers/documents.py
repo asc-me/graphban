@@ -53,4 +53,7 @@ def read_bytes(doc_id: str, db: Session = Depends(get_db), user: User = Depends(
             "error": "conflict", "code": e.code, "detail": str(e), "hint": e.hint})
     except errors.NotFound as e:
         raise HTTPException(404, str(e))
+    except errors.Unavailable as e:
+        return JSONResponse(status_code=503, content={
+            "error": "unavailable", "code": e.code, "detail": str(e), "hint": e.hint})
     return Response(content=data, media_type=mime or "application/octet-stream")
