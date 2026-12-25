@@ -5738,6 +5738,9 @@ def tool_get_prd(call: ToolCall) -> Any:
         # `[]`, so it cannot be read as "there are none".
         **({} if back_read else
            {"reference_documents": documents_svc.references_for(db, prd_id=prd.id)}),
+        # GRPH-3008: what cites this PRD, from the stored table. Null with `not_built`
+        # while the table is not built, never `[]`. Not the filing side's to read either.
+        **({} if back_read else citations_svc.cited_by_prd(db, prd)),
         **({"filed_from": prd.filed_from} if prd.filed_from else {}),
     }
 
@@ -5804,7 +5807,9 @@ def tool_update_prd(call: ToolCall) -> Any:
             db, updated, closed_by=f"agent:{agent_id or key.name or key.id}")
         _record_prd_through_link(db, key, updated, "withdraw_through_link", agent_id)
     # GRPH-3011: what the stored body does not draw or resolve. Never a refusal.
-    return _prd_dict(updated) | citations_svc.write_feedback(db, updated.project_id, updated.body)
+    # GRPH-3008: other sources' citations this save broke by removing or renaming a heading.
+    return (_prd_dict(updated) | citations_svc.write_feedback(db, updated.project_id, updated.body)
+            | {"broken_citations": getattr(updated, "broken_citations", [])})
 
 
 def tool_answer_grill(call: ToolCall) -> Any:

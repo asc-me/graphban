@@ -1,4 +1,4 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice } from "@/lib/types";
+import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -2254,6 +2254,10 @@ export interface SpecReferenceDocument {
   body_state: SpecBodyState;
   body: string | null;
   history: { id: string; version: number; content_hash: string; created_by: string; current: boolean }[];
+  /** GRPH-3008: what cites this document (any version). Null while the citation table is not
+   *  built. Older servers leave both out. */
+  cited_by?: CitedBy[] | null;
+  cited_by_state?: CitedByState;
 }
 
 /** The contract on a project link, as `get_contract` returns it. `attached` false is "this link
