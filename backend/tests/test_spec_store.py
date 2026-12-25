@@ -120,3 +120,72 @@ def test_read_blob_tells_unreadable_from_absent(db, tmp_path):
     os.makedirs(tmp_path / "blobs" / key[:2] / key)  # present, but not readable as bytes
     with pytest.raises(errors.Unavailable, match="unreadable"):
         docs.read_blob(db, pid, "DOC-dir", backend=be)
+
+
+# --- GRPH-3019: the copy command ----------------------------------------------------------------
+
+from app import spec_store  # noqa: E402
+
+
+def _blob(data: bytes) -> tuple[str, bytes]:
+    return content_hash(data), data
+
+
+def test_copy_command_copies_every_blob_skips_held_ones_and_prints_counts(capsys):
+    a, b, c = _blob(b"alpha"), _blob(b"beta"), _blob(b"gamma")
+    source = spec_store.MemoryStore({f"blobs/{k}": d for k, d in (a, b, c)}
+                                    | {"blobs/notes.txt": b"not a blob", "prds/x.md": b"# x"})
+    target = spec_store.MemoryStore({f"blobs/{c[0]}": c[1]})
+    stores = {"one": spec_store.BlobStore(source), "two": spec_store.BlobStore(target)}
+
+    assert spec_store.main(["copy", "--from", "one", "--to", "two"], stores=stores) == 0
+    assert capsys.readouterr().out.strip() == "copied 2, skipped 1"
+    assert target.objects == {f"blobs/{k}": d for k, d in (a, b, c)}
+
+    # A second run copies nothing: every blob is already held.
+    assert spec_store.main(["copy", "--from", "one", "--to", "two"], stores=stores) == 0
+    assert capsys.readouterr().out.strip() == "copied 0, skipped 3"
+
+
+def test_copy_maps_the_local_fanout_layout_to_a_flat_bucket(tmp_path):
+    a, b = _blob(b"alpha"), _blob(b"beta")
+    local = spec_store.BlobStore(LocalFolderStore(tmp_path), subdir="", fanout=True)
+    local.put_bytes(*a)
+    local.put_bytes(*b)
+    assert (tmp_path / a[0][:2] / a[0]).read_bytes() == b"alpha"
+    bucket = spec_store.MemoryStore()
+
+    result = spec_store.copy_blobs(local, spec_store.BlobStore(bucket))
+    assert result == {"copied": 2, "skipped": 0, "failed": []}
+    assert bucket.objects == {f"blobs/{a[0]}": a[1], f"blobs/{b[0]}": b[1]}
+
+    # And back: the local layout gets `<aa>/<sha256>`.
+    back = tmp_path / "back"
+    restored = spec_store.BlobStore(LocalFolderStore(back), subdir="", fanout=True)
+    assert spec_store.copy_blobs(spec_store.BlobStore(bucket), restored)["copied"] == 2
+    assert (back / b[0][:2] / b[0]).read_bytes() == b"beta"
+
+
+def test_copy_names_a_blob_whose_bytes_no_longer_hash_and_copies_the_rest(capsys):
+    good = _blob(b"good")
+    bad_key = content_hash(b"original")
+    source = spec_store.MemoryStore({f"blobs/{good[0]}": good[1], f"blobs/{bad_key}": b"tampered"})
+    target = spec_store.MemoryStore()
+    stores = {"one": spec_store.BlobStore(source), "two": spec_store.BlobStore(target)}
+
+    assert spec_store.main(["copy", "--from", "one", "--to", "two"], stores=stores) == 1
+    out = capsys.readouterr()
+    assert out.out.strip() == "copied 1, skipped 0, failed 1"
+    assert bad_key in out.err
+    assert list(target.objects) == [f"blobs/{good[0]}"]
+
+
+def test_copy_refuses_the_same_adapter_and_an_unconfigured_s3(capsys):
+    assert spec_store.main(["copy", "--from", "local", "--to", "local"]) == 2
+
+    class _Unset:
+        s3_endpoint = ""
+        s3_bucket = ""
+
+    with pytest.raises(ValueError, match="S3_ENDPOINT and S3_BUCKET"):
+        spec_store.blob_store_for("s3", _Unset())

@@ -14,8 +14,11 @@ of the stored bytes, so the same bytes are the same hash in every adapter.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
+import re
+import sys
 from pathlib import Path, PurePosixPath
 from typing import TypedDict
 
@@ -365,24 +368,48 @@ class PrefixedStore(SpecStore):
         return self.store.exists(self._p(path))
 
 
+_SHA_KEY = re.compile(r"[0-9a-f]{64}")
+
+
 class BlobStore:
     """Content-addressed blobs on any `SpecStore`, at `blobs/<sha256>` (GRPH-3016).
 
     The interface `documents.put_blob` / `read_blob` call: `put_bytes(key, data)` and
     `get_bytes(key)` -> bytes or None. A second put of a stored hash writes nothing.
+
+    `fanout=True` is the box's local blob directory layout, `<aa>/<sha256>` (the first two hex
+    characters as a folder), so the copy command (GRPH-3019) reads and writes it as the same
+    set of blobs an S3 bucket holds flat.
     """
 
-    def __init__(self, store: SpecStore, subdir: str = "blobs"):
+    def __init__(self, store: SpecStore, subdir: str = "blobs", *, fanout: bool = False):
         self.store = store
         self.subdir = subdir
+        self.fanout = fanout
         self.name = store.name
 
     def _path(self, key: str) -> str:
-        import re
-
-        if not re.fullmatch(r"[0-9a-f]{64}", key or ""):
+        if not _SHA_KEY.fullmatch(key or ""):
             raise ValueError(f"not a sha256 key: {key!r}")
-        return f"{self.subdir}/{key}"
+        parts = [self.subdir] if self.subdir else []
+        if self.fanout:
+            parts.append(key[:2])
+        parts.append(key)
+        return "/".join(parts)
+
+    def keys(self) -> list[str]:
+        """Every blob key this store holds, sorted. An object under the blob prefix that is not
+        at a blob's path (a stray file, a temp file) is not a blob and is not listed."""
+        prefix = f"{self.subdir}/" if self.subdir else ""
+        out = []
+        for info in self.store.list(prefix):
+            key = info["path"].rsplit("/", 1)[-1]
+            if _SHA_KEY.fullmatch(key) and info["path"] == self._path(key):
+                out.append(key)
+        return sorted(out)
+
+    def has(self, key: str) -> bool:
+        return self.store.exists(self._path(key))
 
     def put_bytes(self, key: str, data: bytes) -> None:
         if content_hash(data) != key:
@@ -403,3 +430,144 @@ def s3_from_settings(settings) -> S3Store:
                    prefix=settings.s3_prefix, region=settings.s3_region,
                    access_key=settings.s3_access_key_id,
                    secret_key=settings.s3_secret_access_key)
+
+
+class MemoryStore(SpecStore):
+    """Objects in a dict. For tests and for a dry run; nothing outlives the process."""
+
+    name = "memory"
+
+    def __init__(self, objects: dict[str, bytes] | None = None):
+        self.objects: dict[str, bytes] = {}
+        for path, data in (objects or {}).items():
+            self.put(path, data)
+
+    def list(self, prefix: str = "") -> list[ObjectInfo]:
+        return [{"path": p, "hash": content_hash(d), "size": len(d)}
+                for p, d in sorted(self.objects.items()) if p.startswith(prefix)]
+
+    def get(self, path: str) -> bytes | None:
+        return self.objects.get(check_path(path))
+
+    def put(self, path: str, data: bytes, if_hash: str | None = None) -> str:
+        path = check_path(path)
+        if if_hash is not None:
+            current = self.objects.get(path)
+            actual = content_hash(current) if current is not None else None
+            if actual != if_hash:
+                raise HashMismatch(path, if_hash, actual)
+        self.objects[path] = bytes(data)
+        return content_hash(data)
+
+    def delete(self, path: str) -> None:
+        self.objects.pop(check_path(path), None)
+
+    def exists(self, path: str) -> bool:
+        return check_path(path) in self.objects
+
+
+# --- The copy command (GRPH-3019) --------------------------------------------------------------
+#
+#   python -m app.spec_store copy --from local --to s3
+#
+# Copies every blob under `blobs/` from one adapter to the other and skips one the target already
+# holds (a blob is immutable: the same key is the same bytes). Run it on the box before switching
+# SPEC_STORE, and again after, as often as wanted: a second run copies nothing.
+
+
+class CopyResult(TypedDict):
+    copied: int
+    skipped: int
+    failed: list[str]
+
+
+def copy_blobs(source: BlobStore, target: BlobStore) -> CopyResult:
+    """Copy every blob `source` holds into `target`, skipping one `target` already holds.
+
+    A source blob that is gone by the time it is read, unreadable, or whose bytes no longer hash
+    to its key is not copied; it is named in `failed` and the rest still copy.
+    """
+    result: CopyResult = {"copied": 0, "skipped": 0, "failed": []}
+    for key in source.keys():
+        if target.has(key):
+            result["skipped"] += 1
+            continue
+        try:
+            data = source.get_bytes(key)
+            if data is None:
+                raise Unreadable(f"{key}: absent when read")
+            target.put_bytes(key, data)
+        except (StoreError, ValueError) as e:
+            result["failed"].append(f"{key}: {e}")
+            continue
+        result["copied"] += 1
+    return result
+
+
+def _local_blob_dir() -> str:
+    """The box's blob directory: the Specs storage setting when one is saved, else
+    `<SYNC_DIR>/blobs` — the directory `sync_storage.blob_backend` uses with SPEC_STORE=local."""
+    from app.services import sync_storage
+
+    try:
+        from app.db import SessionLocal
+
+        with SessionLocal() as db:
+            return sync_storage.blob_dir(sync_storage._row(db))
+    except Exception:  # noqa: BLE001 — no database reachable: the settings default still names it
+        return sync_storage.blob_dir(None)
+
+
+def blob_store_for(adapter: str, settings=None) -> BlobStore:
+    """The blob store an adapter name means on this box: `local` the blob directory, in its
+    `<aa>/<sha256>` layout; `s3` the bucket the S3_* settings name, whatever SPEC_STORE says."""
+    if settings is None:
+        from app.config import settings
+    if adapter == "local":
+        return BlobStore(LocalFolderStore(_local_blob_dir()), subdir="", fanout=True)
+    if adapter == "s3":
+        missing = [n for n, v in (("S3_ENDPOINT", settings.s3_endpoint),
+                                  ("S3_BUCKET", settings.s3_bucket)) if not (v or "").strip()]
+        if missing:
+            raise ValueError(f"the s3 adapter needs {' and '.join(missing)}")
+        return BlobStore(s3_from_settings(settings))
+    raise ValueError(f"{adapter!r} is not a store; use {' or '.join(SPEC_STORES)}")
+
+
+def _say(line: str, stream) -> None:
+    """A line for the person at the terminal running the command — like `app/cli.py`, not a
+    log record. This module is imported on the boot path, where nothing may `print`
+    (test_observability); the command only runs under `python -m`, so it writes to the stream."""
+    stream.write(line + "\n")
+
+
+def main(argv: list[str] | None = None, *, stores=None) -> int:
+    """`copy --from <adapter> --to <adapter>`. `stores` maps adapter names to blob stores in
+    place of `blob_store_for`, for a test."""
+    names = tuple(stores) if stores is not None else SPEC_STORES
+    parser = argparse.ArgumentParser(prog="python -m app.spec_store")
+    sub = parser.add_subparsers(dest="command", required=True)
+    cp = sub.add_parser("copy", help="copy every object under blobs/ from one adapter to another")
+    cp.add_argument("--from", dest="source", required=True, choices=names)
+    cp.add_argument("--to", dest="target", required=True, choices=names)
+    args = parser.parse_args(argv)
+
+    if args.source == args.target:
+        _say(f"--from and --to are both {args.source}; nothing to copy", sys.stderr)
+        return 2
+    build = stores.__getitem__ if stores is not None else blob_store_for
+    try:
+        source, target = build(args.source), build(args.target)
+    except ValueError as e:
+        _say(str(e), sys.stderr)
+        return 2
+    result = copy_blobs(source, target)
+    _say(f"copied {result['copied']}, skipped {result['skipped']}"
+         + (f", failed {len(result['failed'])}" if result["failed"] else ""), sys.stdout)
+    for line in result["failed"]:
+        _say(f"failed: {line}", sys.stderr)
+    return 1 if result["failed"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
