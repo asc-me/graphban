@@ -1,0 +1,213 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { ProjectProvider } from "@/features/ProjectContext";
+
+/** GRPH-2998: the Spec reader's read-only views of a reference document and of the contract on
+ *  a project link. Both draw the body through the shared Markdown component, so a Mermaid
+ *  fence becomes a diagram, and a body that has not landed is said as that state. */
+
+class NotFoundError extends Error {
+  status = 404;
+}
+
+const mocks = vi.hoisted(() => ({
+  specDocument: vi.fn(),
+  linkContract: vi.fn(),
+}));
+
+vi.mock("@/lib/api", () => ({
+  setActiveProjectId: vi.fn(),
+  api: {
+    projects: vi.fn(async () => [{ id: "core", name: "Core", tag: "GRPH" }]),
+    ...mocks,
+  },
+}));
+
+const { ContractReaderView, ReferenceReaderView } = await import("@/features/prds/SpecReaderView");
+
+const H = (c: string) => `sha256:${c.repeat(64)}`;
+const MERMAID = ["```mermaid", "flowchart LR", "  Alert[Alert] --> Owner[Owner]", "```"].join("\n");
+const BODY = ["# Runbook", "", "Who to call.", "", "## Paging", "", "Page the owner first.", "", MERMAID].join("\n");
+
+function reference(over: Record<string, unknown> = {}) {
+  return {
+    id: "DOC-2", kind: "reference", title: "Runbook", version: 2, content_hash: H("b"), created_by: "key:Dana",
+    sections: [{ heading: "", text: "# Runbook\n\nWho to call." }, { heading: "Paging", text: "Page the owner first." }],
+    body_state: "stored", body: BODY,
+    history: [
+      { id: "DOC-1", version: 1, content_hash: H("a"), created_by: "key:Dana", current: false },
+      { id: "DOC-2", version: 2, content_hash: H("b"), created_by: "key:Dana", current: true },
+    ],
+    ...over,
+  };
+}
+
+function contract(over: Record<string, unknown> = {}) {
+  return {
+    attached: true, reason: "the contract on the link from partner to core", id: "DOC-9", version: 3,
+    content_hash: H("c"), body: ["We answer within a day.", "", MERMAID].join("\n"), project_id: "core", link_id: "pjl_1",
+    ...over,
+  };
+}
+
+function show(path: string) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[path]}>
+        <ProjectProvider>
+          <Routes>
+            <Route path="/prds" element={<div>specs list</div>} />
+            <Route path="/prds/documents/:docId" element={<ReferenceReaderView />} />
+            <Route path="/prds/contracts/:linkId" element={<ContractReaderView />} />
+          </Routes>
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+async function expectMermaid(root: HTMLElement) {
+  const diagram = await within(root).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+  expect(diagram.querySelector("svg")).not.toBeNull();
+}
+
+beforeEach(() => {
+  for (const m of Object.values(mocks)) m.mockReset();
+});
+
+describe("reference document", () => {
+  it("draws the body through Markdown, Mermaid block included, and names the kind and version", async () => {
+    mocks.specDocument.mockResolvedValue(reference());
+    show("/prds/documents/DOC-2");
+    const reader = await screen.findByTestId("reference-reader");
+    expect(mocks.specDocument).toHaveBeenCalledWith("core", "DOC-2");
+    expect(screen.getByTestId("spec-reader-kind")).toHaveTextContent("Reference");
+    expect(screen.getByTestId("reference-version")).toHaveTextContent("v2");
+    expect(screen.getByTestId("hash-hash")).toHaveTextContent("bbbbbbbbbbbb");
+    // Markdown, not raw text: the heading is a heading element and its `##` is gone.
+    expect(within(reader).getByRole("heading", { name: "Paging" })).toBeInTheDocument();
+    expect(reader).toHaveTextContent("Page the owner first.");
+    await expectMermaid(reader);
+    expect(screen.queryByTestId("reference-older")).not.toBeInTheDocument();
+    // Read-only: nothing on the view writes.
+    expect(within(reader).queryByRole("button", { name: /edit|save/i })).not.toBeInTheDocument();
+  }, 20000);
+
+  it("lists every version, newest first, and opens an older one at its own id", async () => {
+    mocks.specDocument.mockImplementation(async (_pid: string, id: string) =>
+      id === "DOC-1"
+        ? reference({ id: "DOC-1", version: 1, content_hash: H("a"), body: "The first text." })
+        : reference());
+    show("/prds/documents/DOC-2");
+    await screen.findByTestId("reference-reader");
+    await userEvent.click(screen.getByText("history"));
+    const rows = screen.getAllByTestId("reference-history-row");
+    expect(rows.map((r) => r.textContent)).toEqual([
+      expect.stringMatching(/^v2.*current.*shown$/),
+      expect.stringMatching(/^v1.*Open$/),
+    ]);
+    await userEvent.click(within(rows[1]).getByRole("button", { name: "Open" }));
+    expect(await screen.findByText("The first text.")).toBeInTheDocument();
+    expect(mocks.specDocument).toHaveBeenLastCalledWith("core", "DOC-1");
+    expect(screen.getByTestId("reference-version")).toHaveTextContent("v1");
+    expect(screen.getByTestId("reference-older")).toHaveTextContent("This is v1. The newest version is v2.");
+  });
+
+  it("says a pending body is pending, and never draws it as an empty document", async () => {
+    mocks.specDocument.mockResolvedValue(reference({ body_state: "pending", body: null, sections: [] }));
+    show("/prds/documents/DOC-2");
+    expect(await screen.findByTestId("body-pending")).toHaveTextContent("The body is pending");
+    expect(screen.getByTestId("body-pending")).toHaveTextContent("This is not an empty spec.");
+    expect(screen.queryByTestId("body-empty")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("body-absent")).not.toBeInTheDocument();
+    // The version list is still there for a pending body.
+    await userEvent.click(screen.getByText("history"));
+    expect(screen.getAllByTestId("reference-history-row")).toHaveLength(2);
+  });
+
+  it("draws the row's sections when they do not rebuild the hash, and says that is what they are", async () => {
+    mocks.specDocument.mockResolvedValue(reference({
+      body_state: "unreadable", body: null,
+      sections: [{ heading: "", text: "Intro." }, { heading: "Paging", text: `Page the owner first.\n\n${MERMAID}` }],
+    }));
+    show("/prds/documents/DOC-2");
+    const sections = await screen.findByTestId("body-sections");
+    expect(screen.getByTestId("body-unreadable")).toHaveTextContent("do not rebuild the row's hash");
+    expect(within(sections).getByRole("heading", { name: "Paging" })).toBeInTheDocument();
+    expect(sections).toHaveTextContent("Intro.");
+    await expectMermaid(sections);
+  }, 20000);
+
+  it("says an unreadable row with no sections is a read failure, not a blank page", async () => {
+    mocks.specDocument.mockResolvedValue(reference({ body_state: "unreadable", body: null, sections: [] }));
+    show("/prds/documents/DOC-2");
+    expect(await screen.findByTestId("body-unreadable")).toHaveTextContent("read failure, not an empty spec");
+    expect(screen.queryByTestId("body-sections")).not.toBeInTheDocument();
+  });
+
+  it("says not found for a 404", async () => {
+    mocks.specDocument.mockRejectedValueOnce(new NotFoundError("404"));
+    show("/prds/documents/DOC-404");
+    expect(await screen.findByTestId("spec-not-found")).toHaveTextContent("Reference document DOC-404 was not found.");
+  });
+
+  it("names a read that failed for another reason", async () => {
+    mocks.specDocument.mockRejectedValueOnce(new Error(JSON.stringify({ detail: "the box is restarting" })));
+    show("/prds/documents/DOC-2");
+    expect(await screen.findByTestId("spec-not-found")).toHaveTextContent("could not be read (the box is restarting)");
+  });
+});
+
+describe("contract", () => {
+  it("draws the contract through Markdown, Mermaid block included, with its version and owner", async () => {
+    mocks.linkContract.mockResolvedValue(contract());
+    show("/prds/contracts/pjl_1");
+    const reader = await screen.findByTestId("contract-reader");
+    expect(mocks.linkContract).toHaveBeenCalledWith("pjl_1");
+    expect(screen.getByTestId("spec-reader-kind")).toHaveTextContent("Contract");
+    expect(screen.getByTestId("contract-version")).toHaveTextContent("v3");
+    expect(screen.getByTestId("hash-hash")).toHaveTextContent("cccccccccccc");
+    expect(screen.getByTestId("contract-owner")).toHaveTextContent("This project owns the contract.");
+    expect(reader).toHaveTextContent("We answer within a day.");
+    await expectMermaid(reader);
+    expect(within(reader).queryByRole("button", { name: /edit|save|propose/i })).not.toBeInTheDocument();
+    // The version list: the read returns the governing version, and says that is all it returns.
+    await userEvent.click(screen.getByText("history"));
+    expect(screen.getByTestId("contract-history-row")).toHaveTextContent(/^v3.*governing$/);
+    expect(screen.getByTestId("contract-history-note")).toHaveTextContent("governing version only");
+  }, 20000);
+
+  it("names the owning project when this project is the linking side", async () => {
+    mocks.linkContract.mockResolvedValue(contract({ project_id: "partner" }));
+    show("/prds/contracts/pjl_1");
+    expect(await screen.findByTestId("contract-owner")).toHaveTextContent("partner owns the contract; this project reads it through the link.");
+  });
+
+  it("says a link with no contract has none, with the reason, never an empty contract", async () => {
+    mocks.linkContract.mockResolvedValue(contract({
+      attached: false, reason: "the link carries no contract", id: null, version: null, content_hash: null, body: null,
+    }));
+    show("/prds/contracts/pjl_1");
+    expect(await screen.findByTestId("contract-absent")).toHaveTextContent("No contract is attached to this link: the link carries no contract.");
+    expect(screen.queryByTestId("contract-version")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByText("history"));
+    expect(screen.getByTestId("contract-history-none")).toBeInTheDocument();
+  });
+
+  it("says an attached contract with no text returned is a read failure", async () => {
+    mocks.linkContract.mockResolvedValue(contract({ body: null }));
+    show("/prds/contracts/pjl_1");
+    expect(await screen.findByTestId("body-unreadable")).toHaveTextContent("the read returned no text");
+  });
+
+  it("says not found for a 404", async () => {
+    mocks.linkContract.mockRejectedValueOnce(new NotFoundError("404"));
+    show("/prds/contracts/pjl_gone");
+    expect(await screen.findByTestId("spec-not-found")).toHaveTextContent("The contract on link pjl_gone was not found.");
+  });
+});

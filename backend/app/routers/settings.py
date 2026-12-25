@@ -33,6 +33,7 @@ from app.models import User
 from app.security.deps import get_current_user
 from app.services import events as events_svc
 from app.services import github_app, installation_sync, logexport, origin_app
+from app.services import linear as linear_svc
 from app.services import projects as projects_svc
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -388,6 +389,44 @@ class PublishIn(BaseModel):
     version. Without it a refused publish is never pushed again."""
 
     over_current: bool = False
+
+
+#: What publishing the Linear row says when this box holds no Linear link to seat.
+LINEAR_NOT_LINKED = "this box has no Linear link to publish; connect Linear on this box first"
+
+
+@router.post("/installations/linear/publish")
+def publish_linear_installation(body: PublishIn | None = None, db: Session = Depends(get_db),
+                                user: User = Depends(_operator)):
+    """Publish this box's Linear link to the org's catalog (GRPH-P136 "Linear on the record").
+
+    The row is seated from the link this box already holds — workspace, the linked teams as
+    grants, the token's fingerprint — with no call to Linear, then published like any other
+    row. The Linear token is not sent: the catalog row carries no secret, no credential call
+    is made, and the token stays on this box. Registered before the generic publish route, so
+    `linear` is never read as an installation id."""
+    inst = linear_svc.seat_installation(db)
+    elsewhere = linear_svc.held_elsewhere_row(db) if inst is None else None
+    if elsewhere is not None:
+        # The token is another deployment's: this one offers no action on its row (GRPH-2882).
+        db.rollback()
+        out = installation_sync.PublishResult(
+            status="refused", reason=linear_svc.HELD_ELSEWHERE,
+            detail=linear_svc.held_elsewhere_detail(linear_svc.holding_deployment(db, elsewhere)))
+    elif inst is None:
+        db.rollback()
+        out = installation_sync.PublishResult(status="refused", reason="linear_not_linked",
+                                              detail=LINEAR_NOT_LINKED)
+    else:
+        db.commit()
+        out = installation_sync.publish_installation(
+            db, installation_id=inst.id, over_current=bool(body and body.over_current))
+    events_svc.record_user(db, user, action="installation_published",
+                           target_type="installation", target_id=out.id or "linear",
+                           meta={"status": out.status, "reason": out.reason,
+                                 "connector": "linear", "current_hash": out.current_hash})
+    db.commit()
+    return {"result": _result(out), **installation_sync.catalog_view(db)}
 
 
 @router.post("/installations/{installation_id}/publish")
