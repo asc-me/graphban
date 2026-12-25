@@ -89,7 +89,10 @@ advertises (see [MCP tools → Tool tiers](mcp.md#tool-tiers)). A key minted wit
 does not list `request_review`, so the outside agent never learns that the tool exists.
 **Mint the outside agent's key with the `misc` tier:**
 
-- In the UI: **Settings → API keys**, create a key, and select the **misc** tier button.
+- In the UI: open **Settings → API keys**, and on the **Set up** tab find **Mint a key by
+  hand**. Open the **Agent key** form. Under **Extra tool tiers**, turn on **Occasional**,
+  which is the button for the `misc` tier, then mint the key. Only the agent key form
+  offers tool tiers. A link key or a gate key cannot carry one.
 - Over REST: `POST /api/api-keys` with `"tool_tiers": ["misc"]`. Add any other tiers the agent
   needs as well.
 
