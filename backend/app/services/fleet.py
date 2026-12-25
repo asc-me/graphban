@@ -5125,6 +5125,12 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
             "with extra steps. Redeem your own enrolment seat at register_agent, or declare "
             "a distinct capabilities.instance, or use a per-role credential"
         )
+    # GRPH-3051. An outside review whose pull request moved on during the review: the verdict
+    # is saved on the item, nothing is posted, and the item waits for a review of the new head.
+    from app.services import pr_verdict
+    if pr_verdict.hold_if_stale(db, item, kind=pr_verdict.APPROVE, agent_id=agent_id,
+                                commit=commit, evidence=evidence):
+        return item
     # The adversarial gate (PRD-17 D9). Reviewer and adversary are different jobs and must not
     # become one habit: a reviewer CONVERGES — the queue is three deep and an agent that blocks
     # everything is a bad reviewer — while an adversary DIVERGES, where finding nothing is
@@ -5569,6 +5575,10 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     remember_gate_work(db, item.id, work_before)
     observations_svc.on_sign_off(db, item, fresh)
     observations_svc.on_rules_passed(db, item, SIGN_OFF_RULES, work=rule_work)
+    # GRPH-3051. The approving review on the pull request, after the verdict is committed:
+    # a post that fails is recorded on the item and retried, and never undoes the sign-off.
+    pr_verdict.post_verdict(db, item, kind=pr_verdict.APPROVE, agent_id=agent_id,
+                            commit=commit)
     return item
 
 
@@ -5808,6 +5818,12 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
         refusal = blocks_svc.bounce_refusal(item.description or "", reason)
         if refusal:
             raise ValueError(refusal)
+    # GRPH-3051. The head of an outside review's pull request moved during the review: the
+    # findings are saved on the item, nothing is posted, and it stays in review for the new head.
+    from app.services import pr_verdict
+    if not unmerged and pr_verdict.hold_if_stale(
+            db, item, kind=pr_verdict.REQUEST_CHANGES, agent_id=agent_id, reason=reason):
+        return item
     release_reservations(db, item_id=item.id)
     author = None if needs_tier else item.built_by
     item.status = "next"
@@ -5853,6 +5869,11 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     db.refresh(item)
     from app.services import observations as observations_svc
     observations_svc.on_bounce(db, item)
+    if not unmerged:
+        # GRPH-3051. The review requesting changes, one thread per finding naming a file and
+        # line. Posted after the bounce is committed; a failed post is recorded and retried.
+        pr_verdict.post_verdict(db, item, kind=pr_verdict.REQUEST_CHANGES,
+                                agent_id=agent_id, reason=reason)
     return item
 
 
