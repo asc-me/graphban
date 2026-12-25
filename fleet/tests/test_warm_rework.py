@@ -396,8 +396,9 @@ def test_the_rework_is_read_at_delegation_before_any_launch_post(tmp_path):
     seed, _code, _want = until_mod._delegate_next(
         _Ledger(), "GRPH-A1", "w", set(), None, repo=tmp_path, base="", bound_out=flags)
     assert seed == "GRPH-9"
-    assert flags["rework"] == warm.Rework(item="GRPH-9", reason=REASON, session=_session(),
-                                          notes=NOTES)
+    assert flags["rework"].row["bounce_reason"] == REASON
+    assert replace(flags["rework"], row={}) == warm.Rework(
+        item="GRPH-9", reason=REASON, session=_session(), notes=NOTES)
 
 
 def test_the_drain_loop_resumes_a_bounced_seed(git_repo, tmp_path, scripts, state, monkeypatch,

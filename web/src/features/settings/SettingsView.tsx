@@ -29,7 +29,7 @@ import { prefersReducedMotion } from "@/features/onboarding/WizardGraphic";
 import { copyText } from "@/lib/clipboard";
 import { api, type InstallationView } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { keys, useConfig, useInstallations, useMembers, useMintIngestToken, usePlatform, usePullInstallations, useUpdateProject } from "@/lib/queries";
+import { keys, useConfig, useInstallations, useMembers, useMintIngestToken, usePlatform, useProjectInstallations, usePullInstallations, useUpdateProject } from "@/lib/queries";
 import { adminPath, settingsPath } from "@/lib/routes";
 import type { PlatformConfig, Project } from "@/lib/types";
 import { Link, NavLink, Navigate, useLocation } from "react-router-dom";
@@ -359,14 +359,14 @@ export function InstallationsSection() {
   );
 }
 
-function IntegrationsPanel() {
+export function IntegrationsPanel() {
   const { activeId } = useProjectCtx();
   const { data: cfg } = usePlatform(activeId);
   const qc = useQueryClient();
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const invalidate = () => qc.invalidateQueries({ queryKey: ["platform"] });
-  const [ghAccount, setGhAccount] = React.useState("");
-  const [ghRepo, setGhRepo] = React.useState("");
+  const { data: projectInstalls } = useProjectInstallations(activeId);
+  const githubInstalls = (projectInstalls?.installations ?? []).filter((i) => i.connector === "github");
   const [drAccount, setDrAccount] = React.useState("");
   const [drFolder, setDrFolder] = React.useState("");
   const [copied, setCopied] = React.useState(false);
@@ -417,27 +417,30 @@ function IntegrationsPanel() {
         <div className="mb-3 flex items-center gap-2.5">
           <Github size={17} className="text-fg" />
           <div className="text-lead font-semibold">GitHub</div>
-          <StatusPill connected={cfg.github_connected} />
+          <StatusPill connected={githubInstalls.length > 0} />
         </div>
-        {cfg.github_connected ? (
-          <div className="space-y-3">
-            <Row label="Account" value={cfg.github_account} />
-            <Row label="Repository" value={cfg.github_repo} />
-            <Row label="Scope" value={cfg.github_scope} />
-            <Button variant="danger" size="sm" onClick={() => api.githubDisconnect(activeId).then(invalidate)}>
-              Disconnect
-            </Button>
-          </div>
+        {/* GRPH-P136: GitHub is an installation granted onto this project. The old
+            account-and-repo form is gone, and a project that only has those strings
+            (github_connected / github_account / github_repo) is not shown as connected. */}
+        {githubInstalls.length > 0 ? (
+          <ul className="space-y-1.5" data-testid="project-github-installations">
+            {githubInstalls.map((i) => (
+              <li key={i.id} data-testid={`project-installation-${i.id}`} className="rounded border border-line px-3 py-2 text-body">
+                <span className="font-mono">{i.account_label || i.id}</span>
+                {i.grants
+                  .filter((g) => g.project_id === activeId && g.repo_url)
+                  .map((g) => (
+                    <span key={g.repo_url} className="text-muted"> · {g.repo_url}</span>
+                  ))}
+                <span className="text-faint"> · held by {i.holders.join(" and ")}</span>
+              </li>
+            ))}
+          </ul>
         ) : (
-          <div className="space-y-3">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div><Label>Account / org</Label><Input value={ghAccount} onChange={(e) => setGhAccount(e.target.value)} placeholder="acme" /></div>
-              <div><Label>Repository</Label><Input value={ghRepo} onChange={(e) => setGhRepo(e.target.value)} placeholder="acme/app" /></div>
-            </div>
-            <Button size="sm" disabled={!ghAccount || !ghRepo} onClick={() => api.githubConnect(activeId, ghAccount, ghRepo).then(invalidate)}>
-              Connect
-            </Button>
-          </div>
+          <p className="text-small text-faint" data-testid="project-github-none">
+            No GitHub installation is granted onto this project. Installations are listed by shelf
+            under Settings &gt; Installations.
+          </p>
         )}
         <div className="mt-4 border-t border-line pt-3">
           <Label>Inbound issues webhook</Label>
