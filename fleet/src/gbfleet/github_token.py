@@ -6,9 +6,13 @@ once, caches the grant, asks again before it expires, and overlays the token on 
 `gh` call (`propose._gh`) and every git call that talks to the remote (`worktree.git_env`),
 so a drain host needs no personal gh login, SSH key or PAT for a repository the App covers.
 
-A box with no App, or a repository the App does not reach, is a refusal the host records
-and falls back from: the person's own gh login is used as today, and the drain's start
-line says which identity it is using and why. "Never asked" is a different answer from
+A box with no GitHub holder at all (`holder: null` on the refusal, or an older box that
+does not say) is a refusal the host records and falls back from: the person's own gh login
+is used as today, and the drain's start line says which identity it is using and why.
+A box that names a holder — it holds the App, or the org or another deployment does — and
+gives no token is different (GRPH-2874, P136 "Drains and CI"): the host does not fall back
+to the person's login. Every `gh` call answers `HOLDER_REFUSED` naming the holder and the
+box's reason without running, and work that needs no forge call continues. "Never asked" is a different answer from
 "asked and refused", and both are said — an unasked fallback must not read as a box that
 said no.
 
@@ -40,6 +44,9 @@ RETRY_AFTER = timedelta(seconds=60)
 
 #: `git ls-remote --get-url` answers from config, not the network; a short bound anyway.
 _URL_TIMEOUT = 10.0
+
+#: The stable word a `gh` call refused for want of the holder's token starts with.
+HOLDER_REFUSED = "github_holder_refused"
 
 _GITHUB_SSH = re.compile(r"^(?:ssh://)?git@github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$")
 _GITHUB_HTTPS = re.compile(r"^https://(?:[^@/]+@)?github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$")
@@ -85,6 +92,10 @@ class GithubToken:
         #: "" when a grant is in use, or when nothing has been asked yet.
         self.refusal = ""
         self.asked = False
+        #: The GitHub holder the box named for this drain's repository — on a grant or on a
+        #: refusal — or "" when it named none. While it is set and no grant is in use, `gh`
+        #: is not run with the person's login (GRPH-2874).
+        self.holder = ""
         self._next_ask_at: datetime | None = None
         self._remote_urls: dict[str, str] = {}
 
@@ -99,6 +110,7 @@ class GithubToken:
         self.grant = None
         self.refusal = ""
         self.asked = False
+        self.holder = ""
         self._next_ask_at = None
         self._remote_urls.clear()
 
@@ -145,6 +157,7 @@ class GithubToken:
                 host=self.host, host_id=self.host_id)
         except ObservationRefused as exc:
             self.refusal = self._refusal_text(exc)
+            self._note_holder(exc)
             self._next_ask_at = now + RETRY_AFTER
             return self.grant if self._alive(now) else None
         token = str(got.get("token") or "")
@@ -157,9 +170,39 @@ class GithubToken:
             token=token, expires_at=expires,
             repository=str(got.get("repository") or ""),
             identity=str(got.get("identity") or "app"))
+        self.holder = _holder_words(got.get("holder")) or self.holder or "the box"
         self.refusal = ""
         self._next_ask_at = None
         return self.grant
+
+    def _note_holder(self, exc: ObservationRefused) -> None:
+        """Read whether the refusal names a holder. A 422 whose body says `holder: null` is
+        the box saying it has none, and the only answer that clears a holder seen before; a
+        422 that omits the field is an older box, which said nothing about holders. A
+        failure to ask leaves what this run already knew: a holder that cannot be reached
+        is still the holder, and the person's login is not its stand-in."""
+        if exc.status != 422:
+            return
+        try:
+            body = json.loads((exc.body or "").strip())
+        except ValueError:
+            return
+        if not isinstance(body, dict) or "holder" not in body:
+            return
+        self.holder = _holder_words(body.get("holder"))
+
+    def gh_refusal(self, now: datetime | None = None) -> str:
+        """Why a `gh` call must not run, or "" when it may.
+
+        A grant in use: it may (as the installation). No holder named: it may (as the
+        person, as before). A holder named and no token in use: it must not — the drain
+        does not fall back to the person's login, and the sentence names the holder and
+        the box's last reason."""
+        if self.current(now) is not None or not self.holder:
+            return ""
+        why = self.refusal or "the box gave no token"
+        return (f"{HOLDER_REFUSED}: the GitHub holder ({self.holder}) gave this host no token, "
+                f"so gh is not run with the person's login — {why}")
 
     def _alive(self, now: datetime) -> bool:
         return self.grant is not None and self.grant.expires_at > now
@@ -205,6 +248,9 @@ class GithubToken:
                     f"{grant.expires_at.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%SZ}")
         if not self.asked:
             return f"GitHub identity: the person's gh login — {self._cannot_ask()}"
+        if self.holder:
+            return (f"GitHub identity: none — the holder ({self.holder}) gave no token, and gh "
+                    f"is not run with the person's login: {self.refusal}")
         return f"GitHub identity: the person's gh login — {self.refusal}"
 
     def _remote_url(self, cwd: Path | str) -> str:
@@ -262,6 +308,16 @@ class GithubToken:
         return out
 
 
+def _holder_words(value) -> str:
+    """The holder as the box named it, said as a holder: `box` is the box that answered."""
+    text = str(value or "").strip()[:200]
+    if text == "box":
+        return "the box"
+    if text == "org":
+        return "the org"
+    return text
+
+
 def _parse_expiry(value) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -301,6 +357,19 @@ def env(now: datetime | None = None) -> dict[str, str] | None:
 
 def start_line(now: datetime | None = None) -> str:
     return _token.start_line(now)
+
+
+def gh_refusal(now: datetime | None = None) -> str:
+    return _token.gh_refusal(now)
+
+
+def refused_gh(args: tuple[str, ...] | list[str] = ()):
+    """A failed `gh` answer made without running `gh`, when the holder gave no token; None
+    when the call may run (GRPH-2874)."""
+    why = _token.gh_refusal()
+    if not why:
+        return None
+    return subprocess.CompletedProcess(["gh", *args], 1, "", f"{why}\n")
 
 
 def git_config(cwd: Path | str, now: datetime | None = None) -> list[tuple[str, str]] | None:

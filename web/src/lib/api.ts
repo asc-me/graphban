@@ -226,6 +226,13 @@ export interface HttpsStatus {
   max_names: number; covered_names: string[]; leaf_not_after: string | null;
   ca_not_after: string | null; ca_certificate_path: string;
   https_port?: number; https_url?: string | null;
+  signin?: McpSignin;
+}
+/** The one address MCP clients sign in at (GRPH-3068, P148). `address` is null when sign-in is
+ *  off, and `reason` then says why. `chosen` is "" while the box's reported address is used. */
+export interface McpSignin {
+  enabled: boolean; address: string | null; chosen: string; reported: string | null;
+  reason: string; mcp_url: string | null; metadata_url: string | null;
 }
 
 /** The org's GitHub App (GRPH-2631). `unknown` is "GitHub could not be asked", which is a
@@ -868,6 +875,8 @@ export const api = {
   httpsStopUsing: () => request<HttpsStatus>("/https/certificate", { method: "DELETE" }),
   httpsRedirect: (enabled: boolean) =>
     request<HttpsStatus>("/https/redirect", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  httpsSignin: (address: string) =>
+    request<HttpsStatus>("/https/signin", { method: "PUT", body: JSON.stringify({ address }) }),
   httpsRemoveName: (name: string) =>
     request<HttpsStatus>(`/https/names/${encodeURIComponent(name)}`, { method: "DELETE" }),
   // `refresh` bypasses the server's one-minute cache (the Check button).
@@ -1519,6 +1528,13 @@ export const api = {
   /** The contract on one project link, as `get_contract` returns it. Either end may read it. */
   linkContract: (linkId: string) =>
     request<SpecContract>(`/project-links/${encodeURIComponent(linkId)}/contract`),
+  /** Write the contract on a link (GRPH-3014). The owning end stores a version; the linking
+   *  end files the text as a fix on the owner, and `filed` names that item. */
+  putLinkContract: (linkId: string, body: string) =>
+    request<ContractWriteResult>(`/project-links/${encodeURIComponent(linkId)}/contract`, {
+      method: "PUT",
+      body: JSON.stringify({ body }),
+    }),
   specDesignSet: (setId: string) => request<SpecDesignSet>(`/specs/design-sets/${setId}`),
   compileScreen: (setId: string, screen?: string) =>
     request<SpecDesignSet>(`/specs/design-sets/${setId}/compile`, {
@@ -2293,6 +2309,15 @@ export interface SpecContract {
   body: string | null;
   project_id: string | null;
   link_id: string | null;
+}
+
+/** What `PUT /project-links/{id}/contract` replies (GRPH-3014). `edited` is a new version
+ *  stored by the owner; `filed` is the fix a proposal from the linking side became, else null. */
+export interface ContractWriteResult {
+  edited: boolean;
+  reason: string;
+  contract: SpecContract;
+  filed: { id: string; project_id: string; title: string } | null;
 }
 
 

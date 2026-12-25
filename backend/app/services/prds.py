@@ -7621,11 +7621,15 @@ def listed_command_words(text: str, commands: dict[str, str]) -> dict[str, str]:
     a run of backticked words two of which are the PRD's commands. A command the run gives
     in full counts as one of the two: in "`gban seats` and `keys` list" the bare `keys` is
     a command as well.
+
+    A PRD saved with CRLF line endings is read as if it had LF ones: `_RUN_GAP` counts line
+    breaks, and a `\\r` is neither one nor a space to it (GRPH-3084).
     """
     out: dict[str, str] = {}
     if not commands:
         return out
-    body = _blank_quoted_spans(_FENCED_BLOCK.sub(" ", text or ""))
+    body = _blank_quoted_spans(
+        _FENCED_BLOCK.sub(" ", (text or "").replace("\r\n", "\n")))
     for match in _TICK_RUN.finditer(body):
         words = [" ".join(w.split()) for w in _BACKTICK_SPAN.findall(match.group(2))]
         hits = [w for w in words if _PLAIN_WORD.fullmatch(w.lower()) and w.lower() in commands]

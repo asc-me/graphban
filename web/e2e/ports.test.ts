@@ -35,7 +35,9 @@ describe("playwright web servers", () => {
     expect(servers[0].command).toContain("--port 6123 --strictPort");
     expect(servers[1].command).toContain("--port 6124 --strictPort");
     expect(config.use?.baseURL).toBe("http://127.0.0.1:6123");
-  });
+    // GRPH-3081: the first import of the config loads `@playwright/test`, which took 7.7 s on a
+    // busy CI runner and tripped vitest's 5 s default; this one test gets its own longer limit.
+  }, 30_000);
 
   it("the vite binary the commands name is installed", () => {
     const bin = resolve(WEB, "node_modules/vite/bin/vite.js");
