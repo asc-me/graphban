@@ -33,7 +33,7 @@ PROG = "gban"
 SHARED_OPTIONS = (
     ("--json", "as_json", "machine-readable output (same as before the command)"),
     ("--server", "server", "Graphban base URL (same as before the command)"),
-    ("--project", "project", "project id (same as before the command)"),
+    ("--project", "project", "project id or tag (same as before the command)"),
 )
 #: Verbs that hand their arguments to another program, or have their own `--server`: a shared
 #: option there would take an argument meant for that program.

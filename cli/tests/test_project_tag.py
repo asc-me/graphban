@@ -54,6 +54,15 @@ def test_a_person_verb_sends_the_id_the_value_names(session, typed, want):
     assert ("GET", f"/api/fleet?project_id={want}") in session.calls
 
 
+@pytest.mark.parametrize("typed, want", [
+    ("unbound", "unbound"), ("unbd", "unbound"), ("UNBD", "UNBD")])
+def test_a_value_after_the_verb_is_resolved_the_same_way(session, typed, want):
+    """GRPH-3046 takes `--project` there too."""
+    assert cli_mod.main(["seats", "--json", "--server", URL, "--project", typed]) == 0
+
+    assert ("GET", f"/api/fleet?project_id={want}") in session.calls
+
+
 def test_the_environment_is_resolved_the_same_way(session, monkeypatch):
     monkeypatch.setenv(config.PROJECT_ENV, "unbd")
 
@@ -91,6 +100,13 @@ def test_the_help_says_id_or_tag(capsys):
     assert "project id or tag" in out
 
 
+def test_a_verbs_own_help_says_id_or_tag(capsys):
+    with pytest.raises(SystemExit):
+        cli_mod.main(["adopt", "--help"])
+
+    assert "project id or tag" in " ".join(capsys.readouterr().out.split())
+
+
 # --- what the environment does NOT say (`_project_flag`) -----------------------------------
 
 
@@ -123,6 +139,8 @@ def test_adopt_all_runs_when_only_the_environment_names_a_project(session, monke
 
     assert cli_mod.main(["--server", URL, "adopt", "--all"]) == 0
     assert cli_mod.main(["--server", URL, "--project", "unbd", "adopt", "--all"]) != 0
+    assert "--project names one project" in capsys.readouterr().err
+    assert cli_mod.main(["--server", URL, "adopt", "--all", "--project", "unbd"]) != 0
     assert "--project names one project" in capsys.readouterr().err
 
 
