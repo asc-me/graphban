@@ -11,6 +11,7 @@ import threading
 import time
 
 from app.db import SessionLocal
+from app.providers import llm_meter
 from app.services import code_graph
 from app.services import decompose as decompose_svc
 from app.services import items as items_svc
@@ -60,9 +61,13 @@ def _seed_graph(project_id: str, files: int = 1500, symbols: int = 4) -> int:
                      for k in range(symbols))
         if i:
             edges.append({"src": path, "dst": nodes[0]["path"], "type": "imports"})
+    # The seed is input, not the call under test: its 7,500 embeds still run (search reads
+    # their vectors), but without one `llm_call_spans` row and commit each, which was most
+    # of the seed's time and nothing here reads (GRPH-2968).
     db = SessionLocal()
     try:
-        code_graph.describe_code(db, project_id=project_id, nodes=nodes, edges=edges)
+        with llm_meter.spans_unpersisted():
+            code_graph.describe_code(db, project_id=project_id, nodes=nodes, edges=edges)
         db.commit()
     finally:
         db.close()
@@ -147,7 +152,10 @@ def _slow_decompose(monkeypatch, gate: threading.Event, calls: list):
         return real(db, prd, create=create, **kwargs)
 
     monkeypatch.setattr(prd_svc, "decompose", slow)
-    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.2)
+    # The gate, not this wait, is what keeps a job pending: every POST before `gate.set()`
+    # answers pending whatever the wait is, so a shorter one only stops each of them
+    # sitting out 0.2 s (GRPH-2968).
+    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.05)
 
 
 def test_a_decompose_past_the_inline_wait_answers_pending_and_resumes(
@@ -421,7 +429,7 @@ def test_a_failure_on_another_worker_is_reported_not_swallowed(client, auth, mon
         raise ValueError("splits names a heading the section does not have")
 
     monkeypatch.setattr(prd_svc, "decompose", broken)
-    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.2)
+    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.05)
     url = f"/api/prds/{prd['id']}/decompose"
 
     job = client.post(url, headers=auth).json()["job"]
@@ -463,15 +471,28 @@ def test_a_create_sent_while_a_dry_run_is_pending_is_its_own_job(client, auth, m
     # (GRPH-2568). Wait for the entry; it is the work.
     assert _until(lambda: calls == [False, True])
 
+    # Either outcome write can lock SQLite against a read of either row
+    # (GRPH-2962). Capture both events before opening the gate. A worker
+    # leaves _LOCAL only after its outcome write has finished.
+    jobs = ((dry["job"], 0), (created["job"], 2))
+    with decompose_svc._LOCK:
+        workers = [(job, decompose_svc._LOCAL.get(job)) for job, _ in jobs]
     gate.set()
-    # The row, not a 20s poll of the reply. Under a shard the done UPDATE can sit
-    # on `database is locked` past that poll; subscripting the false wait was the
-    # TypeError (GRPH-2789). A timeout from `_await_job` names the job status.
-    _await_job(created["job"], "create")
+    deadline = time.monotonic() + decompose_svc.STALE_SECONDS
+    for job, worker in workers:
+        # Both workers are parked on the closed gate, so both are still local.
+        assert worker is not None, f"job {job} left this process before the gate opened"
+        assert worker.done.wait(deadline - time.monotonic()), f"job {job} did not finish"
+
+    # A worker also signals completion on failure. Check both durable results
+    # before a resend can consume either job.
+    for job, expected in jobs:
+        row = _job_row(job)
+        assert row.status == "done", (job, row.status, row.error)
+        assert len(row.result["created"]) == expected
     done = client.post(create_url, headers=auth).json()
     assert done.get("pending") is not True, done
     assert done["job"] == created["job"] and len(done["created"]) == 2
-    _await_job(dry["job"], "dry run")
     dry_done = client.post(dry_url, headers=auth).json()
     assert dry_done.get("pending") is not True, dry_done
     assert dry_done["job"] == dry["job"] and not dry_done.get("created")

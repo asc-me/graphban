@@ -41,7 +41,7 @@ from .state import repo_root
 from .supervisor import (
     DEFAULT_MAX_WORKERS, Limits, Merger, Wave, resolve_wave_base, saved_host_id, up,
 )
-from .tiers import TierTable
+from .tiers import LaneTiers, TierTable
 from . import matrix as matrix_mod
 from .watchdog import STALL_AFTER_S
 from . import spend as spend_mod
@@ -127,6 +127,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=_DESCRIPTION,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    # The version alone, last on the line: an installed `gban` reads the final word as the
+    # version. The source commit is on the drain's start line and in `doctor` (GRPH-2916).
     parser.add_argument("--version", action="version", version=f"gbfleet {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
@@ -530,6 +532,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--request", choices=["cheap", "frontier"], default=None,
         help="tier to REQUEST on each delegation this loop writes (PRD-35/36); default follows "
              "the brief's suggestion. Observational: the child declares what it actually is",
+    )
+    until.add_argument(
+        "--lane-tier", action="append", default=[], metavar="LANE=TIER",
+        help="request every delegation in LANE (frontend, backend, mixed) at TIER (cheap, "
+             "frontier or s), repeatable (GRPH-2913). Outranks --request for that lane; other "
+             "lanes keep --request, else the brief's suggestion. A bounce's needs_tier and a "
+             "block parent still outrank it. E.g. --lane-tier frontend=frontier",
     )
     until.add_argument(
         "--tier", action="append", default=[], metavar="NAME=ADAPTER[:MODEL[@EFFORT]]",
@@ -1746,6 +1755,7 @@ def _until(args) -> int:
 
     try:
         tiers = TierTable.parse(args.tier)
+        lane_tiers = LaneTiers.parse(args.lane_tier)
     except ValueError as exc:
         print(f"gbfleet until: {exc}", file=sys.stderr)
         return 2
@@ -1897,6 +1907,7 @@ def _until(args) -> int:
             budget=args.budget or None,
             shared=_shared_servers(args),
             tiers=tiers,
+            lane_tiers=lane_tiers,
             launch_for=lambda name, model="", entitlement=None, tuning=None: make_adapter_factory(
                 name, None, model, tuning, entitlement=entitlement),
             matrix=matrix_mod.load(Path(args.matrix)) if args.matrix else matrix_mod.load(),
@@ -2744,14 +2755,22 @@ def _check_touchpoints(args) -> int:
         if client is not None:
             client.close()
 
+    # GRPH-2958: a file declared only by `file::symbol` is judged by the symbols changed in it,
+    # as the supervisor's gate judges it. Read only when such a declaration is there.
+    symbols = (tp_mod.checkout_symbols(args.path)
+               if any("::" in d for d in args.declared or []) else None)
     missing = tp_mod.gate_missing(
         measured, args.declared, ignore=lambda path, paths=allowed: is_generated(path, paths),
+        symbols=symbols,
     )
     foreign, theirs = tp_mod.foreign_in_checkout(args.path, args.item or "")
     said = gate_report(missing, item_id=args.item, foreign=foreign, theirs=theirs)
     text = said or "touchpoint gate: every changed file is covered by a declared touchpoint"
     if why:
         text = f"{text}\n{RULE_UNREAD} ({why})"
+    # GRPH-2916. The same words a supervisor's hold uses, so the two can be compared.
+    base = tp_mod.checkout_base(args.path)
+    text += f"\nmeasured from {base[:12]}" if base else "\nmeasured from HEAD: no trunk ref"
     print(text)
     return 1 if said else 0
 

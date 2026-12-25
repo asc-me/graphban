@@ -229,6 +229,8 @@ def _payloads(client, auth, db, proj):
     # GRPH-2675 added the ids the offline sweep released on this call. Always present;
     # these holders are online, so nothing is released (test_fleet_presence.py covers a release).
     assert fleet.pop("requeued") == []
+    # GRPH-2844: added after this snapshot, and covered in test_review_siblings.py.
+    assert set(fleet.pop("review_siblings")) == {"building", "rechecks", "undeclared"}
     fleet = {k: v for k, v in fleet.items() if k not in drop}
     return _norm({
         "fleet": fleet,

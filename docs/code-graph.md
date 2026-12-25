@@ -44,6 +44,15 @@ does not unpin it either. A
 producer batch always wins, so the next since-run or full run restamps to its target. Batches
 without the marker behave as before on nodes the producer never stamped.
 
+## Which files have symbols
+
+`gban code map` records the names a file defines, so a touchpoint `file::Name` can reserve one
+function rather than the file. It reads Python (functions, classes, public class fields) and
+TypeScript or JavaScript (top-level functions and classes, exported consts). A name in any
+other language, or in a file that does not parse, reserves the whole file. `gban code map` and
+`gban code map service status` print, per language, how many files have symbols and how many
+have none; the service counts on its nightly full run.
+
 ## Related
 
 [links-graph.md](links-graph.md), [stack.md](stack.md), [fleet.md](fleet.md).

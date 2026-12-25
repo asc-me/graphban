@@ -1777,6 +1777,12 @@ class Prd(Base):
     # owner must not move with it. NULL for PRDs created before the column or with no user.
     created_by: Mapped[str | None] = mapped_column(String, nullable=True)
     promoted_sections: Mapped[list] = mapped_column(JSON, default=list)
+    # Provenance of a PRD filed through a project link (GRPH-2914), the facts an item
+    # carries under the same names. NULL project = not filed through a link; NULL agent =
+    # the call had none.
+    filed_from_project_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # Opt-in to a standing watcher (GRPH-P115 D2): a PRD-approved watcher starts only PRDs
     # that carry this. Per PRD, set by a person who owns the PRD or administers the project.
     watcher_opt_in: Mapped[bool] = mapped_column(
@@ -1862,6 +1868,22 @@ class Prd(Base):
     @property
     def linked_keys(self) -> list[str]:
         return [_key_of(self, i, "item") for i in (self.linked or [])]
+
+    @property
+    def filed_from(self) -> dict | None:
+        """Provenance of a PRD filed through a project link, or None when it was not.
+
+        `withdrawn` is present only when the filing project took the PRD back."""
+        if not self.filed_from_project_id:
+            return None
+        out = {
+            "project_id": self.filed_from_project_id,
+            "agent_id": self.filed_by_agent_id,
+            "key_id": self.filed_by_key_id,
+        }
+        if (self.close_record or {}).get("mode") == "withdrawn":
+            out["withdrawn"] = True
+        return out
 
     @property
     def closed_at(self) -> datetime | None:
