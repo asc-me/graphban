@@ -1,4 +1,4 @@
-import { Activity, BarChart3, BookOpen, Brain, Building2, ChartLine, ChevronDown, ChevronsUpDown, ClipboardCheck, Gauge, GitBranch, Hammer, History, Layers, LayoutGrid, Link as LinkIcon, ListChecks, Map, MessageSquare, PanelLeftClose, PanelLeftOpen, Plug, PlayCircle, Radar, Radio, Server, Settings, ShieldCheck, Star, Users, UsersRound, Workflow } from "lucide-react";
+import { Activity, BarChart3, BookOpen, Brain, Building2, ChartLine, ChevronDown, ChevronsUpDown, ClipboardCheck, Gauge, GitBranch, Hammer, History, Layers, LayoutGrid, Link as LinkIcon, ListChecks, Map, MessageSquare, PanelLeftClose, PanelLeftOpen, Plug, PlayCircle, Radar, Radio, Server, Settings, ShieldCheck, Star, Timer, Users, UsersRound, Workflow } from "lucide-react";
 import * as React from "react";
 import { Link, NavLink, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -109,6 +109,7 @@ export const SECTIONS: SectionDef[] = [
       { view: "runs", icon: <PlayCircle size={15} />, label: "Runs", desc: "Every supervisor drain on this box" },
       { view: "harness", icon: <Gauge size={15} />, label: "Harness", desc: "Which agent can review which change" },
       { view: "impact", icon: <ChartLine size={15} />, label: "Impact", desc: "What the gates caught and what got fixed" },
+      { view: "flow", icon: <Timer size={15} />, label: "Flow", desc: "Where build time goes, ready to merged" },
     ],
   },
 ];

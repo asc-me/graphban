@@ -5285,3 +5285,118 @@ export interface ItemPieces {
   pieces: ItemPiece[] | null;
   counts: Record<ItemPiece["state"], number> | null;
 }
+
+// ---- Flow page (GRPH-2984, P146) -----------------------------------------------------------
+
+export type FlowStageName =
+  | "ready" | "starting" | "building" | "waiting_for_review" | "reviewing"
+  | "waiting_for_rework" | "blocked" | "waiting_to_merge";
+
+/** The headline. A null is "nothing merged in this period", never a zero. */
+export interface FlowHeadline {
+  items_merged: number;
+  median_hours: number | null;
+  p90_hours: number | null;
+  no_bounce_share: number | null;
+}
+
+export interface FlowCoverage {
+  measured: boolean;
+  measured_from: string | null;
+  reason: "retention" | "log" | "backfill" | null;
+  start: string;
+  end: string | null;
+}
+
+export interface FlowCiPanel {
+  measured: boolean;
+  reason: string | null;
+  runs: number;
+  not_measured: number;
+  mean_elapsed_seconds: number | null;
+  mean_job_runner_wait_seconds: number | null;
+  mean_job_running_seconds: number | null;
+  overlaps: "review";
+  label: string;
+  in_total: false;
+}
+
+export interface FlowFinding {
+  rule: string;
+  stage: string;
+  title: string;
+  hours: number;
+  share: number;
+  items: string[];
+  try: string;
+}
+
+export interface FlowItemRow {
+  item: string;
+  hours: number;
+  stages: Partial<Record<FlowStageName, number>>;
+}
+
+export interface FlowCompared {
+  current: number | null;
+  baseline: number | null;
+  difference: number | null;
+}
+
+export type FlowCompareMode = "previous" | "date" | "release";
+
+export interface FlowComparison {
+  mode: FlowCompareMode;
+  label: string | null;
+  at: string | null;
+  baseline: { start: string; end: string; coverage: FlowCoverage; headline: FlowHeadline; item_count: number; total: { hours: number } };
+  values: Record<"items_merged" | "median_hours" | "p90_hours" | "no_bounce_share" | "total_hours" | "item_count", FlowCompared>;
+}
+
+export interface FlowPage {
+  project_id: string;
+  filters: { prd: string | null; line: string | null; kind: string | null };
+  start: string;
+  end: string;
+  coverage: FlowCoverage;
+  headline: FlowHeadline;
+  item_count: number;
+  total: { hours: number };
+  stage_bar: { total_hours: number; stages: { stage: FlowStageName; hours: number; share: number | null }[] };
+  ci: FlowCiPanel;
+  findings: FlowFinding[] | null;
+  findings_held: { reason: string; min_items: number; item_count: number } | null;
+  slowest: FlowItemRow[];
+  merged: { item: string; ready_to_merged_hours: number; bounced: boolean }[];
+  available_filters: { prds: string[]; lines: string[]; kinds: string[] };
+  comparison: FlowComparison | null;
+}
+
+export interface FlowPageQuery {
+  days: number;
+  prd?: string;
+  line?: string;
+  kind?: string;
+  compare?: FlowCompareMode;
+  /** ISO date: the moment the "before" side ends (date and release). */
+  at?: string;
+  label?: string;
+}
+
+export interface FlowItemTimeline {
+  item: string;
+  stage_bar: {
+    stages: { stage: FlowStageName; started_at: string | null; ended_at: string | null; hours: number | null; open: boolean; derived: boolean }[];
+    ready_to_merged_hours: number | null;
+    handout_to_merged_hours: number | null;
+    measured: boolean;
+  };
+  ci: {
+    overlaps: "review";
+    label: string;
+    in_total: false;
+    measured: boolean;
+    reason: string | null;
+    runs: { measured: boolean; elapsed_seconds: number | null; jobs: { name: string; runner_wait_seconds: number | null; running_seconds: number | null }[] }[];
+  };
+}
