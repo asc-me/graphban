@@ -896,6 +896,10 @@ from app.routers import me_alerts as me_alerts_routes  # noqa: E402
 app.include_router(me_alerts_routes.router, prefix=API)
 from app.routers import https as https_routes  # noqa: E402
 app.include_router(https_routes.router, prefix=API)
+# OAuth discovery for the MCP endpoint (GRPH-3068, P148): the RFC 9728 / RFC 8414 documents
+# live under the root `/.well-known/`, so this router has no /api prefix.
+from app.routers import oauth as oauth_routes  # noqa: E402
+app.include_router(oauth_routes.router)
 app.include_router(projects.router, prefix=API)
 app.include_router(projects.links_router, prefix=API)
 app.include_router(items.router, prefix=API)

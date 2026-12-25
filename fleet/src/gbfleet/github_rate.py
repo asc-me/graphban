@@ -83,8 +83,10 @@ def _limit_kind(text: str) -> str:
 def _probe_login(repo: Path | str) -> str | None:
     """Ask `gh` which login this host acts as. None when it cannot be asked. The suite
     pins this so no test reaches the real GitHub for an identity."""
+    from . import github_token
+    if github_token.gh_refusal():
+        return None  # GRPH-2874: the person's login is not asked in the holder's place
     try:
-        from . import github_token
         done = subprocess.run(
             ["gh", "api", "user", "--jq", ".login"], cwd=str(repo),
             capture_output=True, text=True, timeout=15, env=github_token.env())
@@ -99,8 +101,10 @@ def _probe_rate_reset(limit: str) -> float | None:
     is exempt from the limit itself, so asking it while held costs nothing. The suite
     pins this so no test reaches the real GitHub for a reset."""
     resource = "graphql" if limit == "graphql" else "core"
+    from . import github_token
+    if github_token.gh_refusal():
+        return None  # GRPH-2874
     try:
-        from . import github_token
         done = subprocess.run(
             ["gh", "api", "rate_limit", "--jq", f".resources.{resource}.reset"],
             capture_output=True, text=True, timeout=15, env=github_token.env())

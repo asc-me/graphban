@@ -712,7 +712,9 @@ def post_github_token(body: GithubTokenIn, db: Session = Depends(get_db),
     Authenticated by the drain credential, like `/drain-host`: the supervisor's coordination
     with the box, not an agent's act (PRD-22 §4). No credential is a 401; a project this key
     cannot write is a 404; an agent not on this key a 422. A box with no App, or a repository
-    the App does not reach, is a 422 naming which — the host falls back to the person's token.
+    the App does not reach, is a 422 naming which. The body's `holder` says whether the host may
+    fall back to the person's login: null (no holder at all) is the only answer that lets it;
+    a named holder that gave no token means `gh` is not run as the person (GRPH-2874).
     The token is returned to the asking host only and recorded encrypted until it expires.
     """
     from app.services import drains as drains_svc
@@ -727,7 +729,15 @@ def post_github_token(body: GithubTokenIn, db: Session = Depends(get_db),
             db, project_id=pid, agent_id=agent, api_key_id=key.id,
             drain_ref=body.drain or "", scope_ref=body.scope or "", host=body.host,
             host_id=body.host_id, allowed_project_ids=authz.key_writable_ids(db, key))
+    except drains_svc.HolderRefused as exc:
+        # GRPH-2874. A holder exists and gave no token: `holder` names it, and the host
+        # does not fall back to the person's `gh` login.
+        return JSONResponse(status_code=422,
+                            content={"detail": str(exc), "holder": exc.holder})
     except drains_svc.DrainRefused as exc:
+        if str(exc) == drains_svc.NO_GITHUB_HOLDER:
+            # No holder at all: `holder: null` is the one answer the host may fall back on.
+            return JSONResponse(status_code=422, content={"detail": str(exc), "holder": None})
         raise HTTPException(422, str(exc)) from exc
     except drains_svc.DrainNotFound as exc:
         raise HTTPException(404, str(exc)) from exc

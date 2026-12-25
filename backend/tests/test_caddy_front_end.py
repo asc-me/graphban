@@ -21,8 +21,20 @@ def test_proxied_paths_are_not_rewritten():
     API sees while still following a redeploy, so the re-resolution harness stays green."""
     assert not re.search(r"^\s*(rewrite|uri|handle_path)\b", _code(), re.M)
     passes = re.findall(r"reverse_proxy\s+(\S+)", _code())
-    assert len(passes) == 3, passes  # org subdomains, /api/*, /health
+    assert len(passes) == 4, passes  # org subdomains, /api/*, OAuth discovery, /health
     assert all(p == "{$API_SCHEME}://{$API_UPSTREAM}" for p in passes), passes
+
+
+def test_oauth_discovery_reaches_the_api_not_the_spa():
+    """GRPH-3068: RFC 9728 / RFC 8414 documents live at the root `/.well-known/`, which the SPA
+    fallback would otherwise answer with index.html."""
+    m = re.search(r"@oauth_discovery path ([^\n]+)", _code())
+    assert m, "no @oauth_discovery matcher"
+    paths = m.group(1).split()
+    for p in ("/.well-known/oauth-protected-resource/*", "/.well-known/oauth-authorization-server",
+              "/.well-known/openid-configuration"):
+        assert p in paths
+    assert "handle @oauth_discovery {" in _code()
 
 
 def test_spa_is_the_fallback_and_history_routes_resolve_to_index():

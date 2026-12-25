@@ -454,6 +454,9 @@ def _wave_prs(repo: Path) -> list[dict] | None:
         # the REST core quota: a spent REST budget is not asked again before the reset.
         # The gate's answer reads as the same limit, so this is an unread listing — the
         # prune deletes nothing.
+        refused = github_token.refused_gh(argv[1:])
+        if refused is not None:
+            return refused  # GRPH-2874: unread, never read as the person
         blocked = github_rate.gate(repo, limit="rest")
         if blocked is not None:
             return blocked
