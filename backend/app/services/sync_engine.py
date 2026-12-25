@@ -28,7 +28,7 @@ from sqlalchemy import select, and_
 from sqlalchemy.orm import Session
 
 from app.models import SyncFingerprint, TrackerMirror, TrackerLink, utcnow
-from app.services.linear import LinearIssue, LINEAR_STATE_TYPE_TO_STATUS
+from app.services.linear import LinearIssue, LINEAR_STATE_TYPE_TO_STATUS, NEVER_WRITTEN_BACK
 
 logger = logging.getLogger("graphban.sync_engine")
 
@@ -103,7 +103,12 @@ def fingerprint_write(
 
     Returns the fingerprint row. The write_token is deterministic from the
     components, so a second call with the same inputs produces the same token.
+
+    Description is never written back, so there is no outbound description write
+    to fingerprint: a call for it is refused rather than recorded.
     """
+    if field_name in NEVER_WRITTEN_BACK:
+        raise ValueError(f"'{field_name}' is never written back to the tracker; nothing to fingerprint")
     token = _write_token(link_id, issue_id, field_name, expected_version)
     fp = SyncFingerprint(
         id=_gen_fp_id(),

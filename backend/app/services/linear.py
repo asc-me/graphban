@@ -62,6 +62,26 @@ STATUS_TO_LINEAR_STATE_TYPE: dict[str, str] = {
     "done": "completed",
 }
 
+# The constrained write-back set (PRD-P136 §Linear on the record): the tracker
+# stays authoritative, and Graphban writes back status, comments, and assignee
+# only. Description is read from the tracker and never written back.
+WRITE_BACK_FIELDS: frozenset[str] = frozenset({"status", "comment", "assignee"})
+NEVER_WRITTEN_BACK: frozenset[str] = frozenset({"description"})
+
+
+def check_write_back(field_name: str) -> None:
+    """Refuse a write-back of any field outside WRITE_BACK_FIELDS, naming why."""
+    if field_name in NEVER_WRITTEN_BACK:
+        raise LinearError(
+            f"'{field_name}' is never written back to Linear: the tracker is authoritative "
+            "and write-back is status, comments, and assignee only"
+        )
+    if field_name not in WRITE_BACK_FIELDS:
+        raise LinearError(
+            f"'{field_name}' is not in the Linear write-back set "
+            f"({', '.join(sorted(WRITE_BACK_FIELDS))})"
+        )
+
 # Linear GraphQL rate limit: 50 points/second, bucket of 1500. Queries cost 1-10 points.
 # Track remaining budget and back off when low.
 _RATE_LIMIT_THRESHOLD = 50  # pause when remaining drops below this
@@ -677,7 +697,10 @@ def update_issue_status(
     team_id: str,
 ) -> dict:
     """Update an issue's status. Maps Graphban status → Linear workflow state.
-    Returns the updated issue data."""
+    Returns the updated issue data with `canonical_status`: the Graphban status the
+    resulting Linear state type maps to through LINEAR_STATE_TYPE_TO_STATUS — the
+    tracker's state, not the requested one, is what Graphban records."""
+    check_write_back("status")
     if target_status not in VALID_STATUSES:
         raise LinearError(f"Invalid status: {target_status}")
     states = fetch_team_states(client, team_id)
@@ -689,11 +712,15 @@ def update_issue_status(
     result = data.get("issueUpdate", {})
     if not result.get("success"):
         raise LinearError("Linear issueUpdate (status) returned success=false")
-    return result.get("issue", {})
+    issue = dict(result.get("issue") or {})
+    state_type = (issue.get("state") or {}).get("type") or target_type
+    issue["canonical_status"] = LINEAR_STATE_TYPE_TO_STATUS.get(state_type, "backlog")
+    return issue
 
 
 def add_comment(client: LinearClient, issue_id: str, body: str) -> dict:
     """Add a comment to a Linear issue."""
+    check_write_back("comment")
     data = client.graphql(_ADD_COMMENT_MUTATION, {"issueId": issue_id, "body": body})
     result = data.get("commentCreate", {})
     if not result.get("success"):
@@ -707,6 +734,7 @@ def update_assignee(
     assignee_id: str | None,
 ) -> dict:
     """Update an issue's assignee. Pass None to unassign."""
+    check_write_back("assignee")
     data = client.graphql(_UPDATE_ASSIGNEE_MUTATION, {"id": issue_id, "assigneeId": assignee_id})
     result = data.get("issueUpdate", {})
     if not result.get("success"):
