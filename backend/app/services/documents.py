@@ -514,11 +514,76 @@ def _doc_status(doc: Document, chunk: DocumentChunk, approved: bool) -> str:
     return "approved" if approved else "draft"
 
 
+# `search_docs(kinds=...)` (GRPH-3000). `prd` is PRD baselines, `draft` is draft PRDs (and
+# draft design rows), `design` is approved design documents. `preamble`, `reference` and
+# `contract` are never the spec: searched only when named, and every hit names its kind.
+SEARCH_KINDS = ("prd", "draft", "design", "preamble", "reference", "contract")
+# What the Specs page search box reads when it names no kinds.
+DEFAULT_SEARCH_KINDS = ("prd", "draft")
+
+
+def parse_kinds(raw: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...] | None:
+    """`kinds` as given (comma-separated or a list), or None when it names none. An unknown
+    kind is refused, never silently dropped."""
+    if raw is None:
+        return None
+    parts = raw.split(",") if isinstance(raw, str) else list(raw)
+    kinds = tuple(dict.fromkeys(k.strip() for k in parts if k and k.strip()))
+    bad = [k for k in kinds if k not in SEARCH_KINDS]
+    if bad:
+        raise errors.Validation(f"unknown search kind(s): {', '.join(bad)}",
+                                hint=f"one of {', '.join(SEARCH_KINDS)}")
+    return kinds or None
+
+
+def _text_only_cands(db: Session, project_id: str, kinds: tuple[str, ...]) -> list[dict]:
+    """Preamble and contract chunks: stored, never embedded, so matched by text only.
+
+    The preamble is this project's governing one. A contract is the governing contract on each
+    live link this project is an end of — the same rows the Specs library lists — wherever
+    the document is held."""
+    out: list[dict] = []
+    docs: list[tuple[Document, dict]] = []
+    if "preamble" in kinds:
+        pre = db.scalars(select(Document).where(
+            Document.project_id == project_id, Document.kind == "preamble",
+            Document.set_id == "", Document.screen == "", Document.governing.is_(True),
+        ).order_by(Document.version.desc())).first()
+        if pre is not None:
+            docs.append((pre, {}))
+    if "contract" in kinds:
+        from sqlalchemy import or_
+
+        from app.models import ProjectLink
+        from app.services import project_links as links_svc
+
+        for link in db.scalars(select(ProjectLink).where(
+                or_(ProjectLink.from_project_id == project_id,
+                    ProjectLink.to_project_id == project_id),
+                ProjectLink.removed_at.is_(None)).order_by(ProjectLink.id)):
+            doc = links_svc.load_contract(db, link, missing="soft")
+            if doc is not None:
+                docs.append((doc, {"link_id": link.id}))
+    for doc, extra in docs:
+        for c in sorted(doc.chunks, key=lambda c: c.ordinal):
+            if not c.governing:
+                continue
+            out.append({"source_id": doc.id, "document_id": doc.id, "kind": doc.kind,
+                        "status": doc.kind, **extra, "version": doc.version,
+                        "heading": c.heading, "text": c.text, "content_hash": c.content_hash})
+    return out
+
+
 def search_docs(
     db: Session, project_id: str, query: str, *, top_k: int = 10, include_drafts: bool = False,
     include_design: bool = False, include_reference: bool = False,
+    kinds: str | list[str] | tuple[str, ...] | None = None, status: str | None = None,
 ) -> dict:
     """Search the governing text: baselined PRD chunks, plus design chunks on request.
+
+    `kinds` (GRPH-3000), when given, decides what is searched and the `include_*` flags are
+    ignored; when absent the flags decide, as before. `status`, when given, keeps only hits
+    whose `status` it names (comma-separated).
 
     Ranked by vector when the query and a chunk both have one; a chunk stored without a vector
     is matched by substring (`match: "text"`). A cosine and a term count do not compare, so
@@ -531,6 +596,17 @@ def search_docs(
     terms = [t for t in re.findall(r"\w+", (query or "").lower()) if t]
     if not terms:
         raise errors.Validation("query is empty")
+    named = parse_kinds(kinds)
+    if named is not None:
+        include_drafts, include_design = "draft" in named, "design" in named
+        include_reference = "reference" in named
+        search = named
+    else:
+        search = ("prd",) + (("draft",) if include_drafts else ()) + (
+            ("design",) if include_design else ()) + (
+            ("reference",) if include_reference else ())
+    include_baselines = "prd" in search
+    statuses = {x.strip() for x in (status or "").split(",") if x.strip()}
 
     def lexical(hit: dict) -> tuple[int, int]:
         """(distinct query terms present, total occurrences). Distinct terms come first, so a
@@ -554,7 +630,7 @@ def search_docs(
                                    "version": prd.version, "status": "draft", "heading": heading,
                                    "text": text, "content_hash": content_hash(prd.body)}, None))
             continue
-        if prd.id not in indexed_prds:
+        if prd.id not in indexed_prds and include_baselines:
             # A baseline frozen before the index existed. Search is a read: match its body
             # lexically here and leave the write (and the embedding) to `/memory/backfill`.
             digest = content_hash(base.body)
@@ -570,10 +646,12 @@ def search_docs(
     latest_ref: dict[str, int] = {}
     for c, doc in rows:
         if doc is None:  # PRD baseline chunk
-            status = "baseline" if c.governing else "superseded"
-            if status == "superseded" and not include_drafts:
+            st = "baseline" if c.governing else "superseded"
+            if st == "superseded" and not include_drafts:
                 continue
-            hit = {"source_id": c.prd_id, "prd_id": c.prd_id, "kind": "prd", "status": status}
+            if st == "baseline" and not include_baselines:
+                continue
+            hit = {"source_id": c.prd_id, "prd_id": c.prd_id, "kind": "prd", "status": st}
         else:
             if doc.kind == REFERENCE and not doc.governing:
                 # Never the spec: only on request, only the newest version of each title
@@ -594,17 +672,20 @@ def search_docs(
                 continue
             if doc.id not in verdicts:
                 verdicts[doc.id] = spec_alignment.approved(db, doc)
-            status = _doc_status(doc, c, verdicts[doc.id])
-            if status in ("draft", "superseded"):
+            st = _doc_status(doc, c, verdicts[doc.id])
+            if st in ("draft", "superseded"):
                 if not include_drafts:
                     continue
             elif not include_design:
                 continue
-            hit = {"source_id": doc.id, "document_id": doc.id, "kind": doc.kind, "status": status}
-            if status == "stale" and doc.stale_reason in ("preamble", "prd_baseline"):
+            hit = {"source_id": doc.id, "document_id": doc.id, "kind": doc.kind, "status": st}
+            if st == "stale" and doc.stale_reason in ("preamble", "prd_baseline"):
                 hit["stale_reason"] = doc.stale_reason
         hit.update(version=c.version, heading=c.heading, text=c.text, content_hash=c.content_hash)
         cands.append((hit, c.embedding))
+    cands.extend((hit, None) for hit in _text_only_cands(db, project_id, search))
+    if statuses:
+        cands = [(h, v) for h, v in cands if h["status"] in statuses]
 
     from app.config import settings
     qvec = None
@@ -636,7 +717,9 @@ def search_docs(
     ranking = ("lexical" if not semantic else "semantic" if not lexical_hits else "mixed")
     out = {"results": hits, "ranking": ranking, "text_matches_cut": text_cut,
            "include_drafts": include_drafts, "include_design": include_design,
-           "include_reference": include_reference}
+           "include_reference": include_reference, "kinds": list(search)}
+    if status is not None:
+        out["status"] = sorted(statuses)
     if not include_reference:
         out["reference_note"] = ("reference documents were excluded; pass include_reference "
                                  "to search reviews, analyses and audits")

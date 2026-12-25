@@ -331,3 +331,16 @@ def _other_documents(db: Session, project_id: str, prd_keys: dict[str, str]) -> 
             "owner": doc.project_id == project_id,
         })
     return rows
+
+
+def search(db: Session, project_id: str, q: str, kinds: str | None = None,
+           status: str | None = None, top_k: int = 20) -> dict:
+    """The Specs page search box (GRPH-3000): `documents.search_docs` over REST.
+
+    `kinds` defaults to PRD baselines and draft PRDs. `preamble`, `reference` and `contract`
+    are searched only when named, and every hit carries its `kind`, so a non-governing
+    document is never read as the spec. A hit carries the document id and the heading the
+    reader opens at.
+    """
+    named = documents_svc.parse_kinds(kinds) or documents_svc.DEFAULT_SEARCH_KINDS
+    return documents_svc.search_docs(db, project_id, q, top_k=top_k, kinds=named, status=status)
