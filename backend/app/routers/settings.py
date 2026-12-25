@@ -393,11 +393,19 @@ class OriginAppInstallIn(OriginAppKeyIn):
     grants: list[dict] = []
 
 
+#: What an upload that did not parse is told after the reason: the check came before Origin.
+ORIGIN_NOT_ASKED = "Origin was not asked, and nothing was saved."
+
+
 def _install_origin_app(db: Session, user: User, body: OriginAppKeyIn, *,
                         installation_id: str | None = None, **new_installation):
     """Mint one test token with the uploaded key, then save; return the installations view.
 
-    Every refusal rolls back, so a refused install leaves no installation and no key."""
+    The upload is parsed before Origin is called (GRPH-2868): one that does not parse as an
+    Ed25519 private key is refused with 422, the refusal says the key is malformed, and no
+    request to Origin is made. Once the key parses, a failed test mint shows Origin's own
+    error text. Every refusal rolls back, so a refused install leaves no installation and no
+    key."""
     try:
         row = origin_app.install(db, app_id=body.app_id,
                                  origin_installation_id=body.origin_installation_id,
@@ -414,8 +422,11 @@ def _install_origin_app(db: Session, user: User, body: OriginAppKeyIn, *,
     except origin_app.OriginAppError as exc:
         db.rollback()
         if exc.code == origin_app.INSTALLATION_REQUIRED:
-            raise errors.Refused(422, exc.detail,
+            raise errors.Refused(422, f"{exc.detail} {ORIGIN_NOT_ASKED}",
                                  rule_id="installation.origin_installation_required") from None
+        if exc.code == origin_app.KEY_MALFORMED:
+            # Malformed input, not a policy refusal: a plain 422 that says the key is malformed.
+            raise HTTPException(422, f"{exc.detail} {ORIGIN_NOT_ASKED}") from None
         raise HTTPException(404 if exc.code == "not_installed" else 422, exc.detail) from None
     except ValueError as exc:  # grants a local save refuses
         db.rollback()
@@ -434,8 +445,9 @@ def install_new_origin_app(body: OriginAppInstallIn, db: Session = Depends(get_d
                            user: User = Depends(_operator)):
     """Install the Origin App on this box, the holder: one test token is minted with the
     uploaded key, and only then are the installation and its key saved. A test mint that
-    fails is refused with 422 naming Origin's error, and no installation is saved. A user API
-    key or a team admin key is refused before Origin is asked. Returns the installations
+    fails is refused with 422 naming Origin's error, and no installation is saved. An upload
+    that does not parse as an Ed25519 private key is refused with 422 as malformed before
+    Origin is asked — a user API key or a team admin key included. Returns the installations
     view; the key and the test token are never returned."""
     return _install_origin_app(db, user, body, account_label=body.account_label,
                                permissions=body.permissions, grants=body.grants)
@@ -446,7 +458,9 @@ def install_origin_app(installation_id: str, body: OriginAppKeyIn,
                        db: Session = Depends(get_db), user: User = Depends(_operator)):
     """Store the Origin App's private key on this box, the holder, and return the installations
     view. One test token is minted with the uploaded key first: a test mint that fails is
-    refused with 422 naming Origin's error and the key is not stored. A user API key or a
-    team admin key is refused with 422 (`origin_installation_required`): those do not act as
-    the installation, and the refusal says so. Nothing is written on a refusal."""
+    refused with 422 naming Origin's error and the key is not stored. A key file that does not
+    parse as an Ed25519 private key is refused with 422 saying the key is malformed, and
+    Origin is not asked. A user API key or a team admin key is refused with 422
+    (`origin_installation_required`): those do not act as the installation, and the refusal
+    says so. Nothing is written on a refusal."""
     return _install_origin_app(db, user, body, installation_id=installation_id)
