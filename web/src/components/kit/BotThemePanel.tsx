@@ -46,7 +46,7 @@ const SAMPLE: Record<string, { vendor: string; model: string }> = {
 const AXIS_WORD: Record<ThemeAxis, string> = { model: "Model", issue: "Issue type" };
 
 const selectCls =
-  "rounded border border-line bg-surface-2 px-1.5 py-0.5 text-xs text-fg focus-visible:outline focus-visible:outline-2";
+  "rounded border border-control bg-surface-2 px-1.5 py-0.5 text-xs text-fg focus-visible:outline focus-visible:outline-2";
 
 function AxisChoice({
   label,
@@ -175,7 +175,7 @@ export function BotThemePanel({ className }: { className?: string }) {
         <button
           type="button"
           onClick={reset}
-          className="rounded border border-line px-2 py-0.5 text-xs hover:bg-surface-3 focus-visible:outline focus-visible:outline-2"
+          className="rounded border border-control px-2 py-0.5 text-xs hover:bg-surface-3 focus-visible:outline focus-visible:outline-2"
         >
           Reset
         </button>
