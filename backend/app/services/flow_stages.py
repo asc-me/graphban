@@ -31,11 +31,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, event, func, inspect, select
+from sqlalchemy import JSON, Text, and_, case, cast, delete, event, func, inspect, or_, select
 from sqlalchemy.orm import Session
 
+from app import tagging
 from app.config import settings
-from app.models import Delegation, Enrolment, Event, FlowStage, Item, utcnow
+from app.models import Delegation, Enrolment, Event, FlowStage, Item, Project, ProjectTagHistory, utcnow
 
 READY = "ready"
 STARTING = "starting"
@@ -341,18 +342,54 @@ _STATUS_STAGE = {"in_progress": BUILDING, "review": WAITING_FOR_REVIEW, "blocked
                  "next": READY}
 
 
-def _event_stage(ev) -> str | None:
-    """`ev` is an `Event` or a row carrying its `action` and `meta`."""
-    if ev.action in _ACTION_STAGE:
-        return _ACTION_STAGE[ev.action]
-    status = (ev.meta or {}).get("status") if isinstance(ev.meta, dict) else None
-    if ev.action == "sign_off" or status == "done":
+def _event_stage(action: str, status: str | None) -> str | None:
+    """The stage an audit row put its item in. `status` is the row's `meta.status`, if any."""
+    if action in _ACTION_STAGE:
+        return _ACTION_STAGE[action]
+    if action == "sign_off" or status == "done":
         return "done"
-    if ev.action in ("update_item", "release_item") and status in _STATUS_STAGE:
+    if action in ("update_item", "release_item") and status in _STATUS_STAGE:
         return _STATUS_STAGE[status]
-    if ev.action == "release_item":
+    if action == "release_item":
         return READY
     return None
+
+
+def _status_of(db: Session):
+    """`meta.status` as SQL text, without sending `meta` to the app.
+
+    On Postgres `->>` decodes every escape it passes, and raises on one with no text form (a
+    NUL or half a surrogate pair in a pasted receipt). One such row would fail the backfill at
+    every boot, so the escapes are neutralised first. A status is plain ASCII and has none.
+    """
+    if db.get_bind().dialect.name != "postgresql":
+        return Event.meta["status"].as_string()
+    return cast(func.replace(cast(Event.meta, Text), "\\u", "\\/"), JSON)["status"].as_string()
+
+
+def _read_log(db: Session, refs: dict[str, str]) -> dict[str, list[tuple[datetime, str]]]:
+    """Item id -> its (time, stage) steps in log order, for the items `refs` names.
+
+    ONE pass over the log, however many items there are: `events.target_id` has no index, so
+    each filtered read is a full scan. Only rows that can name a stage are read, and of those
+    only four short columns. `meta` carries an item's whole evidence on each row, gigabytes
+    on a busy box, and this runs at boot.
+    """
+    status = _status_of(db)
+    rows = db.execute(
+        select(Event.target_id, Event.ts, Event.action,
+               case((Event.action.in_(("update_item", "release_item")), status))
+               .label("status"))
+        .where(or_(Event.action.in_((*_ACTION_STAGE, "sign_off", "release_item")),
+                   and_(Event.action == "update_item", status.in_((*_STATUS_STAGE, "done")))))
+        .order_by(Event.ts, Event.id))
+    out: dict[str, list[tuple[datetime, str]]] = {}
+    for target, ts, action, value in rows:
+        item_id = refs.get(target)
+        stage = _event_stage(action, value) if item_id else None
+        if stage is not None:
+            out.setdefault(item_id, []).append((_aware(ts), stage))
+    return out
 
 
 def backfill(db: Session, *, project_id: str | None = None) -> int:
@@ -363,49 +400,51 @@ def backfill(db: Session, *, project_id: str | None = None) -> int:
     two never overlap. An item the log says nothing about gets nothing, not an invented
     stage.
 
-    Reads and commits a chunk of items at a time. `events.target_id` has no index, so a read
-    per item would scan the whole log once per item, at boot. A run that dies part way keeps
-    the chunks it finished, and the next run skips them.
+    Reads the log once (`_read_log`), then writes and commits a chunk of items at a time. A
+    run that dies part way keeps the chunks it finished, and the next run skips them.
     """
-    stmt = select(Item.id).order_by(Item.id)
+    stmt = select(Item.id, Item.number, Item.project_id).order_by(Item.id)
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
     horizon = retention_horizon(db)
-    ids = list(db.scalars(stmt).all())
+    items = db.execute(stmt).all()
+    # The log names an item by its key at the time, which a tag change makes different from
+    # the stored id. A tag is never reused, so every tag the project has held is safe to match.
+    tags: dict[str, list[str]] = {}
+    for model, column in ((ProjectTagHistory, ProjectTagHistory.project_id), (Project, Project.id)):
+        for pid, tag in db.execute(select(column, model.tag)):
+            tags.setdefault(pid, []).append(tag)
+    refs = {tagging.render(tag, "item", number): item_id
+            for item_id, number, pid in items for tag in tags[pid]}
+    refs.update({item_id: item_id for item_id, _number, _pid in items})
+    log = _read_log(db, refs)
+    ids = [item_id for item_id, _number, _pid in items if item_id in log]
     written = 0
     for at in range(0, len(ids), _CHUNK):
-        written += _backfill_chunk(db, ids[at:at + _CHUNK], horizon)
+        written += _backfill_chunk(db, ids[at:at + _CHUNK], log, horizon)
         db.commit()
     return written
 
 
-def _backfill_chunk(db: Session, ids: list[str], horizon: datetime | None) -> int:
+def _backfill_chunk(db: Session, ids: list[str], log: dict[str, list[tuple[datetime, str]]],
+                    horizon: datetime | None) -> int:
     from app.services import fleet as fleet_svc
 
     rows_by: dict[str, list[FlowStage]] = {i: [] for i in ids}
     for row in db.scalars(select(FlowStage).where(FlowStage.item_id.in_(ids))
                           .order_by(FlowStage.started_at, FlowStage.id)):
         rows_by[row.item_id].append(row)
-    events_by: dict[str, list] = {i: [] for i in ids}
-    for ev in db.execute(select(Event.target_id, Event.ts, Event.action, Event.meta)
-                         .where(Event.target_id.in_(ids)).order_by(Event.ts, Event.id)):
-        events_by[ev.target_id].append(ev)
     written = 0
     for item in db.scalars(select(Item).where(Item.id.in_(ids))).all():
         rows = rows_by[item.id]
         if any(r.derived for r in rows):
             continue
         cutoff = _aware(rows[0].started_at) if rows else None
-        evs = events_by[item.id]
         steps: list[tuple[datetime, str | None]] = []
         built = False
-        for ev in evs:
-            ts = _aware(ev.ts)
+        for ts, stage in log[item.id]:
             if cutoff is not None and ts >= cutoff:
                 break
-            stage = _event_stage(ev)
-            if stage is None:
-                continue
             if stage == "done":
                 stage = (WAITING_TO_MERGE if fleet_svc.pr_recorded(item) else None)
             elif stage == READY and built:

@@ -633,25 +633,118 @@ def test_before_the_backfill_only_time_from_the_first_live_row_is_measured(clien
     assert fs.coverage(db, it.project_id, live)["measured"] is True
 
 
-def test_backfill_reads_the_log_per_chunk_not_per_item(client, key, db):
+def _log_reads(db, run) -> list[tuple[str, list[str]]]:
+    """(sql, result column names) of every statement `run` sends that reads item history from
+    `events`. The purge-horizon lookup reads the log by its own action and names no target."""
     from sqlalchemy import event as sa_event
 
-    it, t0 = _upgraded_box(client, key, db)
-    for n in range(4):
-        _event(db, db.get(Item, _item(client, key, f"more {n}")), "claim_next", t0)
-    db.commit()
     seen = []
 
-    def count(_c, _cur, sql, *_a):
+    def note(_c, cur, sql, *_a):
         if "FROM events" in sql and "target_id" in sql:
-            seen.append(sql)
+            seen.append((sql, [d[0] for d in cur.description]))
 
-    sa_event.listen(db.get_bind(), "before_cursor_execute", count)
+    sa_event.listen(db.get_bind(), "after_cursor_execute", note)
     try:
-        assert fs.backfill(db) >= 6
+        run()
     finally:
-        sa_event.remove(db.get_bind(), "before_cursor_execute", count)
-    assert len(seen) == 1
+        sa_event.remove(db.get_bind(), "after_cursor_execute", note)
+    return seen
+
+
+def test_backfill_reads_the_log_once_however_many_chunks(client, key, db, monkeypatch):
+    """`events.target_id` has no index: a read per chunk is a full scan per chunk, at boot.
+    Sabotage: move the `_read_log` call into the chunk loop."""
+    it, t0 = _upgraded_box(client, key, db)
+    more = [_item(client, key, f"more {n}") for n in range(4)]
+    db.query(FlowStage).delete()
+    for item in more:
+        _event(db, db.get(Item, item), "claim_next", t0)
+    db.commit()
+    chunks = []
+    real = fs._backfill_chunk
+    monkeypatch.setattr(fs, "_backfill_chunk",
+                        lambda db, ids, *a: chunks.append(len(ids)) or real(db, ids, *a))
+
+    counts = {}
+    for size in (500, 1):
+        monkeypatch.setattr(fs, "_CHUNK", size)
+        chunks.clear()
+        reads = _log_reads(db, lambda: fs.backfill(db))
+        counts[size] = (len(chunks), len(reads))
+        assert len(_rows(db, it.id)) == 2
+        assert all(len(_rows(db, item)) == 1 for item in more)
+        db.query(FlowStage).delete()
+        db.commit()
+    assert counts == {500: (1, 1), 1: (5, 1)}
+
+
+def test_backfill_does_not_load_event_meta(client, key, db):
+    """`meta` holds an item's whole evidence on every row: gigabytes on a busy box.
+    Sabotage: select `Event.meta` beside the status."""
+    _upgraded_box(client, key, db)
+    reads = _log_reads(db, lambda: fs.backfill(db))
+    assert [cols for _sql, cols in reads] == [["target_id", "ts", "action", "status"]]
+
+
+def test_backfill_filters_the_log_in_the_database(client, key, db, monkeypatch):
+    """Sabotage: drop the `where` from `_read_log`."""
+    it, t0 = _upgraded_box(client, key, db)
+    _event(db, it, "heartbeat", t0 + timedelta(minutes=5), status="in_progress")
+    _event(db, it, "update_item", t0 + timedelta(minutes=6), status="backlog")
+    _event(db, it, "update_item", t0 + timedelta(minutes=7))
+    db.commit()
+    seen = []
+    real = fs._event_stage
+    monkeypatch.setattr(fs, "_event_stage",
+                        lambda action, status: seen.append((action, status)) or real(action, status))
+    fs.backfill(db, project_id=it.project_id)
+    mine = [s for s in seen if s[0] in ("heartbeat", "update_item")]
+    assert mine == [("update_item", "review")]
+
+
+def test_backfill_reads_a_status_from_any_shape_of_meta(client, key, db):
+    """A release with no status is a return to ready, whatever its meta is; a receipt holding
+    an escape Postgres cannot decode does not cost the box its history. Sabotage: read
+    `Event.meta["status"]` on Postgres without neutralising the escapes."""
+    it, t0 = _upgraded_box(client, key, db)
+    db.query(Event).filter(Event.target_id == it.id).delete()
+    hour = timedelta(hours=1)
+    _event(db, it, "claim_next", t0)
+    _event(db, it, "update_item", t0 + hour, status="review",
+           evidence=[{"detail": "nul \x00, half a pair \ud83d, a path C:\\u0000"}])
+    for n, meta in enumerate((None, ["status"], "review", 5, {"status": None})):
+        _event(db, it, "claim_next", t0 + (2 + 2 * n) * hour)
+        db.add(Event(ts=t0 + (3 + 2 * n) * hour, actor_type="apikey", surface="mcp",
+                     action="release_item", target_id=it.id, project_id=it.project_id,
+                     meta=meta))
+    _event(db, it, "update_item", t0 + 20 * hour, status="done")
+    db.commit()
+    fs.backfill(db, project_id=it.project_id)
+    assert _stages(db, it.id) == [
+        fs.BUILDING, fs.WAITING_FOR_REVIEW, *[fs.BUILDING, fs.WAITING_FOR_REWORK] * 5]
+    assert _aware(_rows(db, it.id)[-1].ended_at) == t0 + 20 * hour
+
+
+def test_backfill_finds_history_logged_under_a_tag_the_project_no_longer_holds(client, key, db):
+    """The log carries the key of the day; a miss here would read as measured with no rows.
+    Sabotage: match only the stored id."""
+    from app.models import Project, ProjectTagHistory
+
+    it, t0 = _upgraded_box(client, key, db)
+    db.query(Event).filter(Event.target_id == it.id).delete()
+    project = db.get(Project, it.project_id)
+    db.add(ProjectTagHistory(tag="OLDTAG", project_id=project.id))
+    project.tag = "NEWTAG"
+    db.commit()
+    for n, (ref, action) in enumerate(((f"OLDTAG-{it.number}", "claim_next"),
+                                       (f"NEWTAG-{it.number}", "claim_review"),
+                                       (it.id, "sign_off"))):
+        db.add(Event(ts=t0 + timedelta(hours=n), actor_type="apikey", surface="mcp",
+                     action=action, target_id=ref, project_id=it.project_id))
+    db.commit()
+    fs.backfill(db, project_id=it.project_id)
+    assert _stages(db, it.id) == [fs.BUILDING, fs.REVIEWING]
 
 
 def test_backfill_does_not_restore_rows_past_retention(client, key, db, monkeypatch):
