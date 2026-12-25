@@ -551,3 +551,66 @@ def test_a_rate_limited_box_mint_answers_rate_limited_with_the_reset_and_stops_c
         assert out.token is None and "origin_rate_limited until" in out.detail
     assert first.reset_at == second.reset_at and first.reset_at.endswith("Z")
     assert len(limited.calls) == 1  # the second mint made no Origin call
+
+
+# ---- after a failed test mint (GRPH-2867) ---------------------------------------------------
+
+
+def _key_body(key) -> str:
+    """The base64 body of a PEM private key: the part that is the secret, whatever wraps it."""
+    return "".join(line for line in _pem(key).splitlines() if not line.startswith("-----"))
+
+
+def _rows_holding(text: str) -> list[str]:
+    """Every committed row, in every table, whose values carry `text` anywhere."""
+    from sqlalchemy import select
+
+    from app.db import Base
+    hits = []
+    with SessionLocal() as db:
+        for table in Base.metadata.sorted_tables:
+            for row in db.execute(select(table)).all():
+                if text in repr(tuple(row)):
+                    hits.append(table.name)
+    return hits
+
+
+def test_after_a_failed_test_mint_the_box_holds_no_copy_and_a_retry_is_its_own_attempt(
+        client, auth, monkeypatch):
+    """The acceptance: a failed test mint leaves no copy of the uploaded key on the box —
+    no installation, no key row, no event, no refusal that quotes it. The retry carries the
+    key uploaded for it, is judged alone, and the key it stores is that one."""
+    first, second = ed25519.Ed25519PrivateKey.generate(), ed25519.Ed25519PrivateKey.generate()
+    origin = _live(second.public_key()).install(monkeypatch)  # Origin holds the second's half
+    attempt = {"app_id": "app_1", "origin_installation_id": "oin_1", "account_label": "acme"}
+
+    r = client.post(NEW_ROUTE, headers=auth, json={**attempt, "private_key": _pem(first)})
+    assert r.status_code == 422, r.text
+    assert r.json()["rule_id"] == "installation.origin_test_mint"
+    assert _key_body(first) not in r.text
+    assert _saved() == ([], [])
+    assert _rows_holding(_key_body(first)) == []
+    assert _rows_holding(origin_app.fingerprint(first)) == []
+
+    r = client.post(NEW_ROUTE, headers=auth, json={**attempt, "private_key": _pem(second)})
+    assert r.status_code == 200, r.text
+    assert len(origin.calls) == 2
+    [inst], [key] = _saved()
+    assert inst.key_fingerprint == key.key_fingerprint == origin_app.fingerprint(second)
+    assert _rows_holding(_key_body(first)) == []  # the failed attempt left nothing behind
+
+
+@pytest.mark.parametrize("missing", ["app_id", "origin_installation_id"])
+def test_an_install_missing_an_id_is_refused_without_echoing_the_key(
+        client, auth, ed_key, monkeypatch, missing):
+    """Request validation's 422 echoes the whole body; the install's own refusal names what is
+    missing and quotes nothing the person sent."""
+    origin = _live(ed_key.public_key()).install(monkeypatch)
+    body = {"app_id": "app_1", "origin_installation_id": "oin_1", "private_key": _pem(ed_key)}
+    del body[missing]
+    r = client.post(NEW_ROUTE, headers=auth, json=body)
+    assert r.status_code == 422, r.text
+    assert _key_body(ed_key) not in r.text and "PRIVATE KEY" not in r.text
+    assert "app id" in r.json()["detail"]
+    assert origin.calls == []
+    assert _saved() == ([], [])

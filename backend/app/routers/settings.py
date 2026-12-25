@@ -378,11 +378,15 @@ def save_installation(body: InstallationIn, db: Session = Depends(get_db),
 
 class OriginAppKeyIn(BaseModel):
     """The Origin App installed in the customer's namespace (GRPH-2864): its app id, Origin's
-    id for the installation, and its Ed25519 private key. Never returned."""
+    id for the installation, and its Ed25519 private key. Never returned.
 
-    app_id: str
-    origin_installation_id: str
-    private_key: str
+    Every field defaults to empty so a missing one is refused by the install itself, naming
+    what is missing (GRPH-2867). A required field would be refused by request validation,
+    whose 422 echoes the whole request body back — the uploaded key with it."""
+
+    app_id: str = ""
+    origin_installation_id: str = ""
+    private_key: str = ""
 
 
 class OriginAppInstallIn(OriginAppKeyIn):

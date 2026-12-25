@@ -263,6 +263,10 @@ export interface InstallationView {
 }
 /** `catalog.state` is `unknown` until a pull succeeds and after one fails; the cached rows are
  *  still listed then, so an empty shelf under `unknown` is not "nothing installed". */
+/** POST /api/settings/installations/origin-app. `private_key` is sent once and never read back. */
+export interface OriginAppInstallBody {
+  app_id: string; origin_installation_id: string; private_key: string; account_label?: string;
+}
 export interface InstallationsPage {
   catalog: { state: "known" | "unknown"; reason: string | null; revision: number | null;
              pulled_at: string | null; failed_at: string | null };
@@ -913,6 +917,14 @@ export const api = {
   installations: () => request<InstallationsPage>("/settings/installations"),
   installationsPull: () =>
     request<InstallationsPage>("/settings/installations/pull", { method: "POST" }),
+  /** Install the Origin App on this box (GRPH-2866/2867). One test token is minted with the
+   *  uploaded key before anything is saved; a failed mint saves nothing. The key is
+   *  write-only: nothing returns it. */
+  installOriginApp: (body: OriginAppInstallBody) =>
+    request<InstallationsPage>("/settings/installations/origin-app", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   githubAppManifest: (body: { org: string; name: string }) =>
     request<GitHubAppManifest>("/settings/github-app/manifest", {
       method: "POST",
