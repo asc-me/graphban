@@ -42,6 +42,8 @@ class Console:
         self.requests: list[dict] = []
         self.answer = None
         self.next_id = 0
+        self.changed: dict[str, int] = {}  # id -> the revision that last changed the row
+        self.removed: dict[str, int] = {}  # id -> the revision that deleted it
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
@@ -60,9 +62,31 @@ class Console:
         return [r for r in self.requests
                 if r["method"] == method and r["path"].endswith(suffix)]
 
+    def gets(self) -> list[dict]:
+        return [r["params"] for r in self.requests if r["method"] == "GET"]
+
+    def _bump(self, ins_id: str) -> None:
+        self.revision += 1
+        self.changed[ins_id] = self.revision
+
+    def _catalog(self, raw: str | None) -> httpx.Response:
+        """The contract's GET: no `since` is a snapshot, a `since` is only what changed."""
+        if raw is None:
+            return httpx.Response(200, json={"revision": self.revision, "mode": "snapshot",
+                                             "installations": list(self.rows.values())})
+        since = int(raw)
+        if since > self.revision:
+            return httpx.Response(409, json={"detail": "unknown_revision",
+                                             "revision": self.revision})
+        return httpx.Response(200, json={
+            "revision": self.revision, "mode": "delta",
+            "installations": [row for i, row in self.rows.items() if self.changed[i] > since],
+            "removed": sorted(i for i, rev in self.removed.items()
+                              if rev > since and i not in self.rows)})
+
     def edit(self, ins_id: str, **fields) -> None:
         """Somebody else changed the row on the console."""
-        self.revision += 1
+        self._bump(ins_id)
         row = {**self.rows[ins_id], **fields, "base_hash": f"console-{self.revision}"}
         self.rows[ins_id] = row
         self.held.add(row["base_hash"])
@@ -80,8 +104,7 @@ class Console:
             return httpx.Response(401, json={"detail": "A sync credential is required."})
         path, method = request.url.path, request.method
         if path == PATH and method == "GET":
-            return httpx.Response(200, json={"revision": self.revision, "mode": "snapshot",
-                                             "installations": list(self.rows.values())})
+            return self._catalog(request.url.params.get("since"))
         if path == PATH and method == "POST":
             return self._publish(body)
         ins_id = path[len(PATH) + 1:].split("/")[0]
@@ -91,6 +114,7 @@ class Console:
             return self._credential(ins_id, body)
         if method == "DELETE":
             self.revision += 1
+            self.removed[ins_id] = self.revision
             del self.rows[ins_id]
             self.secrets.pop(ins_id, None)
             return httpx.Response(200, json={"id": ins_id, "revision": self.revision,
@@ -113,7 +137,7 @@ class Console:
         if ins_id is None:
             self.next_id += 1
             ins_id = f"cin_{self.next_id}"
-        self.revision += 1
+        self._bump(ins_id)
         holder = current["holder"] if current else "box"
         row = {k: v for k, v in body.items() if k not in ("parent_hash",)}
         row.update(id=ins_id, holder=holder, base_hash=pushed,
@@ -129,7 +153,7 @@ class Console:
             return httpx.Response(409, json={"detail": "holder_set", "fingerprint": held[1]})
         fingerprint = f"SHA256:{len(self.secrets) + 1}-{body['secret'][-4:]}"
         self.secrets[ins_id] = (body["secret"], fingerprint)
-        self.revision += 1
+        self._bump(ins_id)
         self.rows[ins_id] = {**self.rows[ins_id], "holder": "org", "fingerprint": fingerprint}
         self.rows[ins_id].pop("holder_deployment", None)
         return httpx.Response(200, json={"fingerprint": fingerprint, "holder": "org",
@@ -323,6 +347,65 @@ def test_a_person_can_publish_over_the_current_version_or_discard_the_change(
     sync.pull_catalog(db, transport=console.transport())
     db.expire_all()
     assert db.get(Installation, ins_id).account_label == "acme-again"
+
+
+def _pull(db, console) -> dict:
+    out = sync.pull_catalog(db, transport=console.transport())
+    db.expire_all()
+    return out
+
+
+def test_a_discard_after_a_pull_that_skipped_the_consoles_row_still_takes_it(
+        db, console, linked):
+    """The bounce on 7d3fb6235: the pull made during the conflict moves the revision past the
+    console's edit, so only a snapshot brings that row back after the discard."""
+    ins_id = _published(db, console)
+    _pull(db, console)  # the box is at the console's revision before anything moves
+    console.edit(ins_id, account="acme-console")
+    db.get(Installation, ins_id).account_label = "acme-box"
+    db.commit()
+    assert _publish(db, console, ins_id).status == "conflict"
+
+    during = _pull(db, console)  # a delta that carries the console's row; the box skips it
+    assert console.gets()[-1] == {"since": "1"}
+    assert during["catalog"]["revision"] == console.revision
+    assert db.get(Installation, ins_id).account_label == "acme-box"
+    assert _pull(db, console)["shelves"]["forge"][0]["account_label"] == "acme-box"
+    assert console.gets()[-1] == {"since": str(console.revision)}  # an empty delta
+
+    assert sync.discard_local_change(db, installation_id=ins_id)
+    after = _pull(db, console)
+
+    assert console.gets()[-1] == {}  # the pull after a discard is a snapshot
+    row = db.get(Installation, ins_id)
+    assert row.account_label == "acme-console"
+    assert row.base_hash == console.rows[ins_id]["base_hash"]
+    assert row.publish_conflict is None
+    assert after["catalog"]["state"] == "known"
+    assert after["catalog"]["revision"] == console.revision
+    _pull(db, console)
+    assert console.gets()[-1] == {"since": str(console.revision)}  # and deltas resume
+
+
+def test_a_discard_whose_snapshot_fails_is_unknown_and_the_next_pull_snapshots_again(
+        db, console, linked):
+    ins_id = _published(db, console)
+    _pull(db, console)
+    console.edit(ins_id, account="acme-console")
+    db.get(Installation, ins_id).account_label = "acme-box"
+    db.commit()
+    assert _publish(db, console, ins_id).status == "conflict"
+    _pull(db, console)
+    assert sync.discard_local_change(db, installation_id=ins_id)
+
+    console.answer = httpx.ReadTimeout("slow")
+    failed = _pull(db, console)
+    assert failed["catalog"]["state"] == "unknown"
+    assert db.get(Installation, ins_id).account_label == "acme-box"  # the cache stays
+
+    _pull(db, console)
+    assert console.gets()[-1] == {}
+    assert db.get(Installation, ins_id).account_label == "acme-console"
 
 
 def test_unknown_parent_keeps_the_copy_and_is_not_pushed_over(db, console, linked):

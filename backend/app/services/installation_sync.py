@@ -531,12 +531,21 @@ def publish_installation(db: Session, *, installation_id: str, over_current: boo
 
 
 def discard_local_change(db: Session, *, installation_id: str) -> bool:
-    """A person gives up this box's refused change: the conflict is cleared, so the next pull
-    takes the console's row. False when there was no conflict. Commits."""
+    """A person gives up this box's refused change: the conflict is cleared, and the next pull
+    is a snapshot, which takes the console's row. False when there was no conflict. Commits.
+
+    The snapshot is what makes the discard real. A pull made while the conflict stood skipped
+    the console's row and still moved `revision` past it, so a delta from that revision would
+    never carry the row again and the refused change would stay for good. Dropping the
+    revision sends the next pull without `since`. Until that pull lands the row still shows
+    this box's change; the conflict is gone, so nothing protects it from the pull."""
     inst = db.get(Installation, installation_id)
     if inst is None or not inst.publish_conflict:
         return False
     inst.publish_conflict, inst.publish_current_hash = None, None
+    state = db.get(InstallationCatalog, CATALOG_ID)
+    if state is not None:
+        state.revision = None
     db.commit()
     return True
 
