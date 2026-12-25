@@ -467,14 +467,15 @@ def mint(db: Session, *, installation_id: str, repo_url: str,
     minted = data.get("token")
     if not isinstance(minted, str) or not minted:
         raise GitLabError("gitlab_error", "GitLab answered without a project access token")
-    token_id = data.get("id")
-    if isinstance(token_id, bool) or not isinstance(token_id, (int, str)) or token_id == "":
+    raw_id = data.get("id")
+    token_id = (str(raw_id).strip()
+                if isinstance(raw_id, (int, str)) and not isinstance(raw_id, bool) else None)
+    if not token_id:
         # Without GitLab's id the token cannot be revoked when its window ends, so it would
         # live until GitLab's own expiry. It is dropped here and nobody receives it.
         raise GitLabError("gitlab_error",
                           "GitLab answered without the project access token's id, so the "
                           "token could not be revoked within the hour. It was not handed out.")
-    token_id = str(token_id)
     gitlab_expiry = _gitlab_expiry(data.get("expires_at"))
     window_end = now + TOKEN_MAX_TTL - REVOKE_SLACK
     expires_at = min(gitlab_expiry or window_end, window_end)
