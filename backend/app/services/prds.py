@@ -10634,8 +10634,13 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     found: dict[str, dict] = {}
 
     creates: dict[str, str] = {}
+    #: Every path a placement rule offered, kept or not. A name that resolved and was then
+    #: left out (a read, a web path in a backend piece) is still a name the text gave.
+    offered: list[str] = []
 
     def add(path: str, evidence: str, create: bool = False, outright: bool = False) -> None:
+        if path:
+            offered.append(path)
         if (not create and not outright and "web" in example_layers and not describes_ui
                 and touchpoint_area(path).lower() == "web"):
             return
@@ -10688,6 +10693,7 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     for _order, path, evidence, create in _resolve_named_things(nodes, raw, edges, creates,
                                                                 qualifiers,
                                                                 commands=listed_commands):
+        offered.append(path)
         named_here = _NAMES_BACKTICK.search(evidence or "")
         if not create and named_here and _unchanged_read_path(raw, named_here.group(1)):
             # GRPH-2680. The section named the tool as a path that already exists and
@@ -10784,11 +10790,16 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
         add(entry["path"], entry["evidence"], entry["create"])
         if entry.get("records") and entry["path"] in found:
             found[entry["path"]].setdefault("records", []).extend(entry["records"])
-    # GRPH-3061. P151's "Terminal behaviour" names no file, symbol or command; the PRD is
-    # about gban's output, so the section's work is gban's code, and a search hit outside it
-    # (a backend file whose summary also says "output") is not.
+    # GRPH-3061. P151's "Terminal behaviour" names no file and no command, and nothing in
+    # it resolves; the PRD is about gban's output, so the section's work is gban's code, and
+    # a search hit outside it (a backend file whose summary also says "output") is not.
+    # Only when the text gave the graph nothing at all. P127's "the `gbfleet mcp` entry …
+    # unchanged" resolves `mcp.py` and leaves it out, and P138's web piece names `gban
+    # harness test <name>` as what the page prints: neither is a section with nothing
+    # named, and a split piece like those keeps its section's list.
     program_dir = None
-    if not found:
+    if not found and not offered and not listed_commands and not any(
+            kind == "command" for _token, kind in _named_things(raw)):
         program_dir = program_home(nodes, raw, getattr(prd, "body", "") or "",
                                    getattr(prd, "title", "") or "")
         if program_dir:
@@ -13797,7 +13808,7 @@ def _thin_reason(text: str, evidence: list[dict]) -> str:
     if len(evidence) == 1 and (evidence[0].get("evidence") or "").startswith(_PROGRAM_HOME_WHY):
         # GRPH-3061. The section names no file; its one touchpoint is its program's tree.
         return (f"only touchpoint {evidence[0].get('path') or ''} is the program's directory; "
-                "the section names no file, symbol or command")
+                "the section names no file or command, and no name the code graph places")
     command = _one_command_touchpoint(evidence)
     if not command:
         return ""
