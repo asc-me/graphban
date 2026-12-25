@@ -202,9 +202,12 @@ def request_review(
     points = [str(a).strip() for a in (acceptance or []) if str(a).strip()] \
         if isinstance(acceptance, list) else []
     if not points:
-        raise _refused(
-            "acceptance needs at least one point: without it a reviewer can only judge style, "
-            "and sign_off refuses acceptance it cannot read",
+        # Raised here, not through `_refused`: the rules registry ties
+        # `outside_review.request_refused` to a `raise Refused` inside this function.
+        raise errors.Refused(
+            422, "acceptance needs at least one point: without it a reviewer can only judge "
+                 "style, and sign_off refuses acceptance it cannot read",
+            rule_id="outside_review.request_refused",
             hint=f"send the points a reviewer should check, in this shape: {EXPECTED_SHAPE}")
     refuse_foreign_repo(db, project_id, owner, repo)
     head_repo = head(owner, repo, number) if head else fetch_head_repo(
