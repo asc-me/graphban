@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
+from . import __version__
 from . import adopt as adopt_mod
 from . import cycle_ledger as ledger_mod
 from . import drain_cycle as drain_cycle_mod
@@ -63,6 +64,7 @@ from .adapters import AdapterError
 from .headroom import Headroom
 from . import headroom as headroom_mod
 from . import scheduler as sched
+from . import source_commit
 from . import server_compat
 from . import watcher as watcher_mod
 from .supervisor import (
@@ -676,6 +678,12 @@ def run(
         chosen_base = resolve_wave_base(repo, planner, base_branch=base_branch or "")
         wave.base = chosen_base
         observe.emit("base", detail=chosen_base.note)
+        # GRPH-2916. The version string is the same for every commit between two releases, so
+        # the drain names the commit it runs, and says when the trunk it drains is newer.
+        trunk_watch = source_commit.TrunkWatch(repo, chosen_base.ref)
+        observe.emit("gbfleet_source",
+                     detail=f"gbfleet {__version__} from {trunk_watch.source.text}")
+        _say_stale(trunk_watch)
         with hold(repo, state) as acquired:
             wave.lock = acquired
             leftover: list[Child] = []
@@ -902,6 +910,7 @@ def run(
                 drain=view,
                 progress=progress,
                 state=state,
+                trunk_watch=trunk_watch,
               )
               loop_minted = got.minted
               return got
@@ -1441,6 +1450,12 @@ def _done_item_ids(planner) -> set[str]:
     return _done_for_prune(planner)[0]
 
 
+def _say_stale(watch: "source_commit.TrunkWatch") -> None:
+    said = watch.look()
+    if said:
+        observe.emit("gbfleet_stale", detail=said)
+
+
 def _loop(
     wave: Wave,
     children: list[Child],
@@ -1485,6 +1500,7 @@ def _loop(
     drain: "DrainView | None" = None,
     progress: dict | None = None,
     state: Path | None = None,
+    trunk_watch: "source_commit.TrunkWatch | None" = None,
 ) -> Report:
     from .mcp import _runner_up, read_preferences
     profile, policy, pref_note, measured, cap_measured, tier_map = read_preferences(supervisor)
@@ -2179,6 +2195,8 @@ def _loop(
         # GRPH-1786. A pass that is still running is not a silence, even when it has
         # nothing new to log. A pass blocked inside the next call never reaches here.
         observe.touch_loop()
+        if trunk_watch is not None:
+            _say_stale(trunk_watch)
         # GRPH-2665. A reset that arrived between polls puts the item back on offer.
         # Sentences are rewritten by the next delegate pass, so a lifted hold is not
         # still reported as the reason the run is waiting.
