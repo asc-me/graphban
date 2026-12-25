@@ -29,8 +29,61 @@ from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT
 PROG = "gban"
 
 
+#: The top-level options every verb takes after its name as well (GRPH-3046): flag, dest, help.
+SHARED_OPTIONS = (
+    ("--json", "as_json", "machine-readable output (same as before the command)"),
+    ("--server", "server", "Graphban base URL (same as before the command)"),
+    ("--project", "project", "project id (same as before the command)"),
+)
+#: Verbs that hand their arguments to another program, or have their own `--server`: a shared
+#: option there would take an argument meant for that program.
+PASS_THROUGH = ("fleet", "mcp")
+
+
+class _Parser(argparse.ArgumentParser):
+    """`gban --project X adopt` and `gban adopt --project X` are the same command (GRPH-3046).
+
+    argparse parses a verb into a fresh namespace and copies it over its parent's, so one dest
+    shared by both would lose the value given before the verb. Each level therefore stores
+    under its own dest, and `parse_args` (called on the top parser only) folds them together."""
+
+    _shared_depth = 0
+
+    def share_options(self, depth: int = 0) -> None:
+        """Declare `SHARED_OPTIONS` on every verb below this parser, at every level."""
+        self._shared_depth = max(self._shared_depth, depth)
+        for action in self._actions:
+            if not isinstance(action, argparse._SubParsersAction):
+                continue
+            for name, verb in action.choices.items():
+                if depth == 0 and name in PASS_THROUGH:
+                    continue
+                for flag, dest, text in SHARED_OPTIONS:
+                    kind = ({"action": "store_true"} if dest == "as_json"
+                            else {"metavar": dest.upper()})
+                    verb.add_argument(flag, dest=f"_{dest}_{depth + 1}",
+                                      default=argparse.SUPPRESS, help=text, **kind)
+                verb.share_options(depth + 1)
+                self._shared_depth = max(self._shared_depth, verb._shared_depth)
+
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        for flag, dest, _ in SHARED_OPTIONS:
+            for depth in range(1, self._shared_depth + 1):
+                key = f"_{dest}_{depth}"
+                if not hasattr(parsed, key):
+                    continue
+                value, before = getattr(parsed, key), getattr(parsed, dest)
+                delattr(parsed, key)
+                if dest != "as_json" and before is not None and before != value:
+                    self.error(f"{flag} was given twice with different values: "
+                               f"{before!r} and {value!r}")
+                setattr(parsed, dest, value)
+        return parsed
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog=PROG,
         description=("A Graphban client for a human at a terminal. The web app, `gbfleet` and "
                      "`graphban` all still exist; this is for the acts that otherwise need a "
@@ -335,7 +388,7 @@ def _parser() -> argparse.ArgumentParser:
                      "supervisor's own tests pin."),
         add_help=False)
     fleet.add_argument("rest", nargs=argparse.REMAINDER,
-                       help="arguments for gbfleet; try `gban fleet --help`")
+                       help="arguments for gbfleet; try `gban fleet -- --help`")
     mcp_cmd = sub.add_parser(
         "mcp", help="stdio MCP server for the directory the harness started in",
         description=("Resolves the project from the current directory (git remote, then "
@@ -452,6 +505,7 @@ def _parser() -> argparse.ArgumentParser:
         help="write backend/tests/fixtures/prds/<id>.md")
     prd_export.add_argument("--repo", default=None,
                             help="repository to write into (default: the current checkout)")
+    parser.share_options()
     return parser
 
 

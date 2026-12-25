@@ -1975,13 +1975,14 @@ def test_the_bounced_install_line_is_rejected_by_the_check():
     assert not all(len(p) == 1 for p in packages)
 
 
-def test_the_old_subcommand_flag_order_is_still_rejected():
-    """Sabotage for the test above: the bounced strings must fail to parse, or it proves nothing."""
+def test_a_command_with_an_unknown_flag_or_verb_is_rejected():
+    """Sabotage for the quick-start parse test: a wrong string must fail to parse, or it proves
+    nothing. The flag after the verb was the wrong string here until GRPH-3046 accepted it."""
     import pytest
 
     from gban.cli import _parser
 
-    for argv in (["login", "--server", "https://x"], ["setup", "--project", "core"]):
+    for argv in (["login", "--sever", "https://x"], ["set-up", "--project", "core"]):
         with pytest.raises(SystemExit):
             _parser().parse_args(argv)
 
