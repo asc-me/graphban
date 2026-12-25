@@ -9,6 +9,10 @@ Organised by the claim each group defends:
 - a box that holds the key mints for itself through `installation_token`, without the console;
 - the holder mints one test token before it saves the installation: a test mint that fails
   saves no installation and no key, and the refusal names Origin's error (GRPH-2866);
+- before it calls Origin, the box checks that the upload parses as an Ed25519 private key:
+  one that does not parse is refused, the refusal says the key is malformed, and no call to
+  Origin is made; once the key parses, a failed test mint shows Origin's own error text
+  (GRPH-2868);
 - a rate limit is `origin_rate_limited` with its reset, and no further Origin call is made
   for that identity before it.
 """
@@ -360,8 +364,8 @@ def test_a_failed_test_mint_stores_no_key_on_an_installation_that_already_exists
 @pytest.mark.parametrize("origin_kw,code,named", [
     ({"status": 403, "error": {"error": "app suspended"}}, "origin_refused", "app suspended"),
     ({"status": 422, "error": "no such app"}, "origin_error", "no such app"),
-    ({"status": 503, "error": {"detail": "upstream timeout"}}, "origin_error",
-     "upstream timeout"),
+    ({"status": 503, "error": {"detail": "upstream timeout"}}, "origin_unreachable",
+     "it answered 503"),
     ({"raises": httpx.ConnectTimeout("slow")}, "origin_unreachable", "ConnectTimeout"),
     ({"token": "ghs_not_origin"}, "origin_not_installation_token", "oit_"),
 ])
@@ -478,6 +482,182 @@ def test_a_plain_save_cannot_leave_a_box_held_origin_installation_no_test_mint_p
     with SessionLocal() as db:
         assert db.get(Installation, iid).account_label == "acme-renamed"
         assert db.get(OriginAppKey, iid) is not None
+
+
+# ---- the upload parses before Origin is asked (GRPH-2868) -------------------------------------
+
+def _ssh(key, password: bytes | None = None) -> str:
+    enc = (serialization.BestAvailableEncryption(password) if password
+           else serialization.NoEncryption())
+    return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH,
+                             enc).decode()
+
+
+def _truncated(key) -> str:
+    """The key file with half its body lost, as a cut-off paste leaves it."""
+    first, body, last = _pem(key).strip().splitlines()
+    return "\n".join([first, body[:len(body) // 2], last])
+
+
+def _malformed_uploads() -> dict[str, tuple[str, str, str]]:
+    """Uploads that do not parse as an Ed25519 private key: name -> (upload, code, the reason
+    the refusal names)."""
+    key = ed25519.Ed25519PrivateKey.generate()
+    pem = _pem(key)
+    body = pem.strip().splitlines()[1]
+    malformed, not_a_key_file = origin_app.KEY_MALFORMED, origin_app.INSTALLATION_REQUIRED
+    return {
+        "truncated": (_truncated(key), malformed, "truncated or was altered"),
+        "no END line": (pem.strip().rsplit("\n", 1)[0], malformed, "truncated or was altered"),
+        "not base64": ("-----BEGIN PRIVATE KEY-----\n!!not a key!!\n-----END PRIVATE KEY-----",
+                       malformed, "truncated or was altered"),
+        "one byte changed": (pem.replace(body, body[:8] + ("A" if body[8] != "A" else "B")
+                                         + body[9:]), malformed, "truncated or was altered"),
+        "passphrase": (key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(b"pw")).decode(), malformed, "passphrase"),
+        "passphrase, OpenSSH": (_ssh(key, b"pw"), malformed, "passphrase"),
+        "public key": (key.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo).decode(), malformed,
+            "a public key, not the private key"),
+        "RSA": (_pem(rsa.generate_private_key(public_exponent=65537, key_size=2048)),
+                malformed, "an RSA key"),
+        "EC": (_pem(ec.generate_private_key(ec.SECP256R1())), malformed, "an EC key"),
+        "the body without its BEGIN and END lines": (body, not_a_key_file,
+                                                     "no BEGIN and END lines"),
+        "empty": ("", not_a_key_file, "no BEGIN and END lines"),
+        "user API key": (USER_API_KEY, not_a_key_file, "does not act as the installation"),
+        "team admin key": (TEAM_ADMIN_KEY, not_a_key_file, "does not act as the installation"),
+    }
+
+
+MALFORMED = _malformed_uploads()
+
+
+def _key_lines(upload: str) -> list[str]:
+    """The lines of an upload that carry key material: everything but the BEGIN/END lines."""
+    return [ln for ln in upload.splitlines() if len(ln) >= 16 and not ln.startswith("-----")]
+
+
+@pytest.mark.parametrize("name", sorted(MALFORMED))
+def test_an_upload_that_does_not_parse_is_refused_as_malformed_and_origin_is_not_called(
+        ed_key, name):
+    """The acceptance, for a new installation and for one that already exists."""
+    upload, code, reason = MALFORMED[name]
+    origin = Origin(ed_key.public_key())
+    existing = _origin_install()
+    for kw in ({"grants": [{"project_id": "p1", "repo_url": REPO}]},
+               {"installation_id": existing}):
+        with SessionLocal() as db:
+            with pytest.raises(origin_app.OriginAppError) as exc:
+                origin_app.install(db, app_id="app_1", origin_installation_id="oin_1",
+                                   secret=upload, transport=origin.transport, now=NOW, **kw)
+            assert not db.new and not db.dirty
+            db.commit()
+        assert not isinstance(exc.value, origin_app.OriginTestMintFailed)
+        assert exc.value.code == code
+        assert "The key is malformed" in exc.value.detail
+        assert "does not parse as" in exc.value.detail and "Ed25519" in exc.value.detail
+        assert reason in exc.value.detail
+        assert exc.value.origin_error == ""  # Origin said nothing: it was never asked
+        assert not any(line in exc.value.detail for line in _key_lines(upload))
+    assert origin.calls == []
+    [inst], keys = _saved()
+    assert inst.id == existing and keys == [] and inst.key_fingerprint is None
+
+
+def test_a_malformed_upload_is_refused_before_anything_else_is_looked_at(ed_key):
+    """The parse is the first check: with nothing else right about the request — no app id,
+    an installation this box does not have, an identity Origin has rate-limited — the refusal
+    is still that the key is malformed."""
+    limited = Origin(ed_key.public_key(), status=429, headers={"Retry-After": "600"})
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed):
+            _install(db, ed_key, limited)
+    origin = Origin(ed_key.public_key())
+    with SessionLocal() as db:
+        for kw in ({"app_id": "", "origin_installation_id": ""},
+                   {"app_id": "app_1", "origin_installation_id": "oin_1",
+                    "installation_id": "ins_missing"},
+                   {"app_id": "app_1", "origin_installation_id": "oin_1"}):
+            with pytest.raises(origin_app.OriginAppError) as exc:
+                origin_app.install(db, secret=_truncated(ed_key), transport=origin.transport,
+                                   now=NOW, **kw)
+            assert exc.value.code == origin_app.KEY_MALFORMED
+    assert origin.calls == [] and len(limited.calls) == 1
+
+
+def test_once_the_key_parses_a_failed_test_mint_shows_origins_own_error_text(ed_key):
+    """A well-formed key Origin does not know is not malformed: Origin is asked, and what the
+    person reads is what Origin said."""
+    origin = Origin(ed25519.Ed25519PrivateKey.generate().public_key())
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, origin)
+    assert len(origin.calls) == 1
+    assert exc.value.origin_error == BAD_SIGNATURE and BAD_SIGNATURE in exc.value.detail
+    assert "malformed" not in exc.value.detail
+    assert exc.value.code not in (origin_app.KEY_MALFORMED, origin_app.INSTALLATION_REQUIRED)
+
+
+@pytest.mark.parametrize("encode", [
+    _pem, _ssh,
+    lambda key: _pem(key).replace("\n", "\r\n"),
+    lambda key: "\ufeff" + _pem(key),
+    lambda key: "Bag Attributes\n    friendlyName: origin-app\n" + _pem(key),
+    lambda key: "\n\n  " + _pem(key) + "\n\n"],
+    ids=["PKCS#8", "OpenSSH", "CRLF", "BOM", "text before BEGIN", "blank lines around"])
+def test_an_ed25519_key_parses_in_the_encodings_a_person_uploads(ed_key, encode):
+    """The check refuses what does not parse, and nothing that does."""
+    origin = Origin(ed_key.public_key())
+    with SessionLocal() as db:
+        row = origin_app.install(db, app_id="app_1", origin_installation_id="oin_1",
+                                 secret=encode(ed_key), transport=origin.transport, now=NOW,
+                                 grants=[{"project_id": "p1", "repo_url": REPO}])
+        db.commit()
+        assert row.key_fingerprint == origin_app.fingerprint(ed_key)
+    assert len(origin.calls) == 1
+
+
+@pytest.mark.parametrize("name", ["truncated", "passphrase", "RSA", "user API key"])
+def test_the_routes_refuse_a_malformed_upload_saying_so_and_never_ask_origin(
+        client, auth, ed_key, monkeypatch, name):
+    upload, code, reason = MALFORMED[name]
+    origin = _live(ed_key.public_key()).install(monkeypatch)
+    existing = _origin_install()
+    for route, extra in ((NEW_ROUTE, {"account_label": "acme",
+                                      "grants": [{"project_id": "p1", "repo_url": REPO}]}),
+                         (ROUTE.format(existing), {})):
+        r = client.post(route, headers=auth, json={
+            "app_id": "app_1", "origin_installation_id": "oin_1", "private_key": upload,
+            **extra})
+        assert r.status_code == 422, r.text
+        detail = r.json()["detail"]
+        assert "The key is malformed" in detail and reason in detail
+        assert "Origin was not asked, and nothing was saved." in detail
+        assert not any(line in r.text for line in _key_lines(upload))
+        # A key file that does not parse is malformed input; a credential that is no key
+        # file is the policy refusal GRPH-2864 named.
+        assert r.json().get("rule_id") == (
+            "installation.origin_installation_required"
+            if code == origin_app.INSTALLATION_REQUIRED else None)
+    assert origin.calls == []
+    [inst], keys = _saved()
+    assert inst.id == existing and keys == [] and inst.key_fingerprint is None
+
+
+def test_the_route_shows_origins_error_text_once_the_key_parses(client, auth, ed_key,
+                                                                 monkeypatch):
+    origin = Origin(ed25519.Ed25519PrivateKey.generate().public_key()).install(monkeypatch)
+    r = client.post(NEW_ROUTE, headers=auth, json={
+        "app_id": "app_1", "origin_installation_id": "oin_1", "private_key": _pem(ed_key),
+        "account_label": "acme", "grants": [{"project_id": "p1", "repo_url": REPO}]})
+    assert r.status_code == 422, r.text
+    assert BAD_SIGNATURE in r.json()["detail"]
+    assert "malformed" not in r.json()["detail"]
+    assert len(origin.calls) == 1
+    assert _saved() == ([], [])
 
 
 # ---- the rate limit ---------------------------------------------------------------------------
@@ -614,3 +794,124 @@ def test_an_install_missing_an_id_is_refused_without_echoing_the_key(
     assert "app id" in r.json()["detail"]
     assert origin.calls == []
     assert _saved() == ([], [])
+
+
+# ---- a timeout or a 5xx is not a rejection (GRPH-2869) -----------------------------------------
+
+UNREACHED = "Origin could not be reached"
+
+#: Every way Origin gives no verdict: it does not answer, or a server in front of it fails.
+NO_VERDICT = [
+    {"raises": httpx.ConnectTimeout("slow")},
+    {"raises": httpx.ReadTimeout("slow")},
+    {"raises": httpx.ConnectError("refused")},
+    {"status": 500, "error": {"message": "internal error"}},
+    {"status": 502, "error": "<html><body>Bad Gateway</body></html>"},
+    {"status": 503, "error": {"detail": "upstream timeout"}},
+    {"status": 504, "error": "gateway timeout"},
+]
+#: Origin answered and said no. Each carries the text Origin gave.
+REJECTIONS = [
+    ({"status": 401, "error": {"message": "app app_1 is not installed in this namespace"}},
+     "app app_1 is not installed in this namespace"),
+    ({"status": 403, "error": {"error": "app suspended"}}, "app suspended"),
+    ({"status": 404, "error": {"error": {"message": "installation oin_1 not found"}}},
+     "installation oin_1 not found"),
+    ({"status": 422, "error": "no such app"}, "no such app"),
+]
+
+
+@pytest.mark.parametrize("origin_kw", NO_VERDICT)
+def test_a_timeout_or_a_5xx_says_origin_could_not_be_reached_and_to_try_again(ed_key, origin_kw):
+    origin = Origin(ed_key.public_key(), **origin_kw)
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, origin)
+        db.commit()
+    assert exc.value.code == origin_app.UNREACHABLE == "origin_unreachable"
+    assert exc.value.detail.startswith(UNREACHED) and exc.value.detail.endswith("Try again.")
+    # Not worded as a rejection: nothing Origin "said", "refused" or "answered <status>.".
+    assert "Origin said" not in exc.value.detail and "refused" not in exc.value.detail
+    assert _saved() == ([], [])
+
+
+@pytest.mark.parametrize("origin_kw,said", REJECTIONS)
+def test_a_rejection_shows_origins_error_text_and_never_says_unreachable(ed_key, origin_kw, said):
+    origin = Origin(ed_key.public_key(), **origin_kw)
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, origin)
+        db.commit()
+    assert exc.value.code in ("origin_refused", "origin_error")
+    assert exc.value.origin_error == said and f'Origin said: "{said}".' in exc.value.detail
+    assert UNREACHED not in exc.value.detail and "Try again" not in exc.value.detail
+
+
+def test_a_5xx_keeps_what_the_server_said_on_the_record_and_out_of_the_sentence(ed_key):
+    origin = Origin(ed_key.public_key(), status=503, error={"detail": "upstream timeout"})
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, origin)
+    assert exc.value.origin_error == "upstream timeout"
+    assert exc.value.detail == "Origin could not be reached (it answered 503). Try again."
+
+
+@pytest.mark.parametrize("origin_kw", [{"raises": httpx.ReadTimeout("slow")},
+                                       {"status": 503, "error": {"detail": "upstream timeout"}}])
+def test_the_route_says_origin_could_not_be_reached_which_is_not_the_rejections_message(
+        client, auth, ed_key, monkeypatch, origin_kw):
+    """The acceptance. The same form, the same key: a timeout or a 5xx is told to try again,
+    and a rejection is shown Origin's error text. Neither message contains the other's."""
+    attempt = {"app_id": "app_1", "origin_installation_id": "oin_1",
+               "private_key": _pem(ed_key), "account_label": "acme"}
+    with monkeypatch.context() as patch:  # undone, so the second Origin below is the one asked
+        origin = _live(ed_key.public_key(), **origin_kw).install(patch)
+        r = client.post(NEW_ROUTE, headers=auth, json=attempt)
+    assert r.status_code == 422, r.text
+    unreached = r.json()["detail"]
+    assert r.json()["rule_id"] == "installation.origin_test_mint"
+    assert unreached.startswith(UNREACHED) and "Try again." in unreached
+    assert "Nothing was saved" in unreached
+    assert "The test token mint failed" not in unreached and "Origin said" not in unreached
+    assert "PRIVATE KEY" not in r.text and origin.calls[0]["jwt"] not in r.text
+    assert len(origin.calls) == 1 and _saved() == ([], [])
+
+    said = "app app_1 is not installed in this namespace"
+    origin = _live(ed_key.public_key(), status=401, error={"message": said}).install(monkeypatch)
+    r = client.post(NEW_ROUTE, headers=auth, json=attempt)
+    assert r.status_code == 422, r.text
+    assert len(origin.calls) == 1
+    rejected = r.json()["detail"]
+    assert rejected.startswith("The test token mint failed") and said in rejected
+    assert UNREACHED not in rejected and "Try again" not in rejected
+    assert _saved() == ([], [])
+
+
+def test_the_existing_installation_route_says_origin_could_not_be_reached_and_stores_no_key(
+        client, auth, ed_key, monkeypatch):
+    iid = _origin_install()
+    _live(ed_key.public_key(), raises=httpx.ConnectTimeout("slow")).install(monkeypatch)
+    r = client.post(ROUTE.format(iid), headers=auth, json={
+        "app_id": "app_1", "origin_installation_id": "oin_1", "private_key": _pem(ed_key)})
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"].startswith(UNREACHED) and "Try again." in r.json()["detail"]
+    [inst], keys = _saved()
+    assert keys == [] and inst.key_fingerprint is None
+
+
+def test_a_box_held_mint_origin_could_not_reach_is_unknown_not_refused(ed_key):
+    """A drain's token call: a 5xx is `unknown` naming `origin_unreachable`, as a timeout is;
+    a rejection is `refused`."""
+    iid = _stored(ed_key)
+    with SessionLocal() as db:
+        for origin_kw in ({"status": 503, "error": {"detail": "upstream timeout"}},
+                          {"raises": httpx.ReadTimeout("slow")}):
+            out = sync.installation_token(db, installation_id=iid, repo=REPO,
+                                          transport=Origin(ed_key.public_key(),
+                                                           **origin_kw).transport)
+            assert (out.status, out.reason) == ("unknown", "origin_unreachable"), out
+            assert out.detail.startswith(UNREACHED) and out.token is None
+        out = sync.installation_token(
+            db, installation_id=iid, repo=REPO,
+            transport=Origin(ed_key.public_key(), status=401).transport)
+    assert (out.status, out.reason) == ("refused", "origin_refused"), out

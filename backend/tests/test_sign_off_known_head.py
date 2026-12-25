@@ -150,3 +150,189 @@ def test_with_no_known_head_the_receipt_says_it_did_not_compare(client, key):
     pred = _predicate(client, key, item)
     assert "NOT compared" in pred["detail"]
     assert pred.get("compared") is not True
+
+
+@pytest.fixture()
+def pending(client, key, db, monkeypatch):
+    from app.config import settings
+    from app.services import fleet, items
+    from tests.test_delegation import _stored
+
+    item, reviewer = _in_review(client, key)
+    row = _stored(db, item)
+    row.github_url = "https://github.com/o/r/pull/3755"
+    row.head_commit = HEAD
+    row.description = "## Acceptance\n\n- test the actual caller"
+    db.commit()
+    monkeypatch.setattr(settings, "pr_cooldown_seconds", 600)
+    args = {"id": item, "agent_id": reviewer["agent_id"], "commit": HEAD}
+    assert _ok(client, key, "claim_review", {"agent_id": args["agent_id"]})["claimed"]
+    result = _rpc(client, key, "sign_off", {**args, "evidence": [
+        {"kind": "test", "detail": "test_real: test the actual caller"}]})
+    assert result.get("isError") and "lease released" in str(result), result
+    row = _stored(db, item)
+    assert fleet.review_wait(row)["state"] == "waiting"
+    assert not items.signed_off_at(row.evidence, HEAD)
+    return args
+
+
+def _deliver(db, pending, commit=HEAD, **kwargs):
+    from app.services import items
+    from tests.test_claim_review_not_yet import _suite
+
+    return items.update_item(db, pending["id"], evidence=[_suite(commit, **kwargs)])
+
+
+@pytest.mark.parametrize("change", ["head", "base", "pr", "acceptance", "builder"])
+def test_a_changed_revision_never_inherits_the_pass(client, key, db, pending, change):
+    from app.services import fleet, items
+    from tests.test_delegation import _stored
+
+    row = _stored(db, pending["id"])
+    if change == "head":
+        row.head_commit = NEAR
+        row.evidence = items.append_evidence(row.evidence, [
+            {"kind": "note", "detail": items.HEAD_MARKER + NEAR}])
+    elif change == "base":
+        row.evidence = items.append_evidence(row.evidence, [
+            {"kind": "note", "detail": items.CUT_FROM_MARKER + "e" * 40}])
+    elif change == "pr":
+        row.github_url = "https://github.com/o/r/pull/3756"
+    elif change == "acceptance":
+        row.description += "\n- test the new clause"
+    else:
+        row.built_by = pending["agent_id"]
+    db.commit()
+    row = _deliver(db, pending)
+    assert row.status == "review" and not fleet.review_wait(row)
+    assert _rpc(client, key, "sign_off", pending).get("isError")
+    assert _stored(db, pending["id"]).status == "review"
+    if change != "builder":
+        got = _ok(client, key, "claim_review", {"agent_id": pending["agent_id"]})
+        assert got["claimed"] and "review_wait" not in got["item"], got
+        assert _rpc(client, key, "sign_off", pending).get("isError")
+
+
+def test_stale_green_and_repeated_signoff_still_wait_at_the_exact_head(client, key, db, pending):
+    from app.services import fleet
+
+    row = _deliver(db, pending, NEAR, range_=[HEAD])
+    assert fleet.review_wait(row)["state"] == "waiting"
+    assert _rpc(client, key, "sign_off", pending).get("isError")
+    assert not _ok(client, key, "claim_review", {"agent_id": pending["agent_id"]})["claimed"]
+
+
+def test_red_requests_repair_and_a_later_green_does_not_restore_the_pass(client, key, db, pending):
+    from app.services import fleet
+
+    bounced = _deliver(db, pending, passed=False)
+    assert bounced.status == "next" and bounced.bounce_reason.startswith(fleet.CI_RED_BOUNCE_PREFIX)
+    assert bounced.bounce_pinned_to == bounced.built_by
+    retried = _deliver(db, pending)
+    assert retried.status == "review" and not fleet.review_wait(retried)
+    assert _rpc(client, key, "sign_off", pending).get("isError")
+
+
+def test_changed_reviewer_role_cannot_finish_the_pass(client, key, db, pending):
+    from app.models import Agent
+    from app.services import fleet
+
+    db.get(Agent, pending["agent_id"]).active_role = "planner"
+    db.commit()
+    row = _deliver(db, pending)
+    assert _rpc(client, key, "sign_off", pending).get("isError")
+    with pytest.raises(fleet.NotInReview):
+        fleet.sign_off(db, item_id=row.id, agent_id=pending["agent_id"], commit=HEAD)
+    assert row.status == "review"
+
+
+def test_independent_not_yet_retires_the_pass_even_after_green(client, key, db, pending):
+    from datetime import timedelta
+
+    from app.models import Agent, utcnow
+    from app.services import fleet
+    from tests.test_delegation import _stored
+
+    first = db.get(Agent, pending["agent_id"])
+    first.last_seen_at = utcnow() - timedelta(days=1)
+    db.commit()
+    _deliver(db, pending)
+    other = _ok(client, key, "register_agent", {
+        "label": "second", "capabilities": {"instance": "other"}})["agent_id"]
+    claim = _ok(client, key, "claim_review", {"agent_id": other})
+    assert claim["claimed"], claim
+    _ok(client, key, "release_item", {"id": pending["id"], "agent_id": other,
+                                       "reason": "the API test misses its caller"})
+    row = _stored(db, pending["id"])
+    assert not fleet.review_wait(row)
+    assert any("NOT YET" in e.get("detail", "") and "API test" in e["detail"] for e in row.evidence)
+    assert _rpc(client, key, "sign_off", pending).get("isError")
+    assert _stored(db, pending["id"]).status == "review"
+
+
+def test_new_dependency_blocks_claim_and_resumed_signoff(client, key, db, pending):
+    from app.services import items, links
+
+    row = _deliver(db, pending)
+    dep = items.create_item(db, project_id=row.project_id, title="unfinished", status="next")
+    links.create_link(db, a=row.id, b=dep.id, type_="dependency", project_id=row.project_id)
+    claim = _ok(client, key, "claim_review", {"agent_id": pending["agent_id"]})
+    assert not claim["claimed"], claim
+    refusal = _rpc(client, key, "sign_off", pending)
+    assert refusal.get("isError") and "dependencies_done" in str(refusal), refusal
+
+
+def test_a_late_red_on_another_head_cannot_bounce_a_pending_pass(db, pending):
+    from app.services import fleet
+
+    row = _deliver(db, pending, NEAR, passed=False, range_=[HEAD])
+    assert row.status == "review" and fleet.review_wait(row)["state"] == "waiting"
+    assert not row.bounce_reason
+
+
+def test_a_new_denial_cannot_be_overwritten_by_replaying_an_earlier_pass(client, key, db, pending):
+    from app.services import fleet, items
+
+    items.update_item(db, pending["id"], evidence=[
+        {"kind": "test", "detail": "test the actual caller: failed"}])
+    row = _deliver(db, pending)
+    assert not fleet.review_wait(row)
+    assert _rpc(client, key, "sign_off", pending).get("isError")
+    assert row.status == "review"
+
+
+def test_a_second_session_with_a_stale_load_cannot_repeat_completion(client, key, db, pending):
+    from app.services import fleet
+    from tests.test_delegation import _stored
+
+    row = _deliver(db, pending)
+    # The second session has already read the green row before the first commits.
+    assert row.status == "review"
+    assert _ok(client, key, "sign_off", pending)["status"] == "done"
+    assert row.status == "review"
+    with pytest.raises(fleet.NotInReview):
+        fleet.sign_off(db, item_id=row.id, agent_id=pending["agent_id"], commit=HEAD)
+    db.rollback()
+    signed = [e for e in _stored(db, pending["id"]).evidence if e.get("adapter") == "fleet.sign_off"]
+    assert len(signed) == 1
+
+
+def test_existing_reviewer_without_a_lease_cannot_borrow_an_old_pr_green(client, key, db, monkeypatch):
+    from app.config import settings
+    from app.services import fleet, items
+    from tests.test_claim_review_not_yet import _suite
+    from tests.test_delegation import _stored
+
+    item, reviewer = _in_review(client, key)
+    row = _stored(db, item)
+    row.head_commit = HEAD
+    row.evidence = items.append_evidence(row.evidence, [
+        {"kind": "url", "url": "https://github.com/o/r/pull/3755", "commit": NEAR},
+        _suite(NEAR),
+    ])
+    db.commit()
+    monkeypatch.setattr(settings, "pr_cooldown_seconds", 600)
+    result = _rpc(client, key, "sign_off", {"id": item, "agent_id": reviewer["agent_id"],
+                                             "commit": HEAD})
+    assert result.get("isError") and "lease released" in str(result), result
+    assert fleet.review_wait(_stored(db, item))["head"] == HEAD
