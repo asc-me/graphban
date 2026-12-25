@@ -499,6 +499,13 @@ def blob_store_for(adapter: str, settings=None) -> BlobStore:
     raise ValueError(f"{adapter!r} is not a store; use {' or '.join(SPEC_STORES)}")
 
 
+def _say(line: str, stream) -> None:
+    """A line for the person at the terminal running the command — like `app/cli.py`, not a
+    log record. This module is imported on the boot path, where nothing may `print`
+    (test_observability); the command only runs under `python -m`, so it writes to the stream."""
+    stream.write(line + "\n")
+
+
 def main(argv: list[str] | None = None, *, stores=None) -> int:
     """`copy --from <adapter> --to <adapter>`. `stores` maps adapter names to blob stores in
     place of `blob_store_for`, for a test."""
@@ -511,19 +518,19 @@ def main(argv: list[str] | None = None, *, stores=None) -> int:
     args = parser.parse_args(argv)
 
     if args.source == args.target:
-        print(f"--from and --to are both {args.source}; nothing to copy", file=sys.stderr)
+        _say(f"--from and --to are both {args.source}; nothing to copy", sys.stderr)
         return 2
     build = stores.__getitem__ if stores is not None else blob_store_for
     try:
         source, target = build(args.source), build(args.target)
     except ValueError as e:
-        print(str(e), file=sys.stderr)
+        _say(str(e), sys.stderr)
         return 2
     result = copy_blobs(source, target)
-    print(f"copied {result['copied']}, skipped {result['skipped']}"
-          + (f", failed {len(result['failed'])}" if result["failed"] else ""))
+    _say(f"copied {result['copied']}, skipped {result['skipped']}"
+         + (f", failed {len(result['failed'])}" if result["failed"] else ""), sys.stdout)
     for line in result["failed"]:
-        print(f"failed: {line}", file=sys.stderr)
+        _say(f"failed: {line}", sys.stderr)
     return 1 if result["failed"] else 0
 
 
