@@ -1725,6 +1725,16 @@ class PrdOut(ORMModel):
     # GRPH-2406, GRPH-2726: who set the opt-in last — null, `person`, `project_setting` or
     # `org_setting`.
     watcher_opt_in_source: str | None = None
+    #: Set only when the PRD was filed through a project link (GRPH-2914): the filing
+    #: project, agent (null when the call had none) and key. Omitted when null, as on an item.
+    filed_from: dict | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_filing(self, handler):
+        data = handler(self)
+        if data.get("filed_from") is None:
+            data.pop("filed_from", None)
+        return data
 
 
 class WatcherOptInIn(BaseModel):

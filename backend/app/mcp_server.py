@@ -637,6 +637,7 @@ TOOLS: list[dict[str, Any]] = [
                 "body": {"type": "string",
                          "description": "New markdown — one section's contents with "
                                         "`section`, else the entire body."},
+                "withdraw": {"type": "boolean"},
             },
             "required": ["prd_id"],
         },
@@ -3204,7 +3205,21 @@ def _prd_dict(prd) -> dict:
         "sections": prd_svc.parse_sections(prd.body),  # the `## ` headings, in order
         "linked": prd.linked_keys,
         "body": prd.body,
+        # Undeclared in the output schema and absent on a PRD not filed through a link,
+        # as on an item: the manifest is at its ceiling (GRPH-2914).
+        **({"filed_from": prd.filed_from} if prd.filed_from else {}),
     }
+
+
+def _record_prd_through_link(db: Session, key: ApiKey, prd, action: str,
+                             agent_id: str | None) -> None:
+    """One event on each project's ledger, as for an item filed or withdrawn (GRPH-2914).
+    `agent_id` is who made THIS call, not who filed the PRD."""
+    stored, source, target = prd.id, prd.filed_from_project_id, prd.project_id
+    meta = {"from_project_id": source, "to_project_id": target, "agent_id": agent_id}
+    for project_id in (source, target):
+        events_svc.record_key(db, key, action=action, target_type="prd",
+                              target_id=stored, project_id=project_id, meta=meta)
 
 
 def _backlog_line(db: Session, project_id: str | None, asked: Any) -> str | None:
@@ -4935,7 +4950,7 @@ def tool_claim_review(call: ToolCall) -> Any:
         # GRPH-1652: and NAME what was withheld, by item and rule. An item in review that
         # nobody is handed is otherwise indistinguishable from an empty queue.
         return {"claimed": False, "item": None, "branch": "", "worker_agent": None,
-                "merge_commit": "",
+                "merge_commit": "", "recheck": None,
                 "reason": fleet_svc.review_block_reason(
                     db, agent_id=args.get("agent_id") or agent, project_id=pid),
                 "withheld": fleet_svc.review_withheld(
@@ -4945,9 +4960,12 @@ def tool_claim_review(call: ToolCall) -> Any:
     # the declared outputSchema: the manifest is at its token ceiling, and every key
     # would pay for a field only a post-merge review ever fills.
     gone = fleet_svc.branch_gone(item)
+    # GRPH-2843: the hunks a conflicted rebase changed, when this review follows one. None
+    # when it does not. Undeclared in the outputSchema for the same reason as `merge_commit`.
     return {"claimed": True, "item": _item_dict(item), "branch": item.branch or "",
             "worker_agent": item.claimed_by, "reason": "", "withheld": [],
-            "merge_commit": gone[1] if gone else ""}
+            "merge_commit": gone[1] if gone else "",
+            "recheck": fleet_svc.recheck_brief(item)}
 
 
 def tool_sign_off(call: ToolCall) -> Any:
@@ -5566,13 +5584,37 @@ def tool_decompose_prd(call: ToolCall) -> Any:
 
 
 def tool_create_prd(call: ToolCall) -> Any:
-    db, args, key, pid = call.db, call.args, call.key, call.pid
+    db, args, key, pid, allowed = call.db, call.args, call.key, call.pid, call.allowed
+    # GRPH-2914. The handler asks too, so a target outside this key's scope is written
+    # only through a live link and always carries where it came from.
+    filing = None
+    if key.project_id and pid and pid != key.project_id:
+        if authz.through_link(db, key, "create_prd", pid) != "file":
+            raise errors.Refused(
+                403,
+                f"project {pid!r} is outside this key's write scope "
+                f"(in scope: {', '.join(allowed) or 'none'})",
+                rule_id=authz.LINK_REACH_RULE,
+                hint=authz.missing_link_hint(db, key, "create_prd", pid),
+            )
+        projects_svc.refuse_if_archived(db, pid, "create_prd")
+        filing = {
+            "project_id": key.project_id,
+            "agent_id": _agent_for_call(db, key, args, call.session_id),
+            "key_id": key.id,
+        }
     prd = prd_svc.create_prd(
         db, title=args["title"], template=args.get("template", "standard"),
         project_id=pid, body=args.get("body"),
-        created_by=_key_user_id(db, key),
+        # The owner is a person of the PRD's own project. A PRD filed from another one has
+        # none until that project says: `filed_from` is who filed it.
+        created_by=None if filing else _key_user_id(db, key),
+        through_link=filing,
     )
-    return _prd_dict(prd)
+    out = _prd_dict(prd)
+    if filing:
+        _record_prd_through_link(db, key, prd, "file_through_link", filing["agent_id"])
+    return out
 
 
 def tool_create_line(call: ToolCall) -> Any:
@@ -5596,9 +5638,16 @@ def tool_get_prd(call: ToolCall) -> Any:
     prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
     if prd is None:
         raise errors.NotFound(f"prd not found: {args['prd_id']}")
+    back_read = False
     if prd.project_id not in allowed:
-        if authz.through_link(db, key, name, prd.project_id) != "read":
-            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+        reached = authz.through_link(db, key, name, prd.project_id)
+        # GRPH-2914: back across a link, only the PRD this project filed.
+        back_read = reached == "read_filed" and prd.filed_from_project_id == key.project_id
+        if reached != "read" and not back_read:
+            raise authz.Forbidden(
+                f"prd {args['prd_id']!r} is outside this key's project scope",
+                hint=(authz.missing_link_hint(db, key, name, prd.project_id)
+                      if reached == "read_filed" else None))
     return {
         "id": prd.key,
         "project_id": prd.project_id,
@@ -5616,7 +5665,11 @@ def tool_get_prd(call: ToolCall) -> Any:
         # it off" (GRPH-2585). Omitting it makes a missing answer look like the
         # first, and `--include-unopted` then starts a drain a person refused.
         "watcher_opt_in_source": prd.watcher_opt_in_source,
-        "reference_documents": documents_svc.references_for(db, prd_id=prd.id),
+        # The receiving project's documents are not the filing side's to read. Absent, not
+        # `[]`, so it cannot be read as "there are none".
+        **({} if back_read else
+           {"reference_documents": documents_svc.references_for(db, prd_id=prd.id)}),
+        **({"filed_from": prd.filed_from} if prd.filed_from else {}),
     }
 
 
@@ -5625,9 +5678,20 @@ def tool_update_prd(call: ToolCall) -> Any:
     prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
     if prd is None:
         raise errors.NotFound(f"prd not found: {args['prd_id']}")
+    withdrawing = False
     if prd.project_id not in allowed:
-        authz.through_link(db, key, name, prd.project_id)
-        raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+        # GRPH-2914. A live link admits the row; which PRD, which field and until when is
+        # `linked_prd_write`, before any write.
+        if authz.through_link(db, key, name, prd.project_id) != "edit":
+            raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
+        withdrawing = authz.linked_prd_write(db, key, prd, args) == "withdraw"
+        projects_svc.refuse_if_archived(db, prd.project_id, "update_prd")
+    elif args.get("withdraw") is True:
+        raise errors.Validation(
+            "withdraw only applies to a PRD this project filed in another project "
+            "through a link",
+            hint="send it on the PRD this project filed, from that project's key",
+        )
     # THE GUARD (GRPH-357). A full-body replace with no proof of a read is refused here
     # rather than in the service, because the two callers are not alike: the REST caller
     # is a human editing a textarea they are looking at, and demanding a token from them
@@ -5664,6 +5728,12 @@ def tool_update_prd(call: ToolCall) -> Any:
         # PRD simply is not there yet. The message names what is still outstanding
         # so the agent knows what to go ask about.
         raise errors.Refused(409, str(e), rule_id="gate.approval_earned_by_grill") from e
+    if withdrawing:
+        # After the text write, so an edit sent with the withdrawal is stored.
+        agent_id = _agent_for_call(db, key, args, call.session_id)
+        updated = prd_svc.withdraw_filed_prd(
+            db, updated, closed_by=f"agent:{agent_id or key.name or key.id}")
+        _record_prd_through_link(db, key, updated, "withdraw_through_link", agent_id)
     return _prd_dict(updated)
 
 
