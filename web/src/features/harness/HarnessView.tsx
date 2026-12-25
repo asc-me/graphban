@@ -6,12 +6,13 @@ import { PlannerError, TableSkeleton } from "@/components/planner/PlannerStates"
 import { CapacityPanel } from "@/features/harness/CapacityPanel";
 import { Recommendations, defaultVisibleCount } from "@/features/harness/Recommendations";
 import { GuidanceTab } from "@/features/harness/GuidanceTab";
-import { PerformanceGrid, groupOf, rowName } from "@/features/harness/PerformanceGrid";
+import { PerformanceGrid, rowName } from "@/features/harness/PerformanceGrid";
 import { EffortCurve } from "@/features/harness/EffortCurve";
 import { UnavailableNote } from "@/features/fleet/matrixTable";
 import { SurfaceReport } from "@/features/harness/Surface";
 import { SavingsPanel } from "@/features/harness/SavingsPanel";
-import { accentMap, pairKey } from "@/features/harness/look";
+import { AgentFace } from "@/components/kit/AgentFace";
+import { faceColor } from "@/lib/modelFamily";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
 import { useBenchRequest, useCreateBenchRequest, useFleet, useHarness, useHarnessCards, useHarnessGuidance } from "@/lib/queries";
@@ -31,6 +32,16 @@ const PURPOSE = (windowDays: number | string, floor: number | string) =>
   `How each model has turned out, per function and effort band, over the last ${windowDays} days. A rate under ${floor} finished attempts is shown grey because it is not yet a measurement — and gbfleet is told the same.`;
 
 /**
+ * A guidance pick's colour: its family's face colour from the shared kit module, so a pick
+ * reads in the same colour as that family's Agent Face on the grid, Usage and Activity.
+ * Picks speak `vendor:model` (routing rows already do).
+ */
+function pickColor(pick: string): string {
+  const at = pick.indexOf(":");
+  return at < 0 ? faceColor(pick, "") : faceColor(pick.slice(0, at), pick.slice(at + 1));
+}
+
+/**
  * PRD-47 S12 — four tabs (Capacity is PRD-62 D8). Performance is the harness : model ×
  * function grid and the effort curve; Guidance shows the routing table gbfleet is served,
  * graded on the server; Changes holds the recommendation cards (the probe panel is retired, GRPH-P98).
@@ -48,15 +59,6 @@ export function HarnessView() {
   const guidanceServed = !!guidance && (guidance.routing.length > 0 || !!guidance.served_text || !!guidance.fleet_status_text);
   const { data: cards } = useHarnessCards(activeId);
   const { data: fleetData, refetch: refetchFleet } = useFleet(activeId);
-  // The guidance picks' colours. The grid and the curve each build theirs from the folded
-  // pair (GRPH-2088), so this map is keyed on the folded pair too and a pair keeps one colour.
-  const accents = useMemo(
-    () => accentMap([
-      ...(data?.cells ?? []).map((c) => pairKey(groupOf(c).vendor, groupOf(c).model)),
-      ...(guidance?.routing ?? []).map((r) => r.pick),
-    ]),
-    [data?.cells, guidance?.routing],
-  );
 
   if (harnessQ.isError && !data) {
     return (
@@ -161,7 +163,7 @@ export function HarnessView() {
           <GuidanceTab
             guidance={guidance}
             order={data.capability_set?.leaves ?? []}
-            accent={(pick) => accents.get(pick) ?? "#8b949e"}
+            accent={pickColor}
           />
         )}
         {tab === "changes" && <ChangesTab activeId={activeId} />}
@@ -306,7 +308,10 @@ function ReviewQuality({ cells, floor }: { cells: HarnessReviewCell[]; floor: nu
             data-testid="harness-review-cell"
             className="flex flex-wrap items-baseline gap-x-4 gap-y-1 py-2 font-mono text-small"
           >
-            <span className="text-fg" data-testid="harness-review-pair">{rowName(reviewGroupOf(cell))}</span>
+            <span className="inline-flex items-center gap-1.5 self-center">
+              <AgentFace vendor={reviewGroupOf(cell).vendor} model={reviewGroupOf(cell).model ?? ""} size={12} />
+              <span className="text-fg" data-testid="harness-review-pair">{rowName(reviewGroupOf(cell))}</span>
+            </span>
             <span className="text-faint">{cell.key.capability} · {cell.key.size_band}</span>
             <span data-testid="harness-f1" className="text-muted">
               F1 {cell.f1.rate === null ? "—" : `${Math.round(cell.f1.rate * 100)}%`} n={cell.f1.n}

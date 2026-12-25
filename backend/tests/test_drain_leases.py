@@ -145,6 +145,19 @@ def test_a_lapsed_lease_with_a_branch_is_taken_only_after_the_branch_check(
                  [{"item": i0, "branch": "gb/wave-1", "head": "a" * 40},
                   {"item": i1, "branch": "gb/wave-1", "head": "a" * 40}], now=T0)
     assert kept["renewed"] == sorted([i0, i1]) and kept["released"] == []
+    # GRPH-2955. Both drains see one live owner and the SAME exact tip and
+    # deadline, whether they read the roster or lost a lease race.
+    now = T0 + timedelta(seconds=1)
+    refused = _ask(db, proj, host_b, [i0, i1], now=now, host="box-b")
+    roster = drains_svc.leases_payload(drains_svc.get(db, proj, "main"), now=now)
+    assert not refused["granted"]
+    assert sorted(refused["held_by"], key=lambda h: h["item"]) == sorted(
+        roster, key=lambda h: h["item"])
+    assert {h["item"] for h in roster} == {i0, i1}
+    for holder in roster:
+        assert holder["agent_id"] == planner and holder["live"] is True
+        assert holder["branch"] == "gb/wave-1" and holder["head"] == "a" * 40
+        assert datetime.fromisoformat(holder["expires_at"]) > now
     later = T0 + timedelta(seconds=151)
     asked = _ask(db, proj, host_b, [i0, i1], now=later, host="box-b")
     assert asked["granted"] is False and asked["held_by"] == []
