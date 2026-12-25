@@ -591,3 +591,52 @@ describe("Lessons docs overlay", () => {
     expect(docFor("/lessons").related?.map((r) => r.to)).toEqual(["/memory", "/activity"]);
   });
 });
+
+// GRPH-2944: rows enter once, fading and rising 4px; under prefers-reduced-motion they render still.
+describe("lesson row entrance motion (GRPH-2944)", () => {
+  const original = Object.getOwnPropertyDescriptor(window, "matchMedia");
+  function mockReducedMotion(reduce: boolean) {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: (q: string) => ({
+        matches: reduce && q.includes("prefers-reduced-motion: reduce"),
+        media: q, onchange: null,
+        addListener: vi.fn(), removeListener: vi.fn(),
+        addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: vi.fn(),
+      }),
+    });
+  }
+  beforeEach(() => {
+    lessonsSpy.mockReset();
+    lessonsSpy.mockResolvedValue({
+      enums: ENUMS, results: [row()], total: 1, limit: 50, offset: 0, has_more: false,
+    });
+  });
+  afterEach(() => {
+    if (original) Object.defineProperty(window, "matchMedia", original);
+    else delete (window as { matchMedia?: unknown }).matchMedia;
+  });
+
+  const openRow = async () => {
+    renderAt("/lessons");
+    await userEvent.click(await screen.findByRole("button", { name: /Unclassified/ }));
+    const text = await screen.findByText(/Always bump the migration range/);
+    const el = text.closest("[data-row-enter]") as HTMLElement | null;
+    expect(el).not.toBeNull();
+    return el!;
+  };
+
+  it("fades a row in and rises 4px when motion is allowed", async () => {
+    mockReducedMotion(false);
+    const el = await openRow();
+    expect(el.style.animation).toMatch(/lessonRowEnter/);
+    expect(document.querySelector("style")?.textContent ?? "").toMatch(/translateY\(4px\)/);
+  });
+
+  it("renders rows with no animation under prefers-reduced-motion", async () => {
+    mockReducedMotion(true);
+    const el = await openRow();
+    expect(el.style.animation).toBe("");
+  });
+});

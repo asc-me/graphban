@@ -511,6 +511,8 @@ def _brief_for(fleet: "Fleet", item_id: str | None) -> dict | None:
     because fleet_status is read once at launch and a mix frozen there cannot rebalance."""
     if not item_id or fleet.client is None:
         return None
+    # A read WITH the brief is never answered from the cross-tick cache (GRPH-2795,
+    # `ItemCache.holds`): the item's `version` does not cover the mix this read is for.
     try:
         details = fleet.client.call("get_item_details", id=item_id, include_brief=True)
     except Exception:  # noqa: BLE001

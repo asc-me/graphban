@@ -1562,6 +1562,17 @@ export function useInstallations() {
   });
 }
 
+/** The installations granted onto one project (GRPH-P136). Readable by project members. */
+export function useProjectInstallations(projectId: string) {
+  return useQuery({
+    queryKey: ["installations", "project", projectId],
+    queryFn: () => api.projectInstallations(projectId),
+    enabled: !!projectId,
+    staleTime: 0,
+    retry: false,
+  });
+}
+
 /** Pull the org's catalog once. A failed pull still answers the page, as `unknown`. */
 export function usePullInstallations() {
   const qc = useQueryClient();
