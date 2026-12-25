@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
-from app.models import Agent, AreaReservation, Enrolment, Item, Project
+from app.models import Agent, ApiKey, AreaReservation, Enrolment, Item, Project
 from app.services import harness as harness_svc
 from app.services import items as items_svc
 from app.services import keys as keys_svc
@@ -1607,7 +1607,7 @@ def held_items(db: Session, project_id: str | None) -> list[dict]:
     """Backlog/next items carrying a `blocker`, with the blocker as the reason."""
     return [
         {"id": it.key, "title": it.title, "waiting_on": it.blocker}
-        for it in items_svc.list_items(db, project_id=project_id)
+        for it in items_svc.list_items(db, project_id=project_id, open_only=True)
         if it.status in ("backlog", "next") and (it.blocker or "").strip()
     ]
 
@@ -6183,9 +6183,10 @@ def active_reservations(db: Session, project_id: str | None = None, *,
             expires = expires.replace(tzinfo=timezone.utc)
         if expires is None or expires > now:
             out.append(r)
-    if project_id:
-        item_ids = {i.id for i in db.scalars(
-            select(Item).where(Item.project_id == project_id)).all()}
+    if project_id and out:
+        # Ids only, and only the held ones (GRPH-2970): this built every item of the project.
+        item_ids = set(db.scalars(select(Item.id).where(
+            Item.project_id == project_id, Item.id.in_({r.item_id for r in out}))))
         out = [r for r in out if r.item_id in item_ids]
     return out
 
@@ -7899,6 +7900,54 @@ def review_queue(db: Session, project_id: str | None = None) -> list[dict]:
             "needs_human": bool(needs) and not any(needs <= have for have in live_tools[it.project_id]),
         })
     return out
+
+
+def review_siblings(db: Session, project_id: str | None = None) -> dict:
+    """What builds beside a review, and which reviews wait on a conflicted rebase (GRPH-2844).
+
+    `building`: items being built on a file an item in review also declares, one row per
+    pair, with the files (P143 "Telemetry"). Since GRPH-2841 a review stops no such build, so
+    the pair is work that will be rebased when the review merges. Paths compare by the rule
+    the partition uses (`areas_collide`), without the project's shared files.
+    `undeclared`: items in either state with no touchpoint. Whether they share a file is not
+    known, so they are named: an empty `building` beside them is not "nothing overlaps".
+    `rechecks`: items in review whose last conflicted rebase no sign-off has answered yet
+    (`recheck_brief`), with the hunks. `recheck_only` False means no sign-off attests the
+    head the rebase started from, so that review is a full one.
+    """
+    from app.services import rule_toggles
+
+    stmt = select(Item).where(Item.status.in_(("in_progress", "review")))
+    if project_id:
+        stmt = stmt.where(Item.project_id == project_id)
+    rows = list(db.scalars(stmt.order_by(Item.sort_order, Item.number)).all())
+    shared = {p: rule_toggles.shared_file_patterns(db, p) for p in {r.project_id for r in rows}}
+    reviews = [r for r in rows if r.status == "review"]
+    building = []
+    for it in rows:
+        if it.status != "in_progress":
+            continue
+        for other in reviews:
+            if other.project_id != it.project_id or (
+                    it.repo and other.repo and it.repo != other.repo):
+                continue
+            files = areas_collide(list(it.touchpoints or []), list(other.touchpoints or []),
+                                  shared=shared[it.project_id])
+            if files:
+                building.append({"id": it.id, "key": it.key, "title": it.title,
+                                 "builder": it.claimed_by or None,
+                                 "review_id": other.id, "review_key": other.key,
+                                 "files": sorted(set(files))})
+    rechecks = []
+    for it in reviews:
+        brief = recheck_brief(it)
+        if brief is None:
+            continue
+        rechecks.append({"id": it.id, "key": it.key, "title": it.title,
+                         "commit": brief["commit"], "recheck_only": brief["recheck_only"],
+                         "hunks": [items_svc.hunk_label(h) for h in brief["hunks"]]})
+    return {"building": building, "rechecks": rechecks,
+            "undeclared": [it.key for it in rows if not it.touchpoints]}
 
 
 def cluster_board(db: Session, project_id: str | None = None) -> list[dict]:

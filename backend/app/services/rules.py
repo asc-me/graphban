@@ -232,6 +232,14 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "console's row into one it can mint for.",
          "enforced", _src("app/routers/settings.py", "save_installation"), "code",
          scope="org", risk="standard"),
+    Rule("installation.origin_installation_required", "build",
+         "Only the Origin App's key acts as the installation",
+         "The Origin connector is an Origin App installed in the customer's namespace; the "
+         "holder stores the app's Ed25519 private key and mints `oit_` tokens with it. A user "
+         "API key or a team admin key acts as a person or a team, not as the installation, so "
+         "it is refused at install and nothing is stored.",
+         "enforced", _src("app/routers/settings.py", "install_origin_app"), "code",
+         scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",

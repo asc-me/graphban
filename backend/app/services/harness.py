@@ -35,7 +35,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import (Agent, AttemptTelemetry, Delegation, Enrolment,
-                        HarnessRollup, Item)
+                        HarnessRollup, Item, RecommendationMark)
 from app.services import harness_surface as surface_svc
 
 logger = logging.getLogger(__name__)

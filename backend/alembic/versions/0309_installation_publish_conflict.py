@@ -5,16 +5,16 @@ refused this box's last publish of the row; while it is set the box keeps its lo
 a pull does not overwrite it. `installations.publish_current_hash` is the console's version
 named by that refusal (or carried by a later pull). Every existing row has no conflict.
 
-Revision ID: 0308
-Revises: 0307
+Revision ID: 0309
+Revises: 0308
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0308"
-down_revision: Union[str, None] = "0307"
+revision: str = "0309"
+down_revision: Union[str, None] = "0308"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

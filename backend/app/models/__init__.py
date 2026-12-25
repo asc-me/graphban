@@ -5717,6 +5717,30 @@ class InstallationGrant(Base):
     )
 
 
+class OriginAppKey(Base):
+    """The Origin App's Ed25519 private key, held by this box for one installation (GRPH-2864).
+
+    The Origin connector is an Origin App installed in the customer's namespace: the box signs
+    a short-lived app JWT with this key and exchanges it for an `oit_` installation token. The
+    key goes through `security.secrets.encrypt` and no API returns it — only `key_fingerprint`
+    (mirrored onto `installations.key_fingerprint`). `origin_installation_id` is Origin's id
+    for the app's installation in the namespace, the path the exchange is made on. A user API
+    key or a team admin key is never stored here: those do not act as the installation.
+    """
+
+    __tablename__ = "origin_app_keys"
+
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.id", ondelete="CASCADE"), primary_key=True)
+    app_id: Mapped[str] = mapped_column(String)
+    origin_installation_id: Mapped[str] = mapped_column(String)
+    private_key: Mapped[str] = mapped_column(Text)
+    key_fingerprint: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 onupdate=utcnow)
+
+
 class PrdLinkRead(Base):
     """What a PRD has read on one link (GRPH-P104 S3). Delivery is to the PRD, not a session:
     the first agent working the PRD to be handed a request or message advances the PRD's cursor,

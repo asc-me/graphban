@@ -6,6 +6,7 @@ backoff after them, and handing an exited build to review.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import time
@@ -18,6 +19,7 @@ from . import observe
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
 from . import watcher as watcher_mod
 from . import worktree as wt_mod
+from .state import repo_key, repo_root, state_root
 from .supervisor import Wave
 from .until_record import _Repeats
 
@@ -566,6 +568,13 @@ def ledger_ci(row: dict, head: str = "", *, repo: Path | None = None,
     """
     atts = _ci_attestations(row)
     if not atts:
+        # GRPH-2871. On a Cursor Origin remote GitHub's rollup is not CI: its green does
+        # not attest the head, so the row waits for an attestation the ledger carries.
+        from .propose import ORIGIN_HOST, remote_host
+        if repo is not None and remote_host(Path(repo)) == ORIGIN_HOST:
+            return "waiting", (f"this repository is hosted on Cursor Origin ({ORIGIN_HOST}), "
+                               "not GitHub: GitHub's rollup does not attest its head, so it "
+                               "waits for an Origin check-run attestation on the ledger")
         return "", ""
     named = (head or "").strip().lower()
     if not named:
@@ -1938,6 +1947,99 @@ def record_rechecks(planner: Graphban, repo: Path, base: str, rows: list[dict], 
             agent_id, "the recheck comment note")
         out.append(Recheck(item=item, branch=branch, head=head, old=old, outcome="commented"))
     return out
+
+
+# ---- GRPH-2844: the per-merge rebase counts in the drain log --------------------------------
+
+def merge_rebases_path(repo: Path | str, state: Path | str | None = None, *,
+                       scope: str = "") -> Path:
+    """Where the per-merge rebase counts of this repository and scope persist. The child that
+    resolves a conflict usually comes back in a later run than the one that logged it."""
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "_", str(scope or "")) or "all"
+    if state:
+        return Path(state) / f"merge-rebases.{tag}.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.merge-rebases.{tag}.json"
+
+
+class MergeRebases:
+    """Logs `merge_rebases` once per merge, and again whenever its counts change.
+
+    `drain_outcome` holds the arithmetic. This keeps the record on disk (`path`; None keeps
+    it in memory) and reads git for whether a conflicted sibling came back resolved. A
+    record that cannot be written costs the count across a restart, never the run.
+    """
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path
+        self.record: dict = {}
+        if path is not None:
+            try:
+                got = json.loads(path.read_text())
+                merges = got.get("merges") if isinstance(got, dict) else None
+                if isinstance(merges, dict):
+                    self.record = outcome_mod.trim_rebases(
+                        {"merges": {k: v for k, v in merges.items() if isinstance(v, dict)}})
+            except (OSError, ValueError):
+                pass
+
+    def landed(self, merged: dict, results: list[SiblingRebase], state: RebaseState) -> None:
+        """Count one `rebase_siblings` pass. A merge whose siblings were not all read (no
+        merge commit, an unreadable trunk or board) is logged as not known, never as 0."""
+        for item, got in (merged or {}).items():
+            if not getattr(got, "ok", False):
+                continue
+            self.record = outcome_mod.note_rebases(
+                self.record, item, str(getattr(got, "commit", "") or ""),
+                [r for r in results if r.merged == item], read=item in state.read)
+        self._merged_since(merged)
+        self._log()
+
+    def resolved(self, repo: Path, rows: list[dict], merged: dict, *,
+                 remote: str = "origin") -> None:
+        """Count each conflicted sibling whose branch now carries the merge it conflicted
+        with: back in review on such a head, or merged itself."""
+        self._merged_since(merged)
+        waiting = outcome_mod.open_conflicts(self.record)
+        in_review = {str(r.get("id") or ""): r for r in rows or []
+                     if str(r.get("status") or "review") == "review"}
+        for merge, item, entry in waiting:
+            head = self._head_with(Path(repo), in_review.get(item), entry, remote)
+            if head:
+                self.record = outcome_mod.note_resolved(self.record, merge, item, head)
+        self._log()
+
+    def _merged_since(self, merged: dict) -> None:
+        """A conflicted sibling that has itself merged was resolved."""
+        for merge, item, _entry in outcome_mod.open_conflicts(self.record):
+            done = (merged or {}).get(item)
+            if getattr(done, "ok", False):
+                self.record = outcome_mod.note_resolved(
+                    self.record, merge, item, str(getattr(done, "commit", "") or ""))
+
+    @staticmethod
+    def _head_with(repo: Path, row: dict | None, entry: dict, remote: str) -> str:
+        """The head of `row`'s branch when it contains the merge, else ""."""
+        commit = str(entry.get("commit") or "")
+        if not row or not commit:
+            return ""
+        noted = _noted_heads(row)
+        for ref in (noted[-1] if noted else "", f"{remote}/{row.get('branch') or ''}"):
+            head = _sha(repo, ref) if ref else ""
+            if head and _g(repo, "merge-base", "--is-ancestor", commit, head).returncode == 0:
+                return head
+        return ""
+
+    def _log(self) -> None:
+        self.record, changed = outcome_mod.unlogged_rebases(self.record)
+        for merged, counts in changed:
+            observe.emit("merge_rebases", merged=merged, **counts,
+                         detail=outcome_mod.rebase_counts_line(merged, counts))
+        if changed and self.path is not None:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.path.write_text(json.dumps(self.record))
+            except OSError as exc:
+                observe.emit("merge_rebases_unrecorded", detail=str(exc))
 
 
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name

@@ -127,6 +127,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=_DESCRIPTION,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    # The version alone, last on the line: an installed `gban` reads the final word as the
+    # version. The source commit is on the drain's start line and in `doctor` (GRPH-2916).
     parser.add_argument("--version", action="version", version=f"gbfleet {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
@@ -2753,14 +2755,22 @@ def _check_touchpoints(args) -> int:
         if client is not None:
             client.close()
 
+    # GRPH-2958: a file declared only by `file::symbol` is judged by the symbols changed in it,
+    # as the supervisor's gate judges it. Read only when such a declaration is there.
+    symbols = (tp_mod.checkout_symbols(args.path)
+               if any("::" in d for d in args.declared or []) else None)
     missing = tp_mod.gate_missing(
         measured, args.declared, ignore=lambda path, paths=allowed: is_generated(path, paths),
+        symbols=symbols,
     )
     foreign, theirs = tp_mod.foreign_in_checkout(args.path, args.item or "")
     said = gate_report(missing, item_id=args.item, foreign=foreign, theirs=theirs)
     text = said or "touchpoint gate: every changed file is covered by a declared touchpoint"
     if why:
         text = f"{text}\n{RULE_UNREAD} ({why})"
+    # GRPH-2916. The same words a supervisor's hold uses, so the two can be compared.
+    base = tp_mod.checkout_base(args.path)
+    text += f"\nmeasured from {base[:12]}" if base else "\nmeasured from HEAD: no trunk ref"
     print(text)
     return 1 if said else 0
 

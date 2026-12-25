@@ -30,7 +30,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+from . import __version__
 from . import adopt as adopt_mod
 from . import cycle_ledger as ledger_mod
 from . import drain_cycle as drain_cycle_mod
@@ -47,6 +48,9 @@ from .client import (
     ALLOWED_TOOLS, Graphban, KeyDead, NotPermitted, OBSERVATION_PROBE, ObservationRefused,
     ServerUnreachable, ToolFailed, current_key, share_reads,
 )
+
+if TYPE_CHECKING:
+    from . import doctor as doctor_mod
 from .lock import hold
 from .state import repo_key, repo_root, state_root
 from .seat import Seat
@@ -63,6 +67,7 @@ from .adapters import AdapterError
 from .headroom import Headroom
 from . import headroom as headroom_mod
 from . import scheduler as sched
+from . import source_commit
 from . import server_compat
 from . import watcher as watcher_mod
 from .supervisor import (
@@ -112,7 +117,7 @@ from .until_review import (
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
     _return_unfinished_blocks,
     forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
-    record_rechecks, RecheckState,
+    record_rechecks, RecheckState, MergeRebases, merge_rebases_path,
     settle_owed,
 )
 from .until_merge import (
@@ -676,6 +681,12 @@ def run(
         chosen_base = resolve_wave_base(repo, planner, base_branch=base_branch or "")
         wave.base = chosen_base
         observe.emit("base", detail=chosen_base.note)
+        # GRPH-2916. The version string is the same for every commit between two releases, so
+        # the drain names the commit it runs, and says when the trunk it drains is newer.
+        trunk_watch = source_commit.TrunkWatch(repo, chosen_base.ref)
+        observe.emit("gbfleet_source",
+                     detail=f"gbfleet {__version__} from {trunk_watch.source.text}")
+        _say_stale(trunk_watch)
         with hold(repo, state) as acquired:
             wave.lock = acquired
             leftover: list[Child] = []
@@ -902,6 +913,9 @@ def run(
                 drain=view,
                 progress=progress,
                 state=state,
+                rebase_log=merge_rebases_path(repo, state,
+                                              scope=drain or line or prd or ""),
+                trunk_watch=trunk_watch,
               )
               loop_minted = got.minted
               return got
@@ -1441,6 +1455,12 @@ def _done_item_ids(planner) -> set[str]:
     return _done_for_prune(planner)[0]
 
 
+def _say_stale(watch: "source_commit.TrunkWatch") -> None:
+    said = watch.look()
+    if said:
+        observe.emit("gbfleet_stale", detail=said)
+
+
 def _loop(
     wave: Wave,
     children: list[Child],
@@ -1485,6 +1505,8 @@ def _loop(
     drain: "DrainView | None" = None,
     progress: dict | None = None,
     state: Path | None = None,
+    rebase_log: Path | None = None,
+    trunk_watch: "source_commit.TrunkWatch | None" = None,
 ) -> Report:
     from .mcp import _runner_up, read_preferences
     profile, policy, pref_note, measured, cap_measured, tier_map = read_preferences(supervisor)
@@ -1850,6 +1872,8 @@ def _loop(
     rebased = RebaseState()
     #: GRPH-2843. The recheck entries this run already wrote for a resolved rebase.
     rechecks = RecheckState()
+    #: GRPH-2844. Per merge: siblings rebased, clean, conflicted and resolved, in the log.
+    merge_counts = MergeRebases(rebase_log)
     #: GRPH-2633. The last rate-limit notice text this run landed (None: never posted).
     rate_notice: str | None = None
     # GRPH-950: holds are blockers on the server, so they outlive the wave that wrote them.
@@ -2179,6 +2203,8 @@ def _loop(
         # GRPH-1786. A pass that is still running is not a silence, even when it has
         # nothing new to log. A pass blocked inside the next call never reaches here.
         observe.touch_loop()
+        if trunk_watch is not None:
+            _say_stale(trunk_watch)
         # GRPH-2665. A reset that arrived between polls puts the item back on offer.
         # Sentences are rewritten by the next delegate pass, so a lifted hold is not
         # still reported as the reason the run is waiting.
@@ -2352,6 +2378,7 @@ def _loop(
             # removed: a review never waits on this.
             record_rechecks(planner, repo, base, rows, remote=remote, agent_id=agent_id,
                             state=rechecks)
+            merge_counts.resolved(repo, rows, wave.merged, remote=remote)
             # GRPH-1830. A blocker on a review row, or NOT YET twice on an unchanged head: the
             # server withholds it from `claim_review`, so a reviewer spawned for it can only
             # exit holding nothing. It waits on a person and starts no review child.
@@ -2513,11 +2540,12 @@ def _loop(
             # rebased onto the new trunk before its next CI run. One with a live child is
             # left to that child; a conflict goes to a child with the hunks.
             # `base` is the wave's ref as resolved, `origin/<branch>`, and is passed as is.
-            rebase_siblings(
+            siblings = rebase_siblings(
                 planner, repo, base, wave.merged, live=live, remote=remote,
                 owns=(drain.owns if drain is not None
                       else (lambda r: _in_wave_scope(r, prd, line))),
                 agent_id=agent_id, state=rebased)
+            merge_counts.landed(wave.merged, siblings, rebased)
             # The base moved. A hold whose dependency is done is offered again — the
             # check re-runs against the freshly fetched ref and either lets it through
             # or holds it on whatever is still missing. A dependency that is not done

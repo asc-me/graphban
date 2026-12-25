@@ -675,6 +675,28 @@ def normalize_repo_url(raw: str | None) -> str | None:
     return f"{m.group(1) or m.group(2)}/{path}".lower()
 
 
+#: GRPH-2872 (P136 Origin). The host a `repo_url` names is the source of truth the person
+#: chose. `cursor.com/…` is Origin; `github.com/…` is GitHub, even for a repository Origin
+#: mirrors from GitHub. The box never works out a mirror on its own.
+ORIGIN_HOST = "cursor.com"
+GITHUB_HOST = "github.com"
+
+
+def repo_host(repo_url: str | None) -> str:
+    """The host of a `repo_url`, lowercased; "" when there is none or it is not a remote."""
+    try:
+        norm = normalize_repo_url(repo_url)
+    except ValueError:
+        return ""
+    return norm.split("/", 1)[0] if norm else ""
+
+
+def is_origin_repo(repo_url: str | None) -> bool:
+    """True when `repo_url` names Origin. Such a repository is never read through GitHub
+    or `gh`: the box does not call GitHub for it, whatever a pull-request link says."""
+    return repo_host(repo_url) == ORIGIN_HOST
+
+
 def set_repos(project: Project, raw: list[str] | None) -> list[str]:
     """Replace the project's repositories (GRPH-2689). Each normalized; duplicates dropped,
     first spelling's position kept; `repo_url` becomes the first entry (None when empty), so
