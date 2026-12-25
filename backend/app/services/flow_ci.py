@@ -28,9 +28,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import FlowCiJob, Item, utcnow
+from app.services import flow_stages
 
 NOT_MEASURED_MISSING_TIME = "a job in this run has no start or end time"
 NOT_MEASURED_NO_RUNS = "no finished CI run was read for this period"
+#: What the CI panel says beside the stage bar (P146 "CI and merge timings" part 2).
+CI_PANEL_LABEL = "CI overlaps review: shown beside the stages, never added to the total"
 
 
 def _aware(dt: datetime | None) -> datetime | None:
@@ -228,4 +231,35 @@ def summary(db: Session, project_id: str, start: datetime | None = None,
         "mean_job_running_seconds": _mean(running),
         # CI runs while the item is in review; it is shown beside the stages, never summed.
         "overlaps": "review",
+        "label": CI_PANEL_LABEL,
+        "in_total": False,
+    }
+
+
+def item_view(db: Session, item: Item, *, now: datetime | None = None) -> dict:
+    """One item as the Flow page draws it: the stage bar, and the CI panel beside it.
+
+    The stage bar holds only stages (`flow_stages.item_timeline`) and its parts add up to
+    its total. CI has its own panel, labelled as overlapping with review; no CI time is
+    ever part of the bar or its total, however long the runs took.
+    """
+    timeline = flow_stages.item_timeline(db, item, now=now)
+    runs = item_runs(db, item.id)
+    return {
+        "item": timeline["item"],
+        "stage_bar": {
+            "stages": timeline["stages"],
+            "ready_to_merged_hours": timeline["ready_to_merged_hours"],
+            "handout_to_merged_hours": timeline["handout_to_merged_hours"],
+            "measured": timeline["measured"],
+        },
+        "ci": {
+            "overlaps": "review",
+            "label": CI_PANEL_LABEL,
+            "in_total": False,
+            "measured": any(r["measured"] for r in runs),
+            "reason": None if any(r["measured"] for r in runs) else (
+                NOT_MEASURED_MISSING_TIME if runs else NOT_MEASURED_NO_RUNS),
+            "runs": runs,
+        },
     }
