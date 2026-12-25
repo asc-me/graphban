@@ -389,3 +389,94 @@ def test_one_bare_word_in_mid_sentence_is_not_a_command():
         "keys": "gban keys"}
     placed, _missed = blocks_svc._place("The `keys` table holds them.", "", _graph())
     assert placed == []
+
+
+# --- a list of commands that wraps onto the next line (the third bounce) ------------------
+
+_WRAPPED = [
+    "- `seats`, `agents` and\n  `keys`: live entries are listed by default.",
+    "- Live entries are listed by default for `seats`, `agents`\n  and `keys`, with a count "
+    "of the rest.",
+    "Live entries are listed by default for `seats`,\n`agents`, and\n`keys`.",
+]
+
+
+@pytest.mark.parametrize("clause", _WRAPPED)
+def test_a_list_of_commands_that_wraps_is_placed_by_place(clause):
+    """Sabotage: `_RUN_GAP` back to spaces and tabs only."""
+    placed, missed = blocks_svc._place(clause, "", _graph())
+    assert placed == _HANDLERS and missed == [], (placed, missed)
+
+
+@pytest.mark.parametrize("body", _WRAPPED)
+def test_a_list_of_commands_that_wraps_is_placed_by_propose_touchpoints(
+        client, auth, monkeypatch, body):
+    """On this one-section text only the third wording fails without the fix; the first two
+    are pinned by the P151 dry run below, where the bounce reproduced them."""
+    tps = _touchpoints_of(client, auth, monkeypatch, "Lists", body)
+    assert _CLI in [t.split("::", 1)[0] for t in tps], tps
+    assert _KEYS not in tps and f"{_GBAN}/" not in tps, tps
+
+
+@pytest.mark.parametrize("now", _WRAPPED[:2])
+def test_p151_commands_with_its_list_wrapped_places_no_backend_file(
+        client, auth, monkeypatch, now):
+    """P151's bullet hard-wrapped, both wordings as bounced: no `services/keys.py`."""
+    was = ("- `seats`, `agents` and `keys`: live entries are listed by default, with a count "
+           "of the rest and the flag that shows them.")
+    assert was in _P151
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": _TITLE, "body": _P151.replace(was, now)},
+                      headers=auth).json()
+    _describe(prd["id"], _NODES, _EDGES)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    tps = _all_touchpoints(_by_section(dry)["Commands"])
+    assert _KEYS not in tps and not [t for t in tps if t.startswith("backend/")], tps
+    assert _CLI in [t.split("::", 1)[0] for t in tps], tps
+    missed = {m["name"] for p in dry["proposals"] for m in p["unplaced_symbols"]}
+    assert not {"gban seats", "gban agents", "gban keys"} & missed, missed
+
+
+def test_a_blank_line_or_a_new_list_item_does_not_join_two_lists():
+    """One line break is a wrapped paragraph. A blank line ends it, and so does a list
+    marker: each of these holds one of the PRD's commands on either side, never two in a run.
+
+    Sabotage: let `_RUN_GAP` cross any whitespace (`\\s*`).
+    """
+    commands = prd_svc.prd_commands("Run `gban keys` and `gban seats`.")
+    for text in ("The table is `seats` and\n\n`keys` is another.",
+                 "Stored in `seats`,\n \t\n`keys` holds the rest.",
+                 "- one table is `seats`\n- `keys` and `rows` are the others",
+                 "- the first is `seats` and\n- `keys` the second",
+                 "1. the first is `seats`,\n2. `keys` the second",
+                 "The first is `seats`\n`keys` the second."):
+        assert prd_svc.listed_command_words(text, commands) == {}, text
+    # Wrapped, they are one list.
+    for text in ("`seats` and\n`keys` list", "`seats`,\n  `keys` list", "`seats`\nor `keys`",
+                 "`seats`, and\n`keys`", "`seats` /\n\t`keys`"):
+        assert prd_svc.listed_command_words(text, commands) == {
+            "seats": "gban seats", "keys": "gban keys"}, text
+    # A wrapped head of a list item is still a head.
+    assert prd_svc.listed_command_words("- `rows` and\n  `keys`: listed", commands) == {
+        "keys": "gban keys"}
+    placed, _missed = blocks_svc._place(
+        "The table is `seats` and\n\n`keys` is another.", "", _graph())
+    assert placed == []
+
+
+def test_a_command_given_in_full_counts_towards_the_run_a_bare_word_needs():
+    """"`gban seats` and `keys` list …": the run names two of the PRD's commands, one in
+    full. Before, only `cmd_seats` was placed and `keys` was dropped without a word.
+
+    Sabotage: `len(hits) + len(full) >= 2` → `len(hits) >= 2`.
+    """
+    commands = prd_svc.prd_commands("Run `gban keys` and `gban seats`.")
+    assert prd_svc.listed_command_words("`gban seats` and `keys` list", commands) == {
+        "keys": "gban keys"}
+    # Another program's command, or one the PRD does not name, is not one of the two.
+    for text in ("`gbfleet seats` and `keys` list", "`gban frobnicate` and `keys` list",
+                 "`git status` and `keys` list"):
+        assert prd_svc.listed_command_words(text, commands) == {}, text
+    placed, missed = blocks_svc._place(
+        "`gban seats`, `gban agents` and\n`keys` list live entries.", "", _graph())
+    assert placed == _HANDLERS and missed == [], (placed, missed)

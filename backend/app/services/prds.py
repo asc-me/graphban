@@ -7592,13 +7592,23 @@ def prd_commands(text: str) -> dict[str, str]:
     return out
 
 
+#: Spaces and tabs with at most one line break among them: a list that wraps onto the next
+#: line of its paragraph is one list. Never a blank line, which ends the paragraph: the
+#: break is not taken when the line after it is empty or only spaces, so two gaps in a row
+#: (after a comma, and after its `and`) cannot cross one between them.
+_RUN_GAP = r"[ \t]*(?:\n(?![ \t]*\n)[ \t]*)?"
+
 #: A run of backticked tokens joined by commas, `and`, `or` or a slash: "`seats`, `agents` and
 #: `keys`", anywhere on a line. Group 1 is the list marker when the run opens its line (and
 #: is unset for a run in mid-sentence), group 2 the run. The `^` is inside the optional
-#: group: outside it, only a run at the start of a line matched at all.
+#: group: outside it, only a run at the start of a line matched at all. The joiner crosses a
+#: line break (`_RUN_GAP`), so "`seats`, `agents` and\n  `keys`" in a hard-wrapped PRD is one
+#: run; the next token must still be a backticked word, so a new list item's marker ends it.
 _TICK_RUN = re.compile(
     r"(?m)(^[ \t]*(?:[-*+]|\d+[.)])?[ \t]*)?"
-    r"(`[^`\n]+`(?:[ \t]*(?:,[ \t]*(?:and[ \t]+|or[ \t]+)?|and|or|/|&)[ \t]*`[^`\n]+`)*)")
+    r"(`[^`\n]+`(?:" + _RUN_GAP
+    + r"(?:," + _RUN_GAP + r"(?:(?:and|or)(?=[ \t\n]))?|and|or|/|&)" + _RUN_GAP
+    + r"`[^`\n]+`)*)")
 
 
 def listed_command_words(text: str, commands: dict[str, str]) -> dict[str, str]:
@@ -7608,7 +7618,9 @@ def listed_command_words(text: str, commands: dict[str, str]) -> dict[str, str]:
     are listed by default". The PRD names `gban keys`, and these are its commands, not
     `backend/app/services/keys.py`. A bare word is a command only when `commands` (the PRD's
     `prd_commands`) has it and the text lists it as one: at the head of a list item, or in
-    a run of backticked words two of which are the PRD's commands.
+    a run of backticked words two of which are the PRD's commands. A command the run gives
+    in full counts as one of the two: in "`gban seats` and `keys` list" the bare `keys` is
+    a command as well.
     """
     out: dict[str, str] = {}
     if not commands:
@@ -7617,10 +7629,13 @@ def listed_command_words(text: str, commands: dict[str, str]) -> dict[str, str]:
     for match in _TICK_RUN.finditer(body):
         words = [" ".join(w.split()) for w in _BACKTICK_SPAN.findall(match.group(2))]
         hits = [w for w in words if _PLAIN_WORD.fullmatch(w.lower()) and w.lower() in commands]
+        full = [w for w in words if (named := _CLI_COMMAND.match(w))
+                and commands.get(named.group(2).lower())
+                == f"{named.group(1).lower()} {named.group(2).lower()}"]
         lead = match.group(1) or ""
         heads_item = bool(lead.strip()) and bool(
             re.match(r"[ \t]*[:—–-]", body[match.end():]))
-        if hits and (heads_item or len(hits) >= 2):
+        if hits and (heads_item or len(hits) + len(full) >= 2):
             for w in hits:
                 out.setdefault(w.lower(), commands[w.lower()])
     return out
