@@ -663,5 +663,6 @@ def put_link_contract(
         events_svc.record_user(
             db, user, action=result["audit_action"], target_type="project_link",
             target_id=link.id, project_id=home,
-            meta={"from": result["audit_from"], "to": result["audit_to"]})
+            meta={"from": result["audit_from"], "to": result["audit_to"],
+                  "link_id": link.id})
     return {k: v for k, v in result.items() if not k.startswith("audit")}
