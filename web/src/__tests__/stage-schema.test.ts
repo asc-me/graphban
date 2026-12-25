@@ -89,7 +89,7 @@ describe("Live stage schema", () => {
 
   it("types the stage strip read with the time it was taken (GRPH-2933)", () => {
     const svc = readFileSync(resolve(backend, "app/services/live_stage.py"), "utf8");
-    const read: Record<keyof LiveStages, true> = { served_at: true, project_id: true, stages: true };
+    const read: Record<keyof LiveStages, true> = { served_at: true, project_id: true, online_agents: true, stages: true };
     for (const k of Object.keys(read)) expect(svc).toContain(`"${k}": `);
   });
 });
