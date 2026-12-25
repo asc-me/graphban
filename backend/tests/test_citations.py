@@ -102,7 +102,7 @@ from pathlib import Path  # noqa: E402
 from sqlalchemy import delete, select  # noqa: E402
 
 from app.hashing import content_hash  # noqa: E402
-from app.models import Citation, CitationIndexState  # noqa: E402
+from app.models import Citation, CitationIndexState, Document  # noqa: E402
 from app.services import citations as citations_svc  # noqa: E402
 from app.services import documents as documents_svc  # noqa: E402
 from app.services import items as items_svc  # noqa: E402
@@ -224,6 +224,58 @@ def test_no_state_row_reads_not_built_and_a_rebuild_reads_built(db):
     out = citations_svc.rebuild(db)
     assert out["cited_by_state"] == "built" and citations_svc.cited_by_state(db) == "built"
     assert len(_rows(db, "prd", prd.id)) == 3
+
+
+def test_saves_between_two_steps_of_a_rebuild_keep_their_rows_and_it_finishes_built(
+        db, monkeypatch):
+    """P142 part 5: a save during a rebuild is never blocked and keeps its rows. The rebuild
+    replaces rows one source at a time, never the table, and reads each body when it gets
+    to it, so neither a PRD saved after its step nor a document version saved before its
+    step is overwritten with what was stored when the rebuild began."""
+    item, other, body = _three(db)
+    item_b = items_svc.create_item(db, project_id="core", title="second",
+                                   description="Plain.")
+    items_svc.update_item(db, item.id, description="Also plain.")
+    prd = prds_svc.create_prd(db, title="Saved mid-rebuild", project_id="core",
+                              body="## Goals\n\nnone\n")
+    documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                               title="Ref", created_by="tester",
+                               body="Old reference, cites nothing.")
+    ref_body = f"New reference cites @item:{item.key} and @prd:{other.key}#Goals."
+
+    real_record, saved = citations_svc.record, []
+
+    def record_then_save(db_, **kw):
+        out = real_record(db_, **kw)
+        # Between two item steps: the PRD step is over and the document step is to come.
+        if kw["source_kind"] == "item" and not saved:
+            saved.append(True)
+            prds_svc.update_prd(db_, prd.id, body=body)
+            documents_svc.put_document(db_, project_id="core", kind="reference",
+                                       prd_id=None, title="Ref", created_by="tester",
+                                       body=ref_body)
+            assert citations_svc.cited_by_state(db_) == "not_built"
+        return out
+
+    monkeypatch.setattr(citations_svc, "record", record_then_save)
+    out = citations_svc.rebuild(db)
+    monkeypatch.undo()
+    db.expire_all()
+
+    assert saved and item_b.id  # the save ran mid-rebuild and was not refused
+    assert out["cited_by_state"] == "built" and citations_svc.cited_by_state(db) == "built"
+    assert [r.token for r in _rows(db, "prd", prd.id)] == [
+        f"@item:{item.key}", f"@prd:{other.key}#Goals", "@code:no/such/file.py"]
+    newest = db.scalars(select(Document).where(
+        Document.project_id == "core", Document.kind == "reference",
+    ).order_by(Document.version.desc())).first()
+    assert ref_body in documents_svc.body_text(newest)
+    assert [r.token for r in _rows(db, "reference", newest.id)] == [
+        f"@item:{item.key}", f"@prd:{other.key}#Goals"]
+    assert {r.source_id for r in db.scalars(select(Citation).where(
+        Citation.source_kind == "reference"))} == {newest.id}
+    assert citations_svc.cited_by_prd(db, other)["cited_by_state"] == "built"
+
 
 
 def _migration():
