@@ -262,6 +262,29 @@ count is 2: `tests/test_one_item_per_branch.py` and
 - `tests/test_spec_store.py`: 9.502/9.959/9.813s, scaled 5.570/3.123/2.965, median 3.12.
 - `tests/test_spec_store_s3.py`: 3.282/3.304/3.211s, scaled 1.924/1.036/0.970, median 1.04.
 - `tests/test_sqlite_test_sync.py`: 0.288/0.416/0.343s, scaled 0.169/0.131/0.104, median 0.13.
+
+Later on 2026-12-25 three files that had landed since had no entry (GRPH-3085). Main's
+count was 5 then, not over 25: those three plus the two at 2.9 named above. Three serial
+Postgres passes beside the same kind of 34 reference files (committed sum 63.18),
+`tests/test_get_prd.py` collected first, 357 passed each pass. The passes overlapped, each
+in its own container on an 18-core host at load 4-8. The references ran at 1.3442x,
+1.4334x and 1.4249x; each new file's setup+call was divided by that pass's ratio, and the
+committed figure is the median of the three.
+
+- `tests/test_answer_wait_does_not_block.py`: 2.124/2.328/2.322s, scaled 1.580/1.624/1.629, median 1.62.
+- `tests/test_decompose_gban_commands.py`: 9.701/11.723/11.733s, scaled 7.217/8.178/8.234, median 8.18.
+- `tests/test_health_collation.py`: 1.954/1.878/1.986s, scaled 1.454/1.310/1.394, median 1.39.
+
+Later again on 2026-12-25 three more files had landed with no entry (GRPH-3090). Main's
+count was 5, not over 25: those three plus the two at 2.9. Same method and the same
+committed sum for the 34 references (63.18), 353 passed each pass, passes overlapping in
+their own containers on an 18-core host at load 9-15. The references ran at 1.9884x,
+1.9595x and 1.9877x; each new file's setup+call was divided by that pass's ratio, and the
+committed figure is the median of the three.
+
+- `tests/test_mcp_oauth_discovery.py`: 5.921/5.885/5.908s, scaled 2.978/3.003/2.972, median 2.98.
+- `tests/test_oauth_clients.py`: 10.174/9.494/10.202s, scaled 5.116/4.845/5.133, median 5.12.
+- `tests/test_outside_review_doc.py`: 0.696/0.612/0.718s, scaled 0.350/0.312/0.361, median 0.35.
 """
 from __future__ import annotations
 

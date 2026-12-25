@@ -65,6 +65,10 @@ class TokenGrant:
     expires_at: datetime
     repository: str
     identity: str
+    #: Who minted it, as the box named it (`the box`, `the org`, a deployment), and the
+    #: connector it came through — both named on the drain's start line (GRPH-2875).
+    holder: str = ""
+    connector: str = "github"
 
 
 def _github_repo(url: str) -> str | None:
@@ -169,8 +173,10 @@ class GithubToken:
         self.grant = TokenGrant(
             token=token, expires_at=expires,
             repository=str(got.get("repository") or ""),
-            identity=str(got.get("identity") or "app"))
-        self.holder = _holder_words(got.get("holder")) or self.holder or "the box"
+            identity=str(got.get("identity") or "app"),
+            holder=_holder_words(got.get("holder")) or self.holder or "the box",
+            connector=str(got.get("connector") or "github").strip()[:40] or "github")
+        self.holder = self.grant.holder
         self.refusal = ""
         self._next_ask_at = None
         return self.grant
@@ -243,7 +249,8 @@ class GithubToken:
         Asks once when it can, so the line is a measurement, not a guess."""
         grant = self.current(now)
         if grant is not None:
-            return (f"GitHub identity: {grant.identity} — App installation token from the "
+            return (f"GitHub identity: {grant.identity} — connector {grant.connector}, "
+                    f"holder {grant.holder or 'the box'}: App installation token from the "
                     f"box for {grant.repository}, expires "
                     f"{grant.expires_at.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%SZ}")
         if not self.asked:

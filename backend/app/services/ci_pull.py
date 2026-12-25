@@ -63,7 +63,7 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 from sqlalchemy import and_, delete, or_, select
@@ -278,6 +278,14 @@ def run_once(db: Session, *, now: float | None = None) -> None:
         _poll_outside(db, clock)
     except Exception:  # noqa: BLE001 — a GitHub fault must not kill the loop
         logger.warning("outside review pass failed", exc_info=True)
+        db.rollback()
+    # GRPH-3051. Outside-review verdicts whose post to the pull request failed are posted
+    # again here; the verdict itself already stands.
+    try:
+        from app.services import pr_verdict
+        pr_verdict.retry_failed(db)
+    except Exception:  # noqa: BLE001 — a GitHub fault must not kill the loop
+        logger.warning("verdict post retry pass failed", exc_info=True)
         db.rollback()
     # GRPH-2871. Origin heads are their own pass: no GitHub token, backoff or fault
     # holds them, and nothing in it asks GitHub.
@@ -746,9 +754,14 @@ def _poll_merges(db: Session, clock: float) -> None:
             # This pass's requests are spent. The item was not asked, so it stays ahead of
             # everything asked in this pass and is first in a later one.
             break
-        reads += 1
-        got, fault = _send(f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}",
-                           holder.token)
+        # A redirect (a renamed repository, GRPH-3083) is a request too: it counts.
+        got, fault, spent = _send_counted(
+            f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}", holder.token,
+            budget=MERGE_READS_PER_PASS - reads)
+        reads += spent
+        if fault is not None and fault.spent_out:
+            # Cut short by the budget, not answered: noted nothing, first in a later pass.
+            break
         if fault is not None:
             if fault.backoff:
                 _set_backoff(clock + fault.backoff)
@@ -806,7 +819,7 @@ def _outside_note(item: Item, detail: str) -> None:
 
 
 def close_not_reviewed(db: Session, item: Item, state: str, at: datetime | None,
-                       head: str = "") -> None:
+                       head: str = "", defer=None) -> None:
     """The pull request merged or closed before a verdict: the item closes as not reviewed.
 
     `done` with `resolution.kind = not_reviewed`, and no reviewer, so it never reads as
@@ -829,8 +842,10 @@ def close_not_reviewed(db: Session, item: Item, state: str, at: datetime | None,
     # Through `update_item`, the one gated writer of `done` (test_gated_completion): a
     # resolution is its closure without delivery, which needs no attestation and is never
     # a sign-off.
+    # `defer` holds what closing sets off (the work `update_item` runs once an item is done)
+    # until the pass has committed the close; None runs it inline.
     items_svc.update_item(
-        db, item.id, status="done",
+        db, item.id, defer=defer, status="done",
         resolution={"kind": items_svc.NOT_REVIEWED, "pr_state": state,
                     "at": at.isoformat() if at else None,
                     "reason": f"the pull request was {state} before a verdict"},
@@ -858,13 +873,13 @@ def _back_to_review(item: Item, head: str) -> None:
 
 
 def apply_outside_pull(db: Session, item: Item, *, head: str,
-                       outcome: tuple[str, datetime] | None) -> str:
+                       outcome: tuple[str, datetime] | None, defer=None) -> str:
     """Act on one read of an outside item's pull request. Returns what happened:
     `closed`, `returned`, `held`, `recorded` or `unchanged`. Does not commit."""
     if item.status == "done":
         return "unchanged"
     if outcome is not None:
-        close_not_reviewed(db, item, outcome[0], outcome[1], head)
+        close_not_reviewed(db, item, outcome[0], outcome[1], head, defer=defer)
         return "closed"
     pr = dict(item.pr or {})
     if not head:
@@ -945,8 +960,16 @@ def _poll_outside(db: Session, clock: float) -> None:
         _clear_observation(db, key)
         body = got[0] if isinstance(got[0], dict) else {}
         head = _nested_sha(body.get("head"))
-        apply_outside_pull(db, item, head=head, outcome=pull_outcome(body))
+        after_commit: list = []
+        apply_outside_pull(db, item, head=head, outcome=pull_outcome(body),
+                           defer=after_commit.append)
         db.commit()
+        for job in after_commit:
+            try:
+                job()
+            except Exception:  # noqa: BLE001 - the close is committed; this cannot undo it
+                logger.warning("outside review: work after closing %s failed", item.id,
+                               exc_info=True)
 
 
 # ---- the GitHub holder (GRPH-2857, GRPH-P136 "GitHub") -------------------------------------
@@ -1170,8 +1193,10 @@ class _Fetched:
                  backoff: float = 0.0, stop: bool = False, forbidden: bool = False,
                  noun: str = "check-runs", one: str = "check", run_ref: str = "",
                  status: int = 0, rate: dict | None = None,
-                 workflows: list | None = None):
+                 workflows: list | None = None, spent_out: bool = False):
         self.runs = runs
+        #: The request budget ran out mid redirect chain: nothing was learned (GRPH-3083).
+        self.spent_out = spent_out
         #: The head's workflow runs when this route read them, so `_owed` need not again.
         self.workflows = workflows
         #: Set on a rate-limit answer: `{"limit", "reset"}` read off its headers.
@@ -1289,16 +1314,72 @@ def _fetch_check_runs(owner: str, repo: str, sha: str, token: str) -> _Fetched:
     return _Fetched(runs=collected, backoff=_backoff_seconds(last_headers))
 
 
+#: Redirect statuses GitHub answers a renamed or transferred repository with (GRPH-3083).
+_REDIRECTS = frozenset({301, 302, 307, 308})
+#: The most redirects one read follows. GitHub answers a rename with one; a longer chain is
+#: a loop or something that is not GitHub's rename, and is reported, not chased.
+MAX_REDIRECTS = 3
+#: The only place a redirect is followed to: the token is never sent anywhere else.
+_API_ORIGIN = ("https", "api.github.com")
+
+
 def _send(url: str, token: str):
     """One authenticated GET: `((body, headers), None)` on a 200 carrying a JSON
-    object, else `(None, _Fetched)` holding the sentence for what GitHub answered."""
+    object, else `(None, _Fetched)` holding the sentence for what GitHub answered.
+    A redirect to another api.github.com path is followed (see `_send_counted`)."""
+    got, fault, _spent = _send_counted(url, token)
+    return got, fault
+
+
+def _send_counted(url: str, token: str, budget: int | None = None):
+    """`_send`, also returning how many requests it spent.
+
+    A 301/302/307/308 whose `Location` is another `https://api.github.com/` path is followed
+    with the same token, at most `MAX_REDIRECTS` times. A redirect anywhere else is not
+    followed — the token stays on api.github.com — and is the answer, by its status. `budget`
+    caps the requests spent, the first included: a chain cut short by it returns a fault
+    with `spent_out` set, which is no answer about the URL at all."""
+    spent = 0
+    hops = 0
+    while True:
+        if budget is not None and spent >= budget:
+            return None, _Fetched(problem=f"{PREFIX}: this pass's requests are spent",
+                                  spent_out=True), spent
+        spent += 1
+        got, fault, location = _send_once(url, token)
+        if location is None:
+            return got, fault, spent
+        target = urljoin(url, location)
+        parts = urlsplit(target)
+        if (parts.scheme, (parts.hostname or "").lower()) != _API_ORIGIN or parts.port:
+            return None, fault, spent
+        if hops >= MAX_REDIRECTS:
+            return None, _Fetched(
+                # No status: the chain, not any one answer, is what is reported.
+                problem=f"{PREFIX}: GitHub redirected more than {MAX_REDIRECTS} times"), spent
+        hops += 1
+        url = target
+
+
+def _send_once(url: str, token: str):
+    """One request. A redirect comes back as its fault plus its `Location`; else the
+    location is None."""
     try:
         resp = httpx.get(url, headers=_headers(token), timeout=_FETCH_TIMEOUT)
     except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
         return None, _Fetched(
-            problem=f"the box could not read GitHub checks: {type(exc).__name__}")
+            problem=f"the box could not read GitHub checks: {type(exc).__name__}"), None
     headers = _header_map(resp)
     status = int(getattr(resp, "status_code", 0) or 0)
+    if status in _REDIRECTS and headers.get("location"):
+        return None, _Fetched(
+            problem=f"the box could not read GitHub checks: GitHub answered {status}",
+            status=status), headers["location"]
+    got, fault = _answer(resp, headers, status)
+    return got, fault, None
+
+
+def _answer(resp, headers: dict, status: int):
     if status == 200:
         try:
             body = resp.json()
