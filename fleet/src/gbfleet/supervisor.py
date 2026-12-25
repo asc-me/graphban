@@ -7450,8 +7450,9 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
             diff_shape=child.diff_shape,
             # GRPH-2981: on the exit post already sent, so no call is added. None is dropped
             # by the server's merge, which reads as not measured.
-            setup_seconds=child.setup_seconds,
-            test_seconds=timed_test_seconds(child.log_dir),
+            setup_seconds=getattr(child, "setup_seconds", None),
+            test_seconds=(timed_test_seconds(child.log_dir)
+                          if getattr(child, "log_dir", None) else None),
             **facts,
             **_session_post(child),
         )
