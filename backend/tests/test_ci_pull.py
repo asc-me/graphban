@@ -1285,3 +1285,113 @@ def test_origin_red_check_is_a_failed_suite(db, monkeypatch):
     [(receipt, preds)] = _suite(item)
     assert receipt["adapter"] == "origin-checks"
     assert preds[0]["passed"] is False and "lint (failure)" in preds[0]["detail"]
+
+
+# ---- the Origin token across an expiry (GRPH-2870) -------------------------------------
+
+def _origin_clock(monkeypatch):
+    """A wall clock the test moves, and a holder that mints a 15-minute `oit_` token per ask."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services import installation_sync
+    wall = {"now": datetime(2026, 12, 24, 14, 0, tzinfo=timezone.utc)}
+    minted: list[str] = []
+
+    def mint(db, *, installation_id, repo, transport=None):
+        minted.append(f"oit_mint_{len(minted) + 1}")
+        expires = wall["now"] + timedelta(minutes=15)
+        return installation_sync.TokenResult(
+            status="ok", token=minted[-1], forge="origin",
+            expires_at=expires.isoformat().replace("+00:00", "Z"))
+
+    def advance(minutes):
+        wall["now"] += timedelta(minutes=minutes)
+
+    monkeypatch.setattr(installation_sync, "utcnow", lambda: wall["now"])
+    monkeypatch.setattr(installation_sync, "installation_token", mint)
+    return minted, advance
+
+
+def test_a_drain_that_outlives_its_origin_token_mints_again_and_keeps_reading_checks(
+        db, monkeypatch):
+    """Acceptance: a drain whose Origin token expires mid-run mints a new token on its next
+    Origin call and does not abort. The CI pull is that drain's Origin caller: three heads
+    over twenty minutes, one token for the first two, a second mint for the third."""
+    _install_origin(db)
+    minted, advance = _origin_clock(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    bearer = lambda: [c["headers"]["Authorization"] for c in calls]  # noqa: E731
+
+    first = _origin_item(db, head=_sha("origin-drain-1"))
+    ci_pull.run_once(db, now=0)
+    assert minted == ["oit_mint_1"] and bearer() == ["Bearer oit_mint_1"]
+
+    # Ten minutes in, inside the token's life: the next Origin call reuses it. No mint.
+    advance(10)
+    second = _origin_item(db, head=_sha("origin-drain-2"))
+    ci_pull.run_once(db, now=600)
+    assert minted == ["oit_mint_1"]
+    assert bearer() == ["Bearer oit_mint_1", "Bearer oit_mint_1"]
+
+    # Twenty minutes in, past `expires_at`: the next Origin call mints and the read goes on.
+    advance(10)
+    third = _origin_item(db, head=_sha("origin-drain-3"))
+    ci_pull.run_once(db, now=1200)
+    assert minted == ["oit_mint_1", "oit_mint_2"]
+    assert bearer()[-1] == "Bearer oit_mint_2" and len(calls) == 3
+
+    for item in (first, second, third):
+        db.refresh(item)
+        [(receipt, preds)] = _suite(item)
+        assert receipt["adapter"] == "origin-checks" and preds[0]["passed"] is True
+    assert ci_pull.refusal_clause([third.head_commit], db) == ""
+
+
+def test_a_failed_mint_after_the_origin_token_expired_writes_nothing_for_that_head(
+        db, monkeypatch):
+    """Past expiry with a holder that cannot be reached: no expired token is sent to Origin,
+    the head gets no verdict, and the heads read before it keep theirs."""
+    from app.services import installation_sync
+    _install_origin(db)
+    minted, advance = _origin_clock(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    first = _origin_item(db, head=_sha("origin-expired-1"))
+    ci_pull.run_once(db, now=0)
+
+    advance(20)
+    monkeypatch.setattr(
+        installation_sync, "installation_token",
+        lambda db, *, installation_id, repo, transport=None: installation_sync.TokenResult(
+            status="unknown", reason="the console is not linked"))
+    late = _origin_item(db, head=_sha("origin-expired-2"))
+    ci_pull.run_once(db, now=1200)
+
+    assert len(calls) == 1  # nothing was sent with the expired token
+    db.refresh(first)
+    db.refresh(late)
+    assert len(_suite(first)) == 1 and _suite(late) == []
+    assert "the console is not linked" in ci_pull.refusal_clause([late.head_commit], db)
+
+
+def test_a_cached_origin_token_origin_refuses_is_dropped_so_the_next_poll_mints(
+        db, monkeypatch):
+    _install_origin(db)
+    minted, advance = _origin_clock(monkeypatch)
+    answers = [_Resp(200, _body(_check("ci"))), _Resp(401, {}), _Resp(200, _body(_check("ci")))]
+    calls = _github(monkeypatch, lambda url, headers: answers[len(calls) - 1])
+    _origin_item(db, head=_sha("origin-401-1"))
+    ci_pull.run_once(db, now=0)
+
+    advance(2)  # the cache calls the token live; Origin answers 401 to it
+    item = _origin_item(db, head=_sha("origin-401-2"))
+    ci_pull.run_once(db, now=120)
+    db.refresh(item)
+    assert minted == ["oit_mint_1"] and _suite(item) == []
+    assert "Origin answered 401" in ci_pull.refusal_clause([item.head_commit], db)
+
+    advance(2)
+    ci_pull.run_once(db, now=240)
+    db.refresh(item)
+    assert minted == ["oit_mint_1", "oit_mint_2"]
+    assert calls[-1]["headers"]["Authorization"] == "Bearer oit_mint_2"
+    assert _suite(item)[0][1][0]["passed"] is True

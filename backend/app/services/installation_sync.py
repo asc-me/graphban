@@ -33,6 +33,7 @@ from urllib.parse import quote
 
 import httpx
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -433,16 +434,21 @@ def forge_token(db: Session, *, installation_id: str, repo: str, now: datetime |
         repo_name = projects.normalize_repo_url(repo)
     except ValueError:
         repo_name = ""
-    if (inst is None or inst.connector not in projects.KNOWN_CONNECTORS or inst.token_stop
-            or not repo_name):
+    refused_first = (inst is None or inst.connector not in projects.KNOWN_CONNECTORS
+                     or inst.token_stop or not repo_name)
+    if not refused_first and inst.connector == "origin" and origin_app.holds_key(db, inst.id):
+        # The box is the holder: its own grant rule is a refusal before any request too.
+        refused_first = repo_name not in {g.repo_url for g in inst.grants}
+    if refused_first:
         return installation_token(db, installation_id=installation_id, repo=repo,
                                   transport=transport)
-    row = db.scalar(select(InstallationToken).where(
-        InstallationToken.installation_id == inst.id, InstallationToken.repo == repo_name))
+    row = _cached(db, inst.id, repo_name)
     if row is not None and _aware(row.expires_at) > now:
-        return TokenResult(status="ok", token=secret_store.decrypt(row.token),
-                           expires_at=_aware(row.expires_at).isoformat(), forge=row.forge,
-                           cached=True)
+        held = secret_store.decrypt(row.token)
+        if held:  # unreadable (a rotated SECRET_ENCRYPTION_KEY) is a missing cache: mint
+            return TokenResult(status="ok", token=held,
+                               expires_at=_aware(row.expires_at).isoformat(), forge=row.forge,
+                               cached=True)
     out = installation_token(db, installation_id=installation_id, repo=repo,
                              transport=transport)
     if out.status != "ok":
@@ -451,10 +457,43 @@ def forge_token(db: Session, *, installation_id: str, repo: str, now: datetime |
     if expires is None or expires <= now:
         log.info("installations token for %s: expiry unreadable or past, not cached", inst.id)
         return out
-    if row is None:
-        row = InstallationToken(installation_id=inst.id, repo=repo_name)
-        db.add(row)
-    row.token, row.forge = secret_store.encrypt(out.token), out.forge
-    row.expires_at, row.minted_at = expires, now
+    sealed = secret_store.encrypt(out.token)
+    for _ in range(2):
+        row = _cached(db, inst.id, repo_name)
+        if row is not None:
+            row.token, row.forge, row.expires_at, row.minted_at = sealed, out.forge, expires, now
+            break
+        try:
+            with db.begin_nested():
+                db.add(InstallationToken(installation_id=inst.id, repo=repo_name, token=sealed,
+                                         forge=out.forge, expires_at=expires, minted_at=now))
+            break
+        except IntegrityError:
+            # Two calls minted with an empty cache. Both tokens are valid and neither call
+            # waited; the cache keeps whichever arrives last, so read the row and overwrite.
+            continue
     db.commit()
     return out
+
+
+def _cached(db: Session, installation_id: str, repo_name: str) -> InstallationToken | None:
+    return db.scalar(select(InstallationToken).where(
+        InstallationToken.installation_id == installation_id,
+        InstallationToken.repo == repo_name))
+
+
+def forget_token(db: Session, *, installation_id: str, repo: str) -> bool:
+    """Drop the cached token for one installation and repository, so the next `forge_token`
+    call mints. For a caller whose forge answered 401 to a token the cache still calls live
+    (revoked, or a key that was replaced): without this the dead token would be handed out
+    until `expires_at`. Returns whether a row was dropped. Commits."""
+    try:
+        repo_name = projects.normalize_repo_url(repo)
+    except ValueError:
+        return False
+    row = _cached(db, installation_id, repo_name) if repo_name else None
+    if row is None:
+        return False
+    db.delete(row)
+    db.commit()
+    return True

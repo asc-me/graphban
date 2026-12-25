@@ -286,6 +286,33 @@ def test_a_box_that_holds_the_key_mints_without_asking_the_console(ed_key):
     assert len(origin.calls) == 1
 
 
+def test_a_box_held_origin_token_is_reused_until_it_expires_and_then_minted_again(ed_key):
+    """GRPH-2870, the box as the holder: one Origin mint serves every call inside the
+    token's life, the first call past `expires_at` mints again, and a repository whose
+    grant was taken away gets no cached token."""
+    from app.models import InstallationGrant
+    iid = _stored(ed_key)
+    start = datetime.now(timezone.utc)
+    origin = Origin(ed_key.public_key(), expires_at=(start + timedelta(minutes=15)).isoformat())
+    with SessionLocal() as db:
+        first = sync.forge_token(db, installation_id=iid, repo=REPO, now=start,
+                                 transport=origin.transport)
+        assert first.status == "ok" and first.token == MINTED and not first.cached
+        soon = sync.forge_token(db, installation_id=iid, repo=REPO,
+                                now=start + timedelta(minutes=1), transport=origin.transport)
+        assert soon.token == MINTED and soon.cached and len(origin.calls) == 1
+        late = sync.forge_token(db, installation_id=iid, repo=REPO,
+                                now=start + timedelta(minutes=16), transport=origin.transport)
+        assert late.status == "ok" and not late.cached and len(origin.calls) == 2
+
+        db.query(InstallationGrant).filter_by(installation_id=iid, repo_url=REPO).delete()
+        db.commit()
+        gone = sync.forge_token(db, installation_id=iid, repo=REPO,
+                                now=start + timedelta(minutes=1), transport=origin.transport)
+    assert gone.status == "refused" and gone.reason == "repo_not_granted" and gone.token is None
+    assert len(origin.calls) == 2
+
+
 # ---- the test mint before the save (GRPH-2866) ------------------------------------------------
 
 NEW_ROUTE = "/api/settings/installations/origin-app"

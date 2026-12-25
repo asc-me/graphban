@@ -735,3 +735,62 @@ def test_github_follows_the_same_on_demand_rule(db, console, linked):
 
     assert first.token == second.token == MINTED and second.cached
     assert len(console.token_calls()) == 1
+
+
+def test_two_calls_that_mint_with_an_empty_cache_both_get_a_token_and_the_last_is_cached(
+        db, console, linked, monkeypatch):
+    """Another call cached its own mint between this call's read and its write. Neither
+    waited and neither fails: this call keeps its token, and the cache keeps the last one."""
+    from app.models import InstallationToken
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    _origin(console, ORIGIN_1, "2026-12-24T14:15:00Z")
+    real, reads = sync._cached, []
+
+    def stale(db, installation_id, repo_name):
+        reads.append(repo_name)
+        if len(reads) == 2:  # the other call's row lands after this call looked
+            db.add(InstallationToken(installation_id=installation_id, repo=repo_name,
+                                     token=secrets.encrypt(ORIGIN_2), forge="origin",
+                                     expires_at=_at(14), minted_at=_at(0)))
+            db.flush()
+            return None
+        return real(db, installation_id, repo_name)
+
+    monkeypatch.setattr(sync, "_cached", stale)
+    out = _forge(db, console, _at(0))
+    monkeypatch.setattr(sync, "_cached", real)
+
+    assert out.status == "ok" and out.token == ORIGIN_1 and len(reads) == 3
+    [row] = db.query(InstallationToken).all()
+    assert secrets.decrypt(row.token) == ORIGIN_1
+    again = _forge(db, console, _at(5))
+    assert again.cached and again.token == ORIGIN_1 and len(console.token_calls()) == 1
+
+
+def test_a_cached_token_the_box_can_no_longer_read_is_minted_again(db, console, linked):
+    from app.models import InstallationToken
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    _origin(console, ORIGIN_1, "2026-12-24T14:15:00Z")
+    _forge(db, console, _at(0))
+    db.query(InstallationToken).one().token = ""
+    db.commit()
+
+    out = _forge(db, console, _at(1))
+
+    assert out.token == ORIGIN_1 and not out.cached and len(console.token_calls()) == 2
+
+
+def test_forgetting_a_token_makes_the_next_call_mint(db, console, linked):
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    _origin(console, ORIGIN_1, "2026-12-24T14:15:00Z")
+    _forge(db, console, _at(0))
+
+    assert sync.forget_token(db, installation_id="ins_o", repo=ORIGIN_REPO) is True
+    assert sync.forget_token(db, installation_id="ins_o", repo=ORIGIN_REPO) is False
+    _origin(console, ORIGIN_2, "2026-12-24T14:20:00Z")
+    out = _forge(db, console, _at(5))
+
+    assert out.token == ORIGIN_2 and not out.cached and len(console.token_calls()) == 2
