@@ -93,6 +93,15 @@ def test_a_period_with_nothing_merged_has_no_median_not_zero(client, auth):
                                     "no_bounce_share": None}
 
 
+def test_a_project_with_no_forge_shows_ci_as_not_measured_not_zero(client, auth):
+    ci = client.get("/api/flow", params=Q, headers=auth).json()["ci"]
+    assert ci["measured"] is False and ci["reason"]
+    assert ci["runs"] == 0 and ci["not_measured"] == 0
+    assert ci["mean_elapsed_seconds"] is None
+    assert ci["mean_job_runner_wait_seconds"] is None
+    assert ci["mean_job_running_seconds"] is None
+
+
 def test_compare_with_the_previous_period_shows_both_sides_difference_and_counts(client, auth, db):
     _seed(db)
     _merged(db, "flow api before", [(fs.READY, _h(-30), _h(-29)),
