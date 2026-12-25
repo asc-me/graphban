@@ -817,11 +817,6 @@ def close_not_reviewed(db: Session, item: Item, state: str, at: datetime | None,
         pr["head"] = head
     pr["closed"] = state
     item.pr = pr
-    item.status = "done"
-    item.done_at = utcnow()
-    item.resolution = {"kind": items_svc.NOT_REVIEWED, "pr_state": state,
-                       "at": at.isoformat() if at else None,
-                       "reason": f"the pull request was {state} before a verdict"}
     item.reviewed_by = None
     item.reviewed_by_capabilities = None
     item.review_claimed_by = None
@@ -831,8 +826,17 @@ def close_not_reviewed(db: Session, item: Item, state: str, at: datetime | None,
     item.bounce_pinned_to = None
     item.bounce_pinned_until = None
     item.blocker = ""
-    _outside_note(item, f"outside review: the pull request was {state} before a verdict; "
-                        "closed as not reviewed, with no sign-off")
+    # Through `update_item`, the one gated writer of `done` (test_gated_completion): a
+    # resolution is its closure without delivery, which needs no attestation and is never
+    # a sign-off.
+    items_svc.update_item(
+        db, item.id, status="done",
+        resolution={"kind": items_svc.NOT_REVIEWED, "pr_state": state,
+                    "at": at.isoformat() if at else None,
+                    "reason": f"the pull request was {state} before a verdict"},
+        evidence=[{"kind": "note", "url": item.github_url or "",
+                   "detail": f"outside review: the pull request was {state} before a "
+                             "verdict; closed as not reviewed, with no sign-off"}])
 
 
 def _back_to_review(item: Item, head: str) -> None:
