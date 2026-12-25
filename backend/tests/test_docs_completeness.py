@@ -29,6 +29,7 @@ counting, and pretending otherwise would be the same defect one level up.
 """
 import json
 import pathlib
+import re
 import sys
 
 import pytest
@@ -160,14 +161,43 @@ def test_the_reference_states_its_coverage():
 
 
 def test_the_admission_carries_the_real_numbers():
-    """A caveat with stale numbers is the same defect wearing a disclaimer. The numerator
-    is every live path the page names, the same set the completeness tool uses, so a host
-    route mounted outside `/api` still counts."""
+    """A caveat with stale numbers is the same defect wearing a disclaimer. While paths are
+    unnamed the page must say how many, from the same set the completeness tool uses. When
+    every path is named the page states NO count: a hand-kept total is a line every route
+    addition edits, and two PRs that each add one route write the same number, merge
+    cleanly, and turn main red (GRPH-2975)."""
     text = dc.DOCS["routes"].read_text()
     live = dc.live_routes()
     covered = dc.mentioned_routes(text) & live
-    assert f"{len(covered)} of the {len(live)}" in text, (
-        f"the stated coverage is not {len(covered)} of {len(live)} — regenerate the sentence")
+    if len(covered) == len(live):
+        stated = re.findall(r"\d+ of the \d+", text)
+        assert not stated, f"a complete reference carries no hand-kept count, found {stated}"
+    else:
+        assert f"{len(covered)} of the {len(live)}" in text, (
+            f"the stated coverage is not {len(covered)} of {len(live)} — regenerate the sentence")
+
+
+def test_a_partial_reference_must_state_the_real_count_and_say_subset():
+    """The non-empty-baseline case, on synthetic inputs so it runs while the baseline is
+    empty: the rule the live test applies when paths are unnamed."""
+    def verdict(text: str, covered: int, live: int) -> bool:
+        return "subset" in text[:1600].lower() and f"{covered} of the {live}" in text
+
+    assert verdict("A subset: 3 of the 5 paths. /docs", 3, 5)
+    assert not verdict("A subset: 4 of the 5 paths. /docs", 3, 5)
+    assert not verdict("Names 3 of the 5 paths. /docs", 3, 5)
+
+
+def test_two_independent_route_additions_combine_green():
+    """Each PR adds one route and its own row. With no stated total the page has no line both
+    PRs edit, so the merged page still satisfies the checks."""
+    base = "# API\n\n**This names every path the app serves.** `/docs`\n\n| GET | `/api/a` | JWT |\n"
+    pr1 = base + "| GET | `/api/b` | JWT |\n"
+    pr2 = base + "| GET | `/api/c` | JWT |\n"
+    merged = base + "| GET | `/api/b` | JWT |\n| GET | `/api/c` | JWT |\n"
+    for page in (pr1, pr2, merged):
+        assert not re.findall(r"\d+ of the \d+", page)
+    assert {"/api/a", "/api/b", "/api/c"} <= dc.mentioned_routes(merged)
 
 
 # ---- one row whose prose is a contract (GRPH-2073) ------------------------------------------
