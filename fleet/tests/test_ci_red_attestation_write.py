@@ -136,3 +136,57 @@ def test_a_real_failure_with_other_text_still_bounces(monkeypatch):
     planner = _Planner()
     _, _, blocked = until._ci_attested([ROW], Path("."), set(), planner=planner, agent_id="P")
     assert blocked == [ROW]
+
+
+# GRPH-3028. Two transport-flake jobs in one run: GitHub takes the first rerun and refuses the
+# second while the run is in progress.
+# Sabotage: drop the pending marker in `_rerun_transport_flake` and the second read bounces.
+FLAKE = "Connection reset by peer\n"
+
+
+def _two_job_forge(monkeypatch, *, refuse_while_running, events):
+    state = {"running": False, "red": ["77", "78"]}
+    calls = []
+
+    def fake(repo, *args, **kw):
+        calls.append(args)
+        if args[0] == "pr":
+            rollup = [{"name": f"j{j}", "conclusion": "FAILURE",
+                       "detailsUrl": f"https://github.com/o/r/actions/runs/9/job/{j}"}
+                      for j in state["red"]]
+            return _cp(json.dumps({"statusCheckRollup": rollup}))
+        if args[0] == "api":
+            return _cp(FLAKE)
+        if args[:2] == ("run", "rerun"):
+            if state["running"] and refuse_while_running:
+                return _cp(rc=1, err="This workflow is already running\n")
+            state["running"] = True
+            return _cp()
+        return _cp()
+
+    monkeypatch.setattr(propose, "_gh", fake)
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", HEAD, "j77"))
+    monkeypatch.setattr(until.observe, "emit", lambda name, **k: events.append((name, k)))
+    return state, calls
+
+
+def test_a_refused_second_flake_rerun_waits_then_reruns(monkeypatch):
+    events: list = []
+    state, calls = _two_job_forge(monkeypatch, refuse_while_running=True, events=events)
+    planner = _Planner()
+    logged: set = set()
+    assert _read(planner, logged) == ([], [ROW], [])
+    assert [e[0] for e in events].count("review_ci_flake_rerun_refused") == 1
+    refused = next(k for n, k in events if n == "review_ci_flake_rerun_refused")
+    assert "This workflow is already running" in refused["detail"]
+    # Job 77 is running again; 78 still reads red. Not bounced.
+    state["red"] = ["78"]
+    assert _read(planner, logged) == ([], [ROW], [])
+    assert "review_ci_red_bounced" not in [e[0] for e in events]
+    # The run finished; GitHub takes 78 now.
+    state["running"] = False
+    assert _read(planner, logged) == ([], [ROW], [])
+    assert [a for a in calls if a[:2] == ("run", "rerun")][-1][-1] == "78"
+    # 77 taken and red again at the same head is a real red: not rerun, falls to the bounce.
+    state["red"] = ["77"]
+    assert _read(planner, logged)[1] == []

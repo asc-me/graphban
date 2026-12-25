@@ -1930,22 +1930,60 @@ def _note_attestation_failure(planner: Graphban, item: str, head: str, jobs: lis
 
 def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged: set,
                            logs: dict | None = None) -> bool:
-    """Rerun a red head's jobs ONCE when every failure was a transport error (GRPH-1501)."""
+    """Rerun a red head's jobs ONCE when every failure was a transport error (GRPH-1501).
+
+    GRPH-3028: GitHub refuses a rerun while a job of the run is in progress, so after it takes
+    one job it may refuse the next. A refused job is not spent: it stays pending, the item
+    waits while the run is in progress, and the job is rerun once GitHub takes it. A job whose
+    rerun GitHub took and which is red again at this head is a real red and is not rerun again.
+    """
     from . import propose
     key = ("ci_flake_rerun", item, head)
-    if key in logged or not branch:
+    if not branch:
         return False
     jobs = transport_flake_jobs(repo, branch, logs)
     if not jobs:
         return False
+
+    def mark(kind: str, job: str) -> tuple:
+        return (kind, item, head, job)
+
+    if key in logged:
+        if any(mark("ci_flake_taken", j) in logged for j in jobs):
+            return False
+        jobs = [j for j in jobs if mark("ci_flake_pending", j) in logged]
+        if not jobs:
+            return False
     logged.add(key)
+    taken: list[str] = []
+    refused: list[tuple[str, str]] = []
     for job in jobs:
         try:
-            propose._gh(repo, "run", "rerun", "--job", job)
+            done = propose._gh(repo, "run", "rerun", "--job", job)
         except (OSError, subprocess.SubprocessError):
             return False
-    observe.emit("review_ci_flake_rerun", item=item, commit=head,
-                 detail=f"{item}: CI died on a transport error at {head[:12]}; rerun {','.join(jobs)}")
+        if done.returncode == 0:
+            taken.append(job)
+            logged.add(mark("ci_flake_taken", job))
+            logged.discard(mark("ci_flake_pending", job))
+        else:
+            line = next((ln.strip() for ln in propose._gh_text(done).splitlines()
+                         if ln.strip()), "")
+            refused.append((job, line))
+    if taken:
+        observe.emit("review_ci_flake_rerun", item=item, commit=head,
+                     detail=f"{item}: CI died on a transport error at {head[:12]}; rerun {','.join(taken)}")
+    if refused:
+        # Pending only while a rerun of this head is in flight to hold the run in progress.
+        in_flight = any(e[:3] == ("ci_flake_taken", item, head) for e in logged)
+        if in_flight:
+            for job, _ in refused:
+                logged.add(mark("ci_flake_pending", job))
+        observe.emit("review_ci_flake_rerun_refused", item=item, commit=head,
+                     detail=f"{item}: GitHub refused the rerun of "
+                            f"{','.join(j for j, _ in refused)} at {head[:12]}"
+                            + ("; rerun once the run has finished" if in_flight else "")
+                            + f". gh: {'; '.join(l for _, l in refused)}")
     return True
 
 
