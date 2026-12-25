@@ -19,7 +19,12 @@ from __future__ import annotations
 
 import json
 
-from gbfleet import heartbeat, scheduler as sched
+import subprocess
+from types import SimpleNamespace
+
+import pytest
+
+from gbfleet import heartbeat, observe, scheduler as sched, worktree as wt_mod
 
 from tests.test_until_drain_record import P1, Board, Ledger, _go, _scope
 from tests.test_drain_remove_rekey import kind, world  # noqa: F401 — fixtures
@@ -204,6 +209,149 @@ def test_a_lapsed_lease_whose_tip_is_not_recorded_on_the_item_is_still_held():
         assert leases.held == {}
 
 
+# ---- GRPH-3059: a remote behind the reported head did not move ---------------------------------
+
+BRANCH = "gb/wave-9"
+
+
+def _g(cwd, *args) -> str:
+    done = subprocess.run(["git", "-c", "user.email=a@b.c", "-c", "user.name=t", *args],
+                          cwd=cwd, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+def _commit(cwd, name: str) -> str:
+    (cwd / name).write_text(name, encoding="utf-8")
+    _g(cwd, "add", name)
+    _g(cwd, "commit", "-qm", name)
+    return _g(cwd, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def killed(git_repo, tmp_path):
+    """The dead host's clone (`git_repo`): `first` was pushed, `reported` is a local commit on
+    top of it that never was. `other` is a clone made from the remote, without `reported`."""
+    remote = tmp_path / "remote.git"
+    _g(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    _g(git_repo, "remote", "add", "origin", str(remote))
+    _g(git_repo, "push", "-q", "origin", "main")
+    _g(git_repo, "checkout", "-q", "-b", BRANCH)
+    first = _commit(git_repo, "first.txt")
+    _g(git_repo, "push", "-q", "origin", BRANCH)
+    reported = _commit(git_repo, "reported.txt")
+    _g(git_repo, "checkout", "-q", "main")
+    other = tmp_path / "clone"
+    _g(tmp_path, "clone", "-q", str(remote), str(other))
+    return SimpleNamespace(repo=git_repo, other=other, first=first, reported=reported)
+
+
+def _lapse(head, known=()):
+    return {"granted": False, "held_by": [], "lapsed": [
+        {"item": "GRPH-1", "host": "box-a", "branch": BRANCH, "head": head,
+         "lapsed_at": "2026-12-25T18:45:00+00:00", "known_commits": list(known)}]}
+
+
+def _acquire(repo, reply, monkeypatch):
+    """One `acquire` with the real git probes `until` wires. `(granted, server, events)`."""
+    events: list[tuple[str, str]] = []
+    monkeypatch.setattr(observe, "emit",
+                        lambda event, **kw: events.append((event, kw.get("detail") or "")))
+    server = _Server([reply])
+    server.post_cluster_lease = lambda **kw: (server.asks.append(kw) or (
+        {"held": True, "blocked": ["GRPH-1"]} if kw.get("hold")
+        else {"granted": True} if kw.get("takeover") else reply))
+    leases = heartbeat.DrainLeases(
+        server, drain="main", agent_id="GRPH-A1", host="box-a", clock=lambda: 0.0,
+        tip=heartbeat.remote_tip(repo), behind=heartbeat.remote_behind(repo),
+        place=heartbeat.continue_at(repo))
+    return leases.acquire("GRPH-1", ["GRPH-1"]), server, events
+
+
+def _resumed_head(repo, path) -> str:
+    """The head a rework seat starts from: what `_start` picks, then checks out."""
+    row = {"status": "next", "branch": BRANCH}
+    branch = wt_mod.prior_branch_of(repo, row, "main", "GRPH-1")
+    assert branch == BRANCH
+    return wt_mod.resume_bounced(repo, path, branch, "main").resumed_head
+
+
+def _assert_held(got):
+    granted, server, events = got
+    assert granted is False
+    assert server.asks[-1]["hold"] is True
+    assert not any(a.get("takeover") for a in server.asks)
+    assert "cluster_held_for_person" in [e for e, _ in events]
+
+
+def test_a_remote_behind_the_reported_head_is_taken_over(killed, monkeypatch):
+    """The reported head was never pushed and the remote tip, recorded nowhere, is its parent.
+
+    Sabotage: drop the `behind` check in `acquire` and this is held for a person."""
+    granted, server, events = _acquire(killed.repo, _lapse(killed.reported), monkeypatch)
+    assert granted is True and server.asks[-1]["takeover"] is True
+    assert not any(a.get("hold") for a in server.asks)
+    assert "cluster_held_for_person" not in [e for e, _ in events]
+    said = dict(events)
+    assert "is behind the reported head" in said["cluster_lapse_remote_behind"]
+    assert "the remote is behind the reported head" in said["cluster_taken_over"]
+
+
+@pytest.mark.parametrize("local", ["at-head", "gone", "older"])
+def test_rework_continues_from_the_reported_head_the_clone_has(
+        killed, monkeypatch, tmp_path, local):
+    """The clone has the commit, whatever its local ref says.
+
+    Sabotage: return before the `update-ref` in `continue_at` and `gone` and `older` resume
+    the remote tip."""
+    if local == "gone":
+        _g(killed.repo, "branch", "-D", BRANCH)
+    elif local == "older":
+        _g(killed.repo, "branch", "-f", BRANCH, killed.first)
+    granted, _server, events = _acquire(killed.repo, _lapse(killed.reported), monkeypatch)
+    assert granted is True
+    assert f"rework continues from {killed.reported[:12]}" in dict(events)["cluster_taken_over"]
+    assert _resumed_head(killed.repo, tmp_path / "seat") == killed.reported
+
+
+@pytest.mark.parametrize("local", ["absent", "older"])
+def test_rework_continues_from_the_remote_tip_when_the_clone_lacks_the_head(
+        killed, monkeypatch, tmp_path, local):
+    """Another host's clone cannot have the unpushed commit: it continues from the remote tip,
+    which the item records, even when its own ref is older than that."""
+    if local == "older":
+        _g(killed.other, "branch", BRANCH, "origin/main")
+    granted, server, _events = _acquire(
+        killed.other, _lapse(killed.reported, [killed.first]), monkeypatch)
+    assert granted is True and server.asks[-1]["takeover"] is True
+    assert _resumed_head(killed.other, tmp_path / "seat") == killed.first
+
+
+def test_an_unread_ancestry_holds_a_tip_the_item_does_not_record(killed, monkeypatch):
+    """The other half: no reported head in the clone and no record of the tip. A person looks."""
+    _assert_held(_acquire(killed.other, _lapse(killed.reported, ["c" * 40]), monkeypatch))
+
+
+def test_a_tip_that_is_no_ancestor_and_not_recorded_is_held(killed, monkeypatch, tmp_path):
+    """Somebody pushed onto the branch, and this clone can read both commits.
+
+    Sabotage: answer True from `remote_behind` whatever git says and it is taken over."""
+    _g(killed.other, "checkout", "-q", BRANCH)
+    pushed = _commit(killed.other, "stranger.txt")
+    _g(killed.other, "push", "-q", "origin", BRANCH)
+    _g(killed.repo, "fetch", "-q", "origin")
+    assert heartbeat.remote_behind(killed.repo)(killed.reported, pushed) is False
+    _assert_held(_acquire(killed.repo, _lapse(killed.reported, [killed.first]), monkeypatch))
+
+
+def test_placing_a_branch_never_drops_commits_or_moves_a_checkout(killed, tmp_path):
+    place = heartbeat.continue_at(killed.repo)
+    assert place(BRANCH, killed.first) == killed.reported  # ahead of it: left alone
+    _g(killed.repo, "branch", "-f", BRANCH, killed.first)
+    _g(killed.repo, "worktree", "add", "-q", str(tmp_path / "held"), BRANCH)
+    assert place(BRANCH, killed.reported) == killed.first  # checked out: left alone
+
+
 # ---- GRPH-2677: a move whose work already landed is not a hold ----------------------------------
 
 def test_a_moved_branch_whose_pr_merged_with_an_identical_tree_is_taken_over():
@@ -282,6 +430,8 @@ def test_until_wires_the_landed_probe(git_repo, tmp_path, scripts, state, monkey
     board = Board(Ledger([_scope(P1)]), {"GRPH-1": {"prd_id": P1}})
     _go(git_repo, tmp_path, scripts, state, board)
     assert callable(seen.get("landed")), "until seated leases without the landed probe"
+    assert callable(seen.get("behind")), "until seated leases without the ancestry probe"
+    assert callable(seen.get("place")), "until takes over without placing the branch"
 
 
 class _Child:
