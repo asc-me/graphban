@@ -18,7 +18,8 @@ from . import drain_outcome as outcome_mod
 from . import github_rate
 from . import observe
 from . import waits as wait_mod
-from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed
+from .client import (Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed,
+                     is_restarting)
 from .tiers import TierTable
 from . import spend as spend_mod
 from .headroom import Headroom
@@ -104,6 +105,8 @@ class DrainView:
     name: str = ""
     scopes: "list[sched.Scope]" = field(default_factory=list)
     error: str = ""
+    #: The failed read `error` names was a restarting server (GRPH-3024).
+    restarting: bool = False
     #: How many reads succeeded. A test (and the log) can tell "read every cycle" from "once".
     reads: int = 0
     #: GRPH-2399. This run's scope checks: what it posted, and which scopes it took out.
@@ -137,6 +140,7 @@ class DrainView:
             record = read_drain(planner, self.ref)
         except (ToolFailed, ServerUnreachable) as exc:
             self.error = str(exc) or type(exc).__name__
+            self.restarting = is_restarting(exc)
             self.spend.read(None, error=self.error)
             return False
         except NotPermitted as exc:
@@ -151,6 +155,7 @@ class DrainView:
                 "the server")
         self.spend.read(record)
         self.error = ""
+        self.restarting = False
         self.reads += 1
         self.name = str(record.get("name") or self.ref)
         fresh = [sched.Scope.from_record(row) for row in record.get("scopes") or []

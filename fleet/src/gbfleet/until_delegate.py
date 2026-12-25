@@ -3539,7 +3539,7 @@ def _mint(
             last = CapError("mint", "mint_enrolment returned no enrolment_code")
         if attempt + 1 < tries:
             sleep(min(5.0, max(0.0, mint_deadline - time.monotonic()) / max(1, tries - attempt - 1)))
-    raise CapError("cap", f"mint: {last}" if last else "mint budget exhausted")
+    raise CapError("cap", f"mint: {last}" if last else "mint budget exhausted") from last
 
 
 def _is_config(exc: ToolFailed) -> bool:
