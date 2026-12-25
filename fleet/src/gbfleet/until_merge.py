@@ -1748,13 +1748,14 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                 logged.add(key)
                 observe.emit("review_ci_red", item=item, commit=head, job=job,
                              detail=f"{item}: CI failed at {head[:12]}: {job}")
+            job_logs: dict = {}  # read each job's log once across both probes below
             if planner is not None and _rerun_transport_flake(
-                    repo, branch, item, head, logged):
+                    repo, branch, item, head, logged, job_logs):
                 # GRPH-1501: the check could not run; it was rerun, so wait for it.
                 waiting.append(row)
                 continue
             if planner is not None and _take_attestation_failure(
-                    repo, branch, item, head, logged):
+                    repo, branch, item, head, logged, job_logs):
                 # GRPH-3025: scans passed, the box refused the receipt. Not the branch's fault.
                 waiting.append(row)
                 continue
@@ -1811,15 +1812,23 @@ _ATTEST_WRITE_FAILURE = re.compile(
 ATTEST_RERUN_LIMIT = 3
 
 
-def transport_flake_jobs(repo: Path, branch: str, *, pattern=None,
-                         stderr_ok: bool = True) -> list[str]:
+def transport_flake_jobs(repo: Path, branch: str, logs: dict | None = None) -> list[str]:
     """Job ids of failed checks whose log shows a transport error and no test failure.
 
     GRPH-1501: a check that could not talk to the server did not run, which is not a fail.
     A log with any pytest `FAILED` or `ERROR <nodeid>` line is a real failure and is never listed.
     """
+    return _red_jobs_matching(repo, branch, _TRANSPORT_ERROR, logs=logs)
+
+
+def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
+                       stderr_ok: bool = True, logs: dict | None = None) -> list[str]:
+    """Job ids of the failed checks when EVERY one matches `pattern`, else [].
+
+    `stderr_ok` lets a failed log read match on gh's own error. `logs` caches reads by job id.
+    """
     from . import propose
-    pattern = pattern or _TRANSPORT_ERROR
+    logs = {} if logs is None else logs
     not_failed = propose._PASSING | propose._RUNNING
     try:
         done = propose._pr_view(repo, branch, "statusCheckRollup")
@@ -1839,7 +1848,8 @@ def transport_flake_jobs(repo: Path, branch: str, *, pattern=None,
         try:
             # Actions logs carry pytest colour. `gh api` refuses that body unless
             # this flag is set, and the CI-red note then names no tests (GRPH-1758).
-            got = read_job_log(repo, m.group(1))
+            got = logs.get(m.group(1)) or read_job_log(repo, m.group(1))
+            logs[m.group(1)] = got
         except (OSError, subprocess.SubprocessError):
             return []
         if got.returncode != 0:
@@ -1854,7 +1864,7 @@ def transport_flake_jobs(repo: Path, branch: str, *, pattern=None,
 
 
 def _take_attestation_failure(repo: Path, branch: str, item: str, head: str,
-                              logged: set) -> bool:
+                              logged: set, logs: dict) -> bool:
     """True when the red is only a failed attestation write after clean scans (GRPH-3025).
 
     The job's own log says "This is not a scan finding": the box answered 502/503/504 on every
@@ -1865,8 +1875,8 @@ def _take_attestation_failure(repo: Path, branch: str, item: str, head: str,
     from . import propose
     if not branch:
         return False
-    jobs = transport_flake_jobs(repo, branch, pattern=_ATTEST_WRITE_FAILURE,
-                                stderr_ok=False)
+    jobs = _red_jobs_matching(repo, branch, _ATTEST_WRITE_FAILURE,
+                              stderr_ok=False, logs=logs)
     if not jobs:
         return False
     n = 0
@@ -1893,13 +1903,14 @@ def _take_attestation_failure(repo: Path, branch: str, item: str, head: str,
     return True
 
 
-def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged: set) -> bool:
+def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged: set,
+                           logs: dict | None = None) -> bool:
     """Rerun a red head's jobs ONCE when every failure was a transport error (GRPH-1501)."""
     from . import propose
     key = ("ci_flake_rerun", item, head)
     if key in logged or not branch:
         return False
-    jobs = transport_flake_jobs(repo, branch)
+    jobs = transport_flake_jobs(repo, branch, logs)
     if not jobs:
         return False
     logged.add(key)

@@ -72,8 +72,8 @@ def test_review_ci_red_note_names_failed_tests_from_a_coloured_log(monkeypatch):
         [ROW], Path("."), set(), planner=planner, agent_id="P")
     assert (ready, waiting, blocked) == ([], [], [ROW])
     log_calls = [a for a in calls if a and a[0] == "api" and "/logs" in a[1]]
-    # the transport-flake and attestation-failure probes and failed_test_summary each read the job log.
-    assert len(log_calls) == 3
+    # transport_flake_jobs and failed_test_summary each read the job log.
+    assert len(log_calls) == 2
     assert all("--allow-escape-sequences" in a for a in log_calls)
     reason = next(args["reason"] for tool, args in planner.calls if tool == "bounce")
     assert until.REVIEW_CI_RED in reason
