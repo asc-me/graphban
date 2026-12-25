@@ -249,6 +249,14 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "its App key either: that would be an installation no test mint ever proved.",
          "enforced", _src("app/routers/settings.py", "_install_origin_app"), "code",
          scope="org", risk="standard"),
+    Rule("installation.gitlab_rotation_needs_fingerprint", "build",
+         "Rotating the GitLab token names the current one",
+         "The box holds the GitLab service account's token encrypted and shows only its "
+         "fingerprint and expiry. Rotation is refused unless the caller names the stored "
+         "token's fingerprint, so a stale page or a second person cannot replace a token they "
+         "have not seen; nothing changes on a refusal.",
+         "enforced", _src("app/routers/settings.py", "rotate_gitlab_token"), "code",
+         scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",

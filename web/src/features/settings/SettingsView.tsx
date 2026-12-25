@@ -28,9 +28,9 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import { prefersReducedMotion } from "@/features/onboarding/WizardGraphic";
 import { copyText } from "@/lib/clipboard";
 import { errorDetail } from "@/lib/errors";
-import { api, type InstallationView } from "@/lib/api";
+import { api, type GitLabAccountView, type InstallationView } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { keys, useConfig, useInstallations, useMembers, useMintIngestToken, useInstallOriginApp, usePlatform, useProjectInstallations, usePullInstallations, useUpdateProject } from "@/lib/queries";
+import { keys, useConfig, useInstallations, useMembers, useMintIngestToken, useInstallOriginApp, usePlatform, useProjectInstallations, usePullInstallations, useRotateGitLabToken, useUpdateProject } from "@/lib/queries";
 import { adminPath, settingsPath } from "@/lib/routes";
 import type { PlatformConfig, Project } from "@/lib/types";
 import { Link, NavLink, Navigate, useLocation } from "react-router-dom";
@@ -359,6 +359,7 @@ export function InstallationsSection() {
               <div className="mt-0.5 text-faint">Read-only: {r.unsupported_label}.</div>
             )}
             {r.token_stop && <div className="mt-0.5 text-danger">{r.token_stop.detail}</div>}
+            {r.connector === "gitlab" && r.gitlab && <GitLabTokenRow installationId={r.id} account={r.gitlab} />}
             {r.derived === "linear_link" && (
               <div className="mt-0.5 text-faint" data-testid={`installation-${r.id}-linear`}>
                 From this box's Linear link; the token stays on this box
@@ -373,6 +374,56 @@ export function InstallationsSection() {
       </ul>
       <OriginAppInstallForm />
     </Section>
+  );
+}
+
+/**
+ * The GitLab service account's token on a box-held GitLab row (GRPH-2859): its expiry and
+ * fingerprint, never the token, and a rotation that names the current token by that
+ * fingerprint. GitLab rotates the stored token itself; a stale fingerprint is refused (409)
+ * and nothing changes. A project token this box handed out is revoked at GitLab inside an
+ * hour; when GitLab has not accepted a revocation, the row says so, because that token is
+ * still live there.
+ */
+export function GitLabTokenRow({ installationId, account }: {
+  installationId: string; account: GitLabAccountView;
+}) {
+  const rotate = useRotateGitLabToken();
+  const [failure, setFailure] = React.useState<string | null>(null);
+  const onRotate = async () => {
+    setFailure(null);
+    try {
+      await rotate.mutateAsync({
+        installationId, body: { current_fingerprint: account.token_fingerprint },
+      });
+    } catch (err) {
+      setFailure(errorDetail(err, "The rotation failed; the stored token is unchanged."));
+    }
+  };
+  return (
+    <div className="mt-1 space-y-0.5" data-testid={`gitlab-token-${installationId}`}>
+      <div className="text-faint">
+        Service account {account.account_username} on {account.group} ·{" "}
+        <span data-testid="gitlab-token-expiry" className={cn(account.token_expired && "text-danger")}>
+          {account.token_expires_at
+            ? `${account.token_expired ? "expired" : "expires"} ${account.token_expires_at}`
+            : "GitLab named no expiry"}
+        </span>
+      </div>
+      <div className="font-mono text-small text-faint">Token {account.token_fingerprint}</div>
+      {account.minted_revocations_failed > 0 && (
+        <div className="text-body text-danger" data-testid="gitlab-revocations-failed">
+          {account.minted_revocations_failed === 1
+            ? "1 handed-out token is past its hour and GitLab has not revoked it."
+            : `${account.minted_revocations_failed} handed-out tokens are past their hour and GitLab has not revoked them.`}
+          {" "}Each stays live at GitLab until the next midnight UTC. The box keeps trying.
+        </div>
+      )}
+      <Button size="sm" variant="outline" disabled={rotate.isPending} onClick={onRotate}>
+        {rotate.isPending ? "Rotating…" : "Rotate token"}
+      </Button>
+      {failure && <div className="text-body text-danger" data-testid="gitlab-rotate-failure">{failure}</div>}
+    </div>
   );
 }
 

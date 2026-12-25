@@ -6,13 +6,14 @@ import { describe, expect, it, vi } from "vitest";
 import { InstallationsSection } from "@/features/settings/SettingsView";
 import type { InstallationView, InstallationsPage } from "@/lib/api";
 
-const { installationsSpy, installOriginAppSpy } = vi.hoisted(() => ({
-  installationsSpy: vi.fn(), installOriginAppSpy: vi.fn(),
+const { installationsSpy, installOriginAppSpy, rotateGitLabSpy } = vi.hoisted(() => ({
+  installationsSpy: vi.fn(), installOriginAppSpy: vi.fn(), rotateGitLabSpy: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
   api: {
     installations: installationsSpy, installationsPull: vi.fn(), installOriginApp: installOriginAppSpy,
+    rotateGitLabToken: rotateGitLabSpy,
   },
 }));
 
@@ -222,5 +223,49 @@ describe("OriginAppInstallForm (GRPH-2867)", () => {
     expect(appId).toHaveValue("app_1");
     expect(file.value).toBe("");
     expect(document.body.innerHTML).not.toContain("first-key");
+  });
+});
+
+describe("GitLab token on the installations page (GRPH-2859)", () => {
+  const gitlabRow = (expired: boolean, revocationsFailed = 0) => row({
+    id: "ins_g", connector: "gitlab", holder: "box", holders: ["box"],
+    gitlab: {
+      base_url: "https://gitlab.com", group: "acme", account_username: "svc_graphban",
+      token_fingerprint: "SHA256:AB:CD", token_expires_at: "2027-03-01T00:00:00Z",
+      token_expired: expired, minted_tokens_outstanding: revocationsFailed,
+      minted_revocations_failed: revocationsFailed,
+    },
+  });
+  const page = (r: InstallationView): InstallationsPage => ({
+    catalog: { state: "known", reason: null, revision: 1, pulled_at: null, failed_at: null },
+    shelves: { forge: [r], tracker: [], destination: [] }, other: [],
+  });
+
+  it("shows the token's expiry and fingerprint, never the token", async () => {
+    renderWith(page(gitlabRow(false)));
+    const box = await screen.findByTestId("gitlab-token-ins_g");
+    expect(screen.getByTestId("gitlab-token-expiry").textContent).toBe("expires 2027-03-01T00:00:00Z");
+    expect(box.textContent).toContain("SHA256:AB:CD");
+  });
+
+  it("says when a handed-out token is past its hour and still live at GitLab", async () => {
+    renderWith(page(gitlabRow(false, 2)));
+    expect((await screen.findByTestId("gitlab-revocations-failed")).textContent).toContain(
+      "2 handed-out tokens are past their hour and GitLab has not revoked them.");
+  });
+
+  it("says nothing about revocations when none failed", async () => {
+    renderWith(page(gitlabRow(false)));
+    await screen.findByTestId("gitlab-token-ins_g");
+    expect(screen.queryByTestId("gitlab-revocations-failed")).toBeNull();
+  });
+
+  it("rotation sends the current fingerprint", async () => {
+    rotateGitLabSpy.mockResolvedValue(page(gitlabRow(false)));
+    renderWith(page(gitlabRow(true)));
+    expect((await screen.findByTestId("gitlab-token-expiry")).textContent).toContain("expired");
+    fireEvent.click(screen.getByRole("button", { name: "Rotate token" }));
+    await waitFor(() => expect(rotateGitLabSpy).toHaveBeenCalledWith(
+      "ins_g", { current_fingerprint: "SHA256:AB:CD" }));
   });
 });

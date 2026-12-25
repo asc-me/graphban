@@ -37,12 +37,14 @@ export default defineConfig({
     {
       command: viteCommand("e2e/vite.config.ts", BENCH_PORT),
       url: BENCH_ORIGIN,
+      stdout: "pipe",
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
     },
     {
       command: viteCommand("e2e/layout.vite.config.ts", LAYOUT_PORT),
       url: LAYOUT_ORIGIN,
+      stdout: "pipe",
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
     },

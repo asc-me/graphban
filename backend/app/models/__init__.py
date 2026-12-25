@@ -5851,6 +5851,66 @@ class InstallationGrant(Base):
     )
 
 
+class GitLabServiceAccount(Base):
+    """The GitLab connector's service account, held by this box for one installation (GRPH-2859).
+
+    The GitLab connector is a service account on the top-level group (`group_path`), added only
+    to the projects the installation grants. The box stores that account's token through
+    `security.secrets.encrypt`, and no API returns it — only `token_fingerprint` (mirrored onto
+    `installations.key_fingerprint`) and `token_expires_at`, the expiry GitLab reports for the
+    token (NULL when GitLab named none). Rotation is refused unless the caller names the current
+    fingerprint. A group access token and a person's PAT are not this connector.
+    """
+
+    __tablename__ = "gitlab_service_accounts"
+
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.id", ondelete="CASCADE"), primary_key=True)
+    base_url: Mapped[str] = mapped_column(String)
+    group_path: Mapped[str] = mapped_column(String)
+    account_id: Mapped[str] = mapped_column(String)
+    account_username: Mapped[str] = mapped_column(String)
+    token: Mapped[str] = mapped_column(Text)
+    token_fingerprint: Mapped[str] = mapped_column(String)
+    token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                              nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 onupdate=utcnow)
+
+
+class GitLabMintedToken(Base):
+    """A project access token this box handed out and has not yet seen revoked (GRPH-2859).
+
+    GitLab takes a project token's expiry as a date, so GitLab itself would let the token
+    live until the next midnight UTC. The holder hands it out for less than an hour and
+    revokes it at GitLab when that passes (`DELETE /projects/:id/access_tokens/:token_id`);
+    this row is what the revocation is made from. It holds GitLab's id for the token, never
+    the token. `repo_path` is the GitLab path of the repository the token is on
+    (`group/…/name`), not a Graphban project. `revoke_at` is the `expires_at` the caller
+    was given; `gitlab_expires_at` is when GitLab stops the token on its own. A row is
+    deleted once GitLab answered the revocation, or once `gitlab_expires_at` has passed. A
+    revocation that failed stays, with `attempts`, `last_error` and the `retry_at` before
+    which it is not tried again.
+    """
+
+    __tablename__ = "gitlab_minted_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.id", ondelete="CASCADE"), index=True)
+    base_url: Mapped[str] = mapped_column(String)
+    repo_path: Mapped[str] = mapped_column(String)
+    gitlab_token_id: Mapped[str] = mapped_column(String)
+    minted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    revoke_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    gitlab_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                               nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str] = mapped_column(String, default="", server_default="")
+
+
 class OriginAppKey(Base):
     """The Origin App's Ed25519 private key, held by this box for one installation (GRPH-2864).
 
