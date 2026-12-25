@@ -148,6 +148,7 @@ PROBE_PARAMS = {
     "/api/agent/code/for": {"ref_id": "x"},
     "/api/agent/code/neighbors": {"path": "a/b.py"},
     "/api/public/duplicates": {"q": "hello"},
+    "/api/specs/search": {"q": "hello"},
     # A key that names a `{path}` segment fills it; the rest are query params.
     "/api/projects/{project_id}/rules/import-runs/{run_id}": {"run_id": "1"},
 }

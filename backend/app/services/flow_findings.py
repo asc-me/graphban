@@ -71,6 +71,18 @@ MERGE_WAIT = "merge_wait"
 
 RULES = (REWORK, REVIEW_WAIT, RUNNER_WAIT, DECIDING_JOB, SETUP, UNEXPLAINED_BLOCKED, MERGE_WAIT)
 
+#: The shipped `gban` skill each finding names as the one to run for it (GRPH-2988). Every
+#: value must be a skill under cli/src/gban/skills/; cli/tests/test_flow_skills.py fails if not.
+SKILLS = {
+    REWORK: "graphban-slowdowns",
+    REVIEW_WAIT: "graphban-slowdowns",
+    RUNNER_WAIT: "graphban-ci-speed",
+    DECIDING_JOB: "graphban-ci-speed",
+    SETUP: "graphban-slowdowns",
+    UNEXPLAINED_BLOCKED: "graphban-slowdowns",
+    MERGE_WAIT: "graphban-slowdowns",
+}
+
 #: The stage a CI finding is shown against: CI runs while the item is in review.
 CI_STAGE = "ci"
 
@@ -127,7 +139,8 @@ def _finding(rule: str, stage: str, title: str, hours: float, share: float,
     items = sorted((k for k, v in contributions.items() if v > 0),
                    key=lambda k: (-contributions[k], k))
     return {"rule": rule, "stage": stage, "title": title, "hours": _r(hours, 2),
-            "share": _r(share, 3), "items": items, "try": try_, **detail}
+            "share": _r(share, 3), "items": items, "try": try_,
+            "skill": SKILLS[rule], **detail}
 
 
 def _handout_hours(facts: FlowFacts) -> float:

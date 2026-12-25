@@ -1,7 +1,7 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody } from "./api";
+import { api, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type SpecSearchKind } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
@@ -52,6 +52,8 @@ export const keys = {
   specDesignSet: (setId: string) => ["spec-design-set", setId] as const,
   specLibrary: (projectId: string) => ["spec-library", projectId] as const,
   specDocument: (projectId: string, docId: string) => ["spec-document", projectId, docId] as const,
+  specSearch: (projectId: string, q: string, kinds: readonly string[]) =>
+    ["spec-search", projectId, q, kinds.join(",")] as const,
   linkContract: (projectId: string, linkId: string) => ["link-contract", projectId, linkId] as const,
   prdRequests: (id: string) => ["prd-requests", id] as const,
   prdSuggestions: (id: string) => ["prd-request-suggestions", id] as const,
@@ -708,6 +710,17 @@ export function useSpecLibrary(projectId?: string) {
     queryKey: keys.specLibrary(projectId ?? ""),
     queryFn: () => api.specLibrary(projectId!),
     enabled: !!projectId,
+  });
+}
+
+/** Full-text search for the Specs page search box (GRPH-3000). Idle until there is a query
+ *  and at least one kind to search. */
+export function useSpecSearch(projectId: string, q: string, kinds: SpecSearchKind[]) {
+  return useQuery({
+    queryKey: keys.specSearch(projectId, q, kinds),
+    queryFn: () => api.specSearch(projectId, q, kinds),
+    enabled: !!projectId && q.trim() !== "" && kinds.length > 0,
+    retry: false,
   });
 }
 

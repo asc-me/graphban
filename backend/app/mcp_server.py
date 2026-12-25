@@ -1635,13 +1635,15 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "search_docs",
         "description": (
-            "Search baselined PRD chunks (GRPH-1277). include_drafts adds unbaselined PRDs; "
-            "include_design adds accepted prompts/reviews. A hit is not the spec: open it."
+            "Search PRD baselines; `kinds` (prd,draft,design,preamble,reference,contract) "
+            "widens it. A hit is not the spec: open it."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
+                "kinds": {"type": "string"},
+                "status": {"type": "string"},
                 "include_drafts": {"type": "boolean"},
                 "include_design": {"type": "boolean"},
                 "include_reference": {"type": "boolean"},
@@ -6225,6 +6227,8 @@ def tool_search_docs(call: ToolCall) -> Any:
         include_design=bool(args.get("include_design", False)),
         include_reference=bool(args.get("include_reference", False)),
         top_k=int(args.get("top_k") or 10),
+        # GRPH-3000: `kinds`, when named, decides what is searched and the flags are ignored.
+        kinds=args.get("kinds") or None, status=args.get("status") or None,
     )
 
 

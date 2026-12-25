@@ -149,6 +149,7 @@ function Findings({ page }: { page: FlowPage }) {
               <div className="font-medium">{f.title}</div>
               <div className="text-xs text-faint">{hours(f.hours)} · {pct(f.share)} · {f.items.length} {f.items.length === 1 ? "item" : "items"}</div>
               <div className="mt-1">Try: {f.try}</div>
+              {f.skill ? <div className="mt-1 text-xs text-muted" data-testid={`flow-finding-skill-${f.rule}`}>Run the <code className="font-mono">{f.skill}</code> skill</div> : null}
               {f.items.length ? <div className="mt-1 break-words font-mono text-xs text-muted">{f.items.join(", ")}</div> : null}
             </li>
           ))}

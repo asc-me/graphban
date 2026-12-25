@@ -28,6 +28,7 @@ import { PRD_SETTABLE_STATUSES, PRD_STATUS_META, prdStatusMeta } from "./meta";
 import { ApprovalEval } from "./ApprovalEval";
 import { ApprovedIsEarned, GrillProgress } from "./GrillProgress";
 import { PrdRequestsPanel } from "./PrdRequests";
+import { useOpenAtHeading } from "./SpecReaderView";
 import { AcceptancePanel } from "./AcceptancePanel";
 import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
@@ -75,6 +76,8 @@ export function PrdEditorView() {
   // The list's request dots open the editor on `?tab=requests`.
   const [params] = useSearchParams();
   const [rightTab, setRightTab] = React.useState<RightTab>(params.get("tab") === "requests" ? "requests" : "preview");
+  // A search hit or a `@prd:` citation names a heading in the address (GRPH-3000).
+  useOpenAtHeading(rightTab === "preview" && body !== "");
   const { data: linkedReqs = [] } = usePrdRequests(id);
   // An item whose `prd_id` is this PRD is linked to it, whether or not anyone also ran
   // link_prd on it (GRPH-2140): decompose files items that way, and the chip used to read

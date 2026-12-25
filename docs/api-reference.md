@@ -1037,11 +1037,12 @@ document body comes with `body_state`: `stored` (the text, hash-checked, possibl
 
 `GET /api/specs/library` is the Specs library (GRPH-1318): one read for the page. The text
 filter on that page narrows the loaded list by id and title. It is not this endpoint and it
-is not `search_docs`.
+is not `search_docs`. The search box on that page reads `GET /api/specs/search`, which is.
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
 | GET | `/api/specs/library` | JWT (read) | With `project_id`: PRD id, title, version, status, `content_hash`, `baseline_hash` (null = no baseline), `sync_state`, and — only when `sync_state` is `conflict` — ledger hash, file hash, file name, byte length, and path. The preamble or null (not a 404). Set-constraints and screen-prompt rows. `conflict_ids` lists sync conflicts only: a failed export or a read failure does not count. No document bodies |
+| GET | `/api/specs/search` | JWT (read) | With `project_id` and `q`: the REST form of `search_docs` (GRPH-3000), read by the Specs page search box. `kinds` is comma-separated — `prd` (PRD baselines), `draft` (draft PRDs), `design`, `preamble`, `reference`, `contract` — and defaults to `prd,draft`. `preamble` and `contract` are matched by text and searched only when named, as is `reference`; a contract is the governing one on each live link the project is an end of. `status` (comma-separated) keeps only hits with that `status`. `top_k` defaults to 20. Returns `results`, each with `kind`, `status`, `heading`, `text`, `match`, `score`, `source_id`, `title`, and `prd_id` with `prd_key` (the rendered key) or `document_id` (a contract hit adds `link_id`), plus `kinds` and the `search_docs` ranking fields. Every hit names its `kind`, so a non-governing document is never read as the spec. 422 for an empty query or an unknown kind |
 | GET | `/api/specs/prds/{prd_id}` | JWT (read) | With `project_id`: the PRD's live `content_hash`, `baseline_hash` (null = no baseline) and its design set, if it has one |
 | GET | `/api/specs/preamble` | JWT (read) | The governing preamble, its versions, and the design sets that pin an older version. 404 when the project has none |
 | PUT | `/api/specs/preamble` | JWT (write) | `put_preamble` as the signed-in person: a new version, which stales the sets that pinned the old one (`stale_reason` preamble) |

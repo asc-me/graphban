@@ -122,6 +122,38 @@ describe("GRPH-2142 Markdown", () => {
   });
 });
 
+describe("GRPH-3006 markdown links", () => {
+  it("draws an https link that opens in a new tab, and a javascript: link as plain text with no anchor", () => {
+    const { container } = render(
+      <Markdown source={"See [the site](https://example.com) and [bad](javascript:alert(1)) here."} />,
+    );
+    const anchors = container.querySelectorAll("a");
+    expect(anchors).toHaveLength(1);
+    const link = anchors[0];
+    expect(link.textContent).toBe("the site");
+    expect(link.getAttribute("href")).toBe("https://example.com/");
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toContain("noopener");
+    expect(container.querySelector('a[href^="javascript"]')).toBeNull();
+    expect(container.querySelector("p")!.textContent).toBe("See the site and bad here.");
+  });
+
+  it("draws http as a link and any other scheme or a bare path as plain text", () => {
+    const { container } = render(
+      <Markdown source={"- [a](http://example.com/x)\n- [b](data:text/html,hi)\n- [c](/relative)\n- [d](mailto:x@y.z)"} />,
+    );
+    const hrefs = [...container.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+    expect(hrefs).toEqual(["http://example.com/x"]);
+    expect([...container.querySelectorAll("li")].map((li) => li.textContent)).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("leaves a link inside a code span as code", () => {
+    const { container } = render(<Markdown source={"`[x](https://example.com)`"} />);
+    expect(container.querySelector("a")).toBeNull();
+    expect(container.querySelector("code")!.textContent).toBe("[x](https://example.com)");
+  });
+});
+
 describe("GRPH-2703 diagram blocks", () => {
   it("renders a mermaid fence as a diagram and a sketch fence as an SVG", async () => {
     const { container } = render(<Markdown source={diagramBody()} />);

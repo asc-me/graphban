@@ -337,6 +337,61 @@ def test_library_reference_row_names_its_prd_by_rendered_key(client, auth, db, p
     assert key != prd.id and [(x["title"], x["prd_id"]) for x in refs] == [("Notes", key)]
 
 
+def test_specs_search_names_each_hit_kind_and_searches_contracts_only_when_named(
+        client, auth, db, pid):
+    """GRPH-3000: `GET /specs/search` is `search_docs` over REST. `kinds` defaults to PRD
+    baselines and draft PRDs; a contract is searched only when named, and says so."""
+    from app.services import project_links as links_svc
+
+    def search(**params):
+        r = client.get("/api/specs/search", params={"project_id": pid, **params}, headers=auth)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    base = _prd(db, pid, title="Visual system")
+    _prd(db, pid, baselined=False, title="Draft",
+         body="## Okapi notes\nThe okapi grid is a draft.\n")
+    db.add(Project(id="prj_partner", name="Partner", tag="PTN"))
+    db.commit()
+    links_svc.create(db, from_project_id="prj_partner", to_project_id=pid, key_id=KEY)
+    put = links_svc.put_contract(db, home_project_id=pid, counterparty_project_id="prj_partner",
+                                 body="## Turnaround\nWe answer okapi requests within a day.")
+    contract = put["contract"]
+    ds_svc.put_preamble(db, pid, "## Tone\nThe okapi is calm.", base.id, created_by=KEY)
+
+    default = search(q="okapi")
+    assert default["kinds"] == ["prd", "draft"]
+    kinds = {h["kind"] for h in default["results"]}
+    assert "contract" not in kinds and "preamble" not in kinds
+    assert [(h["kind"], h["status"], h["heading"]) for h in default["results"]] == [
+        ("prd", "draft", "Okapi notes")]
+
+    named = search(q="okapi", kinds="contract")
+    assert [(h["kind"], h["document_id"], h["heading"]) for h in named["results"]] == [
+        ("contract", contract["id"], "Turnaround")]
+    assert "within a day" in named["results"][0]["text"]
+
+    pre = search(q="okapi", kinds="preamble,prd")
+    assert [(h["kind"], h["heading"]) for h in pre["results"]] == [("preamble", "Tone")]
+    # A baseline hit: the teal accent lives in the approved PRD, opened at its heading.
+    teal = search(q="teal accent")["results"]
+    assert [(h["kind"], h["status"], h["prd_id"], h["heading"]) for h in teal] == [
+        ("prd", "baseline", base.id, "Tokens")]
+    # The page draws a hit beside the list: a PRD hit carries its rendered key and its title,
+    # a document hit its title.
+    assert (teal[0]["prd_key"], teal[0]["title"]) == (base.key, "Visual system")
+    assert named["results"][0]["title"] == "Contract" and "prd_key" not in named["results"][0]
+    assert named["results"][0]["link_id"]
+    # `status` filters by the hit's status.
+    assert search(q="okapi", status="baseline")["results"] == []
+
+    bad = client.get("/api/specs/search", headers=auth,
+                     params={"project_id": pid, "q": "okapi", "kinds": "everything"})
+    assert bad.status_code == 422 and "everything" in bad.text
+    empty = client.get("/api/specs/search", headers=auth, params={"project_id": pid, "q": " "})
+    assert empty.status_code == 422
+
+
 def specs_library(db, project_id):
     from app.services import specs as specs_svc
 

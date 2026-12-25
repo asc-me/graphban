@@ -1475,6 +1475,12 @@ export const api = {
   // The Specs library (GRPH-1318). One list. The text filter is not this call.
   specLibrary: (projectId: string) =>
     request<SpecLibrary>(`/specs/library?project_id=${encodeURIComponent(projectId)}`),
+  /** Full-text search over the library (GRPH-3000): the REST form of `search_docs`. No
+   *  `kinds` means the server default, PRD baselines and draft PRDs. */
+  specSearch: (projectId: string, q: string, kinds: SpecSearchKind[] = []) =>
+    request<SpecSearch>(
+      `/specs/search?project_id=${encodeURIComponent(projectId)}&q=${encodeURIComponent(q)}` +
+        (kinds.length ? `&kinds=${encodeURIComponent(kinds.join(","))}` : "")),
   // The Spec reader (GRPH-1319). Writes go to the services that own each record.
   specPrd: (projectId: string, id: string) =>
     request<SpecPrdFacts>(`/specs/prds/${id}?project_id=${encodeURIComponent(projectId)}`),
@@ -2300,6 +2306,39 @@ export interface SpecLibrary {
   remote_prds?: SpecLibraryRemotePrd[];
   /** Reference documents and link contracts (GRPH-2997). Absent on an older box. */
   documents_other?: SpecLibraryOtherDocument[];
+}
+
+/** What `GET /specs/search` can be asked to search (GRPH-3000). `prd` is PRD baselines and
+ *  `draft` is draft PRDs. `preamble`, `reference` and `contract` are searched only when named. */
+export type SpecSearchKind = "prd" | "draft" | "design" | "preamble" | "reference" | "contract";
+
+/** One search hit. `kind` says what the text is, so a reference document or a contract is
+ *  never read as the spec. A PRD hit carries `prd_id` and `prd_key` (the key its row shows);
+ *  any other hit carries `document_id`, and a contract hit its `link_id`. `heading` is the
+ *  section the reader opens at, empty for text before the first heading. */
+export interface SpecSearchHit {
+  kind: string;
+  status: string;
+  heading: string;
+  text: string;
+  match: "vector" | "text";
+  score: number;
+  source_id: string;
+  title?: string;
+  prd_id?: string;
+  prd_key?: string;
+  document_id?: string;
+  link_id?: string;
+}
+
+export interface SpecSearch {
+  results: SpecSearchHit[];
+  /** The kinds the server searched. */
+  kinds: string[];
+  /** Text matches `top_k` left out. */
+  text_matches_cut: number;
+  /** Set when nothing matched: what was excluded, in the server's words. */
+  note?: string;
 }
 
 /** A spec owned by another deployment. `home` names it; `version` is the published hash. */

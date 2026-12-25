@@ -121,13 +121,14 @@ describe("FlowView", () => {
   it("shows the findings when they are not held back", async () => {
     flowPage.mockImplementation(async () => page({
       findings_held: null,
-      findings: [{ rule: "rework", stage: "waiting_for_rework", title: "Rework waits are a third of the time", hours: 6, share: 0.333, items: ["GRPH-3"], try: "Bounce with a reason the builder can act on" }],
+      findings: [{ rule: "rework", stage: "waiting_for_rework", title: "Rework waits are a third of the time", hours: 6, share: 0.333, items: ["GRPH-3"], try: "Bounce with a reason the builder can act on", skill: "graphban-slowdowns" }],
     }));
     show();
     const f = await screen.findByTestId("flow-finding-rework");
     expect(f).toHaveTextContent("Rework waits are a third of the time");
     expect(f).toHaveTextContent("33%");
     expect(f).toHaveTextContent("Try: Bounce with a reason");
+    expect(screen.getByTestId("flow-finding-skill-rework")).toHaveTextContent("Run the graphban-slowdowns skill");
   });
 
   it("choosing a comparison shows both values, the difference and both item counts", async () => {
