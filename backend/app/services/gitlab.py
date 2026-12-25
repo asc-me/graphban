@@ -10,7 +10,11 @@ the token it replaces is refused and nothing changes.
 **Membership is GitLab's answer, not a local filter.** Each granted project is checked with
 GitLab (`GET /projects/:id/members/all/:user_id`): a member is `reachable`, a project the
 account is not a member of is `unreachable`, and anything GitLab did not decide stays
-`unknown`. The check runs when the token is stored and when it is rotated.
+`unknown`. The check runs when the token is stored and when it is rotated, and again before a
+mint on a grant stored `unreachable` or one GitLab refused (GRPH-2863): an `unreachable`
+project is refused with that reason, never minted on, and a pipeline read GitLab answers
+403/404 is the project being unreachable, never an empty pipeline list. The installation's
+account label is the top-level group; reach is per granted project.
 
 **Minting.** The holder creates a project access token on the granted project with the stored
 service-account token on every mint (`POST /projects/:id/access_tokens`). GitLab takes a
@@ -82,6 +86,9 @@ GITLAB_ERROR_MAX = 300
 log = logging.getLogger(__name__)
 
 UNREACHABLE = "gitlab_unreachable"
+#: GRPH-2863: GitLab says the service account is not a member of a granted project (or the
+#: project is not visible to it). The grant is `unreachable`; nothing is minted or read for it.
+PROJECT_UNREACHABLE = "gitlab_project_unreachable"
 RATE_LIMITED = "gitlab_rate_limited"
 #: Rotation named a fingerprint that is not the stored token's.
 FINGERPRINT_MISMATCH = "gitlab_fingerprint_mismatch"
@@ -313,6 +320,22 @@ def member_reach(base_url: str, token: str, account_id: str, repo_url: str, *,
     return projects.UNKNOWN
 
 
+def reach_reason(reach: str, username: str, repo_url: str) -> str | None:
+    """Why a granted project has the reach it has, in words a person can act on. None when
+    it is `reachable` (GRPH-2863)."""
+    who = f"the service account {username!r}" if username else "the service account"
+    if reach == "reachable":
+        return None
+    if reach == "unreachable":
+        return (f"GitLab says {who} is not a member of {repo_url} (or cannot see it). "
+                "Add it to that project in GitLab; until then nothing is minted or read there.")
+    return f"GitLab has not answered whether {who} is a member of {repo_url}."
+
+
+def _unreachable(username: str, repo_url: str) -> GitLabError:
+    return GitLabError(PROJECT_UNREACHABLE, reach_reason("unreachable", username, repo_url))
+
+
 def _refresh_reach(inst: Installation, row: GitLabServiceAccount, token: str,
                    transport: httpx.BaseTransport | None) -> None:
     for grant in inst.grants:
@@ -342,8 +365,8 @@ def _write(row: GitLabServiceAccount, inst: Installation, token: str, account: A
     row.token, row.token_fingerprint = secrets.encrypt(token), fp
     row.token_expires_at = account.expires_at
     inst.key_fingerprint = fp
-    if not inst.account_label:
-        inst.account_label = f"{row.group_path} · {account.username}"
+    # GRPH-2863: the account label is the top-level group. Reach is per granted project.
+    inst.account_label = row.group_path
 
 
 def store_token(db: Session, *, installation_id: str, group: str, token: str,
@@ -543,6 +566,7 @@ def account_view(db: Session, installation_id: str, *, now: datetime | None = No
     if row is None:
         return None
     now = _aware(now or utcnow())
+    inst = db.get(Installation, installation_id)
     expires = _aware(row.token_expires_at) if row.token_expires_at else None
     minted = GitLabMintedToken
     outstanding = db.scalar(select(func.count()).select_from(minted).where(
@@ -557,6 +581,13 @@ def account_view(db: Session, installation_id: str, *, now: datetime | None = No
         # None: GitLab named no expiry for the token.
         "token_expires_at": _iso(expires),
         "token_expired": bool(expires and expires <= now),
+        # GRPH-2863: reach is per granted project, GitLab's answer, with the reason when it
+        # is not `reachable` — an unreachable project is never an empty pipeline list.
+        "projects": [{"project_id": g.project_id, "repo_url": g.repo_url,
+                      "reach": g.reach or projects.UNKNOWN,
+                      "reason": reach_reason(g.reach or projects.UNKNOWN,
+                                             row.account_username, g.repo_url)}
+                     for g in (inst.grants if inst is not None else [])],
         # Project tokens this box handed out and has not yet seen revoked at GitLab.
         "minted_tokens_outstanding": outstanding,
         # Of those, the ones past their window whose revocation GitLab has not accepted:
@@ -592,6 +623,11 @@ def mint(db: Session, *, installation_id: str, repo_url: str,
     Raises `GitLabError` naming why when there is no token, the token no longer opens, the
     repository is on another host, GitLab does not return a token and its id, or the row
     could not be written. In the last case the new token is revoked at once and not returned.
+
+    A granted project the service account is not a member of is `PROJECT_UNREACHABLE`
+    (GRPH-2863): a grant already `unreachable` is asked again first, and a mint GitLab
+    refuses with 403/404 is checked with GitLab's membership answer; either way the grant is
+    stored `unreachable` and the refusal names the project.
     """
     now = _aware(now or utcnow())
     row = db.get(GitLabServiceAccount, installation_id)
@@ -603,6 +639,11 @@ def mint(db: Session, *, installation_id: str, repo_url: str,
     if path is None:
         raise GitLabError("gitlab_other_host", f"{repo_url} is not on {_host(base_url)}")
     token = _stored_token(row)
+    inst = db.get(Installation, installation_id)
+    grant = next((g for g in (inst.grants if inst is not None else [])
+                  if g.repo_url == repo_url), None)
+    if grant is not None and grant.reach == "unreachable":
+        _recheck_reach(db, row, grant, token, transport)
     try:
         revoke_due(db, installation_id=installation_id, now=now, transport=transport)
     except SQLAlchemyError:  # what is still due stays on record for the timer
@@ -615,8 +656,12 @@ def mint(db: Session, *, installation_id: str, repo_url: str,
                             "scopes": list(MINT_SCOPES), "access_level": MINT_ACCESS_LEVEL,
                             "expires_at": asked.isoformat()},
                  transport=transport)
+    if resp.status_code in (403, 404) and grant is not None:
+        _recheck_reach(db, row, grant, token, transport)
     if resp.status_code not in (200, 201):
         raise _not_ok(resp, "the project token request", token)
+    if grant is not None and grant.reach != "reachable":
+        grant.reach = "reachable"  # GitLab minted on it: the account reaches the project
     data = _json(resp)
     minted = data.get("token")
     if not isinstance(minted, str) or not minted:
@@ -652,6 +697,33 @@ def mint(db: Session, *, installation_id: str, repo_url: str,
                                               "GitLab ends it at the next midnight UTC.")
                           ) from None
     return GitLabToken(token=minted, expires_at=expires_at)
+
+
+def _recheck_reach(db: Session, row: GitLabServiceAccount, grant, token: str,
+                   transport: httpx.BaseTransport | None) -> None:
+    """Ask GitLab again whether the account is a member of `grant`'s project and store the
+    answer. Raises `PROJECT_UNREACHABLE` when GitLab says it is not; returns otherwise."""
+    reach = member_reach(row.base_url, token, row.account_id, grant.repo_url,
+                         transport=transport)
+    if reach == grant.reach and reach != "unreachable":
+        return
+    grant.reach = reach
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        log.warning("gitlab: storing the reach of %s failed", grant.repo_url, exc_info=True)
+    if reach == "unreachable":
+        raise _unreachable(row.account_username, grant.repo_url)
+
+
+def mark_unreachable(db: Session, inst: Installation, repo_url: str) -> None:
+    """Store a granted project as `unreachable` after GitLab answered a read with 403/404
+    (GRPH-2863). Flushes; the caller commits."""
+    for g in inst.grants:
+        if g.repo_url == repo_url:
+            g.reach = "unreachable"
+    db.flush()
 
 
 # ---- revoking what was handed out -----------------------------------------------------------
@@ -750,3 +822,179 @@ def revoke_due(db: Session, *, installation_id: str | None = None,
         out[outcome] += 1
         db.commit()
     return out
+
+
+# ---- the connector's callers: drains and ci_pull (GRPH-2862) --------------------------------
+#
+# A repository uses this connector when its host is `gitlab.com`, or any other GitLab host the
+# person named on an installation (a granted `repo_url`, or the stored account's base URL). The
+# token a caller acts with is always the holder's: minted here when this box holds the service
+# account's token, pulled from the org when the org does (`installation_sync.forge_token`,
+# cached until `expires_at`). A missing token names the holder; nothing falls back to `gh`, and
+# an org that answers `gitlab_token_unavailable` is never replaced with a stored copy.
+
+#: The pipelines of one commit read per call: the newest decides.
+PIPELINES_PER_SHA = 20
+#: Jobs of one pipeline read per call (GitLab's own page ceiling).
+JOBS_PER_PIPELINE = 100
+#: GitLab job states that have not finished. Anything else is settled.
+_RUNNING_JOBS = frozenset({"created", "pending", "running", "waiting_for_resource",
+                           "preparing", "scheduled", "waiting_for_callback"})
+_JOB_CONCLUSION = {"success": "success", "failed": "failure", "canceled": "cancelled",
+                   "canceling": "", "skipped": "skipped", "manual": "skipped"}
+
+
+def gitlab_hosts(db: Session) -> set[str]:
+    """`gitlab.com` and every other GitLab host a person named on an installation."""
+    from app.models import InstallationGrant
+
+    hosts = {_host(DEFAULT_BASE_URL)}
+    for (url,) in db.execute(
+            select(InstallationGrant.repo_url)
+            .join(Installation, Installation.id == InstallationGrant.installation_id)
+            .where(Installation.connector == "gitlab")).all():
+        host = (url or "").strip().lower().partition("/")[0]
+        if host:
+            hosts.add(host)
+    for (base,) in db.execute(select(GitLabServiceAccount.base_url)).all():
+        if base:
+            hosts.add(_host(base))
+    return hosts
+
+
+def is_gitlab_repo(db: Session, repo_url: str | None) -> bool:
+    """Whether a normalized `host/group/…/project` is on a GitLab host this connector serves."""
+    host, _, path = (repo_url or "").strip().lower().partition("/")
+    return bool(host and "/" in path) and host in gitlab_hosts(db)
+
+
+def installation_for(db: Session, project_id: str, repo_url: str) -> Installation | None:
+    """The GitLab installation granted on this project's `repo_url`, or None."""
+    from app.models import InstallationGrant
+
+    want = (repo_url or "").strip().lower()
+    rows = db.execute(
+        select(Installation, InstallationGrant)
+        .join(InstallationGrant, InstallationGrant.installation_id == Installation.id)
+        .where(Installation.connector == "gitlab", InstallationGrant.project_id == project_id)
+        .order_by(Installation.created_at, Installation.id)).all()
+    return next((inst for inst, grant in rows
+                 if (grant.repo_url or "").strip().lower() == want), None)
+
+
+def box_is_holder(db: Session, inst: Installation) -> bool:
+    """This box mints for `inst`: the installation names a box as its holder, and that box is
+    this one (it holds the account's token, or the holder names this deployment). A box-held
+    installation whose token was removed is still this box's to mint for, so its refusal is
+    `gitlab_token_missing` naming this box, and the console is not asked.
+
+    A stored copy on a box the installation does not name as its holder is not a holder: the
+    org is asked, and an org that cannot mint (`gitlab_token_unavailable`) is not replaced
+    with that copy."""
+    from app.services.registration import deployment_id
+
+    if inst.connector != "gitlab" or inst.holder != "box":
+        return False
+    if holds_token(db, inst.id):
+        return True
+    named = inst.holder_deployment_id
+    return named in (None, "") or named == deployment_id(db)
+
+
+def holder_words(db: Session, inst: Installation) -> str:
+    """Who holds `inst`'s key, as a refusal names it."""
+    from app.services.registration import deployment_id
+
+    if inst.holder == "org":
+        return "the org"
+    if inst.holder == "box":
+        if inst.holder_deployment_id in (None, "", deployment_id(db)):
+            return "this box"
+        return f"deployment {inst.holder_deployment_id}"
+    return f"the {inst.holder or 'unnamed'} holder"
+
+
+def _job_as_check(job: dict) -> dict:
+    """One GitLab job in the shape `ci_pull.judge` reads (a check run)."""
+    status = str(job.get("status") or "").lower()
+    if status in _RUNNING_JOBS or status not in _JOB_CONCLUSION:
+        state, conclusion = "in_progress", ""
+    else:
+        conclusion = _JOB_CONCLUSION[status]
+        if conclusion == "failure" and job.get("allow_failure") is True:
+            conclusion = "neutral"  # GitLab itself lets the pipeline pass on this job
+        state = "completed" if conclusion else "in_progress"
+    return {"name": str(job.get("name") or "job"), "status": state, "conclusion": conclusion,
+            "html_url": str(job.get("web_url") or ""),
+            "started_at": job.get("started_at"), "completed_at": job.get("finished_at")}
+
+
+@dataclass
+class PipelineRead:
+    """One commit's newest pipeline at GitLab. `jobs` is None when the read failed, and then
+    `problem` says why; `status` is GitLab's HTTP answer, `backoff` seconds to wait."""
+
+    jobs: list | None = None
+    problem: str = ""
+    status: int = 0
+    backoff: float = 0.0
+    run_ref: str = ""
+    #: GitLab answered 403/404: the project is not visible to the token (GRPH-2863).
+    unreachable: bool = False
+
+
+def read_pipeline(repo_url: str, sha: str, token: str, *,
+                  transport: httpx.BaseTransport | None = None) -> PipelineRead:
+    """The jobs of the newest pipeline GitLab ran for `sha` on `repo_url`, as check runs.
+
+    No pipeline for the commit is an empty list (`judge` calls that absent, never a pass).
+    A 403 or 404 is the project being `unreachable` for the token, named so, never an empty
+    list (GRPH-2863). Read with the holder's project access token; GitHub is never asked."""
+    host, _, path = repo_url.partition("/")
+    base_url = f"https://{host}"
+    project = quote(path, safe="")
+    what = "the box could not read GitLab pipelines"
+    try:
+        resp = _call("GET", base_url, f"/projects/{project}/pipelines?sha={quote(sha, safe='')}"
+                                      f"&per_page={PIPELINES_PER_SHA}&order_by=id&sort=desc",
+                     token, transport=transport)
+        if resp.status_code in (403, 404):
+            return PipelineRead(problem=f"{what}: {repo_url} is unreachable — GitLab answered "
+                                        f"{resp.status_code}, so the token cannot see the "
+                                        "project. This is not an empty pipeline list.",
+                                status=resp.status_code, unreachable=True)
+        if resp.status_code != 200:
+            return PipelineRead(problem=f"{what}: GitLab answered {resp.status_code}",
+                                status=resp.status_code)
+        try:
+            pipelines = resp.json()
+        except ValueError:
+            pipelines = None
+        if not isinstance(pipelines, list):
+            return PipelineRead(problem=f"{what}: bad response", status=200)
+        if not pipelines:
+            return PipelineRead(jobs=[], status=200)
+        newest = max((p for p in pipelines if isinstance(p, dict)),
+                     key=lambda p: int(p.get("id") or 0), default=None)
+        if newest is None:
+            return PipelineRead(problem=f"{what}: bad response", status=200)
+        resp = _call("GET", base_url, f"/projects/{project}/pipelines/{int(newest['id'])}"
+                                      f"/jobs?per_page={JOBS_PER_PIPELINE}",
+                     token, transport=transport)
+    except GitLabError as e:
+        if e.code == RATE_LIMITED:
+            return PipelineRead(problem=f"{what}: gitlab_rate_limited", status=429,
+                                backoff=60.0)
+        return PipelineRead(problem=f"{what}: {e.detail}",
+                            status=401 if e.code == "gitlab_refused" else 0)
+    if resp.status_code != 200:
+        return PipelineRead(problem=f"{what}: GitLab answered {resp.status_code}",
+                            status=resp.status_code)
+    try:
+        jobs = resp.json()
+    except ValueError:
+        jobs = None
+    if not isinstance(jobs, list):
+        return PipelineRead(problem=f"{what}: bad response", status=200)
+    return PipelineRead(jobs=[_job_as_check(j) for j in jobs if isinstance(j, dict)],
+                        status=200, run_ref=str(newest.get("web_url") or ""))

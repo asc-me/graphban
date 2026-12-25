@@ -56,6 +56,7 @@ from . import item_cache
 from . import observe
 from . import seat as seat_mod
 from . import propose as propose_mod
+from . import gitlab_remote
 from . import shim as shim_mod
 from . import touchpoints as tp_mod
 from .observe import NEVER_REGISTERED, ChildRecord
@@ -5815,6 +5816,8 @@ def _merge_recorded(row: dict) -> bool:
 #: that is not an ancestor of the default branch. A `gh pr ready` that failed on a forge
 #: transient (GraphQL "Something went wrong", HTTP 5xx, a timeout) reads "gh pr ready hit
 #: a forge transient", which no marker matches: it is retried, not rebuilt (GRPH-1920).
+#: A GitLab merge request that could not be marked ready or merged is the same terminal
+#: miss in GitLab's connector's words (GRPH-2862); a missing holder token is not one.
 _LEAVE_DONE_MARKERS = (
     "no PR for",
     "names no PR",
@@ -5825,6 +5828,8 @@ _LEAVE_DONE_MARKERS = (
     "not an ancestor of",
     ", not open",
     "gh pr merge failed",
+    gitlab_remote.READY_FAILED,
+    gitlab_remote.MERGE_FAILED,
 )
 
 

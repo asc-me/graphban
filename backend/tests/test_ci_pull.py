@@ -1959,6 +1959,178 @@ def test_is_origin_repo(url, origin):
     assert projects_svc.is_origin_repo(url) is origin
 
 
+# ---- GitLab (GRPH-2862) ----------------------------------------------------------------
+
+LAB_REPO = "gitlab.com/acme/app"
+
+
+def _install_gitlab(db, *, holder="box", repo=LAB_REPO, ins_id="ins_lab"):
+    from app.models import Installation, InstallationGrant
+    db.add(Installation(id=ins_id, shelf="forge", connector="gitlab", holder=holder))
+    db.flush()
+    db.add(InstallationGrant(installation_id=ins_id, project_id="core", repo_url=repo))
+    db.commit()
+
+
+def _lab_item(db, head):
+    item = _item(db, head=head, github_url="")
+    item.repo = LAB_REPO
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+class _Lab:
+    """GitLab's pipelines API for one commit, as a transport. Records every request."""
+
+    def __init__(self, jobs, *, token="glpat-project-token"):
+        self.jobs, self.token, self.calls = jobs, token, []
+
+    def handler(self, request):
+        import httpx
+        self.calls.append((request.url.raw_path.decode(), request.headers.get("private-token")))
+        if request.headers.get("private-token") != self.token:
+            return httpx.Response(401, json={"message": "401 Unauthorized"})
+        path = request.url.raw_path.decode().split("?")[0]
+        if path.endswith("/pipelines"):
+            return httpx.Response(200, json=[{"id": 9, "web_url": "https://gitlab.com/p/9"},
+                                             {"id": 4}])
+        if path.endswith("/pipelines/9/jobs"):
+            return httpx.Response(200, json=self.jobs)
+        return httpx.Response(404, json={"message": "404"})
+
+    def install(self, monkeypatch):
+        import httpx
+
+        from app.services import gitlab
+        real = httpx.Client
+
+        def _client(*a, **kw):
+            kw["transport"] = httpx.MockTransport(self.handler)
+            return real(*a, **kw)
+        monkeypatch.setattr(gitlab.httpx, "Client", _client)
+        return self
+
+
+def test_a_gitlab_head_reads_its_pipeline_with_the_holders_token_and_writes_suite_green(
+        db, monkeypatch):
+    head = _sha("lab-green")
+    item = _lab_item(db, head)
+    _install_gitlab(db, holder="org")
+    from app.services import installation_sync
+    mints = _mint(monkeypatch, installation_sync.TokenResult(
+        status="ok", token="glpat-project-token", expires_at="2099-01-01T00:00:00Z",
+        forge="gitlab"))
+    lab = _Lab([{"name": "test", "status": "success"},
+                {"name": "lint", "status": "failed", "allow_failure": True}]).install(monkeypatch)
+    github = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert mints == [("ins_lab", LAB_REPO)]
+    assert github == []
+    paths = [p for p, _ in lab.calls]
+    assert paths[0].startswith(f"/api/v4/projects/acme%2Fapp/pipelines?sha={head}")
+    assert paths[1].startswith("/api/v4/projects/acme%2Fapp/pipelines/9/jobs")
+    db.refresh(item)
+    [(receipt, preds)] = _suite(item)
+    assert receipt["adapter"] == "gitlab" and receipt["commit"] == head
+    assert receipt["run_ref"] == "https://gitlab.com/p/9"
+    assert preds[0]["passed"] is True
+
+
+def test_a_failed_gitlab_job_writes_a_failing_suite_green(db, monkeypatch):
+    head = _sha("lab-red")
+    item = _lab_item(db, head)
+    _install_gitlab(db, holder="org")
+    from app.services import installation_sync
+    _mint(monkeypatch, installation_sync.TokenResult(
+        status="ok", token="glpat-project-token", expires_at="2099-01-01T00:00:00Z"))
+    _Lab([{"name": "test", "status": "failed"}]).install(monkeypatch)
+    ci_pull.run_once(db, now=0)
+    db.refresh(item)
+    [(receipt, preds)] = _suite(item)
+    assert receipt["adapter"] == "gitlab" and preds[0]["passed"] is False
+    assert "test (failure)" in preds[0]["detail"]
+
+
+def test_a_running_gitlab_pipeline_writes_nothing(db, monkeypatch):
+    head = _sha("lab-running")
+    item = _lab_item(db, head)
+    _install_gitlab(db, holder="org")
+    from app.services import installation_sync
+    _mint(monkeypatch, installation_sync.TokenResult(
+        status="ok", token="glpat-project-token", expires_at="2099-01-01T00:00:00Z"))
+    _Lab([{"name": "test", "status": "success"},
+          {"name": "e2e", "status": "running"}]).install(monkeypatch)
+    ci_pull.run_once(db, now=0)
+    db.refresh(item)
+    assert _suite(item) == []
+
+
+def test_a_gitlab_pipeline_read_with_the_token_removed_writes_nothing_and_names_the_holder(
+        db, monkeypatch):
+    """Acceptance: the box is the holder and its service-account token is gone. No pipeline
+    is read, no attestation is written, the refusal names the holder, and neither the
+    console nor GitHub nor `gh` is asked in its place."""
+    from app.services import installation_sync
+    head = _sha("lab-no-token")
+    item = _lab_item(db, head)
+    _install_gitlab(db, holder="box")
+
+    def no_console(*a, **k):
+        raise AssertionError("the console was asked for a box-held GitLab token")
+    monkeypatch.setattr(installation_sync, "_send", no_console)
+    lab = _Lab([{"name": "test", "status": "success"}]).install(monkeypatch)
+    github = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert lab.calls == [] and github == []
+    db.refresh(item)
+    assert _suite(item) == []
+    clause = ci_pull.refusal_clause([head], db)
+    assert "no token from the holder (this box)" in clause
+    assert "gitlab_token_missing" in clause and LAB_REPO in clause
+
+
+def test_a_gitlab_repository_with_no_installation_makes_no_call_and_says_so(db, monkeypatch):
+    head = _sha("lab-uninstalled")
+    item = _lab_item(db, head)
+    mints = _mint(monkeypatch)
+    github = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert mints == [] and github == []
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "no GitLab installation is granted" in ci_pull.refusal_clause([head], db)
+
+
+def test_a_github_pr_on_a_gitlab_repo_is_not_attested_by_github(db, monkeypatch):
+    head = _sha("lab-mirror")
+    item = _item(db, head=head, github_url=PR)
+    item.repo = LAB_REPO
+    db.commit()
+    github = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert github == []
+    db.refresh(item)
+    assert _suite(item) == []
+
+
+def test_a_self_hosted_gitlab_host_named_on_an_installation_uses_the_connector(db, monkeypatch):
+    from app.services import installation_sync
+    head = _sha("lab-self-hosted")
+    item = _item(db, head=head, github_url="")
+    item.repo = "git.acme.dev/platform/app"
+    db.commit()
+    _install_gitlab(db, holder="org", repo="git.acme.dev/platform/app")
+    mints = _mint(monkeypatch, installation_sync.TokenResult(
+        status="ok", token="glpat-project-token", expires_at="2099-01-01T00:00:00Z"))
+    lab = _Lab([{"name": "test", "status": "success"}]).install(monkeypatch)
+    ci_pull.run_once(db, now=0)
+    assert mints == [("ins_lab", "git.acme.dev/platform/app")]
+    assert lab.calls and lab.calls[0][0].startswith("/api/v4/projects/platform%2Fapp/")
+    db.refresh(item)
+    assert _suite(item)[0][0]["adapter"] == "gitlab"
+
+
 # ---- merges made outside the drain (GRPH-3035) ---------------------------------------------
 
 def _waiting(db, *, number=3035, evidence=None):
@@ -2503,3 +2675,29 @@ def test_a_rate_limit_leaves_the_item_first_in_the_queue(db, monkeypatch):
     ci_pull.run_once(db, now=1121.0)
     ci_pull.run_once(db, now=1181.0)
     assert _numbers(seen) == ["7700", "7700", "7701"]
+
+
+def test_a_gitlab_project_the_token_cannot_see_is_unreachable_not_an_empty_pipeline_list(
+        db, monkeypatch):
+    """GRPH-2863 acceptance: GitLab answers the pipeline read with 404 — the project is not
+    visible to the token. Nothing is written, the reason says `unreachable` (never an empty
+    list judged absent), and the grant is stored `unreachable`."""
+    import httpx
+
+    from app.models import InstallationGrant
+    from app.services import installation_sync
+    head = _sha("lab-unreachable")
+    item = _lab_item(db, head)
+    _install_gitlab(db, holder="org")
+    _mint(monkeypatch, installation_sync.TokenResult(
+        status="ok", token="glpat-project-token", expires_at="2099-01-01T00:00:00Z"))
+    lab = _Lab([])
+    lab.handler = lambda request: httpx.Response(404, json={"message": "404 Project Not Found"})
+    lab.install(monkeypatch)
+    ci_pull.run_once(db, now=0)
+    db.refresh(item)
+    assert _suite(item) == []
+    clause = ci_pull.refusal_clause([head], db)
+    assert f"{LAB_REPO} is unreachable" in clause and "not an empty pipeline list" in clause
+    grant = db.query(InstallationGrant).filter_by(installation_id="ins_lab").one()
+    assert grant.reach == "unreachable"

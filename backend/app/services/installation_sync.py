@@ -423,7 +423,10 @@ def installation_token(db: Session, *, installation_id: str, repo: str,
                            detail="a token is for one repository, host/owner/name")
     if inst.connector == "origin" and origin_app.holds_key(db, inst.id):
         return _mint_origin_here(db, inst, repo_name, transport)
-    if inst.connector == "gitlab" and gitlab.holds_token(db, inst.id):
+    if gitlab.box_is_holder(db, inst):
+        # Only when this box is the named holder (GRPH-2862). A copy kept after the org became
+        # the holder is not used: the org is asked, and its refusal (`gitlab_token_unavailable`
+        # included) is the answer — never replaced with the stored service-account token.
         return _mint_gitlab_here(db, inst, repo_name, transport)
     resp, why = _send(db, "POST", f"{PATH}/{quote(inst.id, safe='')}/token",
                       json_body={"repo": repo_name}, transport=transport)
@@ -863,8 +866,7 @@ def forge_token(db: Session, *, installation_id: str, repo: str, now: datetime |
                      or inst.token_stop or not repo_name
                      or _linear_held_elsewhere(db, inst) is not None)
     if not refused_first and ((inst.connector == "origin" and origin_app.holds_key(db, inst.id))
-                              or (inst.connector == "gitlab"
-                                  and gitlab.holds_token(db, inst.id))):
+                              or gitlab.box_is_holder(db, inst)):
         # The box is the holder: its own grant rule is a refusal before any request too.
         refused_first = repo_name not in {g.repo_url for g in inst.grants}
     if refused_first:

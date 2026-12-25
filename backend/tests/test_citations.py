@@ -102,7 +102,7 @@ from pathlib import Path  # noqa: E402
 from sqlalchemy import delete, select  # noqa: E402
 
 from app.hashing import content_hash  # noqa: E402
-from app.models import Citation, CitationIndexState  # noqa: E402
+from app.models import Citation, CitationIndexState, Document  # noqa: E402
 from app.services import citations as citations_svc  # noqa: E402
 from app.services import documents as documents_svc  # noqa: E402
 from app.services import items as items_svc  # noqa: E402
@@ -224,6 +224,58 @@ def test_no_state_row_reads_not_built_and_a_rebuild_reads_built(db):
     out = citations_svc.rebuild(db)
     assert out["cited_by_state"] == "built" and citations_svc.cited_by_state(db) == "built"
     assert len(_rows(db, "prd", prd.id)) == 3
+
+
+def test_saves_between_two_steps_of_a_rebuild_keep_their_rows_and_it_finishes_built(
+        db, monkeypatch):
+    """P142 part 5: a save during a rebuild is never blocked and keeps its rows. The rebuild
+    replaces rows one source at a time, never the table, and reads each body when it gets
+    to it, so neither a PRD saved after its step nor a document version saved before its
+    step is overwritten with what was stored when the rebuild began."""
+    item, other, body = _three(db)
+    item_b = items_svc.create_item(db, project_id="core", title="second",
+                                   description="Plain.")
+    items_svc.update_item(db, item.id, description="Also plain.")
+    prd = prds_svc.create_prd(db, title="Saved mid-rebuild", project_id="core",
+                              body="## Goals\n\nnone\n")
+    documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                               title="Ref", created_by="tester",
+                               body="Old reference, cites nothing.")
+    ref_body = f"New reference cites @item:{item.key} and @prd:{other.key}#Goals."
+
+    real_record, saved = citations_svc.record, []
+
+    def record_then_save(db_, **kw):
+        out = real_record(db_, **kw)
+        # Between two item steps: the PRD step is over and the document step is to come.
+        if kw["source_kind"] == "item" and not saved:
+            saved.append(True)
+            prds_svc.update_prd(db_, prd.id, body=body)
+            documents_svc.put_document(db_, project_id="core", kind="reference",
+                                       prd_id=None, title="Ref", created_by="tester",
+                                       body=ref_body)
+            assert citations_svc.cited_by_state(db_) == "not_built"
+        return out
+
+    monkeypatch.setattr(citations_svc, "record", record_then_save)
+    out = citations_svc.rebuild(db)
+    monkeypatch.undo()
+    db.expire_all()
+
+    assert saved and item_b.id  # the save ran mid-rebuild and was not refused
+    assert out["cited_by_state"] == "built" and citations_svc.cited_by_state(db) == "built"
+    assert [r.token for r in _rows(db, "prd", prd.id)] == [
+        f"@item:{item.key}", f"@prd:{other.key}#Goals", "@code:no/such/file.py"]
+    newest = db.scalars(select(Document).where(
+        Document.project_id == "core", Document.kind == "reference",
+    ).order_by(Document.version.desc())).first()
+    assert ref_body in documents_svc.body_text(newest)
+    assert [r.token for r in _rows(db, "reference", newest.id)] == [
+        f"@item:{item.key}", f"@prd:{other.key}#Goals"]
+    assert {r.source_id for r in db.scalars(select(Citation).where(
+        Citation.source_kind == "reference"))} == {newest.id}
+    assert citations_svc.cited_by_prd(db, other)["cited_by_state"] == "built"
+
 
 
 def _migration():
@@ -384,3 +436,44 @@ def test_the_reference_reader_shows_the_same_cited_by_list(db, client, auth):
     assert res.status_code == 200, res.text
     assert res.json()["cited_by"] == [{"source_kind": "prd", "source_id": source.key,
                                        "title": "Source", "token": f"@doc:{ref['id']}"}]
+
+
+# ---------------------------------------------------------------------------------------
+# GRPH-3009 — a citation into an approved baseline is checked against the baseline.
+# ---------------------------------------------------------------------------------------
+
+
+def test_a_section_only_in_the_live_draft_of_an_approved_prd_is_unresolved(db, client, auth):
+    _built(db)
+    target = prds_svc.create_prd(db, title="Target", project_id="core",
+                                 body="## Goals\n\nx\n\n## Scope\n\ny\n")
+    prds_svc.freeze_baseline(db, target)
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\n- @prd:{target.key}#Scope\n")
+    # The draft drops Scope and adds Later after approval: neither is agreed intent yet.
+    draft = "## Goals\n\nx\n\n## Later\n\nz\n"
+    res = client.patch(f"/api/prds/{target.key}", json={"body": draft}, headers=auth)
+    assert res.status_code == 200, res.text
+    assert res.json()["broken_citations"] == []
+    db.expire_all()
+    assert prds_svc.get_prd(db, target.id).body == draft
+
+    body = (f"- @prd:{target.key}#Later\n- @prd:{target.key}#Scope\n"
+            f"- @prd:{target.key}#Goals\n")
+    assert citations_svc.unresolved_citations(db, "core", body) == [
+        {"token": f"@prd:{target.key}#Later", "reason": "renamed section"}]
+    stored = {r.token: (r.status, r.reason) for r in _rows(db, "prd", source.id)}
+    assert stored[f"@prd:{target.key}#Scope"] == ("resolved", "")
+
+    # A rebaseline freezes the draft: now Later resolves and the Scope citation breaks.
+    prds_svc.freeze_baseline(db, prds_svc.get_prd(db, target.id))
+    assert citations_svc.unresolved_citations(db, "core", body) == [
+        {"token": f"@prd:{target.key}#Scope", "reason": "renamed section"}]
+    db.expire_all()
+    stored = {r.token: (r.status, r.reason) for r in _rows(db, "prd", source.id)}
+    assert stored[f"@prd:{target.key}#Scope"] == ("unresolved", "renamed section")
+
+
+def test_a_prd_never_approved_is_cited_by_its_live_body(db):
+    target = prds_svc.create_prd(db, title="Target", project_id="core", body="## Goals\n\nx\n")
+    assert citations_svc.unresolved_citations(db, "core", f"@prd:{target.key}#Goals") == []
