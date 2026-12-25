@@ -54,6 +54,21 @@ def library(project_id: str, db: Session = Depends(get_db),
     return _call(specs_svc.library, db, project_id)
 
 
+@router.get("/search")
+def search(project_id: str, q: str, kinds: str | None = None, status: str | None = None,
+           top_k: int = 20, db: Session = Depends(get_db),
+           user: User = Depends(get_current_user)):
+    """The REST form of `search_docs` (GRPH-3000), read by the Specs page search box.
+
+    `kinds` is comma-separated (`prd`, `draft`, `design`, `preamble`, `reference`,
+    `contract`) and defaults to `prd,draft`. Every hit names its `kind`. An empty query or an
+    unknown kind is a 422.
+    """
+    authz.require_readable(db, user.id, project_id)
+    return _call(specs_svc.search, db, project_id, q, kinds=kinds, status=status,
+                 top_k=top_k)
+
+
 @router.get("/prds/{prd_id}")
 def prd_facts(prd_id: str, project_id: str, db: Session = Depends(get_db),
               user: User = Depends(get_current_user)):

@@ -26,7 +26,8 @@ PAGE = {
     "ci": {"measured": False, "reason": "no forge connected", "runs": None},
     "findings": [{"rule": "rework", "stage": "waiting_for_rework",
                   "title": "Rework after a bounce is the largest loss", "hours": 6.0,
-                  "share": 0.333, "items": ["CP-25"], "try": "Read the bounce reasons."}],
+                  "share": 0.333, "items": ["CP-25"], "try": "Read the bounce reasons.",
+                  "skill": "graphban-slowdowns"}],
     "findings_held": None,
     "slowest": [{"item": "CP-25", "hours": 10.0, "stages": {"building": 2.0}}],
     "merged": [{"item": "CP-23"}, {"item": "CP-24"}, {"item": "CP-25"}],
@@ -104,6 +105,7 @@ def test_the_human_form_prints_the_servers_numbers(home, monkeypatch, capsys):
     assert "building" in out and "7 h" in out
     assert "Rework after a bounce is the largest loss" in out
     assert "items: CP-25" in out and "try: Read the bounce reasons." in out
+    assert "skill: graphban-slowdowns" in out
     assert "CP-25" in out.split("slowest:")[1]
     assert "compared with previous" in out
 
