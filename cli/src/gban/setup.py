@@ -1963,6 +1963,16 @@ def normalize_remote(raw: str) -> str:
     return f"{m.group(1) or m.group(2)}/{path}".lower() if "/" in path else ""
 
 
+def in_checkout(here: Path) -> bool:
+    """Whether `here` is inside a git work tree. False when git is absent or fails."""
+    try:
+        got = subprocess.run(["git", "-C", str(here), "rev-parse", "--is-inside-work-tree"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return got.returncode == 0 and got.stdout.strip() == "true"
+
+
 def git_remotes(here: Path) -> list[str]:
     """Normalized URLs of every remote of the checkout at `here`, `origin` first. [] when it is
     not a checkout or git is absent — which is "no signal", and falls through to the name match."""
@@ -2120,6 +2130,14 @@ def label(project: dict) -> str:
     return f"{pid} ({tag})" if tag and tag != pid else pid
 
 
+def label_of(rows, project: str) -> str:
+    """`label` of the row whose id is `project`; `project` itself when no row has it."""
+    for p in rows if isinstance(rows, list) else []:
+        if isinstance(p, dict) and str(p.get("id") or "") == project:
+            return label(p)
+    return project
+
+
 def find_named(rows, value: str) -> dict | None:
     """The project `value` names, by id or tag (GRPH-3047); None when it names none.
 
@@ -2168,11 +2186,16 @@ def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> tu
     the deployment says you can read, by name. Anything else is refused, including a stored
     default that happens to exist — which is named in the refusal so it does not look ignored.
     """
+    return resolve_rows(client.call("GET", "/api/projects"), here, asked, stored)
+
+
+def resolve_rows(rows, here: Path, asked: str = "", stored: str = "") -> tuple[str, str]:
+    """`resolve_project` over project rows the caller already read."""
     if asked:
         # Checked, and turned into the id (GRPH-3047): a tag is accepted, and a value naming
         # no project is refused here rather than shown in a plan as if it existed.
-        return str(named_project(client.call("GET", "/api/projects"), asked).get("id")), "named"
-    return match_directory(client.call("GET", "/api/projects"), here, stored)
+        return str(named_project(rows, asked).get("id")), "named"
+    return match_directory(rows, here, stored)
 
 
 def match_directory(rows, here: Path, stored: str = "") -> tuple[str, str]:
@@ -2204,5 +2227,7 @@ def match_directory(rows, here: Path, stored: str = "") -> tuple[str, str]:
         + (f". A default of {stored!r} is stored from `gban login`, and is deliberately NOT "
            f"used here — this directory is not its repository. Pass --project {stored} if you "
            "mean it" if stored else "")
-        + (". Name one with --project" if not stored else ""),
+        + (". Name one with --project" if not stored else "")
+        # GRPH-3038: a refusal that offered only --project read as "gban cannot make one".
+        + ". Or run `gban adopt` here to create a project for this checkout",
         here.name, remotes[0] if remotes else None)

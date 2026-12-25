@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, flow as flow_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, prd as prd_mod, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
@@ -545,14 +546,31 @@ def _finish_login(args, url: str, email: str, pair: dict) -> int:
         print(f"{PROG}: the server returned no refresh token", file=sys.stderr)
         return EXIT_REFUSED
     path = config.save_session(refresh, user=email)
-    asked = config.resolve(args.project, config.PROJECT_ENV, "project")
-    chosen, projects, why = _default_project(url, asked)
-    config.save_settings(url=url, project=chosen)
+    # EXPLICIT ONLY (GRPH-3038). `config.resolve` folded in the default an earlier login
+    # stored, and login then reported it as though this directory had matched it.
+    asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+    stored = _stored_project()
+    pick = _default_project(url, asked, stored)
+    chosen, projects, why, source = pick.project, pick.projects, pick.why, pick.source
+    # Only a project named outright, or the one discovery found where none is stored, becomes
+    # the default. A directory match or an unmatched checkout leaves the stored one as it was.
+    # (`save_settings(project="")` would DELETE the stored one, so it is passed only when set.)
+    keep = chosen if source == "named" or (chosen and not stored) else ""
+    config.save_settings(url=url, **({"project": keep} if keep else {}))
     human = [f"{PROG}: signed in to {url} as {email}",
              f"     session stored at {path} (mode 600)"]
-    if chosen:
-        human.append(f"     project {chosen}" + (" (the only one you can read)"
-                                                 if not asked and len(projects) == 1 else ""))
+    if pick.directory == "unmatched":
+        human.append("     this directory matches no project"
+                     + (f" — the stored default {stored!r} is not used here and stays the "
+                        f"default" if stored else ""))
+        human.append(f"     next: `{PROG} adopt` here creates a project for this checkout")
+    elif pick.directory == "ambiguous":
+        human.append(f"     this directory: {why}")
+        human.append(f"     pick one: `{PROG} setup --project <id>`")
+    elif chosen:
+        human.append(f"     project {pick.label or chosen} ({LOGIN_SOURCES[source]})")
+        if source == "directory" and stored and stored != chosen:
+            human.append(f"     the stored default {stored!r} is not used in this directory")
         human.append(f"     next: `{PROG} setup` enables delegation on it")
     elif len(projects) > 1:
         human.append(f"     {len(projects)} projects — none set as default:")
@@ -564,33 +582,84 @@ def _finish_login(args, url: str, email: str, pair: dict) -> int:
         human.append(f"     WARNING: could not list your projects ({why}).")
         human.append(f"     Name one when you need it: `{PROG} setup --project <id>`")
     else:
-        human.append("     you can read no projects yet — create one in the web app first")
+        human.append(f"     you can read no projects yet — `{PROG} adopt` in a checkout "
+                     f"creates one, or create one in the web app")
     _out({"server": url, "session": str(path), "user": email, "project": chosen,
+          "project_source": source, "directory": pick.directory,
           "projects": [p.get("id") for p in projects]}, "\n".join(human), args.as_json)
     return 0
 
 
-def _default_project(url: str, asked: str) -> tuple[str, list[dict], str]:
-    """What `login` should store as the default, the projects it saw, and why it saw none.
+#: Where `login`'s project came from, in words (GRPH-3038) — `--json` carries the key.
+LOGIN_SOURCES = {
+    "named": "named by --project or $GRAPHBAN_PROJECT",
+    "directory": "from this directory",
+    "stored": "the stored default; this is not a git checkout",
+    "only": "the only one you can read",
+}
 
-    ONE project is chosen for you; several are listed and none is chosen. Picking the first of
-    several would be a coin toss whose result is invisible until a key lands in the wrong
-    project, and the list is short enough to read.
 
-    An explicit `--project` is never overridden — the person naming one has said the thing
-    this function exists to guess.
+@dataclass
+class _LoginPick:
+    """What `login` found: the project (or ""), where it came from (a `LOGIN_SOURCES` key or
+    ""), the projects it saw, why it saw none, and what the directory said — "matched",
+    "unmatched", "ambiguous", or "" when it was not asked (named, or not a git checkout).
+    `label` is the project as a person reads it, `unbound (UNBD)`, when its row was seen."""
+    project: str = ""
+    source: str = ""
+    projects: list = field(default_factory=list)
+    why: str = ""
+    directory: str = ""
+    label: str = ""
+
+
+def _default_project(url: str, asked: str, stored: str = "") -> _LoginPick:
+    """Which project `login` reports, and where it came from.
+
+    An explicit `--project` / `$GRAPHBAN_PROJECT` is never overridden — the person naming one
+    has said the thing this function exists to guess.
+
+    In a git checkout the DIRECTORY decides, as it does for `setup` and `whoami` (GRPH-3038):
+    the checkout's remote, then its name. One that matches nothing reports no project — the
+    stored default is some other repository's, and naming it read as "this repo is that
+    project". Outside a checkout the stored default stands; failing that, the only readable
+    project. Several are listed and none is chosen: picking the first would be a coin toss
+    whose result is invisible until a key lands in the wrong project.
     """
+    if asked:
+        # Its id, when it is a readable project's id or tag (GRPH-3047): the stored default is
+        # what every later verb sends, and routes take the id. A list that cannot be read, or
+        # a value naming nothing, leaves it as typed: login still never overrides it.
+        try:
+            rows = authenticated(url, act="login").call("GET", "/api/projects")
+        except (Unreachable, Refused, NoSession):
+            rows = []
+        found = setup_mod.find_named(rows, asked)
+        if found is None or not found.get("id"):
+            return _LoginPick(asked, "named")
+        return _LoginPick(str(found["id"]), "named", label=setup_mod.label(found))
+    here = Path.cwd()
+    checkout = setup_mod.in_checkout(here)
+    if stored and not checkout:
+        return _LoginPick(stored, "stored")
     try:
         rows = authenticated(url, act="login").call("GET", "/api/projects")
     except (Unreachable, Refused, NoSession) as exc:
-        return asked, [], "" if asked else str(exc)
+        return _LoginPick(why=str(exc))
     projects = [p for p in (rows if isinstance(rows, list) else []) if isinstance(p, dict)]
-    if asked:
-        # Its id, when it is a readable project's id or tag (GRPH-3047): the stored default is
-        # what every later verb sends, and routes take the id.
-        found = setup_mod.find_named(projects, asked)
-        return (str(found.get("id")) if found else asked), [], ""
-    return (projects[0].get("id", "") if len(projects) == 1 else ""), projects, ""
+    if checkout and projects:
+        try:
+            found, _how = setup_mod.match_directory(projects, here, stored)
+        except setup_mod.NoProject:
+            return _LoginPick(projects=projects, directory="unmatched")
+        except setup_mod.Unresolved as exc:
+            return _LoginPick(projects=projects, why=str(exc), directory="ambiguous")
+        return _LoginPick(found, "directory", projects, directory="matched",
+                          label=setup_mod.label_of(projects, found))
+    if len(projects) == 1:
+        return _LoginPick(str(projects[0].get("id") or ""), "only", projects,
+                          label=setup_mod.label(projects[0]))
+    return _LoginPick(projects=projects)
 
 
 def cmd_logout(args) -> int:
@@ -640,7 +709,7 @@ def cmd_whoami(args) -> int:
     payload: dict = {"server": url, **me, "project": project, "project_source": source}
     human = f"{PROG}: {me.get('email') or me.get('id')} at {url}"
     if project:
-        human += f"\n     project {project} ({PROJECT_SOURCES[source]})"
+        human += f"\n     project {_project_label(args, project)} ({PROJECT_SOURCES[source]})"
         if source == "directory" and stored and stored != project:
             human += f"\n     the stored default {stored!r} is not used in this directory"
     else:
@@ -726,7 +795,8 @@ def cmd_doctor(args) -> int:
         # default while standing in another repository would certify the wrong thing. Shown
         # to the reader only; the machine report already carries the project it is about.
         lines.insert(0, doctor_mod._line("ledger", doctor_mod.PASS, "project",
-                                         f"{project} ({PROJECT_SOURCES[source]})"))
+                                         f"{_project_label(args, project)} "
+                                         f"({PROJECT_SOURCES[source]})"))
     _out({"lines": lines, "ok": code == 0}, doctor_mod.render(lines), args.as_json)
     return code
 
@@ -747,8 +817,8 @@ def cmd_setup(args) -> int:
     # `setup.resolve_project`.
     asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
     try:
-        project, how = setup_mod.resolve_project(
-            client, Path.cwd(), asked, config.settings().get("project", ""))
+        project, how = _resolve_project(
+            args, client, Path.cwd(), asked, config.settings().get("project", ""))
     except setup_mod.Unresolved as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -824,7 +894,7 @@ def cmd_adopt(args) -> int:
             print(f"{PROG}: --undo reverses one repo from its own manifest; run "
                   f"`{PROG} adopt --undo` inside that repo", file=sys.stderr)
             return EXIT_REFUSED
-        if args.project:
+        if _project_flag(args):
             print(f"{PROG}: --all resolves each checkout on its own (remote, then name); "
                   f"--project names one project, so run `{PROG} adopt --project` in that repo",
                   file=sys.stderr)
@@ -853,7 +923,7 @@ def cmd_adopt(args) -> int:
     asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
     try:
         project, how, create, target = _adopt_resolve(
-            client, repo, asked, config.settings().get("project", ""))
+            client, repo, asked, config.settings().get("project", ""), args)
     except setup_mod.Unresolved as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -1044,13 +1114,13 @@ def cmd_adopt_all(args) -> int:
     return 1 if failed else 0
 
 
-def _adopt_resolve(client, repo: Path, asked: str = "", stored: str = ""):
+def _adopt_resolve(client, repo: Path, asked: str = "", stored: str = "", args=None):
     """`(project, how, create, target)` for one checkout, as `gban adopt` resolves it: a named
     project, else the remote, else the directory name, else an archived match (unarchive), else
     "create project <dir>". `setup_mod.Unresolved` (an ambiguity) propagates: it is refused."""
     create = None
     try:
-        project, how = setup_mod.resolve_project(client, repo, asked, stored)
+        project, how = _resolve_project(args, client, repo, asked, stored)
         target = {"action": "use", "id": project, "how": how}
         if how == "named":
             target = _adopt_add_repo_target(client, repo, project) or target
@@ -1846,15 +1916,16 @@ def cmd_swamp(args) -> int:
     repo = Path.cwd()
     asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
     try:
-        project, how = setup_mod.resolve_project(
-            client, repo, asked, config.settings().get("project", ""))
+        project, how = _resolve_project(
+            args, client, repo, asked, config.settings().get("project", ""))
     except setup_mod.Unresolved as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     lines, code = swamp_mod.setup(client, url, project, repo,
                                   Path(args.adapter).expanduser(), init=not args.no_init,
                                   replace=args.replace)
-    human = [f"{PROG}: {project} — {how}" if how != "named" else f"{PROG}: {project}",
+    human = [f"{PROG}: {_project_label(args, project)} — "
+             f"{PROJECT_SOURCES['named'] if how == 'named' else how}",
              doctor_mod.render(lines)]
     if code == 0:
         human.append(f"\n     The gate key is in the vault and in no MCP config. Keep it that "
@@ -1902,7 +1973,7 @@ def _writing_project(args, start: Path, url: str) -> tuple[str, str]:
     no_session = None
     if config.session().get("refresh_token"):
         try:
-            return setup_mod.resolve_project(authenticated(url), here, "", stored)
+            return _resolve_project(args, authenticated(url), here, "", stored)
         except NoSession as exc:  # expired: a key may still answer
             no_session = exc
     key = ((os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
@@ -1912,7 +1983,8 @@ def _writing_project(args, start: Path, url: str) -> tuple[str, str]:
             f"no session{f' ({no_session})' if no_session else ''} and no API key to ask which "
             f"project this directory is. Name one with --project, or run `{PROG} login`")
     try:
-        return setup_mod.match_directory(_key_projects(url, key), here, stored)
+        args.project_rows = _key_projects(url, key)
+        return setup_mod.match_directory(args.project_rows, here, stored)
     except codemap.MapError as exc:
         raise setup_mod.Unresolved(f"could not list the projects this key can read: {exc}. "
                                    "Name one with --project") from exc
@@ -1936,7 +2008,7 @@ def cmd_code(args) -> int:
     except setup_mod.Unresolved as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return EXIT_REFUSED
-    print(f"{PROG}: project {project} ({how})")
+    print(f"{PROG}: project {_project_label(args, project)} ({how})")
     key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
     if not key:
         key = doctor_mod.resolve_supervisor_key(project, start)
@@ -2001,7 +2073,7 @@ def _code_map_service(args, start: Path, url: str) -> int:
             print(f"{PROG}: {exc}", file=sys.stderr)
             return EXIT_REFUSED
         # stderr: `run` prints its record, one JSON line, on stdout.
-        print(f"{PROG}: project {project} ({how})", file=sys.stderr)
+        print(f"{PROG}: project {_project_label(args, project)} ({how})", file=sys.stderr)
         key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
         if not key:
             key = doctor_mod.resolve_supervisor_key(project, start)
@@ -2077,7 +2149,7 @@ def cmd_scan(args) -> int:
         return EXIT_REFUSED
     try:
         project, how = _writing_project(args, start, url)
-        print(f"{PROG}: project {project} ({how})")
+        print(f"{PROG}: project {_project_label(args, project)} ({how})")
     except setup_mod.Unresolved:
         # `scan.check_repo` compares the project with the checkout and refuses by naming both.
         project = _stored_project()
@@ -2091,7 +2163,7 @@ def cmd_scan(args) -> int:
     try:
         call = codemap.mcp_caller(Client(url, api_key=key), project)
         counts = scan_mod.run_scan(start, args.sha, call, dry_run=args.dry_run, timeout=args.timeout,
-                                   project_named=bool(args.project))
+                                   project_named=_project_flag(args))
     except codemap.MapError as exc:
         print(f"{PROG}: scan failed: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -2118,7 +2190,7 @@ def cmd_stack(args) -> int:
     project, unresolved = "", ""
     try:
         project, how = _writing_project(args, start, url)
-        print(f"{PROG}: project {project} ({how})", file=sys.stderr)
+        print(f"{PROG}: project {_project_label(args, project)} ({how})", file=sys.stderr)
     except setup_mod.Unresolved as exc:
         unresolved = str(exc)
     except (Unreachable, Refused, NoSession) as exc:
@@ -2268,10 +2340,12 @@ def cmd_fleet(args) -> int:
         project, source = _reading_project(args)
         stored = _stored_project()
         if source == "directory" and stored and stored != project:
-            print(f"{PROG}: using project {project!r} (this directory), not {stored!r} "
+            print(f"{PROG}: using project {_project_label(args, project)!r} (this directory), "
+                  f"not {stored!r} "
                   f"(the login default). Pass --project to choose.", file=sys.stderr)
         elif project:
-            print(f"{PROG}: project {project} ({PROJECT_SOURCES[source]})", file=sys.stderr)
+            print(f"{PROG}: project {_project_label(args, project)} "
+                  f"({PROJECT_SOURCES[source]})", file=sys.stderr)
     if takes and project and "--project" not in argv:
         argv += ["--project", project]
     # Its exit code, unchanged. `gban` adds nothing and explains nothing: the supervisor's
@@ -2334,7 +2408,7 @@ def _cwd_project(args, configured: str, client=None) -> str:
             if not url or not config.session().get("refresh_token"):
                 return ""
             client = authenticated(url)
-        found, _ = setup_mod.resolve_project(client, Path.cwd(), "", configured)
+        found, _ = _resolve_project(args, client, Path.cwd(), "", configured)
         return found
     except (SystemExit, Exception):
         return ""
@@ -2773,14 +2847,19 @@ def _resolve_named_project(args) -> None:
     People type the tag they see on every item (`UNBD`), and every route takes the id
     (`unbound`). With a stored session the readable projects are listed once and the value is
     matched by `setup.find_named` — exact id first, then the tag in any case — and `args.project`
-    becomes the id, so every verb after this one uses it. The matched row is kept on `args` so
-    output can name the project as `unbound (UNBD)`.
+    becomes the id, so every verb after this one uses it. The rows are kept on `args` so output
+    can name the project as `unbound (UNBD)`.
+
+    `args.project` then holds a value from the environment too, so whether the FLAG was typed
+    is kept apart, for the verbs that treat the flag as the person's word for this one run
+    (`_project_flag`).
 
     Never fatal, and never a guess: no session, no server, or a value naming nothing leaves the
     value as typed. `gban setup` and `gban adopt` refuse an unknown value themselves, through
     `setup.resolve_project`, before any plan is printed.
     """
-    args.project_row = None
+    args.project_flag = bool(args.project)
+    args.project_rows = []
     named = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
     if not named or args.command in _NO_PROJECT_LOOKUP:
         return
@@ -2795,22 +2874,36 @@ def _resolve_named_project(args) -> None:
     found = setup_mod.find_named(rows, named)
     if found is not None and found.get("id"):
         args.project = str(found["id"])
-        args.project_row = found
+        args.project_rows = rows
+
+
+def _project_flag(args) -> bool:
+    """Whether `--project` itself was typed. `$GRAPHBAN_PROJECT` is not: it is set once for a
+    shell, so it says nothing about THIS checkout — `scan` onto another repository's project
+    and `adopt --all` both turn on the difference."""
+    return bool(getattr(args, "project_flag", args.project))
+
+
+def _resolve_project(args, client, here: Path, asked: str = "",
+                     stored: str = "") -> tuple[str, str]:
+    """`setup.resolve_project`, keeping the rows it read on `args` for `_project_label`."""
+    rows = client.call("GET", "/api/projects")
+    if args is not None:
+        args.project_rows = rows
+    return setup_mod.resolve_rows(rows, here, asked, stored)
 
 
 def _project_label(args, project: str) -> str:
-    """`unbound (UNBD)` when the project was named and resolved, else the id as given."""
-    row = getattr(args, "project_row", None)
-    if isinstance(row, dict) and str(row.get("id") or "") == project:
-        return setup_mod.label(row)
-    return project
+    """`unbound (UNBD)` when a list of projects this run read holds it, else the id as given."""
+    return setup_mod.label_of(getattr(args, "project_rows", None), project)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    # First: the poll picks a stored key by project id, so a tag must be the id by then.
+    _resolve_named_project(args)
     _poll(args)
     _adopt_keys(args)
-    _resolve_named_project(args)
     try:
         return COMMANDS[args.command](args)
     except NoSession as exc:
