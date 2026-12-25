@@ -24,8 +24,10 @@ def upgrade() -> None:
     op.create_table(
         "flow_stages",
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
-        sa.Column("project_id", sa.String(), sa.ForeignKey("projects.id"), nullable=False),
-        sa.Column("item_id", sa.String(), sa.ForeignKey("items.id"), nullable=False),
+        sa.Column("project_id", sa.String(), sa.ForeignKey("projects.id", ondelete="CASCADE"),
+                  nullable=False),
+        sa.Column("item_id", sa.String(), sa.ForeignKey("items.id", ondelete="CASCADE"),
+                  nullable=False),
         sa.Column("stage", sa.String(), nullable=False),
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("ended_at", sa.DateTime(timezone=True), nullable=True),

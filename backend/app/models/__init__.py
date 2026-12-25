@@ -1145,8 +1145,13 @@ class FlowStage(Base):
     __tablename__ = "flow_stages"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
-    item_id: Mapped[str] = mapped_column(ForeignKey("items.id"), index=True)
+    # CASCADE: a stage row is a fact about its item and nothing else. Items and projects are
+    # deleted by raw statements in several places (request-triage undo, decoy teardown,
+    # project delete), and a row left behind would refuse every one of them.
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"),
+                                            index=True)
+    item_id: Mapped[str] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"),
+                                         index=True)
     #: Values: `services/flow_stages.py:STAGES`.
     stage: Mapped[str] = mapped_column(String)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
