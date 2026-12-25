@@ -84,6 +84,10 @@ class Limits:
 
     max_workers: int = DEFAULT_MAX_WORKERS
     max_children: int = 8
+    #: GRPH-2993. A drain a standing watcher started: `max_children` is not a total, and
+    #: the run stops spawning only on children that deliver nothing (`_cap_children`).
+    #: `until` only; `up` has a fixed list of seats and no use for it.
+    standing: bool = False
     #: Bytes charged per child by the memory gate (GRPH-842). The one limit here that is
     #: about the MACHINE rather than the wave, and it belongs beside the others for the
     #: reason the docstring gives: unlike spend, memory is something this process can
@@ -686,6 +690,8 @@ def _remember_holdings(children: Sequence[Child], partition: Partition) -> None:
         # Current, not remembered: a reviewer that finished its row has claimed nothing now.
         child.review_items = list(partition.reviewing.get(child.agent_id) or [])
         items = [i for i in (partition.held.get(child.agent_id) or []) if i]
+        if items or child.review_items:
+            child.ever_claimed = True
         if items:
             child.held_items = list(items)
             # GRPH-1079: remembered, not replaced. The next reading drops an item the child
@@ -1145,7 +1151,12 @@ def up(
                 child_cap_open = limits.max_children - len(children) > 0
                 if still_running and child_cap_open:
                     return False
-                _park(wave, pending, _no_slot_reason(limits, children))
+                reason = _no_slot_reason(limits, children)
+                if not child_cap_open:
+                    # GRPH-2993: said when it happens, not after the last child exits.
+                    observe.emit("spawning_stopped", reason="cap", detail=reason,
+                                 live=sum(1 for c in children if c.running))
+                _park(wave, pending, reason)
                 return False
             batch = pending[:slots]
             del pending[:slots]
@@ -3079,6 +3090,7 @@ def _release_held_items(wave: Wave, child: Child, client: Graphban | None,
             continue
         try:
             client.call("release_item", id=item_id, agent_id=agent_id)
+            child.gave_back = [*(getattr(child, "gave_back", None) or []), item_id]
         except ToolFailed as exc:
             # The read above can be unavailable (no `get_item_details` on this client) or
             # stale by a heartbeat. The server's own refusal says the same thing it would
