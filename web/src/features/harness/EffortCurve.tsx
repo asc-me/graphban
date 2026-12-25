@@ -72,7 +72,7 @@ export function EffortCurve({ cells, floor }: { cells: HarnessCell[]; floor: num
                         className={cn("w-full rounded-[4px_4px_2px_2px] border", below ? "border-dashed border-line" : "border-transparent")}
                         style={{
                           height: `${4 + Math.round((rate ?? 0) * 44)}px`,
-                          background: below ? "transparent" : `${accent}cc`,
+                          background: below ? "transparent" : `color-mix(in srgb, ${accent} 80%, transparent)`,
                         }}
                         data-band={band}
                         data-below-floor={below ? "true" : "false"}

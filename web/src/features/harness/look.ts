@@ -1,12 +1,12 @@
 /**
- * Shared look for the Harness page: per-row accent colours, the rate tiers, and the model
- * family and vendor a harness : model pair is filed under. None of these are served — they
- * are derived from the pair's names, the same way on every tab, so a row keeps its colour
- * from the grid to the curve to the guidance table.
+ * Shared look for the Harness page: per-row accent colours and the rate tiers. None of these
+ * are served — they are derived from the pair's names, the same way on every tab, so a row
+ * keeps its colour from the grid to the curve to the guidance table. Colours are references
+ * to `index.css` tokens: this file holds no hex literal (`__tests__/kit-colors.test.ts`).
  */
 
 /** The design's row swatches. Assigned per pair, not per harness: sonnet and opus differ. */
-const PALETTE = ["#c6f24e", "#a78bfa", "#7ca2ff", "#e0b34a", "#5fd07a", "#ff8f8f", "#5fd0c8", "#f0a35e"];
+const PALETTE = Array.from({ length: 8 }, (_, i) => `var(--color-swatch-${i + 1})`);
 
 function hash(s: string): number {
   let x = 2166136261;
@@ -39,39 +39,8 @@ export function accentMap(keys: string[]): Map<string, string> {
 /** `vendor:model`, the key every tab uses for a pair (routing rows already speak it). */
 export const pairKey = (vendor: string, model: string) => `${vendor}:${model}`;
 
-/**
- * The model family a pair belongs to: the model name's leading word, digits kept when they
- * are part of the name (`qwen3-coder:30b` → qwen3, `sonnet-4.5` → sonnet, `grok-4` → grok).
- * A leading `claude-` is the vendor, not the family. No model → the harness name.
- */
-export function modelFamily(vendor: string, model: string): string {
-  const name = (model || vendor || "").toLowerCase().replace(/^claude-/, "");
-  const m = /^[a-z]+\d*(?=[^a-z0-9]|$)|^[a-z]+/.exec(name);
-  return m ? m[0] : name || "unknown";
-}
-
-const VENDOR_BY_FAMILY: [RegExp, string][] = [
-  [/^(sonnet|opus|haiku|claude)/, "Anthropic"],
-  [/^(gpt|o\d|codex)/, "OpenAI"],
-  [/^grok/, "xAI"],
-  [/^gemini/, "Google"],
-  [/^qwen/, "Alibaba"],
-  [/^deepseek/, "DeepSeek"],
-  [/^(composer|auto|cursor)/, "Cursor"],
-  [/^(llama)/, "Meta"],
-  [/^(mistral|codestral|devstral)/, "Mistral"],
-];
-const VENDOR_BY_HARNESS: Record<string, string> = {
-  claude: "Anthropic", grok: "xAI", agy: "Google", dsh: "DeepSeek", "qwen-code": "Alibaba",
-  "cursor-agent": "Cursor", cursor: "Cursor", codex: "OpenAI",
-};
-
-/** Who makes the model: from the model family first, then the harness, else the harness name. */
-export function modelVendor(vendor: string, model: string): string {
-  const fam = modelFamily(vendor, model);
-  for (const [re, name] of VENDOR_BY_FAMILY) if (re.test(fam)) return name;
-  return VENDOR_BY_HARNESS[vendor] ?? (vendor || "unknown");
-}
+/** Family and vendor live in the shared kit module now; re-exported for the Harness tabs. */
+export { modelFamily, modelVendor } from "@/lib/modelFamily";
 
 export type Tier = "s" | "good" | "warn" | "bad" | "floor";
 
@@ -88,7 +57,7 @@ export const TIER: Record<Tier, { cell: string; text: string; bar: string; swatc
   s: {
     cell: "border-[rgba(167,139,250,0.5)] bg-[linear-gradient(135deg,rgba(167,139,250,0.22),rgba(95,208,122,0.16))]",
     text: "text-purple",
-    bar: "bg-[linear-gradient(90deg,#a78bfa,#5fd07a)]",
+    bar: "bg-[linear-gradient(90deg,var(--color-purple),var(--color-st-done))]",
     swatch: "border-[rgba(167,139,250,0.5)] bg-[linear-gradient(135deg,rgba(167,139,250,0.22),rgba(95,208,122,0.16))]",
     label: "S · >95",
   },
@@ -101,8 +70,8 @@ export const TIER: Record<Tier, { cell: string; text: string; bar: string; swatc
   },
   warn: {
     cell: "border-[rgba(240,180,80,0.38)] bg-[rgba(240,180,80,0.1)]",
-    text: "text-[#f0b450]",
-    bar: "bg-[#f0b450]",
+    text: "text-tier-warn",
+    bar: "bg-tier-warn",
     swatch: "border-[rgba(240,180,80,0.38)] bg-[rgba(240,180,80,0.1)]",
     label: "borderline · 65–79",
   },

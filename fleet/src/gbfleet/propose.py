@@ -2115,6 +2115,11 @@ def merged_alembic_heads(repo: Path, base: str, head: str) -> list[str] | None:
         return None
 
 
+#: What `merge` records in `checked` when the PR head is the signed-off commit replayed
+#: onto a newer trunk with no conflict and nothing added (GRPH-2843).
+CLEAN_REBASE = "clean-rebase"
+
+
 def rebase_conflicts(repo: Path, base: str, head: str) -> list[str]:
     """Files a merge of `head` onto `base` would conflict on (empty when none or unknown)."""
     if not Path(repo).is_dir():
@@ -2133,6 +2138,50 @@ def rebase_conflicts(repo: Path, base: str, head: str) -> list[str]:
             break
         names.append(ln.strip())
     return names
+
+
+def replays_clean(repo: Path, reviewed: str, head: str, base: str, *,
+                  branch: str = "") -> bool:
+    """True when `head` is exactly what git makes of `reviewed` on the trunk it sits on.
+
+    GRPH-2843 (P143 "Re-review of conflicted hunks", item 4): a clean rebase of a signed-off
+    item needs a new `suite_green` on its head and no new review. Clean is asked of git, not
+    read off a note: `reviewed` is merged onto the `base` commit `head` sits on, and the
+    tree that gives must be `head`'s tree, byte for byte. A conflict, an edit made after
+    the rebase, or a resolution a child wrote all give a different tree, and those are a
+    review. Any command that cannot answer is False: unread is not clean.
+
+    `branch` is the PR's head branch. A rebase the forge made (`gh pr update-branch`) is on
+    the remote only, so a `head` this clone has not got is fetched once before the answer.
+    """
+    if not (reviewed or "").strip() or not (head or "").strip() or not Path(repo).is_dir():
+        return False
+
+    def git(*args: str, timeout: float = 60.0) -> subprocess.CompletedProcess | None:
+        try:
+            return subprocess.run(["git", *args], cwd=str(repo), capture_output=True,
+                                  text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def out(*args: str) -> str:
+        got = git(*args)
+        return (got.stdout or "").strip() if got is not None and got.returncode == 0 else ""
+
+    if branch and not _commit_here(repo, head):
+        git("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+            timeout=120.0)
+    if not _commit_here(repo, reviewed) or not _commit_here(repo, head):
+        return False
+    onto = out("merge-base", head, base)
+    want = out("rev-parse", "--verify", "-q", f"{head}^{{tree}}")
+    if not onto or not want:
+        return False
+    replay = git("merge-tree", "--write-tree", "--no-messages", onto, reviewed)
+    if replay is None or replay.returncode != 0:
+        return False
+    made = (replay.stdout or "").strip().splitlines()
+    return bool(made) and made[0].strip() == want
 
 
 def _update_branch(repo: Path, item_id: str, selector: str, url: str, base_ref: str, head: str,
@@ -2238,6 +2287,10 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     `paths` are the item's own files. A head that moved only because main was merged in —
     those paths byte-identical to `reviewed` — is not a new review (GRPH-1032). Empty `paths`
     cannot prove that, so the head must still match.
+
+    A head that is `reviewed` replayed onto a newer trunk with no conflict and nothing added
+    (`replays_clean`) is not a new review either, though the trunk changed the item's own
+    files (GRPH-2843). `suite_green` is then required on that head, as for unchanged paths.
 
     A reviewed commit that the remote branch does not contain, but this clone does, and
     that fast-forwards the PR head, is pushed and then held for CI on that commit
@@ -2542,10 +2595,15 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         unchanged = paths_unchanged(repo, reviewed, head, paths)
         renumbered = (not unchanged and not same_commit(head, reviewed)
                       and migration_renumber.renumber_only(repo, reviewed, head, paths, base_rev))
-        if same_commit(head, reviewed) or unchanged or renumbered:
+        # GRPH-2843: a head that is the signed-off commit replayed clean is covered too.
+        replayed = (not unchanged and not renumbered and not same_commit(head, reviewed)
+                    and replays_clean(repo, reviewed, head, base_rev,
+                                      branch=str(pr.get("headRefName") or "").strip()))
+        if same_commit(head, reviewed) or unchanged or renumbered or replayed:
             checked_merged = ["state=MERGED"]
             if head and not same_commit(head, reviewed):
-                checked_merged.append("paths-unchanged" if unchanged else "migration-renumbered")
+                checked_merged.append("paths-unchanged" if unchanged else
+                                      "migration-renumbered" if renumbered else CLEAN_REBASE)
             return Merged(item=item_id, selector=selector, url=url, commit=commit,
                           ok=bool(commit), checked=tuple(checked_merged),
                           reason="" if commit else "merged, but gh reported no merge commit")
@@ -2632,6 +2690,13 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             # The head moved because the merger renumbered migrations (GRPH-2608), the
             # same exemption as a rebase: the bodies signed off are still the bodies here.
             checked.append("migration-renumbered")
+        elif replays_clean(repo, reviewed, head, base_rev,
+                           branch=str(pr.get("headRefName") or "").strip()):
+            # GRPH-2843. The head moved because the branch was rebased onto a trunk that
+            # changed one of this item's own files, so the paths are not byte-identical.
+            # git replayed the signed-off commit with no conflict and nothing was added:
+            # no new review, and `suite_green` on this head below, as after any push.
+            checked.append(CLEAN_REBASE)
         else:
             # A sibling already at the reviewed commit was returned above. What is
             # left is publishing the signed-off commit onto THIS branch when no
@@ -2659,7 +2724,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # commit, that is `reviewed`. When the head moved and this item's paths did not
     # (GRPH-1032), the suite that matters is the one on `head`: the reviewed commit can
     # stay red forever while the follow-up commit is the one CI attested.
-    vouched = (head if ("paths-unchanged" in checked or "migration-renumbered" in checked)
+    vouched = (head if ("paths-unchanged" in checked or "migration-renumbered" in checked
+                        or CLEAN_REBASE in checked)
                else reviewed)
     # Green first: CI reruns at the same commit (`attempts/N`), and one passing run there was
     # always enough to merge. A flaky red attempt a later green rerun overturned must not hold
