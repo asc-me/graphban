@@ -233,17 +233,33 @@ def record_document(db: Session, doc) -> int | None:
                   body=body_text(doc), also_clear=older)
 
 
-def _current_documents(db: Session):
-    """The newest version of every preamble, reference and contract identity."""
+_DOC_KINDS = ("preamble", "reference", "contract")
+
+
+def _document_identities(db: Session) -> list[tuple]:
+    """Every preamble, reference and contract identity: (project, kind, set, screen)."""
     from sqlalchemy import select
 
     from app.models import Document
 
-    latest: dict[tuple, object] = {}
-    for d in db.scalars(select(Document).where(
-            Document.kind.in_(("preamble", "reference", "contract"))).order_by(Document.version)):
-        latest[(d.project_id, d.kind, d.set_id, d.screen)] = d
-    return list(latest.values())
+    return list(db.execute(select(
+        Document.project_id, Document.kind, Document.set_id, Document.screen,
+    ).where(Document.kind.in_(_DOC_KINDS)).distinct()).all())
+
+
+def _newest_document(db: Session, identity: tuple):
+    """The newest version of one identity, read now rather than when the rebuild began: a
+    version saved during the rebuild is the one whose citations stand, and recording an
+    older version would clear the newer one's rows (`also_clear`)."""
+    from sqlalchemy import select
+
+    from app.models import Document
+
+    project_id, kind, set_id, screen = identity
+    return db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == kind,
+        Document.set_id == set_id, Document.screen == screen,
+    ).order_by(Document.version.desc()).limit(1)).first()
 
 
 def rebuild(db: Session) -> dict:
@@ -260,17 +276,30 @@ def rebuild(db: Session) -> dict:
     set_state(db, NOT_BUILT, "rebuild in progress")
     db.commit()
     sources = rows = 0
-    for prd in db.scalars(select(Prd)).all():
+    # Ids first, each body read when its turn comes: a save made before then is the body
+    # whose rows the rebuild writes, never the one stored when the rebuild began.
+    for prd_id in db.scalars(select(Prd.id)).all():
+        prd = db.get(Prd, prd_id)
+        if prd is None:
+            continue
+        db.refresh(prd)
         rows += record(db, project_id=prd.project_id, source_kind="prd", source_id=prd.id,
                        body=prd.body) or 0
         sources += 1
         db.commit()
-    for item in db.scalars(select(Item).where(Item.description != "")).all():
+    for item_id in db.scalars(select(Item.id).where(Item.description != "")).all():
+        item = db.get(Item, item_id)
+        if item is None:
+            continue
+        db.refresh(item)
         rows += record(db, project_id=item.project_id, source_kind="item", source_id=item.id,
                        body=item.description) or 0
         sources += 1
         db.commit()
-    for doc in _current_documents(db):
+    for identity in _document_identities(db):
+        doc = _newest_document(db, identity)
+        if doc is None:
+            continue
         rows += record_document(db, doc) or 0
         sources += 1
         db.commit()
