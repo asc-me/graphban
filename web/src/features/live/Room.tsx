@@ -1,10 +1,11 @@
+import { HandOff } from "@/components/kit/HandOff";
 import { STAGE_LABEL, StageStrip } from "@/components/kit/StageStrip";
 import { TicketChip } from "@/components/kit/TicketChip";
 import { formatCount } from "@/lib/format";
 import { LIVE_STAGES, type LiveRoom } from "@/lib/types";
 import { cn } from "@/lib/cn";
 
-import { RoomQueues } from "./RoomQueues";
+import { QueueStatus, RoomQueues } from "./RoomQueues";
 import {
   type RoomTicket,
   roomCounts,
@@ -34,13 +35,16 @@ interface RoomProps {
   onHide: () => void;
 }
 
+/** A ticket in a stage cell: its chip and status. A ticket at Review also draws a Hand-off,
+ *  builder to reviewer — or to "no one yet" while no reviewer has claimed it (GRPH-2938).
+ *  A builder off the board in this read is undeclared, never guessed from the reviewer. */
 function Chip({ t, travel }: { t: RoomTicket; travel: boolean }) {
   return (
     <span
       data-testid="room-ticket"
       data-ticket={t.id}
       data-travel={travel ? "moving" : undefined}
-      className={cn("inline-flex", travel && "live-travel")}
+      className={cn("inline-flex flex-wrap items-center gap-1", travel && "live-travel")}
       title={`${t.id} · ${t.title} · ${t.holderLabel}`}
     >
       <TicketChip
@@ -48,6 +52,21 @@ function Chip({ t, travel }: { t: RoomTicket; travel: boolean }) {
         bounces={t.bounces}
         face={{ vendor: t.vendor, model: t.model, name: t.holderLabel }}
       />
+      <QueueStatus t={t} />
+      {t.stage === "review" && (
+        <HandOff
+          builder={
+            t.builder
+              ? { vendor: t.builder.vendor, model: t.builder.model, name: t.builder.label }
+              : { vendor: "undeclared", model: "undeclared", name: "builder not on this board" }
+          }
+          reviewer={
+            t.reviewer
+              ? { vendor: t.reviewer.vendor, model: t.reviewer.model, name: t.reviewer.label }
+              : null
+          }
+        />
+      )}
     </span>
   );
 }
