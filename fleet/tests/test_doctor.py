@@ -898,6 +898,15 @@ def test_setup_executable_missing_fails_and_never_runs(tmp_path, monkeypatch):
     assert not marker.exists()
 
 
+def test_setup_table_entry_with_missing_executable_fails(tmp_path):
+    # GRPH-2974: a `{run, cwd}` entry is checked like a string; it used to be skipped (PASS).
+    (tmp_path / ".gbagent.toml").write_text(
+        '[setup]\ncommands = [{ run = "nosuchexe-table install", cwd = "web" }]\n')
+    r = _host_report(doctor.check_setup_executables, tmp_path)
+    assert [f.status for f in r.findings] == [FAIL]
+    assert "nosuchexe-table" in r.findings[0].detail
+
+
 def test_no_config_adds_no_lines(tmp_path):
     assert _host_report(doctor.check_setup_executables, tmp_path).findings == []
     assert _host_report(doctor.check_required_servers, tmp_path).findings == []

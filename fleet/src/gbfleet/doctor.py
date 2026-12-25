@@ -845,12 +845,12 @@ def check_setup_executables(report: Report, repo: Path | None) -> None:
     raw = setup.get("commands") if isinstance(setup, dict) else None
     if not isinstance(raw, list):
         return
-    from gbagent.config import ConfigRefused, _argv_of
+    from gbagent.config import ConfigRefused, setup_entry
 
     missing: list[str] = []
     for entry in raw:
         try:
-            argv = _argv_of(entry)
+            argv, _ = setup_entry(entry)  # a `{run, cwd}` table too (GRPH-2974)
         except (ConfigRefused, ValueError):
             continue
         if argv and shutil.which(argv[0]) is None and argv[0] not in missing:
