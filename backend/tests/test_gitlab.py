@@ -194,6 +194,7 @@ def test_a_group_access_token_or_a_pat_is_refused_naming_the_kind_and_stores_not
     r = client.post(ROUTE.format(iid), headers=auth, json={"group": "acme", "token": SA_TOKEN})
     assert r.status_code == 422, r.text
     assert named in r.json()["detail"] and user["username"] in r.json()["detail"]
+    assert r.json()["rule_id"] == "installation.gitlab_service_account_only"
     assert SA_TOKEN not in r.text
     # Refused on GitLab's account answer: no membership check, no token lookup.
     assert [p for _, p, _ in fake.calls] == ["/user"]

@@ -263,7 +263,7 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "to `GET /user` says which kind of token was pasted: a group access token, a project "
          "access token or a person's PAT is refused at consent and at a pasted rotation, the "
          "refusal names the kind offered, and nothing is written.",
-         "enforced", _src("app/services/gitlab.py", "whoami"), "code",
+         "enforced", _src("app/routers/settings.py", "store_gitlab_token"), "code",
          scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "

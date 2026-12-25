@@ -624,9 +624,6 @@ def _gitlab_refusal(db: Session, exc: gitlab.GitLabError) -> Exception:
         return HTTPException(404, exc.detail)
     if exc.code in (gitlab.UNREACHABLE, gitlab.RATE_LIMITED):
         return HTTPException(502, exc.detail)
-    if exc.code == gitlab.NOT_SERVICE_ACCOUNT:
-        return errors.Refused(422, exc.detail,
-                              rule_id="installation.gitlab_service_account_only")
     return HTTPException(422, exc.detail)
 
 
@@ -644,6 +641,10 @@ def store_gitlab_token(installation_id: str, body: GitLabTokenIn,
         row = gitlab.store_token(db, installation_id=installation_id, group=body.group,
                                  token=body.token, base_url=body.base_url)
     except gitlab.GitLabError as exc:
+        if exc.code == gitlab.NOT_SERVICE_ACCOUNT:
+            db.rollback()
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_service_account_only") from None
         raise _gitlab_refusal(db, exc) from None
     events_svc.record_user(db, user, action="gitlab_token_stored", target_type="installation",
                            target_id=installation_id,
@@ -668,6 +669,10 @@ def rotate_gitlab_token(installation_id: str, body: GitLabRotateIn,
             db.rollback()
             raise errors.Refused(409, exc.detail,
                                  rule_id="installation.gitlab_rotation_needs_fingerprint") from None
+        if exc.code == gitlab.NOT_SERVICE_ACCOUNT:
+            db.rollback()
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_service_account_only") from None
         raise _gitlab_refusal(db, exc) from None
     events_svc.record_user(db, user, action="gitlab_token_rotated", target_type="installation",
                            target_id=installation_id,
