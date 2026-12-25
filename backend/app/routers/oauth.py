@@ -10,8 +10,14 @@ and there is no sign-in address to describe.
 Client registration (GRPH-3069, P148): `POST /api/oauth/register` is RFC 7591 Dynamic Client
 Registration, rate-limited by caller address because it needs no sign-in, and the admin switch
 for Client ID Metadata Documents (`services/oauth_clients`).
+
+Tokens (GRPH-3072, P148): `POST /api/oauth/token` exchanges an authorization code (PKCE S256)
+or a refresh token (`services/oauth_tokens`). Parameters come in the form body only: one in
+the web address is refused, so a secret never lands in a log line.
 """
 from __future__ import annotations
+
+from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -23,7 +29,7 @@ from app.db import get_db
 from app.models import User
 from app.security.deps import get_current_user
 from app.security.net import client_ip
-from app.services import mcp_signin, oauth_clients, ratelimit
+from app.services import mcp_signin, oauth_clients, oauth_tokens, ratelimit
 
 router = APIRouter(tags=["oauth"])
 
@@ -68,6 +74,43 @@ async def register_client(request: Request, db: Session = Depends(get_db)):
         return JSONResponse({"error": e.error, "error_description": e.description}, status_code=400)
     return JSONResponse(out, status_code=201,
                         headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+
+_NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+
+def _token_error(error: str, description: str, status: int = 400) -> JSONResponse:
+    return JSONResponse({"error": error, "error_description": description},
+                        status_code=status, headers=_NO_STORE)
+
+
+@router.post("/api/oauth/token")
+async def token(request: Request, db: Session = Depends(get_db)):
+    """RFC 6749 §3.2 token endpoint for public clients: `authorization_code` (with the PKCE
+    `code_verifier`) and `refresh_token`. Errors are `{error, error_description}`."""
+    addr = _address(request, db)
+    if request.url.query:
+        return _token_error("invalid_request", "parameters in the web address are not "
+                            "accepted; send them form-encoded in the request body")
+    raw = (await request.body()).decode("utf-8", "replace")
+    form = {k: v[0] for k, v in parse_qs(raw, keep_blank_values=True).items() if v}
+    grant = form.get("grant_type", "")
+    try:
+        if grant == "authorization_code":
+            out = oauth_tokens.exchange_code(
+                db, addr=addr, code=form.get("code", ""), code_verifier=form.get("code_verifier"),
+                redirect_uri=form.get("redirect_uri"), client_id=form.get("client_id"),
+                resource_param=form.get("resource"))
+        elif grant == "refresh_token":
+            out = oauth_tokens.refresh(
+                db, addr=addr, refresh_token=form.get("refresh_token", ""),
+                client_id=form.get("client_id"), resource_param=form.get("resource"))
+        else:
+            return _token_error("unsupported_grant_type",
+                                "grant_type must be authorization_code or refresh_token")
+    except oauth_tokens.TokenRefused as e:
+        return _token_error(e.error, e.description, e.status)
+    return JSONResponse(out, headers=_NO_STORE)
 
 
 class MetadataDocumentsIn(BaseModel):
