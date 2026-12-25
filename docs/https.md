@@ -92,3 +92,27 @@ reached as `http://ubuntu-srv:8080` is not one, so the bell cannot offer browser
 Moving from `http://` to `https://` changes the origin, and push subscriptions and browser
 storage belong to an origin. **Turn push on again after moving to HTTPS**, from the bell on the
 HTTPS address. The box's VAPID keys do not change.
+
+## The MCP sign-in address
+
+An MCP client that connects by address and signs in (instead of sending an API key) needs HTTPS.
+**Settings → This box → HTTPS → MCP sign-in address** names the one address clients sign in at.
+It starts as the HTTPS address the box reports (an active uploaded or Let's Encrypt
+certificate's box address, otherwise the box certificate's first name, on `WEB_HTTPS_PORT`);
+an admin can choose another `https://` origin there, and clearing the field goes back to the
+reported one.
+
+Every address the box hands a signing-in client is built from that setting, never from the
+request's Host header:
+
+- An MCP request with no API key that reaches `https://<address>/api/mcp` gets its usual 401
+  plus `WWW-Authenticate: Bearer resource_metadata="https://<address>/.well-known/oauth-protected-resource/api/mcp", scope="mcp:read mcp:write"`.
+- `/.well-known/oauth-protected-resource[/api/mcp]` (RFC 9728) and
+  `/.well-known/oauth-authorization-server` / `/.well-known/openid-configuration` (RFC 8414)
+  describe the resource and the authorization server, whose issuer is the sign-in address.
+
+Over plain HTTP nothing changes: the 401 has no `WWW-Authenticate` metadata address and the
+documents answer 404. A request that brought an API key keeps today's 401 body, including
+`revoked_act: idle` for an idled-out key, which `gban` and `gbfleet` read. When the box has no
+HTTPS address, Settings says that sign-in is off and why. With the box's own certificate, the
+machine that runs the client must trust the box CA once (above).
