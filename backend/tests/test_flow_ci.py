@@ -5,16 +5,22 @@ running and result, per job — from the CI read `ci_pull` already makes. Accept
 
 - a stored run with parallel jobs reports runner wait and running time per job, and counts
   overlapping jobs once in elapsed time;
-- a run with a missing start time is counted as not measured and is absent from the averages.
+- a run with a missing start time is counted as not measured and is absent from the averages;
+- a test counts forge requests over one cycle with 50 open items and finds no more than before
+  the change (part 3);
+- the stage bar holds only stages and adds up to the total; CI has its own panel, labelled as
+  overlapping with review, and is never part of the total (part 2).
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import delete, select
 
-from app.models import FlowCiJob
+from app.models import FlowCiJob, FlowStage
 from app.services import ci_pull, flow_ci
+from app.services import flow_stages as fs
 from tests.test_ci_pull import _Resp, _github, _item, _quiet_pull, _sha, _suite, db  # noqa: F401
 
 T0 = "2026-12-25T01:00:00Z"
@@ -160,3 +166,121 @@ def test_a_timing_that_cannot_be_stored_never_costs_the_verdict(db, monkeypatch)
     db.refresh(item)
     [(receipt, preds)] = _suite(item)
     assert preds[0]["passed"] is True
+
+
+# ---- part 3: no forge request is added per item ------------------------------------------
+
+_OPEN_ITEMS = 50
+
+
+def _open_items(db, tag: str) -> list:
+    """50 items in review, each on its own pull request with its own head."""
+    return [_item(db, head=_sha(f"{tag}-{n}"),
+                  github_url=f"https://github.com/asc-me/graphban/pull/{1000 + n}")
+            for n in range(_OPEN_ITEMS)]
+
+
+def _one_cycle(db, monkeypatch, tag: str) -> tuple[list, list]:
+    """One `ci_pull` cycle over 50 fresh open items on the Actions route; its forge calls."""
+    ci_pull.reset_state()
+    items = _open_items(db, tag)
+    calls = _actions(monkeypatch, [
+        _job(1, "backend", started=_at(1), completed=_at(5)),
+        _job(2, "frontend", started=_at(3), completed=_at(7)),
+    ])
+    ci_pull.run_once(db, now=0)
+    return items, calls
+
+
+def test_one_cycle_over_50_open_items_makes_no_more_forge_requests_than_before(db, monkeypatch):
+    """Storing CI timings reads the entries the verdict read already fetched: not one call more.
+
+    "Before the change" is the same cycle with the timing hook made a no-op. Sabotage: have
+    `flow_ci.store` fetch the run again (an `httpx.get` per item) and the counts part.
+    """
+    hook = ci_pull._store_timings
+    monkeypatch.setattr(ci_pull, "_store_timings", lambda *a, **k: None)
+    before_items, before = _one_cycle(db, monkeypatch, "before")
+    assert all(flow_ci.item_runs(db, i.id) == [] for i in before_items)
+    monkeypatch.setattr(ci_pull, "_store_timings", hook)
+
+    after_items, after = _one_cycle(db, monkeypatch, "after")
+    # Every item was read and its timings kept, so the hook really ran in this cycle.
+    assert all(len(flow_ci.item_runs(db, i.id)) == 1 for i in after_items)
+    assert before, "the baseline cycle made no forge request at all"
+    assert len(after) <= len(before)
+    # Same routes, too: no new kind of request rides along under the same count.
+    assert sorted(c["url"].split("?")[0].rsplit("/", 1)[-1] for c in after) == sorted(
+        c["url"].split("?")[0].rsplit("/", 1)[-1] for c in before)
+
+
+def test_storing_timings_never_calls_the_forge(db, monkeypatch):
+    item = _item(db, head=_sha("offline"))
+
+    def refuse(*a, **k):
+        raise AssertionError("flow_ci.store reached the forge")
+    monkeypatch.setattr(ci_pull.httpx, "get", refuse)
+    monkeypatch.setattr(ci_pull.httpx, "post", refuse)
+    assert flow_ci.store(db, item, _sha("offline"), [
+        _job(60, "test", started=_at(1), completed=_at(2))]) == 1
+
+
+# ---- part 2: the stage bar holds only stages; CI is its own panel -------------------------
+
+def _walk(db, item, start: datetime) -> datetime:
+    """A closed ready -> building -> waiting for review -> reviewing -> waiting to merge walk.
+
+    Returns its end. Review lasts 01:10 to 01:20, so a CI run inside it overlaps review.
+    """
+    db.execute(delete(FlowStage).where(FlowStage.item_id == item.id))
+    cuts = [(fs.READY, 0, 5), (fs.BUILDING, 5, 10), (fs.WAITING_FOR_REVIEW, 10, 12),
+            (fs.REVIEWING, 12, 20), (fs.WAITING_TO_MERGE, 20, 22)]
+    for stage, a, b in cuts:
+        db.add(FlowStage(project_id=item.project_id, item_id=item.id, stage=stage,
+                         started_at=start + timedelta(minutes=a),
+                         ended_at=start + timedelta(minutes=b), derived=False))
+    db.commit()
+    return start + timedelta(minutes=22)
+
+
+def test_the_stage_bar_holds_only_stages_and_adds_up_without_ci(db):
+    item = _item(db, head=_sha("bar"))
+    start = datetime(2026, 12, 25, 1, 0, tzinfo=timezone.utc)
+    _walk(db, item, start)
+    # A long CI run during review, with parallel jobs: 01:11 to 01:19, plus a job that ran
+    # past merge. None of it may reach the bar.
+    flow_ci.store(db, item, _sha("bar"), [
+        _job(70, "backend", queued=_at(10), started=_at(11), completed=_at(19)),
+        _job(71, "frontend", queued=_at(10), started=_at(12), completed=_at(30)),
+    ])
+
+    view = flow_ci.item_view(db, item)
+    bar = view["stage_bar"]
+    assert [s["stage"] for s in bar["stages"]] == [
+        fs.READY, fs.BUILDING, fs.WAITING_FOR_REVIEW, fs.REVIEWING, fs.WAITING_TO_MERGE]
+    assert set(s["stage"] for s in bar["stages"]) <= set(fs.STAGES)
+    total = bar["ready_to_merged_hours"]
+    assert total == pytest.approx(22 / 60)
+    assert sum(s["hours"] for s in bar["stages"]) == pytest.approx(total)
+    # The same total the stage record reports on its own: CI added nothing.
+    assert total == pytest.approx(fs.item_timeline(db, item)["ready_to_merged_hours"])
+
+    ci = view["ci"]
+    assert ci["overlaps"] == "review" and ci["in_total"] is False
+    assert "overlaps review" in ci["label"] and "never added to the total" in ci["label"]
+    [run] = ci["runs"]
+    assert run["measured"] is True and run["elapsed_seconds"] == 20 * 60
+    assert ci["measured"] is True and ci["reason"] is None
+
+    s = flow_ci.summary(db, item.project_id)
+    assert s["in_total"] is False and s["label"] == flow_ci.CI_PANEL_LABEL
+
+
+def test_an_item_with_no_ci_shows_the_panel_as_not_measured_not_zero(db):
+    item = _item(db, head=_sha("noci"))
+    _walk(db, item, datetime(2026, 12, 25, 1, 0, tzinfo=timezone.utc))
+    view = flow_ci.item_view(db, item)
+    assert view["stage_bar"]["ready_to_merged_hours"] == pytest.approx(22 / 60)
+    ci = view["ci"]
+    assert ci["runs"] == [] and ci["measured"] is False
+    assert ci["reason"] == flow_ci.NOT_MEASURED_NO_RUNS
