@@ -291,6 +291,27 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "request_review",
+        "description": (
+            "Ask for an independent review of a GitHub pull request in one call: files one item "
+            "in `review` carrying the PR address, its changed files and your acceptance points. "
+            "Returns the item."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pr": {"type": "string", "description": "https://github.com/<owner>/<repo>/pull/<n>"},
+                "acceptance": {"type": "array", "items": {"type": "string"}},
+                "title": {"type": "string"},
+                "agent_id": {"type": "string"},
+            },
+            "required": ["pr", "acceptance"],
+        },
+        "outputSchema": {"type": "object", "properties": {
+            "id": {"type": "string"}, "status": {"type": "string"},
+            "pr": {"type": ["object", "null"]}}},
+    },
+    {
         "name": "update_item",
         "description": "Patch an item's fields or status; returns the item.",
         "inputSchema": {
@@ -1795,7 +1816,7 @@ TOOLS: list[dict[str, Any]] = [
 
 # Project-scoped tools accept an optional `project_id` that overrides the key's project.
 _PROJECT_SCOPED = {
-    "create_item", "search_items", "add_memory", "search_memory", "get_lessons",
+    "create_item", "request_review", "search_items", "add_memory", "search_memory", "get_lessons",
     "get_backlog", "suggest_next", "generate_digest", "link_items", "unlink_items", "claim_next", "next_cluster",
     "describe_code", "get_code_map", "code_neighbors", "search_code", "graph_query",
     "link_code", "unlink_code", "record_scan", "scan_status", "scans_due", "create_prd",
@@ -4024,6 +4045,18 @@ def tool_list_projects(call: ToolCall) -> Any:
         for p in db.scalars(select(Project).order_by(Project.name)).all()
         if p.id in readable and (args.get("include_archived") or p.archived_at is None)
     ]}
+
+
+def tool_request_review(call: ToolCall) -> Any:
+    from app.services import outside_review
+
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    projects_svc.refuse_if_archived(db, pid, "request_review")
+    item = outside_review.request_review(
+        db, project_id=pid, pr=args["pr"], acceptance=args.get("acceptance") or [],
+        title=args.get("title"),
+        submitted_by=fleet_svc.caller_identity(args.get("agent_id"), key))
+    return _item_dict(item)
 
 
 def tool_create_item(call: ToolCall) -> Any:
@@ -6324,6 +6357,7 @@ TOOL_HANDLERS: dict[str, Callable[[ToolCall], Any]] = {
     "setup_project": tool_setup_project,
     "list_projects": tool_list_projects,
     "create_item": tool_create_item,
+    "request_review": tool_request_review,
     "update_item": tool_update_item,
     "search_items": tool_search_items,
     "add_memory": tool_add_memory,
