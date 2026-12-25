@@ -4775,6 +4775,11 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
         "linked_shards": [{"id": sh.id, "text": sh.text, "source": sh.source} for sh in shards],
         "linked_requests": [{"id": r.key, "title": r.title, "type": r.type} for r in reqs],
     })
+    from app.services import pieces as pieces_svc
+    pieces = pieces_svc.for_item(db, item)
+    if pieces is not None:
+        # GRPH-2840. Only on a block: its child items, each done, running or waiting.
+        out["pieces"] = pieces
     return out
 
 

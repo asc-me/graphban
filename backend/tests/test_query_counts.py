@@ -40,8 +40,9 @@ AGE = timedelta(days=10)
 def _t0() -> datetime:
     return dsvc._now() - AGE
 
-MEASURED_MAX = 8
-FINISHED_BY_MODEL_MAX = 3
+# One of each is the read of piece attempts, which have no delegation (GRPH-2840).
+MEASURED_MAX = 9
+FINISHED_BY_MODEL_MAX = 4
 #: 23 since GRPH-2427: `deadlocks` reads the review items' dependency pairs in one statement.
 FLEET_STATUS_MAX = 23
 FLEET_STATUS_REAL_MAX = 28

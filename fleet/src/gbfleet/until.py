@@ -958,6 +958,12 @@ def run(
                 # still running. Design chosen: wait here, keep reaping, and exit only after
                 # the last live child is reaped and its branch published (not a hand-off to
                 # a successor through the children file).
+                # GRPH-2993: said before the wait, which can last a whole build. Until this
+                # line the only sign was free seats beside ready work.
+                live_n = sum(1 for c in children if c.running)
+                observe.emit("spawning_stopped", reason=exc.reason, live=live_n, detail=(
+                    f"{exc}; no more children are started"
+                    + (f", waiting for {live_n} live child(ren) to finish" if live_n else "")))
                 waited = _drain_live(wave, children, persist, planner, supervisor,
                                      limits, poll, sleep, debug, chosen_base.ref,
                                      prd=prd, line=line, drain=view)
@@ -1959,6 +1965,18 @@ def _loop(
         except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
             observe.emit("withdraw_failed", item=seed, detail=str(exc))
 
+    def _cap_or_withdraw(seed: str, want: str) -> None:
+        """`_cap_children` for an item this pass already delegated (GRPH-2993).
+
+        At the cap no child starts, so the delegation is closed on the way out. Left open it
+        refuses the next run's delegation of the same item until it expires.
+        """
+        try:
+            _cap_children(wave, limits, item=seed)
+        except CapError:
+            _withdraw_spawn(seed, want or "cheap")
+            raise
+
     def failover(seat, seed, want, factory, chosen):
         """GRPH-1247, GRPH-1372. Spawn; on a vendor limit, take the next record or vendor.
 
@@ -2888,7 +2906,7 @@ def _loop(
                 if chosen[0]:
                     seat = replace(seat, declare=matrix_mod.declaration(
                         chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
-                _cap_children(wave, limits, item=seed)
+                _cap_or_withdraw(seed, want)
                 spawned_for.setdefault(seed, "")
                 if failover(seat, seed, want, factory, chosen) in ("failed", "unstaffed"):
                     continue
@@ -2959,7 +2977,7 @@ def _loop(
                 if chosen[0]:
                     seat = replace(seat, declare=matrix_mod.declaration(
                         chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
-                _cap_children(wave, limits, item=seed)
+                _cap_or_withdraw(seed, want)
                 spawned_for.setdefault(seed, "")
                 if failover(seat, seed, want, factory, chosen) in ("failed", "unstaffed"):
                     continue

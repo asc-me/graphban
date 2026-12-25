@@ -3130,7 +3130,14 @@ def _cap_children(wave, limits, item: str | None = None) -> None:
     spawning into nothing (GRPH-803) is still bounded. A respawn for an item an EXITED
     child already held is free — but never unbounded: the process count is still held to
     twice the cap, so an item that kills every child it gets cannot spin the wave forever.
+
+    A standing drain (`limits.standing`, GRPH-2993) has no total: its queue is as long as
+    its record, and a total emptied every seat until the last child exited. It is held to
+    `_cap_standing` instead.
     """
+    if limits.standing:
+        _cap_standing(wave, item)
+        return
     counted, seen, exited_for = _children_counted(wave)
     spawned = len(wave.spawned)
     if spawned >= RESPAWN_CEILING * limits.max_children:
@@ -3147,6 +3154,67 @@ def _cap_children(wave, limits, item: str | None = None) -> None:
             f"max_children {limits.max_children} reached: {counted} item(s) across "
             f"{spawned} process(es) spawned this wave",
         )
+
+
+#: A standing drain ends `cap` after this many exited children in a row delivered nothing,
+#: or after this many exited children for one item (GRPH-2993).
+STANDING_FRUITLESS_CHILDREN = 8
+
+
+def _cap_standing(wave, item: str | None = None) -> None:
+    """The runaway guard of a drain with no total (GRPH-803, GRPH-949, GRPH-2993).
+
+    In a row, not in total: a run that lives for days meets eight unlucky children among
+    hundreds, and ending on them would empty its seats again. The second limit is for an
+    item that takes every child it gets while other items deliver, which never makes a row.
+    """
+    streak = _fruitless_streak(wave)
+    if streak >= STANDING_FRUITLESS_CHILDREN:
+        raise CapError(
+            "cap",
+            f"standing drain: the last {streak} children that exited delivered nothing "
+            f"(limit {STANDING_FRUITLESS_CHILDREN}); {len(wave.spawned)} process(es) "
+            "spawned this wave",
+        )
+    if not item:
+        return
+    tries = sum(1 for c in wave.spawned if not c.running and item in _items_of(c))
+    if tries >= STANDING_FRUITLESS_CHILDREN:
+        raise CapError(
+            "cap",
+            f"standing drain: {tries} children have exited for {item} and it is ready again "
+            f"(limit {STANDING_FRUITLESS_CHILDREN})",
+        )
+
+
+def _items_of(child) -> set[str]:
+    """Every build item the roster read this child holding."""
+    return {str(i) for i in (*(getattr(child, "ever_held", None) or []),
+                             *(getattr(child, "held_items", None) or [])) if i}
+
+
+def _fruitless_streak(wave) -> int:
+    """Exited children, newest first, up to the first that delivered or still holds work.
+
+    A child delivered nothing when it never claimed anything, or when every item it held was
+    still its own at reap and was released. An item that moved on without it (to review, or
+    to another holder) counts as delivered here: this side cannot tell the two apart. A
+    child adopted from another run without a known claim is skipped; its history is not ours.
+    """
+    streak = 0
+    for child in reversed(wave.spawned):
+        items = _items_of(child)
+        claimed = bool(items or getattr(child, "ever_claimed", False))
+        if child.running:
+            if claimed:
+                break
+            continue
+        if not claimed and getattr(child, "attached", False):
+            continue
+        if claimed and not (items and items <= set(getattr(child, "gave_back", None) or [])):
+            break
+        streak += 1
+    return streak
 
 
 #: How many processes per `--max-children` a wave may spend on respawns (GRPH-949).

@@ -39,6 +39,7 @@ from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
 from . import block as block_mod
+from . import piece_report
 from . import pieces as pieces_mod
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
@@ -84,6 +85,10 @@ class Limits:
 
     max_workers: int = DEFAULT_MAX_WORKERS
     max_children: int = 8
+    #: GRPH-2993. A drain a standing watcher started: `max_children` is not a total, and
+    #: the run stops spawning only on children that deliver nothing (`_cap_children`).
+    #: `until` only; `up` has a fixed list of seats and no use for it.
+    standing: bool = False
     #: Bytes charged per child by the memory gate (GRPH-842). The one limit here that is
     #: about the MACHINE rather than the wave, and it belongs beside the others for the
     #: reason the docstring gives: unlike spend, memory is something this process can
@@ -686,6 +691,8 @@ def _remember_holdings(children: Sequence[Child], partition: Partition) -> None:
         # Current, not remembered: a reviewer that finished its row has claimed nothing now.
         child.review_items = list(partition.reviewing.get(child.agent_id) or [])
         items = [i for i in (partition.held.get(child.agent_id) or []) if i]
+        if items or child.review_items:
+            child.ever_claimed = True
         if items:
             child.held_items = list(items)
             # GRPH-1079: remembered, not replaced. The next reading drops an item the child
@@ -1145,7 +1152,12 @@ def up(
                 child_cap_open = limits.max_children - len(children) > 0
                 if still_running and child_cap_open:
                     return False
-                _park(wave, pending, _no_slot_reason(limits, children))
+                reason = _no_slot_reason(limits, children)
+                if not child_cap_open:
+                    # GRPH-2993: said when it happens, not after the last child exits.
+                    observe.emit("spawning_stopped", reason="cap", detail=reason,
+                                 live=sum(1 for c in children if c.running))
+                _park(wave, pending, reason)
                 return False
             batch = pending[:slots]
             del pending[:slots]
@@ -2977,6 +2989,7 @@ def watch_tick(
     has exited, nothing here posts, and the server clock requeues within one TTL.
     """
     keep_leases(wave, children, client)
+    piece_report.keep(wave, children, client)
     roster = _roster(client, wave.partition)
     note_requeued_offline(wave, roster)
     _remember_holdings(children, wave.partition)
@@ -3079,6 +3092,7 @@ def _release_held_items(wave: Wave, child: Child, client: Graphban | None,
             continue
         try:
             client.call("release_item", id=item_id, agent_id=agent_id)
+            child.gave_back = [*(getattr(child, "gave_back", None) or []), item_id]
         except ToolFailed as exc:
             # The read above can be unavailable (no `get_item_details` on this client) or
             # stale by a heartbeat. The server's own refusal says the same thing it would
@@ -3315,6 +3329,7 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
     for child in children:
         if child.running or child.reaped:
             continue
+        piece_report.final(wave, child, client)
         child.reaped = True
         # GRPH-2795. Its last calls moved its items after any list this pass read.
         item_cache.distrust(client)
@@ -7827,6 +7842,7 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             # Already salvaged on exit. Reaping again would find no worktree and report a
             # failure for work that is safely on its branch.
             continue
+        piece_report.final(wave, child, client)
         child.reaped = True
         item_cache.distrust(client)  # GRPH-2795: as in `_reap_exited`
         tree = Worktree(
