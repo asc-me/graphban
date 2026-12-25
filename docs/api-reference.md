@@ -1,6 +1,6 @@
 # API reference
 
-**This names every path the app serves** — 492 of the 492. The OpenAPI schema at **`/docs`**
+**This names every path the app serves** — 491 of the 491. The OpenAPI schema at **`/docs`**
 is the schema (bodies and status codes). This page is where a route's *authority* is
 explained, which a schema has no field for: why `code/health` accepts an agent key and
 `fleet/presence` does not, why a share token is the only accepted credential in hosted mode.
@@ -595,8 +595,7 @@ somebody's long-lived key, and revoking it would be a surprise that button never
 | PUT | `/api/platform/credentials/decider-roles/tier-scorer` | JWT | Point the project's `delegation.tier` role at a stored scorer (GRPH-2306). Body `{name}`. Reuses the scope's `tier_scorer` credential, creating one if there is none, and writes `head`, `calibrated_head`, `thresholds`, `abstain_band`, `gate_passed` and `cheap_model` from the scorer's stored `s0`. Other roles are left alone. 404 for an unknown scorer or project, 422 for a scorer whose gate did not pass or whose `s0` has no thresholds |
 | DELETE | `/api/platform/credentials/decider-roles/tier-scorer` | JWT | Clear the project's `delegation.tier` pointer and leave its other roles alone (GRPH-2306) |
 | GET | `/api/platform/providers` | JWT | The AI-provider catalog Settings renders: id, label, kind, whether it embeds, defaults |
-| POST | `/api/platform/github/connect` | JWT | Record the GitHub account and repo for this project |
-| POST | `/api/platform/github/disconnect` | JWT | Clear that connection |
+| GET | `/api/platform/installations` | JWT | The installations granted onto this project, each as the Settings installations view (GRPH-P136). A project whose only GitHub data is the old `github_connected` / `github_account` / `github_repo` strings lists none. Project read access |
 | POST | `/api/platform/github/create-issue` | JWT | Create a local tracker item for a GitHub issue. Does not push to GitHub |
 | POST | `/api/platform/gdrive/connect` | JWT | Record the Drive account and folder for this project |
 | POST | `/api/platform/gdrive/disconnect` | JWT | Clear that connection |
