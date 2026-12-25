@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import * as React from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
 import { useProjectCtx } from "@/features/ProjectContext";
@@ -16,7 +16,15 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { Markdown } from "@/lib/markdown";
-import { keys, useItems, useLinkContract, useSpecDesignSet, useSpecDocument, useSpecPreamble } from "@/lib/queries";
+import {
+  keys,
+  useItems,
+  useLinkContract,
+  useSpecDesignSet,
+  useSpecDocument,
+  useSpecLibrary,
+  useSpecPreamble,
+} from "@/lib/queries";
 
 import { DiagramTextSlot } from "./DiagramTextEditor";
 
@@ -595,6 +603,42 @@ export function DesignSetSummary({ ds }: { ds: SpecDesignSet }) {
 }
 
 /** The PRD's linked items, with done ones hideable. */
+/** The reference documents filed against one PRD (GRPH-2999), each linking to the read-only
+ *  reader. Read from the Specs list, whose reference rows name their PRD by key. A list that
+ *  could not load says so; it does not read as "none". */
+export function PrdReferenceDocuments({ projectId, prdId }: { projectId: string; prdId: string }) {
+  const lib = useSpecLibrary(projectId);
+  const rows = (lib.data?.documents_other ?? []).filter((d) => d.kind === "reference" && d.prd_id === prdId);
+  return (
+    <div data-testid="prd-reference-documents">
+      <div className="mb-2 font-mono text-[10px] uppercase tracking-wide text-faint">
+        Reference documents · {lib.data ? rows.length : "…"}
+      </div>
+      {lib.isError ? (
+        <p className="text-body text-st-blocked">Reference documents could not be loaded.</p>
+      ) : !lib.data ? (
+        <p className="text-body text-muted">Loading…</p>
+      ) : rows.length === 0 ? (
+        <p className="text-body text-muted">No reference documents are filed against this PRD.</p>
+      ) : (
+        <div className="space-y-1">
+          {rows.map((d) => (
+            <Link
+              key={d.id}
+              to={`/prds/documents/${encodeURIComponent(d.id)}`}
+              data-testid={`prd-reference-${d.id}`}
+              className="flex items-center gap-2 text-small hover:underline"
+            >
+              <span className="w-[72px] flex-none font-mono text-[10px] text-faint">v{d.version}</span>
+              <span className="min-w-0 flex-1 truncate text-accent">{d.title}</span>
+            </Link>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function LinkedItemsList({ projectId, linked }: { projectId: string; linked: string[] }) {
   const { data: items = [] } = useItems(projectId);
   const [hideDone, setHideDone] = React.useState(false);
