@@ -1,7 +1,7 @@
 """Specs REST (GRPH-P66).
 
 `GET /library` is the Specs list (GRPH-1318). The other routes are the Spec reader
-(GRPH-1319). Reads come from `services/specs.py`. Writes go to the services that own each
+(GRPH-1319), with `GET /documents/{doc_id}` its read of a reference document (GRPH-2998). Reads come from `services/specs.py`. Writes go to the services that own each
 record — `design_sets.put_preamble`, `design_sets.accept_set_constraints`,
 `design_sets.compile_prompts`.
 """
@@ -69,6 +69,16 @@ def get_preamble(project_id: str, db: Session = Depends(get_db),
     if out is None:
         raise HTTPException(404, "no preamble in this project")
     return out
+
+
+@router.get("/documents/{doc_id}")
+def get_reference_document(doc_id: str, project_id: str, db: Session = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """One reference document for the reader: `body_state`, the body when it hashes to its
+    row (null otherwise, never an empty string), the row's sections, and the versions of its
+    title. Read-only. 404 for an id that is not a reference document of this project."""
+    authz.require_readable(db, user.id, project_id)
+    return _call(specs_svc.reference_view, db, project_id, doc_id)
 
 
 class PreambleIn(BaseModel):
