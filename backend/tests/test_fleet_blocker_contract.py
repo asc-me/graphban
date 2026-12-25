@@ -17,6 +17,8 @@ read model from a row the server already holds, so it writes nothing and is skip
 from __future__ import annotations
 
 import ast
+import shutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -140,6 +142,17 @@ def test_every_blocker_writer_is_known():
     assert seen == KNOWN_WRITERS, (
         "gbfleet's blocker writers changed. Add the new one to KNOWN_WRITERS and give it a "
         f"check in this file. new={seen - KNOWN_WRITERS} gone={KNOWN_WRITERS - seen}")
+
+
+def test_a_new_module_writing_a_blocker_fails_the_contract(tmp_path, monkeypatch):
+    """Exercise the same inventory assertion CI selects, including discovery of a new file."""
+    for module in {name for name, _ in KNOWN_WRITERS}:
+        shutil.copyfile(FLEET / module, tmp_path / module)
+    monkeypatch.setattr(sys.modules[__name__], "FLEET", tmp_path)
+    test_every_blocker_writer_is_known()
+    (tmp_path / "new_writer.py").write_text("update_item(blocker='waiting')\n")
+    with pytest.raises(AssertionError, match="new_writer.py"):
+        test_every_blocker_writer_is_known()
 
 
 def test_merge_blocker_prefix_names_a_person():

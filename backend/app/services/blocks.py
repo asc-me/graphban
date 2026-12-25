@@ -72,9 +72,50 @@ def recorded_sections(description: str) -> list[str]:
     return [s for s in named if isinstance(s, str) and s] if isinstance(named, list) else []
 
 
+def _recorded(description: str) -> tuple[bool, list[dict]]:
+    """`(is a block, its pieces)`. The rule is `gbfleet.block.block_of`'s: fewer than two
+    pieces is a plain item, and a record that is there and cannot be read is a block whose
+    pieces are not known, never a plain item."""
+    text = (description or "").replace("\r\n", "\n")
+    if "```block" not in text or not _RECORD_OPEN.search(text):
+        return False, []
+    found = _RECORD.findall(text)
+    if len(found) != 1:
+        return True, []
+    try:
+        raw = json.loads(found[0])
+    except ValueError:
+        return True, []
+    listed = raw.get("pieces") if isinstance(raw, dict) else None
+    if not isinstance(listed, list) or not listed:
+        return True, []
+    pieces = []
+    for p in listed:
+        pid, job = (p.get("id"), p.get("job")) if isinstance(p, dict) else (None, None)
+        if not isinstance(pid, str) or not pid or not isinstance(job, str):
+            return True, []
+        touch = p.get("touchpoints")
+        pieces.append({"id": pid[:64], "job": " ".join(job.split()), "touchpoints": [
+            t for t in touch if isinstance(t, str) and t] if isinstance(touch, list) else []})
+    if len({p["id"] for p in pieces}) != len(pieces):
+        return True, []
+    return (True, pieces) if len(pieces) > 1 else (False, [])
+
+
+def is_block(description: str) -> bool:
+    """Whether an item's description carries a block record (GRPH-2840)."""
+    return _recorded(description)[0]
+
+
+def recorded_pieces(description: str) -> list[dict]:
+    """`{id, job, touchpoints}` per piece of the block record; [] when there is none to read."""
+    return _recorded(description)[1]
+
+
 #: The line of a bounce reason that names the pieces to rework. `gbfleet.block` reads the same
 #: line to reopen them. The two must agree.
-_BOUNCED = re.compile(r"^Pieces:[ \t]*(.+)$", re.MULTILINE | re.IGNORECASE)
+_BOUNCED = re.compile(r"^(?:needs_tier=[\w-]+:[ \t]*)?Pieces:[ \t]*(.+)$",
+                      re.MULTILINE | re.IGNORECASE)
 
 
 def piece_ids(description: str) -> list[str]:
@@ -95,6 +136,17 @@ def piece_ids(description: str) -> list[str]:
     return ids if len(ids) > 1 else []
 
 
+def _said(reason: str) -> list[str]:
+    return [t.rstrip(".") for line in _BOUNCED.findall((reason or "").replace("\r\n", "\n"))
+            for t in re.split(r"[,\s]+", line) if t.rstrip(".")]
+
+
+def bounced_pieces(description: str, reason: str) -> list[str]:
+    """The pieces of the block a stored bounce reason sends back; [] when it names none."""
+    said = _said(reason)
+    return [i for i in piece_ids(description) if i in said]
+
+
 def bounce_refusal(description: str, reason: str) -> str:
     """Why this bounce reason does not say which pieces of the block to rework, or ""
     (GRPH-2839). Always "" for a plain item."""
@@ -103,8 +155,7 @@ def bounce_refusal(description: str, reason: str) -> str:
         return ""
     how = (f"add a line `Pieces: {ids[0]}` to the reason, naming every piece to rework and "
            f"no other (this block's are {', '.join(ids)})")
-    said = [t.rstrip(".") for line in _BOUNCED.findall(reason.replace("\r\n", "\n"))
-            for t in re.split(r"[,\s]+", line) if t.rstrip(".")]
+    said = _said(reason)
     if not said:
         return f"this item is a block, and a bounce of a block names its pieces: {how}"
     unknown = [t for t in said if t not in ids]

@@ -35,7 +35,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Installation, InstallationCatalog, SyncLink, SyncProject, utcnow
-from app.services import projects
+from app.services import origin_app, projects
 from app.services.code_sync import NotLinked, _console_auth
 from app.services.project_sync_client import CONTRACT, RELEASE_BEFORE_REQUEST, TIMEOUT
 
@@ -296,6 +296,31 @@ class TokenResult:
     org_secret_gone: bool = False
 
 
+def _mint_origin_here(db: Session, inst: Installation, repo_name: str,
+                      transport: httpx.BaseTransport | None) -> TokenResult:
+    """This box holds the Origin App's key: it is the holder, so it mints, and the console is
+    not asked (it would answer `holder_elsewhere`). Same grant rule as the console's."""
+    if repo_name not in {g.repo_url for g in inst.grants}:
+        return TokenResult(status="refused", reason="repo_not_granted",
+                           detail=f"{repo_name} is not granted to installation {inst.id!r}")
+    try:
+        minted = origin_app.mint(db, installation_id=inst.id, transport=transport)
+    except origin_app.OriginAppError as e:
+        if e.code == origin_app.RATE_LIMITED:
+            # The same answer the console gives for a holder inside a forge backoff: callers
+            # make no Origin call for this installation before `reset_at`.
+            reset_at = (e.reset_at.isoformat(timespec="seconds").replace("+00:00", "Z")
+                        if e.reset_at else None)
+            return TokenResult(status="refused", reason="rate_limited", detail=e.detail,
+                               reset_at=reset_at, forge="origin", holder="box")
+        unknown = e.code in ("origin_unreachable", "origin_error")
+        return TokenResult(status="unknown" if unknown else "refused",
+                           reason=e.code, detail=e.detail, forge="origin", holder="box")
+    return TokenResult(status="ok", token=minted.token,
+                       expires_at=minted.expires_at.isoformat().replace("+00:00", "Z"),
+                       forge="origin", holder="box")
+
+
 def installation_token(db: Session, *, installation_id: str, repo: str,
                        transport: httpx.BaseTransport | None = None) -> TokenResult:
     """Ask the org to mint a short-lived token for `repo` (`host/owner/name`).
@@ -304,6 +329,9 @@ def installation_token(db: Session, *, installation_id: str, repo: str,
     list in code, never a stored flag — and when the org already answered that its secret is
     gone. `org_secret_missing` and `unknown_installation` are stored on the row and committed
     here; every other refusal is returned as the console named it and changes nothing.
+
+    An Origin installation whose App key this box holds is minted here (`origin_app.mint`):
+    an `oit_` token, never the key, and no console call (GRPH-2864).
     """
     inst = db.get(Installation, installation_id)
     if inst is None:
@@ -323,6 +351,8 @@ def installation_token(db: Session, *, installation_id: str, repo: str,
     if not repo_name:
         return TokenResult(status="refused", reason="invalid_repo",
                            detail="a token is for one repository, host/owner/name")
+    if inst.connector == "origin" and origin_app.holds_key(db, inst.id):
+        return _mint_origin_here(db, inst, repo_name, transport)
     resp, why = _send(db, "POST", f"{PATH}/{quote(inst.id, safe='')}/token",
                       json_body={"repo": repo_name}, transport=transport)
     if resp is None:

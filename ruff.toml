@@ -1,0 +1,7 @@
+# GRPH-2967. The one Python lint CI runs, in the `changes` job before any suite takes a
+# runner. Only the rules that find code which cannot run: syntax errors (E9), invalid
+# comparisons (F63), misplaced statements (F7) and undefined names (F82). The rest of F
+# reports ~1,700 more findings, mostly pytest fixtures, and is deliberately not on.
+# `backend/tests/test_ci_shape.py` holds this selection and the CI step's version pin.
+[lint]
+select = ["E9", "F63", "F7", "F82"]
