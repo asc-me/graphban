@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
-from app.models import Agent, AreaReservation, Enrolment, Item, Project
+from app.models import Agent, ApiKey, AreaReservation, Enrolment, Item, Project
 from app.services import harness as harness_svc
 from app.services import items as items_svc
 from app.services import keys as keys_svc

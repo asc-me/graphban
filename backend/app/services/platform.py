@@ -27,8 +27,8 @@ from app.services.credential_retry import DECIDE_FAIL_PREFIX as _DECIDE_FAIL_PRE
 from app.providers import probe
 from app.providers import registry as provider_registry
 from app.providers.base import ChatModel, Extractor
-from app.models import (Credential, DeciderAnswer, DeploymentConfig, PlatformConfig, Project,
-                        TierScorer)
+from app.models import (Credential, DeciderAnswer, DeploymentConfig, Organization, PlatformConfig,
+                        Project, TierScorer)
 from app.security import secrets
 
 
