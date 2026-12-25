@@ -2407,13 +2407,12 @@ def seat_review_refusal(db: Session, item: Item, api_key_id: str | None) -> str:
     once instead of paid for once per child. The rule is `independent_of_built_by` itself,
     run against a reviewer shaped like the one a drain would seat.
     """
-    if item.status != "review" or not api_key_id or not item.built_by:
+    if item.status != "review" or not api_key_id or not item_authors(item):
         return ""
     probe = Agent(id="(new seat)", api_key_id=api_key_id, enrolment_id="(new seat)",
                   capabilities={}, registered_at=datetime.now(timezone.utc))
-    if independent_of_built_by(db, probe, item.built_by):
-        return ""
-    return f"not independent of {item.built_by}"
+    author = dependent_author(db, probe, item)
+    return f"not independent of {author}" if author else ""
 
 
 def batch_key(db: Session, enrolment_id: str | None) -> str | None:
@@ -2500,6 +2499,45 @@ def independent_of_built_by(db: Session, reviewer: Agent, built_by: str | None) 
     return independent(reviewer, db.get(Agent, built_by) if built_by else None)
 
 
+def co_requesters(item: Item) -> list[str]:
+    """Everybody who asked for this item's review, beyond `built_by` (GRPH-3049).
+
+    `request_review` combines two requests for one pull request on one item, and `built_by`
+    holds one name — the first requester's. Without this list the second requester added its
+    points and then signed them off: every gate compared the reviewer against `built_by`
+    alone. Each requester is recorded on `item.pr["requested_by"]` and is treated as an
+    author by every gate that reads `built_by` for independence.
+    """
+    pr = item.pr if isinstance(item.pr, dict) else {}
+    listed = pr.get("requested_by")
+    if not isinstance(listed, list):
+        return []
+    return [r for r in dict.fromkeys(str(x) for x in listed if x) if r != item.built_by]
+
+
+def item_authors(item: Item) -> list[str]:
+    """`built_by` and every co-requester: each identity a reviewer must be independent of."""
+    return ([item.built_by] if item.built_by else []) + co_requesters(item)
+
+
+def is_author(item: Item, agent_id: str | None) -> bool:
+    """Is `agent_id` the builder, or one of the requesters of an outside review?"""
+    return bool(agent_id) and agent_id in item_authors(item)
+
+
+def dependent_author(db: Session, reviewer: Agent, item: Item) -> str | None:
+    """The first author of `item` this reviewer is NOT independent of; None when it is
+    independent of all of them. `independent_of_built_by`, asked once per author."""
+    for author in item_authors(item):
+        if author == reviewer.id or not independent_of_built_by(db, reviewer, author):
+            return author
+    return None
+
+
+def independent_of_authors(db: Session, reviewer: Agent, item: Item) -> bool:
+    return dependent_author(db, reviewer, item) is None
+
+
 def delegated_by(db: Session, item: Item, agent_id: str) -> bool:
     """Did `agent_id` delegate the item to its current builder? Read from the delegation
     record (PRD-36 D19): the delegation linked to `item.built_by`, if any."""
@@ -2533,23 +2571,32 @@ def _independent_of_author(db: Session, item: Item, agent_id: str, *,
     is absent the credential half cannot be evaluated and this falls back to the old answer.
     Every path a client can reach passes it.
     """
-    if item.built_by == agent_id:
-        return False
+    return _dependent_author(db, item, agent_id, api_key=api_key) is None
+
+
+def _dependent_author(db: Session, item: Item, agent_id: str, *, api_key=None) -> str | None:
+    """The author this caller is not independent of, or None: `_independent_of_author`'s
+    rule, asked of `built_by` and of every co-requester (GRPH-3049), naming which."""
+    if is_author(item, agent_id):
+        return agent_id
     me = db.get(Agent, agent_id)
-    if me is None:
-        key_id = getattr(api_key, "id", None)
-        if not key_id:
-            return True
+    if me is not None:
+        return dependent_author(db, me, item)
+    key_id = getattr(api_key, "id", None)
+    if not key_id:
+        return None
+    for name in item_authors(item):
         # A `key:` author (GRPH-848): the bare caller usually IS that string and was caught
         # above, but a renamed key stamps a different name for the same credential, so the
         # id is compared too.
-        if is_credential(item.built_by):
-            return key_id not in credential_key_ids(db, item.built_by)
-        author = db.get(Agent, item.built_by) if item.built_by else None
+        if is_credential(name):
+            if key_id in credential_key_ids(db, name):
+                return name
+            continue
+        author = db.get(Agent, name)
         if author is not None and author.api_key_id == key_id:
-            return False
-        return True
-    return independent_of_built_by(db, me, item.built_by)
+            return name
+    return None
 
 
 def could_review(db: Session, *, item: Item, exclude_agent_id: str,
@@ -2577,7 +2624,7 @@ def could_review(db: Session, *, item: Item, exclude_agent_id: str,
             continue
         if cand.active_role not in ("worker", ALL_IN_ONE):
             continue
-        if independent_of_built_by(db, cand, item.built_by):
+        if independent_of_authors(db, cand, item):
             return cand.id
     return None
 
@@ -2619,7 +2666,7 @@ def review_block_reason(db: Session, *, agent_id: str, project_id: str | None = 
     taken = []
     unmet: list[tuple[str, frozenset[str]]] = []
     for it in db.scalars(stmt).all():
-        if it.built_by == agent_id:
+        if is_author(it, agent_id):
             continue
         holder = review_claim_holder(it)
         if holder is not None and holder != agent_id:
@@ -2630,7 +2677,7 @@ def review_block_reason(db: Session, *, agent_id: str, project_id: str | None = 
         # Agent and answered "independent" — the caller was refused the item above and then
         # told "no item awaiting a second pair of eyes", which sends an operator to wait
         # where the true answer sends them to mint a seat.
-        if me is not None and not independent_of_built_by(db, me, it.built_by):
+        if me is not None and not independent_of_authors(db, me, it):
             return NOT_INDEPENDENT
         # THE SAME RULE, again (GRPH-1055). A clause this agent cannot check is not "nothing
         # waiting". Five reviewers in a row were handed SA-667, could not run `gh`, and left
@@ -2809,8 +2856,8 @@ def _can_resume(db: Session, item: Item, agent: Agent | None) -> bool:
         if (not key or key.revoked or "write" not in (key.scopes or [])
                 or key.expires_at and _aware(key.expires_at) <= datetime.now(timezone.utc)):
             return False
-    return (item.built_by != agent.id and not delegated_by(db, item, agent.id)
-            and independent_of_built_by(db, agent, item.built_by)
+    return (not is_author(item, agent.id) and not delegated_by(db, item, agent.id)
+            and independent_of_authors(db, agent, item)
             and not missing_clause_capabilities(agent.capabilities, item.description or ""))
 
 
@@ -3006,6 +3053,9 @@ def review_withholding(db: Session, it: Item, *, agent_id: str, me: Agent | None
     # because an agent's id does not change when its role does.
     if it.built_by == agent_id:
         return WITHHELD_OWN_WORK, "you built it"
+    if is_author(it, agent_id):
+        # GRPH-3049: a second requester of an outside review is as much its author as the first.
+        return WITHHELD_OWN_WORK, "you asked for this review"
     # PRD-36 D19: never hand a delegator its own delegation to review.
     if delegated_by(db, it, agent_id):
         return WITHHELD_YOUR_DELEGATION, f"you delegated it to its builder {it.built_by}"
@@ -3027,9 +3077,10 @@ def review_withholding(db: Session, it: Item, *, agent_id: str, me: Agent | None
     # And separate enough for the review to mean anything (GRPH-361) — including from a
     # credential that sent the item without claiming it (GRPH-848). Same rule `sign_off`
     # applies, so a reviewer is never leased an item it will then be refused.
-    if me is not None and not independent_of_built_by(db, me, it.built_by):
+    if me is not None and (dep := dependent_author(db, me, it)):
+        whose = "its builder" if dep == it.built_by else "a requester of its review,"
         return WITHHELD_NOT_INDEPENDENT, (
-            f"you are not independent of its builder {it.built_by or '(unrecorded)'}: "
+            f"you are not independent of {whose} {dep}: "
             "same credential and session, or one call tree")
     # GRPH-754: and its branch is actually READABLE. An item goes to `review` when the child
     # says so, but the branch is published when its supervisor reaps it a few seconds later —
@@ -5025,7 +5076,16 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     # Asked ONCE and reused by both gates below. Two calls would be two chances to answer
     # differently, and this is exactly the kind of gate where a later refactor makes one of
     # them read the weaker condition.
+    # Asked of `built_by` AND of every co-requester of an outside review (GRPH-3049): two
+    # agents may ask for one pull request's review, and each of them is its author here.
     indep = _independent_of_author(db, item, agent_id, api_key=api_key)
+    own = is_author(item, agent_id)
+    # For the refusals' wording only — no second question is asked. One author on an ordinary
+    # item, so those read as before.
+    authors = item_authors(item)
+    whom = (authors[0] if len(authors) == 1 else "one of " + ", ".join(authors)) \
+        if authors else str(item.built_by)
+    did = "built" if len(authors) < 2 else "built or asked for the review of"
     if delegated_by(db, item, agent_id):
         # PRD-36 D19: the delegator chose the item, wrote the brief and picked the tier. That
         # is co-authorship of the plan, and review exists to be a second opinion. Refused on
@@ -5033,11 +5093,12 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
         raise SelfReview(
             f"{agent_id} delegated {item.key} to {item.built_by} and cannot sign it off; "
             "another agent has to review a delegated item")
-    danger = (item.built_by == agent_id or not indep) and \
+    danger = (own or not indep) and \
         self_review_allowed(db, item=item, agent_id=agent_id)
-    if item.built_by and item.built_by == agent_id and not danger:
+    if own and not danger:
+        mine = "built" if item.built_by == agent_id else "asked for the review of"
         raise SelfReview(
-            f"{agent_id} built {item.key} and cannot sign it off; "
+            f"{agent_id} {mine} {item.key} and cannot sign it off; "
             "another agent has to take it"
             + ("" if could_review(db, item=item, exclude_agent_id=agent_id)
                else " — no other agent here can review it either, so this item needs a second "
@@ -5053,13 +5114,13 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
             # no instance to distinguish and no seat to redeem — the caller has to say who it
             # is, or somebody on another credential has to take it.
             raise SelfReview(
-                f"this call is not identified as an agent, and {item.built_by} — which built "
+                f"this call is not identified as an agent, and {whom} — which {did} "
                 f"{item.key} — runs on this same credential, so signing it off here would be "
                 "self-review by an anonymous caller. Pass agent_id (the value register_agent "
                 "returned), or let an agent on a different credential review it"
             )
         raise SelfReview(
-            f"{agent_id} is not independent of {item.built_by} — same call tree, or one "
+            f"{agent_id} is not independent of {whom} — same call tree, or one "
             f"credential and one session — so signing off {item.key} would be self-review "
             "with extra steps. Redeem your own enrolment seat at register_agent, or declare "
             "a distinct capabilities.instance, or use a per-role credential"

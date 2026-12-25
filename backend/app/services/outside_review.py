@@ -150,6 +150,27 @@ def _points(item: Item) -> list[str]:
     return parse_acceptance(item.description or "")[0]
 
 
+def _requesters(item: Item, caller: str | None) -> list[str]:
+    """Everybody who asked for this item's review, this caller included, oldest first.
+    Never shortened: a requester stays one however the item moves afterwards."""
+    stored = (item.pr or {}).get("requested_by")
+    names = [str(r) for r in stored if r] if isinstance(stored, list) else []
+    if not names and item.built_by:
+        names = [item.built_by]  # an item filed before the list existed (GRPH-3048)
+    return list(dict.fromkeys(names + ([caller] if caller else [])))
+
+
+def _record_pr_url(item: Item, url: str) -> None:
+    """The pull request as a `url` receipt: what makes the item something a reviewer can be
+    handed. `claim_review` withholds an item with no branch and no PR url in its evidence
+    (`items.reviewable_handoff`, GRPH-946) as `nothing_to_read`, and `github_url` is not read
+    there — so without this receipt the request sat in `review` and no reviewer could take it."""
+    if items_svc.reviewable_handoff(item):
+        return
+    item.evidence = items_svc.append_evidence(item.evidence, [{
+        "kind": "url", "url": url, "detail": "the pull request handed in for outside review"}])
+
+
 def _body(pr: str, points: list[str], files: list[str], summary: str) -> str:
     return (f"Outside review of {pr}\n\n"
             + (f"{summary}\n\n" if summary else "")
@@ -231,7 +252,11 @@ def request_review(
         item.description = _body(url, merged, all_files, summary)
         item.touchpoints = all_files
         item.pr = {**prev, "url": url, "files": all_files, "acceptance": merged,
-                   "summary": summary}
+                   "summary": summary,
+                   "requested_by": _requesters(item, submitted_by)}
+        if submitted_by and not item.built_by:
+            item.built_by = submitted_by
+        _record_pr_url(item, url)
         if reopened:
             _reopen(db, item, added, submitted_by)
         db.commit()
@@ -247,11 +272,15 @@ def request_review(
         reporter={"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
     )
     item.github_url = url
-    item.pr = {"url": url, "files": files, "acceptance": deduped, "summary": summary}
+    item.pr = {"url": url, "files": files, "acceptance": deduped, "summary": summary,
+               "requested_by": [submitted_by] if submitted_by else []}
     # The caller is the builder of what it hands in: it cannot review or sign off its own
-    # request (GRPH-3049). `sign_off` and `claim_review` both key on `built_by`.
+    # request (GRPH-3049). `sign_off` and `claim_review` key on `built_by` and, for every
+    # later requester of the same pull request, on `pr["requested_by"]`
+    # (`fleet.item_authors`).
     if submitted_by:
         item.built_by = submitted_by
+    _record_pr_url(item, url)
     db.commit()
     return item, {"created": True, "added": deduped, "reopened": False,
                   "reviewer": reviewer_status(db, item, submitted_by)}

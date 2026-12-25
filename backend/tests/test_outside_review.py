@@ -145,3 +145,108 @@ def test_the_reply_says_whether_a_reviewer_is_running(client, auth, alpha):
 def test_bad_address_refused():
     with pytest.raises(Exception):
         outside_review.parse_pr("https://example.com/x")
+
+
+# ---- every requester is an author, not only the first (GRPH-3049 bounce) ----------------------
+
+def _key(client, auth, name):
+    return client.post("/api/api-keys", json={"name": name, "project_id": "alpha"},
+                       headers=auth).json()["plaintext"]
+
+
+def _requested_by(item_id):
+    from app.db import SessionLocal
+    from app.models import Item
+
+    s = SessionLocal()
+    try:
+        item = s.get(Item, item_id)
+        return item.built_by, list((item.pr or {}).get("requested_by") or [])
+    finally:
+        s.close()
+
+
+EVIDENCE = [{"kind": "test", "detail": "x — test_x passed"},
+            {"kind": "test", "detail": "y — test_y passed"}]
+
+
+def test_a_second_requesting_credential_cannot_sign_off(client, auth, alpha):
+    """Credential A asks for the review, credential B adds a point to the same pull request.
+    `built_by` names A alone; B is as much the author of the request. Sabotage: drop
+    `requested_by` from `fleet.item_authors` and B signs its own request off."""
+    out = _mcp(client, alpha, "request_review", {"pr": PR, "acceptance": ["x"]})
+    b = _key(client, auth, "b")
+    second = _mcp(client, b, "request_review", {"pr": PR, "acceptance": ["y"]})
+    assert second["id"] == out["id"] and second["added"] == ["y"]
+    assert _requested_by(out["id"]) == ("key:k", ["key:k", "key:b"])
+
+    # B as a bare credential, then B registered as a worker on that same credential.
+    text = _refusal(client, b, "sign_off", {"id": out["id"], "evidence": EVIDENCE})
+    assert "asked for the review of" in text and "cannot sign it off" in text
+    worker = _mcp(client, b, "register_agent", {"role_hint": "worker"})["agent_id"]
+    claim = _mcp(client, b, "claim_review", {"agent_id": worker, "wait_seconds": 0})
+    assert claim["claimed"] is False
+    assert [w["rule"] for w in claim["withheld"] if w["item"] == out["id"]] == ["not_independent"]
+    text = _refusal(client, b, "sign_off",
+                    {"id": out["id"], "agent_id": worker, "evidence": EVIDENCE})
+    assert "not independent of one of key:k, key:b" in text
+    # The first requester is still refused, on either identity.
+    text = _refusal(client, alpha, "sign_off", {"id": out["id"], "evidence": EVIDENCE})
+    assert "cannot sign it off" in text
+
+    # A credential that asked for nothing is not caught by any of this.
+    c = _key(client, auth, "c")
+    reviewer = _mcp(client, c, "register_agent", {"role_hint": "worker"})["agent_id"]
+    claim = _mcp(client, c, "claim_review", {"agent_id": reviewer, "wait_seconds": 0})
+    assert claim["claimed"] is True and claim["item"]["id"] == out["id"], (claim["reason"], claim["withheld"])
+
+
+def test_a_requesting_agent_is_withheld_its_own_request_by_id(client, auth, alpha):
+    """A registered agent that adds a point is refused the item as its own work."""
+    out = _mcp(client, alpha, "request_review", {"pr": PR, "acceptance": ["x"]})
+    b = _key(client, auth, "b")
+    agent = _mcp(client, b, "register_agent", {"role_hint": "worker"})["agent_id"]
+    _mcp(client, b, "request_review", {"pr": PR, "acceptance": ["y"], "agent_id": agent})
+    assert _requested_by(out["id"]) == ("key:k", ["key:k", agent])
+    claim = _mcp(client, b, "claim_review", {"agent_id": agent, "wait_seconds": 0})
+    assert claim["claimed"] is False
+    assert [(w["rule"], w["reason"]) for w in claim["withheld"] if w["item"] == out["id"]] == [
+        ("own_work", "you asked for this review")]
+    text = _refusal(client, b, "sign_off",
+                    {"id": out["id"], "agent_id": agent, "evidence": EVIDENCE})
+    assert f"{agent} asked for the review of" in text
+
+
+def test_a_running_requester_is_not_counted_as_a_reviewer(client, auth, alpha):
+    """The only agent running is one that asked for this review: nobody will pick it up."""
+    _mcp(client, alpha, "request_review", {"pr": PR, "acceptance": ["x"]})
+    b = _key(client, auth, "b")
+    _mcp(client, b, "register_agent", {"role_hint": "worker"})
+    second = _mcp(client, b, "request_review", {"pr": PR, "acceptance": ["y"]})
+    assert second["reviewer"]["running"] is False
+
+
+def test_a_repeat_request_with_no_new_point_still_records_the_requester(client, auth, alpha):
+    out = _mcp(client, alpha, "request_review", {"pr": PR, "acceptance": ["x"]})
+    b = _key(client, auth, "b")
+    again = _mcp(client, b, "request_review", {"pr": PR, "acceptance": ["x"]})
+    assert again["added"] == []
+    assert _requested_by(out["id"])[1] == ["key:k", "key:b"]
+    text = _refusal(client, b, "sign_off", {"id": out["id"], "evidence": EVIDENCE[:1]})
+    assert "asked for the review of" in text
+
+
+def test_an_independent_reviewer_is_handed_the_request(client, auth, alpha):
+    """The pull request is recorded as a `url` receipt, which is what `claim_review` reads to
+    decide there is something to review. Sabotage: make `_record_pr_url` a no-op and the item
+    is withheld from everyone as `nothing_to_read`."""
+    out = _mcp(client, alpha, "request_review", {"pr": PR, "acceptance": ["x"]})
+    d = client.get(f"/api/items/{out['id']}", headers=auth).json()
+    assert [e["url"] for e in d["evidence"] if e.get("kind") == "url"] == [PR]
+    _mcp(client, alpha, "request_review", {"pr": PR, "acceptance": ["y"]})
+    d = client.get(f"/api/items/{out['id']}", headers=auth).json()
+    assert [e["url"] for e in d["evidence"] if e.get("kind") == "url"] == [PR]  # recorded once
+    c = _key(client, auth, "c")
+    reviewer = _mcp(client, c, "register_agent", {"role_hint": "worker"})["agent_id"]
+    claim = _mcp(client, c, "claim_review", {"agent_id": reviewer, "wait_seconds": 0})
+    assert claim["claimed"] is True and claim["item"]["id"] == out["id"], claim["withheld"]
