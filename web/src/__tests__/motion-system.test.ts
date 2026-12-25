@@ -28,6 +28,18 @@ describe("motion system (GRPH-909)", () => {
     expect(cssSrc).toMatch(/--duration-overlay:\s*240ms/);
   });
 
+  // PRD-144: travel is the one long duration — a ticket changing stage, and a hand-off.
+  it("reads --duration-travel as 1100ms from @theme", () => {
+    const theme = /@theme\s*\{([\s\S]*?)\n\}/.exec(cssSrc)?.[1] ?? "";
+    expect(theme.match(/--duration-travel:\s*([^;]+);/)?.[1]?.trim()).toBe("1100ms");
+  });
+
+  it("under reduced motion travel becomes a cut (0ms)", () => {
+    const start = cssSrc.indexOf("@media (prefers-reduced-motion: reduce)");
+    const body = cssSrc.slice(start, cssSrc.indexOf("\n}\n", start));
+    expect(body).toMatch(/:root\s*\{\s*--duration-travel:\s*0ms;?\s*\}/);
+  });
+
   it("removes alPop and enters from ≥ scale(0.95)", () => {
     expect(cssSrc).not.toMatch(/@keyframes alPop/);
     expect(cssSrc).toMatch(/@keyframes alEnter/);

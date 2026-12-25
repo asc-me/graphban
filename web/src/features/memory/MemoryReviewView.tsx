@@ -542,6 +542,8 @@ export function MemoryReviewView() {
                 {filtering ? "Nothing matches. Clear a filter or search everywhere." : CLEAR}
               </div>
             ) : (
+              <>
+              <style>{ROW_ENTER_CSS}</style>
               <div role="listbox" aria-label={searching ? "Search results" : def.label} aria-multiselectable="true">
                 {shown.map((r) => (
                   <RowView
@@ -556,6 +558,7 @@ export function MemoryReviewView() {
                   />
                 ))}
               </div>
+              </>
             )}
 
             <div className="flex flex-wrap items-center gap-2.5 px-3 py-2.5 text-small text-faint">
@@ -615,6 +618,20 @@ export function MemoryReviewView() {
   );
 }
 
+
+// Rows enter once: a 4px rise and fade on mount. Keyed rows keep their element across
+// re-renders, so the animation never replays. Under prefers-reduced-motion rows render still.
+const ROW_ENTER_CSS =
+  "@keyframes memRowEnter{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}"
+  + "@media (prefers-reduced-motion: reduce){[data-row-enter]{animation:none!important}}";
+
+function rowEnterStyle(): React.CSSProperties | undefined {
+  const reduce = typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return reduce ? undefined : { animation: "memRowEnter 200ms ease-out both" };
+}
+
 function RowView({
   row: r, now, active, checked, showQueue, onOpen, onToggle,
 }: {
@@ -646,6 +663,8 @@ function RowView({
       role="option"
       aria-selected={active}
       data-row-id={r.id}
+      data-row-enter=""
+      style={rowEnterStyle()}
       onClick={onOpen}
       className={cn(
         "grid cursor-pointer grid-cols-[28px_minmax(0,1fr)_84px_52px_48px] items-start gap-2.5 border-b border-line-2/70 px-3 py-2.5 hover:bg-surface-3/60",

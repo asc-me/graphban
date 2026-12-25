@@ -413,6 +413,82 @@ def test_self_hosted_suites_keep_uv_cache_out_of_the_runner_temp_dir():
     )
 
 
+def _runs_pytest(run: str) -> bool:
+    """Whether a `run` script invokes pytest, not merely names it in a comment."""
+    return any(re.search(r"(-m\s+|^\s*|[/\s])pytest(\s|$)", line.split("#", 1)[0])
+               for line in run.splitlines())
+
+
+def _temp_dir_problem(job: dict, step_index: int, root: Path) -> str | None:
+    """Why the step at `step_index` would not run with its own temp directory, or None.
+
+    Runs every earlier step that writes TMPDIR to `$GITHUB_ENV`, the way the runner does,
+    and reads back what the pytest step would inherit. Run, not matched as text, so a step
+    that names the directory and never makes it is caught: `tempfile` skips a TMPDIR that
+    does not exist and goes back to /tmp without a word.
+    """
+    runner_temp, github_env = root / "_temp", root / "github_env"
+    runner_temp.mkdir(parents=True)
+    github_env.touch()
+    steps = job["steps"]
+    for step in steps[:step_index]:
+        run = step.get("run") or ""
+        if "TMPDIR" not in run or "GITHUB_ENV" not in run:
+            continue
+        if "if" in step or step.get("continue-on-error"):
+            return "the step that sets TMPDIR can be skipped or fail without failing the job"
+        subprocess.run(
+            ["bash", "-e", "-c", run], check=True, cwd=root, timeout=30,
+            env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(runner_temp),
+                 "GITHUB_ENV": str(github_env)})
+    # A step's own TMPDIR wins over GITHUB_ENV, and one set in its script wins over both.
+    step = steps[step_index]
+    if "TMPDIR" in (step.get("env") or {}) or "TMPDIR" in step["run"]:
+        return "the pytest step sets TMPDIR itself, over the job's"
+    if "--basetemp" in step["run"]:
+        return "the pytest step passes --basetemp, which TMPDIR does not move"
+    values = [line.split("=", 1)[1] for line in github_env.read_text().splitlines()
+              if line.startswith("TMPDIR=")]
+    if not values:
+        return "no earlier step sets TMPDIR"
+    tmpdir = Path(values[-1])
+    if runner_temp not in tmpdir.parents:
+        return f"TMPDIR={tmpdir} is not a directory under RUNNER_TEMP"
+    if not tmpdir.is_dir():
+        return f"TMPDIR={tmpdir} is never created, so tempfile falls back to /tmp"
+    return None
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the steps are bash scripts")
+def test_every_pytest_step_has_a_temp_dir_no_other_job_shares(tmp_path):
+    """GRPH-2956: parallel jobs on one self-hosted host must not share pytest's basetemp.
+
+    Every runner on a host is the same user, so without a TMPDIR each job's pytest wrote to
+    `/tmp/pytest-of-<user>/pytest-N` on one RAM-backed /tmp. Four runs on 2026-12-24 went red
+    on it, with ENOSPC or `could not create numbered dir`, none of them a defect in the
+    change under test. Every job is read, so a new one that runs pytest is held too.
+
+    Sabotage: delete the temp-directory step from any job, drop its `mkdir`, point it at
+    `/tmp`, or move it below the pytest step.
+    """
+    checked, offenders = [], []
+    for name, job in _workflow()["jobs"].items():
+        for i, step in enumerate(job.get("steps", [])):
+            if not _runs_pytest(step.get("run") or ""):
+                continue
+            checked.append(name)
+            problem = _temp_dir_problem(job, i, tmp_path / f"{name}-{i}")
+            if problem:
+                offenders.append((name, problem))
+    assert BACKEND_SUITES | {"fleet", "cli-tests"} | set(WINDOWS_JOBS) <= set(checked), (
+        f"only {checked} were read as running pytest — this guard would miss the rest"
+    )
+    assert not offenders, (
+        f"pytest job(s) {offenders}. Without its own TMPDIR under RUNNER_TEMP a job writes "
+        f"to the host's /tmp, which every runner there shares (GRPH-2956)."
+    )
+
+
 def test_the_wheel_job_keeps_its_bounds_on_the_work():
     """GRPH-2823: a 10-minute job bound cancelled the wheel job after its work passed.
 
@@ -483,6 +559,90 @@ def test_the_postgres_shards_let_idle_workers_take_a_held_workers_queue():
     step = next(s for s in job["steps"] if s.get("name") == "pytest (this shard)")
     assert step.get("timeout-minutes") == 15, step
     assert not [a for a in args if a.startswith(("--reruns", "--maxschedchunk"))], runs[0]
+
+
+RUNNER_DOC = REPO / "docs" / "ci-runners.md"
+
+
+def _runner_budget() -> dict[str, float]:
+    """The `Memory budget per runner (ms-s1-ubt)` table in docs/ci-runners.md, by row."""
+    text = RUNNER_DOC.read_text(encoding="utf-8")
+    head = "### Memory budget per runner (ms-s1-ubt)"
+    assert head in text, f"{RUNNER_DOC} lost its `{head}` section (GRPH-2961)"
+    section = text.split(head, 1)[1].split("\n### ", 1)[0]
+    rows = {}
+    for key, value in re.findall(r"^\| ([a-zA-Z][^|]*?) \| ([0-9.]+)(?: GiB)? \|$", section, re.M):
+        rows[key] = float(value)
+    return rows
+
+
+def _drop_in(section: str) -> dict[str, str]:
+    block = section.split("[Service]", 1)[1].split("UNIT", 1)[0]
+    return dict(
+        line.split("=", 1) for line in block.splitlines() if "=" in line and not line.startswith("#")
+    )
+
+
+def test_the_runner_memory_budget_fits_the_host_and_ci_runs_the_workers_it_was_sized_for():
+    """GRPH-2961: twelve runners on ms-s1-ubt took the host out of memory.
+
+    Five global OOM kills in a day: the kernel killed pytest inside runner cgroups, one
+    runner's service stopped on `Result: oom-kill` and stayed offline, and a neighbour lost
+    contact with GitHub mid-job, leaving a red job with no log. docs/ci-runners.md now states
+    a budget per runner and the systemd drop-in that enforces it. This ties the numbers: the
+    budget times the runner count plus the reserve fits the host, the drop-in's ceiling is
+    the stated one (in whole GiB) and keeps the runner up after a kill, and every backend
+    test job runs no more pytest workers than the budget was sized for.
+
+    Sabotage: raise `PYTEST_XDIST_AUTO_NUM_WORKERS` on backend-sqlite, change `-n auto` to
+    `-n 16`, set the doc's runner count to 16, or drop `OOMPolicy=continue` from the drop-in.
+    """
+    budget = _runner_budget()
+    need = {
+        "host memory", "graphban-ci runners", "memory budget per runner", "runner unit MemoryMax",
+        "service container allowance", "pytest workers per job", "reserved for the rest of the host",
+    }
+    assert need <= budget.keys(), f"budget table is missing {sorted(need - budget.keys())}"
+
+    per_runner = budget["memory budget per runner"]
+    assert budget["runner unit MemoryMax"] + budget["service container allowance"] <= per_runner
+    total = budget["graphban-ci runners"] * per_runner + budget["reserved for the rest of the host"]
+    assert total <= budget["host memory"], (
+        f"{budget['graphban-ci runners']:g} runners x {per_runner:g} GiB + "
+        f"{budget['reserved for the rest of the host']:g} GiB reserve = {total:g} GiB, more than "
+        f"the host's {budget['host memory']:g} GiB: the budget does not fit (GRPH-2961)."
+    )
+
+    text = RUNNER_DOC.read_text(encoding="utf-8")
+    unit = _drop_in(text.split("### Runner setup on ms-s1-ubt", 1)[1])
+    assert unit.get("MemoryMax") == f"{budget['runner unit MemoryMax']:g}G", unit
+    assert unit.get("OOMPolicy") == "continue", (
+        "without OOMPolicy=continue systemd stops the runner when the kernel kills one of "
+        f"its processes, which is how ms-s1-ubt-ci-6 went offline: {unit}"
+    )
+    assert unit.get("Restart") == "always", unit
+    workers = int(budget["pytest workers per job"])
+    assert f"PYTEST_XDIST_AUTO_NUM_WORKERS={workers}" in text, "the runner .env step lost its bound"
+
+    for name, job in _workflow()["jobs"].items():
+        if not name.startswith("backend-"):
+            continue
+        for step in job.get("steps", []):
+            run = step.get("run") or ""
+            if "-m pytest" not in run:
+                continue
+            args = run.split()
+            if "-n" not in args:
+                continue
+            n = args[args.index("-n") + 1]
+            if n == "auto":
+                got = (job.get("env") or {}).get("PYTEST_XDIST_AUTO_NUM_WORKERS")
+                assert got is not None and int(got) <= workers, (
+                    f"{name} runs `pytest -n auto` with PYTEST_XDIST_AUTO_NUM_WORKERS={got!r}: "
+                    f"docs/ci-runners.md budgets {workers} workers per job (GRPH-2961)."
+                )
+            else:
+                assert int(n) <= workers, f"{name} runs `-n {n}`; the budget is {workers}"
 
 
 def test_ci_gate_covers_every_job():
