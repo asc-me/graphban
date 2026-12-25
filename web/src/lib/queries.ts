@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
 import { api, type OriginAppInstallBody, type OwnerCloseBody } from "./api";
@@ -2538,7 +2538,7 @@ export function useLive(projectId?: string, user?: string | null) {
 
 /** The Live rooms (GRPH-P144): one project and its linked projects, each with its board.
  *  Polls at the interval the server reports, like the single board. */
-export function useLiveRooms(projectId?: string) {
+export function useLiveRooms(projectId?: string, paused = false) {
   const [intervalMs, setIntervalMs] = React.useState(50_000);
   return useQuery({
     queryKey: ["live-rooms", projectId],
@@ -2548,8 +2548,22 @@ export function useLiveRooms(projectId?: string) {
       if (secs > 0) setIntervalMs(secs * 1000);
       return res;
     },
-    refetchInterval: intervalMs,
+    // GRPH-2937: Pause stops polling; it does not only freeze what is drawn.
+    refetchInterval: paused ? false : intervalMs,
     enabled: !!projectId,
+  });
+}
+
+/** Live "All projects" (GRPH-2937): each readable project's own room, one rooms read per
+ *  project, keeping only the `self` room so a linked project is not drawn twice. */
+export function useLiveRoomsAll(projectIds: string[], enabled: boolean, paused = false) {
+  return useQueries({
+    queries: projectIds.map((id) => ({
+      queryKey: ["live-rooms", id],
+      queryFn: () => api.liveRooms(id),
+      refetchInterval: paused ? (false as const) : 50_000,
+      enabled,
+    })),
   });
 }
 

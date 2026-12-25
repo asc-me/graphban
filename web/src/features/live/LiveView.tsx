@@ -4,31 +4,51 @@ import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { LiveBoardSkeleton, PlannerEmpty, PlannerError } from "@/components/planner/PlannerStates";
 import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { useProjectCtx } from "@/features/ProjectContext";
-import { useConfig, useFleet, useLive, useLiveFeed, useLiveProjectFeed } from "@/lib/queries";
+import { useReducedMotion } from "@/components/kit/shapes";
+import { useConfig, useFleet, useLive, useLiveFeed, useLiveProjectFeed, useLiveRooms, useLiveRoomsAll, useMyAlerts } from "@/lib/queries";
 import { projectPath } from "@/lib/routes";
-import type { LiveBoard } from "@/lib/types";
+import type { LiveBoard, LiveRoom } from "@/lib/types";
 
 import { AgentBoard } from "./AgentBoard";
 import { CensusChips } from "./CensusChips";
 import { KpiRow } from "./KpiRow";
+import { ALL_PROJECTS, LiveFilter } from "./LiveFilter";
 import { LiveStreamPanel } from "./LiveStream";
 import { PlannerDesk } from "./PlannerDesk";
+import { PlannerStrip } from "./PlannerStrip";
 import { PresenceStrip } from "./PresenceStrip";
 import { RoleCounts } from "./RoleCounts";
+import { RoomAlerts, Rooms } from "./Rooms";
 import { TicketLanes } from "./TicketLanes";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
 import { formatCount } from "@/lib/format";
 
+type LiveViewMode = "stage" | "prd" | "agents";
+
+const VIEWS: { id: LiveViewMode; label: string }[] = [
+  { id: "stage", label: "Rooms by stage" },
+  { id: "prd", label: "Rooms by PRD" },
+  { id: "agents", label: "Agent board" },
+];
+
 /**
- * Observe Live (PRD-47 S11): presence strip, planner desk, ticket lanes, and a stream
- * that honours the focused agent — on top of the per-agent board shipped in PRD-33/34/35.
+ * Observe Live. GRPH-2937 (PRD GRPH-P144 "Live rooms"): each project in the filter is a room
+ * of seven stages, with a planner strip above and the rooms' alerts beside, in two views (by
+ * stage, by PRD). The third view is the agent board of PRD-47 S11 — presence strip, planner
+ * desk, ticket lanes, per-agent board and stream — kept as it is.
  */
 export function LiveView() {
-  const { activeId, active } = useProjectCtx();
+  const { activeId, active, projects } = useProjectCtx();
   const { data: config } = useConfig();
   const { pathname } = useLocation();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
   const user = params.get("user");
+  const viewParam = params.get("view");
+  const view: LiveViewMode = viewParam === "prd" || viewParam === "agents" ? viewParam : "stage";
+  const reduced = useReducedMotion();
+  const [filter, setFilter] = React.useState<string | null>(null);
+  const filterId = filter ?? activeId ?? "";
+  const [hidden, setHidden] = React.useState<Set<string>>(() => new Set());
   const { data, isLoading, isError, refetch } = useLive(activeId, user);
   const { data: fleet } = useFleet(activeId);
   const fleetTo = config?.hosted_mode && active?.tag
@@ -37,6 +57,21 @@ export function LiveView() {
   const trackerTo = config?.hosted_mode && active?.tag ? projectPath(active.tag, "tracker") : "/tracker";
 
   const [paused, setPaused] = React.useState(false);
+  const allMode = filterId === ALL_PROJECTS;
+  const roomsOne = useLiveRooms(view !== "agents" && !allMode ? filterId : undefined, paused);
+  const roomsAll = useLiveRoomsAll(
+    projects.map((p) => p.id),
+    view !== "agents" && allMode,
+    paused,
+  );
+  const rooms: LiveRoom[] = allMode
+    ? roomsAll.flatMap((q) => q.data?.rooms.filter((r) => r.direction === "self") ?? [])
+    : roomsOne.data?.rooms ?? [];
+  // Pending, not only fetching: before the project resolves the read has not started, and an
+  // empty room list then would read as "no rooms" rather than "not loaded yet".
+  const roomsLoading = allMode ? roomsAll.some((q) => q.isPending) && rooms.length === 0 : roomsOne.isPending;
+  const roomsError = allMode ? roomsAll.length > 0 && roomsAll.every((q) => q.isError) : roomsOne.isError;
+  const { data: alertsFeed } = useMyAlerts();
   const [snapshot, setSnapshot] = React.useState<LiveBoard | null>(null);
   const [focusId, setFocusId] = React.useState<string | null>(null);
   const board = paused && snapshot ? snapshot : data;
@@ -95,12 +130,24 @@ export function LiveView() {
             ) : (
               <div className="h-5 w-24 animate-pulse rounded-md bg-surface-3" aria-hidden />
             )}
+            {view !== "agents" && (
+              <LiveFilter
+                value={filterId}
+                projects={projects}
+                onChange={(v) => {
+                  setFilter(v);
+                  setHidden(new Set());
+                }}
+              />
+            )}
             <button
               type="button"
               onClick={togglePause}
               className="rounded-lg border border-control px-2.5 py-1 text-[12px] text-muted hover:border-control-hover hover:text-fg-2"
             >
               {paused ? "Resume" : "Pause"}
+              {/* Under reduced motion nothing travels; the control says so. */}
+              {reduced && <span className="ml-1.5 text-faint">Motion is off</span>}
             </button>
             <Link to={fleetTo} className="text-body text-muted hover:text-fg-2">
               Fleet
@@ -118,10 +165,60 @@ export function LiveView() {
         </div>
       )}
 
-      <CensusChips board={board} pathname={pathname} user={user} loading={isLoading && !board} />
+      <div role="tablist" aria-label="Live view" className="flex flex-none gap-1 border-b border-line px-5 py-1.5">
+        {VIEWS.map((v) => (
+          <button
+            key={v.id}
+            type="button"
+            role="tab"
+            aria-selected={view === v.id}
+            onClick={() => {
+              const next = new URLSearchParams(params);
+              if (v.id === "stage") next.delete("view");
+              else next.set("view", v.id);
+              setParams(next, { replace: true });
+            }}
+            className={
+              view === v.id
+                ? "rounded-md bg-surface-3 px-2 py-0.5 text-[12px] text-fg"
+                : "rounded-md px-2 py-0.5 text-[12px] text-muted hover:text-fg-2"
+            }
+          >
+            {v.label}
+          </button>
+        ))}
+      </div>
+
+      {view === "agents" && (
+        <CensusChips board={board} pathname={pathname} user={user} loading={isLoading && !board} />
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {isLoading && !board ? (
+        {view !== "agents" ? (
+          roomsLoading ? (
+            <LiveBoardSkeleton />
+          ) : roomsError ? (
+            <PlannerError message="The live rooms could not be loaded." onRetry={() => roomsOne.refetch()} />
+          ) : (
+            <div className="space-y-4 p-5">
+              <RoomAlerts rooms={rooms} alerts={alertsFeed?.alerts ?? []} />
+              <PlannerStrip rooms={rooms.filter((r) => !hidden.has(r.project_id))} />
+              <Rooms
+                rooms={rooms}
+                view={view}
+                hidden={hidden}
+                onHide={(id) => setHidden((h) => new Set(h).add(id))}
+                onShow={(id) =>
+                  setHidden((h) => {
+                    const n = new Set(h);
+                    n.delete(id);
+                    return n;
+                  })
+                }
+              />
+            </div>
+          )
+        ) : isLoading && !board ? (
           <LiveBoardSkeleton />
         ) : isError || !board ? (
           <PlannerError message="The live board could not be loaded." onRetry={() => refetch()} />

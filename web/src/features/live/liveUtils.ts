@@ -1,4 +1,6 @@
-import type { FleetOverview, LiveAgent, LiveBoard, LiveDelegationRow, LiveFeedRow, LiveFileKind, LiveFileState, LiveUser } from "@/lib/types";
+import type { TicketStatusState } from "@/components/kit/TicketStatus";
+import { LIVE_STAGES } from "@/lib/types";
+import type { FleetOverview, LiveAgent, LiveBoard, LiveDelegationRow, LiveFeedRow, LiveFileKind, LiveFileState, LiveStage, LiveUser } from "@/lib/types";
 
 /** Same mapping as Fleet: role colour is the status that role produces. */
 export const ROLE_TONE: Record<string, string> = {
@@ -274,4 +276,195 @@ export function collapseRuns(rows: LiveFeedRow[]): FeedRun[] {
     out.push({ row: r, count: 1, last: r });
   }
   return out;
+}
+
+// ── Live rooms (GRPH-2937, PRD GRPH-P144 "Live rooms") ────────────────────────────────────
+// A room is one project's board read as stages. Stage is derived by the server and only read
+// here; the room never recomputes it from status.
+
+/** One ticket in a room: a held ticket with its holder, deduplicated across agents. */
+export interface RoomTicket {
+  id: string;
+  title: string;
+  status: string;
+  stage: LiveStage | null;
+  holderId: string;
+  holderLabel: string;
+  vendor: string;
+  model: string;
+  bounces: number;
+  escalated: boolean;
+  blocked: boolean;
+  sortOrder: number | null;
+  number: number | null;
+  prd: string | null;
+  line: string | null;
+  kind: string | null;
+}
+
+/** The trailing number of a key (`CORE-12` → 12), for a server that does not send `number`. */
+function keyNumber(id: string): number | null {
+  const m = /(\d+)$/.exec(id);
+  return m ? Number(m[1]) : null;
+}
+
+/** Every ticket held on a board, once. A ticket held by two agents (a builder and its
+ *  reviewer) keeps its first holder. */
+export function roomTickets(board: LiveBoard): RoomTicket[] {
+  const seen = new Map<string, RoomTicket>();
+  for (const u of board.users) {
+    for (const a of u.agents) {
+      for (const h of a.holdings) {
+        if (seen.has(h.id)) continue;
+        seen.set(h.id, {
+          id: h.id,
+          title: h.title,
+          status: h.status,
+          stage: h.stage ?? null,
+          holderId: a.id,
+          holderLabel: a.label,
+          vendor: a.vendor ?? "undeclared",
+          model: a.model ?? "undeclared",
+          bounces: h.bounces ?? 0,
+          escalated: !!h.escalated,
+          blocked: !!h.blocked,
+          sortOrder: h.sort_order ?? null,
+          number: h.number ?? keyNumber(h.id),
+          prd: h.prd ?? null,
+          line: h.line ?? null,
+          kind: h.kind ?? null,
+        });
+      }
+    }
+  }
+  return [...seen.values()];
+}
+
+/** Tracker order: `sort_order`, then number. A ticket with no stored order sorts last. */
+export function byTrackerOrder(a: RoomTicket, b: RoomTicket): number {
+  const sa = a.sortOrder ?? Number.POSITIVE_INFINITY;
+  const sb = b.sortOrder ?? Number.POSITIVE_INFINITY;
+  if (sa !== sb) return sa < sb ? -1 : 1;
+  const na = a.number ?? Number.POSITIVE_INFINITY;
+  const nb = b.number ?? Number.POSITIVE_INFINITY;
+  if (na !== nb) return na < nb ? -1 : 1;
+  return a.id.localeCompare(b.id);
+}
+
+/** Tickets per stage, each list in tracker order. A ticket with no stage (done, past Merge)
+ *  sits in no stage. Release is always empty: no ticket is fed to it (Non-goals). */
+export function ticketsByStage(tickets: RoomTicket[]): Record<LiveStage, RoomTicket[]> {
+  const out = Object.fromEntries(LIVE_STAGES.map((s) => [s, [] as RoomTicket[]])) as Record<
+    LiveStage,
+    RoomTicket[]
+  >;
+  for (const t of tickets) {
+    if (t.stage && t.stage !== "release") out[t.stage].push(t);
+  }
+  for (const s of LIVE_STAGES) out[s].sort(byTrackerOrder);
+  return out;
+}
+
+/** Agents working at each stage now, as the server counted them. Release is 0. */
+export function stageAgentCounts(board: LiveBoard): Record<LiveStage, number> {
+  const out = Object.fromEntries(LIVE_STAGES.map((s) => [s, 0])) as Record<LiveStage, number>;
+  for (const c of board.stages ?? []) {
+    if (c.stage in out && c.stage !== "release") out[c.stage] = c.agents;
+  }
+  return out;
+}
+
+/** A drain's held set, flattened: one row per held ticket, or one "not reported" row. */
+export interface HeldRow {
+  drain: string;
+  item: string | null;
+  kind: string | null;
+  detail: string | null;
+  postedAt: string | null;
+}
+
+export function heldRows(board: LiveBoard): HeldRow[] {
+  const out: HeldRow[] = [];
+  for (const set of board.held ?? []) {
+    const drain = set.drain || set.prd_id || "drain";
+    if (!set.reported || set.items === null) {
+      out.push({ drain, item: null, kind: null, detail: null, postedAt: set.posted_at });
+      continue;
+    }
+    for (const it of set.items) {
+      out.push({ drain, item: it.item, kind: it.kind, detail: it.detail, postedAt: set.posted_at });
+    }
+  }
+  return out;
+}
+
+/** The room's count line. `held` is null when no drain reported a held set — unknown, not 0. */
+export interface RoomCounts {
+  inFlight: number;
+  bounces: number;
+  held: number | null;
+}
+
+export function roomCounts(board: LiveBoard, tickets: RoomTicket[]): RoomCounts {
+  const sets = (board.held ?? []).filter((s) => s.reported && s.items !== null);
+  return {
+    inFlight: tickets.filter((t) => t.stage !== null).length,
+    bounces: tickets.reduce((n, t) => n + t.bounces, 0),
+    held: sets.length ? sets.reduce((n, s) => n + (s.items?.length ?? 0), 0) : null,
+  };
+}
+
+/** The kit status of a held ticket, from the tracker's own status. */
+export function ticketStatusState(t: RoomTicket): TicketStatusState {
+  if (t.escalated) return "escalated";
+  if (t.blocked || t.status === "blocked") return "blocked_needs_you";
+  switch (t.status) {
+    case "in_progress":
+      return "working";
+    case "review":
+      return "in_review";
+    case "next":
+      return "next";
+    case "done":
+      return "done";
+    default:
+      return "queued";
+  }
+}
+
+/** A planner dispatch: an open or claimed delegation on any board in the filter. */
+export interface Dispatch {
+  row: LiveDelegationRow;
+  by: string;
+  project: string;
+}
+
+export function dispatches(rooms: { name: string; board: LiveBoard }[]): Dispatch[] {
+  const out: Dispatch[] = [];
+  for (const r of rooms) {
+    for (const u of r.board.users) {
+      for (const a of u.agents) {
+        for (const row of a.delegations?.rows ?? []) {
+          if (row.state === "open" || row.state === "claimed") {
+            out.push({ row, by: a.label, project: r.name });
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** Group a room's tickets by PRD; tickets with no PRD fall on the maintenance line. */
+export const MAINTENANCE = "Maintenance line";
+
+export function ticketsByPrd(tickets: RoomTicket[]): { key: string; tickets: RoomTicket[] }[] {
+  const groups = new Map<string, RoomTicket[]>();
+  for (const t of tickets) {
+    const key = t.prd ?? MAINTENANCE;
+    groups.set(key, [...(groups.get(key) ?? []), t]);
+  }
+  return [...groups.entries()]
+    .sort(([a], [b]) => (a === MAINTENANCE ? 1 : b === MAINTENANCE ? -1 : a.localeCompare(b)))
+    .map(([key, ts]) => ({ key, tickets: ts }));
 }

@@ -436,3 +436,26 @@ def test_rooms_are_jwt_only(client, auth):
                       headers=auth).json()["plaintext"]
     r = client.get("/api/live/rooms?project_id=core", headers={"X-API-Key": key})
     assert r.status_code in (401, 403)
+
+
+def test_holding_carries_tracker_order_and_prd(db, proj):
+    """GRPH-2937: a room's queues sort by sort_order then number and group by PRD; a held
+    ticket carries both, and a ticket the board cannot find carries null, not a guess."""
+    db.add(Item(id="it_ord", project_id=proj, number=7, title="t", status="in_progress",
+                kind="fix", sort_order=3))
+    db.commit()
+    holdings = [
+        {"id": "LV-7", "stored_id": "it_ord", "title": "t", "status": "in_progress",
+         "phase": "building", "phase_basis": "x"},
+        {"id": "LV-99", "stored_id": "missing", "title": "gone", "status": "in_progress",
+         "phase": "building", "phase_basis": "x"},
+    ]
+    got = live_svc.board(
+        db, proj,
+        list_agents=lambda *a, **k: [_agent_dict(holdings=holdings)],
+        held_areas=lambda *a, **k: {"held": [], "off_map": []},
+    )
+    found, gone = got["users"][0]["agents"][0]["holdings"]
+    assert (found["sort_order"], found["number"], found["kind"]) == (3, 7, "fix")
+    assert found["prd"] is None and found["line"] is None
+    assert gone["sort_order"] is None and gone["number"] is None

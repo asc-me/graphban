@@ -55,6 +55,14 @@ def _holding_pr(item: Item | None) -> dict:
     return {"state": "unrecorded"}
 
 
+def _holding_order(item: Item | None) -> dict:
+    """Tracker order and grouping for one held ticket (GRPH-2937). Null when not stored."""
+    if item is None:
+        return {"sort_order": None, "number": None, "kind": None, "prd": None, "line": None}
+    return {"sort_order": item.sort_order or 0, "number": item.number, "kind": item.kind or None,
+            "prd": item.prd_key, "line": item.line_key}
+
+
 def _files_for(agent_id: str, areas: dict) -> list[dict]:
     files: list[dict] = []
     for row in areas.get("held") or []:
@@ -301,6 +309,9 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
             "phase_basis": h.get("phase_basis"),
             "pr": _holding_pr(items.get(h.get("stored_id"))),
             **staged.get(h.get("stored_id") or "", no_stage),
+            # GRPH-2937: the room's queues sort in tracker order and group by PRD, with a
+            # maintenance line for work that has none.
+            **_holding_order(items.get(h.get("stored_id"))),
         } for h in holdings_in]
         state = a.get("state") or "offline"
         # Quarantine is a verdict, not presence: it passes through the roster whatever the

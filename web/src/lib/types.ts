@@ -3491,6 +3491,25 @@ export interface LiveBoard {
   /** GRPH-P144: every stage in order with the agents working at it now. Release is always 0.
    *  Absent on a server that predates it. */
   stages?: LiveStageCount[];
+  /** GRPH-2935: each drain's latest held set, newest post first. Absent on an older server. */
+  held?: LiveHeldSet[];
+}
+
+/** One held-back ticket: why the drain did not hand it out (GRPH-2935). */
+export interface LiveHeldItem {
+  item: string;
+  kind: string;
+  detail: string;
+}
+
+/** A drain's last held set. `reported: false` (items null) is a notice that carried no held
+ *  field — "not reported", never "held nothing". */
+export interface LiveHeldSet {
+  drain: string | null;
+  prd_id: string | null;
+  reported: boolean;
+  items: LiveHeldItem[] | null;
+  posted_at: string | null;
 }
 
 /** The seven stages, in order, as `backend/app/services/live_stage.py:STAGES` names them.
@@ -3623,6 +3642,13 @@ export interface LiveAgent {
     blocked?: boolean;
     bounces?: number;
     escalated?: boolean;
+    /** GRPH-2937: tracker order (`sort_order`, then `number`) and grouping. Null when the
+     *  ticket is not stored; absent on a server that predates it. */
+    sort_order?: number | null;
+    number?: number | null;
+    kind?: string | null;
+    prd?: string | null;
+    line?: string | null;
   }[];
 }
 
