@@ -231,3 +231,93 @@ def test_a_bare_word_the_prd_does_not_name_as_a_command_is_not_one():
     assert prd_svc.listed_command_words("The `keys` table holds them.", commands) == {}
     assert prd_svc.listed_command_words("`seats` and `keys` list", commands) == {
         "seats": "gban seats", "keys": "gban keys"}
+
+
+# --- the program directory is only for text that names nothing (the bounce) -------------
+
+def _touchpoints_of(client, auth, monkeypatch, section, body):
+    """`propose_touchpoints` paths for one section's text, in a PRD about gban."""
+    from app.db import SessionLocal
+
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": _TITLE, "body": _P151}, headers=auth).json()
+    _describe(prd["id"], _NODES, _EDGES)
+    db = SessionLocal()
+    try:
+        return [e["path"] for e in prd_svc.propose_touchpoints(
+            db, db.get(prd_svc.Prd, prd["id"]), section, body)]
+    finally:
+        db.close()
+
+
+def test_text_that_names_nothing_gets_the_program_directory(client, auth, monkeypatch):
+    """The case the fallback is for, beside the two below that it is not for."""
+    assert _touchpoints_of(client, auth, monkeypatch, "Wrapping",
+                           "gban wraps text to the terminal width.") == [f"{_GBAN}/"]
+
+
+def test_a_named_command_that_places_nothing_does_not_get_the_program_tree(
+        client, auth, monkeypatch):
+    """P138 "Test" part 5: the page prints the command, and the piece is not gban's tree.
+
+    Sabotage: drop the `kind == "command"` condition before `program_home`.
+    """
+    tps = _touchpoints_of(
+        client, auth, monkeypatch, "The button",
+        "When gban is not there, the button is replaced by the `gban doctor` command to "
+        "run on that machine.")
+    assert f"{_GBAN}/" not in tps, tps
+
+
+def test_a_named_file_that_is_left_out_does_not_get_the_program_tree(
+        client, auth, monkeypatch):
+    """A path the text names and only reads resolved; it is not "nothing named".
+
+    Sabotage: drop `not offered` before `program_home`.
+    """
+    tps = _touchpoints_of(client, auth, monkeypatch, "The summary",
+                          "gban's summary reads `backend/app/services/output.py`.")
+    assert tps == [], tps
+
+
+def test_corpus_pieces_that_name_a_command_keep_what_the_base_gave_them(
+        client, auth, monkeypatch):
+    """GRPH-P127 "Directory-resolved agent config" part 4 and GRPH-P138 "Test" part 5, on
+    the repository's own graph, as the bounce reproduced them.
+
+    Part 4 says "the `gbfleet mcp` entry … unchanged" and places nothing of its own: it
+    inherits its section's three files, not `fleet/src/gbfleet/`. Part 5 is a web piece
+    that names `gban harness test <name>`: no `cli/` path.
+    """
+    import time
+
+    from tests.test_decompose_corpus import CORPUS, _dry_run, read_corpus, seed_repo_graph
+
+    _quiet_search(monkeypatch)
+    pieces = {}
+    seeded = False
+    for prd_id, section, opens in (
+            ("GRPH-P127", "Directory-resolved agent config", "Owner accepted: Only the harness"),
+            ("GRPH-P138", "Test", "The web Test button runs")):
+        _id, _version, body = read_corpus(CORPUS / f"{prd_id}.md")
+        prd = client.post("/api/prds", json={"title": prd_id, "body": body},
+                          headers=auth).json()
+        if not seeded:
+            seed_repo_graph(prd["project_id"])
+            seeded = True
+        dry = _dry_run(client, auth, prd["id"], prd_id, time.perf_counter() + 120, ("", 0.0))
+        proposal = _by_section(dry)[section]
+        [piece] = [s for s in proposal["sub_items"] if opens in s["heading"]]
+        pieces[prd_id] = (proposal, piece)
+        for row in [p for p in dry["proposals"]] + [
+                s for p in dry["proposals"] for s in p.get("sub_items") or []]:
+            assert not {"cli/src/gban/", "fleet/src/gbfleet/"} & set(row["touchpoints"]), (
+                prd_id, row.get("heading") or row["section"], row["touchpoints"])
+
+    section, part4 = pieces["GRPH-P127"]
+    assert part4["touchpoints"] == section["touchpoints"] == [
+        "cli/src/gban/mcp.py", "cli/src/gban/setup.py", "fleet/src/gbfleet/mcp.py"]
+    assert part4["touchpoints_inherited"] is True
+    _section, part5 = pieces["GRPH-P138"]
+    assert part5["touchpoints"] and part5["touchpoints"][0] == "web/", part5["touchpoints"]
+    assert not [t for t in part5["touchpoints"] if t.startswith("cli/")], part5["touchpoints"]
