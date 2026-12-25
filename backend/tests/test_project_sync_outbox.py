@@ -63,9 +63,11 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0316"]
+    assert script.get_heads() == ["0317"]
+    assert script.get_revision("0317").down_revision == "0316"  # GRPH-2859, gitlab_service_accounts
     assert script.get_revision("0316").down_revision == "0315"  # GRPH-2981, attempt step timings
     assert script.get_revision("0315").down_revision == "0314"  # GRPH-3017, sync_state.object_hash
+    assert script.get_revision("0314").down_revision == "0313"  # GRPH-2979, flow_ci_jobs
     assert script.get_revision("0313").down_revision == "0312"  # GRPH-2935, drain held sets
     assert script.get_revision("0312").down_revision == "0311"  # GRPH-2852, publish conflict
     assert script.get_revision("0311").down_revision == "0310"  # GRPH-2870, installation tokens

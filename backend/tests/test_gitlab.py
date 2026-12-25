@@ -1,0 +1,472 @@
+"""The GitLab connector is a service account (GRPH-2859, GRPH-P136 "GitLab").
+
+Organised by the claim each group defends:
+- the box stores the service account's token encrypted when it is the holder, and no API
+  returns it — the page shows its fingerprint and expiry;
+- rotation requires the current fingerprint, and a wrong one changes nothing;
+- membership is GitLab's answer: a granted project the account is not a member of is
+  `unreachable`, learned from GitLab, not a local filter;
+- a GitLab token the holder hands out expires within one hour, even when GitLab would allow
+  longer, and the box mints it itself without asking the console. GitLab only takes a date,
+  so the holder revokes the token at GitLab itself: the tests assert the revoke call and
+  that the token is gone at GitLab, not only the `expires_at` the caller was told.
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import httpx
+import pytest
+from sqlalchemy.exc import OperationalError
+
+from app import main
+from app.config import settings
+from app.db import SessionLocal
+from app.models import GitLabMintedToken, GitLabServiceAccount, Installation
+from app.services import gitlab
+from app.services import installation_sync as sync
+from app.services import projects as svc
+
+ROUTE = "/api/settings/installations/{}/gitlab"
+NOW = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
+SA_TOKEN = "glpat-SERVICE_ACCOUNT_TOKEN_MUST_NOT_LEAK_77"
+ROTATED = "glpat-ROTATED_SERVICE_ACCOUNT_TOKEN_MUST_NOT_LEAK"
+MINTED = "glpat-PROJECT_TOKEN_MUST_NOT_LEAK_19"
+MEMBER = "gitlab.com/acme/app"
+NOT_MEMBER = "gitlab.com/acme/secret"
+
+
+class GitLab:
+    """GitLab's API as a transport: one service account (id 77) that is a member of
+    `members`. Tokens in `tokens` are accepted; `project_expiry` is what GitLab answers for a
+    new project access token's `expires_at`.
+
+    `live` is the project access tokens that still work at GitLab, by GitLab's id: a mint
+    adds one and only `DELETE …/access_tokens/:id` takes it away. `mint_id=False` answers a
+    mint without the id. `revoke_answer` replaces the answer to a revocation, and the token
+    then stays live."""
+
+    def __init__(self, *, members=("acme/app",), token_expiry="2027-03-01",
+                 project_expiry=None, tokens=(SA_TOKEN, ROTATED), users=None, mint_id=True):
+        self.members, self.token_expiry = set(members), token_expiry
+        self.project_expiry = project_expiry
+        self.tokens = set(tokens)
+        self.users = users or {}
+        self.mint_id = mint_id
+        self.live: dict[str, str] = {}
+        self.revoke_answer: httpx.Response | None = None
+        self.calls: list[tuple[str, str, dict | None]] = []
+
+    def revocations(self) -> list[str]:
+        """The path of every revocation GitLab was sent."""
+        return [p for m, p, _ in self.calls if m == "DELETE"]
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        path = request.url.raw_path.decode().split("?")[0].removeprefix("/api/v4")
+        self.calls.append((request.method, path, body))
+        token = request.headers.get("private-token")
+        if token not in self.tokens:
+            return httpx.Response(401, json={"message": "401 Unauthorized"})
+        if path == "/user":
+            return httpx.Response(200, json=self.users.get(token, {"id": 77,
+                                                                   "username": "svc_graphban"}))
+        if path == "/personal_access_tokens/self":
+            return httpx.Response(200, json={"id": 1, "expires_at": self.token_expiry})
+        if path == "/personal_access_tokens/self/rotate":
+            self.tokens.discard(token)
+            self.tokens.add(ROTATED)
+            return httpx.Response(200, json={"token": ROTATED, "expires_at": "2027-06-01"})
+        if path.startswith("/projects/") and "/members/all/" in path:
+            project = path.split("/")[2].replace("%2F", "/")
+            return (httpx.Response(200, json={"id": 77}) if project in self.members
+                    else httpx.Response(404, json={"message": "404 Not found"}))
+        if path.startswith("/projects/") and path.endswith("/access_tokens"):
+            token_id = 500 + len([c for c in self.calls if c[0] == "POST"
+                                  and c[1].endswith("/access_tokens")])
+            self.live[str(token_id)] = f"{MINTED}_{token_id}"
+            answer = {"token": self.live[str(token_id)],
+                      "expires_at": self.project_expiry or body["expires_at"]}
+            if self.mint_id:
+                answer["id"] = token_id
+            return httpx.Response(201, json=answer)
+        if request.method == "DELETE" and "/access_tokens/" in path:
+            if self.revoke_answer is not None:
+                return self.revoke_answer
+            if self.live.pop(path.rsplit("/", 1)[1], None) is None:
+                return httpx.Response(404, json={
+                    "message": "404 Project Access Token Not Found"})
+            return httpx.Response(204)
+        return httpx.Response(404, json={"message": "404 Not found"})
+
+    @property
+    def transport(self) -> httpx.MockTransport:
+        return httpx.MockTransport(self.handler)
+
+    def install(self, monkeypatch) -> "GitLab":
+        real = httpx.Client
+
+        def _client(*args, **kwargs):
+            kwargs["transport"] = self.transport
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(gitlab.httpx, "Client", _client)
+        return self
+
+
+def _gitlab_install(holder: str = "box") -> str:
+    with SessionLocal() as db:
+        inst = svc.save_installation(
+            db, connector="gitlab", shelf="forge", holder=holder,
+            grants=[{"project_id": "p1", "repo_url": MEMBER},
+                    {"project_id": "p1", "repo_url": NOT_MEMBER}],
+            installation_id="ins_g" + uuid.uuid4().hex[:10])
+        db.commit()
+        return inst.id
+
+
+def _stored(iid: str, fake: GitLab) -> None:
+    with SessionLocal() as db:
+        gitlab.store_token(db, installation_id=iid, group="acme", token=SA_TOKEN,
+                           transport=fake.transport)
+        db.commit()
+
+
+# ---- storing the token ---------------------------------------------------------------------
+
+def test_the_route_stores_the_token_encrypted_and_shows_only_its_fingerprint_and_expiry(
+        client, auth, monkeypatch):
+    monkeypatch.setattr(settings, "secret_encryption_key", "test-secret-for-gitlab")
+    iid = _gitlab_install()
+    GitLab().install(monkeypatch)
+    r = client.post(ROUTE.format(iid), headers=auth, json={"group": "acme", "token": SA_TOKEN})
+    assert r.status_code == 200, r.text
+    assert SA_TOKEN not in r.text
+    row = next(v for v in r.json()["shelves"]["forge"] if v["id"] == iid)
+    fp = gitlab.token_fingerprint(SA_TOKEN)
+    assert row["key_fingerprint"] == fp
+    assert row["gitlab"] == {
+        "base_url": "https://gitlab.com", "group": "acme", "account_username": "svc_graphban",
+        "token_fingerprint": fp, "token_expires_at": "2027-03-01T00:00:00Z",
+        "token_expired": False, "minted_tokens_outstanding": 0,
+        "minted_revocations_failed": 0}
+    with SessionLocal() as db:
+        stored = db.get(GitLabServiceAccount, iid)
+        assert stored.token != SA_TOKEN and SA_TOKEN not in stored.token  # encrypted at rest
+        assert stored.account_id == "77"
+    # The page reads the same view.
+    page = client.get("/api/settings/installations", headers=auth).json()
+    assert next(v for v in page["shelves"]["forge"] if v["id"] == iid)["gitlab"][
+        "token_expires_at"] == "2027-03-01T00:00:00Z"
+
+
+def test_a_token_gitlab_refuses_stores_nothing(client, auth, monkeypatch):
+    iid = _gitlab_install()
+    GitLab(tokens=()).install(monkeypatch)
+    r = client.post(ROUTE.format(iid), headers=auth, json={"group": "acme", "token": SA_TOKEN})
+    assert r.status_code == 422 and "refused" in r.json()["detail"]
+    with SessionLocal() as db:
+        assert db.get(GitLabServiceAccount, iid) is None
+        assert db.get(Installation, iid).key_fingerprint is None
+
+
+def test_an_org_held_installation_takes_no_token_on_this_box(client, auth, monkeypatch):
+    iid = _gitlab_install(holder="org")
+    fake = GitLab().install(monkeypatch)
+    r = client.post(ROUTE.format(iid), headers=auth, json={"group": "acme", "token": SA_TOKEN})
+    assert r.status_code == 422 and fake.calls == []
+
+
+# ---- membership is GitLab's answer ---------------------------------------------------------
+
+def test_a_granted_project_the_account_is_not_a_member_of_is_unreachable_from_gitlab():
+    iid = _gitlab_install()
+    fake = GitLab(members=("acme/app",))
+    _stored(iid, fake)
+    with SessionLocal() as db:
+        reach = {g.repo_url: g.reach for g in db.get(Installation, iid).grants}
+    assert reach == {MEMBER: "reachable", NOT_MEMBER: "unreachable"}
+    asked = {p for m, p, _ in fake.calls if "/members/all/" in p}
+    assert asked == {"/projects/acme%2Fapp/members/all/77",
+                     "/projects/acme%2Fsecret/members/all/77"}
+
+
+def test_gitlab_not_answering_leaves_reach_unknown_not_unreachable():
+    def down(request):
+        if "/members/" in request.url.path:
+            raise httpx.ConnectTimeout("slow")
+        return GitLab().handler(request)
+    iid = _gitlab_install()
+    with SessionLocal() as db:
+        gitlab.store_token(db, installation_id=iid, group="acme", token=SA_TOKEN,
+                           transport=httpx.MockTransport(down))
+        assert {g.reach for g in db.get(Installation, iid).grants} == {"unknown"}
+
+
+# ---- rotation requires the current fingerprint ---------------------------------------------
+
+def test_rotation_without_the_current_fingerprint_is_refused_and_changes_nothing(
+        client, auth, monkeypatch):
+    iid = _gitlab_install()
+    fake = GitLab()
+    _stored(iid, fake)
+    fake.install(monkeypatch)
+    fake.calls.clear()
+    r = client.post(ROUTE.format(iid) + "/rotate", headers=auth,
+                    json={"current_fingerprint": "SHA256:NOT:THE:ONE"})
+    assert r.status_code == 409, r.text
+    assert r.json()["rule_id"] == "installation.gitlab_rotation_needs_fingerprint"
+    assert fake.calls == []
+    with SessionLocal() as db:
+        assert db.get(GitLabServiceAccount, iid).token_fingerprint == gitlab.token_fingerprint(
+            SA_TOKEN)
+
+
+def test_rotation_with_the_current_fingerprint_rotates_at_gitlab_and_stores_the_new_token(
+        client, auth, monkeypatch):
+    iid = _gitlab_install()
+    fake = GitLab()
+    _stored(iid, fake)
+    fake.install(monkeypatch)
+    r = client.post(ROUTE.format(iid) + "/rotate", headers=auth,
+                    json={"current_fingerprint": gitlab.token_fingerprint(SA_TOKEN)})
+    assert r.status_code == 200, r.text
+    assert ROTATED not in r.text and SA_TOKEN not in r.text
+    view = next(v for v in r.json()["shelves"]["forge"] if v["id"] == iid)["gitlab"]
+    assert view["token_fingerprint"] == gitlab.token_fingerprint(ROTATED)
+    assert view["token_expires_at"] == "2027-06-01T00:00:00Z"
+    assert ("POST", "/personal_access_tokens/self/rotate", None) in fake.calls
+
+
+def test_a_pasted_replacement_must_be_the_same_service_account():
+    iid = _gitlab_install()
+    fake = GitLab(users={ROTATED: {"id": 5, "username": "alice"}})
+    _stored(iid, fake)
+    with SessionLocal() as db, pytest.raises(gitlab.GitLabError) as e:
+        gitlab.rotate(db, installation_id=iid,
+                      current_fingerprint=gitlab.token_fingerprint(SA_TOKEN), token=ROTATED,
+                      transport=fake.transport)
+    assert e.value.code == "gitlab_other_account" and "alice" in e.value.detail
+
+
+# ---- the token the holder hands out --------------------------------------------------------
+
+WINDOW = gitlab.TOKEN_MAX_TTL - gitlab.REVOKE_SLACK  # what a caller is told: 55 minutes
+REVOKE_PATH = "/projects/acme%2Fapp/access_tokens/{}"
+
+
+def _mint(iid: str, fake: GitLab, now: datetime) -> gitlab.GitLabToken:
+    with SessionLocal() as db:
+        return gitlab.mint(db, installation_id=iid, repo_url=MEMBER, transport=fake.transport,
+                           now=now)
+
+
+def _sweep(fake: GitLab, now: datetime, iid: str | None = None) -> dict:
+    with SessionLocal() as db:
+        return gitlab.revoke_due(db, installation_id=iid, now=now, transport=fake.transport)
+
+
+def _utc(value: datetime) -> datetime:
+    """A stored timestamp as UTC: SQLite hands it back naive, Postgres aware."""
+    return (value.replace(tzinfo=timezone.utc) if value.tzinfo is None
+            else value.astimezone(timezone.utc))
+
+
+def _ledger(iid: str) -> list[GitLabMintedToken]:
+    with SessionLocal() as db:
+        return list(db.query(GitLabMintedToken).filter_by(installation_id=iid)
+                    .order_by(GitLabMintedToken.id))
+
+
+def test_a_minted_token_expires_within_one_hour_when_gitlab_would_allow_longer():
+    """THE CAP. GitLab would let the token live a year. The caller is told 55 minutes, and
+    the credential itself is revoked at GitLab when that passes: inside the hour it no
+    longer works there, whatever date GitLab holds for it."""
+    iid = _gitlab_install()
+    fake = GitLab(project_expiry="2027-12-31")
+    _stored(iid, fake)
+    minted = _mint(iid, fake, NOW)
+    assert minted.token == f"{MINTED}_501"
+    assert minted.expires_at == NOW + WINDOW
+    assert minted.expires_at < NOW + timedelta(hours=1)
+    asked = next(b for m, p, b in fake.calls if p.endswith("/access_tokens"))
+    assert asked["expires_at"] == "2026-12-26"  # GitLab's earliest: a date, tomorrow
+    assert asked["access_level"] == 30
+    # What the revocation is made from was committed by the mint: GitLab's id, not the token.
+    (row,) = _ledger(iid)
+    assert (row.gitlab_token_id, row.repo_path) == ("501", "acme/app")
+    assert _utc(row.revoke_at) == minted.expires_at
+    assert MINTED not in json.dumps([str(getattr(row, c.name)) for c in row.__table__.columns])
+
+    # Inside the window the token is left alone.
+    assert _sweep(fake, NOW + WINDOW - timedelta(seconds=1)) == {
+        "revoked": 0, "lapsed": 0, "failed": 0}
+    assert fake.revocations() == [] and "501" in fake.live
+
+    # The window is over: GitLab is told to revoke it, and it is gone there within the hour.
+    swept_at = NOW + WINDOW + timedelta(seconds=30)
+    assert swept_at < NOW + gitlab.TOKEN_MAX_TTL
+    assert _sweep(fake, swept_at) == {"revoked": 1, "lapsed": 0, "failed": 0}
+    assert fake.revocations() == [REVOKE_PATH.format(501)]
+    assert fake.live == {}
+    assert _ledger(iid) == []
+    # Nothing is left to revoke, so a later pass sends GitLab nothing.
+    _sweep(fake, swept_at + timedelta(hours=1))
+    assert fake.revocations() == [REVOKE_PATH.format(501)]
+
+
+def test_a_gitlab_expiry_inside_the_hour_is_kept():
+    iid = _gitlab_install()
+    fake = GitLab(project_expiry=(NOW + timedelta(minutes=20)).isoformat())
+    _stored(iid, fake)
+    assert _mint(iid, fake, NOW).expires_at == NOW + timedelta(minutes=20)
+    # GitLab ended it on its own, so there is nothing to revoke and the row goes without a call.
+    assert _sweep(fake, NOW + timedelta(minutes=21)) == {"revoked": 0, "lapsed": 1, "failed": 0}
+    assert fake.revocations() == [] and _ledger(iid) == []
+
+
+def test_a_token_gitlab_gives_no_id_for_is_not_handed_out():
+    """Without GitLab's id the holder could not revoke the token within the hour."""
+    iid = _gitlab_install()
+    fake = GitLab(project_expiry="2027-12-31", mint_id=False)
+    _stored(iid, fake)
+    with pytest.raises(gitlab.GitLabError) as e:
+        _mint(iid, fake, NOW)
+    assert e.value.code == "gitlab_error" and "not handed out" in e.value.detail
+    assert MINTED not in e.value.detail and _ledger(iid) == []
+
+
+def test_the_next_mint_revokes_what_is_past_its_window_so_tokens_do_not_pile_up():
+    """With the timer off, a mint still revokes this installation's earlier tokens."""
+    iid = _gitlab_install()
+    fake = GitLab(project_expiry="2027-12-31")
+    _stored(iid, fake)
+    _mint(iid, fake, NOW)
+    _mint(iid, fake, NOW + timedelta(minutes=10))  # the first is inside its window: kept
+    assert sorted(fake.live) == ["501", "502"] and fake.revocations() == []
+    _mint(iid, fake, NOW + WINDOW + timedelta(minutes=11))
+    assert fake.revocations() == [REVOKE_PATH.format(501), REVOKE_PATH.format(502)]
+    assert sorted(fake.live) == ["503"]
+    assert [r.gitlab_token_id for r in _ledger(iid)] == ["503"]
+
+
+def test_a_revocation_gitlab_did_not_accept_keeps_its_row_is_shown_and_is_tried_again():
+    iid = _gitlab_install()
+    fake = GitLab(project_expiry="2027-12-31")
+    _stored(iid, fake)
+    _mint(iid, fake, NOW)
+    due = NOW + WINDOW
+    fake.revoke_answer = httpx.Response(503)
+    assert _sweep(fake, due) == {"revoked": 0, "lapsed": 0, "failed": 1}
+    (row,) = _ledger(iid)
+    assert (row.attempts, row.last_error) == (1, gitlab.UNREACHABLE)
+    assert _utc(row.retry_at) == due + timedelta(minutes=1)
+    assert "501" in fake.live  # still live at GitLab, and the page says so
+    with SessionLocal() as db:
+        view = gitlab.account_view(db, iid, now=due)
+    assert (view["minted_tokens_outstanding"], view["minted_revocations_failed"]) == (1, 1)
+
+    # Before `retry_at` GitLab is not asked again.
+    _sweep(fake, due + timedelta(seconds=30))
+    assert len(fake.revocations()) == 1
+    # GitLab is back: the retry revokes it and the page is clean again.
+    fake.revoke_answer = None
+    assert _sweep(fake, due + timedelta(minutes=1)) == {"revoked": 1, "lapsed": 0, "failed": 0}
+    assert fake.live == {} and _ledger(iid) == []
+    with SessionLocal() as db:
+        view = gitlab.account_view(db, iid, now=due)
+    assert (view["minted_tokens_outstanding"], view["minted_revocations_failed"]) == (0, 0)
+
+
+@pytest.mark.parametrize("answer, error", [
+    (httpx.Response(404, json={"message": "404 Project Not Found"}),
+     "gitlab_project_not_visible"),
+    (httpx.Response(400, json={"message": "400 Bad request"}), "gitlab_answered_400"),
+    (httpx.Response(403, json={"message": "403 Forbidden"}), "gitlab_answered_403"),
+])
+def test_an_answer_that_does_not_say_the_token_is_gone_is_not_a_revocation(answer, error):
+    """A 404 that names the project says the service account no longer sees the project.
+    The token is still live there, so its row stays."""
+    iid = _gitlab_install()
+    fake = GitLab(project_expiry="2027-12-31")
+    _stored(iid, fake)
+    _mint(iid, fake, NOW)
+    fake.revoke_answer = answer
+    assert _sweep(fake, NOW + WINDOW)["failed"] == 1
+    (row,) = _ledger(iid)
+    assert (row.attempts, row.last_error) == (1, error)
+
+
+def test_a_token_gitlab_no_longer_has_is_done():
+    """Revoked by hand at GitLab in the meantime: GitLab answers 404 for the token."""
+    iid = _gitlab_install()
+    fake = GitLab(project_expiry="2027-12-31")
+    _stored(iid, fake)
+    _mint(iid, fake, NOW)
+    fake.live.clear()
+    assert _sweep(fake, NOW + WINDOW) == {"revoked": 1, "lapsed": 0, "failed": 0}
+    assert _ledger(iid) == []
+
+
+def test_a_token_whose_row_could_not_be_written_is_revoked_at_once_and_not_handed_out(
+        monkeypatch):
+    iid = _gitlab_install()
+    fake = GitLab(project_expiry="2027-12-31")
+    _stored(iid, fake)
+    with SessionLocal() as db:
+        real_commit = db.commit
+
+        def failing_commit():
+            if any(isinstance(o, GitLabMintedToken) for o in db.new):
+                raise OperationalError("INSERT", {}, Exception("disk full"))
+            real_commit()
+        monkeypatch.setattr(db, "commit", failing_commit)
+        with pytest.raises(gitlab.GitLabError) as e:
+            gitlab.mint(db, installation_id=iid, repo_url=MEMBER, transport=fake.transport,
+                        now=NOW)
+    assert e.value.code == "gitlab_mint_not_recorded" and MINTED not in e.value.detail
+    assert fake.revocations() == [REVOKE_PATH.format(501)]
+    assert fake.live == {} and _ledger(iid) == []
+
+
+def test_the_leaders_sweep_timer_revokes_at_gitlab(monkeypatch):
+    """THE CALL. `revoke_due` is reached from the timer the leader runs, not only from a
+    test: the sweep pass revokes a token whose window ended."""
+    iid = _gitlab_install()
+    fake = GitLab(project_expiry="2099-12-31")
+    _stored(iid, fake)
+    _mint(iid, fake, datetime.now(timezone.utc) - gitlab.TOKEN_MAX_TTL)
+    fake.install(monkeypatch)
+    main._question_sweep_pass()
+    assert fake.revocations() == [REVOKE_PATH.format(501)]
+    assert fake.live == {} and _ledger(iid) == []
+
+
+def test_the_box_mints_for_a_box_held_gitlab_installation_without_the_console(monkeypatch):
+    iid = _gitlab_install()
+    fake = GitLab(project_expiry="2027-12-31")
+    _stored(iid, fake)
+    fake.install(monkeypatch)
+
+    def no_console(*a, **k):
+        raise AssertionError("the console was asked")
+    monkeypatch.setattr(sync, "_send", no_console)
+    with SessionLocal() as db:
+        out = sync.installation_token(db, installation_id=iid, repo=MEMBER)
+        assert out.status == "ok" and out.forge == "gitlab" and out.holder == "box"
+        expires = datetime.fromisoformat(out.expires_at.replace("Z", "+00:00"))
+        assert expires <= datetime.now(timezone.utc) + WINDOW + timedelta(seconds=5)
+        refused = sync.installation_token(db, installation_id=iid, repo="gitlab.com/acme/other")
+        assert refused.status == "refused" and refused.reason == "repo_not_granted"
+    # The token it handed out is on record for revocation, in another session too.
+    assert [r.gitlab_token_id for r in _ledger(iid)] == ["501"]
+
+
+def test_the_token_never_appears_in_the_catalog_body():
+    iid = _gitlab_install()
+    _stored(iid, GitLab())
+    with SessionLocal() as db:
+        body = json.dumps(sync.catalog_body(db, db.get(Installation, iid)))
+    assert SA_TOKEN not in body

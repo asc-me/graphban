@@ -32,7 +32,7 @@ from app.db import get_db
 from app.models import User
 from app.security.deps import get_current_user
 from app.services import events as events_svc
-from app.services import github_app, installation_sync, logexport, origin_app
+from app.services import github_app, gitlab, installation_sync, logexport, origin_app
 from app.services import linear as linear_svc
 from app.services import projects as projects_svc
 
@@ -596,3 +596,77 @@ def install_origin_app(installation_id: str, body: OriginAppKeyIn,
     (`origin_installation_required`): those do not act as the installation, and the refusal
     says so. Nothing is written on a refusal."""
     return _install_origin_app(db, user, body, installation_id=installation_id)
+
+
+# ---- the GitLab service account (GRPH-2859 / GRPH-P136 "GitLab") ---------------------------
+
+
+class GitLabTokenIn(BaseModel):
+    """The GitLab service account on the top-level group: the group, the account's token, and
+    the GitLab URL (gitlab.com when omitted). The token is never returned."""
+
+    group: str
+    token: str
+    base_url: str | None = None
+
+
+class GitLabRotateIn(BaseModel):
+    """Rotation names the token it replaces by its fingerprint. With `token`, that token
+    replaces the stored one; without, GitLab rotates the stored token itself."""
+
+    current_fingerprint: str
+    token: str | None = None
+
+
+def _gitlab_refusal(db: Session, exc: gitlab.GitLabError) -> Exception:
+    db.rollback()
+    if exc.code == "not_installed":
+        return HTTPException(404, exc.detail)
+    if exc.code in (gitlab.UNREACHABLE, gitlab.RATE_LIMITED):
+        return HTTPException(502, exc.detail)
+    return HTTPException(422, exc.detail)
+
+
+@router.post("/installations/{installation_id}/gitlab")
+def store_gitlab_token(installation_id: str, body: GitLabTokenIn,
+                       db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Store the GitLab service account's token on this box, the holder of a box-held `gitlab`
+    installation. GitLab is asked which account it is and when the token expires, and each
+    granted project's membership is checked with GitLab (`reachable` / `unreachable`). A
+    token GitLab refuses is 422 and nothing is written. Returns the installations view; the
+    token is never returned — the view carries its fingerprint and expiry."""
+    try:
+        row = gitlab.store_token(db, installation_id=installation_id, group=body.group,
+                                 token=body.token, base_url=body.base_url)
+    except gitlab.GitLabError as exc:
+        raise _gitlab_refusal(db, exc) from None
+    events_svc.record_user(db, user, action="gitlab_token_stored", target_type="installation",
+                           target_id=installation_id,
+                           meta={"group": row.group_path, "account": row.account_username,
+                                 "fingerprint": row.token_fingerprint})
+    db.commit()
+    return installation_sync.catalog_view(db)
+
+
+@router.post("/installations/{installation_id}/gitlab/rotate")
+def rotate_gitlab_token(installation_id: str, body: GitLabRotateIn,
+                        db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Rotate the stored GitLab service-account token. `current_fingerprint` must be the
+    stored token's fingerprint, else 409 (rule
+    `installation.gitlab_rotation_needs_fingerprint`) and nothing changes. Returns the
+    installations view with the new fingerprint and expiry."""
+    try:
+        row = gitlab.rotate(db, installation_id=installation_id,
+                            current_fingerprint=body.current_fingerprint, token=body.token)
+    except gitlab.GitLabError as exc:
+        if exc.code == gitlab.FINGERPRINT_MISMATCH:
+            db.rollback()
+            raise errors.Refused(409, exc.detail,
+                                 rule_id="installation.gitlab_rotation_needs_fingerprint") from None
+        raise _gitlab_refusal(db, exc) from None
+    events_svc.record_user(db, user, action="gitlab_token_rotated", target_type="installation",
+                           target_id=installation_id,
+                           meta={"previous_fingerprint": body.current_fingerprint,
+                                 "fingerprint": row.token_fingerprint})
+    db.commit()
+    return installation_sync.catalog_view(db)
