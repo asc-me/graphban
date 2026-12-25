@@ -257,6 +257,10 @@ def get_client(db: Session, *, org_id: str | None = None) -> LinearClient:
     Raises LinearError if no integration is linked or the token cannot be decrypted."""
     integration = get_integration(db, org_id=org_id)
     if integration is None:
+        elsewhere = held_elsewhere_row(db) if org_id is None else None
+        if elsewhere is not None:
+            # The catalog row names a token another deployment holds: no call from here.
+            raise LinearError(held_elsewhere_detail(holding_deployment(db, elsewhere)))
         raise LinearError("No Linear integration linked for this org")
     token = sec.decrypt(integration.access_token_enc)
     if not token:
@@ -491,6 +495,64 @@ def unseat_installation(db: Session) -> None:
     else:
         seated.key_fingerprint = None
     db.flush()
+
+
+# ---- a Linear row this box does not hold (GRPH-P136 "Linear on the record", part 7) -------
+#
+# The token stays on the box that completed OAuth, so a deployment that pulled the `linear`
+# catalog row from another box holds no token for it. There the row is read-only: it names
+# the deployment that holds the token, offers no action (publish, unpublish, token pull), and
+# this box makes no Linear call on its account.
+
+#: The refusal code every action on a Linear row held elsewhere answers with.
+HELD_ELSEWHERE = "linear_held_elsewhere"
+
+
+def _this_box_ids(db: Session) -> set[str]:
+    link = db.get(SyncLink, "instance")
+    return {i for i in ((link.instance_id, link.deployment_id) if link else ()) if i}
+
+
+def holding_deployment(db: Session, inst) -> str | None:
+    """None when `inst` is not a `linear` row or this box holds the token it names. Otherwise
+    the deployment that holds it: its id, or `unknown` when the row does not say. The Linear
+    token is never the org's, so an org-held `linear` row is not this box's either."""
+    if inst is None or inst.connector != CONNECTOR:
+        return None
+    if inst.holder == "box" and inst.holder_deployment_id \
+            and inst.holder_deployment_id in _this_box_ids(db):
+        return None
+    return inst.holder_deployment_id or "unknown"
+
+
+def held_elsewhere_detail(holder: str) -> str:
+    """The sentence a Linear row held elsewhere shows and every refused action names."""
+    return (f"the Linear token is held by deployment {holder}; this deployment holds no "
+            f"Linear token for this row, offers no action on it and makes no Linear call")
+
+
+def read_only_view(db: Session, inst, view: dict) -> dict:
+    """Mark the reader's view of a `linear` row this box does not hold: `read_only`, the
+    holding deployment named, and no actions. A row this box holds is returned unchanged."""
+    holder = holding_deployment(db, inst)
+    if holder is None:
+        return view
+    detail = held_elsewhere_detail(holder)
+    view.update(read_only=True, actions=[],
+                held_elsewhere={"reason": HELD_ELSEWHERE, "deployment_id": holder,
+                                "detail": detail})
+    return view
+
+
+def held_elsewhere_row(db: Session):
+    """A stored `linear` row another deployment holds, when this box has no self-host link."""
+    from app.models import Installation
+
+    for inst in db.scalars(select(Installation).where(Installation.connector == CONNECTOR)
+                           .order_by(Installation.created_at, Installation.id)):
+        if holding_deployment(db, inst) is not None:
+            return inst
+    return None
 
 
 def touch_webhook(db: Session, *, org_id: str | None = None) -> None:

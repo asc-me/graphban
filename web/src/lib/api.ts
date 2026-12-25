@@ -266,6 +266,10 @@ export interface InstallationView {
   /** `linear_link`: the existing Linear OAuth link shown on the tracker shelf (GRPH-2879).
    *  Derived on read — never saved, published or transferred from this page. */
   derived?: string;
+  /** A `linear` row whose token another deployment holds (GRPH-2882): read-only here, names
+   *  that deployment, and `actions` is empty — this deployment makes no Linear call for it. */
+  held_elsewhere?: { reason: string; deployment_id: string; detail: string } | null;
+  actions?: string[];
 }
 /** `catalog.state` is `unknown` until a pull succeeds and after one fails; the cached rows are
  *  still listed then, so an empty shelf under `unknown` is not "nothing installed". */
@@ -2341,7 +2345,17 @@ export interface PublishDestination {
   code_remote_match: { checked: boolean; projects: { project_id: string; repo_url: string }[] };
 }
 
+/** The adapter that holds this box's documents (GRPH-3018), picked by `SPEC_STORE`: `local` or
+ * `s3`. `endpoint` and `bucket` are present for `s3` only. It never carries a credential. */
+export interface SyncStoreFact {
+  adapter: string;
+  endpoint?: string;
+  bucket?: string;
+}
+
 export interface SyncStorageStatus {
+  /** Omitted when this response did not name the store. That is "not reported", not local. */
+  store?: SyncStoreFact;
   folder: SyncPathFact;
   blob_dir: SyncPathFact;
   index: { available: boolean; reason: string; chunks: number | null; mode: "vector" | "lexical" | null };

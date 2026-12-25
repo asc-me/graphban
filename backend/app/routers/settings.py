@@ -406,7 +406,14 @@ def publish_linear_installation(body: PublishIn | None = None, db: Session = Dep
     is made, and the token stays on this box. Registered before the generic publish route, so
     `linear` is never read as an installation id."""
     inst = linear_svc.seat_installation(db)
-    if inst is None:
+    elsewhere = linear_svc.held_elsewhere_row(db) if inst is None else None
+    if elsewhere is not None:
+        # The token is another deployment's: this one offers no action on its row (GRPH-2882).
+        db.rollback()
+        out = installation_sync.PublishResult(
+            status="refused", reason=linear_svc.HELD_ELSEWHERE,
+            detail=linear_svc.held_elsewhere_detail(linear_svc.holding_deployment(db, elsewhere)))
+    elif inst is None:
         db.rollback()
         out = installation_sync.PublishResult(status="refused", reason="linear_not_linked",
                                               detail=LINEAR_NOT_LINKED)
