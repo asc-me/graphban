@@ -103,6 +103,123 @@ def test_a_direct_claim_has_no_starting_stage(client, key, db):
     assert _stages(db, item) == [fs.READY, fs.BUILDING]
 
 
+# ---- 1b: the handout (GRPH-2977) -------------------------------------------------------------
+
+def _review_sign_off_merge(client, key, db, item, builder):
+    """Review, sign off and land the merge, so every stage row is closed."""
+    _ok(_mcp(client, key, "update_item", {
+        "id": item, "agent_id": builder, "status": "review",
+        "evidence": [{"kind": "url", "detail": "PR", "url": "https://github.com/o/r/pull/8"}]}))
+    reviewer = _agent(client, key, f"rev-{item}", capabilities={"instance": f"rev-{item}"})
+    assert _ok(_mcp(client, key, "claim_review", {"agent_id": reviewer,
+                                                  "wait_seconds": 0}))["claimed"]
+    _ok(_mcp(client, key, "sign_off", {"id": item, "agent_id": reviewer,
+                                       "evidence": [{"kind": "note", "detail": "read it"}]}))
+    it = db.get(Item, item)
+    db.refresh(it)
+    it.evidence = items_svc.append_evidence(it.evidence, [{
+        "kind": "url", "detail": f"{fleet_svc.MERGE_RECEIPT_PREFIX} abc", "commit": "d" * 40,
+        "url": "https://github.com/o/r/commit/ddd"}])
+    db.commit()
+
+
+def test_a_handed_out_item_has_a_starting_stage_and_its_handout_is_the_handout(
+        client, key, db):
+    """Handed out, then claimed: `starting` sits between ready and building, and handout to
+    merged runs from the start of `starting`, not from the claim. Sabotage: make
+    `handout_of` pick the first `building` row and the handout moves to the claim."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "handed out")
+    _ok(_mcp(client, key, "delegate", {"id": item, "lane": "backend", "tier": "cheap",
+                                       "agent_id": planner}))
+    child = _agent(client, key, "child", parent_agent_id=planner,
+                   capabilities={"instance": "child"})
+    assert items_svc.claim_item(db, item, child) is not None
+    _review_sign_off_merge(client, key, db, item, child)
+
+    rows = _rows(db, item)
+    assert [r.stage for r in rows] == [fs.READY, fs.STARTING, fs.BUILDING,
+                                       fs.WAITING_FOR_REVIEW, fs.REVIEWING,
+                                       fs.WAITING_TO_MERGE]
+    assert all(r.ended_at is not None for r in rows)
+    starting = rows[1]
+    assert _aware(starting.ended_at) == _aware(rows[2].started_at)
+    tl = fs.item_timeline(db, db.get(Item, item))
+    assert tl["handout_at"] == _aware(starting.started_at).isoformat()
+    want = _aware(rows[-1].ended_at) - _aware(starting.started_at)
+    assert tl["handout_to_merged_hours"] == pytest.approx(want.total_seconds() / 3600)
+    # The total still runs from ready, and time spent ready is its own stage.
+    whole = _aware(rows[-1].ended_at) - _aware(rows[0].started_at)
+    assert tl["ready_to_merged_hours"] == pytest.approx(whole.total_seconds() / 3600)
+
+
+def test_a_direct_claim_has_its_handout_at_the_claim(client, key, db):
+    """No starting stage, and the handout is the claim: the start of `building`."""
+    agent = _agent(client, key, "direct2", capabilities={"instance": "direct2"})
+    item = _item(client, key, "direct handout")
+    assert items_svc.claim_item(db, item, agent) is not None
+    _review_sign_off_merge(client, key, db, item, agent)
+
+    rows = _rows(db, item)
+    assert fs.STARTING not in [r.stage for r in rows]
+    building = next(r for r in rows if r.stage == fs.BUILDING)
+    tl = fs.item_timeline(db, db.get(Item, item))
+    assert tl["handout_at"] == _aware(building.started_at).isoformat()
+    want = _aware(rows[-1].ended_at) - _aware(building.started_at)
+    assert tl["handout_to_merged_hours"] == pytest.approx(want.total_seconds() / 3600)
+
+
+def test_a_seat_bound_to_the_item_is_a_handout(client, key, db):
+    """A drain that mints a seat bound to the item, with no delegation, has handed it out:
+    `starting` opens at the mint and closes at the bound claim. Sabotage: drop the Enrolment
+    check from `_handed_out` and the rows go ready -> building."""
+    planner = _agent(client, key, "seat-minter")
+    item = _item(client, key, "bound seat")
+    it = db.get(Item, item)
+    _, code = fleet_svc.issue_enrolment(db, project_id=it.project_id, role="worker",
+                                        minted_by=planner, item_id=item)
+    assert _stages(db, item) == [fs.READY, fs.STARTING]
+    reg = _ok(_mcp(client, key, "register_agent", {
+        "label": "seated", "branch": "gb/seat", "enrolment_code": code,
+        "capabilities": {"instance": "seated"}}))
+    assert reg["assigned"]["state"] == "claimed"
+    rows = _rows(db, item)
+    assert [r.stage for r in rows] == [fs.READY, fs.STARTING, fs.BUILDING]
+    assert fs.handout_of(rows) == _aware(rows[1].started_at)
+
+
+def test_a_revoked_seat_returns_the_item_to_ready(client, key, db):
+    planner = _agent(client, key, "seat-revoker")
+    item = _item(client, key, "revoked seat")
+    it = db.get(Item, item)
+    seat, _ = fleet_svc.issue_enrolment(db, project_id=it.project_id, role="worker",
+                                        minted_by=planner, item_id=item)
+    seat.revoked = True
+    db.commit()
+    assert _stages(db, item) == [fs.READY, fs.STARTING, fs.READY]
+
+
+def test_a_block_before_the_handout_does_not_move_it(client, key, db):
+    """Ready -> blocked -> ready -> claimed: the handout is the claim, not the block."""
+    agent = _agent(client, key, "after-block")
+    item = _item(client, key, "blocked first")
+    _ok(_mcp(client, key, "update_item", {"id": item, "status": "blocked"}))
+    _ok(_mcp(client, key, "update_item", {"id": item, "status": "next"}))
+    db.expire_all()
+    assert items_svc.claim_item(db, item, agent) is not None
+    rows = _rows(db, item)
+    assert [r.stage for r in rows] == [fs.READY, fs.BLOCKED, fs.READY, fs.BUILDING]
+    assert fs.handout_of(rows) == _aware(rows[3].started_at)
+
+
+def test_an_item_never_handed_out_has_no_handout(client, key, db):
+    item = _item(client, key, "never handed out")
+    rows = _rows(db, item)
+    assert [r.stage for r in rows] == [fs.READY]
+    tl = fs.item_timeline(db, db.get(Item, item))
+    assert tl["handout_at"] is None and tl["handout_to_merged_hours"] is None
+
+
 def test_claim_next_raw_update_reaches_the_recorder(client, key, db):
     """`_try_claim` is a raw UPDATE that never flushes the item. Sabotage: remove its
     `flow_stages_svc.record` call and the claim writes no `building` row."""
