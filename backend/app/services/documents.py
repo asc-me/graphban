@@ -503,6 +503,18 @@ def read_blob(db: Session, project_id: str, doc_id: str, backend=None) -> tuple[
     return data, doc.blob_mime
 
 
+def resolve_citations(db: Session, project_id: str, tokens: list[str]) -> dict:
+    """Every citation in one document — prose and every diagram together — in one call.
+
+    The reader sends the whole document's tokens at once (GRPH-3005): prose, list
+    items, headings and each diagram's node labels share this one batch, so a
+    document with several diagrams still makes one request. One row per token, in
+    the order sent, duplicates included; a token is looked up once however many
+    times the document repeats it. A miss is `unresolved` with a reason.
+    """
+    return prd_svc.resolve_diagram_citations(db, project_id, list(tokens or []))
+
+
 def get_document(db: Session, project_id: str, doc_id: str) -> dict:
     doc = db.get(Document, doc_id)
     if doc is None or doc.project_id != project_id:

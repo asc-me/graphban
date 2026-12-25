@@ -19,7 +19,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, prd as prd_mod, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, flow as flow_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, prd as prd_mod, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -361,6 +361,24 @@ def _parser() -> argparse.ArgumentParser:
                        help="blank means the next one, computed server-side")
     revoke = seats_do.add_parser("revoke-unused", help="throw away seats nobody redeemed")
     revoke.add_argument("--wave", default="")
+
+    flow_cmd = sub.add_parser(
+        "flow", help="where a project's build time went, for a period",
+        description=("Reads GET /api/flow, the Flow page's own read; the MCP tool get_flow "
+                     "returns the same numbers. Headline, stages, CI, findings and the slowest "
+                     "items. A value that cannot be measured prints as 'not measured', never 0. "
+                     "--json prints the payload get_flow returns."))
+    flow_cmd.add_argument("--start", default=None, help="2026-12-01 or 2026-12-01T10:00:00Z "
+                          "(default: 7 days before --end)")
+    flow_cmd.add_argument("--end", default=None, help="default: now")
+    flow_cmd.add_argument("--compare", choices=("previous", "date", "release"), default=None,
+                          help="compare with the previous period, or the same length before --at")
+    flow_cmd.add_argument("--at", default=None, help="with --compare date|release: the moment "
+                          "the 'before' side ends")
+    flow_cmd.add_argument("--label", default=None, help="a release's name, carried back")
+    flow_cmd.add_argument("--prd", default=None)
+    flow_cmd.add_argument("--line", default=None)
+    flow_cmd.add_argument("--kind", choices=("feature", "fix", "chore"), default=None)
 
     agents = sub.add_parser(
         "agents", help="the roster, and re-tasking one",
@@ -2368,6 +2386,15 @@ def cmd_seats(args) -> int:
     return 0
 
 
+def cmd_flow(args) -> int:
+    """The Flow page in a terminal (GRPH-2986). Computes nothing: prints the server's read."""
+    url, project = _server(args), _project(args, "flow")
+    page = authenticated(url, act="flow").call(
+        "GET", flow_mod.path(project, **{k: getattr(args, k) for k in flow_mod.PARAMS}))
+    _out(flow_mod.view(page), flow_mod.render(page, PROG), args.as_json)
+    return 0
+
+
 def cmd_agents(args) -> int:
     if args.act == "role":
         url = _server(args)
@@ -2652,7 +2679,7 @@ def cmd_update(args) -> int:
 
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
             "doctor": cmd_doctor, "setup": cmd_setup, "adopt": cmd_adopt, "fleet": cmd_fleet, "mcp": mcp_mod.cmd_mcp, "seats": cmd_seats,
-            "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
+            "flow": cmd_flow, "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
             "clean": cmd_clean, "rules": cmd_rules, "prd": cmd_prd, "harness": cmd_harness,
             "server": cmd_server}
 

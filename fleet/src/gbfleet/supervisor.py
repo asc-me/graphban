@@ -62,7 +62,7 @@ from .observe import NEVER_REGISTERED, ChildRecord
 from .seat import Seat, instruction_for
 from .spawn import (
     REGISTRATION_WINDOW, Child, Launch, LaunchFailed, ModelLimited, NeverRegistered, Reason,
-    VendorLimit, await_registration, build_holdings, review_holdings,
+    VendorLimit, await_registration, build_holdings, review_holdings, timed_test_seconds,
     spawn, stop,
 )
 from .spawn import _resolved
@@ -1409,7 +1409,9 @@ def start_one(
     # child that starts in an unbuilt tree and reports green tests is the worse
     # outcome. `prepare` no-ops when `.gbagent.toml` has no [setup]; a setup that
     # fails refuses the spawn (SetupFailed ⊂ ConfigRefused).
+    setup_began = time.monotonic()
     prepare(tree.path)
+    setup_seconds = round(time.monotonic() - setup_began, 3)
     if seat.block is not None and seat.item:
         # GRPH-2837. Read from the checked-out branch, so a parent that resumes a stopped
         # one is told which pieces that one finished. GRPH-2839: what the last bounce sent
@@ -1436,6 +1438,7 @@ def start_one(
         shim_dir=shim_mod.build(workspace / "shim", deny=deny, allow=allow),
     )
     child.role = seat.role
+    child.setup_seconds = setup_seconds
     if seat.block is not None:
         # Before `on_spawned`, which persists the child: a takeover has to read this cap.
         child.wall_clock_cap = seat.block.wall_clock(limits.child_wall_clock)
@@ -7445,6 +7448,11 @@ def _report_exits(children: list[Child], client: Graphban, wave: "Wave | None" =
             turn_budget=child.turn_budget,
             exit_meaning=meaning,
             diff_shape=child.diff_shape,
+            # GRPH-2981: on the exit post already sent, so no call is added. None is dropped
+            # by the server's merge, which reads as not measured.
+            setup_seconds=getattr(child, "setup_seconds", None),
+            test_seconds=(timed_test_seconds(child.log_dir)
+                          if getattr(child, "log_dir", None) else None),
             **facts,
             **_session_post(child),
         )

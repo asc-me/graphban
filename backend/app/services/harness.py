@@ -1080,6 +1080,8 @@ def row_dict(row: AttemptTelemetry) -> dict:
         "turns_used": row.turns_used,
         "turn_budget": row.turn_budget,
         "wall_seconds": row.wall_seconds,
+        "setup_seconds": row.setup_seconds,
+        "test_seconds": row.test_seconds,
         "tokens_in": row.tokens_in,
         "tokens_out": row.tokens_out,
         "token_source": row.token_source,

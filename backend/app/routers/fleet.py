@@ -939,6 +939,10 @@ class AttemptIn(BaseModel):
     #: GRPH-2715. `gbfleet qwen-ledger` sets this so a days-later token fill does not
     #: move `reported_at`. Absent or false is an ordinary exit post.
     backfill: bool | None = None
+    #: GRPH-2981. Seconds spent preparing the worktree and running declared tests. Absent
+    #: from an older `gbfleet`, which reads as not measured.
+    setup_seconds: float | None = Field(default=None, ge=0, le=86400)
+    test_seconds: float | None = Field(default=None, ge=0, le=86400)
 
 
 @router.post("/attempts")
@@ -985,6 +989,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "last_turn_at": harness_svc._aware(body.last_turn_at),
             "context_full": body.context_full,
             "served_model": (body.served_model or "").strip() or None,
+            "setup_seconds": body.setup_seconds, "test_seconds": body.test_seconds,
         }, backfill=bool(body.backfill))
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that

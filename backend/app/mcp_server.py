@@ -55,6 +55,7 @@ from app.services import design_sets as design_sets_svc
 from app.services import documents as documents_svc
 from app.services import drains as drains_svc
 from app.services import handles
+from app.services import flow as flow_svc
 from app.services import harness as harness_svc
 from app.services import rules as rules_svc
 from app.services import scans as scans_svc
@@ -764,6 +765,18 @@ TOOLS: list[dict[str, Any]] = [
             "below_floor: NOT a saving; quote only with its n."
         ),
         "inputSchema": {"type": "object", "properties": {"window_days": {"type": "integer"}}},
+    },
+    {
+        "name": "get_flow",
+        "description": (
+            "Build flow for a period (default 7 days): headline, stage bar, CI, findings, "
+            "slowest items; `compare` adds a baseline. Unmeasured is null, not 0."
+        ),
+        "inputSchema": {"type": "object", "properties": {
+            "start": {"type": "string"}, "end": {"type": "string"},
+            "compare": {"enum": ["previous", "date", "release"]},
+            "at": {"type": "string"}, "prd": {"type": "string"}, "line": {"type": "string"},
+            "kind": {"type": "string"}}},
     },
     {
         "name": "set_entitlement",
@@ -1789,7 +1802,7 @@ _PROJECT_SCOPED = {
     "open_design", "put_preamble", "put_set_constraints",
     "confirm_tier", "get_design_set",
     "compile_prompts", "put_canvas", "file_finding", "resolve_finding", "propose_rule",
-    "tier_savings", "add_to_drain", "remove_from_drain", "create_project_link",
+    "tier_savings", "get_flow", "add_to_drain", "remove_from_drain", "create_project_link",
     "remove_project_link", "list_project_links", "put_contract", "get_contract",
 }
 # Tools that ACCEPT `project_id`, which is a different question from the one above.
@@ -1849,6 +1862,8 @@ _READ_ONLY = {
     "list_threads",
     # GRPH-P117: the savings rollup `GET /api/harness/savings` reads; it writes nothing.
     "tier_savings",
+    # GRPH-2986: the Flow page's read (`GET /api/flow`); it writes nothing.
+    "get_flow",
     # GRPH-2576: a drain reads whether a link is open or gone. It writes nothing.
     "list_project_links",
     # GRPH-2580: both ends read the contract. It writes nothing.
@@ -2135,6 +2150,7 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
     "list_entitlements": {"type": "object", "properties": {"entitlements": {"type": "array"}}},
     "tier_savings": {"type": "object", "properties": {
         "floor": {"type": "integer"}, "scorers": {"type": "array"}}},
+    "get_flow": {"type": "object", "properties": {"findings": {"type": ["array", "null"]}}},
     "get_rule_toggles": {"type": "object", "properties": {"toggles": {"type": "array"}}},
     "propose_rule": {"type": "object", "properties": {"id": {"type": "integer"}}},
     "bench": {"type": "object", "properties": {"id": {"type": "string"}}},
@@ -2891,7 +2907,7 @@ _FILTER_READS = frozenset({
     "collision_clusters",
     "fleet_status", "get_code_map", "graph_query", "search_code", "scan_status",
     "scans_due", "prd_acceptance", "learning_loop", "search_docs", "list_threads",
-    "tier_savings", "list_project_links",
+    "tier_savings", "get_flow", "list_project_links",
 })
 
 
@@ -4793,6 +4809,32 @@ def tool_tier_savings(call: ToolCall) -> Any:
     return harness_svc.savings(db, pid, window_days=window)
 
 
+def tool_get_flow(call: ToolCall) -> Any:
+    """The Flow page's read (GRPH-2986), from the service `GET /api/flow` calls, so the page,
+    this tool and `gban flow` cannot disagree. Only `merged` (one row per merged item, which
+    the page draws as a table and an agent does not need to act) is left out."""
+    db, args, pid = call.db, call.args, call.pid
+    for name in ("start", "end", "at", "prd", "line", "kind", "compare"):
+        if args.get(name) is not None and not isinstance(args[name], str):
+            raise errors.Validation(f"{name} must be a string")
+    out = flow_svc.page(
+        db, pid, start=flow_svc.parse_moment(args.get("start"), "start"),
+        end=flow_svc.parse_moment(args.get("end"), "end"),
+        filters=flow_svc.Filters(prd=args.get("prd") or None, line=args.get("line") or None,
+                                 kind=args.get("kind") or None),
+        compare_with=args.get("compare") or None,
+        at=flow_svc.parse_moment(args.get("at"), "at"))
+    return flow_view(out)
+
+
+#: What the tool and `gban flow` leave out of the page's payload: the per-item merged table.
+FLOW_OMITTED = ("merged",)
+
+
+def flow_view(page: dict) -> dict:
+    return {k: v for k, v in page.items() if k not in FLOW_OMITTED}
+
+
 def tool_report_entitlement_event(call: ToolCall) -> Any:
     db, args, key, session_id, pid = call.db, call.args, call.key, call.session_id, call.pid
     me = _agent_for_call(db, key, args, session_id)
@@ -6291,6 +6333,7 @@ TOOL_HANDLERS: dict[str, Callable[[ToolCall], Any]] = {
     "propose_rule": tool_propose_rule,
     "list_entitlements": tool_list_entitlements,
     "tier_savings": tool_tier_savings,
+    "get_flow": tool_get_flow,
     "report_entitlement_event": tool_report_entitlement_event,
     "report_utilization": tool_report_utilization,
     "set_entitlement": tool_set_entitlement,
