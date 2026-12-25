@@ -211,3 +211,27 @@ def test_the_poll_reads_bounced_outside_items_and_returns_one_on_a_new_head(db, 
     db.expire_all()
     got = db.get(Item, item.id)
     assert got.status == "review" and got.pr["head"] == _sha("h2")
+
+
+def test_an_agent_cannot_close_an_ordinary_item_as_not_reviewed(client, auth, db):
+    """`not_reviewed` is written only by the outside-review poll. It is not a kind a caller
+    may send: `resolve_item` refuses it, and the MCP `update_item` carries no resolution."""
+    import json
+
+    assert items_svc.NOT_REVIEWED not in items_svc.RESOLUTION_KINDS
+    plain = items_svc.create_item(db, title="ordinary", project_id="alpha", status="review")
+    with pytest.raises(items_svc.ResolutionRefused):
+        items_svc.resolve_item(db, plain.id, kind=items_svc.NOT_REVIEWED, of="",
+                               reason="trying", actor="agent-1")
+    key = client.post("/api/api-keys", json={"name": "k", "project_id": "alpha"},
+                      headers=auth).json()["plaintext"]
+    r = client.post("/api/mcp", json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "update_item", "arguments": {
+            "id": plain.id, "status": "done",
+            "resolution": {"kind": items_svc.NOT_REVIEWED, "reason": "trying"}}}},
+        headers={"X-API-Key": key}).json()["result"]
+    assert r.get("isError"), json.dumps(r)[:300]
+    db.expire_all()
+    got = db.get(Item, plain.id)
+    assert got.status != "done" and not got.resolution
