@@ -291,6 +291,20 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "request_review",
+        "description": "Ask for an independent review of a GitHub PR: files one item in review; returns it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pr": {"type": "string"},
+                "acceptance": {"type": "array", "items": {"type": "string"}},
+                "title": {"type": "string"},
+            },
+            "required": ["pr", "acceptance"],
+        },
+        "outputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
+    },
+    {
         "name": "update_item",
         "description": "Patch an item's fields or status; returns the item.",
         "inputSchema": {
@@ -1795,7 +1809,7 @@ TOOLS: list[dict[str, Any]] = [
 
 # Project-scoped tools accept an optional `project_id` that overrides the key's project.
 _PROJECT_SCOPED = {
-    "create_item", "search_items", "add_memory", "search_memory", "get_lessons",
+    "create_item", "request_review", "search_items", "add_memory", "search_memory", "get_lessons",
     "get_backlog", "suggest_next", "generate_digest", "link_items", "unlink_items", "claim_next", "next_cluster",
     "describe_code", "get_code_map", "code_neighbors", "search_code", "graph_query",
     "link_code", "unlink_code", "record_scan", "scan_status", "scans_due", "create_prd",
@@ -4026,6 +4040,18 @@ def tool_list_projects(call: ToolCall) -> Any:
     ]}
 
 
+def tool_request_review(call: ToolCall) -> Any:
+    from app.services import outside_review
+
+    db, args, key, pid = call.db, call.args, call.key, call.pid
+    projects_svc.refuse_if_archived(db, pid, "request_review")
+    item = outside_review.request_review(
+        db, project_id=pid, pr=args["pr"], acceptance=args.get("acceptance") or [],
+        title=args.get("title"),
+        submitted_by=fleet_svc.caller_identity(args.get("agent_id"), key))
+    return _item_dict(item)
+
+
 def tool_create_item(call: ToolCall) -> Any:
     db, args, key, session_id = call.db, call.args, call.key, call.session_id
     allowed, pid = call.allowed, call.pid
@@ -5738,6 +5764,9 @@ def tool_get_prd(call: ToolCall) -> Any:
         # `[]`, so it cannot be read as "there are none".
         **({} if back_read else
            {"reference_documents": documents_svc.references_for(db, prd_id=prd.id)}),
+        # GRPH-3008: what cites this PRD, from the stored table. Null with `not_built`
+        # while the table is not built, never `[]`. Not the filing side's to read either.
+        **({} if back_read else citations_svc.cited_by_prd(db, prd)),
         **({"filed_from": prd.filed_from} if prd.filed_from else {}),
     }
 
@@ -5804,7 +5833,9 @@ def tool_update_prd(call: ToolCall) -> Any:
             db, updated, closed_by=f"agent:{agent_id or key.name or key.id}")
         _record_prd_through_link(db, key, updated, "withdraw_through_link", agent_id)
     # GRPH-3011: what the stored body does not draw or resolve. Never a refusal.
-    return _prd_dict(updated) | citations_svc.write_feedback(db, updated.project_id, updated.body)
+    # GRPH-3008: other sources' citations this save broke by removing or renaming a heading.
+    return (_prd_dict(updated) | citations_svc.write_feedback(db, updated.project_id, updated.body)
+            | {"broken_citations": getattr(updated, "broken_citations", [])})
 
 
 def tool_answer_grill(call: ToolCall) -> Any:
@@ -6324,6 +6355,7 @@ TOOL_HANDLERS: dict[str, Callable[[ToolCall], Any]] = {
     "setup_project": tool_setup_project,
     "list_projects": tool_list_projects,
     "create_item": tool_create_item,
+    "request_review": tool_request_review,
     "update_item": tool_update_item,
     "search_items": tool_search_items,
     "add_memory": tool_add_memory,

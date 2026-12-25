@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   items: vi.fn(),
   prdRenumbers: vi.fn(),
   specLibrary: vi.fn(),
+  updatePrd: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -39,6 +40,7 @@ vi.mock("@/lib/api", () => ({
     items: mocks.items,
     prdRenumbers: mocks.prdRenumbers,
     specLibrary: mocks.specLibrary,
+    updatePrd: mocks.updatePrd,
   },
 }));
 
@@ -72,11 +74,11 @@ function coverage(): PrdCoverage {
 // setTimeout that ran after jsdom was gone ("window is not defined"), turning a passing run red.
 const clients: QueryClient[] = [];
 
-async function show(status: string, at = "") {
+async function show(status: string, at = "", extra: Record<string, unknown> = {}) {
   mocks.prd.mockResolvedValue({
     id: "GRPH-P103", title: "Closed one", status, version: "v1.0",
     linked: [], updated_at: "2026-12-01", project_id: "core",
-    body: "## S1\n\nBuild it.", created_at: "2026-11-01",
+    body: "## S1\n\nBuild it.", created_at: "2026-11-01", ...extra,
   });
   // Two items carrying the PRD's prd_id and one that does not; none linked explicitly.
   mocks.items.mockResolvedValue([
@@ -207,5 +209,50 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     expect(screen.getByTestId("prd-source")).not.toHaveAttribute("readonly");
     expect(screen.getByRole("button", { name: "Expand" })).toBeEnabled();
     expect(screen.getByTestId("prd-grill")).toBeEnabled();
+  });
+});
+
+describe("what cites this PRD (GRPH-3008)", () => {
+  it("lists each citation from cited_by, linking a citing PRD", async () => {
+    await show("draft", "", {
+      cited_by_state: "built",
+      cited_by: [
+        { source_kind: "prd", source_id: "GRPH-P9", title: "Upstream", token: "@prd:GRPH-P103#S1" },
+        { source_kind: "item", source_id: "GRPH-77", title: "A task", token: "@prd:GRPH-P103" },
+      ],
+    });
+    await openTab("Linked");
+    const list = screen.getByTestId("cited-by");
+    expect(list).toHaveTextContent("Cited by · 2");
+    const rows = within(list).getAllByTestId("cited-by-row");
+    expect(rows[0]).toHaveAttribute("href", "/prds/GRPH-P9");
+    expect(rows[0]).toHaveTextContent("@prd:GRPH-P103#S1");
+    expect(rows[1]).toHaveTextContent("A task");
+  });
+
+  it("says nothing cites it on an empty list, and not built on a null one", async () => {
+    await show("draft", "", { cited_by_state: "built", cited_by: [] });
+    await openTab("Linked");
+    expect(screen.getByTestId("cited-by-empty")).toHaveTextContent("Nothing cites this.");
+    cleanup();
+    await show("draft", "", { cited_by_state: "not_built", cited_by: null });
+    await openTab("Linked");
+    expect(screen.getByTestId("cited-by-not-built")).toBeInTheDocument();
+    expect(screen.queryByTestId("cited-by-empty")).toBeNull();
+  });
+
+  it("names the citations a save broke, and the save is not refused", async () => {
+    mocks.updatePrd.mockResolvedValue({
+      id: "GRPH-P103", status: "draft",
+      broken_citations: [{ source_kind: "prd", source_id: "GRPH-P9", token: "@prd:GRPH-P103#S1" }],
+    });
+    await show("draft");
+    const user = userEvent.setup();
+    await user.type(screen.getByTestId("prd-source"), "x");
+    await user.click(screen.getByTestId("prd-save"));
+    const notice = await screen.findByTestId("broken-citations");
+    expect(mocks.updatePrd).toHaveBeenCalled();
+    expect(notice).toHaveTextContent("Saved.");
+    expect(within(notice).getByTestId("broken-citation")).toHaveTextContent("GRPH-P9 cites @prd:GRPH-P103#S1");
   });
 });

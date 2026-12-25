@@ -733,6 +733,34 @@ def post_github_token(body: GithubTokenIn, db: Session = Depends(get_db),
         raise HTTPException(404, str(exc)) from exc
 
 
+@router.post("/gitlab-token")
+def post_gitlab_token(body: GithubTokenIn, db: Session = Depends(get_db),
+                      key: ApiKey = Depends(get_agent_key)):
+    """The installation holder's GitLab token for this drain host's repository (GRPH-2862).
+
+    Same credential and body as `/github-token`. A repository on no GitLab host, no GitLab
+    installation granted on it, or a holder that gives no token (`gitlab_token_missing`,
+    `gitlab_token_unavailable`, …) is a 422 naming the holder and why; the host does not fall
+    back to `gh`. The token is returned to the asking host only.
+    """
+    from app.services import drains as drains_svc
+
+    pid = _watcher_project(db, key, body.project_id)
+    try:
+        agent = fleet_svc.minter_for(db, body.agent_id or "", key)
+    except fleet_svc.NotYourAgent as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        return drains_svc.grant_gitlab_token(
+            db, project_id=pid, agent_id=agent, api_key_id=key.id,
+            drain_ref=body.drain or "", scope_ref=body.scope or "", host=body.host,
+            host_id=body.host_id, allowed_project_ids=authz.key_writable_ids(db, key))
+    except drains_svc.DrainRefused as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except drains_svc.DrainNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 class DrainCycleIn(BaseModel):
     """One finished cycle on a host of a drain (GRPH-2627).
 

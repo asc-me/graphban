@@ -1176,10 +1176,12 @@ def _refuse_outside_scopes(db: Session, drain: Drain, *, host: str, agent_id: st
 
 
 def _known_commits(db: Session, item_id: str) -> list[str]:
-    """The commits gbfleet recorded on the item that owns a lapsed lease's branch (GRPH-2990).
+    """The heads gbfleet recorded on the item that owns a lapsed lease's branch (GRPH-2990).
 
-    A `gbfleet: committed` note is written by the supervisor that reaped the item's own
-    child, so a branch tip among these is the item's own known work — the lease lapsed while
+    Every note that names a head counts, not only `gbfleet: committed` (GRPH-3059): a build
+    outcome, a trunk merge and a rebase name one too, and an item's first commit may be on
+    the build outcome alone. The base a branch was cut from is not a head. The supervisor
+    writes them all about the item's own branch, so a branch tip among these is the item's own known work — the lease lapsed while
     its child kept building — not somebody else's push. The caller takes such a cluster over
     from that tip instead of holding it for a person; a tip the ledger does not know holds."""
     from app.services import items as items_svc
@@ -1188,7 +1190,9 @@ def _known_commits(db: Session, item_id: str) -> list[str]:
     if item is None:
         return []
     seen: list[str] = []
-    for sha in items_svc.committed_commits(item.evidence):
+    for sha in (*items_svc.committed_commits(item.evidence),
+                *items_svc.recorded_heads(item.evidence),
+                *(sha for _i, _branch, sha in items_svc.branch_heads(item.evidence))):
         if sha not in seen:
             seen.append(sha)
     return seen
@@ -2271,6 +2275,100 @@ def _pull_github_token(db: Session, drain: Drain, now: datetime) -> dict | None:
         "repository": f"{owner}/{rname}", "installation_id": inst.id, "holder": inst.holder,
         "identity": f"the GitHub App installation on {label or owner} (held by {who})",
         "app": {"slug": "", "name": "", "owner": label},
+    }
+
+
+def grant_gitlab_token(db: Session, *, project_id: str, agent_id: str, api_key_id: str,
+                       drain_ref: str = "", scope_ref: str = "", host: str,
+                       host_id: str | None = None,
+                       allowed_project_ids: Iterable[str] | None = None,
+                       now: datetime | None = None) -> dict:
+    """The holder's GitLab token for a drain host's repository (GRPH-2862, P136 "GitLab").
+
+    `gbfleet` opens, updates and merges a merge request with this token. The repository is
+    the drain's own (a host cannot name another), on `gitlab.com` or any other GitLab host a
+    person named on an installation. The token comes from the installation's holder through
+    the box's cache (`installation_sync.forge_token`): minted here with the stored service
+    account's token when this box holds it, pulled from the org — a project access token that
+    expires within the hour — when the org does. Two calls for one repository inside one
+    `expires_at` make one token call.
+
+    Every refusal names the holder and its reason. A missing token is that; an org that
+    answers `gitlab_token_unavailable` is that, and the box never hands out a stored
+    service-account token in its place. Nothing here falls back to `gh`.
+    """
+    from app.services import gitlab, installation_sync
+    from app.services import projects as projects_svc
+
+    now = now or datetime.now(timezone.utc)
+    allowed = {project_id, *(allowed_project_ids or ())}
+    if (drain_ref or "").strip():
+        drain = get(db, project_id, drain_ref)
+    elif (scope_ref or "").strip():
+        drain, key = _lease_drain_for_scope(db, scope_ref, allowed)
+        if drain is None:
+            raise DrainNotFound(f"{key} is in no drain")
+    else:
+        raise DrainRefused("name the drain, or the scope this host serves")
+    if not (host or "").strip():
+        raise DrainRefused("declare the host this token is for")
+    raw = drain.repo
+    if raw is None:
+        project = db.get(Project, drain.project_id)
+        raw = project.repo_url if project is not None else None
+    try:
+        repo_url = projects_svc.normalize_repo_url(raw) or ""
+    except ValueError:
+        repo_url = ""
+    if not repo_url:
+        raise DrainRefused(
+            "this drain has no repository recorded, so there is nothing to scope a token to")
+    if not gitlab.is_gitlab_repo(db, repo_url):
+        raise DrainRefused(f"{repo_url} is not on a GitLab host this box serves "
+                           f"(gitlab.com, or a host named on a GitLab installation)")
+    rhost, _, path = repo_url.partition("/")
+    inst = gitlab.installation_for(db, drain.project_id, repo_url)
+    if inst is None:
+        raise DrainRefused(f"no GitLab installation is granted on {repo_url}, so there is no "
+                           f"holder to ask for a token; gh is not tried")
+    who = gitlab.holder_words(db, inst)
+
+    def ask():
+        got = installation_sync.forge_token(db, installation_id=inst.id, repo=repo_url, now=now)
+        when = None
+        if got.status == "ok" and got.token and got.expires_at:
+            try:
+                when = datetime.fromisoformat(got.expires_at.replace("Z", "+00:00"))
+            except ValueError:
+                when = None
+            if when is not None and when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+        return got, when
+
+    minted, expires = ask()
+    if expires is not None and minted.cached and expires - now < _PULL_MIN_LIFE:
+        installation_sync.forget_token(db, installation_id=inst.id, repo=repo_url)
+        minted, expires = ask()
+    if minted.status != "ok" or not minted.token:
+        why = minted.reason or minted.status
+        if minted.detail:
+            why = f"{why}: {minted.detail}"
+        raise DrainRefused(f"no GitLab token from the holder ({who}) for {repo_url}: {why}")
+    if expires is None or expires <= now:
+        raise DrainRefused(
+            f"the holder ({who}) answered a token for {repo_url} with no readable expiry")
+    label = (inst.account_label or "").strip()
+    return {
+        "token": minted.token,
+        "expires_at": min(expires, now + TOKEN_TTL).isoformat(),
+        "repository": path,
+        "base_url": f"https://{rhost}",
+        "kind": "gitlab",
+        "forge": "gitlab",
+        "holder": inst.holder,
+        "installation_id": inst.id,
+        "identity": f"the GitLab service account on {label or path.split('/')[0]} "
+                    f"(held by {who})",
     }
 
 

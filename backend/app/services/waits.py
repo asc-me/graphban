@@ -928,7 +928,8 @@ def triage_blockers(db: Session, project_id: str | None = None,
     cands = list(items_svc.list_items(db, project_id=project_id, status="blocked"))
     if include_open_questions:
         seen = {it.id for it in cands}
-        cands += [it for it in items_svc.list_items(db, project_id=project_id)
+        # Open items only: a finished item holds no open decision (GRPH-3063).
+        cands += [it for it in items_svc.list_items(db, project_id=project_id, open_only=True)
                   if it.id not in seen and _open_decision_state(it) is not None]
     for it in cands:
         until = _aware(it.snoozed_until)

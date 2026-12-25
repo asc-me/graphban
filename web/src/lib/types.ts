@@ -2267,7 +2267,28 @@ export interface Prd extends PrdSummary {
   watcher_merge?: boolean;
   /** GRPH-2406: who set the opt-in last; null when never set. */
   watcher_opt_in_source?: WatcherOptInSource;
+  /** GRPH-3008: what cites this PRD. Null while the citation table is not built; `[]` means
+   *  the table was read and nothing cites it. Older servers leave both out. */
+  cited_by?: CitedBy[] | null;
+  cited_by_state?: CitedByState;
+  /** GRPH-3008: on a save's reply only — other sources' citations into a heading the save
+   *  removed or renamed. The save is stored either way. Null while the table is not built. */
+  broken_citations?: BrokenCitation[] | null;
 }
+
+/** GRPH-3008: `built` once the citation table holds every stored body's citations. */
+export type CitedByState = "built" | "not_built";
+
+/** GRPH-3008: one stored citation that targets the thing read. `source_id` is a PRD or item
+ *  key, or a document id. */
+export interface CitedBy {
+  source_kind: "prd" | "item" | "preamble" | "reference" | "contract";
+  source_id: string;
+  title: string;
+  token: string;
+}
+
+export type BrokenCitation = Omit<CitedBy, "title">;
 
 /** GRPH-2406, GRPH-2726: `person` switched on the PRD's page; `project_setting` turned on at approval by
  * the project's override; `org_setting` turned on at approval by the org default the project inherits. */
@@ -5355,6 +5376,14 @@ export interface FlowComparison {
   values: Record<"items_merged" | "median_hours" | "p90_hours" | "no_bounce_share" | "total_hours" | "item_count", FlowCompared>;
 }
 
+export interface FlowMergeWaitLeftOut {
+  count: number;
+  reasons: { reason: string; count: number }[];
+  /** At most 20 of them; `count` is all. */
+  items: string[];
+  sentence: string;
+}
+
 export interface FlowPage {
   project_id: string;
   filters: { prd: string | null; line: string | null; kind: string | null };
@@ -5368,6 +5397,8 @@ export interface FlowPage {
   ci: FlowCiPanel;
   findings: FlowFinding[] | null;
   findings_held: { reason: string; min_items: number; item_count: number } | null;
+  /** GRPH-3035: items whose merge wait was left out because their PR could not be read. */
+  merge_wait_left_out: FlowMergeWaitLeftOut | null;
   slowest: FlowItemRow[];
   merged: { item: string; ready_to_merged_hours: number; bounced: boolean }[];
   available_filters: { prds: string[]; lines: string[]; kinds: string[] };

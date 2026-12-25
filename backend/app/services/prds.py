@@ -337,6 +337,9 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
     # object every keystroke, or echoes an unchanged body back, must not read as an edit —
     # otherwise "the body has absorbed the grill" becomes true by autosave.
     body_changed = fields.get("body") is not None and fields["body"] != prd.body
+    # GRPH-3009: section citations are checked against the baseline once there is one, so
+    # a draft edit to an approved PRD breaks nothing; only a rebaseline can.
+    old_body = citable_body(db, prd)
     if body_changed:
         prd.body_updated_at = utcnow()
     for key in ("title", "status", "body"):
@@ -349,8 +352,16 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
         # table is built (a save during a rebuild is never blocked); never refuses the save.
         citations_svc.record(db, project_id=prd.project_id, source_kind="prd",
                              source_id=prd.id, body=prd.body)
+        # GRPH-3008: other sources' citations into a heading this save removed or renamed.
+        # Reported on the reply, never a refusal; null while the table is not built.
+        broken = citations_svc.broken_by_prd_save(db, prd, old_body,
+                                                  citable_body(db, prd))
+    else:
+        broken = []
     db.commit()
     db.refresh(prd)
+    # A plain attribute, not a column: the reply to this save reads it (REST and MCP).
+    prd.broken_citations = broken
     return prd
 
 
@@ -4165,6 +4176,13 @@ def freeze_baseline(db: Session, prd: Prd) -> PrdVersion:
     )
     db.add(row)
     prd.pending_rebaseline = None
+    db.flush()
+    if existing is not None:
+        from app.services import citations as citations_svc
+
+        # GRPH-3009: the new baseline is what section citations into this PRD now resolve
+        # against; refresh their stored status. Never refuses the approval.
+        citations_svc.broken_by_prd_save(db, prd, existing.body, row.body)
     db.commit()
     db.refresh(row)
     # Every classification was made against the intent this just superseded (GRPH-249).
@@ -13587,7 +13605,8 @@ def _file_block(db: Session, prd: Prd, block: dict, prs: list[dict], context: st
     The record is what a drain recognises a block by (`gbfleet.block.block_of`). An
     unplaced piece does not block the item: its parent places it (P141). A design gate on
     any of its sections does. Touchpoints are the block's, and any the caller typed for
-    one of its sections.
+    one of its sections. When a piece is unplaced, the graph did not place every clause:
+    its sections' own paths are added too, as `_file_beside_blocks` does (GRPH-3056).
     """
     from app.services import blocks as blocks_svc
 
@@ -13599,6 +13618,7 @@ def _file_block(db: Session, prd: Prd, block: dict, prs: list[dict], context: st
         f"## {section}\n\n{text}" for section, text in texts.items())
     in_body = {c for text in texts.values() for c in parse_acceptance_text(text)}
     names = ", ".join(pr["section"] for pr in prs)
+    unplaced = any(piece["unplaced"] for piece in block["pieces"])
     # The section text may quote a block. An item carries one record, and it is ours.
     description = _compose_task(
         prd, blocks_svc.unfenced(body), [c for c in block["clauses"] if c not in in_body],
@@ -13610,7 +13630,8 @@ def _file_block(db: Session, prd: Prd, block: dict, prs: list[dict], context: st
         section=prs[0]["section"],
         fidelity="high" if any(pr["fidelity"] == "high" for pr in prs) else "low",
         touchpoints=list(dict.fromkeys(
-            [*block["touchpoints"], *(t for pr in prs for t in pr["_given"])])),
+            [*block["touchpoints"], *(t for pr in prs for t in pr["_given"]),
+             *(t for pr in prs for t in pr["touchpoints"] if unplaced)])),
         blocker="\n".join(dict.fromkeys(
             pr["_gate_blocker"] for pr in prs if pr["_gate_blocker"])))
 
@@ -15352,12 +15373,24 @@ def _resolve_prd(db: Session, project_id: str, prd_id: str, heading: str) -> tup
     if not heading:
         return "resolved", ""
     want = _section_key(heading)
-    hits = [title for title in parse_sections(prd.body or "") if _section_key(title) == want]
+    hits = [title for title in parse_sections(citable_body(db, prd))
+            if _section_key(title) == want]
     if not hits:
         return "unresolved", "renamed section"
     if len(hits) > 1:
         return "unresolved", "ambiguous section"
     return "resolved", ""
+
+
+def citable_body(db: Session, prd: Prd) -> str:
+    """The body a section citation into this PRD is checked against (GRPH-3009).
+
+    An approved PRD is cited by its baseline, not its live draft: a heading added to the
+    draft after approval is not yet agreed intent, and a heading the draft dropped still
+    is until a rebaseline freezes the change. A PRD never approved is cited by its body.
+    """
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
+    return (base.body if base is not None else prd.body) or ""
 
 
 def _stack_names(record) -> set[str]:

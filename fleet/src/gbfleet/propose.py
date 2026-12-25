@@ -112,6 +112,30 @@ def _git_config(repo: Path) -> Path | None:
         return None
 
 
+def remote_url(repo: Path, remote: str = "origin") -> str:
+    """`remote`'s url in the repository at `repo`, read off disk; "" when unknown."""
+    config = _git_config(repo)
+    if config is None:
+        return ""
+    try:
+        lines = config.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    section = ""
+    want = f'[remote "{remote}"]'
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith("["):
+            section = line
+            continue
+        if section != want or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.strip().lower() == "url":
+            return value.strip()
+    return ""
+
+
 def remote_host(repo: Path, remote: str = "origin") -> str:
     """The host of `remote`'s url in the repository at `repo`, lowercased; "" when unknown.
 
@@ -143,6 +167,14 @@ def remote_host(repo: Path, remote: str = "origin") -> str:
     return ""
 
 
+def on_gitlab(repo: Path) -> bool:
+    """True when `repo`'s remote is on a GitLab host (GRPH-2862). The forge calls of the
+    merge path ask this and go to `gitlab_remote` instead of `gh`; every gate around them
+    is the same code for both forges."""
+    from . import gitlab_remote
+    return gitlab_remote.remote(repo) is not None
+
+
 def origin_refusal(repo: Path) -> subprocess.CompletedProcess | None:
     """A failed answer, made without running `gh`, when `repo` is an Origin repository.
 
@@ -165,6 +197,12 @@ def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedPr
     from . import github_budget, github_rate, github_token
     # GRPH-2872. Origin is refused first: the rate gate may itself ask `gh` who it is.
     refused = origin_refusal(repo)
+    if refused is not None:
+        return refused
+    # GRPH-2862. A GitLab remote is never `gh`'s: each MR goes through the GitLab
+    # connector with the installation holder's token (`gitlab_remote`).
+    from . import gitlab_remote
+    refused = gitlab_remote.refusal(repo)
     if refused is not None:
         return refused
     blocked = github_rate.gate(repo, limit=_call_limit(args))
@@ -818,6 +856,9 @@ def existing_any(repo: Path, branch: str) -> dict:
     #643 for one item. A closed or merged PR is still this branch's PR: update it, or say
     why not — do not open another.
     """
+    if on_gitlab(repo):
+        from . import gitlab_remote
+        return gitlab_remote.existing_any(repo, branch)
     return _existing_any(repo, branch)[0]
 
 
@@ -1018,7 +1059,12 @@ def open_prs_for_item(repo: Path, item_id: str) -> list[str]:
     [] — the receipts already in hand — not "the item has no other PR".
     """
     urls: list[str] = []
-    for pr in open_prs(repo):
+    if on_gitlab(repo):
+        from . import gitlab_remote
+        rows = gitlab_remote.open_requests(repo)
+    else:
+        rows = open_prs(repo)
+    for pr in rows:
         if not _carries_item(pr, item_id):
             continue
         url = str(pr.get("url") or "").strip()
@@ -1264,6 +1310,11 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
         # not proposed, and `gh` is never the client for it.
         return Proposed(branch=branch, skipped=True,
                         reason=f"nothing proposed {branch}: {refused.stderr.strip()}")
+    from . import gitlab_remote
+    if gitlab_remote.remote(repo) is not None:
+        # GRPH-2862. GitLab before `gh`: the holder's token opens or updates the merge
+        # request, and a missing token is named, not handed to `gh`.
+        return gitlab_remote.propose(repo, branch, base, title=title, body=body)
     if not find():
         return Proposed(branch=branch, skipped=True,
                         reason=f"gh is not installed, so nothing proposed {branch}. {INSTALL}")
@@ -1956,6 +2007,11 @@ def _pr_field_url(pr) -> str:
     return ""
 
 
+def _is_pr_url(url: str) -> bool:
+    """A pull request URL (GitHub) or a merge request URL (GitLab, GRPH-2862)."""
+    return "/pull/" in url or "/-/merge_requests/" in url
+
+
 def pr_selector(item: dict) -> str:
     """What to hand `gh pr view`: the item's PR if it names one, else the PR receipt the
     supervisor wrote when it proposed the item's branch, else the LATEST PR receipt, else
@@ -1987,7 +2043,7 @@ def pr_selector(item: dict) -> str:
         if not isinstance(e, dict) or e.get("kind") != "url":
             continue
         url = str(e.get("url") or "").strip()
-        if "/pull/" not in url:
+        if not _is_pr_url(url):
             continue
         latest = url
         if branch and _receipt_branch(str(e.get("detail") or "")) == branch:
@@ -2007,7 +2063,7 @@ def pr_receipts(item: dict) -> list[str]:
         if not isinstance(e, dict) or e.get("kind") != "url":
             continue
         url = str(e.get("url") or "").strip()
-        if "/pull/" in url and url not in urls:
+        if _is_pr_url(url) and url not in urls:
             urls.append(url)
     return urls
 
@@ -2069,10 +2125,14 @@ def merge_receipt(item: dict) -> str:
 
 def _pr_ref(pr: dict | None, fallback: str) -> str:
     """`#9` when the forge gave a number or the URL ends in one, else `fallback`."""
+    url = str((pr or {}).get("url") or fallback or "")
+    lab = re.search(r"/-/merge_requests/(\d+)", url)
+    if lab:
+        return f"!{lab.group(1)}"  # GitLab's own spelling of a merge request (GRPH-2862)
     number = (pr or {}).get("number")
     if isinstance(number, int):
         return f"#{number}"
-    m = re.search(r"/pull/(\d+)", str((pr or {}).get("url") or fallback or ""))
+    m = re.search(r"/pull/(\d+)", url)
     return f"#{m.group(1)}" if m else (fallback or "?")
 
 
@@ -2099,7 +2159,13 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
 
     A branch whose PR is MERGED or CLOSED still resolves: `pr view` is OPEN-only, so a miss
     is retried against `pr list --state all` (GRPH-1032).
+
+    A GitLab repository's merge request comes back under the same field names
+    (`gitlab_remote.as_pr`), read with the holder's token; `gh` is not asked (GRPH-2862).
     """
+    if on_gitlab(repo):
+        from . import gitlab_remote
+        return gitlab_remote.view(repo, selector)
     try:
         done = _pr_view(repo, selector, _PR_FIELDS)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -2282,27 +2348,38 @@ def _update_branch(repo: Path, item_id: str, selector: str, url: str, base_ref: 
     is a conflict, and the item is bounced naming the files instead of left as a PR that can
     never run CI."""
     base = f"origin/{base_ref}" if base_ref else "origin/HEAD"
+    lab = on_gitlab(repo)
     try:
         if Path(repo).is_dir():
             subprocess.run(["git", "fetch", "origin", base_ref] if base_ref else ["git", "fetch"],
                            cwd=str(repo), capture_output=True, text=True, timeout=120)
         # `--rebase` under squash/rebase (today's behaviour); a merge update under merge.
-        update = ["pr", "update-branch", selector] + ([] if method == "merge" else ["--rebase"])
-        done = _gh(repo, *update, timeout=120.0)
+        # GitLab has one call, a rebase (GRPH-2862).
+        if lab:
+            from . import gitlab_remote
+            done = gitlab_remote.update_branch(repo, selector)
+        else:
+            update = (["pr", "update-branch", selector]
+                      + ([] if method == "merge" else ["--rebase"]))
+            done = _gh(repo, *update, timeout=120.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=f"gh could not run: {exc}")
     if done.returncode != 0:
         files = rebase_conflicts(repo, base, head)
         tail = (done.stderr or done.stdout or "").strip().splitlines()
-        if files or any("conflict" in t.lower() for t in tail):
+        # GitLab's rebase is queued, so a refusal of the call is never a file conflict —
+        # its `409 Conflict` is "a rebase is already running". Only git's own answer is.
+        if files or (not lab and any("conflict" in t.lower() for t in tail)):
             return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                           conflicts=tuple(files) or ("(files not reported)",),
                           reason="rebase onto the base conflicts in "
                                  + (", ".join(files) or "files the forge did not name"))
+        said = tail[-1][:200] if tail else done.returncode
         return Merged(item=item_id, selector=selector, url=url, skipped=True,
                       checked=tuple(checked),
-                      reason=f"gh pr update-branch failed: {tail[-1][:200] if tail else done.returncode}")
+                      reason=(f"GitLab did not rebase the merge request: {said}" if lab
+                              else f"gh pr update-branch failed: {said}"))
     return Merged(item=item_id, selector=selector, url=url, pending=True,
                   checked=tuple(checked) + ("rebased",),
                   reason="PR was behind its base and has been rebased; waiting for CI "
@@ -2420,9 +2497,15 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     the PR for `branch` is used instead of giving up (GRPH-1348). Empty, or equal to
     `selector`, leaves the lookup `view` already does for a branch name.
 
+    A repository on GitLab is held to every rule above (GRPH-2862). Its merge request is read,
+    marked ready, rebased, merged and closed with the installation holder's token through
+    `gitlab_remote`, and `gh` is never asked; nothing else differs.
+
     Never raises and never fails a wave. Every path returns a `Merged` that says what it did,
     and names the release ref it used.
     """
+    # GRPH-2862. A GitLab merge request goes through `_merge` too: every gate above is the
+    # same code, and only the forge calls inside it go to `gitlab_remote` (`on_gitlab`).
     got = _merge(repo, item_id, selector, reviewed=reviewed, green=green, paths=paths,
                  release=release, method=method, scans=scans, siblings=tuple(siblings or ()),
                  covering=covering if callable(covering) else tuple(covering or ()),
@@ -2456,7 +2539,11 @@ def _close_superseded(repo: Path, got: Merged, siblings) -> tuple[str, ...]:
                 continue
             if str(pr.get("url") or "") == got.url:
                 continue
-            done = _gh(repo, "pr", "close", s, "--comment", f"Superseded by {by}")
+            if on_gitlab(repo):
+                from . import gitlab_remote
+                done = gitlab_remote.close(repo, s, f"Superseded by {by}")
+            else:
+                done = _gh(repo, "pr", "close", s, "--comment", f"Superseded by {by}")
         except (OSError, subprocess.SubprocessError):
             continue
         if done.returncode == 0:
@@ -2554,14 +2641,23 @@ def _outside_files(repo: Path, selector: str, paths, covering) -> tuple[list[str
 
     if not (paths or []):
         return [], ""
-    try:
-        done = _gh(repo, "pr", "diff", selector, "--name-only")
-    except (OSError, subprocess.SubprocessError) as exc:
-        return [], f"could not read the PR's changed files: {exc}"
-    if done.returncode != 0:
-        tail = (done.stderr or done.stdout or "").strip().splitlines()
-        return [], f"could not read the PR's changed files: {tail[-1][:200] if tail else done.returncode}"
-    files = [f.strip() for f in (done.stdout or "").splitlines() if f.strip()]
+    if on_gitlab(repo):
+        # GRPH-2862. The merge request's own diff, every page of it; a listing GitLab cut
+        # short is an error there too.
+        from . import gitlab_remote
+        files, why = gitlab_remote.changed_files(repo, selector)
+        if why:
+            return [], why
+    else:
+        try:
+            done = _gh(repo, "pr", "diff", selector, "--name-only")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [], f"could not read the PR's changed files: {exc}"
+        if done.returncode != 0:
+            tail = (done.stderr or done.stdout or "").strip().splitlines()
+            return [], ("could not read the PR's changed files: "
+                        f"{tail[-1][:200] if tail else done.returncode}")
+        files = [f.strip() for f in (done.stdout or "").splitlines() if f.strip()]
     own = [p for p in paths if isinstance(p, str) and p.strip()]
     outside = tp_mod.undeclared(files, own)
     if not outside:
@@ -2628,7 +2724,15 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
            method: str = "squash", covering=(), local_full: bool = False,
            red: frozenset[str] = frozenset(), branch: str = "") -> Merged:
     checked: list[str] = []
-    if not find():
+    from . import gitlab_remote
+    lab = on_gitlab(repo)
+    if lab:
+        if not gitlab_remote.find():
+            # This host, not the item: held (not skipped), as a `gh` that cannot run is.
+            return Merged(item=item_id, selector=selector,
+                          reason=f"glab (GitLab's CLI) is not installed on this host, so "
+                                 f"nothing merged {item_id}; gh was not tried")
+    elif not find():
         return Merged(item=item_id, selector=selector, skipped=True,
                       reason=f"gh is not installed, so nothing merged {item_id}. {INSTALL}")
     if not reviewed:
@@ -2652,6 +2756,11 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         # GRPH-2636. Same shape as the unauthenticated hold: not skipped, so the merger
         # keeps watching, and not a leave-done marker, so the item is not blocked.
         # The reset, when GitHub named one, is in the reason.
+        return Merged(item=item_id, selector=selector, reason=err)
+    if pr is None and err.startswith((gitlab_remote.TOKEN_MISSING, gitlab_remote.UNREADABLE)):
+        # GRPH-2862. The holder gave no token, or GitLab did not answer. Neither is "no
+        # merge request": the item stays `done` and is asked about again, and the reason
+        # names the holder. Nothing is proposed in its place and `gh` is not tried.
         return Merged(item=item_id, selector=selector, reason=err)
     if pr is None and branch and branch != selector:
         found = existing_any(repo, branch)
@@ -2864,7 +2973,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
 
     if pr.get("isDraft"):
         try:
-            done = _gh(repo, "pr", "ready", selector)
+            done = (gitlab_remote.ready(repo, selector) if lab
+                    else _gh(repo, "pr", "ready", selector))
         except (OSError, subprocess.SubprocessError) as exc:
             return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                           reason=f"gh could not run: {exc}")
@@ -2877,11 +2987,12 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                 # leave-done marker, so the item stays `done` and the next tick retries.
                 return Merged(item=item_id, selector=selector, url=url,
                               checked=tuple(checked),
-                              reason=f"gh pr ready hit a forge transient; retried next "
-                                     f"tick: {last}")
+                              reason=f"{'GitLab' if lab else 'gh pr ready'} hit a forge "
+                                     f"transient; retried next tick: {last}")
             return Merged(item=item_id, selector=selector, url=url, skipped=True,
                           checked=tuple(checked),
-                          reason=f"gh pr ready failed: {last}")
+                          reason=(f"{gitlab_remote.READY_FAILED}: {last}" if lab
+                                  else f"gh pr ready failed: {last}"))
         checked.append("marked-ready")
         # Re-read: the forge recomputes mergeability once a draft is ready, and the answer
         # a moment ago was about a draft.
@@ -2901,6 +3012,10 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     mergeable = str(pr.get("mergeable") or "").upper()
     status = str(pr.get("mergeStateStatus") or "").upper()
     base_ref = str(pr.get("baseRefName") or "").strip()
+    # GitLab's own word for the state, when the forge is GitLab (`as_pr`): the reason a
+    # person reads should name `not_approved`, not only the GitHub word it was mapped to.
+    its_word = str(pr.get("mergeStatusDetail") or "").strip()
+    its_word = f"; GitLab says {its_word}" if its_word else ""
     if status == "BEHIND":
         # GRPH-2608. A stale migration has to be rewritten and pushed BEFORE
         # `pr update-branch`. Rebasing first replays the branch's file beside the
@@ -2945,13 +3060,14 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                 return Merged(item=item_id, selector=selector, url=url,
                               checked=tuple(checked),
                               reason="not mergeable yet: a required check is still "
-                                     "running (mergeStateStatus BLOCKED)")
+                                     f"running (mergeStateStatus BLOCKED{its_word})")
             return Merged(item=item_id, selector=selector, url=url, skipped=True,
                           checked=tuple(checked),
-                          reason="branch protection blocks it (mergeStateStatus BLOCKED)")
+                          reason="branch protection blocks it (mergeStateStatus "
+                                 f"BLOCKED{its_word})")
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=f"not mergeable yet: mergeable={mergeable or '?'}, "
-                             f"mergeStateStatus={status or '?'}")
+                             f"mergeStateStatus={status or '?'}{its_word}")
     checked.append("mergeable=CLEAN")
 
     # GRPH-2608. A chain whose down_revision is no longer this base's head — or whose
@@ -2981,9 +3097,16 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # this call merges a head the sign-off does not cover; with it `gh` refuses instead.
     pin = ["--match-head-commit", head] if head else []
     try:
-        done = _gh(repo, "pr", "merge", selector,
-                    f"--{method if method in MERGE_METHODS else 'squash'}", "--auto", *pin,
-                    timeout=120.0)
+        if lab:
+            # The same pin as `--match-head-commit`: GitLab's `sha`. The request is CLEAN
+            # here, so there is nothing to arm — it merges now or GitLab refuses.
+            done = gitlab_remote.merge(
+                repo, selector, head=head,
+                method=method if method in MERGE_METHODS else "squash")
+        else:
+            done = _gh(repo, "pr", "merge", selector,
+                       f"--{method if method in MERGE_METHODS else 'squash'}", "--auto", *pin,
+                       timeout=120.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=f"gh could not run: {exc}")
@@ -2997,21 +3120,30 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                           ok=bool(commit), checked=tuple(checked) + ("merged",),
                           reason="" if commit else "merged, but gh reported no merge commit")
         tail = (done.stderr or done.stdout or "").strip().splitlines()
-        if auto_merge_not_allowed(_gh_text(done)):
+        if not lab and auto_merge_not_allowed(_gh_text(done)):
             # GRPH-3032. A repository with "Allow auto-merge" off refuses `--auto` whenever
             # GitHub does not see the PR as mergeable this instant. That is a setting, not a
             # defect in the item: ask once more as a plain merge, still pinned to the
             # reviewed head, and if the forge is not ready either, hold for a later tick.
             return _merge_without_auto(repo, item_id, selector, url, method, pin, checked)
+        said = tail[-1][:200] if tail else done.returncode
         return Merged(item=item_id, selector=selector, url=url, skipped=True,
                       checked=tuple(checked),
-                      reason=f"gh pr merge failed: {tail[-1][:200] if tail else done.returncode}")
+                      reason=(f"{gitlab_remote.MERGE_FAILED}: {said}" if lab
+                              else f"gh pr merge failed: {said}"))
     after, err = view(repo, selector)
     if after is not None and str(after.get("state") or "").upper() == "MERGED":
         commit = _merge_commit(after)
         return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
                       checked=tuple(checked) + ("merged",),
                       reason="" if commit else "merged, but gh reported no merge commit")
+    if lab:
+        # GitLab took the pinned merge and the request does not read merged yet. The next
+        # tick reads it again, and a MERGED request is checked against the sign-off there.
+        return Merged(item=item_id, selector=selector, url=url, pending=True,
+                      checked=tuple(checked) + ("merge-accepted",),
+                      reason="GitLab accepted the merge pinned to the checked head; waiting "
+                             "for the merge request to read merged" + (f" ({err})" if err else ""))
     return Merged(item=item_id, selector=selector, url=url, pending=True,
                   checked=tuple(checked) + ("auto-merge-armed",),
                   reason="auto-merge enabled; the forge merges when its requirements are met"

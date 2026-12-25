@@ -98,7 +98,7 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
     from app.mcp_server import TOOLS
 
     assert {t["name"] for t in TOOLS} == {
-        "get_context", "list_projects", "setup_project", "create_item",
+        "get_context", "list_projects", "setup_project", "create_item", "request_review",
         # The ONE deliberate authority exception (AL-284), and it is narrow: refused in
         # hosted mode and refused once the instance is linked to a cloud org, so a
         # project can only be conjured where it cannot reach anyone else's tenant.

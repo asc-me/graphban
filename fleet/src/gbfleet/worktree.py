@@ -295,11 +295,13 @@ def git_env(cwd: Path | str, base: dict[str, str] | None = None) -> dict[str, st
     personal SSH key or PAT. None when there is nothing to add and no `base`, so
     `subprocess` inherits the environment as it always has.
     """
-    from . import github_token
+    from . import github_token, gitlab_remote
 
     command = shared_ssh_command(cwd)
     source = os.environ if base is None else base
     env = github_token.overlay_env(source, cwd)
+    # GRPH-2862. A GitLab remote pushes with the installation holder's token.
+    env = gitlab_remote.overlay_env(env, cwd)
     if command is not None:
         env = dict(env)
         env["GIT_SSH_COMMAND"] = command
