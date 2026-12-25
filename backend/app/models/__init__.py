@@ -1132,6 +1132,33 @@ def _stamp_done_at(item: Item, value, oldvalue, _initiator) -> None:
         item.done_at = None
 
 
+class FlowStage(Base):
+    """One stage an item passed through, from entering it to leaving it (GRPH-2976, P146).
+
+    Written by ONE recorder (`services/flow_stages.record`), reached from a session flush hook
+    so every service that changes an item's status or claim lands here without a call of its
+    own. An item has at most one open row (`ended_at` NULL) at a time, so its stage times add
+    up to its total. `derived` rows were rebuilt from the event log by the backfill, not
+    observed live.
+    """
+
+    __tablename__ = "flow_stages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    item_id: Mapped[str] = mapped_column(ForeignKey("items.id"), index=True)
+    #: Values: `services/flow_stages.py:STAGES`.
+    stage: Mapped[str] = mapped_column(String)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    derived: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # Never read. Declared so the unit of work inserts the project and the item before a row
+    # the flush hook adds in the SAME flush (an item created and recorded at once): a bare
+    # foreign key does not order inserts, and the row would land first and fail its key.
+    _item: Mapped[Item] = relationship(Item)
+    _project: Mapped[Project] = relationship(Project)
+
+
 class ArtifactRecommendation(Base):
     """What a promoted lesson should BECOME (GRPH-307 / PRD-16).
 
