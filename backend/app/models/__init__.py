@@ -3458,8 +3458,75 @@ class McpSignin(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     address: Mapped[str] = mapped_column(String(300), default="")
+    # GRPH-3069, P148 Client registration: an admin may turn Client ID Metadata Documents
+    # off (a box with no internet access cannot fetch them); the box then advertises dynamic
+    # registration only.
+    metadata_documents: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     updated_by: Mapped[str] = mapped_column(String, default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class OAuthClient(Base):
+    """An MCP client that may ask a person to sign in (GRPH-3069, P148 Client registration).
+
+    `kind` is `metadata` — `client_id` is the https address of its Client ID Metadata
+    Document, fetched and cached here (`fetched_at`) — or `dynamic`, registered through
+    `POST /api/oauth/register` (RFC 7591) with a random `client_id`. A dynamic client nobody
+    approved (`approved_at` empty) is refused once `expires_at` has passed: one day after it
+    registered. `redirect_uris` must be matched exactly, except a loopback address's port.
+    Public clients only: no secret is issued or stored."""
+
+    __tablename__ = "oauth_clients"
+
+    client_id: Mapped[str] = mapped_column(String(512), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))  # metadata | dynamic
+    client_name: Mapped[str] = mapped_column(String(200), default="")
+    client_uri: Mapped[str] = mapped_column(String(512), default="")
+    redirect_uris: Mapped[list] = mapped_column(JSON, default=list)
+    registered_from: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class OAuthConnection(Base):
+    """One person's approval of one client for one project (GRPH-3069 adds the table; P148
+    Approval fills it). `scope` is what the person approved (`mcp:read` or `mcp:read
+    mcp:write`); `revoked_at` ends this one connection without touching any other."""
+
+    __tablename__ = "oauth_connections"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("oauth_clients.client_id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    scope: Mapped[str] = mapped_column(String(100), default="mcp:read")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class OAuthToken(Base):
+    """A credential issued on a connection (GRPH-3069 adds the table; P148 Tokens fills it):
+    `kind` is `code` (single use, `used_at`), `access` or `refresh`. Only the SHA-256 of the
+    secret is stored (`token_hash`). A code carries the `redirect_uri` and PKCE
+    `code_challenge` it was issued for."""
+
+    __tablename__ = "oauth_tokens"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    connection_id: Mapped[str] = mapped_column(
+        ForeignKey("oauth_connections.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(16))  # code | access | refresh
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    redirect_uri: Mapped[str] = mapped_column(String(1000), default="")
+    code_challenge: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class GitHubApp(Base):
