@@ -292,24 +292,17 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "request_review",
-        "description": (
-            "Ask for an independent review of a GitHub pull request in one call: files one item "
-            "in `review` carrying the PR address, its changed files and your acceptance points. "
-            "Returns the item."
-        ),
+        "description": "Ask for an independent review of a GitHub PR: files one item in review; returns it.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "pr": {"type": "string", "description": "https://github.com/<owner>/<repo>/pull/<n>"},
+                "pr": {"type": "string"},
                 "acceptance": {"type": "array", "items": {"type": "string"}},
                 "title": {"type": "string"},
-                "agent_id": {"type": "string"},
             },
             "required": ["pr", "acceptance"],
         },
-        "outputSchema": {"type": "object", "properties": {
-            "id": {"type": "string"}, "status": {"type": "string"},
-            "pr": {"type": ["object", "null"]}}},
+        "outputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
     },
     {
         "name": "update_item",
