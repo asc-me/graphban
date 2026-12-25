@@ -17,6 +17,7 @@ from datetime import timedelta
 
 import httpx
 import pytest
+from sqlalchemy import select
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
@@ -689,3 +690,31 @@ def test_the_discard_route_clears_the_conflict_and_the_next_pull_takes_the_conso
 def test_the_publish_routes_need_a_logged_in_person(client, method, suffix):
     assert client.request(method, f"{BASE}/ins_x{suffix}",
                           json={"secret": "s"}).status_code == 401
+
+
+# ---- unlinking the deployment ----------------------------------------------------------------
+
+
+def test_unlinking_drops_org_tokens_and_keys_but_keeps_a_held_or_local_copy_key(
+        db, console, linked):
+    org_only = _published(db, console)
+    assert _send(db, console, org_only).status == "landed"
+    copied = _publish(db, console, _local(db, grants=[{"project_id": "local-app", "repo_url": "github.com/acme/x"}])).id
+    assert _send(db, console, copied, local_copy=True).status == "landed"
+    box_held = _publish(db, console, _local(db, grants=[{"project_id": "local-app", "repo_url": "github.com/acme/x"}])).id
+    for iid in (org_only, copied, box_held):
+        db.add(InstallationToken(installation_id=iid, repo="github.com/acme/app",
+                                 token=secrets.encrypt("tok"),
+                                 expires_at=utcnow() + timedelta(minutes=5)))
+    db.commit()
+
+    out = sync.release_on_unlink(db)
+    db.commit()
+    db.expire_all()
+
+    assert out == {"tokens_dropped": 3, "rows_dropped": 1, "keys_kept": 1}
+    assert db.get(Installation, org_only) is None
+    assert db.get(Installation, copied).holder == "box"
+    assert db.get(Installation, box_held).holder == "box"
+    assert db.scalars(select(InstallationToken)).first() is None
+    assert console.rows.get(org_only) is not None  # the org's record stays
