@@ -62,6 +62,26 @@ STATUS_TO_LINEAR_STATE_TYPE: dict[str, str] = {
     "done": "completed",
 }
 
+# The constrained write-back set (PRD-P136 §Linear on the record): the tracker
+# stays authoritative, and Graphban writes back status, comments, and assignee
+# only. Description is read from the tracker and never written back.
+WRITE_BACK_FIELDS: frozenset[str] = frozenset({"status", "comment", "assignee"})
+NEVER_WRITTEN_BACK: frozenset[str] = frozenset({"description"})
+
+
+def check_write_back(field_name: str) -> None:
+    """Refuse a write-back of any field outside WRITE_BACK_FIELDS, naming why."""
+    if field_name in NEVER_WRITTEN_BACK:
+        raise LinearError(
+            f"'{field_name}' is never written back to Linear: the tracker is authoritative "
+            "and write-back is status, comments, and assignee only"
+        )
+    if field_name not in WRITE_BACK_FIELDS:
+        raise LinearError(
+            f"'{field_name}' is not in the Linear write-back set "
+            f"({', '.join(sorted(WRITE_BACK_FIELDS))})"
+        )
+
 # Linear GraphQL rate limit: 50 points/second, bucket of 1500. Queries cost 1-10 points.
 # Track remaining budget and back off when low.
 _RATE_LIMIT_THRESHOLD = 50  # pause when remaining drops below this
@@ -237,6 +257,10 @@ def get_client(db: Session, *, org_id: str | None = None) -> LinearClient:
     Raises LinearError if no integration is linked or the token cannot be decrypted."""
     integration = get_integration(db, org_id=org_id)
     if integration is None:
+        elsewhere = held_elsewhere_row(db) if org_id is None else None
+        if elsewhere is not None:
+            # The catalog row names a token another deployment holds: no call from here.
+            raise LinearError(held_elsewhere_detail(holding_deployment(db, elsewhere)))
         raise LinearError("No Linear integration linked for this org")
     token = sec.decrypt(integration.access_token_enc)
     if not token:
@@ -473,6 +497,64 @@ def unseat_installation(db: Session) -> None:
     db.flush()
 
 
+# ---- a Linear row this box does not hold (GRPH-P136 "Linear on the record", part 7) -------
+#
+# The token stays on the box that completed OAuth, so a deployment that pulled the `linear`
+# catalog row from another box holds no token for it. There the row is read-only: it names
+# the deployment that holds the token, offers no action (publish, unpublish, token pull), and
+# this box makes no Linear call on its account.
+
+#: The refusal code every action on a Linear row held elsewhere answers with.
+HELD_ELSEWHERE = "linear_held_elsewhere"
+
+
+def _this_box_ids(db: Session) -> set[str]:
+    link = db.get(SyncLink, "instance")
+    return {i for i in ((link.instance_id, link.deployment_id) if link else ()) if i}
+
+
+def holding_deployment(db: Session, inst) -> str | None:
+    """None when `inst` is not a `linear` row or this box holds the token it names. Otherwise
+    the deployment that holds it: its id, or `unknown` when the row does not say. The Linear
+    token is never the org's, so an org-held `linear` row is not this box's either."""
+    if inst is None or inst.connector != CONNECTOR:
+        return None
+    if inst.holder == "box" and inst.holder_deployment_id \
+            and inst.holder_deployment_id in _this_box_ids(db):
+        return None
+    return inst.holder_deployment_id or "unknown"
+
+
+def held_elsewhere_detail(holder: str) -> str:
+    """The sentence a Linear row held elsewhere shows and every refused action names."""
+    return (f"the Linear token is held by deployment {holder}; this deployment holds no "
+            f"Linear token for this row, offers no action on it and makes no Linear call")
+
+
+def read_only_view(db: Session, inst, view: dict) -> dict:
+    """Mark the reader's view of a `linear` row this box does not hold: `read_only`, the
+    holding deployment named, and no actions. A row this box holds is returned unchanged."""
+    holder = holding_deployment(db, inst)
+    if holder is None:
+        return view
+    detail = held_elsewhere_detail(holder)
+    view.update(read_only=True, actions=[],
+                held_elsewhere={"reason": HELD_ELSEWHERE, "deployment_id": holder,
+                                "detail": detail})
+    return view
+
+
+def held_elsewhere_row(db: Session):
+    """A stored `linear` row another deployment holds, when this box has no self-host link."""
+    from app.models import Installation
+
+    for inst in db.scalars(select(Installation).where(Installation.connector == CONNECTOR)
+                           .order_by(Installation.created_at, Installation.id)):
+        if holding_deployment(db, inst) is not None:
+            return inst
+    return None
+
+
 def touch_webhook(db: Session, *, org_id: str | None = None) -> None:
     """Record that a webhook was received (freshness tracking)."""
     integ = get_integration(db, org_id=org_id)
@@ -677,7 +759,10 @@ def update_issue_status(
     team_id: str,
 ) -> dict:
     """Update an issue's status. Maps Graphban status → Linear workflow state.
-    Returns the updated issue data."""
+    Returns the updated issue data with `canonical_status`: the Graphban status the
+    resulting Linear state type maps to through LINEAR_STATE_TYPE_TO_STATUS — the
+    tracker's state, not the requested one, is what Graphban records."""
+    check_write_back("status")
     if target_status not in VALID_STATUSES:
         raise LinearError(f"Invalid status: {target_status}")
     states = fetch_team_states(client, team_id)
@@ -689,11 +774,15 @@ def update_issue_status(
     result = data.get("issueUpdate", {})
     if not result.get("success"):
         raise LinearError("Linear issueUpdate (status) returned success=false")
-    return result.get("issue", {})
+    issue = dict(result.get("issue") or {})
+    state_type = (issue.get("state") or {}).get("type") or target_type
+    issue["canonical_status"] = LINEAR_STATE_TYPE_TO_STATUS.get(state_type, "backlog")
+    return issue
 
 
 def add_comment(client: LinearClient, issue_id: str, body: str) -> dict:
     """Add a comment to a Linear issue."""
+    check_write_back("comment")
     data = client.graphql(_ADD_COMMENT_MUTATION, {"issueId": issue_id, "body": body})
     result = data.get("commentCreate", {})
     if not result.get("success"):
@@ -707,6 +796,7 @@ def update_assignee(
     assignee_id: str | None,
 ) -> dict:
     """Update an issue's assignee. Pass None to unassign."""
+    check_write_back("assignee")
     data = client.graphql(_UPDATE_ASSIGNEE_MUTATION, {"id": issue_id, "assigneeId": assignee_id})
     result = data.get("issueUpdate", {})
     if not result.get("success"):

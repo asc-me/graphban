@@ -5,24 +5,34 @@ import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
 import { useProjectCtx } from "@/features/ProjectContext";
-import { api, type SpecAlignment, type SpecBodyState, type SpecDesignSet, type SpecScreen } from "@/lib/api";
+import {
+  api,
+  type SpecAlignment,
+  type SpecBodyState,
+  type SpecContract,
+  type SpecDesignSet,
+  type SpecReferenceDocument,
+  type SpecScreen,
+} from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { Markdown } from "@/lib/markdown";
-import { keys, useItems, useSpecDesignSet, useSpecPreamble } from "@/lib/queries";
+import { keys, useItems, useLinkContract, useSpecDesignSet, useSpecDocument, useSpecPreamble } from "@/lib/queries";
 
 import { DiagramTextSlot } from "./DiagramTextEditor";
 
 /**
- * The Spec reader (GRPH-1319 / GRPH-P66). One reader, three documents: a PRD (the editor in
+ * The Spec reader (GRPH-1319 / GRPH-P66). One reader, five documents: a PRD (the editor in
  * `PrdEditorView`, which keeps its grill / coverage / acceptance / assistant views), the
- * project preamble, and the set constraints of one design set. The last two get preview and
- * history only, so nothing reachable from them can write either document.
+ * project preamble, the set constraints of one design set, a reference document and the
+ * contract on a project link (GRPH-2998). The preamble and the constraints get preview and
+ * history only, so nothing reachable from them can write either document. A reference
+ * document and a contract are read-only here: no control on either view writes.
  *
  * Color: the approved green (`st-done`) is used for the status `approved` and the word
  * `baseline` on a hash, nowhere else. Every other state word is readable as a word.
  */
 
-export type SpecKind = "PRD" | "Preamble" | "Set constraints";
+export type SpecKind = "PRD" | "Preamble" | "Set constraints" | "Reference" | "Contract";
 
 /** The reader header: names the document kind; Back returns to Specs. */
 export function ReaderHeader({ kind, children }: { kind: SpecKind; children?: React.ReactNode }) {
@@ -228,6 +238,174 @@ export function PreambleReaderView() {
                 {h.governing && <span className="ml-auto font-mono text-[9px] uppercase text-fg-2">current</span>}
               </div>
             ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- reference document
+
+const hasText = (sections: SpecReferenceDocument["sections"]) => sections.some((s) => s.heading || s.text.trim());
+
+/** A reference body. `stored` is the text as written. A row whose sections do not rebuild its
+ *  hash still holds those sections, so they are drawn under a line that says what they are;
+ *  a pending body, or a row with nothing in it, is said and never drawn as a blank page. */
+export function ReferenceBody({ doc }: { doc: SpecReferenceDocument }) {
+  if (doc.body_state === "unreadable" && hasText(doc.sections)) {
+    const rebuilt = doc.sections.map((s) => (s.heading ? `## ${s.heading}\n\n${s.text}` : s.text)).join("\n\n");
+    return (
+      <div data-testid="body-sections">
+        <p className="mb-4 text-small text-muted" data-testid="body-unreadable">
+          These are the sections this row holds. They do not rebuild the row's hash, so the spacing or a heading may
+          differ from the text as written.
+        </p>
+        <Markdown source={rebuilt} />
+      </div>
+    );
+  }
+  return <BodyView state={doc.body_state} body={doc.body} absent="No text has been written for this reference document." />;
+}
+
+/** One reference document, read-only (GRPH-2998). The History tab lists every version of the
+ *  title; opening one shows that version at its own id. */
+export function ReferenceReaderView() {
+  const { docId = "" } = useParams();
+  const { activeId } = useProjectCtx();
+  const navigate = useNavigate();
+  const { data: doc, error, isLoading } = useSpecDocument(activeId, docId);
+  const [tab, setTab] = React.useState<DocTab>("preview");
+
+  if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
+  if (!doc) {
+    return <NotFound kind="Reference" what={error && !isNotFound(error) ? `Reference document ${docId} could not be read (${errText(error)}); it` : `Reference document ${docId}`} />;
+  }
+  const newest = doc.history.find((h) => h.current);
+
+  return (
+    <div className="flex h-full min-h-0 flex-col" data-testid="reference-reader">
+      <ReaderHeader kind="Reference">
+        <span className="min-w-0 flex-1 truncate text-[15px] font-semibold">{doc.title || "Reference document"}</span>
+        <span className="rounded-md bg-surface-4 px-2 py-1 font-mono text-[10px] text-muted-2" data-testid="reference-version">
+          v{doc.version}
+        </span>
+        <HashChip label="hash" hash={doc.content_hash} />
+      </ReaderHeader>
+      <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-2 text-small text-muted">
+        <span data-testid="reference-note">Read-only. A reference document is context for a spec and is never the spec.</span>
+        {newest && newest.id !== doc.id && (
+          <span data-testid="reference-older">This is v{doc.version}. The newest version is v{newest.version}.</span>
+        )}
+        <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} /></div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+        {tab === "preview" ? (
+          <ReferenceBody doc={doc} />
+        ) : (
+          <div className="space-y-1.5" data-testid="reference-history">
+            {[...doc.history].reverse().map((h) => (
+              <div key={h.id} className="flex items-center gap-2 rounded-[10px] border border-control bg-surface-2 p-2.5" data-testid="reference-history-row">
+                <span className="rounded bg-surface-4 px-1.5 py-0.5 font-mono text-[10px] text-muted-2">v{h.version}</span>
+                <HashChip label="hash" hash={h.content_hash} />
+                <span className="font-mono text-[10px] text-faint">{h.created_by}</span>
+                <span className="ml-auto flex items-center gap-2 font-mono text-[9px] uppercase">
+                  {h.current && <span className="text-fg-2">current</span>}
+                  {h.id === doc.id ? (
+                    <span className="text-muted">shown</span>
+                  ) : (
+                    <button className="uppercase text-muted hover:text-fg" onClick={() => { setTab("preview"); navigate(`/prds/documents/${h.id}`); }}>
+                      Open
+                    </button>
+                  )}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- contract
+
+/** A contract body as the link read returns it. That read has no body state: it says whether
+ *  a contract is attached, and why not. So "none attached" and "attached, no text returned"
+ *  are each said, and neither is drawn as a blank contract. */
+export function ContractBody({ contract }: { contract: SpecContract }) {
+  if (!contract.attached) {
+    return (
+      <p className="text-body text-muted" data-testid="contract-absent">
+        No contract is attached to this link: {contract.reason || "the read gave no reason"}. That is not an empty contract.
+      </p>
+    );
+  }
+  if (contract.body === null || contract.body.trim() === "") {
+    return (
+      <p className="text-body text-st-blocked" data-testid="body-unreadable">
+        A contract is attached to this link, but the read returned no text for it. That is a read failure, not an empty contract.
+      </p>
+    );
+  }
+  return <Markdown source={contract.body} />;
+}
+
+/** The contract on one project link, read-only (GRPH-2998). Either end of the link reads the
+ *  same body. Writing or proposing a change is not on this view. */
+export function ContractReaderView() {
+  const { linkId = "" } = useParams();
+  const { activeId } = useProjectCtx();
+  const { data: contract, error, isLoading } = useLinkContract(activeId, linkId);
+  const [tab, setTab] = React.useState<DocTab>("preview");
+
+  if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
+  if (!contract) {
+    return <NotFound kind="Contract" what={error && !isNotFound(error) ? `The contract on link ${linkId} could not be read (${errText(error)}); it` : `The contract on link ${linkId}`} />;
+  }
+
+  return (
+    <div className="flex h-full min-h-0 flex-col" data-testid="contract-reader">
+      <ReaderHeader kind="Contract">
+        <span className="min-w-0 flex-1 truncate text-[15px] font-semibold">
+          Contract <span className="font-mono text-small text-faint">on link {contract.link_id ?? linkId}</span>
+        </span>
+        {contract.version !== null && (
+          <span className="rounded-md bg-surface-4 px-2 py-1 font-mono text-[10px] text-muted-2" data-testid="contract-version">
+            v{contract.version}
+          </span>
+        )}
+        {contract.content_hash && <HashChip label="hash" hash={contract.content_hash} />}
+      </ReaderHeader>
+      <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-2 text-small text-muted">
+        <span data-testid="contract-owner">
+          {contract.project_id === null
+            ? "Read-only."
+            : contract.project_id === activeId
+              ? "Read-only here. This project owns the contract."
+              : `Read-only. ${contract.project_id} owns the contract; this project reads it through the link.`}
+        </span>
+        <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} /></div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+        {tab === "preview" ? (
+          <ContractBody contract={contract} />
+        ) : (
+          <div className="space-y-1.5" data-testid="contract-history">
+            {contract.attached && contract.version !== null ? (
+              <>
+                <div className="flex items-center gap-2 rounded-[10px] border border-control bg-surface-2 p-2.5" data-testid="contract-history-row">
+                  <span className="rounded bg-surface-4 px-1.5 py-0.5 font-mono text-[10px] text-muted-2">v{contract.version}</span>
+                  {contract.content_hash && <HashChip label="hash" hash={contract.content_hash} />}
+                  <span className="ml-auto font-mono text-[9px] uppercase text-fg-2">governing</span>
+                </div>
+                <p className="text-small text-muted" data-testid="contract-history-note">
+                  The link read returns the governing version only. Earlier versions are kept on the owning project and are not listed here.
+                </p>
+              </>
+            ) : (
+              <p className="text-body text-muted" data-testid="contract-history-none">No contract is attached to this link, so there is no version to list.</p>
+            )}
           </div>
         )}
       </div>

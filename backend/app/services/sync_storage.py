@@ -17,6 +17,7 @@ through `drive_sync.classify` rather than restating.
 from __future__ import annotations
 
 import os
+import re
 from datetime import timezone
 
 from sqlalchemy import func, select
@@ -114,6 +115,50 @@ def blob_backend(db: Session | None = None):
         return spec_store.BlobStore(store)
     row = _row(db) if db is not None else None
     return drive_sync.LocalFolderBackend(settings.sync_dir, blob_root=blob_dir(row))
+
+
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*\Z")
+
+
+def _endpoint_shown(endpoint: str) -> str:
+    """The endpoint as a person may read it: no `user:password@`, no query, no fragment. A key
+    can be written into any of the three, and the panel shows none of them.
+
+    The userinfo goes first, as everything up to the LAST `@` after the scheme: a secret key
+    may hold `/`, `?` or `#` unencoded, so cutting the path, query or fragment before it would
+    leave part of the key in place. An `@` in a path or query therefore shows less, never more.
+    """
+    value = (endpoint or "").strip()
+    scheme, sep, rest = value.partition("://")
+    if not sep or not _SCHEME.match(scheme):
+        # No scheme, or a `://` that sits inside the userinfo: all of it is scrubbed as one.
+        scheme, sep, rest = "", "", value
+    rest = rest.rsplit("@", 1)[-1]
+    for mark in ("?", "#"):
+        rest = rest.partition(mark)[0]
+    return f"{scheme}{sep}{rest}".rstrip("/")
+
+
+def _scrub(text: str) -> str:
+    """`text` with the configured store's endpoint shown as `_endpoint_shown` shows it: a store
+    error names its URL, and a credential written into the endpoint never reaches a reply."""
+    store = configured_store()
+    raw = getattr(store, "endpoint", "") if store is not None else ""
+    if not text or not raw:
+        return text
+    return text.replace(raw, _endpoint_shown(raw))
+
+
+def store_fact() -> dict:
+    """The adapter that holds this box's documents (GRPH-3018): `{adapter}`, and for `s3` its
+    `endpoint` and `bucket`. Read from the store `configured_store` built, so it names the one
+    in use. Never a credential: the access keys are not read here, and the endpoint is shown
+    through `_endpoint_shown`."""
+    store = configured_store()
+    if store is None:
+        return {"adapter": "local"}
+    return {"adapter": store.name, "endpoint": _endpoint_shown(getattr(store, "endpoint", "")),
+            "bucket": getattr(store, "bucket", "")}
 
 
 def _validate(name: str, value: str) -> str:
@@ -254,9 +299,9 @@ def status(db: Session, project_id: str) -> dict:
 
 
 def frozen_status(db: Session, project_id: str) -> dict:
-    """The three facts, the row sync states, and a preview report, keyed on the frozen PRD id
-    (the join key for sync state). Writes nothing (beyond creating the empty config row on
-    first read)."""
+    """The store in use, the three facts, the row sync states, and a preview report, keyed on
+    the frozen PRD id (the join key for sync state). Writes nothing (beyond creating the empty
+    config row on first read)."""
     row = get_config(db)
     folder = path_fact(folder_path(row), configured=bool(row.folder_path))
     root = project_root(row, project_id)
@@ -267,10 +312,15 @@ def frozen_status(db: Session, project_id: str) -> dict:
         try:
             rows, report = _scan(db, project_id, root, project_store(row, project_id))
         except spec_store.StoreError as e:
-            folder.update(ok=False, error=f"the store cannot be read ({e})")
+            folder.update(ok=False, error=_scrub(f"the store cannot be read ({e})"))
             rows, report = None, None
         except OSError as e:
             folder.update(ok=False, error=f"the box cannot read {root} ({e.strerror or e})")
+            rows, report = None, None
+        except Exception as e:  # noqa: BLE001 — a remote store's failure is a fact, never a 500
+            if not remote:
+                raise
+            folder.update(ok=False, error=f"the store cannot be read ({type(e).__name__})")
             rows, report = None, None
     else:
         rows, report = None, None
@@ -279,6 +329,7 @@ def frozen_status(db: Session, project_id: str) -> dict:
         rows = [{"prd_id": p.id, "title": p.title, "status": p.status, "sync_state": UNKNOWN,
                  "file_name": "", "error": ""} for p in prd_svc.list_prds(db, project_id=project_id)]
     return {
+        "store": store_fact(),
         "folder": folder,
         "blob_dir": blobs,
         "index": index_fact(db, project_id),
@@ -314,6 +365,14 @@ def run(db: Session, project_id: str) -> dict:
         except (OSError, spec_store.StoreError) as e:
             db.rollback()
             export_status, error = "failed", f"{type(e).__name__}: {getattr(e, 'strerror', None) or e}"
+        except Exception as e:  # noqa: BLE001 — a remote store's failure is reported, never a 500
+            if not remote:
+                raise
+            db.rollback()
+            export_status, error = "failed", f"{type(e).__name__}: the store could not be reached"
+        error = _scrub(error)
+        if result is not None and result.get("error"):
+            result = {**result, "error": _scrub(result["error"])}
     row = get_config(db)
     row.last_run_at = utcnow()
     row.last_export_status = export_status

@@ -227,9 +227,9 @@ def _baseline_window(mode: str, start: datetime, end: datetime,
     if at is None:
         raise Validation(f"compare={mode} needs `at`, the moment to compare before",
                          hint="pass at=2026-12-01 (a release's ship time, or a date)")
-    if at > start:
-        raise Validation("`at` must not fall after the period's start: the two sides would overlap",
-                         hint="pick a period that starts on or after `at`")
+    if at >= end:
+        raise Validation("`at` must fall before the period's end: nothing would be after it",
+                         hint="pick an `at` inside or before the period")
     return at - length, at
 
 
@@ -248,6 +248,10 @@ def page(db: Session, project_id: str, *, start: datetime | None = None,
     if compare_with and compare_with not in COMPARE_MODES:
         raise Validation(f"compare must be one of {', '.join(COMPARE_MODES)}",
                          hint=f"got {compare_with!r}")
+    if compare_with in ("date", "release") and at is not None and start < _aware(at) < end:
+        # `at` inside the period: the "after" side is [at, end], the "before" side the same length
+        # ending at `at`, so the two never overlap.
+        start = _aware(at)
     resolved = _resolve_filters(db, project_id, filters)
     current = period(db, project_id, start, end, resolved, now=now)
     comparison = None

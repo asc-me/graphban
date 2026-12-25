@@ -1110,3 +1110,149 @@ def test_prefixed_store_roots_a_project_in_a_shared_store():
     assert view.get("PRDs/a.md") == b"x" and view.exists("PRDs/a.md")
     view.delete("PRDs/a.md")
     assert mem.objects == {}
+
+
+# ---- the store in use (GRPH-3018) ----------------------------------------------------------
+
+def _s3_settings(monkeypatch, **over):
+    from app.services import sync_storage
+
+    values = {"spec_store": "s3", "s3_endpoint": "https://s3.example.test:9000",
+              "s3_bucket": "specs-bucket", "s3_prefix": "box1",
+              "s3_access_key_id": "AKIDSHOWNNOWHERE", "s3_secret_access_key": "sEcReT/shown+nowhere",
+              **over}
+    for k, v in values.items():
+        monkeypatch.setattr(settings, k, v)
+    monkeypatch.setattr(sync_storage, "_s3_stores", {})
+    # The status read lists the project's objects (GRPH-3017): answer it from a fake bucket,
+    # so no name is looked up.
+    import httpx
+
+    from app import spec_store as _ss
+
+    def empty_bucket(request):
+        return httpx.Response(200, content=b'<?xml version="1.0"?><ListBucketResult>'
+                                           b"<IsTruncated>false</IsTruncated></ListBucketResult>")
+
+    real = _ss.S3Store.__init__
+
+    def init(self, **kw):
+        real(self, **{**kw, "transport": httpx.MockTransport(empty_bucket)})
+
+    monkeypatch.setattr(_ss.S3Store, "__init__", init)
+    return values
+
+
+def test_the_payload_names_the_local_adapter_and_no_endpoint_or_bucket(client, auth, monkeypatch):
+    monkeypatch.setattr(settings, "spec_store", "local")
+    _project(client, auth)
+    out = client.get(f"{URL}?project_id=sync", headers=auth).json()
+    assert out["store"] == {"adapter": "local"}
+
+
+def test_the_payload_names_s3_with_its_endpoint_and_bucket_and_no_credential(
+        client, auth, tmp_path, monkeypatch):
+    _project(client, auth)
+    _prd("One", "# One\n\nbody\n")
+    v = _s3_settings(monkeypatch)
+    want = {"adapter": "s3", "endpoint": "https://s3.example.test:9000", "bucket": "specs-bucket"}
+    # Every response that carries the panel payload: the read, the save and the run.
+    replies = [
+        client.get(f"{URL}?project_id=sync", headers=auth),
+        client.put(f"{URL}?project_id=sync", json={"folder_path": str(tmp_path)}, headers=auth),
+        client.post(f"{URL}/run?project_id=sync", headers=auth),
+    ]
+    for r in replies:
+        assert r.status_code == 200, r.text
+        assert r.json()["store"] == want
+        for secret in (v["s3_access_key_id"], v["s3_secret_access_key"]):
+            assert secret not in r.text
+
+
+def test_a_credential_written_into_the_endpoint_is_not_shown(client, auth, monkeypatch):
+    _project(client, auth)
+    _s3_settings(monkeypatch,
+                 s3_endpoint="https://urluser:urlpass@minio.test:9000/base/?X-Amz-Signature=sig1#frag2")
+    r = client.get(f"{URL}?project_id=sync", headers=auth)
+    assert r.json()["store"] == {"adapter": "s3", "endpoint": "https://minio.test:9000/base",
+                                 "bucket": "specs-bucket"}
+    for secret in ("urluser", "urlpass", "sig1", "frag2", "AKIDSHOWNNOWHERE",
+                   "sEcReT/shown+nowhere"):
+        assert secret not in r.text
+
+
+def test_endpoint_shown_keeps_a_plain_endpoint_and_drops_userinfo_without_a_scheme():
+    from app.services.sync_storage import _endpoint_shown
+
+    assert _endpoint_shown("http://minio:9000/") == "http://minio:9000"
+    assert _endpoint_shown("user:pass@minio:9000") == "minio:9000"
+    assert _endpoint_shown("") == ""
+
+
+def test_endpoint_shown_drops_a_password_that_holds_a_slash_question_mark_or_hash():
+    """A secret key may hold `/`, `?` or `#` unencoded (AWS keys commonly hold `/`): the
+    userinfo is cut at the last `@` before the path, query and fragment are (GRPH-3018 bounce)."""
+    from app.services.sync_storage import _endpoint_shown
+
+    assert _endpoint_shown("https://u:se/cret@host/base") == "https://host/base"
+    assert _endpoint_shown("https://u:p?x@host") == "https://host"
+    assert _endpoint_shown("https://u:se#cret@host") == "https://host"
+    assert _endpoint_shown("https://AKID:a/b?c#d@minio.test:9000/base/?q=1#f") == \
+        "https://minio.test:9000/base"
+    # No scheme, and a `://` inside the password: still only the host is left.
+    assert _endpoint_shown("u:se/cret@minio:9000") == "minio:9000"
+    assert _endpoint_shown("u:p://x@minio:9000") == "minio:9000"
+    assert _endpoint_shown("https://u:p://x@host") == "https://host"
+    # An `@` in the path or query shows less, never the part before it.
+    assert _endpoint_shown("https://host/base?sig=left@right") == "https://right"
+
+
+def test_a_secret_with_a_slash_question_mark_or_hash_in_the_endpoint_is_not_shown(
+        client, auth, tmp_path, monkeypatch):
+    _project(client, auth)
+    for secret in ("sEcReT/probe+key", "sEcReT?probe+key", "sEcReT#probe+key",
+                   "sE/cR?eT#probe+key"):
+        _s3_settings(monkeypatch, s3_endpoint=f"https://AKIDPROBE:{secret}@minio.test:9000")
+        replies = [
+            client.get(f"{URL}?project_id=sync", headers=auth),
+            client.put(f"{URL}?project_id=sync", json={"folder_path": str(tmp_path)},
+                       headers=auth),
+            client.post(f"{URL}/run?project_id=sync", headers=auth),
+        ]
+        for r in replies:
+            assert r.status_code == 200, r.text
+            assert r.json()["store"] == {"adapter": "s3", "endpoint": "https://minio.test:9000",
+                                         "bucket": "specs-bucket"}
+            # No piece of the userinfo either: a cut at the wrong mark leaves the front of it.
+            for piece in ("AKIDPROBE", "sEcReT", "sE", "probe+key", "@"):
+                assert piece not in r.json()["store"]["endpoint"]
+            assert "AKIDPROBE" not in r.text and "probe+key" not in r.text
+
+
+def test_a_store_error_names_the_endpoint_without_its_credential(client, auth, monkeypatch):
+    # GRPH-3017: status and run read through the s3 store, and its error names the URL.
+    import httpx
+
+    from app import spec_store as _ss
+
+    _project(client, auth)
+    _prd("Remote", "# Remote\n\nbody\n")
+    _s3_settings(monkeypatch, s3_endpoint="https://AKIDLEAK:pl41nsecret@minio.test:9000")
+
+    def refuse(request):  # a connection failure: the store's error names the request URL
+        raise httpx.ConnectError("connection refused", request=request)
+
+    orig = _ss.S3Store.__dict__["__init__"]
+
+    def init(self, **kw):
+        orig(self, **kw)
+        self._client = httpx.Client(transport=httpx.MockTransport(refuse))
+
+    monkeypatch.setattr(_ss.S3Store, "__init__", init)
+    got = client.get(f"{URL}?project_id=sync", headers=auth)
+    ran = client.post(f"{URL}/run?project_id=sync", headers=auth)
+    for r in (got, ran):
+        assert r.status_code == 200, r.text
+        assert "pl41nsecret" not in r.text and "AKIDLEAK" not in r.text
+    assert got.json()["folder"]["ok"] is False and "minio.test:9000" in got.json()["folder"]["error"]
+    assert ran.json()["last_run"]["export_status"] == "failed"

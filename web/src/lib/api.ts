@@ -266,6 +266,10 @@ export interface InstallationView {
   /** `linear_link`: the existing Linear OAuth link shown on the tracker shelf (GRPH-2879).
    *  Derived on read — never saved, published or transferred from this page. */
   derived?: string;
+  /** A `linear` row whose token another deployment holds (GRPH-2882): read-only here, names
+   *  that deployment, and `actions` is empty — this deployment makes no Linear call for it. */
+  held_elsewhere?: { reason: string; deployment_id: string; detail: string } | null;
+  actions?: string[];
 }
 /** `catalog.state` is `unknown` until a pull succeeds and after one fails; the cached rows are
  *  still listed then, so an empty shelf under `unknown` is not "nothing installed". */
@@ -1458,6 +1462,13 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ project_id: projectId, body, cites_prd_id: citesPrdId }),
     }),
+  /** One reference document for the reader (GRPH-2998). Read-only; 404 outside this project. */
+  specDocument: (projectId: string, docId: string) =>
+    request<SpecReferenceDocument>(
+      `/specs/documents/${encodeURIComponent(docId)}?project_id=${encodeURIComponent(projectId)}`),
+  /** The contract on one project link, as `get_contract` returns it. Either end may read it. */
+  linkContract: (linkId: string) =>
+    request<SpecContract>(`/project-links/${encodeURIComponent(linkId)}/contract`),
   specDesignSet: (setId: string) => request<SpecDesignSet>(`/specs/design-sets/${setId}`),
   compileScreen: (setId: string, screen?: string) =>
     request<SpecDesignSet>(`/specs/design-sets/${setId}/compile`, {
@@ -2196,6 +2207,36 @@ export interface SpecLibraryPreamble {
   version: number;
   content_hash: string;
 }
+/** One reference document as the reader shows it (GRPH-2998). `body` is the text only when it
+ *  hashes to the row; `sections` is what the row holds either way. `history` is every version
+ *  of this title, oldest first; `current` marks the newest and `id` opens that version. */
+export interface SpecReferenceDocument {
+  id: string;
+  kind: "reference";
+  title: string;
+  version: number;
+  content_hash: string;
+  created_by: string;
+  sections: { heading: string; text: string }[];
+  body_state: SpecBodyState;
+  body: string | null;
+  history: { id: string; version: number; content_hash: string; created_by: string; current: boolean }[];
+}
+
+/** The contract on a project link, as `get_contract` returns it. `attached` false is "this link
+ *  carries no contract" with a `reason`, and every document field is then null. The read
+ *  carries the governing version only. `project_id` is the owning project. */
+export interface SpecContract {
+  attached: boolean;
+  reason: string;
+  id: string | null;
+  version: number | null;
+  content_hash: string | null;
+  body: string | null;
+  project_id: string | null;
+  link_id: string | null;
+}
+
 
 /** A set-constraints row or a screen-prompt row. `status` is acceptance, or the prompt word. */
 export interface SpecLibraryDocument {
@@ -2304,7 +2345,17 @@ export interface PublishDestination {
   code_remote_match: { checked: boolean; projects: { project_id: string; repo_url: string }[] };
 }
 
+/** The adapter that holds this box's documents (GRPH-3018), picked by `SPEC_STORE`: `local` or
+ * `s3`. `endpoint` and `bucket` are present for `s3` only. It never carries a credential. */
+export interface SyncStoreFact {
+  adapter: string;
+  endpoint?: string;
+  bucket?: string;
+}
+
 export interface SyncStorageStatus {
+  /** Omitted when this response did not name the store. That is "not reported", not local. */
+  store?: SyncStoreFact;
   folder: SyncPathFact;
   blob_dir: SyncPathFact;
   index: { available: boolean; reason: string; chunks: number | null; mode: "vector" | "lexical" | null };

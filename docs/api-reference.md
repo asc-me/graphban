@@ -615,7 +615,7 @@ timings.
 | POST | `/api/platform/gdrive/connect` | JWT | Record the Drive account and folder for this project |
 | POST | `/api/platform/gdrive/disconnect` | JWT | Clear that connection |
 | POST | `/api/platform/gdrive/sync` | JWT | Two-way sync of this project's PRDs with the connected folder's `PRDs/` subdirectory |
-| GET | `/api/platform/sync-storage` | JWT | Sync storage on Specs (GRPH-1320): the folder path, the blob directory, whether the index is available (or why not), each PRD row's sync state (`in_sync`, `not_exported`, `ledger_changed`, `file_changed`, `conflict`, `read_failed`, `unknown`), a read-only preview report, and the publish destination (GRPH-1761: `state`, `source`, `url`, `path`, `branch`, `previous`, `editable`, `publishing`, `credential` (GRPH-1762: `{set}` only — never the path or the bytes), `pull`, `code_remote_match`). Writes nothing. `editable` is false for a non-admin and for every caller while the box is linked |
+| GET | `/api/platform/sync-storage` | JWT | Sync storage on Specs (GRPH-1320): the store in use (GRPH-3018: `store` is `{adapter}` as `SPEC_STORE` picked it, plus `endpoint` and `bucket` for `s3`; never an access key, and a `user:password@`, query or fragment on the endpoint is dropped), the folder path, the blob directory, whether the index is available (or why not), each PRD row's sync state (`in_sync`, `not_exported`, `ledger_changed`, `file_changed`, `conflict`, `read_failed`, `unknown`), a read-only preview report, and the publish destination (GRPH-1761: `state`, `source`, `url`, `path`, `branch`, `previous`, `editable`, `publishing`, `credential` (GRPH-1762: `{set}` only — never the path or the bytes), `pull`, `code_remote_match`). Writes nothing. `editable` is false for a non-admin and for every caller while the box is linked |
 | PUT | `/api/platform/sync-storage` | JWT (project owner; 400 hosted) | Save the box's sync configuration: `folder_path`, `blob_dir` (absolute paths; empty restores the default under `SYNC_DIR`). An unreadable path is saved and shown as a failure on that fact |
 | POST | `/api/platform/sync-storage/run` | JWT (400 hosted) | Run sync for this project into `<folder>/<project>/PRDs`, then return the refreshed facts and row states plus `run` (the report). An unreadable file is a read failure, not a conflict; a failed export leaves the ledger as it was |
 | PUT | `/api/platform/sync-storage/publishing` | JWT (box admin, rule `sync.publishing_needs_box_admin`; 400 hosted) | GRPH-1762: `{enabled}`. Turning it on is a 422 `{field, message}` naming the empty destination field (`path`, `url`, `branch`) or `credential`, and the switch stays off; accepted, it runs one push of the current earned set and answers its outcome as `push` (redacted of the credential path and bytes; `not_run` while this deployment has no push). Off never pushes. An org admin who is not a box admin is 403 |
@@ -1028,8 +1028,8 @@ serve the route, and nothing is reported. A failed push never fails the sync.
 
 ## Spec reader (GRPH-1319 / GRPH-P66)
 
-The reader's surface over the preamble, set constraints and design sets, which were MCP-only
-before. Reads are assembled in `services/specs.py`; writes go to `services/design_sets.py`. A
+The reader's surface over the preamble, set constraints, design sets and reference documents,
+which were MCP-only before. Reads are assembled in `services/specs.py`; writes go to `services/design_sets.py`. A
 document body comes with `body_state`: `stored` (the text, hash-checked, possibly empty),
 `pending`, `unreadable`, or `absent`. `body` is null unless it is `stored`.
 
@@ -1043,6 +1043,7 @@ is not `search_docs`.
 | GET | `/api/specs/prds/{prd_id}` | JWT (read) | With `project_id`: the PRD's live `content_hash`, `baseline_hash` (null = no baseline) and its design set, if it has one |
 | GET | `/api/specs/preamble` | JWT (read) | The governing preamble, its versions, and the design sets that pin an older version. 404 when the project has none |
 | PUT | `/api/specs/preamble` | JWT (write) | `put_preamble` as the signed-in person: a new version, which stales the sets that pinned the old one (`stale_reason` preamble) |
+| GET | `/api/specs/documents/{doc_id}` | JWT (read) | With `project_id`: one reference document for the reader (GRPH-2998). `id`, `kind` (`reference`), `title`, `version`, `content_hash`, `created_by`, `body_state` and `body`, the row's `sections` (`heading`, `text`), and `history`: every version of that title, oldest first, each with `id`, `version`, `content_hash`, `created_by` and `current` (true on the newest). `body` is the text only when it hashes to the row (`stored`); for `pending` and `unreadable` it is null, never an empty string, and `sections` still carries what the row holds. Read-only. 404 for an id that is not a reference document of this project: another project's document, a contract (read through its link) or the preamble |
 | GET | `/api/specs/design-sets/{set_id}` | JWT (read) | Set constraints body and acceptance, plus each screen's prompt state (`none` / `compiled` / `accepted` / `stale`) and why a compile is refused |
 | POST | `/api/specs/design-sets/{set_id}/accept-constraints` | JWT (write) | Accept the stored constraints hash as the person in this session. A later constraints put clears it |
 | POST | `/api/specs/design-sets/{set_id}/compile` | JWT (write) | `compile_prompts` for one `screen` (or all). 422 while the constraints are not accepted or a tier is unconfirmed |
