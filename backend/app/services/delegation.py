@@ -1205,6 +1205,29 @@ def _memoised(key: tuple, db: Session, project_id: str | None, compute) -> list:
     return value
 
 
+def _is_block_attempt(item: Item | None, tel) -> bool:
+    """Whether a delegation was of a whole block (GRPH-2840). Its pieces are what is
+    measured: `harness.in_a_cell`. The description answers for a row with no telemetry."""
+    from app.services import blocks
+
+    if tel is not None and tel.grain is not None:
+        return tel.grain == harness_svc.GRAIN_BLOCK
+    return item is not None and blocks.is_block(item.description or "")
+
+
+def _piece_attempts(db: Session, project_id: str | None, cutoff: datetime) -> list:
+    """Finished attempts at one piece of a block, inside the window. They have no delegation,
+    because a subagent has no seat, so the delegation read above never sees them."""
+    from app.models import AttemptTelemetry
+
+    stmt = select(AttemptTelemetry).where(
+        AttemptTelemetry.grain == harness_svc.GRAIN_PIECE,
+        AttemptTelemetry.derived_at.is_not(None))
+    if project_id:
+        stmt = stmt.where(AttemptTelemetry.project_id == project_id)
+    return [t for t in db.scalars(stmt) if _aware(t.derived_at) >= cutoff]
+
+
 def measured(db: Session, project_id: str | None, *, window_days: int | None = None) -> list[dict]:
     """What finished attempts say, keyed on vendor × model × binary_version × capability.
 
@@ -1274,6 +1297,8 @@ def _measured_uncached(db: Session, project_id: str | None, *,
         tel = telemetry.get(row.id)
         if tel is not None and tel.sampled == "probe":
             continue
+        if _is_block_attempt(item, tel):
+            continue
         cap_list = list(tel.capabilities or []) if tel is not None else capabilities_of(item)
         if not cap_list:
             cap_list = [harness_svc.FAMILY_OTHER]
@@ -1296,6 +1321,14 @@ def _measured_uncached(db: Session, project_id: str | None, *,
                          tokens_in=tin, tokens_out=tout)
             if version:
                 cell["binary_version"] = version
+    for tel in _piece_attempts(db, project_id, cutoff):
+        for cap in tel.capabilities or [harness_svc.FAMILY_OTHER]:
+            _add_attempt(
+                cells.setdefault((tel.vendor or UNDECLARED, tel.model or "", "", cap),
+                                 _empty_cell()),
+                signed_off=tel.outcome == "signed_off", band=tel.size_band or "M",
+                duration=tel.claim_to_finish_s, tokens_in=tel.tokens_in,
+                tokens_out=tel.tokens_out)
     out = [_cell_out(v, m, c, "project", cell)
            for (v, m, _ver, c), cell in sorted(cells.items())]
 
@@ -1389,9 +1422,10 @@ def finished_by_model(db: Session, project_id: str | None, *,
 
     The same rows `measured()` reads for its project layer: outcome set, inside the window,
     probe attempts excluded, vendor taken from the agent's declared capabilities and model
-    from the delegation. `measured()` emits a cell per capability, so summing its cells
-    counts a delegation once per capability it carries; this counts it once. A pair with no
-    finished delegation is ABSENT, never a zero.
+    from the delegation, plus one run per finished attempt at a piece of a block (a
+    block's own delegation is left out, as there). `measured()` emits a cell per
+    capability, so summing its cells counts a delegation once per capability it carries;
+    this counts it once. A pair with no finished delegation is ABSENT, never a zero.
     """
     from app.models import AttemptTelemetry
 
@@ -1400,17 +1434,20 @@ def finished_by_model(db: Session, project_id: str | None, *,
     if project_id:
         stmt = stmt.where(Delegation.project_id == project_id)
     rows = [r for r in db.scalars(stmt).all() if (_aware(r.finished_at) or cutoff) >= cutoff]
-    if not rows:
+    pieces = _piece_attempts(db, project_id, cutoff)
+    if not rows and not pieces:
         return {}
-    probes = set(db.scalars(select(AttemptTelemetry.delegation_id).where(
+    # Probes, and whole blocks: a block is measured on its pieces (GRPH-2840).
+    skipped = set(db.scalars(select(AttemptTelemetry.delegation_id).where(
         AttemptTelemetry.delegation_id.in_([r.id for r in rows]),
-        AttemptTelemetry.sampled == "probe")).all())
+        or_(AttemptTelemetry.sampled == "probe",
+            AttemptTelemetry.grain == harness_svc.GRAIN_BLOCK))).all())
     agent_ids = {r.agent_id for r in rows if r.agent_id}
     agents = ({a.id: a for a in db.scalars(select(Agent).where(Agent.id.in_(agent_ids))).all()}
               if agent_ids else {})
     out: dict[tuple[str, str], dict] = {}
     for row in rows:
-        if row.id in probes:
+        if row.id in skipped:
             continue
         agent = agents.get(row.agent_id)
         declared = (agent.capabilities or {}) if agent is not None else {}
@@ -1419,6 +1456,11 @@ def finished_by_model(db: Session, project_id: str | None, *,
         agg = out.setdefault((vendor, model), {"runs": 0, "signed_off": 0})
         agg["runs"] += 1
         agg["signed_off"] += 1 if row.outcome == "signed_off" else 0
+    for tel in pieces:
+        agg = out.setdefault((tel.vendor or UNDECLARED, tel.model or ""),
+                             {"runs": 0, "signed_off": 0})
+        agg["runs"] += 1
+        agg["signed_off"] += 1 if tel.outcome == "signed_off" else 0
     return out
 
 
@@ -1970,6 +2012,13 @@ def on_claim(db: Session, item: Item, claimant_id: str) -> None:
                 changed = True
         if changed:
             db.commit()
+        # GRPH-2840. A block's pieces are on the ledger from the moment somebody holds it.
+        from app.services import blocks
+        from app.services import pieces as pieces_svc
+
+        if blocks.is_block(item.description or ""):
+            pieces_svc.ensure(db, item)
+            db.commit()
     except Exception:  # noqa: BLE001 — never fail the claim
         logger.exception("delegation: on_claim failed for %s", item.id)
         db.rollback()
@@ -2020,6 +2069,12 @@ def on_outcome(db: Session, item: Item, outcome: str, *,
             harness_svc.purge_unfinished(db, item.project_id)
     except Exception:  # noqa: BLE001 — never fail the transition
         logger.exception("delegation: on_outcome(%s) failed for %s", outcome, item.id)
+    # GRPH-2840. The one call every ending passes through: a block's pieces end with it.
+    from app.services import pieces as pieces_svc
+
+    sent_back = bounce_reason if bounce_reason is not None else item.bounce_reason
+    pieces_svc.on_block_outcome(db, item, outcome,
+                                reason=(sent_back or "") if outcome == "bounced" else "")
 
 
 # ---- the board (D11, D19) ------------------------------------------------------------------
