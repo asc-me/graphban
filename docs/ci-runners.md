@@ -10,7 +10,7 @@ CI runs on our own machines. Only three workflows still use GitHub-hosted runner
 | Label | Runners | Used by |
 | --- | --- | --- |
 | `graphban-ledger` | `ubuntu-srv-ledger` | `ci` (attests to the ledger at `127.0.0.1:8080` on ubuntu-srv), `security-scans` |
-| `graphban-ci` | `ubuntu-srv-ci-1..3`, `rog-om-01-ci-1..3` | every other job in `ci.yml`, and `stale-base.yml` |
+| `graphban-ci` | `ubuntu-srv-ci-1..3`, `rog-om-01-ci-1..3`, `ms-s1-ubt-ci-1..12` | every other job in `ci.yml`, and `stale-base.yml` |
 
 ## Rules for jobs on these runners
 
@@ -32,6 +32,96 @@ CI runs on our own machines. Only three workflows still use GitHub-hosted runner
   heavy CI shares it with the ledger.
 - **rog-om-01** (Omarchy/Arch, 16 cores, 38 GB). Runners are user services with linger:
   `systemctl --user status actions-runner-<name>`.
+
+- **ms-s1-ubt** (Ubuntu, 32 cores, 59 GiB RAM, 8 GiB swap). Twelve `graphban-ci` runners,
+  `ms-s1-ubt-ci-1..12`, run as system services:
+  `actions.runner.asc-me-graphban.ms-s1-ubt-ci-<n>.service`. The same host also runs two
+  `graphban-control` runners (`ms-s1-ubt-gbc-1..2`), two `super-arc` runners, ad-hoc
+  Postgres containers and a RAM-backed `/tmp`, so the twelve CI runners do not get the whole
+  machine. See the memory budget below.
+
+### Memory budget per runner (ms-s1-ubt)
+
+On 2026-12-24 this host had five global out-of-memory kills in a day. The kernel killed a
+pytest process in a runner's cgroup, systemd then stopped that runner (`Result: oom-kill`,
+no restart, so it stayed offline on GitHub), and a neighbouring runner lost contact with
+GitHub mid-job, which leaves a red job with no log (GRPH-2961). Nothing bounded what one
+runner could take, so one heavy job could take the host down for every other.
+
+The budget below is what each runner may use. `backend/tests/test_ci_shape.py` reads this
+table: it checks that runners times budget plus the reserve fits in the host's memory, that
+the drop-in below sets the stated ceiling, and that every backend test job in
+`.github/workflows/ci.yml` runs no more pytest workers than the budget was sized for.
+Change a number here and in `ci.yml` together, or that test goes red.
+
+| Budget | Value |
+| --- | --- |
+| host memory | 59 GiB |
+| graphban-ci runners | 12 |
+| memory budget per runner | 3.5 GiB |
+| runner unit MemoryMax | 3 GiB |
+| service container allowance | 0.5 GiB |
+| pytest workers per job | 4 |
+| reserved for the rest of the host | 17 GiB |
+
+- **Per runner, 3.5 GiB**: the runner's own service is capped at 3 GiB (`MemoryMax`), and
+  0.5 GiB is left for the job's Docker service container, which runs in Docker's cgroup and
+  not the runner's. The Postgres service container measured ~440 MiB mid-run.
+- **What a job uses**: a backend shard at 4 pytest workers measured 1.7–1.9 GiB of anonymous
+  memory for its whole process tree (controller, 4 workers, watchdog), and at most 3.6 GiB
+  for the cgroup including page cache, which the kernel reclaims before it kills anything.
+  One worker per core (`-n auto` on 32 cores) is 8 times the workers and does not fit.
+- **The reserve, 17 GiB**: the two `graphban-control` runners (peaked at 5.5 GiB each), the
+  `super-arc` runners, other containers, the OS and the RAM-backed `/tmp`.
+  12 x 3.5 GiB + 17 GiB = 59 GiB. Swap is not counted: it was full when the kills happened.
+- **Workers**: the backend jobs set `PYTEST_XDIST_AUTO_NUM_WORKERS: "4"`, and every runner's
+  `.env` sets `PYTEST_XDIST_AUTO_NUM_WORKERS=4` too, so a job that runs `pytest -n auto`
+  without its own bound (the fleet job, for one) gets 4 workers on this host and not 32.
+
+### Runner setup on ms-s1-ubt
+
+Each CI runner gets a systemd drop-in, so an out-of-memory kill ends one job and the runner
+comes back. Write it once per runner and reload:
+
+```sh
+for n in $(seq 1 12); do
+  unit=actions.runner.asc-me-graphban.ms-s1-ubt-ci-$n.service
+  sudo mkdir -p /etc/systemd/system/$unit.d
+  sudo tee /etc/systemd/system/$unit.d/memory.conf >/dev/null <<'UNIT'
+[Service]
+# The ceiling for this runner and everything its job starts (GRPH-2961).
+MemoryHigh=2560M
+MemoryMax=3G
+MemorySwapMax=0
+# A kernel OOM kill of one process (a pytest worker) fails that job; the runner keeps running.
+OOMPolicy=continue
+# If the runner itself dies anyway, it comes back instead of staying offline.
+Restart=always
+RestartSec=15
+UNIT
+  grep -q '^PYTEST_XDIST_AUTO_NUM_WORKERS=' ~/actions-runner-ms-s1-ubt-ci-$n/.env ||
+    echo 'PYTEST_XDIST_AUTO_NUM_WORKERS=4' >> ~/actions-runner-ms-s1-ubt-ci-$n/.env
+done
+sudo systemctl daemon-reload
+```
+
+Restart a runner only while it is idle (`systemctl restart` cancels the job it is running).
+Check one with `systemctl show <unit> -p MemoryMax,MemoryHigh,OOMPolicy,Restart`.
+
+- `MemoryMax` is a cgroup ceiling. At it, the kernel kills the largest process **in that
+  runner's cgroup**, which is a pytest worker, not the runner's listener and not a process
+  in another runner. xdist then reports the crashed worker and its test, so the job is red
+  with a name instead of losing contact with GitHub.
+- `MemoryHigh` makes the kernel reclaim page cache and throttle the runner before the
+  ceiling, so a job near its budget slows down instead of being killed.
+- `OOMPolicy=continue` is the line that keeps the runner up. systemd's default (`stop`)
+  stops the whole unit when the kernel kills one of its processes, which is how ci-6 went
+  offline. `Restart=always` covers the listener itself dying.
+- `MemorySwapMax=0`: a runner over its budget fails its own job; it does not push the rest
+  of the host into swap.
+
+The `graphban-control` runners on the same host belong to the reserve. Give them the same
+drop-in with `MemoryMax=6G`, or the 17 GiB reserve does not hold.
 
 To add a runner, get a registration token
 (`gh api -X POST repos/asc-me/graphban/actions/runners/registration-token`) and run
