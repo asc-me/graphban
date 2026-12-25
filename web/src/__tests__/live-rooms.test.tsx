@@ -471,4 +471,59 @@ describe("Live rooms (GRPH-2937)", () => {
     await poll();
     await waitFor(() => expect(screen.queryByTestId("rooms-not-updating")).toBeNull());
   });
+
+  describe("All projects: missed polls are counted per project (GRPH-2939)", () => {
+    const names: Record<string, string> = { core: "Core", side: "Side", third: "Third" };
+    const roomsOf = (id: string): LiveRooms => ({
+      served_at: "", project_id: id, rooms: [room(id, names[id], board([]))],
+    });
+    const poll = () => act(async () => { await qc.refetchQueries({ queryKey: ["live-rooms"] }); });
+
+    beforeEach(() => {
+      projects.push({ ...base, id: "third", tag: "THIRD", name: "Third", accent: "#ff9f6b" });
+      vi.mocked(api.liveRooms).mockImplementation(async (id: string) => roomsOf(id));
+    });
+    afterEach(() => {
+      projects.splice(2);
+    });
+
+    async function allProjects() {
+      renderLive();
+      await roomEl("Core");
+      fireEvent.change(screen.getByLabelText("Project filter"), { target: { value: "__all__" } });
+      await waitFor(() => expect(screen.getAllByTestId("live-room")).toHaveLength(3));
+    }
+
+    it("three projects failing one poll is one missed poll, not three: no notice until the third", async () => {
+      await allProjects();
+      vi.mocked(api.liveRooms).mockImplementation(async () => {
+        throw new Error("down");
+      });
+      await poll();
+      expect(screen.queryByTestId("rooms-not-updating")).toBeNull();
+      await poll();
+      expect(screen.queryByTestId("rooms-not-updating")).toBeNull();
+      await poll();
+      expect(await screen.findByTestId("rooms-not-updating")).toHaveTextContent("Not updating");
+      expect(screen.getAllByTestId("live-room")).toHaveLength(3);
+    });
+
+    it("a project that keeps failing shows the notice even while the others read fine", async () => {
+      await allProjects();
+      vi.mocked(api.liveRooms).mockImplementation(async (id: string) => {
+        if (id === "side") throw new Error("down");
+        return roomsOf(id);
+      });
+      await poll();
+      await poll();
+      expect(screen.queryByTestId("rooms-not-updating")).toBeNull();
+      await poll();
+      const notice = await screen.findByTestId("rooms-not-updating");
+      expect(notice).toHaveTextContent("Side");
+      expect(notice).not.toHaveTextContent("Core");
+      vi.mocked(api.liveRooms).mockImplementation(async (id: string) => roomsOf(id));
+      await poll();
+      await waitFor(() => expect(screen.queryByTestId("rooms-not-updating")).toBeNull());
+    });
+  });
 });

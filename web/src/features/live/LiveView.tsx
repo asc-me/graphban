@@ -26,30 +26,51 @@ import { formatCount } from "@/lib/format";
 
 const MISSED_POLLS_LIMIT = 3;
 
-/** Failed polls since the last good read, and when that read was. A good read resets the
- *  count; nothing is reconciled by timestamp. */
-function useMissedPolls(projectIds: string[], queries: { dataUpdatedAt: number; errorUpdatedAt: number; isFetching: boolean }[]) {
+type PollQuery = { dataUpdatedAt: number; errorUpdatedAt: number; isFetching: boolean };
+
+/** Per project, the polls missed in a row since its last good read, and when that read was.
+ *  Counted per project, so one poll round with many failing projects is one miss for each of
+ *  them — not one miss per project for the page — and a project that reads fine never clears
+ *  another's count. A good read resets that project; nothing is reconciled by timestamp.
+ *  `queries` is index-aligned with `projectIds`. */
+function useMissedPolls(projectIds: string[], queries: PollQuery[]) {
   const cache = useQueryClient().getQueryCache();
-  const lastRead = queries.reduce((m, q) => Math.max(m, q.dataUpdatedAt), 0);
   // Reading `errorUpdatedAt` subscribes this render to every failed poll, not only the first.
   void queries.reduce((m, q) => Math.max(m, q.errorUpdatedAt) + (q.isFetching ? 1 : 0), 0);
-  // Read from the cache: the observer's result does not carry the error count, and two
-  // failures inside one millisecond share an `errorUpdatedAt`.
-  const lastError = projectIds.reduce(
-    (n, id) => n + (cache.find({ queryKey: ["live-rooms", id], exact: true })?.state.errorUpdateCount ?? 0),
-    0,
-  );
-  const [missed, setMissed] = React.useState(0);
-  const seen = React.useRef({ read: lastRead, error: lastError });
+  // The error count is read from the cache: the observer's result does not carry it, and two
+  // failures inside one millisecond share an `errorUpdatedAt`. Each project's read is one
+  // query, so each failed fetch of it is one missed poll of that project.
+  const now = projectIds.map((id, i) => ({
+    id,
+    read: queries[i]?.dataUpdatedAt ?? 0,
+    error: cache.find({ queryKey: ["live-rooms", id], exact: true })?.state.errorUpdateCount ?? 0,
+  }));
+  const signature = now.map((p) => `${p.id}:${p.read}:${p.error}`).join("|");
+  const seen = React.useRef(new Map<string, { read: number; error: number }>());
+  const [missed, setMissed] = React.useState<Record<string, number>>({});
   React.useEffect(() => {
-    if (lastRead > seen.current.read) setMissed(0);
-    else if (lastError > seen.current.error) {
-      const failed = lastError - seen.current.error;
-      setMissed((n) => n + failed);
+    const deltas: Record<string, number | "reset"> = {};
+    for (const p of now) {
+      const prev = seen.current.get(p.id);
+      if (prev && p.read > prev.read) deltas[p.id] = "reset";
+      else if (prev && p.error > prev.error) deltas[p.id] = p.error - prev.error;
+      seen.current.set(p.id, { read: p.read, error: p.error });
     }
-    seen.current = { read: lastRead, error: lastError };
-  }, [lastRead, lastError]);
-  return { missed, lastRead };
+    if (Object.keys(deltas).length === 0) return;
+    setMissed((m) => {
+      const next = { ...m };
+      for (const [id, d] of Object.entries(deltas)) next[id] = d === "reset" ? 0 : (next[id] ?? 0) + d;
+      return next;
+    });
+    // `signature` carries every value of `now`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signature]);
+  const stale = now.filter((p) => p.read > 0 && (missed[p.id] ?? 0) >= MISSED_POLLS_LIMIT);
+  return {
+    staleIds: new Set(stale.map((p) => p.id)),
+    // The oldest last read among the projects not updating: the time the notice can vouch for.
+    lastRead: stale.reduce((m, p) => (m === 0 ? p.read : Math.min(m, p.read)), 0),
+  };
 }
 
 type LiveViewMode = "stage" | "prd" | "agents";
@@ -111,8 +132,17 @@ export function LiveView() {
   // The page keeps the last good read (GRPH-2939): a failed poll keeps `data`, so a project
   // that has a read is not "failed"; only a project with nothing to show is named.
   const queries = allMode ? roomsAll : [roomsOne];
-  const { missed, lastRead } = useMissedPolls(allMode ? projects.map((p) => p.id) : [filterId], queries);
-  const notUpdating = missed >= MISSED_POLLS_LIMIT && rooms.length > 0;
+  const pollIds = allMode ? projects.map((p) => p.id) : [filterId];
+  const { staleIds, lastRead } = useMissedPolls(pollIds, queries);
+  // One project's read draws every room in single-project mode (its linked rooms included);
+  // in "All projects" each room is its own project's read.
+  const staleRooms = new Set(
+    rooms.filter((r) => (allMode ? staleIds.has(r.project_id) : staleIds.size > 0)).map((r) => r.project_id),
+  );
+  const notUpdating = staleRooms.size > 0;
+  const staleNames = allMode
+    ? rooms.filter((r) => staleRooms.has(r.project_id)).map((r) => r.name).join(", ")
+    : "";
   const failedNames = failedProjects.map((p) => p.name).join(", ");
   function retryRooms() {
     if (allMode) roomsAll.forEach((q) => q.isError && void q.refetch());
@@ -276,7 +306,8 @@ export function LiveView() {
                   data-testid="rooms-not-updating"
                   className="rounded-[11px] border border-st-blocked/30 bg-st-blocked/[0.06] px-3.5 py-2 text-[11.5px] text-st-blocked"
                 >
-                  Not updating — last read {lastRead ? new Date(lastRead).toLocaleTimeString() : "unknown"}
+                  Not updating{staleNames ? ` (${staleNames})` : ""} — last read{" "}
+                  {lastRead ? new Date(lastRead).toLocaleTimeString() : "unknown"}
                 </div>
               )}
               <RoomAlerts rooms={rooms} alerts={alerts} />
@@ -284,7 +315,7 @@ export function LiveView() {
               <Rooms
                 rooms={rooms}
                 view={view}
-                stale={notUpdating}
+                stale={staleRooms}
                 hidden={hidden}
                 onHide={(id) => setHidden((h) => new Set(h).add(id))}
                 onShow={(id) =>
