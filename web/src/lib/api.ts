@@ -2250,6 +2250,23 @@ export interface SpecLibraryDocument {
   set_status: string;
 }
 
+/** A reference document or a link contract on the Specs list (GRPH-2997). No body. A
+ *  reference's `prd_id` is the key of the PRD it is filed against, or null (GRPH-2999). A
+ *  contract carries its link's ends and `owner`, true when this project holds the document. */
+export type SpecLibraryOtherDocument =
+  | { kind: "reference"; id: string; title: string; version: number; content_hash: string; prd_id: string | null }
+  | {
+      kind: "contract";
+      id: string;
+      title: string;
+      version: number;
+      content_hash: string;
+      link_id: string;
+      from_project_id: string;
+      to_project_id: string;
+      owner: boolean;
+    };
+
 /** The Specs page's one read. `conflict_ids` is sync conflicts only, not export or read failures. */
 export interface SpecLibrary {
   prds: SpecLibraryPrd[];
@@ -2258,6 +2275,8 @@ export interface SpecLibrary {
   conflict_ids: string[];
   /** Specs whose home is another deployment (GRPH-1677): read-only here. Absent on an older box. */
   remote_prds?: SpecLibraryRemotePrd[];
+  /** Reference documents and link contracts (GRPH-2997). Absent on an older box. */
+  documents_other?: SpecLibraryOtherDocument[];
 }
 
 /** A spec owned by another deployment. `home` names it; `version` is the published hash. */

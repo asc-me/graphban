@@ -32,7 +32,7 @@ import { AcceptancePanel } from "./AcceptancePanel";
 import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
 import { TargetActivity } from "@/features/activity/TargetActivity";
-import { DesignSetSummary, HashChip, LinkedItemsList, ReaderHeader, errText } from "./SpecReaderView";
+import { DesignSetSummary, HashChip, LinkedItemsList, PrdReferenceDocuments, ReaderHeader, errText } from "./SpecReaderView";
 import { diagramFenceSignature, DiagramTextSlot } from "./DiagramTextEditor";
 import { RenumberNotice } from "./RenumberNotice";
 
@@ -276,6 +276,7 @@ export function PrdEditorView() {
                 <LinkItemsMenu prdId={id} linked={prd.linked} onChange={refresh} />
               </div>
               <LinkedItemsList projectId={prd.project_id} linked={linkedIds} />
+              <PrdReferenceDocuments projectId={prd.project_id} prdId={prd.id} />
               <PrdRequestsPanel prdId={id} projectId={prd.project_id} />
             </div>
           ) : rightTab === "assistant" ? (

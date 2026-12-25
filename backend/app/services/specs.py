@@ -223,7 +223,9 @@ def library(db: Session, project_id: str) -> dict:
         for d in (report.get("conflict_details") or [])
     }
     prd_rows = []
+    prd_keys: dict[str, str] = {}
     for prd in prd_svc.list_prds(db, project_id=project_id):
+        prd_keys[prd.id] = prd.key
         base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
         state = sync_by.get(prd.id, {}).get("sync_state", "unknown")
         prd_rows.append({
@@ -278,14 +280,16 @@ def library(db: Session, project_id: str) -> dict:
         "documents": documents,
         "conflict_ids": [p["id"] for p in prd_rows if p["sync_state"] == "conflict"],
         "remote_prds": spec_pull.list_remote(db, project_id),
-        "documents_other": _other_documents(db, project_id),
+        "documents_other": _other_documents(db, project_id, prd_keys),
     }
 
 
-def _other_documents(db: Session, project_id: str) -> list[dict]:
+def _other_documents(db: Session, project_id: str, prd_keys: dict[str, str]) -> list[dict]:
     """Reference documents and link contracts (GRPH-2997). No bodies.
 
-    A reference row is the newest version of each title. A contract row is the governing
+    A reference row is the newest version of each title. Its `prd_id` (GRPH-2999) is the
+    rendered key of the PRD it is filed against, as the PRD rows show it, or null when it is
+    filed against no PRD of this project; the Specs page counts a PRD's references from it. A contract row is the governing
     contract on each live link this project is an end of; `owner` is true when this project
     holds the document (the link's `to` side). A link with no contract adds no row. A removed
     link adds no row, even though its document is kept.
@@ -304,6 +308,7 @@ def _other_documents(db: Session, project_id: str) -> list[dict]:
         "title": doc.title,
         "version": doc.version,
         "content_hash": doc.content_hash,
+        "prd_id": prd_keys.get(doc.prd_id) if doc.prd_id else None,
     } for doc in sorted(latest.values(), key=lambda d: d.title)]
     links = db.scalars(select(ProjectLink).where(
         or_(ProjectLink.from_project_id == project_id,
