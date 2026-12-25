@@ -1266,6 +1266,16 @@ that moves again gets a new entry for its own head. When the hunks cannot be com
 pre-rebase commit is not in the drain's clone), the item carries a note that says so and
 the review is a full one. Nothing here holds a review or changes what `sign_off` requires.
 
+The drain log has one `merge_rebases` line per merge (GRPH-2844): `rebased` siblings (`clean`
+plus `conflicted`) and how many of the conflicted ones a child has `resolved`. It is logged
+again when a count changes, so a conflict resolved in a later run updates the merge it came
+from; the counts persist beside the drain's other records as `merge-rebases.<scope>.json`.
+`not_rebased` names siblings left to a live child, moved by someone else, or failed. When the
+siblings were not all read, `complete` is false, and the counts are null if none was. A
+conflict on the merging item's own PR (the Merger's bounce) is not a sibling and is not
+counted. The Fleet page's Work tab lists items building on files an item in review also
+declares, and items in review waiting on a conflicted rebase.
+
 ## Migrations renumbered at merge (GRPH-2608)
 
 Builders write migrations in parallel. When a PR is about to merge and one of its new
