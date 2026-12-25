@@ -24,7 +24,7 @@ from app.models import (
     CodeNode, ImportFinding, ImportRun, Item, Observation, RuleProposal, RuleSuggestionDismissal,
 )
 from app.services import observations as observations_svc
-from app.services import platform as platform_svc
+from app.services import projects as projects_svc
 from app.services import rule_pack
 from app.services import rule_toggles
 from app.services import rules as rules_svc
@@ -133,11 +133,12 @@ def _from_code_graph(paths: list[str]) -> tuple[list[dict], dict]:
 
 
 def _from_github(db: Session, project_id: str) -> tuple[list[dict], dict]:
-    cfg = platform_svc.get_config(db, project_id)
-    if not cfg.github_connected or not cfg.github_repo:
+    # An installation granted onto the project, not the old account string (GRPH-P136).
+    repo = projects_svc.project_repo_slug(db, project_id, "github")
+    if not repo:
         return [], _source("github", "not_available", "not_connected")
     try:
-        titles = _fetch_pr_titles(cfg.github_repo)
+        titles = _fetch_pr_titles(repo)
     except Exception:  # noqa: BLE001
         logger.debug("github PR titles unreadable", exc_info=True)
         return [], _source("github", "not_available", "fetch_failed")
@@ -150,7 +151,7 @@ def _from_github(db: Session, project_id: str) -> tuple[list[dict], dict]:
             f"{len(ticketed)} of {len(titles)} recent PR titles start with an item id. "
             "Saved, it is advisory context for agents.", "value",
             [{"text": f"{len(ticketed)} of {len(titles)} recent PRs start with `{prefix}-…`",
-              "source": "github", "link": f"https://github.com/{cfg.github_repo}/pulls"}],
+              "source": "github", "link": f"https://github.com/{repo}/pulls"}],
             value="{item_id}: {slug}", rule_id="gitops.pr_title_pattern"))
     return out, _source("github", "read")
 

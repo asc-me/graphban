@@ -65,6 +65,8 @@ def _item_brief(client, item_id: str | None) -> dict | None:
     """
     if not item_id or client is None:
         return None
+    # A read WITH the brief is never answered from the cross-tick cache (GRPH-2795,
+    # `ItemCache.holds`): the item's `version` does not cover the mix this read is for.
     try:
         details = client.call("get_item_details", id=item_id, include_brief=True)
     except Exception:  # noqa: BLE001

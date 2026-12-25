@@ -149,6 +149,29 @@ _database_per_worker()
 from tests.dbnames import claim_sqlite  # noqa: E402
 
 claim_sqlite(os.environ["DATABASE_URL"])
+
+
+# A test database is thrown away, so it never needs to survive a power cut. SQLite's default
+# (synchronous=FULL) waits for the disk on every commit, and the suite commits constantly.
+# Measured 2026-12-24 on ms-s1-ubt with 5-6 SQLite shards running: 63-152 ms a commit at FULL,
+# 0.02-0.03 ms at OFF. Every SQLite shard that started there between 21:04 and 21:22 UTC hit
+# its 15-minute bound. OFF skips only the wait: locking, transactions, rollback and
+# constraints are unchanged. Tests only — `app/db.py` leaves the default for a real database.
+def _sqlite_tests_do_not_wait_for_the_disk() -> None:
+    import sqlite3
+
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    # On the class, before `app.db` is imported: it covers the app's engine and any engine a
+    # test makes for itself.
+    @event.listens_for(Engine, "connect")
+    def _synchronous_off(dbapi_connection, _record):
+        if isinstance(dbapi_connection, sqlite3.Connection):
+            dbapi_connection.execute("PRAGMA synchronous=OFF")
+
+
+_sqlite_tests_do_not_wait_for_the_disk()
 import pytest
 from fastapi.testclient import TestClient
 
