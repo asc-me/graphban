@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 
 import { LiveBoardSkeleton, PlannerEmpty, PlannerError } from "@/components/planner/PlannerStates";
@@ -22,6 +23,55 @@ import { RoomAlerts, Rooms } from "./Rooms";
 import { TicketLanes } from "./TicketLanes";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
 import { formatCount } from "@/lib/format";
+
+const MISSED_POLLS_LIMIT = 3;
+
+type PollQuery = { dataUpdatedAt: number; errorUpdatedAt: number; isFetching: boolean };
+
+/** Per project, the polls missed in a row since its last good read, and when that read was.
+ *  Counted per project, so one poll round with many failing projects is one miss for each of
+ *  them — not one miss per project for the page — and a project that reads fine never clears
+ *  another's count. A good read resets that project; nothing is reconciled by timestamp.
+ *  `queries` is index-aligned with `projectIds`. */
+function useMissedPolls(projectIds: string[], queries: PollQuery[]) {
+  const cache = useQueryClient().getQueryCache();
+  // Reading `errorUpdatedAt` subscribes this render to every failed poll, not only the first.
+  void queries.reduce((m, q) => Math.max(m, q.errorUpdatedAt) + (q.isFetching ? 1 : 0), 0);
+  // The error count is read from the cache: the observer's result does not carry it, and two
+  // failures inside one millisecond share an `errorUpdatedAt`. Each project's read is one
+  // query, so each failed fetch of it is one missed poll of that project.
+  const now = projectIds.map((id, i) => ({
+    id,
+    read: queries[i]?.dataUpdatedAt ?? 0,
+    error: cache.find({ queryKey: ["live-rooms", id], exact: true })?.state.errorUpdateCount ?? 0,
+  }));
+  const signature = now.map((p) => `${p.id}:${p.read}:${p.error}`).join("|");
+  const seen = React.useRef(new Map<string, { read: number; error: number }>());
+  const [missed, setMissed] = React.useState<Record<string, number>>({});
+  React.useEffect(() => {
+    const deltas: Record<string, number | "reset"> = {};
+    for (const p of now) {
+      const prev = seen.current.get(p.id);
+      if (prev && p.read > prev.read) deltas[p.id] = "reset";
+      else if (prev && p.error > prev.error) deltas[p.id] = p.error - prev.error;
+      seen.current.set(p.id, { read: p.read, error: p.error });
+    }
+    if (Object.keys(deltas).length === 0) return;
+    setMissed((m) => {
+      const next = { ...m };
+      for (const [id, d] of Object.entries(deltas)) next[id] = d === "reset" ? 0 : (next[id] ?? 0) + d;
+      return next;
+    });
+    // `signature` carries every value of `now`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signature]);
+  const stale = now.filter((p) => p.read > 0 && (missed[p.id] ?? 0) >= MISSED_POLLS_LIMIT);
+  return {
+    staleIds: new Set(stale.map((p) => p.id)),
+    // The oldest last read among the projects not updating: the time the notice can vouch for.
+    lastRead: stale.reduce((m, p) => (m === 0 ? p.read : Math.min(m, p.read)), 0),
+  };
+}
 
 type LiveViewMode = "stage" | "prd" | "agents";
 
@@ -75,10 +125,24 @@ export function LiveView() {
   const roomsLoading = allMode ? roomsAll.some((q) => q.isPending) && rooms.length === 0 : roomsOne.isPending;
   // "All projects": a project whose read failed has no room, so it is named rather than
   // dropped. `roomsAll` is index-aligned with `projects`.
-  const failedProjects = allMode ? projects.filter((_, i) => roomsAll[i]?.isError) : [];
+  const failedProjects = allMode ? projects.filter((_, i) => roomsAll[i]?.isError && !roomsAll[i]?.data) : [];
   const roomsError = allMode
-    ? projects.length > 0 && failedProjects.length === projects.length
-    : roomsOne.isError;
+    ? projects.length > 0 && failedProjects.length === projects.length && rooms.length === 0
+    : roomsOne.isError && !roomsOne.data;
+  // The page keeps the last good read (GRPH-2939): a failed poll keeps `data`, so a project
+  // that has a read is not "failed"; only a project with nothing to show is named.
+  const queries = allMode ? roomsAll : [roomsOne];
+  const pollIds = allMode ? projects.map((p) => p.id) : [filterId];
+  const { staleIds, lastRead } = useMissedPolls(pollIds, queries);
+  // One project's read draws every room in single-project mode (its linked rooms included);
+  // in "All projects" each room is its own project's read.
+  const staleRooms = new Set(
+    rooms.filter((r) => (allMode ? staleIds.has(r.project_id) : staleIds.size > 0)).map((r) => r.project_id),
+  );
+  const notUpdating = staleRooms.size > 0;
+  const staleNames = allMode
+    ? rooms.filter((r) => staleRooms.has(r.project_id)).map((r) => r.name).join(", ")
+    : "";
   const failedNames = failedProjects.map((p) => p.name).join(", ");
   function retryRooms() {
     if (allMode) roomsAll.forEach((q) => q.isError && void q.refetch());
@@ -236,11 +300,22 @@ export function LiveView() {
                   </button>
                 </div>
               )}
+              {notUpdating && (
+                <div
+                  role="status"
+                  data-testid="rooms-not-updating"
+                  className="rounded-[11px] border border-st-blocked/30 bg-st-blocked/[0.06] px-3.5 py-2 text-[11.5px] text-st-blocked"
+                >
+                  Not updating{staleNames ? ` (${staleNames})` : ""} — last read{" "}
+                  {lastRead ? new Date(lastRead).toLocaleTimeString() : "unknown"}
+                </div>
+              )}
               <RoomAlerts rooms={rooms} alerts={alerts} />
               <PlannerStrip rooms={rooms.filter((r) => !hidden.has(r.project_id))} />
               <Rooms
                 rooms={rooms}
                 view={view}
+                stale={staleRooms}
                 hidden={hidden}
                 onHide={(id) => setHidden((h) => new Set(h).add(id))}
                 onShow={(id) =>
