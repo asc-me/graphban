@@ -255,6 +255,19 @@ describe("GitLab token on the installations page (GRPH-2859)", () => {
       "2 handed-out tokens are past their hour and GitLab has not revoked them.");
   });
 
+  it("names a granted project the service account cannot see as unreachable, with why", async () => {
+    const r = gitlabRow(false);
+    r.gitlab!.projects = [
+      { project_id: "p1", repo_url: "gitlab.com/acme/app", reach: "reachable", reason: null },
+      { project_id: "p1", repo_url: "gitlab.com/acme/secret", reach: "unreachable",
+        reason: "GitLab says the service account 'svc_graphban' is not a member of gitlab.com/acme/secret." },
+    ];
+    renderWith(page(r));
+    expect((await screen.findByTestId("gitlab-reach-gitlab.com/acme/secret")).textContent)
+      .toContain("unreachable — GitLab says the service account");
+    expect(screen.queryByTestId("gitlab-reach-gitlab.com/acme/app")).toBeNull();
+  });
+
   it("says nothing about revocations when none failed", async () => {
     renderWith(page(gitlabRow(false)));
     await screen.findByTestId("gitlab-token-ins_g");

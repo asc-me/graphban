@@ -2675,3 +2675,29 @@ def test_a_rate_limit_leaves_the_item_first_in_the_queue(db, monkeypatch):
     ci_pull.run_once(db, now=1121.0)
     ci_pull.run_once(db, now=1181.0)
     assert _numbers(seen) == ["7700", "7700", "7701"]
+
+
+def test_a_gitlab_project_the_token_cannot_see_is_unreachable_not_an_empty_pipeline_list(
+        db, monkeypatch):
+    """GRPH-2863 acceptance: GitLab answers the pipeline read with 404 — the project is not
+    visible to the token. Nothing is written, the reason says `unreachable` (never an empty
+    list judged absent), and the grant is stored `unreachable`."""
+    import httpx
+
+    from app.models import InstallationGrant
+    from app.services import installation_sync
+    head = _sha("lab-unreachable")
+    item = _lab_item(db, head)
+    _install_gitlab(db, holder="org")
+    _mint(monkeypatch, installation_sync.TokenResult(
+        status="ok", token="glpat-project-token", expires_at="2099-01-01T00:00:00Z"))
+    lab = _Lab([])
+    lab.handler = lambda request: httpx.Response(404, json={"message": "404 Project Not Found"})
+    lab.install(monkeypatch)
+    ci_pull.run_once(db, now=0)
+    db.refresh(item)
+    assert _suite(item) == []
+    clause = ci_pull.refusal_clause([head], db)
+    assert f"{LAB_REPO} is unreachable" in clause and "not an empty pipeline list" in clause
+    grant = db.query(InstallationGrant).filter_by(installation_id="ins_lab").one()
+    assert grant.reach == "unreachable"

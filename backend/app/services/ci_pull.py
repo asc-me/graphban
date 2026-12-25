@@ -2207,6 +2207,11 @@ def _poll_gitlab(db: Session, clock: float, *,
         read = gitlab.read_pipeline(repo, sha, minted.token, transport=transport)
         if read.status == 401:
             installation_sync.forget_token(db, installation_id=inst.id, repo=repo)
+        if read.unreachable:
+            # GRPH-2863: the project is `unreachable` for the token, with that reason — never
+            # an empty pipeline list. The grant says so and the cached token is dropped.
+            installation_sync.forget_token(db, installation_id=inst.id, repo=repo)
+            gitlab.mark_unreachable(db, inst, repo)
         if read.backoff:
             with _lock:
                 _gitlab_backoff[inst.id] = max(_gitlab_backoff.get(inst.id, 0.0),

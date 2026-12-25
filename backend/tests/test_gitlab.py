@@ -85,6 +85,8 @@ class GitLab:
             return (httpx.Response(200, json={"id": 77}) if project in self.members
                     else httpx.Response(404, json={"message": "404 Not found"}))
         if path.startswith("/projects/") and path.endswith("/access_tokens"):
+            if path.split("/")[2].replace("%2F", "/") not in self.members:
+                return httpx.Response(404, json={"message": "404 Project Not Found"})
             token_id = 500 + len([c for c in self.calls if c[0] == "POST"
                                   and c[1].endswith("/access_tokens")])
             self.live[str(token_id)] = f"{MINTED}_{token_id}"
@@ -148,6 +150,9 @@ def test_the_route_stores_the_token_encrypted_and_shows_only_its_fingerprint_and
     row = next(v for v in r.json()["shelves"]["forge"] if v["id"] == iid)
     fp = gitlab.token_fingerprint(SA_TOKEN)
     assert row["key_fingerprint"] == fp
+    assert row["account_label"] == "acme"  # the top-level group (GRPH-2863)
+    assert [(p["repo_url"], p["reach"]) for p in row["gitlab"].pop("projects")] == [
+        (MEMBER, "reachable"), (NOT_MEMBER, "unreachable")]
     assert row["gitlab"] == {
         "base_url": "https://gitlab.com", "group": "acme", "account_username": "svc_graphban",
         "token_fingerprint": fp, "token_expires_at": "2027-03-01T00:00:00Z",
@@ -721,3 +726,54 @@ def test_a_pipeline_job_maps_to_a_check_run_judge_reads():
                                  "allow_failure": True})["conclusion"] == "neutral"
     running = gitlab._job_as_check({"name": "t", "status": "running"})
     assert running["status"] == "in_progress" and running["conclusion"] == ""
+
+
+# ---- reach is per granted project; the label is the group (GRPH-2863) ----------------------
+
+def test_the_account_label_is_the_top_level_group_and_reach_is_per_project_with_a_reason():
+    iid = _gitlab_install()
+    fake = GitLab(members=("acme/app",))
+    _stored(iid, fake)
+    with SessionLocal() as db:
+        assert db.get(Installation, iid).account_label == "acme"
+        view = {p["repo_url"]: p for p in gitlab.account_view(db, iid)["projects"]}
+    assert view[MEMBER]["reach"] == "reachable" and view[MEMBER]["reason"] is None
+    assert view[NOT_MEMBER]["reach"] == "unreachable"
+    assert "not a member of " + NOT_MEMBER in view[NOT_MEMBER]["reason"]
+
+
+def test_a_granted_project_the_service_account_cannot_see_is_unreachable_and_mints_nothing(
+        monkeypatch):
+    """Acceptance: a granted project the service account cannot see is `unreachable`."""
+    iid = _gitlab_install()
+    fake = GitLab(members=("acme/app",))
+    _stored(iid, fake)
+    fake.install(monkeypatch)
+    fake.calls.clear()
+    with SessionLocal() as db:
+        out = sync.installation_token(db, installation_id=iid, repo=NOT_MEMBER)
+    assert out.status == "refused" and out.reason == gitlab.PROJECT_UNREACHABLE
+    assert "not a member of " + NOT_MEMBER in out.detail
+    # The stored `unreachable` grant is asked again, and nothing is minted on it.
+    assert [p for m, p, _ in fake.calls] == ["/projects/acme%2Fsecret/members/all/77"]
+    assert _ledger(iid) == []
+
+
+def test_a_mint_gitlab_refuses_is_checked_with_membership_and_stored_unreachable():
+    iid = _gitlab_install()
+    fake = GitLab(members=("acme/app", "acme/secret"))
+    _stored(iid, fake)
+    fake.members.discard("acme/secret")  # removed from the project in GitLab since consent
+    with SessionLocal() as db:
+        with pytest.raises(gitlab.GitLabError) as e:
+            gitlab.mint(db, installation_id=iid, repo_url=NOT_MEMBER, transport=fake.transport)
+    assert e.value.code == gitlab.PROJECT_UNREACHABLE
+    with SessionLocal() as db:
+        reach = {g.repo_url: g.reach for g in db.get(Installation, iid).grants}
+    assert reach[NOT_MEMBER] == "unreachable"
+    # Added back in GitLab: the next mint asks again and mints.
+    fake.members.add("acme/secret")
+    with SessionLocal() as db:
+        gitlab.mint(db, installation_id=iid, repo_url=NOT_MEMBER, transport=fake.transport)
+        assert {g.repo_url: g.reach for g in db.get(Installation, iid).grants}[NOT_MEMBER] \
+            == "reachable"
