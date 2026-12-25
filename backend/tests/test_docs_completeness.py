@@ -141,63 +141,109 @@ def test_the_reference_only_names_routes_that_exist():
     assert not ghosts, f"api-reference.md names routes the app does not serve: {ghosts}"
 
 
+_STATED_COUNT = re.compile(r"\d+ of the \d+")
+
+
+def coverage_problems(text: str, covered: set[str], live: set[str]) -> list[str]:
+    """Every rule the opening and the stated coverage of api-reference.md must meet, in one
+    place so the live page and the synthetic pages below are judged by the same code.
+
+    The page always points at `/docs`. While any live path is unnamed, the opening says it is
+    a subset (GRPH-468) and states the real count. A caveat with stale numbers is the same
+    defect wearing a disclaimer. Once every path is named, calling the page a subset would be
+    the defect in the other direction, so the opening says it names every path and states NO
+    count. A hand-kept total is a line every route addition edits: two PRs that each add one
+    route write the same number, merge cleanly, and turn main red (GRPH-2975)."""
+    opening = text[:1600].lower()
+    problems = []
+    if "/docs" not in opening:
+        problems.append("it must point at the OpenAPI schema (`/docs`)")
+    if covered >= live:
+        if "every path" not in opening:
+            problems.append("a complete reference must say it names every path")
+        if "subset" in opening:
+            problems.append("a complete reference must not call itself a subset")
+        stated = _STATED_COUNT.findall(text)
+        if stated:
+            problems.append(f"a complete reference carries no hand-kept count, found {stated}")
+    else:
+        if "subset" not in opening:
+            problems.append("a partial reference must say it is a subset")
+        n_covered, n_live = len(covered & live), len(live)
+        if f"{n_covered} of the {n_live}" not in text:
+            problems.append(f"the stated coverage is not {n_covered} of {n_live} — "
+                            "regenerate the sentence")
+    return problems
+
+
+def _live_page():
+    text = dc.DOCS["routes"].read_text()
+    live = dc.live_routes()
+    return text, dc.mentioned_routes(text) & live, live
+
+
 def test_the_reference_states_its_coverage():
     """The ticket's complaint was a partial list presented as the whole surface (GRPH-468).
-
-    While any live path is unnamed, the opening has to say it is a subset and point at
-    `/docs`. Once every path is named, calling the page a subset would be the same defect
-    in the other direction, so the opening has to say it names every path. `/docs` stays
-    the schema either way."""
-    text = dc.DOCS["routes"].read_text()
-    opening = text[:1600]
-    live = dc.live_routes()
-    covered = dc.mentioned_routes(text) & live
-    assert "/docs" in opening, "it must point at the OpenAPI schema"
-    if len(covered) == len(live):
-        assert "every path" in opening.lower(), "a complete reference must say it names every path"
-        assert "subset" not in opening.lower(), "a complete reference must not call itself a subset"
-    else:
-        assert "subset" in opening.lower(), "a partial reference must say it is a subset"
+    Judged by `coverage_problems`, the same rules the synthetic pages below are held to."""
+    assert coverage_problems(*_live_page()) == []
 
 
 def test_the_admission_carries_the_real_numbers():
-    """A caveat with stale numbers is the same defect wearing a disclaimer. While paths are
-    unnamed the page must say how many, from the same set the completeness tool uses. When
-    every path is named the page states NO count: a hand-kept total is a line every route
-    addition edits, and two PRs that each add one route write the same number, merge
-    cleanly, and turn main red (GRPH-2975)."""
-    text = dc.DOCS["routes"].read_text()
-    live = dc.live_routes()
-    covered = dc.mentioned_routes(text) & live
-    if len(covered) == len(live):
-        stated = re.findall(r"\d+ of the \d+", text)
-        assert not stated, f"a complete reference carries no hand-kept count, found {stated}"
-    else:
-        assert f"{len(covered)} of the {len(live)}" in text, (
-            f"the stated coverage is not {len(covered)} of {len(live)} — regenerate the sentence")
+    """The numerator is every live path the page names, the same set the completeness tool
+    uses, so a host route mounted outside `/api` still counts. A complete page states no
+    count at all (GRPH-2975)."""
+    text, covered, live = _live_page()
+    assert [p for p in coverage_problems(text, covered, live) if "count" in p or "coverage" in p] == []
 
 
-def test_a_partial_reference_must_state_the_real_count_and_say_subset():
-    """The non-empty-baseline case, on synthetic inputs so it runs while the baseline is
-    empty: the rule the live test applies when paths are unnamed."""
-    def verdict(text: str, covered: int, live: int) -> bool:
-        return "subset" in text[:1600].lower() and f"{covered} of the {live}" in text
+_PARTIAL_LIVE = {"/api/a", "/api/b", "/api/c", "/api/d", "/api/e"}
+_PARTIAL_COVERED = {"/api/a", "/api/b", "/api/c"}
 
-    assert verdict("A subset: 3 of the 5 paths. /docs", 3, 5)
-    assert not verdict("A subset: 4 of the 5 paths. /docs", 3, 5)
-    assert not verdict("Names 3 of the 5 paths. /docs", 3, 5)
+
+def test_a_partial_reference_that_says_subset_with_the_real_count_passes():
+    """The non-empty-baseline case, run on synthetic inputs so it is tested while the real
+    baseline is empty."""
+    page = "A subset of the paths: 3 of the 5. The schema is at /docs."
+    assert coverage_problems(page, _PARTIAL_COVERED, _PARTIAL_LIVE) == []
+
+
+def test_a_partial_reference_that_does_not_say_subset_fails():
+    page = "This names 3 of the 5 paths. The schema is at /docs."
+    assert coverage_problems(page, _PARTIAL_COVERED, _PARTIAL_LIVE) == [
+        "a partial reference must say it is a subset"]
+
+
+def test_a_partial_reference_with_the_wrong_count_fails():
+    page = "A subset of the paths: 4 of the 5. The schema is at /docs."
+    problems = coverage_problems(page, _PARTIAL_COVERED, _PARTIAL_LIVE)
+    assert len(problems) == 1 and "not 3 of 5" in problems[0], problems
+
+
+def test_a_complete_reference_that_states_a_count_fails():
+    page = "**This names every path the app serves** — 1 of the 1. /docs\n| GET | `/api/a` |\n"
+    problems = coverage_problems(page, dc.mentioned_routes(page), {"/api/a"})
+    assert len(problems) == 1 and "hand-kept count" in problems[0], problems
 
 
 def test_two_independent_route_additions_combine_green():
-    """Each PR adds one route and its own row. With no stated total the page has no line both
-    PRs edit, so the merged page still satisfies the checks."""
-    base = "# API\n\n**This names every path the app serves.** `/docs`\n\n| GET | `/api/a` | JWT |\n"
-    pr1 = base + "| GET | `/api/b` | JWT |\n"
-    pr2 = base + "| GET | `/api/c` | JWT |\n"
-    merged = base + "| GET | `/api/b` | JWT |\n| GET | `/api/c` | JWT |\n"
-    for page in (pr1, pr2, merged):
-        assert not re.findall(r"\d+ of the \d+", page)
-    assert {"/api/a", "/api/b", "/api/c"} <= dc.mentioned_routes(merged)
+    """Two PRs cut from one base each add one route and its own row. Each page, and the page
+    git produces by merging both, is judged against the app that serves its routes with the
+    same rules the live page meets. With no stated total there is no line both PRs edit."""
+    base = ("# API\n\n**This names every path the app serves.** The schema is at **`/docs`**.\n\n"
+            "| GET | `/api/a` | JWT |\n")
+    row_b, row_c = "| GET | `/api/b` | JWT |\n", "| GET | `/api/c` | JWT |\n"
+    pages = {
+        "pr1": (base + row_b, {"/api/a", "/api/b"}),
+        "pr2": (base + row_c, {"/api/a", "/api/c"}),
+        "merged": (base + row_b + row_c, {"/api/a", "/api/b", "/api/c"}),
+    }
+    for name, (page, live) in pages.items():
+        covered = dc.mentioned_routes(page) & live
+        assert covered == live, f"{name}: the extractor missed a row"
+        assert coverage_problems(page, covered, live) == [], name
+    # The base page served against the merged app is missing two routes, and says so.
+    base_live = pages["merged"][1]
+    assert coverage_problems(base, dc.mentioned_routes(base) & base_live, base_live)
 
 
 # ---- one row whose prose is a contract (GRPH-2073) ------------------------------------------
