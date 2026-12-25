@@ -23,6 +23,7 @@ from app.security.deps import get_current_user
 from app.services import code_sync
 from app.services import events as events_svc
 from app.services import gitops
+from app.services import handles
 from app.services import memory as memory_svc
 from app.services import project_links as project_links_svc
 from app.services import projects as projects_svc
@@ -588,3 +589,79 @@ def list_members(project_id: str, db: Session = Depends(get_db), user: User = De
         if user is not None:
             out.append(MemberOut(user=UserOut.model_validate(user), role=m.role, access=m.access))
     return out
+
+
+links_router = APIRouter(prefix="/project-links", tags=["project-links"])
+
+
+def _link_for_person(db: Session, user: User, link_id: str) -> ProjectLink:
+    """The link, or 404 when the person can read neither end."""
+    link = db.get(ProjectLink, link_id)
+    if link is None or not (
+        authz.can_read(db, user.id, link.from_project_id)
+        or authz.can_read(db, user.id, link.to_project_id)
+    ):
+        raise HTTPException(404, "link not found")
+    return link
+
+
+class ContractIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    body: str
+
+
+@links_router.get("/{link_id}/contract")
+def get_link_contract(
+    link_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """What `get_contract` returns, to a person who can read either end."""
+    link = _link_for_person(db, user, link_id)
+    # The owning side is not a read through the link, so a person who can read
+    # it is never refused by a link rule that drops `read`.
+    home = (link.to_project_id if authz.can_read(db, user.id, link.to_project_id)
+            else link.from_project_id)
+    other = link.to_project_id if home == link.from_project_id else link.from_project_id
+    try:
+        return project_links_svc.contract_between(db, home, other, link.id)
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+
+
+@links_router.put("/{link_id}/contract")
+def put_link_contract(
+    link_id: str,
+    body: ContractIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """A person who can write the owning project stores a version; one who can
+    write only the linking project files the text as a fix on the owner."""
+    link = _link_for_person(db, user, link_id)
+    if authz.can_write(db, user.id, link.to_project_id):
+        home, other = link.to_project_id, link.from_project_id
+    elif authz.can_write(db, user.id, link.from_project_id):
+        home, other = link.from_project_id, link.to_project_id
+    else:
+        authz.require_writable(db, user.id, link.to_project_id, "link")
+        raise HTTPException(404, "link not found")
+    try:
+        result = project_links_svc.put_contract(
+            db, home_project_id=home, counterparty_project_id=other,
+            body=body.body, link_id=link.id, user_id=user.id,
+            reporter={"name": user.name, "avatar": user.avatar,
+                      "handle": handles.project_handle(db, user, home)},
+        )
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except (Validation, ValueError) as e:
+        raise HTTPException(422, str(e)) from e
+    if result.get("audit"):
+        events_svc.record_user(
+            db, user, action=result["audit_action"], target_type="project_link",
+            target_id=link.id, project_id=home,
+            meta={"from": result["audit_from"], "to": result["audit_to"]})
+    return {k: v for k, v in result.items() if not k.startswith("audit")}
