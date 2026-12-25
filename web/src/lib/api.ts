@@ -1528,6 +1528,13 @@ export const api = {
   /** The contract on one project link, as `get_contract` returns it. Either end may read it. */
   linkContract: (linkId: string) =>
     request<SpecContract>(`/project-links/${encodeURIComponent(linkId)}/contract`),
+  /** Write the contract on a link (GRPH-3014). The owning end stores a version; the linking
+   *  end files the text as a fix on the owner, and `filed` names that item. */
+  putLinkContract: (linkId: string, body: string) =>
+    request<ContractWriteResult>(`/project-links/${encodeURIComponent(linkId)}/contract`, {
+      method: "PUT",
+      body: JSON.stringify({ body }),
+    }),
   specDesignSet: (setId: string) => request<SpecDesignSet>(`/specs/design-sets/${setId}`),
   compileScreen: (setId: string, screen?: string) =>
     request<SpecDesignSet>(`/specs/design-sets/${setId}/compile`, {
@@ -2302,6 +2309,15 @@ export interface SpecContract {
   body: string | null;
   project_id: string | null;
   link_id: string | null;
+}
+
+/** What `PUT /project-links/{id}/contract` replies (GRPH-3014). `edited` is a new version
+ *  stored by the owner; `filed` is the fix a proposal from the linking side became, else null. */
+export interface ContractWriteResult {
+  edited: boolean;
+  reason: string;
+  contract: SpecContract;
+  filed: { id: string; project_id: string; title: string } | null;
 }
 
 

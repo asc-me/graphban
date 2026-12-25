@@ -17,6 +17,7 @@ class NotFoundError extends Error {
 const mocks = vi.hoisted(() => ({
   specDocument: vi.fn(),
   linkContract: vi.fn(),
+  putLinkContract: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -175,7 +176,9 @@ describe("contract", () => {
     expect(screen.getByTestId("contract-owner")).toHaveTextContent("This project owns the contract.");
     expect(reader).toHaveTextContent("We answer within a day.");
     await expectMermaid(reader);
-    expect(within(reader).queryByRole("button", { name: /edit|save|propose/i })).not.toBeInTheDocument();
+    // GRPH-3014: the owner has the one write control, the editor; nothing else on the view writes.
+    expect(within(reader).getByRole("button", { name: "Edit contract" })).toBeInTheDocument();
+    expect(within(reader).queryByRole("button", { name: /save|propose/i })).not.toBeInTheDocument();
     // The version list: the read returns the governing version, and says that is all it returns.
     await userEvent.click(screen.getByText("history"));
     expect(screen.getByTestId("contract-history-row")).toHaveTextContent(/^v3.*governing$/);
@@ -209,5 +212,57 @@ describe("contract", () => {
     mocks.linkContract.mockRejectedValueOnce(new NotFoundError("404"));
     show("/prds/contracts/pjl_gone");
     expect(await screen.findByTestId("spec-not-found")).toHaveTextContent("The contract on link pjl_gone was not found.");
+  });
+
+  it("shows the owner an editor that stores a version, and no \"Propose a change\" (GRPH-3014)", async () => {
+    mocks.linkContract.mockResolvedValue(contract());
+    mocks.putLinkContract.mockResolvedValue({
+      edited: true, reason: "wrote contract version 4", contract: contract({ version: 4 }), filed: null,
+    });
+    show("/prds/contracts/pjl_1");
+    const editor = await screen.findByTestId("contract-editor");
+    expect(screen.queryByTestId("contract-propose")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Propose a change" })).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(within(editor).getByRole("button", { name: "Edit contract" }));
+    const box = screen.getByLabelText("Contract text");
+    expect(box).toHaveValue(contract().body);
+    await user.clear(box);
+    await user.type(box, "We answer within an hour.");
+    await user.click(screen.getByRole("button", { name: "Save version" }));
+    expect(mocks.putLinkContract).toHaveBeenCalledWith("pjl_1", "We answer within an hour.");
+    expect(await screen.findByTestId("contract-write-result")).toHaveTextContent("wrote contract version 4.");
+  });
+
+  it("shows the linking side \"Propose a change\", which files a fix and names it, and no editor (GRPH-3014)", async () => {
+    mocks.linkContract.mockResolvedValue(contract({ project_id: "partner" }));
+    mocks.putLinkContract.mockResolvedValue({
+      edited: false,
+      reason: "a person on core cannot edit the contract; the change was filed on partner",
+      contract: contract({ project_id: "partner" }),
+      filed: { id: "PART-12", project_id: "partner", title: "Proposed contract change" },
+    });
+    show("/prds/contracts/pjl_1");
+    const propose = await screen.findByTestId("contract-propose");
+    expect(screen.queryByTestId("contract-editor")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit contract" })).not.toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(within(propose).getByRole("button", { name: "Propose a change" }));
+    expect(screen.getByText(/files your text as a fix on partner/)).toBeInTheDocument();
+    const box = screen.getByLabelText("Proposed contract text");
+    await user.clear(box);
+    await user.type(box, "Answer within an hour.");
+    await user.click(screen.getByRole("button", { name: "Send proposal" }));
+    expect(mocks.putLinkContract).toHaveBeenCalledWith("pjl_1", "Answer within an hour.");
+    expect(await screen.findByTestId("contract-write-result")).toHaveTextContent("filed PART-12 on partner.");
+  });
+
+  it("offers the owner a way to write the first contract on a link with none (GRPH-3014)", async () => {
+    mocks.linkContract.mockResolvedValue(contract({
+      attached: false, reason: "the link carries no contract", id: null, version: null, content_hash: null, body: null,
+    }));
+    show("/prds/contracts/pjl_1");
+    expect(await screen.findByRole("button", { name: "Write contract" })).toBeInTheDocument();
+    expect(screen.getByTestId("contract-absent")).toBeInTheDocument();
   });
 });

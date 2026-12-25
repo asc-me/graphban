@@ -204,6 +204,8 @@ def test_no_app_connected_is_refused_and_says_so(client, db, key, planner, repo_
     r = _grant(client, key, planner)
     assert r.status_code == 422, r.text
     assert "no GitHub App is connected" in r.json()["detail"]
+    # GRPH-2874: no holder at all is the one refusal the host may fall back on, and it says so.
+    assert r.json()["holder"] is None
     assert _tokens(db) == []
 
 
@@ -213,6 +215,8 @@ def test_a_repository_the_app_does_not_reach_is_refused_and_says_so(
     r = _grant(client, key, planner)
     assert r.status_code == 422, r.text
     assert "not installed" in r.json()["detail"] and "acme/widgets" in r.json()["detail"]
+    # GRPH-2874: this box holds the App, so the host does not run gh as the person.
+    assert r.json()["holder"] == "box"
     assert _tokens(db) == []
 
 
@@ -225,6 +229,7 @@ def test_a_failure_to_ask_is_not_not_installed(client, key, planner, app_row, re
     assert r.status_code == 422, r.text
     detail = r.json()["detail"]
     assert "could not ask" in detail and "not installed" not in detail
+    assert r.json()["holder"] == "box"
 
 
 def test_a_drain_with_no_repository_is_refused(client, auth, db, proj, key, planner,
@@ -492,6 +497,7 @@ def test_a_holder_that_gives_no_token_is_refused_and_named(
     detail = r.json()["detail"]
     assert "no token from the holder (the org) for acme/widgets" in detail
     assert "repo_not_granted" in detail
+    assert r.json()["holder"] == "the org"
     assert _tokens(db) == []
 
 
@@ -503,6 +509,7 @@ def test_this_box_named_as_the_holder_without_its_key_says_so(
     r = _grant(client, key, planner)
     assert r.status_code == 422, r.text
     assert "the holder for acme/widgets is this box" in r.json()["detail"]
+    assert r.json()["holder"] == "box"
     assert asks == [], "this box is the holder: the console is not asked for its own key"
 
 
@@ -514,6 +521,7 @@ def test_an_installation_on_another_repository_is_not_this_drains_holder(
     r = _grant(client, key, planner)
     assert r.status_code == 422, r.text
     assert "no GitHub App is connected" in r.json()["detail"]
+    assert r.json()["holder"] is None
     assert asks == []
 
 
