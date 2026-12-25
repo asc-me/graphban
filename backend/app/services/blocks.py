@@ -26,6 +26,9 @@ from app.services.prds import (
     _is_symbol_name,
     _named_things,
     _node_file,
+    command_home,
+    listed_command_words,
+    prd_commands,
 )
 
 #: A piece's files, its test included. The test takes one, so two are left for the change.
@@ -186,8 +189,18 @@ def layer_of(path: str) -> str:
 
 
 class _Graph:
-    def __init__(self, nodes, edges, gone: set[str]):
+    def __init__(self, nodes, edges, gone: set[str], prd_text: str = ""):
         self.gone = gone
+        self._nodes = list(nodes)
+        self._edges = list(edges)
+        #: `{sub: "program sub"}` the PRD names, so a bare `keys` it lists is `gban keys`.
+        self.commands = prd_commands(prd_text)
+        self._homes: dict[str, tuple[str, str] | None] = {}
+        #: Touchpoints placed only because a clause names a command. They are where the
+        #: work goes, but a clause that only names `gban setup` ("the page names `gban
+        #: setup`") is no symbol to build a block on, and two clauses naming commands in
+        #: one file do not change one thing together.
+        self.command_paths: set[str] = set()
         self.files: set[str] = {_node_file(n) for n in nodes} - {""}
         self.defines: dict[str, set[str]] = {}
         self.symbols: set[str] = set()
@@ -212,6 +225,23 @@ class _Graph:
 
     def known(self, touchpoint: str) -> bool:
         return touchpoint in (self.symbols if "::" in touchpoint else self.files)
+
+    def command_home(self, command: str) -> str | None:
+        """Where `command` lives, or None (GRPH-3061): the file that implements it, or its
+        `cmd_<sub>` handler in the file that registers it."""
+        key = command.lower()
+        if key not in self._homes:
+            self._homes[key] = command_home(self._nodes, self._edges, command)
+        home = self._homes[key]
+        if not home or home[0] in self.gone:
+            return None
+        path, sub = home[0], command.split()[1].lower().replace("-", "_")
+        if sub not in path.rsplit("/", 1)[-1].lower().replace("-", "_"):
+            # A dispatcher (`cli.py`) registers every command: two clauses naming two of
+            # its commands change two handlers, not one file.
+            path = f"{path}::cmd_{sub}"
+        self.command_paths.add(path)
+        return path
 
 
 def _ticked(text: str) -> list[str]:
@@ -265,7 +295,12 @@ def _place(clause: str, body: str, graph: _Graph) -> tuple[list[str], list[dict]
             stated.setdefault(name, set()).add(file)
 
     commands: list[str] = []
+    listed = listed_command_words(clause, graph.commands)
     for token, kind in _named_things(clause):
+        if kind == "name" and token.lower() in listed:
+            # GRPH-3061. "`seats`, `agents` and `keys` list ..." in a PRD that names
+            # `gban keys` is that command, not `backend/app/services/keys.py`.
+            token, kind = listed[token.lower()], "command"
         if kind == "command":
             commands.append(token)
             continue
@@ -308,19 +343,26 @@ def _place(clause: str, body: str, graph: _Graph) -> tuple[list[str], list[dict]
     if not any(layer_of(t) == "router/schema" for t in placed):
         for route in routes:
             miss(route, "no router or handler is named for this route")
-    if commands and not any(layer_of(t) == "CLI" for t in placed):
-        for command in commands:
-            miss(command, "no CLI file or handler is named for this command")
+    # GRPH-3061. A command the code graph holds is placed on the file that implements or
+    # registers it. One it does not hold is unplaced unless the clause names a CLI file.
+    named_cli = any(layer_of(t) == "CLI" for t in placed)
+    for command in dict.fromkeys(commands):
+        home = graph.command_home(command)
+        if home:
+            placed.append(home)
+        elif not named_cli:
+            miss(command, "no CLI file or handler is named for this command, and the code "
+                          "graph holds none for it")
     if not placed and not unplaced:
         miss(clause, "the clause names no symbol or file the graph can place")
     return list(dict.fromkeys(placed)), unplaced
 
 
 def place(clauses: list[str], body: str, nodes, edges,
-          gone: set[str]) -> tuple[list[str], bool]:
+          gone: set[str], prd_text: str = "") -> tuple[list[str], bool]:
     """`(touchpoints, whole)`: where the graph puts `clauses`, and whether it put every
-    name in them somewhere."""
-    graph = _Graph(nodes, edges, gone)
+    name in them somewhere. `prd_text` is the whole PRD, for the commands it names."""
+    graph = _Graph(nodes, edges, gone, prd_text or body)
     read = [_place(c, body, graph) for c in clauses]
     return (list(dict.fromkeys(t for placed, _missed in read for t in placed)),
             not any(missed for _placed, missed in read))
@@ -407,13 +449,14 @@ def _pieces(units: list[dict], graph: _Graph) -> list[dict]:
 
 
 def propose(sections: list[tuple[str, str, list[str]]], nodes, edges,
-            gone: set[str]) -> tuple[list[dict], dict[str, list[dict]]]:
+            gone: set[str], prd_text: str = "") -> tuple[list[dict], dict[str, list[dict]]]:
     """`(blocks, unplaced_by_section)` for `(section, body, clauses)` in document order.
 
     `unplaced_by_section` has an entry for every section given. An empty list means each
     of its clauses was read and every name in it placed.
     """
-    graph = _Graph(nodes, edges, gone)
+    graph = _Graph(nodes, edges, gone,
+                   prd_text or "\n\n".join(body for _s, body, _c in sections))
     units: list[dict] = []
     unplaced: dict[str, list[dict]] = {}
     for section, body, clauses in sections:
@@ -437,8 +480,11 @@ def propose(sections: list[tuple[str, str, list[str]]], nodes, edges,
         a, b = find(i), find(j)
         root[max(a, b)] = min(a, b)
 
+    # GRPH-3061. A command's home is where a clause's work goes, not a symbol it builds on.
+    for u in units:
+        u["anchored"] = [t for t in u["placed"] if t not in graph.command_paths]
     # A test a clause checks with is not a symbol two blocks share.
-    changed = [{t for t in u["placed"] if not _TEST_PATH.search(t.split("::", 1)[0])}
+    changed = [{t for t in u["anchored"] if not _TEST_PATH.search(t.split("::", 1)[0])}
                for u in units]
     for i, a in enumerate(units):
         for j in range(i):
@@ -450,11 +496,11 @@ def propose(sections: list[tuple[str, str, list[str]]], nodes, edges,
                     for g in _files(changed[j])):
                 join(i, j)
     for i, unit in enumerate(units):
-        if any(graph.known(t) for t in unit["placed"]):
+        if any(graph.known(t) for t in unit["anchored"]):
             continue
         anchors = [j for j, other in enumerate(units)
                    if j != i and other["section"] == unit["section"]
-                   and any(graph.known(t) for t in other["placed"])]
+                   and any(graph.known(t) for t in other["anchored"])]
         # With nothing of the section in the graph, its clauses stay together.
         peers = anchors or [j for j, other in enumerate(units[:i])
                             if other["section"] == unit["section"]]
@@ -467,7 +513,7 @@ def propose(sections: list[tuple[str, str, list[str]]], nodes, edges,
     blocks: list[dict] = []
     for members in grouped.values():
         # A block that placed nothing has no symbols to be a block of.
-        if not any(u["placed"] for u in members):
+        if not any(u["anchored"] for u in members):
             continue
         pieces = _pieces(members, graph)
         if len(pieces) < 2:

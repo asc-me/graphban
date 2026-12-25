@@ -5605,7 +5605,7 @@ def tool_answer_wait(call: ToolCall) -> Any:
         return waits_svc.answer_wait(
             db, args["wait"], choice=args.get("option"), text=args.get("answer"),
             actor=user, surface="mcp", agent=agent, source=args.get("source"),
-            needs_person=bool(args.get("needs_person")))
+            needs_person=bool(args.get("needs_person")), defer=call.defer)
     except waits_svc.OwnWaitRefused as e:
         raise errors.Refused(409, str(e), rule_id="decision.filer_cannot_answer") from e
     except ValueError as e:

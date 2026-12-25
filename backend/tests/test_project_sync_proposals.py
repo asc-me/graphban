@@ -351,6 +351,34 @@ def test_an_answer_is_attributed_to_the_cloud_proposer(db, fake, linked):
     assert events[0].meta["proposal_id"] == proposal["id"]
 
 
+@pytest.mark.parametrize("raises", [False, True])
+def test_the_judge_reads_a_cloud_answered_wait_after_the_commit(db, fake, linked, monkeypatch,
+                                                                raises):
+    """GRPH-3080. The judge ran inside the held transaction, on its own session, and was
+    handed a wait that still read blocked and unanswered."""
+    from app.services import links as links_svc
+
+    seen = []
+
+    def enrich(item_id):
+        with SessionLocal() as s:
+            row = s.get(Item, item_id)
+            seen.append((row.id, row.status, (row.decision or {}).get("answer", {}).get("choice")))
+        if raises:
+            raise RuntimeError("the model is gone")
+
+    monkeypatch.setattr("app.services.items.enrich_completed_item", enrich)
+    mapping = _mapping(db, linked.cloud_project_id)
+    wait = _item(db, title="Decide", status="blocked", question="Ship it?", options=["yes", "no"])
+    asker = _item(db, title="Asker", status="blocked")
+    links_svc.create_link(db, a=asker.id, b=wait.id, type_="dependency", project_id="core")
+    _enqueue(fake, mapping.cloud_project_id, kind="answer", target=_target(wait),
+             payload={"choice": "yes"}, proposer={"label": "Ada", "role": "member"})
+    outcome = proposals.pull_project(db, mapping, now=T0, transport=fake.transport())[-1]
+    assert outcome["status"] == "applied"
+    assert seen == [(wait.id, "done", "yes")]
+
+
 def test_sign_off_waiver_prd_close_and_rules_are_refused_by_name(db, fake, linked):
     mapping = _mapping(db, linked.cloud_project_id)
     item = _item(db)

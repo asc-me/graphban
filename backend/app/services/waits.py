@@ -592,7 +592,7 @@ def carries_own_work(db: Session, item: Item) -> bool:
 def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: str | None = None,
                 actor=None, surface: str = "rest", agent: str | None = None,
                 source: dict | None = None, needs_person: bool = False,
-                proposal_id: str | None = None) -> dict:
+                proposal_id: str | None = None, defer=None) -> dict:
     """Record the answer on a decision wait, mark it done, and release what waited on it.
 
     An item that asks its own question (`carries_own_work`) is not marked done: the answer is
@@ -601,6 +601,9 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
 
     An agent (`agent` set) must name a `source`; a person's answer carries none. `needs_person`
     records no answer: it only stamps `decision.needs_person_at` (S4 hands it to a person).
+
+    `defer` schedules the judge and the lesson extractor that `done` triggers. A request handler
+    must pass one: inline, the caller times out on an answer that was recorded (GRPH-3080).
     """
     from sqlalchemy import select
 
@@ -675,7 +678,7 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
                 wait.claimed_by, wait.claimed_at, wait.assignee = None, None, ""
         db.flush()
     else:
-        items_svc.update_item(db, wait.id, status="done", blocker="")
+        items_svc.update_item(db, wait.id, defer=defer, status="done", blocker="")
     db.refresh(wait)
     for dep, _ in touched.values():
         db.refresh(dep)
