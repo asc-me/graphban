@@ -14972,7 +14972,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
 # Boxes `stack.topology` always draws, even when nothing has posted an app record.
 _STACK_INSTANCE = frozenset({"api", "web", "db", "fleet", "gbagent", "cli", "email"})
 
-_CITATION_KINDS = frozenset({"code", "item", "prd", "stack"})
+_CITATION_KINDS = frozenset({"code", "item", "prd", "stack", "doc"})
 
 
 def parse_diagram_citation(token: str) -> tuple[str, str, str] | None:
@@ -14993,8 +14993,11 @@ def parse_diagram_citation(token: str) -> tuple[str, str, str] | None:
         return kind, rest, ""
     prd_id, hash_sep, heading = rest.partition("#")
     heading = heading.strip()
-    if hash_sep != "#" or not prd_id or any(ch.isspace() for ch in prd_id) or not heading:
+    if not prd_id or any(ch.isspace() for ch in prd_id):
         return None
+    if hash_sep == "#" and not heading:
+        return None
+    # No `#` cites the whole PRD: the heading is empty.
     return "prd", prd_id, heading
 
 
@@ -15013,17 +15016,60 @@ def _resolve_code(db: Session, project_id: str, path: str) -> tuple[str, str]:
     return "resolved", ""
 
 
+def _key_project(db: Session, key: str, kind: str) -> str | None:
+    """The project a rendered key's tag names (current or former), or None."""
+    from app import tagging
+    from app.models import Project, ProjectTagHistory
+
+    parsed = tagging.parse((key or "").strip())
+    if not parsed or parsed[1] != kind:
+        return None
+    project = db.scalar(select(Project).where(Project.tag == parsed[0]))
+    if project is not None:
+        return project.id
+    history = db.get(ProjectTagHistory, parsed[0])
+    return history.project_id if history is not None else None
+
+
+def _live_link(db: Session, home: str, other: str) -> bool:
+    """True when `home` reaches `other` through a live link (direct, one way)."""
+    from app.services import project_links
+
+    row = project_links.find(db, home, other)
+    return row is not None and row.removed_at is None
+
+
 def _resolve_item(db: Session, project_id: str, item_id: str) -> tuple[str, str]:
     item = items_svc.get_item(db, item_id)
-    if item is None or item.project_id != project_id:
-        return "unresolved", "no such item"
+    target = item.project_id if item is not None else _key_project(db, item_id, "item")
+    if target is None or target == project_id:
+        if item is None or item.project_id != project_id:
+            return "unresolved", "no such item"
+        return "resolved", ""
+    if not _live_link(db, project_id, target):
+        return "unresolved", "no link to that project"
+    return ("resolved", "") if item is not None else ("unresolved", "no such item")
+
+
+def _resolve_doc(db: Session, project_id: str, doc_id: str) -> tuple[str, str]:
+    from app.models import Document
+
+    doc = db.get(Document, doc_id)
+    if doc is None or doc.project_id != project_id or doc.kind not in (
+            "reference", "preamble", "contract"):
+        return "unresolved", "no such document"
     return "resolved", ""
 
 
 def _resolve_prd(db: Session, project_id: str, prd_id: str, heading: str) -> tuple[str, str]:
-    prd = keys.prd_for_ref(db, prd_id, [project_id])
+    target = _key_project(db, prd_id, "prd") or project_id
+    if target != project_id and not _live_link(db, project_id, target):
+        return "unresolved", "no link to that project"
+    prd = keys.prd_for_ref(db, prd_id, [target])
     if prd is None:
         return "unresolved", "no such PRD"
+    if not heading:
+        return "resolved", ""
     want = _section_key(heading)
     hits = [title for title in parse_sections(prd.body or "") if _section_key(title) == want]
     if not hits:
@@ -15091,6 +15137,8 @@ def resolve_diagram_citations(db: Session, project_id: str, tokens: list[str]) -
                 status, reason = _resolve_item(db, project_id, ref)
             elif kind == "prd":
                 status, reason = _resolve_prd(db, project_id, ref, heading)
+            elif kind == "doc":
+                status, reason = _resolve_doc(db, project_id, ref)
             else:
                 status, reason = _resolve_stack(db, project_id, ref)
         cache[token] = (status, reason)
