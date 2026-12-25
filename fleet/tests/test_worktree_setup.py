@@ -35,7 +35,7 @@ def _fake_pnpm(tmp_path, monkeypatch, code=0) -> Path:
 @_posix
 def test_pnpm_install_runs_from_web(tmp_path, monkeypatch):
     # Corepack reads the pnpm pin from the directory it starts in, so the install must start
-    # in web/. The config is the test's own: `.gbagent.toml` switches in a later item.
+    # in web/.
     log = _fake_pnpm(tmp_path, monkeypatch)
     root = _root(tmp_path, '{ run = "pnpm install --frozen-lockfile", cwd = "web" }')
     assert config.prepare(root) == ["pnpm install --frozen-lockfile"]
@@ -78,3 +78,18 @@ def test_bad_entry_names_setup_not_tests(tmp_path):
     with pytest.raises(config.ConfigRefused) as exc:
         config.prepare(root)
     assert "[setup]" in str(exc.value) and "[tests]" not in str(exc.value)
+
+
+def test_repository_config_installs_web_from_web():
+    # The repository's own `.gbagent.toml` (GRPH-2991): the web install starts in web/, still
+    # frozen, rather than `pnpm --dir web` from a root corepack cannot read a pin from.
+    import tomllib
+
+    repo = Path(__file__).resolve().parents[2]
+    data = tomllib.loads((repo / config.CONFIG_NAME).read_text(encoding="utf-8"))
+    entries = [config.setup_entry(e) for e in data["setup"]["commands"]]
+    pnpm = [(argv, table) for argv, table in entries if argv[0] == "pnpm"]
+    assert len(pnpm) == 1
+    argv, table = pnpm[0]
+    assert table is not None and table["cwd"] == "web"
+    assert argv == ["pnpm", "install", "--frozen-lockfile"]
