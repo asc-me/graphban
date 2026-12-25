@@ -25,9 +25,20 @@ then `purge_expired()` deletes it and writes the horizon it purged to into the e
 period that starts before the record's horizon (`coverage`) reports not measured: before the
 retention horizon its rows are gone, and before the first event the log holds there was
 nothing to backfill from. Neither is a zero.
+
+MERGED OUTSIDE THE DRAIN (GRPH-3035). `waiting_to_merge` used to end only on a drain merge
+receipt or an owner close, so a pull request merged on GitHub by a person, by auto-merge or by
+a script left its row open forever. The CI pull now asks GitHub about done items with an open
+`waiting_to_merge` row and records what it answered as a `forge:` note on the item
+(`forge_note`) — never a merge receipt, so `fleet.merge_landed` does not read it. That note
+ends the stage at the time GitHub gives (`merged_at`, or `closed_at` for a PR closed without
+merging). An item whose PR GitHub would not show is not a merge wait anybody measured: the
+pull stores why under `merge_note_key`, and the Flow read leaves its waiting hours out and says
+how many it left out (`unread_merges`).
 """
 from __future__ import annotations
 
+import re
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -36,7 +47,8 @@ from sqlalchemy.orm import Session
 
 from app import tagging
 from app.config import settings
-from app.models import Delegation, Enrolment, Event, FlowStage, Item, Project, ProjectTagHistory, utcnow
+from app.models import (CiPullNote, Delegation, Enrolment, Event, FlowStage, Item, Project,
+                        ProjectTagHistory, utcnow)
 
 READY = "ready"
 STARTING = "starting"
@@ -61,6 +73,70 @@ def _aware(dt: datetime | None) -> datetime | None:
     if dt is None:
         return None
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+# ---- what the forge said about the pull request (GRPH-3035) -------------------------------
+
+#: The two answers that end `waiting_to_merge` without a drain receipt.
+FORGE_MERGED = "merged"
+FORGE_CLOSED = "closed"
+_FORGE_WORDS = {FORGE_MERGED: "merged", FORGE_CLOSED: "closed without merging"}
+_FORGE_NOTE = re.compile(
+    r"^forge: pull request #(\d+) (merged|closed without merging) on GitHub at (\S+)")
+#: `CiPullNote` key prefix for an item whose pull request GitHub would not show.
+MERGE_NOTE_PREFIX = "merge/"
+
+
+def forge_note(number: str, state: str, at: datetime) -> str:
+    """The note the CI pull writes when GitHub says a recorded PR merged or closed."""
+    when = _aware(at).astimezone(timezone.utc).isoformat(timespec="seconds").replace(
+        "+00:00", "Z")
+    return (f"forge: pull request #{number} {_FORGE_WORDS[state]} on GitHub at {when} — "
+            "read from GitHub, not a drain merge receipt")
+
+
+def forge_outcome(evidence) -> tuple[str, datetime] | None:
+    """`(merged|closed, when)` from the newest `forge:` note in `evidence`, or None."""
+    found = None
+    for e in evidence or []:
+        if not isinstance(e, dict) or e.get("kind") != "note":
+            continue
+        m = _FORGE_NOTE.match(str(e.get("detail") or ""))
+        if m is None:
+            continue
+        text = m.group(3)
+        try:
+            when = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+        except ValueError:
+            continue
+        found = (FORGE_MERGED if m.group(2) == "merged" else FORGE_CLOSED, _aware(when))
+    return found
+
+
+def merge_note_key(item_id: str) -> str:
+    return f"{MERGE_NOTE_PREFIX}{item_id}"
+
+
+def unread_merges(db: Session, ids) -> dict[str, str]:
+    """item id -> why its pull request could not be read, for those of `ids` that have one."""
+    ids = list(ids or ())
+    if not ids:
+        return {}
+    out: dict[str, str] = {}
+    for at in range(0, len(ids), _CHUNK):
+        keys = [merge_note_key(i) for i in ids[at:at + _CHUNK]]
+        for key, body in db.execute(select(CiPullNote.key, CiPullNote.body)
+                                    .where(CiPullNote.key.in_(keys))):
+            out[key[len(MERGE_NOTE_PREFIX):]] = body or "the pull request could not be read"
+    return out
+
+
+def _left_merge_wait_at(item: Item, started: datetime | None) -> datetime | None:
+    """When GitHub says `item`'s PR merged or closed, never before the stage started."""
+    seen = forge_outcome(item.evidence)
+    if seen is None:
+        return None
+    return seen[1] if started is None or seen[1] >= started else started
 
 
 def _seat_open(e: Enrolment, item_id: str, now: datetime) -> bool:
@@ -128,7 +204,8 @@ def stage_for(db: Session, item: Item) -> str | None:
     if status == "blocked":
         return BLOCKED
     if status == "done":
-        if fleet_svc.pr_recorded(item) and not fleet_svc.merge_landed(item):
+        if (fleet_svc.pr_recorded(item) and not fleet_svc.merge_landed(item)
+                and forge_outcome(item.evidence) is None):
             return WAITING_TO_MERGE
         return None
     # backlog / next: not held by anybody.
@@ -166,6 +243,10 @@ def record(db: Session, item: Item, *, at: datetime | None = None) -> FlowStage 
         # Never before it started: a clock read out of order must not write a negative stage.
         started = _aware(current.started_at)
         current.ended_at = at if started is None or at >= started else started
+        if current.stage == WAITING_TO_MERGE and stage is None:
+            # GRPH-3035. GitHub said when the PR merged or closed; the stage ended then, not
+            # when the pull got round to asking.
+            current.ended_at = _left_merge_wait_at(item, started) or current.ended_at
     if stage is None:
         return None
     row = FlowStage(project_id=item.project_id, item_id=item.id, stage=stage, started_at=at,
@@ -472,7 +553,10 @@ def _backfill_chunk(db: Session, ids: list[str], log: dict[str, list[tuple[datet
             # in it; otherwise it ended when the item was last written.
             if stage_for(db, item) != new_rows[-1].stage:
                 last = _aware(item.updated_at) or utcnow()
-                new_rows[-1].ended_at = max(last, _aware(new_rows[-1].started_at))
+                started = _aware(new_rows[-1].started_at)
+                forge = (_left_merge_wait_at(item, started)
+                         if new_rows[-1].stage == WAITING_TO_MERGE else None)
+                new_rows[-1].ended_at = forge or max(last, started)
         for r in new_rows:
             db.add(r)
         written += len(new_rows)

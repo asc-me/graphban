@@ -165,9 +165,10 @@ def test_all_green_writes_one_pass_and_the_item_can_reach_done(db, monkeypatch):
     done = items_svc.update_item(db, item.id, status="done")
     assert done.status == "done"
     assert items_svc.CI_PREDICATE in items_svc.attested_predicates(done.evidence, commit=head)
-    # A pass is the answer. A later wake does not call GitHub again.
+    # A pass is the answer. A later wake does not ask for its checks again (the done item's
+    # PR is now asked whether it merged, GRPH-3035, which is not a checks read).
     ci_pull.run_once(db, now=10_000)
-    assert len(calls) == 1
+    assert len([c for c in calls if "/pulls/" not in c["url"]]) == 1
 
 
 def test_one_fetch_covers_every_review_item_at_that_head(db, monkeypatch):
@@ -1950,3 +1951,214 @@ def test_an_item_naming_an_origin_repo_is_skipped_while_its_neighbour_is_polled(
 def test_is_origin_repo(url, origin):
     from app.services import projects as projects_svc
     assert projects_svc.is_origin_repo(url) is origin
+
+
+# ---- merges made outside the drain (GRPH-3035) ---------------------------------------------
+
+def _waiting(db, *, number=3035, evidence=None):
+    """A done item whose recorded PR the drain did not merge: one open waiting_to_merge row,
+    started two days ago."""
+    from app.models import FlowStage
+    from app.services import flow_stages as fs
+
+    url = f"https://github.com/asc-me/graphban/pull/{number}"
+    item = items_svc.create_item(db, project_id="core", title=f"merge me {number}",
+                                 status="next")
+    item = items_svc.update_item(db, item.id, github_url=url, evidence=evidence or [])
+    # Past the done gate by hand: what is under test is the stage record, not sign-off.
+    item.status = "done"
+    db.commit()
+    db.query(FlowStage).filter(FlowStage.item_id == item.id,
+                               FlowStage.stage != fs.WAITING_TO_MERGE).delete()
+    db.commit()
+    rows = fs.rows_for(db, item.id)
+    assert [(r.stage, r.ended_at) for r in rows] == [(fs.WAITING_TO_MERGE, None)]
+    rows[0].started_at = utcnow() - timedelta(days=2)
+    db.commit()
+    assert db.get(FlowStage, rows[0].id).ended_at is None
+    return item
+
+
+def _pulls(answers, calls=None):
+    """Answer `GET /pulls/{n}` from `answers` (number -> _Resp); anything else is a fault."""
+    def responder(url, headers):
+        if calls is not None:
+            calls.append(url)
+        number = url.rsplit("/pulls/", 1)[-1] if "/pulls/" in url else ""
+        return answers.get(number) or _Resp(500)
+    return responder
+
+
+def _merged_body(at):
+    return {"state": "closed", "merged_at": at.isoformat().replace("+00:00", "Z"),
+            "closed_at": at.isoformat().replace("+00:00", "Z")}
+
+
+def _flow(db, **kw):
+    from app.services import flow
+    db.expire_all()
+    return flow.page(db, "core", start=utcnow() - timedelta(days=7), end=utcnow(), **kw)
+
+
+def _w2m_hours(page):
+    return next(s["hours"] for s in page["stage_bar"]["stages"]
+                if s["stage"] == "waiting_to_merge")
+
+
+def test_a_pr_merged_by_a_person_closes_the_wait_at_merged_at(db, monkeypatch):
+    from app.services import fleet as fleet_svc
+    from app.services import flow_stages as fs
+
+    item = _waiting(db)
+    merged_at = (utcnow() - timedelta(days=1)).replace(microsecond=0)
+    calls = _github(monkeypatch, _pulls({"3035": _Resp(200, _merged_body(merged_at))}))
+    ci_pull.run_once(db, now=1000.0)
+
+    assert [c["url"] for c in calls] == [
+        "https://api.github.com/repos/asc-me/graphban/pulls/3035"]
+    db.expire_all()
+    rows = fs.rows_for(db, item.id)
+    assert len(rows) == 1 and rows[0].stage == fs.WAITING_TO_MERGE
+    assert fs._aware(rows[0].ended_at) == merged_at
+    it = db.get(type(item), item.id)
+    # The note says what GitHub answered; it is not the drain's merge receipt.
+    assert fs.forge_outcome(it.evidence) == (fs.FORGE_MERGED, merged_at)
+    assert not fleet_svc.merge_landed(it)
+    page = _flow(db)
+    assert page["headline"]["items_merged"] == 1
+    assert page["merged"][0]["ready_to_merged_hours"] == pytest.approx(24.0, abs=0.01)
+    assert page["merge_wait_left_out"] is None
+
+    # A later write to the item does not reopen the wait.
+    items_svc.update_item(db, item.id, evidence=[{"kind": "note", "detail": "later"}])
+    db.commit()
+    db.expire_all()
+    assert [r.ended_at is not None for r in fs.rows_for(db, item.id)] == [True]
+
+
+def test_open_rows_close_over_several_passes_within_the_per_pass_limit(db, monkeypatch):
+    from app.services import flow_stages as fs
+
+    monkeypatch.setattr(ci_pull, "MERGE_READS_PER_PASS", 3)
+    items = [_waiting(db, number=4000 + n) for n in range(7)]
+    merged_at = (utcnow() - timedelta(hours=30)).replace(microsecond=0)
+    answers = {str(4000 + n): _Resp(200, _merged_body(merged_at)) for n in range(7)}
+    seen = []
+    _github(monkeypatch, _pulls(answers, seen))
+
+    reads = []
+    for clock in (1000.0, 1001.0, 1002.0):
+        before = len(seen)
+        ci_pull.run_once(db, now=clock)
+        reads.append(len(seen) - before)
+    assert reads == [3, 3, 1]
+    db.expire_all()
+    for it in items:
+        rows = fs.rows_for(db, it.id)
+        assert [fs._aware(r.ended_at) for r in rows] == [merged_at]
+
+
+def test_a_pr_closed_without_merging_ends_the_stage_and_is_not_merged(db, monkeypatch):
+    from app.services import flow_stages as fs
+
+    item = _waiting(db)
+    closed_at = (utcnow() - timedelta(days=1)).replace(microsecond=0)
+    _github(monkeypatch, _pulls({"3035": _Resp(200, {
+        "state": "closed", "merged_at": None,
+        "closed_at": closed_at.isoformat().replace("+00:00", "Z")})}))
+    ci_pull.run_once(db, now=1000.0)
+
+    db.expire_all()
+    rows = fs.rows_for(db, item.id)
+    assert [fs._aware(r.ended_at) for r in rows] == [closed_at]
+    page = _flow(db)
+    assert page["headline"]["items_merged"] == 0
+    assert page["merged"] == []
+    # Its wait up to the close is still time it spent waiting.
+    assert _w2m_hours(page) == pytest.approx(24.0, abs=0.01)
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_a_pr_github_will_not_show_adds_no_merge_wait_and_is_counted(db, monkeypatch, status):
+    item = _waiting(db)
+    _github(monkeypatch, _pulls({"3035": _Resp(status)}))
+    assert _w2m_hours(_flow(db)) == pytest.approx(48.0, abs=0.01)  # before any pass
+    ci_pull.run_once(db, now=1000.0)
+
+    page = _flow(db)
+    assert _w2m_hours(page) == 0
+    left = page["merge_wait_left_out"]
+    assert left["count"] == 1
+    assert len(left["items"]) == 1
+    assert left["reasons"] == [{"reason": f"{ci_pull.MERGE_PREFIX}: GitHub answered {status}",
+                                "count": 1}]
+    assert "1 item is left out of Waiting to merge" in left["sentence"]
+    # Nothing on the item claims a merge.
+    from app.services import flow_stages as fs
+    db.expire_all()
+    assert fs.forge_outcome(db.get(type(item), item.id).evidence) is None
+
+
+def test_no_token_asks_nothing_and_leaves_the_wait_out(db, monkeypatch):
+    _waiting(db)
+    monkeypatch.setattr(settings, "github_token", "", raising=False)
+    calls = _github(monkeypatch, _pulls({}))
+    ci_pull.run_once(db, now=1000.0)
+
+    assert calls == []
+    page = _flow(db)
+    assert _w2m_hours(page) == 0
+    assert page["merge_wait_left_out"]["reasons"][0]["reason"].startswith(ci_pull.MERGE_PREFIX)
+    assert "no token" in page["merge_wait_left_out"]["reasons"][0]["reason"]
+
+
+def test_a_pr_still_open_keeps_its_wait_and_is_asked_again_later(db, monkeypatch):
+    from app.services import flow_stages as fs
+
+    item = _waiting(db)
+    seen = []
+    _github(monkeypatch, _pulls({"3035": _Resp(200, {"state": "open", "merged_at": None})},
+                                seen))
+    ci_pull.run_once(db, now=1000.0)
+    ci_pull.run_once(db, now=1100.0)   # inside the gap: not asked again
+    assert len(seen) == 1
+
+    db.expire_all()
+    assert [r.ended_at for r in fs.rows_for(db, item.id)] == [None]
+    page = _flow(db)
+    assert _w2m_hours(page) == pytest.approx(48.0, abs=0.01)
+    assert page["merge_wait_left_out"] is None
+    ci_pull.run_once(db, now=1000.0 + ci_pull.MERGE_POLL_SECONDS)
+    assert len(seen) == 2
+
+
+def test_a_later_readable_answer_drops_the_left_out_note(db, monkeypatch):
+    item = _waiting(db)
+    answers = {"3035": _Resp(404)}
+    _github(monkeypatch, _pulls(answers))
+    ci_pull.run_once(db, now=1000.0)
+    assert _flow(db)["merge_wait_left_out"]["count"] == 1
+    answers["3035"] = _Resp(200, {"state": "open", "merged_at": None})
+    ci_pull.run_once(db, now=1000.0 + ci_pull.MERGE_POLL_SECONDS)
+    assert _flow(db)["merge_wait_left_out"] is None
+    assert item.id
+
+
+def test_a_drain_merge_is_recorded_as_today_with_no_second_row(db, monkeypatch):
+    from app.services import fleet as fleet_svc
+    from app.services import flow_stages as fs
+
+    item = _waiting(db)
+    items_svc.update_item(db, item.id, evidence=[{
+        "kind": "url", "detail": f"{fleet_svc.MERGE_RECEIPT_PREFIX} abc", "commit": "e" * 40,
+        "url": "https://github.com/asc-me/graphban/commit/eee"}])
+    db.commit()
+    seen = []
+    _github(monkeypatch, _pulls({}, seen))
+    ci_pull.run_once(db, now=1000.0)
+
+    assert seen == []
+    db.expire_all()
+    rows = fs.rows_for(db, item.id)
+    assert len(rows) == 1 and rows[0].ended_at is not None
+    assert fs.forge_outcome(db.get(type(item), item.id).evidence) is None

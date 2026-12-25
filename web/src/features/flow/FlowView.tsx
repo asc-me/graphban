@@ -76,7 +76,7 @@ function Headline({ label, testid, v, fmt, cmp, none }: {
   );
 }
 
-function StageBar({ bar }: { bar: FlowPage["stage_bar"] }) {
+function StageBar({ bar, leftOut }: { bar: FlowPage["stage_bar"]; leftOut?: FlowPage["merge_wait_left_out"] }) {
   const parts = bar.stages.filter((s) => s.hours > 0);
   return (
     <section className="mb-6" data-testid="flow-stage-bar">
@@ -84,6 +84,12 @@ function StageBar({ bar }: { bar: FlowPage["stage_bar"] }) {
       <p className="text-xs text-faint">
         Total {hours(bar.total_hours)} from handout to merged. The parts add up to it; CI is not one of them.
       </p>
+      {leftOut ? (
+        <p className="mt-1 text-xs text-muted" data-testid="flow-merge-left-out">
+          {leftOut.sentence}{" "}
+          {leftOut.reasons.map((r) => `${r.reason} (${r.count})`).join("; ")}
+        </p>
+      ) : null}
       {parts.length === 0 ? (
         <p className="mt-2 text-sm text-muted" data-testid="flow-stage-bar-empty">No stage time was recorded in this period.</p>
       ) : (
@@ -251,7 +257,7 @@ export function FlowBody({ page, projectId }: { page: FlowPage; projectId: strin
         <Headline testid="flow-p90" label="90th percentile" v={h.p90_hours} fmt={hours} cmp={v?.p90_hours} none="nothing merged" />
         <Headline testid="flow-no-bounce" label="Merged without a bounce" v={h.no_bounce_share} fmt={pct} cmp={v?.no_bounce_share} none="nothing merged" />
       </div>
-      <StageBar bar={page.stage_bar} />
+      <StageBar bar={page.stage_bar} leftOut={page.merge_wait_left_out} />
       <CiPanel ci={page.ci} />
       <Findings page={page} />
       <Slowest page={page} projectId={projectId} />

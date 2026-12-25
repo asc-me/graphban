@@ -16,7 +16,8 @@ route (and later the agent tool) read one answer:
 MERGED. An item counts as merged in the period when it is `done`, none of its stage rows is
 still open, and its last row ended in the period: the moment the stage record says it left
 flow. Its time from ready to merged is the first row's start to the last row's end, the
-same span `flow_stages.item_timeline` reports. A bounce is a `bounce` in the log or a
+same span `flow_stages.item_timeline` reports. A pull request GitHub says was closed without
+merging ends the stage too, and is not merged (GRPH-3035). A bounce is a `bounce` in the log or a
 bounced attempt record on the item.
 
 FILTERS. PRD, line and kind narrow every part of the page, the CI panel included. The PRD
@@ -179,6 +180,13 @@ def _merged(db: Session, items: list[_Row], start: datetime, end: datetime) -> l
         if still_open or last is None or not (start <= last < end):
             continue
         merged[item_id] = (last - first).total_seconds() / 3600
+    if merged:
+        # GRPH-3035. A PR closed without merging left flow, but nothing merged.
+        for item_id, evidence in db.execute(
+                select(Item.id, Item.evidence).where(Item.id.in_(set(merged)))):
+            seen = fs.forge_outcome(evidence)
+            if seen is not None and seen[0] == fs.FORGE_CLOSED:
+                merged.pop(item_id, None)
     if not merged:
         return []
     refs = {i: i for i in merged} | {done[i].key: i for i in merged}
@@ -214,7 +222,8 @@ def period(db: Session, project_id: str, start: datetime, end: datetime,
     if filters.any():
         keys_kept = {i.key for i in kept}
         facts = replace(facts, items=tuple(it for it in facts.items if it.key in keys_kept),
-                        ci_runs=tuple(r for r in facts.ci_runs if r.item in keys_kept))
+                        ci_runs=tuple(r for r in facts.ci_runs if r.item in keys_kept),
+                        merge_unread=tuple(u for u in facts.merge_unread if u[0] in keys_kept))
     summary = ff.summary(facts)
     merged = _merged(db, kept, start, end)
     ci = flow_ci.summary(db, project_id, start, end,
@@ -229,6 +238,7 @@ def period(db: Session, project_id: str, start: datetime, end: datetime,
         "ci": ci,
         "findings": summary["findings"],
         "findings_held": summary["findings_held"],
+        "merge_wait_left_out": summary["merge_wait_left_out"],
         "slowest": summary["items"][:SLOWEST],
         "merged": merged,
         "available_filters": {

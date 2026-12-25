@@ -856,3 +856,63 @@ def test_the_review_listing_reads_every_rows_age_in_one_statement(client, key, d
         return len(seen)
 
     assert stage_reads(2) == stage_reads(5) == 1
+
+
+# ---- GRPH-3035: a PR merged outside the drain ----------------------------------------------
+
+def test_a_forge_note_ends_the_merge_wait_at_github_s_time_not_at_the_write(client, key, db):
+    item = _item(client, key, "merged by a person")
+    it = db.get(Item, item)
+    it.status = "done"
+    it.github_url = "https://github.com/o/r/pull/77"
+    db.commit()
+    assert _stages(db, item)[-1] == fs.WAITING_TO_MERGE
+    open_row = _rows(db, item)[-1]
+    open_row.started_at = datetime(2026, 12, 20, 9, tzinfo=timezone.utc)
+    db.commit()
+    merged = datetime(2026, 12, 21, 9, tzinfo=timezone.utc)
+    it = db.get(Item, item)
+    it.evidence = items_svc.append_evidence(it.evidence, [{
+        "kind": "note", "detail": fs.forge_note("77", fs.FORGE_MERGED, merged)}])
+    db.commit()
+    w2m = [r for r in _rows(db, item) if r.stage == fs.WAITING_TO_MERGE]
+    assert [_aware(r.ended_at) for r in w2m] == [merged]
+    assert fs.stage_for(db, db.get(Item, item)) is None
+    assert not fleet_svc.merge_landed(db.get(Item, item))
+
+
+def test_the_forge_time_is_never_before_the_wait_started(client, key, db):
+    item = _item(client, key, "merged before signoff")
+    it = db.get(Item, item)
+    it.status = "done"
+    it.github_url = "https://github.com/o/r/pull/78"
+    db.commit()
+    started = _aware(_rows(db, item)[-1].started_at)
+    it = db.get(Item, item)
+    it.evidence = items_svc.append_evidence(it.evidence, [{
+        "kind": "note",
+        "detail": fs.forge_note("78", fs.FORGE_MERGED, started - timedelta(days=3))}])
+    db.commit()
+    assert _aware(_rows(db, item)[-1].ended_at) == started
+
+
+def test_backfill_ends_an_old_merge_wait_at_the_forge_time(client, key, db):
+    old = _item(client, key, "old merged by a person")
+    it = db.get(Item, old)
+    it.status = "done"
+    it.github_url = "https://github.com/o/r/pull/79"
+    t0 = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
+    merged = t0 + timedelta(hours=9)
+    it.evidence = items_svc.append_evidence(it.evidence, [{
+        "kind": "note", "detail": fs.forge_note("79", fs.FORGE_MERGED, merged)}])
+    db.commit()
+    db.query(FlowStage).filter(FlowStage.item_id == old).delete()
+    db.commit()
+    _event(db, it, "claim_next", t0)
+    _event(db, it, "update_item", t0 + timedelta(hours=1), status="review")
+    _event(db, it, "sign_off", t0 + timedelta(hours=2))
+    db.commit()
+    fs.backfill(db, project_id=it.project_id)
+    rows = _rows(db, old)
+    assert [r.stage for r in rows] == [fs.BUILDING, fs.WAITING_FOR_REVIEW, fs.WAITING_TO_MERGE]
+    assert _aware(rows[-1].ended_at) == merged

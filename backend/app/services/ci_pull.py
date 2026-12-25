@@ -39,6 +39,14 @@ often when `ci_pull_seconds` is higher, and not at all once a pass is on the
 item. A failure is not that answer: GitHub re-runs the same head, and the
 later attempt is polled on the same gap until one of them passes.
 
+A pull request merged outside the drain (GRPH-3035) is learned here too: `_poll_merges`
+asks `GET /pulls/{n}` for done items whose `waiting_to_merge` row is still open, at most
+`MERGE_READS_PER_PASS` of them a pass, oldest first, under the same token and the same
+rate-limit backoff. A merged or closed PR becomes a `forge:` note on the item, which ends
+the stage at GitHub's time (`flow_stages.forge_outcome`); it is not a drain merge receipt.
+A PR GitHub would not show is stored as a `merge/{item}` note naming why, and the Flow page
+leaves that item's waiting time out and counts it.
+
 The loop runs in the leader process. `/health` and the done refusal run on
 whichever worker the request hits, and a module global is true in one process
 of N (`leader.leader_lock_held` can say "not this worker" and cannot carry the
@@ -59,8 +67,12 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import CiPullNote, Installation, InstallationGrant, Item, Project, utcnow
+from datetime import datetime
+
+from app.models import (CiPullNote, FlowStage, Installation, InstallationGrant, Item, Project,
+                        utcnow)
 from app.services import flow_ci
+from app.services import flow_stages as fs
 from app.services import items as items_svc
 
 logger = logging.getLogger("graphban.ci_pull")
@@ -234,6 +246,13 @@ def run_once(db: Session, *, now: float | None = None) -> None:
                             recover=True)
         except Exception:  # noqa: BLE001 — the pass already failed; storing it must not raise
             logger.warning("ci pull could not store the error", exc_info=True)
+    # GRPH-3035. Merges made outside the drain: its own pass, so a fault here leaves the CI
+    # verdicts above written, and a fault there does not stop this.
+    try:
+        _poll_merges(db, clock)
+    except Exception:  # noqa: BLE001 — a GitHub fault must not kill the loop
+        logger.warning("merge state pass failed", exc_info=True)
+        db.rollback()
     # GRPH-2871. Origin heads are their own pass: no GitHub token, backoff or fault
     # holds them, and nothing in it asks GitHub.
     try:
@@ -415,6 +434,125 @@ def _poll(db: Session, clock: float) -> None:
             _blame_groups(db, {key: groups[key]}, verdict.sentence)
     if looked:
         _set_last_error(db, problems[0] if problems else "")
+
+
+# ---- merges made outside the drain (GRPH-3035) ---------------------------------------------
+
+#: The most done items one pass asks GitHub about. A box carrying a backlog of open rows
+#: (the backfill writes one per old item) closes them over several passes, not in one burst.
+MERGE_READS_PER_PASS = 25
+#: Seconds before the same item is asked again: an open PR, or one GitHub would not show.
+MERGE_POLL_SECONDS = 600
+MERGE_PREFIX = "the box could not read the pull request on GitHub"
+NOT_ON_GITHUB = f"{MERGE_PREFIX}: its recorded pull request is not a GitHub pull request"
+
+
+def _merge_candidates(db: Session) -> list[str]:
+    """Done items with an open `waiting_to_merge` row, oldest row first."""
+    return list(dict.fromkeys(db.scalars(
+        select(FlowStage.item_id).join(Item, Item.id == FlowStage.item_id)
+        .where(FlowStage.stage == fs.WAITING_TO_MERGE, FlowStage.ended_at.is_(None),
+               Item.status == "done")
+        .order_by(FlowStage.started_at, FlowStage.id))))
+
+
+def _merge_reason(problem: str) -> str:
+    """A token or route sentence, said about the pull request rather than its checks."""
+    if problem.startswith(PREFIX):
+        return MERGE_PREFIX + problem[len(PREFIX):]
+    if problem.startswith(HEAD_NOT_FOUND):
+        return MERGE_PREFIX + problem[len(HEAD_NOT_FOUND):]
+    return problem
+
+
+def _parse_time(value) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        return None
+
+
+def pull_outcome(body: dict) -> tuple[str, datetime] | None:
+    """`(merged|closed, when)` from a `GET /pulls/{n}` body; None for a PR still open."""
+    merged = _parse_time(body.get("merged_at"))
+    if merged is not None:
+        return fs.FORGE_MERGED, merged
+    if str(body.get("state") or "") == "closed":
+        closed = _parse_time(body.get("closed_at"))
+        if closed is not None:
+            return fs.FORGE_CLOSED, closed
+    return None
+
+
+def _poll_merges(db: Session, clock: float) -> None:
+    """Ask GitHub whether the recorded PRs of done, unmerged items have merged or closed."""
+    if clock < _read_backoff():
+        return
+    waiting = _merge_candidates(db)
+    # A note for an item that is no longer waiting is stale: its row closed some other way.
+    keep = {fs.merge_note_key(i) for i in waiting}
+    stale = [k for k in db.scalars(select(CiPullNote.key).where(
+        CiPullNote.key.like(f"{fs.MERGE_NOTE_PREFIX}%"))) if k not in keep]
+    if stale:
+        db.execute(delete(CiPullNote).where(CiPullNote.key.in_(stale)))
+        db.commit()
+    batch = [i for i in waiting if _due(fs.merge_note_key(i), clock)][:MERGE_READS_PER_PASS]
+    if not batch:
+        return
+    items = [it for it in (db.get(Item, i) for i in batch) if it is not None]
+    origin = _origin_projects(db, {it.project_id for it in items})
+    holders: dict[tuple[str, str, str], _Holder] = {}
+    gap = max(_poll_gap(), float(MERGE_POLL_SECONDS))
+    for item in items:
+        key = fs.merge_note_key(item.id)
+        with _lock:
+            _next_poll[key] = clock + gap
+        url = _pull_url(item)
+        match = _GH_PR.search(url or "")
+        if match is None or item.project_id in origin:
+            _upsert(db, key, NOT_ON_GITHUB)
+            db.commit()
+            continue
+        owner, repo, number = match.group(1), match.group(2), match.group(3)
+        hk = (str(item.project_id or ""), owner.lower(), repo.lower())
+        if hk not in holders:
+            holders[hk] = _github_token(db, hk[0], owner, repo)
+        holder = holders[hk]
+        if holder.backoff:
+            # A spent budget is not a PR nobody can read: nothing is noted, and nothing more
+            # is asked until the reset.
+            _set_backoff(clock + holder.backoff)
+            _record_rate_limit(db, f"app:{hk[1]}/{hk[2]}", holder.rate, holder.backoff)
+            return
+        if holder.problem:
+            _upsert(db, key, _merge_reason(holder.problem))
+            db.commit()
+            continue
+        got, fault = _send(f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}",
+                           holder.token)
+        if fault is not None:
+            if fault.backoff:
+                _set_backoff(clock + fault.backoff)
+                _record_rate_limit(db, holder.key or _LEGACY, fault.rate, fault.backoff)
+                return
+            if fault.status == 401:
+                _forget_holder_token(db, holder)
+            reason = (f"{MERGE_PREFIX}: GitHub answered {fault.status}" if fault.status
+                      else _merge_reason(fault.problem))
+            _upsert(db, key, reason)
+            db.commit()
+            continue
+        _clear_observation(db, key)
+        seen = pull_outcome(got[0])
+        if seen is None:
+            continue  # still open: its waiting time counts as it does today
+        state, at = seen
+        # A note, not a merge receipt: the drain did not make this merge.
+        items_svc.update_item(db, item.id, evidence=[{
+            "kind": "note", "detail": fs.forge_note(number, state, at), "url": url}])
 
 
 # ---- the GitHub holder (GRPH-2857, GRPH-P136 "GitHub") -------------------------------------
