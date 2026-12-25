@@ -394,7 +394,6 @@ def test_unlink_deletes_the_token_and_the_mappings(client, auth, console):
     assert _mapped() == set()
 
 
-
 def test_unlink_drops_org_held_rows_and_their_tokens_and_keeps_a_held_or_kept_key(
         client, auth, console):
     """PRD GRPH-P136 part 9: unlinking leaves the org's record where it is; this box drops
@@ -425,6 +424,7 @@ def test_unlink_drops_org_held_rows_and_their_tokens_and_keeps_a_held_or_kept_ke
         assert copied.holder == "box" and not copied.local_copy
         assert db.get(Installation, ids["mine"]).holder == "box"
         assert [t.installation_id for t in db.query(InstallationToken).all()] == [ids["mine"]]
+
 
 def _cloud_ids() -> dict[str, str]:
     with SessionLocal() as db:
