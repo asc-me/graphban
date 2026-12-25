@@ -1816,17 +1816,29 @@ _ATTEST_WRITE_FAILURE = re.compile(
 ATTEST_RERUN_LIMIT = 3
 
 
-def transport_flake_jobs(repo: Path, branch: str, logs: dict | None = None) -> list[str]:
+def transport_flake_jobs(repo: Path, branch: str, logs: dict | None = None,
+                         names: dict | None = None) -> list[str]:
     """Job ids of failed checks whose log shows a transport error and no test failure.
 
     GRPH-1501: a check that could not talk to the server did not run, which is not a fail.
     A log with any pytest `FAILED` or `ERROR <nodeid>` line is a real failure and is never listed.
+    `names`, when given, is filled with each listed id's `check_name`.
     """
-    return _red_jobs_matching(repo, branch, _TRANSPORT_ERROR, logs=logs)
+    return _red_jobs_matching(repo, branch, _TRANSPORT_ERROR, logs=logs, names=names)
+
+
+def check_name(check: dict) -> str:
+    """A check's name as it stays across run attempts: workflow and job name (GRPH-3028).
+
+    A rerun opens a new run attempt, and that attempt lists every job, rerun or carried,
+    under a new job id, so an id does not name the same job from one attempt to the next.
+    """
+    return f"{check.get('workflowName') or ''}/{check.get('name') or check.get('context') or ''}"
 
 
 def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
-                       stderr_ok: bool = True, logs: dict | None = None) -> list[str]:
+                       stderr_ok: bool = True, logs: dict | None = None,
+                       names: dict | None = None) -> list[str]:
     """Job ids of the failed checks when EVERY one matches `pattern`, else [].
 
     `stderr_ok` lets a failed log read match on gh's own error. `logs` caches reads by job id.
@@ -1864,6 +1876,8 @@ def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
             if _failed_tests_from_log(log) or not pattern.search(log):
                 return []
         jobs.append(m.group(1))
+        if names is not None:
+            names[m.group(1)] = check_name(check)
     return jobs
 
 
@@ -2021,15 +2035,18 @@ def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged
     key = ("ci_flake_rerun", item, head)
     if not branch:
         return False
-    jobs = transport_flake_jobs(repo, branch, logs)
+    names: dict = {}
+    jobs = transport_flake_jobs(repo, branch, logs, names)
     if not jobs:
         return False
     if key in logged:
         # GRPH-3028: a job whose rerun GitHub took and which is red again is a real red.
-        # A job GitHub refused beside a taken one is still owed its rerun.
-        if any(("ci_flake_taken", item, head, j) in logged for j in jobs):
+        # A job GitHub refused beside a taken one is still owed its rerun. Both are known by
+        # check name: the run attempt the taken rerun opened lists every job under a new id.
+        # The rerun is asked by the id the rollup shows now.
+        if any(("ci_flake_taken", item, head, names[j]) in logged for j in jobs):
             return False
-        jobs = [j for j in jobs if ("ci_flake_pending", item, head, j) in logged]
+        jobs = [j for j in jobs if ("ci_flake_pending", item, head, names[j]) in logged]
         if not jobs:
             return False
     taken, refusal = _rerun_jobs(repo, jobs)
@@ -2043,8 +2060,8 @@ def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged
         return False
     logged.add(key)
     for job in taken:
-        logged.add(("ci_flake_taken", item, head, job))
-        logged.discard(("ci_flake_pending", item, head, job))
+        logged.add(("ci_flake_taken", item, head, names[job]))
+        logged.discard(("ci_flake_pending", item, head, names[job]))
     observe.emit("review_ci_flake_rerun", item=item, commit=head,
                  detail=f"{item}: CI died on a transport error at {head[:12]}; rerun {','.join(taken)}")
     left = [j for j in jobs if j not in taken]
@@ -2052,7 +2069,7 @@ def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged
         # GRPH-3028: GitHub took some and refused the rest, usually because the run is now in
         # progress. Not spent: waited on, and rerun once the run has finished.
         for job in left:
-            logged.add(("ci_flake_pending", item, head, job))
+            logged.add(("ci_flake_pending", item, head, names[job]))
         observe.emit("review_ci_flake_rerun_refused", item=item, commit=head,
                      detail=f"{item}: GitHub refused the rerun of {','.join(left)} at "
                             f"{head[:12]}: {refusal}. Taken: {','.join(taken)}; rerun {','.join(left)} "
