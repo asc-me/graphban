@@ -54,9 +54,10 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .client import Graphban, ProtocolError, ToolFailed
+from .client import Graphban, ObservationRefused, ProtocolError, ServerUnreachable, ToolFailed
 from .hostos import pid_is_alive, pid_is_zombie
 from .lock import RepoLocked, probe
+from .outage import RestartWait
 from .service import CONFIG_DIR
 
 PRD_APPROVED = "prd-approved"
@@ -1502,6 +1503,22 @@ def cycle(view: View, *, directory: Path, start: Callable[..., object],
     return added
 
 
+def ride_out(outage: RestartWait | None, turn: Callable[[], object]) -> bool:
+    """Run one cycle's reads. False when a restarting server stopped them part way and is
+    answering again, so the caller polls afresh (GRPH-3024). A cycle decides from what the
+    server says now, so one cut short loses nothing. Anything else, and a server still away
+    after the grace, is raised as it was."""
+    try:
+        turn()
+    except (ServerUnreachable, ObservationRefused) as exc:
+        if outage is None or not outage.wait(exc):
+            raise
+        return False
+    if outage is not None:
+        outage.recovered()
+    return True
+
+
 def _finish(children: list[tuple[str, subprocess.Popen]],
             notify: Callable[[str, str], None]) -> list[tuple[str, subprocess.Popen]]:
     """Keep the running children; post `idle` (exit 0) or `stuck` (any other exit) for each
@@ -1558,7 +1575,8 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
           report: Callable[[], None] = lambda: None,
           settle: Callable[[], object] = lambda: None,
           unopted: bool = False,
-          record: RecordView | None = None) -> None:
+          record: RecordView | None = None,
+          outage: RestartWait | None = None) -> None:
     """Cycle until no drain this process started is still running, then return.
 
     Returning while a child runs would let the service manager kill it with the watcher's
@@ -1571,6 +1589,7 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
     (GRPH-2342): a paused watcher is not watching, so it does not say it is. `settle()` posts
     the attempts of children that have exited (GRPH-2309): before each cycle, so the spend cap
     reads them, and once more before returning. `unopted` is `cycle`'s (GRPH-2585).
+    `outage` waits out a server restart (`ride_out`); without one it is raised.
     """
     sleep = sleep or time.sleep
     children: list[tuple[str, subprocess.Popen]] = []
@@ -1585,18 +1604,8 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
         except Exception as exc:  # noqa: BLE001 — the record stays on disk; next cycle retries
             log(f"watcher: could not post finished children's attempts ({exc})")
 
-    while True:
-        settled()
-        stop = paused_now(paused, log)
-        if not stop:
-            open_cycle(gate, log)
-            try:
-                report()
-            except Exception as exc:  # noqa: BLE001 — a report that did not land costs nothing
-                log(f"watcher: its cycle report did not land ({exc})")
-        if stop:
-            pass
-        elif event == STUCK:
+    def turn() -> None:
+        if event == STUCK:
             cycle_stuck(view, directory=directory, log=log, gate=gate,
                         start=lambda drain, reason, code, prd: begin(
                             prd or drain, start(drain, reason, code, prd)))
@@ -1611,6 +1620,18 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
             cycle(view, directory=directory, record=record, busy=busy, log=log, notify=notify,
                   gate=gate, unopted=unopted, event=event,
                   start=lambda rec: begin(rec, start(rec)))
+
+    while True:
+        settled()
+        stop = paused_now(paused, log)
+        if not stop:
+            open_cycle(gate, log)
+            try:
+                report()
+            except Exception as exc:  # noqa: BLE001 — a report that did not land costs nothing
+                log(f"watcher: its cycle report did not land ({exc})")
+        if not stop and not ride_out(outage, turn):
+            continue
         children = _finish(children, announce)
         if not children:
             settled()
@@ -2389,7 +2410,8 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
                   paused: Callable[[], bool] = lambda: False,
                   announce: Callable[[str, str], None] = lambda kind, subject: None,
                   merge_note: Callable[[str], None] | None = None,
-                  merge_tick: Callable[[], bool] = lambda: False) -> None:
+                  merge_tick: Callable[[], bool] = lambda: False,
+                  outage: RestartWait | None = None) -> None:
     """As `watch`: stay alive while a reviewer this process started runs.
 
     GRPH-2359. With `--merge` the caller passes `merge_note` (hand an item to the merger) and
@@ -2404,6 +2426,8 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
     started. So a watcher restarted while a merge waits on CI, or replaced while its reviewer
     still runs, finishes the merge; the loop stays up while such a reviewer runs. An item no
     reviewer of this watcher took has no record and is never handed over.
+
+    `outage` waits out a server restart, as in `watch` (GRPH-3024).
     """
     sleep = sleep or time.sleep
     children: list[tuple[str, float, subprocess.Popen]] = []
@@ -2418,8 +2442,10 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
     while True:
         if not paused_now(paused, log):
             open_cycle(gate, log)
-            review_cycle(view, adapter=adapter, model=model, directory=directory, mint=mint,
-                         busy=busy, log=log, gate=gate, start=begin)
+            if not ride_out(outage, lambda: review_cycle(
+                    view, adapter=adapter, model=model, directory=directory, mint=mint,
+                    busy=busy, log=log, gate=gate, start=begin)):
+                continue
         running = []
         for item, began, child in children:
             code = child.poll()  # poll() reaps a finished child
