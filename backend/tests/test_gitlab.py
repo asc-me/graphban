@@ -516,3 +516,108 @@ def test_the_token_never_appears_in_the_catalog_body():
     with SessionLocal() as db:
         body = json.dumps(sync.catalog_body(db, db.get(Installation, iid)))
     assert SA_TOKEN not in body
+
+
+# ---- the box-held consent form (GRPH-2861) -------------------------------------------------
+
+CONSENT = "/api/settings/installations/gitlab"
+
+
+def _gitlab_rows() -> set[str]:
+    with SessionLocal() as db:
+        return {i.id for i in db.query(Installation).filter(Installation.connector == "gitlab")}
+
+
+def test_the_consent_saves_a_box_held_installation_on_the_named_projects(
+        client, auth, monkeypatch):
+    monkeypatch.setattr(settings, "secret_encryption_key", "test-secret-for-gitlab")
+    fake = GitLab().install(monkeypatch)
+    r = client.post(CONSENT, headers=auth, json={
+        "group": "acme", "token": SA_TOKEN,
+        "projects": [{"project_id": "p1", "repo_url": "acme/app"}]})
+    assert r.status_code == 200, r.text
+    assert SA_TOKEN not in r.text
+    row = next(v for v in r.json()["shelves"]["forge"]
+               if v["connector"] == "gitlab" and v.get("gitlab"))
+    assert row["holder"] == "box"
+    assert row["gitlab"]["group"] == "acme"
+    assert row["gitlab"]["token_fingerprint"] == gitlab.token_fingerprint(SA_TOKEN)
+    assert ("GET", "/projects/acme%2Fapp/members/all/77", None) in fake.calls
+    with SessionLocal() as db:
+        inst = db.get(Installation, row["id"])
+        assert [(g.project_id, g.repo_url, g.reach) for g in inst.grants] == [
+            ("p1", MEMBER, "reachable")]
+
+
+def test_the_consent_saves_nothing_when_the_account_is_not_a_member_and_names_the_project(
+        client, auth, monkeypatch):
+    before = _gitlab_rows()
+    GitLab().install(monkeypatch)
+    r = client.post(CONSENT, headers=auth, json={
+        "group": "acme", "token": SA_TOKEN,
+        "projects": [{"project_id": "p1", "repo_url": "acme/app"},
+                     {"project_id": "p1", "repo_url": "gitlab.com/acme/secret"}]})
+    assert r.status_code == 422, r.text
+    assert r.json()["rule_id"] == "installation.gitlab_consent_membership"
+    assert NOT_MEMBER in r.json()["detail"] and MEMBER + "'" not in r.json()["detail"]
+    assert SA_TOKEN not in r.text
+    assert _gitlab_rows() == before
+    with SessionLocal() as db:
+        assert db.query(GitLabServiceAccount).filter(
+            GitLabServiceAccount.installation_id.notin_(before or [""])).count() == 0
+
+
+@pytest.mark.parametrize("missing", ["group", "projects", "token"])
+def test_the_consent_refuses_a_missing_field_naming_it_and_asks_gitlab_nothing(
+        client, auth, monkeypatch, missing):
+    before = _gitlab_rows()
+    fake = GitLab().install(monkeypatch)
+    body = {"group": "acme", "token": SA_TOKEN,
+            "projects": [{"project_id": "p1", "repo_url": "acme/app"}]}
+    body.pop(missing) if missing != "projects" else body.update(projects=[])
+    r = client.post(CONSENT, headers=auth, json=body)
+    assert r.status_code == 422, r.text
+    assert r.json()["rule_id"] == "installation.gitlab_consent_complete"
+    assert missing in r.json()["detail"]
+    assert SA_TOKEN not in r.text
+    assert fake.calls == [] and _gitlab_rows() == before
+
+
+def test_the_consent_names_every_missing_field_without_echoing_a_token(client, auth, monkeypatch):
+    fake = GitLab().install(monkeypatch)
+    r = client.post(CONSENT, headers=auth, json={"token": SA_TOKEN})
+    assert r.status_code == 422
+    assert "group and projects" in r.json()["detail"] and SA_TOKEN not in r.text
+    assert fake.calls == []
+
+
+def test_the_consent_has_no_token_format_check_gitlabs_answer_decides(client, auth, monkeypatch):
+    odd = "not-a-glpat-shaped-token"
+    GitLab(tokens=(odd,)).install(monkeypatch)
+    r = client.post(CONSENT, headers=auth, json={
+        "group": "acme", "token": odd, "projects": [{"project_id": "p1", "repo_url": "acme/app"}]})
+    assert r.status_code == 200, r.text
+
+
+def test_the_consent_refuses_a_group_access_token_before_any_membership_check(
+        client, auth, monkeypatch):
+    before = _gitlab_rows()
+    fake = GitLab(users={SA_TOKEN: {"id": 91, "username": "group_1_bot_x", "bot": True}}
+                  ).install(monkeypatch)
+    r = client.post(CONSENT, headers=auth, json={
+        "group": "acme", "token": SA_TOKEN,
+        "projects": [{"project_id": "p1", "repo_url": "acme/app"}]})
+    assert r.status_code == 422
+    assert r.json()["rule_id"] == "installation.gitlab_service_account_only"
+    assert [p for _, p, _ in fake.calls] == ["/user"] and _gitlab_rows() == before
+
+
+def test_the_consent_refuses_a_project_outside_the_group_or_on_another_host(
+        client, auth, monkeypatch):
+    fake = GitLab().install(monkeypatch)
+    for repo in ("other/app", "github.com/acme/app"):
+        r = client.post(CONSENT, headers=auth, json={
+            "group": "acme", "token": SA_TOKEN,
+            "projects": [{"project_id": "p1", "repo_url": repo}]})
+        assert r.status_code == 422 and repo in r.json()["detail"], r.text
+    assert fake.calls == []

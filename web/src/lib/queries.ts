@@ -1,7 +1,7 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type SpecSearchKind } from "./api";
+import { api, type GitLabConsentBody, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type SpecSearchKind } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
@@ -1626,6 +1626,16 @@ export function useInstallOriginApp() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: OriginAppInstallBody) => api.installOriginApp(body),
+    onSuccess: (page) => qc.setQueryData(keys.installations, page),
+  });
+}
+
+/** The box-held GitLab consent (GRPH-2861): saves a new GitLab installation only once GitLab
+ *  has confirmed the token's kind and the account's membership of every named project. */
+export function useGitLabConsent() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: GitLabConsentBody) => api.gitlabConsent(body),
     onSuccess: (page) => qc.setQueryData(keys.installations, page),
   });
 }

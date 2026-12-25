@@ -287,6 +287,16 @@ export interface GitLabAccountView {
 /** POST /api/settings/installations/{id}/gitlab/rotate. Rotation names the current token by
  *  its fingerprint; without `token`, GitLab rotates the stored token itself. */
 export interface GitLabRotateBody { current_fingerprint: string; token?: string }
+/** POST /api/settings/installations/gitlab — the box-held GitLab consent (GRPH-2861). The
+ *  group, the projects and the token are all mandatory; GitLab checks the token's kind and
+ *  the service account's membership of each project before anything is saved. */
+export interface GitLabConsentBody {
+  group: string;
+  projects: { project_id: string; repo_url: string }[];
+  token: string;
+  base_url?: string;
+  account_label?: string;
+}
 /** `catalog.state` is `unknown` until a pull succeeds and after one fails; the cached rows are
  *  still listed then, so an empty shelf under `unknown` is not "nothing installed". */
 /** POST /api/settings/installations/origin-app. `private_key` is sent once and never read back. */
@@ -948,6 +958,14 @@ export const api = {
    *  write-only: nothing returns it. */
   installOriginApp: (body: OriginAppInstallBody) =>
     request<InstallationsPage>("/settings/installations/origin-app", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  /** The box-held GitLab consent (GRPH-2861): a new GitLab installation held by this box.
+   *  A missing field, a token that is not a service account's, or a project the account is
+   *  not a member of is refused with 422 naming it, and nothing is saved. */
+  gitlabConsent: (body: GitLabConsentBody) =>
+    request<InstallationsPage>("/settings/installations/gitlab", {
       method: "POST",
       body: JSON.stringify(body),
     }),
