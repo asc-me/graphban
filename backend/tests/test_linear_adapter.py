@@ -642,6 +642,88 @@ class TestUnlinkLeavesMirror:
             db.close()
 
 
+
+class TestNewOAuthAdoptsMirror:
+    """GRPH-2884: a new OAuth neither invalidates nor marks mirrored rows stale; the new
+    link matches them by Linear issue id and they sync again in place."""
+
+    def _setup(self, db, suffix):
+        from app.models import Organization, TrackerLink
+        org = f"org_reauth_{suffix}"
+        if db.get(Organization, org) is None:
+            db.add(Organization(id=org, name="Reauth Org"))
+            db.commit()
+        links = []
+        # One link per (org, team): the link the new OAuth sets up is its own row.
+        for lid, team in ((f"trl_old_{suffix}", "t1"), (f"trl_new_{suffix}", "t2")):
+            links.append(TrackerLink(
+                id=lid, org_id=org, project_id="core",
+                tracker_kind="linear", tracker_team_id=team, tracker_team_name="Eng",
+                authority=True, field_mapping={}, write_back_comment=True,
+            ))
+        db.add_all(links)
+        db.commit()
+        return links
+
+    def _issue(self, iid, **kw):
+        base = dict(
+            id=iid, identifier="ENG-7", title="Old title", description="D",
+            assignee_id=None, assignee_name=None, state_id="s1", state_name="Todo",
+            state_type="unstarted", team_id="t1", team_name="Eng", labels=[],
+            updated_at="2026-12-25T00:00:00Z", url="https://linear.app/i/ENG-7",
+        )
+        base.update(kw)
+        return linear.LinearIssue(**base)
+
+    @pytest.mark.parametrize("path", ["mirror", "reconcile"])
+    def test_reauth_updates_mirrored_row_in_place(self, client, path):
+        from app.db import SessionLocal
+        from app.models import TrackerMirror
+        from app.services import sync_engine
+        db = SessionLocal()
+        try:
+            old, new = self._setup(db, path)
+            iid = f"lin_reauth_{path}"
+            linear.link_integration(db, access_token="tok_a", workspace_id="ws", workspace_name="W")
+            sync_engine.mirror_issue(db, link_id=old.id, issue=self._issue(iid))
+            # The OAuth is redone: unlink leaves the row, the new token links again.
+            assert linear.unlink_integration(db) is True
+            linear.link_integration(db, access_token="tok_b", workspace_id="ws", workspace_name="W")
+            db.expire_all()
+            kept = sync_engine.get_mirror(db, issue_id=iid)
+            assert kept is not None and kept.title == "Old title"
+
+            incoming = self._issue(iid, title="New title", updated_at="2026-12-25T01:00:00Z")
+            if path == "mirror":
+                sync_engine.mirror_issue(db, link_id=new.id, issue=incoming)
+            else:
+                diff = sync_engine.reconcile_issue(db, link=new, incoming=incoming)
+                assert diff.changed_fields == ["title"]
+            db.expire_all()
+            rows = db.query(TrackerMirror).filter(TrackerMirror.issue_id == iid).all()
+            assert len(rows) == 1
+            assert rows[0].link_id == new.id
+            assert rows[0].title == "New title"
+            assert [m.issue_id for m in sync_engine.list_mirror_by_link(db, link_id=new.id)] == [iid]
+            assert sync_engine.list_mirror_by_link(db, link_id=old.id) == []
+        finally:
+            db.close()
+
+    def test_reconcile_rebinds_unchanged_row(self, client):
+        from app.db import SessionLocal
+        from app.services import sync_engine
+        db = SessionLocal()
+        try:
+            old, new = self._setup(db, "same")
+            iid = "lin_reauth_same"
+            sync_engine.mirror_issue(db, link_id=old.id, issue=self._issue(iid))
+            diff = sync_engine.reconcile_issue(db, link=new, incoming=self._issue(iid))
+            assert diff.changed_fields == [] and not diff.external_edit
+            db.expire_all()
+            assert sync_engine.get_mirror(db, issue_id=iid).link_id == new.id
+        finally:
+            db.close()
+
 # ---- GRPH-2879: the existing Linear link on the tracker shelf --------------------------------
 
 class TestTrackerShelf:
