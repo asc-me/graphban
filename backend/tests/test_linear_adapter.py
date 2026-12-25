@@ -806,3 +806,82 @@ class TestTrackerShelf:
     def test_status_when_unlinked_has_no_fingerprint(self, client, auth):
         r = client.get("/api/linear/status", headers=auth)
         assert r.json()["token_fingerprint"] is None
+
+
+class TestDescriptionEditStaysHere:
+    """GRPH-2885 acceptance (P136 "Linear on the record"): a description edit in Graphban is
+    not sent to Linear. The Linear link is live and the project is linked to a team, yet the
+    edit makes no Linear call, records no outbound write, and the tracker's description still
+    wins on the next reconcile."""
+
+    def test_a_description_edit_in_graphban_is_not_sent_to_linear(self, client, auth, monkeypatch):
+        import httpx
+        from app.db import SessionLocal
+        from app.models import Organization, SyncFingerprint, TrackerLink
+        from app.services import sync_engine
+
+        calls: list[str] = []
+
+        def _no_linear(self, *args, **kwargs):
+            calls.append("graphql")
+            raise AssertionError("a description edit must not call Linear")
+
+        real_send = httpx.Client.send
+
+        def _no_linear_http(self, request, *args, **kwargs):
+            if "linear.app" in str(request.url):
+                calls.append(str(request.url))
+                raise AssertionError("a description edit must not reach api.linear.app")
+            return real_send(self, request, *args, **kwargs)
+
+        monkeypatch.setattr(linear.LinearClient, "graphql", _no_linear)
+        monkeypatch.setattr(httpx.Client, "send", _no_linear_http)
+
+        issue = linear.LinearIssue(
+            id="lin_desc", identifier="ENG-7", title="T", description="tracker text",
+            assignee_id=None, assignee_name=None, state_id="s1", state_name="Todo",
+            state_type="unstarted", team_id="team_desc", team_name="Eng", labels=[],
+            updated_at="2026-12-25T00:00:00Z", url="https://linear.app/i/ENG-7",
+        )
+        with SessionLocal() as db:
+            linear.link_integration(db, access_token="tok_desc",  # nosec B106 — fixture
+                                    workspace_id="ws_d", workspace_name="Acme")
+            if db.get(Organization, "org_desc") is None:
+                db.add(Organization(id="org_desc", name="Desc Org"))
+            db.add(TrackerLink(id="trl_desc", org_id="org_desc", project_id="core",
+                               tracker_kind="linear", tracker_team_id="team_desc",
+                               tracker_team_name="Eng", authority=True, field_mapping={}))
+            db.commit()
+            sync_engine.mirror_issue(db, link_id="trl_desc", issue=issue)
+
+        item = client.post("/api/items", headers=auth,
+                           json={"title": "T", "description": "tracker text"}).json()
+        r = client.patch(f"/api/items/{item['id']}", headers=auth,
+                         json={"description": "edited in Graphban"})
+        assert r.status_code == 200, r.text
+        assert r.json()["description"] == "edited in Graphban"
+
+        assert calls == []
+        with SessionLocal() as db:
+            assert db.query(SyncFingerprint).filter_by(
+                link_id="trl_desc", field="description").count() == 0
+            assert sync_engine.get_mirror(db, issue_id="lin_desc").description == "tracker text"
+            # The tracker stays authoritative: a reconcile carrying its own description
+            # applies it to the mirror; nothing Graphban edited travels the other way.
+            link = db.get(TrackerLink, "trl_desc")
+            changed = linear.LinearIssue(**{**issue.__dict__, "description": "tracker edit",
+                                            "updated_at": "2026-12-25T01:00:00Z"})
+            diff = sync_engine.reconcile_issue(db, link=link, incoming=changed)
+            assert diff.applied == {"description": "tracker edit"}
+            assert sync_engine.get_mirror(db, issue_id="lin_desc").description == "tracker edit"
+        assert calls == []
+
+    def test_there_is_no_route_that_writes_a_description_to_linear(self, client):
+        from app.routers import linear as linear_router
+        linear_writes = [r.path for r in linear_router.router.routes
+                         if r.path.startswith("/linear/issues/") and "POST" in r.methods]
+        assert sorted(linear_writes) == [
+            "/linear/issues/{issue_id}/assignee",
+            "/linear/issues/{issue_id}/comment",
+            "/linear/issues/{issue_id}/status",
+        ]
