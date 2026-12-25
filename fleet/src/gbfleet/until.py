@@ -30,7 +30,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 from . import __version__
 from . import adopt as adopt_mod
 from . import cycle_ledger as ledger_mod
@@ -48,6 +48,9 @@ from .client import (
     ALLOWED_TOOLS, Graphban, KeyDead, NotPermitted, OBSERVATION_PROBE, ObservationRefused,
     ServerUnreachable, ToolFailed, current_key, share_reads,
 )
+
+if TYPE_CHECKING:
+    from . import doctor as doctor_mod
 from .lock import hold
 from .state import repo_key, repo_root, state_root
 from .seat import Seat
