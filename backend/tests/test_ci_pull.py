@@ -434,6 +434,23 @@ def test_a_404_does_not_stop_the_next_repository(db, monkeypatch):
     assert _suite(kept)[0][1][0]["passed"] is True
 
 
+def test_a_rate_limit_records_one_github_rate_limited_event(db, monkeypatch):
+    from sqlalchemy import select
+    from app.models import Event
+    _item(db, head=_sha("limited-event"))
+    calls = _github(monkeypatch, lambda url, headers: _Resp(
+        403, {}, {"Retry-After": "120", "X-RateLimit-Limit": "5000",
+                  "X-RateLimit-Remaining": "0"}))
+    ci_pull.run_once(db, now=0)
+    ci_pull.run_once(db, now=30)
+    assert len(calls) == 1
+    rows = db.scalars(select(Event).where(Event.action == "github_rate_limited")).all()
+    assert len(rows) == 1
+    meta = rows[0].meta
+    assert meta["limit"] == 5000 and meta["identity"] and meta["reset_at"].endswith("Z")
+    assert "token" not in str(meta).lower()
+
+
 def test_rate_limit_backs_off_and_then_attests(db, monkeypatch):
     item = _item(db, head=_sha("limited"))
     seen = {"n": 0}
