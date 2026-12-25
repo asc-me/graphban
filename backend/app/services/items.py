@@ -668,10 +668,56 @@ def batched_row_lookups(db: Session, items: list[Item]):
         rows[prd.id].append(prd)
     db.info.setdefault("gb_complete_ids", {})[Prd] = rows
     try:
-        with waits_svc.batched(db, items), flow_stages_svc.batched_review_since(db, items):
+        with waits_svc.batched(db, items), flow_stages_svc.batched_review_since(db, items), \
+                batched_holders(db, items):
             yield held
     finally:
         db.info.get("gb_complete_ids", {}).pop(Prd, None)
+
+
+_HOLDERS_KEY = "gb_item_holders"
+
+
+@contextmanager
+def batched_holders(db: Session, items: list[Item]):
+    """Every holder's Agent row for a page of items, in ONE statement (GRPH-2942).
+
+    `holder_identity` reads this map while it is set, so a list of claimed rows does not
+    look an agent up per row. Nested use keeps the outer map.
+    """
+    if _HOLDERS_KEY in db.info:
+        yield
+        return
+    ids = {i.claimed_by for i in items if i.claimed_by}
+    agents = {a.id: a for a in db.scalars(select(Agent).where(Agent.id.in_(ids)))} if ids else {}
+    db.info[_HOLDERS_KEY] = agents
+    try:
+        yield
+    finally:
+        db.info.pop(_HOLDERS_KEY, None)
+
+
+def holder_identity(db: Session | None, item: Item) -> dict | None:
+    """Who holds the item, with the vendor and model they declared (GRPH-2942, PRD-144).
+
+    `{agent, vendor, model}`, or None when nobody holds it. The holder is `claimed_by`,
+    the builder's lease, which stays the builder's through review. A vendor or model the
+    agent never declared is `undeclared` — the same word the Live roster uses — so a face
+    is still drawn for a claimed row, never a guess at a family.
+    """
+    holder = item.claimed_by
+    if not holder:
+        return None
+    from app.services.live_stage import agent_identity  # local: live_stage imports this module
+
+    cache = db.info.get(_HOLDERS_KEY) if db is not None else None
+    if cache is not None and holder in cache:
+        row = cache[holder]
+    elif cache is not None:
+        row = None
+    else:
+        row = db.get(Agent, holder) if db is not None else None
+    return {"agent": holder, **agent_identity(row)}
 
 
 def get_item(db: Session, item_id: str) -> Item | None:
@@ -4437,6 +4483,11 @@ def item_dict(item: Item) -> dict:
         "built_by": item.built_by,
         "reviewed_by": item.reviewed_by,
     }
+    holder = item.holder
+    if holder:
+        # GRPH-2942. The holder's vendor and model, so a row can draw the holder's face.
+        # Present only while somebody holds it, like `branch`. Reply-only.
+        out["holder"] = holder
     if (item.branch or "").strip():
         # PRESENT ONLY WHEN SET (GRPH-1031), the same rule bounce_reason follows: an
         # empty branch on every row would spend the list payload saying "nobody has
