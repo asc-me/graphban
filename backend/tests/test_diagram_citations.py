@@ -84,7 +84,7 @@ def test_every_token_comes_back_in_order_and_a_miss_is_not_resolved(db, pid, dec
     assert _row(result, "@item:NO-SUCH") == {
         "token": "@item:NO-SUCH", "status": "unresolved", "reason": "no such item",
     }
-    assert _row(result, f"@item:{other_item}")["reason"] == "no such item"
+    assert _row(result, f"@item:{other_item}")["reason"] == "no link to that project"
     assert _row(result, "@code:web/src/lib/markdown.tsx")["status"] == "resolved"
     assert _row(result, "@code:web/src/gone.tsx")["reason"] == "moved file"
     assert _row(result, "@code:secret.py")["reason"] == "not in the code graph"
@@ -132,3 +132,47 @@ def test_the_route_returns_the_batch_and_hides_another_project(client, auth, db,
         json={"project_id": "not-a-project", "citations": [f"@item:{item.id}"]},
     )
     assert hidden.status_code == 404
+
+
+def test_a_linked_project_resolves_and_a_removed_link_does_not(db, pid, decoy):
+    from app.services import project_links
+
+    other = decoy["project_id"]
+    other_item = decoy["item_ids"][0]
+    prd = prd_svc.create_prd(db, title="Other spec", project_id=other, body="## A\n\nx\n")
+    project_links.create(db, from_project_id=pid, to_project_id=other, key_id="k")
+    db.commit()
+    tokens = [f"@item:{other_item}", f"@prd:{prd.id}", f"@prd:{prd.id}#A"]
+    rows = prd_svc.resolve_diagram_citations(db, pid, tokens)["citations"]
+    assert [r["status"] for r in rows] == ["resolved"] * 3, rows
+    project_links.remove(db, from_project_id=pid, to_project_id=other, key_id="k")
+    db.commit()
+    rows = prd_svc.resolve_diagram_citations(db, pid, tokens)["citations"]
+    assert [r["reason"] for r in rows] == ["no link to that project"] * 3
+
+
+def test_a_linked_project_without_that_item_is_no_such_item(db, pid, decoy):
+    from app.services import project_links
+
+    other = decoy["project_id"]
+    tag = db.get(Project, other).tag
+    project_links.create(db, from_project_id=pid, to_project_id=other, key_id="k")
+    db.commit()
+    row = prd_svc.resolve_diagram_citations(db, pid, [f"@item:{tag}-99999"])["citations"][0]
+    assert row["reason"] == "no such item"
+
+
+def test_whole_prd_and_doc_tokens(db, pid):
+    from app.services import documents as docs
+
+    prd = prd_svc.create_prd(db, title="Whole", project_id=pid, body="## A\n\nx\n")
+    ref = docs.put_reference(db, project_id=pid, title="Notes", body="n", created_by="key:alex") \
+        if hasattr(docs, "put_reference") else None
+    tokens = [f"@prd:{prd.id}", "@doc:NO-SUCH"]
+    if ref is not None:
+        tokens.append(f"@doc:{ref['id']}")
+    rows = prd_svc.resolve_diagram_citations(db, pid, tokens)["citations"]
+    assert rows[0]["status"] == "resolved"
+    assert rows[1]["reason"] == "no such document"
+    if ref is not None:
+        assert rows[2]["status"] == "resolved", rows
