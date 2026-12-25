@@ -290,6 +290,12 @@ A 401, a 403, a refused key, a timeout, a 500 and a failed certificate check are
 and are not waited for. An installed service also waits before its first call. A one-off
 `until` does not, so a mistyped `--server` still fails at once.
 
+**A standing watcher also waits out a timed-out read (GRPH-3058).** A server that accepts and
+does not answer in time is up, so a run still fails on it at once. A watcher's cycle only
+reads, though, and exiting stops the drain it started, so a timed-out read ends that cycle and
+the watcher waits as for a restart: the same two log lines, the same 10-minute grace. A server
+that keeps timing out ends the watcher after the grace with exit 1, naming the `ReadTimeout`.
+
 A read the server never answered is not "nothing ready" (GRPH-2816). When a scope listing, an
 item's dependency, the delegation or the cluster lease times out and the cycle would exit
 `idle` or `idle-with-waits`, it exits `server_unreachable`, exit 1, and `detail` names the read
