@@ -1,5 +1,6 @@
 import { Cog, KeyRound, User as UserIcon } from "lucide-react";
 
+import { AgentFace } from "@/components/kit/AgentFace";
 import { cn } from "@/lib/cn";
 import type { Event } from "@/lib/types";
 
@@ -25,6 +26,8 @@ export function EventRow({
   const agent = e.agent || (e.actor_type === "apikey" ? e.actor_label : "");
   const principal = e.principal || (e.actor_type === "apikey" ? "" : e.actor_label) || e.actor_id;
   const primary = principal || agent || "(unnamed actor)";
+  // Where an agent acted, its Agent Face sits before its name. No agent, no face.
+  const face = agent ? <AgentFace {...agentModel(e, agent)} name={agent} size={14} /> : null;
   return (
     <button
       type="button"
@@ -41,10 +44,14 @@ export function EventRow({
 
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px]">
-          <span className="font-medium text-ink">{primary}</span>
+          <span className="inline-flex items-center gap-1.5 font-medium text-ink">
+            {!principal && face}
+            {primary}
+          </span>
           {principal && agent && (
-            <span className="text-small text-faint">
-              via <span className="text-purple">{agent}</span>
+            <span className="inline-flex items-center gap-1 text-small text-faint">
+              via {face}
+              <span className="text-purple">{agent}</span>
             </span>
           )}
           <span className="font-mono text-[11.5px] text-accent">{e.action}</span>
@@ -69,6 +76,19 @@ export function EventRow({
       </span>
     </button>
   );
+}
+
+/**
+ * The harness and model behind an event's agent, for its face. An event stores no model of
+ * its own: it is read from `meta` when the event carried one, and the assistant's provider
+ * from an `assistant:<provider>` agent. Anything else is undeclared — drawn as the
+ * undeclared face, never guessed into a family.
+ */
+export function agentModel(e: Event, agent: string): { vendor: string; model: string } {
+  const meta = e.meta ?? {};
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  const vendor = str(meta.vendor) || (agent.startsWith("assistant:") ? agent.slice("assistant:".length) : "");
+  return { vendor, model: str(meta.model) };
 }
 
 export function VerdictChip({ verdict }: { verdict: Verdict }) {

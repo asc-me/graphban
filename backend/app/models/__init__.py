@@ -5737,6 +5737,13 @@ class Installation(Base):
     token_stop: Mapped[str | None] = mapped_column(String, nullable=True)
     token_stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
                                                               nullable=True)
+    #: `stale_base_hash` or `unknown_parent`: the console refused this box's last publish of
+    #: the row (GRPH-2852). While set, the box keeps its local change and a pull does not
+    #: overwrite it; nothing pushes it again by itself. A person clears it.
+    publish_conflict: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: The console's `current_hash` from a `stale_base_hash`, or the `base_hash` of the
+    #: console's row a later pull carried while the conflict stood.
+    publish_current_hash: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
                                                  onupdate=utcnow)

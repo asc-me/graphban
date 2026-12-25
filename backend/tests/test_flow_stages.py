@@ -554,3 +554,97 @@ def test_backfill_does_not_restore_rows_past_retention(client, key, db, monkeypa
     db.commit()
     assert fs.backfill(db, project_id=it.project_id) == 0
     assert _rows(db, it.id) == []
+
+
+# ---- the review listing says when a row entered review (GRPH-2955) ----------------------------
+
+def _review_row(client, key, item) -> dict:
+    """The row the drain's own review listing carries: the same call, the same arguments."""
+    got = _ok(_mcp(client, key, "search_items", {"status": "review", "fields": "full",
+                                                 "limit": 10_000}))
+    return next(r for r in got["results"] if r["id"] == item)
+
+
+def test_the_review_listing_carries_when_the_row_entered_review(client, key, db):
+    """Sabotage: return the LAST review row's start from `review_since` and the reviewer's
+    claim restarts the age. Return `claimed_at` and the first assert has "" to compare."""
+    builder = _agent(client, key, "builder", capabilities={"instance": "b"})
+    item = _item(client, key, "aged")
+    assert items_svc.claim_item(db, item, builder) is not None
+    _ok(_mcp(client, key, "update_item", {
+        "id": item, "agent_id": builder, "status": "review",
+        "evidence": [{"kind": "url", "detail": "PR", "url": "https://github.com/o/r/pull/7"}]}))
+    # Backdated, so a later write that restarted the stay could not land on the same second.
+    for stage in _rows(db, item):
+        stage.started_at = _aware(stage.started_at) - timedelta(hours=3)
+        stage.ended_at = _aware(stage.ended_at) - timedelta(hours=3) if stage.ended_at else None
+    db.commit()
+    entered = next(r for r in _rows(db, item) if r.stage == fs.WAITING_FOR_REVIEW)
+    want = int(_aware(entered.started_at).timestamp())
+
+    row = _review_row(client, key, item)
+    assert row["review_since"] == want
+    # The build lease stamp is not this time: it is what the listing sent before, and it
+    # is empty or moving on a row in review.
+    assert row["claimed_at"] != want
+
+    # A reviewer taking the row moves it to `reviewing`. The stay in review did not restart.
+    reviewer = _agent(client, key, "reviewer", capabilities={"instance": "r"})
+    assert _ok(_mcp(client, key, "claim_review", {"agent_id": reviewer,
+                                                  "wait_seconds": 0}))["claimed"]
+    assert _stages(db, item)[-1] == fs.REVIEWING
+    assert _review_row(client, key, item)["review_since"] == want
+
+    # A bounce and a rebuild is a new stay: the age starts again from the new entry.
+    _ok(_mcp(client, key, "bounce", {"id": item, "agent_id": reviewer, "reason": "no tests"}))
+    db.expire_all()
+    assert "review_since" not in items_svc.item_dict(db.get(Item, item))
+    assert items_svc.claim_item(db, item, builder) is not None
+    _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": builder, "status": "review"}))
+    again = _review_row(client, key, item)["review_since"]
+    assert again > want
+    assert again == int(_aware(_rows(db, item)[-1].started_at).timestamp())
+
+
+def test_a_review_row_the_record_never_saw_enter_has_no_age(client, key, db):
+    """A row in review from before the recorder existed. Its age is absent, never zero."""
+    builder = _agent(client, key, "builder", capabilities={"instance": "b"})
+    item = _item(client, key, "old")
+    assert items_svc.claim_item(db, item, builder) is not None
+    _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": builder, "status": "review"}))
+    for row in _rows(db, item):
+        db.delete(row)
+    db.commit()
+    assert "review_since" not in _review_row(client, key, item)
+
+
+def test_the_review_listing_reads_every_rows_age_in_one_statement(client, key, db):
+    """Sabotage: drop `batched_review_since` from `items.batched_row_lookups` and the page
+    reads the stage record once per row."""
+    from sqlalchemy import event
+
+    builder = _agent(client, key, "builder", capabilities={"instance": "b"})
+
+    def stage_reads(rows: int) -> int:
+        for n in range(rows):
+            item = _item(client, key, f"row-{rows}-{n}")
+            assert items_svc.claim_item(db, item, builder) is not None
+            _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": builder,
+                                                  "status": "review"}))
+        seen = []
+
+        def hit(_conn, _cursor, statement, *_rest):
+            if "flow_stages" in statement and statement.lstrip().upper().startswith("SELECT"):
+                seen.append(statement)
+
+        engine = db.get_bind()
+        event.listen(engine, "before_cursor_execute", hit)
+        try:
+            got = _ok(_mcp(client, key, "search_items", {"status": "review", "fields": "full",
+                                                         "limit": 10_000}))
+        finally:
+            event.remove(engine, "before_cursor_execute", hit)
+        assert all("review_since" in r for r in got["results"])
+        return len(seen)
+
+    assert stage_reads(2) == stage_reads(5) == 1

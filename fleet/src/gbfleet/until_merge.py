@@ -1636,7 +1636,8 @@ def _release_if_ci_will_not_run(
 def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                  planner: Graphban | None = None,
                  agent_id: str = "",
-                 base: str = "") -> tuple[list[dict], list[dict], list[dict]]:
+                 base: str = "",
+                 observed: dict[str, tuple[str, str]] | None = None) -> tuple[list[dict], list[dict], list[dict]]:
     """Split unheld review rows into (spawnable, waiting on CI, blocked on red CI) (GRPH-1392).
 
     A reviewer cannot `sign_off` until CI has attested the head, so a spawn against pending
@@ -1693,6 +1694,8 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                     planner=planner, agent_id=agent_id,
                     allow_no_run=ledger_state == "waiting" and not github_pending,
                     run_open=github_pending):
+                if observed is not None and item in observed:
+                    observed[item] = ("blocked", head)
                 blocked.append(row)
                 continue
         if state in ("green", "unknown"):
@@ -1706,6 +1709,10 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                 row, item, state, head, job, logged,
                 repo=repo, branch=branch, planner=planner, base=base,
                 agent_id=agent_id)
+        # Reuse the exact result after the ledger gate, for the original
+        # scope only. A staff-every-row addition must not join this queue.
+        if observed is not None and item in observed:
+            observed[item] = (state, head)
         if state == "bounced":
             blocked.append(row)
             continue
