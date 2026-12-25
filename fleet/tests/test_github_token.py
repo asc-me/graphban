@@ -364,3 +364,149 @@ def test_with_the_app_in_use_built_reviewed_and_merged_by_still_name_the_agents(
     ])
     assert APP_BOT not in named
     assert BUILDER in named and REVIEWER in named and MERGER in named
+
+
+# ---- no `gh` call on a person's login (GRPH-2857, GRPH-P136 "GitHub") ----------------------
+#
+# Acceptance: "A drain on a box that holds the App, or that can pull a token, does not call
+# `gh` with a person's login." The box half — it answers a token in both cases — is
+# backend/tests/test_drain_tokens.py. This is the host half: once the box has answered a
+# token, EVERY `gh` process the supervisor spawns carries it as `GH_TOKEN`, which outranks
+# the login stored on the host. One call site without the overlay is one call on a person's
+# login, so the claim is checked over every call site and not over the one helper.
+#
+# Sabotage: drop `env=github_token.env()` from any one `gh` spawn in src/gbfleet (measured
+# on `teardown.gh_open_prs`): the scan names the file and line, and the CALL test fails.
+
+import ast  # noqa: E402
+
+SRC = Path(github_token.__file__).resolve().parent
+_SPAWNS = {"subprocess.run", "subprocess.Popen", "subprocess.check_output",
+           "subprocess.check_call", "subprocess.call", "_RUN"}
+#: `gh` argv that is not a drain's call, by file and exact argv. `gbfleet doctor` is a
+#: person's preflight: it binds no drain token, and its question IS whether the host's own
+#: gh is logged in; `gh --version` sends no credential at all.
+_NOT_A_DRAIN = {
+    ("doctor.py", ("gh", "auth", "status")),
+    ("doctor.py", ("gh", "--version")),
+}
+#: `gh` argv built without a spawn, and what runs it. Each runner is checked below.
+_BUILT_ELSEWHERE = {("github_budget.py", "_argv")}
+
+
+def _is_gh_list(node) -> bool:
+    return (isinstance(node, ast.List) and node.elts
+            and isinstance(node.elts[0], ast.Constant) and node.elts[0].value == "gh")
+
+
+def _gh_call_sites():
+    """`(file, line, argv, has_overlay)` for every `gh` argv literal in the supervisor that
+    a process is spawned from, and `(file, line, function)` for every one that is not."""
+    spawned, loose = [], []
+    for path in sorted(SRC.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        owned: set[int] = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = ast.unparse(node.func)
+            if callee == "subprocess.CompletedProcess":
+                # A result this module made up to answer a caller; no process ran.
+                owned.update(id(arg) for arg in node.args)
+                continue
+            if callee not in _SPAWNS or not node.args or not _is_gh_list(node.args[0]):
+                continue
+            owned.add(id(node.args[0]))
+            argv = tuple(e.value for e in node.args[0].elts
+                         if isinstance(e, ast.Constant) and isinstance(e.value, str))
+            overlay = any(kw.arg == "env" and ast.unparse(kw.value) == "github_token.env()"
+                          for kw in node.keywords)
+            spawned.append((path.name, node.lineno, argv, overlay))
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(fn):
+                if _is_gh_list(node) and id(node) not in owned:
+                    loose.append((path.name, node.lineno, fn.name))
+    return spawned, loose
+
+
+def test_every_gh_process_a_drain_spawns_carries_the_boxs_token_not_a_persons_login():
+    """Clause 1, host half, over every call site. `env=github_token.env()` is the App or
+    pulled token as `GH_TOKEN` whenever the box answered one."""
+    spawned, loose = _gh_call_sites()
+    drain_calls = [s for s in spawned if (s[0], s[2]) not in _NOT_A_DRAIN]
+    assert len(drain_calls) >= 6, f"the scan lost the supervisor's gh calls: {spawned}"
+    bare = [f"{name}:{line} {' '.join(argv)}" for name, line, argv, overlay in drain_calls
+            if not overlay]
+    assert bare == [], f"`gh` spawned on the host's own login: {bare}"
+    # An exemption that no longer matches a call is a stale excuse, not a licence.
+    assert {(s[0], s[2]) for s in spawned} >= _NOT_A_DRAIN
+    # A `gh` argv built away from its spawn has to be one this test knows the runner of.
+    unknown = sorted({(name, fn) for name, _line, fn in loose} - _BUILT_ELSEWHERE)
+    assert unknown == [], f"a gh argv this test cannot follow to its spawn: {unknown}"
+
+
+def test_the_gh_argv_built_in_github_budget_is_only_run_with_the_token():
+    """`github_budget._argv` is run by whichever runner `listing` is handed. There are two:
+    `propose`'s goes through `_gh`, and `until_notices`'s spawns with the overlay itself."""
+    from gbfleet import github_budget, until_notices
+
+    callers = []
+    for path in sorted(SRC.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "github_budget.listing(" in text:
+            callers.append(path.name)
+    assert callers == ["propose.py", "until_notices.py"], callers
+    assert "run(_argv(" in _code(github_budget._fetch)
+    listing = next(fn for fn in ast.walk(ast.parse((SRC / "propose.py").read_text("utf-8")))
+                   if isinstance(fn, ast.FunctionDef)
+                   and "github_budget.listing(" in ast.unparse(fn))
+    assert "return _gh(repo, *argv[1:], timeout=timeout)" in ast.unparse(listing)
+    notices = ast.parse((SRC / "until_notices.py").read_text("utf-8"))
+    runner = next(fn for fn in ast.walk(notices)
+                  if isinstance(fn, ast.FunctionDef) and fn.name == "_run"
+                  and "subprocess.run(" in ast.unparse(fn))
+    assert "env=github_token.env()" in ast.unparse(runner)
+    assert until_notices is not None
+
+
+PULLED = {
+    "token": "ghs_token_the_org_minted",
+    "expires_at": EXPIRES.isoformat().replace("+00:00", "Z"),
+    "repository": "acme/widgets",
+    "kind": "app",
+    "holder": "org",
+    "identity": "the GitHub App installation on acme (held by the org)",
+}
+
+
+@pytest.mark.parametrize("reply,token", [
+    (None, TOKEN),                              # this box holds the App and minted
+    (PULLED, PULLED["token"]),                  # the org holds it and this box pulled
+])
+def test_with_a_minted_or_a_pulled_token_no_gh_call_runs_on_the_persons_login(
+        monkeypatch, tmp_path: Path, reply, token):
+    """CALL. Both answers the box gives put the same overlay on the process: the drain's
+    PR calls and the teardown's listing run as the installation, never as the host's login."""
+    from gbfleet import teardown
+
+    _bind(FakeBox(reply=reply))
+    spawned: list[dict] = []
+
+    def fake_run(argv, **kw):
+        if list(argv)[:1] == ["gh"]:
+            spawned.append({"argv": list(argv), "env": kw.get("env")})
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: f"/usr/bin/{name}")
+    propose._gh(tmp_path, "pr", "create", "--draft")
+    propose._gh(tmp_path, "pr", "merge", "7")
+    teardown.gh_open_prs(tmp_path)
+    assert len(spawned) >= 3
+    for call in spawned:
+        assert call["env"] is not None, f"{call['argv']} ran on the host's own gh login"
+        assert call["env"]["GH_TOKEN"] == token
+    assert github_token.kind() == "app"
+    assert "the person's gh login" not in github_token.start_line()

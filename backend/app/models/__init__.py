@@ -1063,6 +1063,16 @@ class Item(Base):
     project: Mapped[Project] = relationship()
 
     @property
+    def holder(self) -> dict | None:
+        """`{agent, vendor, model}` for whoever holds this item, or None (GRPH-2942).
+        `items.holder_identity` decides; a detached item looks nothing up."""
+        if not self.claimed_by:
+            return None
+        from app.services import items
+
+        return items.holder_identity(object_session(self), self)
+
+    @property
     def question_state(self) -> str | None:
         """`checking` | `response_needed` | None (GRPH-P75 D1); `waits.question_state` decides.
         None when detached: serialization must not raise over a field absent on most rows."""
@@ -1162,6 +1172,42 @@ class FlowStage(Base):
     # foreign key does not order inserts, and the row would land first and fail its key.
     _item: Mapped[Item] = relationship(Item)
     _project: Mapped[Project] = relationship(Project)
+
+
+class FlowCiJob(Base):
+    """One finished CI job on an item's pull request, with its times (GRPH-2979, P146).
+
+    Written by `services/flow_ci.store` from the CI read `ci_pull` already makes when a head
+    reaches a verdict, so no poll is added per item. `queued_at` is when the job asked for a
+    runner (the Actions route carries it; a check-run does not), `started_at` when a runner
+    took it and `completed_at` when it finished. A missing time is stored as NULL and the
+    job's run reads as not measured, never as zero. CI overlaps review, so these rows are
+    never part of the stage record's total.
+    """
+
+    __tablename__ = "flow_ci_jobs"
+    __table_args__ = (UniqueConstraint("item_id", "head_commit", "job_key",
+                                       name="uq_flow_ci_jobs_item_commit_job"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # CASCADE for the same reason as `flow_stages`: a timing is a fact about its item only.
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"),
+                                            index=True)
+    item_id: Mapped[str] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"),
+                                         index=True)
+    head_commit: Mapped[str] = mapped_column(String)
+    #: The run the job belongs to: the workflow run id and attempt on the Actions route, the
+    #: check suite id on the check-runs route, else the commit. Jobs of one run share it.
+    run_key: Mapped[str] = mapped_column(String)
+    #: The job's own id from the forge, so a second read of the same head stores nothing new.
+    job_key: Mapped[str] = mapped_column(String)
+    name: Mapped[str] = mapped_column(String, default="")
+    conclusion: Mapped[str] = mapped_column(String, default="")
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                          nullable=True, index=True)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class ArtifactRecommendation(Base):
@@ -6030,4 +6076,12 @@ for _child in (GrillTurn, GrillDimension, Verdict, PrdVersion, PrdRequestLink):
 
 # The drain record (GRPH-2394) lives in its own module; re-exported here so `create_all` and
 # every `from app.models import ...` see it like any other table.
-from app.models.drain import Drain, DrainCycle, DrainHost, DrainLease, DrainScope, DrainToken  # noqa: E402,F401
+from app.models.drain import (  # noqa: E402,F401
+    Drain,
+    DrainCycle,
+    DrainHeldSet,
+    DrainHost,
+    DrainLease,
+    DrainScope,
+    DrainToken,
+)

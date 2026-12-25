@@ -1,8 +1,8 @@
 """Two-way sync between PRDs and markdown files (AL-01).
 
 Backend-agnostic sync engine + a filesystem backend. Point the sync directory at a Google
-Drive Desktop folder and PRDs reach Drive with no OAuth. A native Drive-API backend can
-implement the same `SyncBackend` interface later.
+Drive Desktop folder and PRDs reach Drive with no OAuth. Another store implements the same
+port, `app.spec_store.SpecStore`.
 
 Conflict-safe: a per-PRD last-synced hash (SyncState) lets us tell which side changed. If
 both changed since the last sync, we flag a conflict rather than clobbering either.
@@ -18,86 +18,78 @@ from sqlalchemy.orm import Session
 
 from app.models import SyncState, utcnow
 from app.services import prds as prd_svc
+from app.spec_store import LocalFolderStore, SpecStore, Unreadable
 
 PRDS_SUBDIR = "PRDs"
 
 
-# ---- Backend interface + filesystem implementation ----
+# ---- The storage port + the local-folder adapter ----
+#
+# `SpecStore` (app.spec_store) replaced `SyncBackend` (GRPH-3015): list / get / put / delete
+# by path, and `list` never carries a body. The sync engine reads a folder through
+# `read_folder`, which gets each body by path.
 
-class SyncBackend:
-    def list(self, subdir: str) -> list[dict]:  # [{"name", "content"}]
-        raise NotImplementedError
-
-    def write(self, subdir: str, name: str, content: str) -> None:
-        raise NotImplementedError
-
-    def delete(self, subdir: str, name: str) -> None:
-        raise NotImplementedError
-
-    # Content-addressed blobs (GRPH-1276): the key is the sha256 of the bytes, so a second
-    # put of the same bytes is the same object. A MinIO/S3 backend implements the same two
-    # methods; which backend is install configuration, not a second behavior.
-    name = "backend"
-
-    def put_bytes(self, key: str, data: bytes) -> None:
-        raise NotImplementedError
-
-    def get_bytes(self, key: str) -> bytes | None:
-        raise NotImplementedError
+SyncBackend = SpecStore  # the old name, kept for imports; there is one port
 
 
-class LocalFolderBackend(SyncBackend):
+class LocalFolderBackend(LocalFolderStore):
+    """The local-folder adapter plus the box's blob directory.
+
+    Content-addressed blobs (GRPH-1276): the key is the sha256 of the bytes, so a second put
+    of the same bytes is the same object. The blob directory (GRPH-1320) is a second local
+    store; unset keeps the historical `<root>/blobs`.
+    """
+
     def __init__(self, root: str | os.PathLike, blob_root: str | os.PathLike | None = None):
-        self.root = Path(root)
-        # The box's blob directory (GRPH-1320). Unset keeps the historical `<root>/blobs`.
+        super().__init__(root)
         self.blob_root = Path(blob_root) if blob_root else self.root / "blobs"
+        self._blobs = LocalFolderStore(self.blob_root)
 
-    def _dir(self, subdir: str) -> Path:
-        d = self.root / subdir
-        d.mkdir(parents=True, exist_ok=True)
-        return d
-
-    def list(self, subdir: str) -> list[dict]:
-        d = self.root / subdir
-        out = []
-        if not d.is_dir():
-            return out  # a read creates nothing; the first write makes the directory
-        for p in sorted(d.glob("*.md")):
-            # A file the box cannot read (permissions, a corrupt or non-UTF-8 file) is a read
-            # failure on that file, never an empty body: `content` None plus the reason.
-            try:
-                out.append({"name": p.name, "content": p.read_text(encoding="utf-8")})
-            except (OSError, UnicodeDecodeError) as e:
-                out.append({"name": p.name, "content": None, "error": _read_error(e)})
-        return out
-
-    def write(self, subdir: str, name: str, content: str) -> None:
-        (self._dir(subdir) / name).write_text(content, encoding="utf-8")
-
-    def delete(self, subdir: str, name: str) -> None:
-        p = self._dir(subdir) / name
-        if p.exists():
-            p.unlink()
-
-    name = "local-folder"
-
-    def _blob_path(self, key: str) -> Path:
+    @staticmethod
+    def _blob_path(key: str) -> str:
         if not re.fullmatch(r"[0-9a-f]{64}", key):
             raise ValueError(f"not a sha256 key: {key!r}")
-        return self.blob_root / key[:2] / key
+        return f"{key[:2]}/{key}"
 
     def put_bytes(self, key: str, data: bytes) -> None:
-        p = self._blob_path(key)
-        if p.exists():
+        path = self._blob_path(key)
+        if (self.blob_root / path).exists():
             return  # immutable: the same hash is the same bytes
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, p)
+        self._blobs.put(path, data)
 
     def get_bytes(self, key: str) -> bytes | None:
-        p = self._blob_path(key)
-        return p.read_bytes() if p.exists() else None
+        """The bytes, `None` when the object is absent from this store; `Unreadable` raises."""
+        return self._blobs.get(self._blob_path(key))
+
+
+def read_folder(store: SpecStore, subdir: str) -> list[dict]:
+    """`[{"name", "content"}]` for each `*.md` directly in `subdir`, through the port.
+
+    A file the store cannot read (permissions, a corrupt or non-UTF-8 file) is a read failure on
+    that file, never an empty body: `content` None plus the reason. A file listed and gone by the
+    time it is read is left out, as if listed a moment later.
+    """
+    out = []
+    prefix = f"{subdir}/"
+    for obj in store.list(prefix):
+        name = obj["path"][len(prefix):]
+        if "/" in name or not name.endswith(".md"):
+            continue
+        if obj.get("error"):
+            out.append({"name": name, "content": None, "error": obj["error"]})
+            continue
+        try:
+            data = store.get(obj["path"])
+        except Unreadable as e:
+            out.append({"name": name, "content": None, "error": str(e)})
+            continue
+        if data is None:
+            continue
+        try:
+            out.append({"name": name, "content": data.decode("utf-8")})
+        except UnicodeDecodeError as e:
+            out.append({"name": name, "content": None, "error": _read_error(e)})
+    return out
 
 
 def _read_error(e: Exception) -> str:
@@ -189,13 +181,13 @@ def classify(prd, st, f: dict | None, *, unreadable_names: set[str] = frozenset(
 
 
 
-def sync(db: Session, project_id: str, root_dir: str | os.PathLike, backend: SyncBackend | None = None) -> dict:
+def sync(db: Session, project_id: str, root_dir: str | os.PathLike, backend: SpecStore | None = None) -> dict:
     backend = backend or LocalFolderBackend(root_dir)
     report = {"exported": [], "imported": [], "updated_db": [], "updated_file": [], "conflicts": [], "in_sync": 0,
               "conflict_details": [], "export_status": "ok", "read_failures": []}
 
     prds = prd_svc.list_prds(db, project_id=project_id)
-    files = backend.list(PRDS_SUBDIR)
+    files = read_folder(backend, PRDS_SUBDIR)
     files_by_id: dict[str, dict] = {}
     unmatched = []
     unreadable: dict[str, dict] = {}
@@ -221,7 +213,7 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike, backend: Syn
     def safe_write(name: str, content: str) -> bool:
         """Export is best-effort: a failed write leaves the ledger row intact (never rolls back)."""
         try:
-            backend.write(PRDS_SUBDIR, name, content)
+            backend.put(f"{PRDS_SUBDIR}/{name}", content.encode("utf-8"))
             return True
         except Exception:
             report["export_status"] = "failed"

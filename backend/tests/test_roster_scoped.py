@@ -191,13 +191,17 @@ def _norm(obj, names):
 
 
 _P144_AGENT = ("vendor", "model")
-_P144_HOLDING = ("stage", "blocked", "bounces", "escalated")
+_P144_HOLDING = ("stage", "blocked", "bounces", "escalated",
+                 # GRPH-2937: tracker order and grouping; test_live.py covers them.
+                 "sort_order", "number", "kind", "prd", "line", "question_state")
 
 
 def _strip_p144(board):
     """GRPH-P144 added stage fields after this snapshot. Checked present, then removed:
     test_live_stage.py covers their values."""
     assert [s["stage"] for s in board.pop("stages")] == list(stage_svc.STAGES)
+    # GRPH-2935: each drain's held set; test_hold_reasons.py covers its values.
+    assert isinstance(board.pop("held"), list)
     for u in board["users"]:
         for a in u["agents"]:
             for k in _P144_AGENT:

@@ -30,6 +30,7 @@ import itertools
 import json
 import logging
 import os
+import ssl
 import threading
 import time
 from dataclasses import dataclass, field
@@ -135,6 +136,32 @@ def _is_bench_request_act(path: str) -> bool:
 ATTEMPT_TIMEOUT = 2.0
 
 
+#: What a proxy answers while the server behind it restarts (GRPH-3024). A 500 is not here: a
+#: server that is up and failing does not get better by waiting.
+RESTART_HTTP = (502, 503, 504)
+
+
+def is_restarting(exc: BaseException | None) -> bool:
+    """Whether `exc` is what a restarting server looks like, so waiting is the right answer
+    (GRPH-3024, `outage.RestartWait`): the connection was refused or dropped, the name did not
+    resolve, or a proxy answered 502, 503 or 504. A timeout is not one: a server that accepts
+    and does not answer is up."""
+    return bool(getattr(exc, "restarting", False))
+
+
+def _connection_lost(exc: BaseException) -> bool:
+    """httpx's half of `is_restarting`. A failed TLS check also arrives as a ConnectError, and
+    no wait fixes a certificate."""
+    if not isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)):
+        return False
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, ssl.SSLError):
+            return False
+        seen = seen.__cause__ or seen.__context__
+    return True
+
+
 class NotPermitted(RuntimeError):
     """The supervisor tried to make a call PRD-22 §4 says it may not make."""
 
@@ -152,9 +179,12 @@ class ObservationRefused(RuntimeError):
     "this credential cannot supervise" and a dropped connection is not.
     """
 
-    def __init__(self, message: str = "", status: int | None = None, body: str = "") -> None:
+    def __init__(self, message: str = "", status: int | None = None, body: str = "",
+                 restarting: bool = False) -> None:
         super().__init__(message)
         self.status = status
+        #: See `is_restarting`.
+        self.restarting = restarting or status in RESTART_HTTP
         #: The reply body when the server answered (a 409 carries `current_version`).
         self.body = body
 
@@ -167,9 +197,11 @@ class ServerUnreachable(RuntimeError):
     tool error means the server is fine and answered.
     """
 
-    def __init__(self, message: str = "", tool: str = "") -> None:
+    def __init__(self, message: str = "", tool: str = "", restarting: bool = False) -> None:
         super().__init__(message)
         self.tool = tool
+        #: See `is_restarting`.
+        self.restarting = restarting
 
 
 class ProtocolError(RuntimeError):
@@ -1075,7 +1107,8 @@ class Graphban:
             return None
         except httpx.HTTPError as exc:
             if strict:
-                raise ObservationRefused(f"{path}: {exc}") from exc
+                raise ObservationRefused(
+                    f"{path}: {exc}", restarting=_connection_lost(exc)) from exc
             return None
         finally:
             if path in item_cache_mod.ITEM_POSTS:
@@ -1152,14 +1185,16 @@ class Graphban:
                 # the caller's thread, so the next call cannot pick it up before that close
                 # lands and get httpx's RuntimeError mid-request (the GRPH-1235 hazard).
                 self._http = None
-            raise ServerUnreachable(f"{self.endpoint}: {exc!r}", tool=label) from exc
+            raise ServerUnreachable(f"{self.endpoint}: {exc!r}", tool=label,
+                                    restarting=_connection_lost(exc)) from exc
 
         if response.status_code >= 500:
             # A 5xx is the server failing to answer, which for D-i's purposes is the
             # same situation as not reaching it: retrying is the right move and
             # spawning is not. A 4xx is an answer — a bad credential does not become
             # true by waiting — so it stays a ProtocolError below.
-            raise ServerUnreachable(f"{self.endpoint}: HTTP {response.status_code}", tool=label)
+            raise ServerUnreachable(f"{self.endpoint}: HTTP {response.status_code}", tool=label,
+                                    restarting=response.status_code in RESTART_HTTP)
         if response.status_code == 401 and _revoked_act(response) == "idle":
             if self.renew_on_idle and renew:
                 self.api_key = renew_idle_key(self.base_url, self.api_key,

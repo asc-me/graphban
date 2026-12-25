@@ -1017,6 +1017,12 @@ export interface FiledFrom {
   withdrawn?: boolean;
 }
 
+export interface ItemHolder {
+  agent: string;
+  vendor: string;
+  model: string;
+}
+
 export interface Item {
   id: string;
   project_id: string;
@@ -1036,6 +1042,9 @@ export interface Item {
   has_attestation?: boolean;
   assignee: string;
   claimed_by: string | null;
+  /** Who holds it and what they declared (GRPH-2942). Absent when nobody holds it; a vendor
+   *  or model never declared reads `undeclared`. Drawn as the row's Agent Face. */
+  holder?: ItemHolder;
   /** Who signed it off independently (GRPH-2312); null/absent until then. A CI attestation is not a sign-off. */
   reviewed_by?: string | null;
   prd_id: string | null;
@@ -3491,6 +3500,25 @@ export interface LiveBoard {
   /** GRPH-P144: every stage in order with the agents working at it now. Release is always 0.
    *  Absent on a server that predates it. */
   stages?: LiveStageCount[];
+  /** GRPH-2935: each drain's latest held set, newest post first. Absent on an older server. */
+  held?: LiveHeldSet[];
+}
+
+/** One held-back ticket: why the drain did not hand it out (GRPH-2935). */
+export interface LiveHeldItem {
+  item: string;
+  kind: string;
+  detail: string;
+}
+
+/** A drain's last held set. `reported: false` (items null) is a notice that carried no held
+ *  field — "not reported", never "held nothing". */
+export interface LiveHeldSet {
+  drain: string | null;
+  prd_id: string | null;
+  reported: boolean;
+  items: LiveHeldItem[] | null;
+  posted_at: string | null;
 }
 
 /** The seven stages, in order, as `backend/app/services/live_stage.py:STAGES` names them.
@@ -3508,6 +3536,9 @@ export interface LiveStageCount {
 export interface LiveStages {
   served_at: string;
   project_id: string;
+  /** Who is on now (GRPH-2936). Not the sum of `stages`: one agent can work at two stages,
+   *  or at none. Absent from a server that predates it — unknown, never 0. */
+  online_agents?: number;
   stages: LiveStageCount[];
 }
 
@@ -3614,6 +3645,10 @@ export interface LiveAgent {
     id: string;
     title: string;
     status: string;
+    /** Which claim this row is: the build lease or a review claim (GRPH-1001). A ticket
+     *  in review appears on its builder's row as `build` and its reviewer's as `review`.
+     *  Absent on a server that predates it; read as `build`. */
+    hold?: "build" | "review";
     phase: string;
     phase_basis: string;
     pr: { state: "recorded" | "unrecorded"; url?: string };
@@ -3623,6 +3658,17 @@ export interface LiveAgent {
     blocked?: boolean;
     bounces?: number;
     escalated?: boolean;
+    /** GRPH-2937: tracker order (`sort_order`, then `number`) and grouping. Null when the
+     *  ticket is not stored; absent on a server that predates it. */
+    sort_order?: number | null;
+    number?: number | null;
+    kind?: string | null;
+    prd?: string | null;
+    line?: string | null;
+    /** `waits.question_state` for the ticket: a person is needed, an agent is checking
+     *  context, or null — a plain block (a dependency, a gate) that claims neither.
+     *  `blocked` alone is true for any recorded blocker and cannot tell these apart. */
+    question_state?: "checking" | "response_needed" | null;
   }[];
 }
 

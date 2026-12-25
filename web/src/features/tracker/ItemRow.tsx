@@ -1,6 +1,8 @@
 import { ArrowDown, ArrowUp, Github, GripVertical, MoreHorizontal } from "lucide-react";
 import * as React from "react";
 
+import { AgentFace } from "@/components/kit/AgentFace";
+import { TicketStatus, type TicketStatusState } from "@/components/kit/TicketStatus";
 import { Dot } from "@/components/ui/badge";
 import {
   DropdownMenu,
@@ -9,6 +11,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/cn";
+import { UNDECLARED } from "@/lib/modelFamily";
 import { filedFromSentence } from "./ItemDetailPanel";
 import { LineBadges, NeedsLine, type LineInfo } from "./LineBadges";
 import { QuestionStateBadge } from "./QuestionStateBadge";
@@ -50,6 +53,50 @@ function ghRef(url: string): string {
   } catch {
     return "link";
   }
+}
+
+/**
+ * The kit Ticket Status for a tracker row (GRPH-2942), or null when the kit has no honest word.
+ *
+ * Five statuses map one to one. Blocked is decided by the server's `question_state`
+ * (GRPH-P75 D1), never by who holds the row: `response_needed` waits on a person,
+ * `checking` is being handled. A blocked row with neither — a dependency, merge or deploy
+ * wait — claims neither, so it returns null and the row says plain "blocked" (PlainBlocked).
+ */
+export function rowTicketState(item: Pick<Item, "status" | "question_state">): TicketStatusState | null {
+  switch (item.status) {
+    case "in_progress":
+      return "working";
+    case "review":
+      return "in_review";
+    case "next":
+      return "next";
+    case "backlog":
+      return "queued";
+    case "done":
+      return "done";
+    case "blocked":
+      if (item.question_state === "response_needed") return "blocked_needs_you";
+      if (item.question_state === "checking") return "blocked_unstick";
+      return null;
+  }
+}
+
+/**
+ * A blocked row that waits on neither a person nor an agent's check. The kit's Ticket Status
+ * (PRD-144) has only "blocked (unstick on it)" and "blocked (needs you)", and this row is
+ * neither, so it gets the tracker's own word with a still square mark: stopped, never pulsing.
+ */
+function PlainBlocked() {
+  return (
+    <span
+      data-testid="row-blocked-plain"
+      className="inline-flex flex-none items-center gap-1.5 whitespace-nowrap text-xs text-st-blocked"
+    >
+      <span aria-hidden="true" className="h-2 w-2 rounded-[1px] bg-current" />
+      <span>blocked</span>
+    </span>
+  );
 }
 
 /** What clicking the ring does: the next stage of the flow; Blocked rejoins at In Progress. */
@@ -162,6 +209,14 @@ export function ItemRow({
       <span className="w-16 flex-none font-mono text-small text-faint">{item.id}</span>
 
       <span className="flex min-w-0 flex-1 items-center gap-2.5">
+        {(() => {
+          const state = rowTicketState(item);
+          return state ? (
+            <TicketStatus state={state} className="flex-none whitespace-nowrap" />
+          ) : (
+            <PlainBlocked />
+          );
+        })()}
         <span className="min-w-0 truncate text-[13.5px] text-fg-2">{item.title}</span>
         {item.filed_from && (
           <span
@@ -256,8 +311,14 @@ export function ItemRow({
             className="flex min-w-0 items-center gap-1 rounded-md border border-[rgba(198,242,78,0.3)] bg-[rgba(198,242,78,0.06)] px-1.5 py-0.5 font-mono text-meta text-accent"
             title={`Claimed by ${item.claimed_by}`}
           >
-            <span className="blink h-1.5 w-1.5 rounded-full bg-accent" />
-            <span className="max-w-[80px] truncate">{item.claimed_by}</span>
+            <span className="blink h-1.5 w-1.5 flex-none rounded-full bg-accent" />
+            <AgentFace
+              size={12}
+              vendor={item.holder?.vendor ?? UNDECLARED}
+              model={item.holder?.model ?? UNDECLARED}
+              name={item.claimed_by}
+            />
+            <span className="max-w-[64px] truncate">{item.claimed_by}</span>
           </span>
         ) : item.assignee ? (
           <span

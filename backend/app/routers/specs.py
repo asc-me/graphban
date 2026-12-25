@@ -44,7 +44,8 @@ def _person(user: User) -> str:
 @router.get("/library")
 def library(project_id: str, db: Session = Depends(get_db),
             user: User = Depends(get_current_user)):
-    """One list: PRDs, the preamble or null, and design-set documents. No bodies.
+    """One list: PRDs, the preamble or null, design-set documents, and `documents_other`
+    (reference documents and live-link contracts). No bodies.
 
     The text filter on the Specs page is not this endpoint. `conflict_ids` counts rows
     whose sync state is conflict, not a failed export and not a file that could not be read.

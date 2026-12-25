@@ -111,7 +111,8 @@ describe("GRPH-2209 the online badge reads the page's own source", { timeout: 20
   });
 
   it("on Live, the Live dot's label matches the page's ONLINE figure and header, not /counts", async () => {
-    renderAt("/p/CORE/live", <LiveView />);
+    // GRPH-2937: the KPI row sits on the agent board, Live's third view.
+    renderAt("/p/CORE/live?view=agents", <LiveView />);
     const header = await screen.findByTestId("live-online", {}, LANDED);
     expect(header).toHaveTextContent("2 online");
     const kpi = screen.getByText("Online", { selector: "div" }).parentElement!;

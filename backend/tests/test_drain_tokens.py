@@ -389,3 +389,147 @@ def test_the_sweep_only_touches_the_revoked_credentials_tokens(
     assert rows[_key_row(db, proj).id].revoked_at is not None
     assert rows[other["id"]].revoked_at is None
     assert gh.revoke_auth() == [f"token {TOKEN}"]
+
+
+# ── a box that does not hold the key pulls the token (GRPH-2857, GRPH-P136 "GitHub") ────────
+#
+# Acceptance: "A drain on a box that holds the App, or that can pull a token, does not call
+# `gh` with a person's login." The box half is here: with no App key on this box, the drain
+# host is still handed the installation's token, so its `gh` calls carry it. The host half —
+# every `gh` call the supervisor makes carries that token — is
+# fleet/tests/test_github_token.py. A 422 here is the one answer that puts a host back on
+# the person's login, so the pullable case must not be one.
+
+ORG_TOKEN = "ghs_token_the_org_minted"
+
+
+def _org_installation(db, proj, *, repo=REPO, holder="org", ins_id="ins_gh_org"):
+    from app.models import Installation, InstallationGrant
+    from app.services.registration import deployment_id
+    inst = Installation(id=ins_id, shelf="forge", connector="github", holder=holder,
+                        account_label="acme",
+                        holder_deployment_id=deployment_id(db) if holder == "box" else None)
+    db.add(inst)
+    db.flush()
+    db.add(InstallationGrant(installation_id=ins_id, project_id=proj, repo_url=repo))
+    db.commit()
+    return inst
+
+
+def _holder(monkeypatch, *, result=None, life=timedelta(hours=1)):
+    """The console's token route, answered locally. `forge_token`'s cache runs for real."""
+    from app.services import installation_sync
+    asks: list[tuple[str, str]] = []
+
+    def fake(db, *, installation_id, repo, transport=None):
+        asks.append((installation_id, repo))
+        if result is not None:
+            return result
+        expires = datetime.now(timezone.utc) + life
+        return installation_sync.TokenResult(
+            status="ok", token=f"{ORG_TOKEN}_{len(asks)}", forge="github",
+            expires_at=expires.isoformat().replace("+00:00", "Z"))
+
+    monkeypatch.setattr(installation_sync, "installation_token", fake)
+    return asks
+
+
+def test_a_box_that_can_pull_a_token_hands_the_drain_host_one_without_holding_the_app(
+        client, db, proj, key, planner, encrypted, repo_drain, monkeypatch):
+    """No App key on this box, and the org holds it: the host gets the pulled token, not a
+    refusal that would leave its `gh` calls on a person's login. No App call is made."""
+    gh = FakeGitHub(monkeypatch)
+    _org_installation(db, proj)
+    asks = _holder(monkeypatch)
+    before = datetime.now(timezone.utc)
+    r = _grant(client, key, planner, host="box-b")
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["token"] == f"{ORG_TOKEN}_1"
+    assert out["kind"] == "app" and out["holder"] == "org"
+    assert out["repository"] == "acme/widgets"
+    assert "held by the org" in out["identity"]
+    assert datetime.fromisoformat(out["expires_at"]) <= before + timedelta(hours=1, seconds=5)
+    assert asks == [("ins_gh_org", REPO)]
+    assert gh.calls == [], "the key is not here, so this box signs nothing and asks GitHub nothing"
+    [row] = _tokens(db)
+    assert row.host == "box-b" and row.installation_id == "ins_gh_org"
+    assert row.repository == "acme/widgets" and row.token != out["token"]
+
+
+def test_two_hosts_inside_one_expiry_window_make_one_ask_of_the_holder(
+        client, db, proj, key, planner, encrypted, repo_drain, monkeypatch):
+    FakeGitHub(monkeypatch)
+    _org_installation(db, proj)
+    asks = _holder(monkeypatch)
+    first = _grant(client, key, planner, host="box-a").json()
+    second = _grant(client, key, planner, host="box-b").json()
+    assert first["token"] == second["token"] == f"{ORG_TOKEN}_1"
+    assert len(asks) == 1
+
+
+def test_a_cached_token_about_to_expire_is_replaced_not_handed_to_the_host(
+        client, db, proj, key, planner, encrypted, repo_drain, monkeypatch):
+    """The host re-asks inside its five-minute margin. A cache that answered the same dying
+    token would be asked on every `gh` call until it expired."""
+    FakeGitHub(monkeypatch)
+    _org_installation(db, proj)
+    asks = _holder(monkeypatch, life=timedelta(minutes=4))
+    assert _grant(client, key, planner).json()["token"] == f"{ORG_TOKEN}_1"
+    assert _grant(client, key, planner).json()["token"] == f"{ORG_TOKEN}_2"
+    assert len(asks) == 2
+
+
+def test_a_holder_that_gives_no_token_is_refused_and_named(
+        client, db, proj, key, planner, encrypted, repo_drain, monkeypatch):
+    from app.services import installation_sync
+    FakeGitHub(monkeypatch)
+    _org_installation(db, proj)
+    _holder(monkeypatch, result=installation_sync.TokenResult(
+        status="refused", reason="repo_not_granted"))
+    r = _grant(client, key, planner)
+    assert r.status_code == 422, r.text
+    detail = r.json()["detail"]
+    assert "no token from the holder (the org) for acme/widgets" in detail
+    assert "repo_not_granted" in detail
+    assert _tokens(db) == []
+
+
+def test_this_box_named_as_the_holder_without_its_key_says_so(
+        client, db, proj, key, planner, encrypted, repo_drain, monkeypatch):
+    FakeGitHub(monkeypatch)
+    _org_installation(db, proj, holder="box")
+    asks = _holder(monkeypatch)
+    r = _grant(client, key, planner)
+    assert r.status_code == 422, r.text
+    assert "the holder for acme/widgets is this box" in r.json()["detail"]
+    assert asks == [], "this box is the holder: the console is not asked for its own key"
+
+
+def test_an_installation_on_another_repository_is_not_this_drains_holder(
+        client, db, proj, key, planner, encrypted, repo_drain, monkeypatch):
+    FakeGitHub(monkeypatch)
+    _org_installation(db, proj, repo="github.com/acme/other")
+    asks = _holder(monkeypatch)
+    r = _grant(client, key, planner)
+    assert r.status_code == 422, r.text
+    assert "no GitHub App is connected" in r.json()["detail"]
+    assert asks == []
+
+
+def test_revoking_the_credential_drops_the_boxs_cached_copy_of_a_pulled_token(
+        client, auth, db, proj, key, planner, encrypted, repo_drain, monkeypatch):
+    """The pulled token is also the box's cached one. Revoked on GitHub, it must not be the
+    token the next caller is handed."""
+    from app.models import InstallationToken
+    gh = FakeGitHub(monkeypatch)
+    _org_installation(db, proj)
+    asks = _holder(monkeypatch)
+    assert _grant(client, key, planner).status_code == 200
+    assert len(db.scalars(select(InstallationToken)).all()) == 1
+    r = client.delete(f"/api/api-keys/{_key_row(db, proj).id}", headers=auth)
+    assert r.status_code == 204, r.text
+    assert gh.revoke_auth() == [f"token {ORG_TOKEN}_1"]
+    db.expire_all()
+    assert db.scalars(select(InstallationToken)).all() == []
+    assert len(asks) == 1

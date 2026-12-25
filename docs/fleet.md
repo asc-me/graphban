@@ -272,10 +272,23 @@ empty record merges nothing.
 
 A read of the record that fails mid-run keeps the last scopes it read: with work in flight
 the loop waits and reads again, seating nothing new; with none it exits
-`server_unreachable`, never `idle`. A record that cannot be read at start exits
+`server_unreachable`, never `idle` (a restarting server is waited for first, see below). A
+record that cannot be read at start exits
 `server_error`. A drain the project does not have, or one deleted mid-run, exits `config`.
 The JSON summary carries `drain`, `scopes` (the last good read: `scope`, `kind`, `priority`,
 `max_seats`), `drain_reads` and `drain_spend` (see Spend above).
+
+**A server restart is waited out (GRPH-3024).** A refused or dropped connection, a name that
+does not resolve, or an HTTP 502, 503 or 504 is read as a server that is restarting. A standing
+watcher (`until --on <event>`), and a `--drain`, `--line` or `--prd` run with no live child,
+waits for it: a cheap call every 2 to 15 seconds, for at most 10 minutes over one outage. The
+same process then carries on, and a drain the watcher started is never stopped. After 10
+minutes it exits as before: `server_unreachable` for a run, exit 1 for a watcher. The log has
+one line when the wait starts and one when it ends (`server_wait`, then `server_back` or
+`server_wait_over`, in a run's log). A run with a live child keeps polling, as it always has.
+A 401, a 403, a refused key, a timeout, a 500 and a failed certificate check are not a restart
+and are not waited for. An installed service also waits before its first call. A one-off
+`until` does not, so a mistyped `--server` still fails at once.
 
 A read the server never answered is not "nothing ready" (GRPH-2816). When a scope listing, an
 item's dependency, the delegation or the cluster lease times out and the cycle would exit

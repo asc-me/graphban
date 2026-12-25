@@ -25,6 +25,11 @@ export interface DocEntry {
   related?: DocRelated[];
 }
 
+/** The worked sketch scene shown on the Specs help page. The same text is in the
+ *  `graphban-prd` skill and `docs/prds.md`; `backend/tests/test_spec_guidance.py` asserts all
+ *  three carry it and that it parses with the server's sketch check (GRPH-P142). */
+const SKETCH_EXAMPLE = '{"shapes":[{"id":"api","kind":"rectangle","x":0,"y":0,"w":120,"h":48,"label":"API","style":{}},{"id":"db","kind":"ellipse","x":200,"y":0,"w":120,"h":48,"label":"Database","style":{}}],"arrows":[{"from":"api","to":"db","label":"reads"}]}';
+
 /** Project home. The nav calls it Dashboard in both modes; `/dashboard` redirects here (GRPH-1066). */
 const DASHBOARD_DOC: DocEntry = {
   badge: "DASHBOARD",
@@ -93,6 +98,11 @@ const CONTENT: Record<string, DocEntry> = {
     sections: [
       { num: 1, h: "Create from a template", b: "New PRD offers a Standard skeleton or Blank. Each row shows status, version, and linked items." },
       { num: 2, h: "Open to edit", b: "Click a PRD to open the split markdown editor with live preview, version history, and AI commands." },
+      { num: 3, h: "Library and search", b: "Specs lists PRDs, the preamble, design-set documents, reference documents and contracts, each kind with its count. The search box matches PRD baselines and drafts by default; name preamble, reference or contract to search those too. Every hit names its kind and opens the reader at its heading. A contract opens in the contract reader: the owning project edits it, the linking side proposes a change." },
+      { num: 4, h: "Diagrams", b: "A ```mermaid fence holds Mermaid; its first line names the diagram type. A ```sketch fence holds a JSON scene: shapes (id, kind rectangle|ellipse|diamond|text|freehand, x, y, w, h, label, style) and arrows (from, to, optional label). Example: " + SKETCH_EXAMPLE },
+      { num: 5, h: "Citations and links", b: "Write a token in prose, a list item, a heading or a diagram label: @code:backend/app/services/prds.py, @item:GRPH-12, @prd:GRPH-P1, @prd:GRPH-P1#Goals, @stack:api, @doc:DOC-7. Each is drawn as a link: checking, resolved, unresolved with its reason, or could not check. Tokens in a code span are not read. A web link is [text](https://example.com); only http and https become links." },
+      { num: 6, h: "Write feedback", b: "An agent's write of a body returns diagram_problems ({block, lang, reason} per diagram that cannot be drawn) and unresolved_citations ({token, reason} per citation that does not resolve). Empty lists mean the body was checked and nothing was found. Neither refuses the write." },
+      { num: 7, h: "Storage", b: "SPEC_STORE picks where documents are kept: local (the default folder) or s3 (an S3-compatible store). The storage panel names the adapter and, for s3, the endpoint and bucket." },
     ],
   },
 
