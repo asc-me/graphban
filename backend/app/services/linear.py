@@ -33,6 +33,9 @@ LINEAR_API_URL = "https://api.linear.app/graphql"
 LINEAR_AUTH_URL = "https://linear.app/oauth/approve"
 LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token"  # nosec B105 — an endpoint URL
 
+#: The scopes the OAuth consent asks for. The installation record lists them as its permissions.
+SCOPES = ("read", "write", "comment:create")
+
 # Canonical status mapping: Linear workflow state type → Graphban status.
 # Linear states have a `type` field: backlog, unstarted, started, completed, canceled, triage.
 # Map: backlog→backlog, unstarted→backlog, started→in_progress, completed→done,
@@ -185,7 +188,7 @@ def oauth_url(state: str | None = None) -> str:
         "client_id": settings.linear_client_id,
         "redirect_uri": redirect,
         "response_type": "code",
-        "scope": "read,write,comment:create",
+        "scope": ",".join(SCOPES),
         "state": state,
         "actor": "application",
     }
@@ -272,6 +275,8 @@ def link_integration(
     if webhook_secret:
         integ.webhook_secret_enc = sec.encrypt(webhook_secret)
     integ.updated_at = utcnow()
+    db.flush()
+    seat_installation(db, integ)
     db.commit()
     db.refresh(integ)
     return integ
@@ -283,6 +288,8 @@ def unlink_integration(db: Session, *, org_id: str | None = None) -> bool:
     if integ is None:
         return False
     db.delete(integ)
+    if org_id is None:
+        unseat_installation(db)
     db.commit()
     return True
 
@@ -311,6 +318,95 @@ def integration_status(db: Session, *, org_id: str | None = None) -> dict:
         "last_sync_at": integ.last_sync_at.isoformat() if integ.last_sync_at else None,
         "last_webhook_at": integ.last_webhook_at.isoformat() if integ.last_webhook_at else None,
     }
+
+
+# ---- the installation record (GRPH-P136 "Linear on the record") ---------------------------
+#
+# The existing link is shown on the tracker shelf as an installation: connector `linear`, held
+# by this box, the workspace as the account, the consent's scopes as the permissions, the
+# token's fingerprint (never the token), and one grant per project linked to a Linear team.
+# Seating reads only what this box already stored: it never calls Linear. Publishing the row
+# sends that catalog row and nothing else — the token stays on the box that completed OAuth
+# and is never sent to the org (`installation_sync.transfer_credential` refuses `linear`).
+
+CONNECTOR = "linear"
+SHELF = "tracker"
+#: A grant names a team as `linear.app/<workspace id>/<team id>`: the catalog's `repo` is
+#: `host/owner/name`, and the team is what a Linear grant reaches.
+GRANT_HOST = "linear.app"
+
+
+def token_fingerprint(token: str) -> str | None:
+    """`sha256:…` over the token, so two holders can be compared without either showing it.
+    None for no token."""
+    if not token:
+        return None
+    return "sha256:" + hashlib.sha256(token.encode()).hexdigest()[:32]
+
+
+def seated_installation(db: Session):
+    """The installation record this box's Linear link is seated on, or None: a `linear` row
+    held by this box. A catalog row another box holds is not this link's."""
+    from app.models import Installation
+    from app.services.registration import deployment_id
+
+    me = deployment_id(db)
+    return db.scalars(
+        select(Installation)
+        .where(Installation.connector == CONNECTOR, Installation.holder == "box",
+               Installation.holder_deployment_id == me)
+        .order_by(Installation.created_at, Installation.id)
+    ).first()
+
+
+def _team_grants(db: Session, integ: LinearIntegration) -> list[dict]:
+    """One grant per project linked to a Linear team of this workspace, from the stored links."""
+    from app.models import Project, TrackerLink
+
+    stmt = select(TrackerLink).where(TrackerLink.tracker_kind == CONNECTOR)
+    if integ.org_id:
+        stmt = stmt.where(TrackerLink.org_id == integ.org_id)
+    grants = []
+    for link in db.scalars(stmt.order_by(TrackerLink.id)):
+        team = (link.tracker_team_id or "").strip()
+        if not team or "/" in team or db.get(Project, link.project_id) is None:
+            continue
+        grants.append({"project_id": link.project_id, "reach": "unknown",
+                       "repo_url": f"{GRANT_HOST}/{integ.workspace_id or 'workspace'}/{team}"})
+    return grants
+
+
+def seat_installation(db: Session, integ: LinearIntegration | None = None):
+    """Seat this box's Linear link on the installation record, or bring that seat up to date.
+
+    Only the self-host link (`org_id` NULL) is this box's to seat. Returns None when there is
+    no link or no token. Reads stored rows only: no Linear call. Flushes; the caller commits."""
+    from app.services import projects
+
+    integ = integ if integ is not None else get_integration(db)
+    if integ is None or integ.org_id is not None or not integ.access_token_enc:
+        return None
+    seated = seated_installation(db)
+    return projects.save_installation(
+        db, connector=CONNECTOR, shelf=SHELF, account_label=integ.workspace_name or "",
+        permissions=list(SCOPES),
+        key_fingerprint=token_fingerprint(sec.decrypt(integ.access_token_enc) or ""),
+        holder="box", grants=_team_grants(db, integ),
+        installation_id=seated.id if seated is not None else None)
+
+
+def unseat_installation(db: Session) -> None:
+    """Unlinking forgets the token, so its seat goes too. A seat the console holds a version
+    of is the org's catalog row as well: it is left for the catalog to retire, with no
+    fingerprint, since the token it named is gone. Flushes; the caller commits."""
+    seated = seated_installation(db)
+    if seated is None:
+        return
+    if seated.base_hash is None:
+        db.delete(seated)
+    else:
+        seated.key_fingerprint = None
+    db.flush()
 
 
 def touch_webhook(db: Session, *, org_id: str | None = None) -> None:

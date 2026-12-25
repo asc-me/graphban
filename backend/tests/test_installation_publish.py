@@ -719,3 +719,111 @@ def test_unlinking_drops_org_tokens_and_keys_but_keeps_a_held_or_local_copy_key(
     # Only the token this box minted for its own row stays; the org minted the other two.
     assert [t.installation_id for t in db.scalars(select(InstallationToken))] == [box_held]
     assert console.rows.get(org_only) is not None  # the org's record stays
+
+
+# ---- the Linear link on the record (GRPH-2881, P136 "Linear on the record", part 5) ---------
+
+LINEAR_TOKEN = "lin_oauth_LINEAR_TOKEN_MUST_NOT_LEAK_9c2d"  # nosec B105 — a test value
+
+
+@pytest.fixture()
+def linear_linked(db, linked, monkeypatch):
+    """This box completed Linear OAuth, and project App is linked to one Linear team. Any
+    call to Linear fails the test: seating and publishing read only what the box stored."""
+    from app.models import Organization, TrackerLink
+    from app.services import linear
+
+    def _no_linear(*args, **kwargs):
+        raise AssertionError("publishing the Linear row must not call Linear")
+
+    monkeypatch.setattr(linear.LinearClient, "graphql", _no_linear)
+    db.add(Organization(id="org_lin", name="Lin Org"))
+    db.add(TrackerLink(id="trl_lin", org_id="org_lin", project_id="local-app",
+                       tracker_kind="linear", tracker_team_id="team-eng",
+                       tracker_team_name="Eng"))
+    db.commit()
+    linear.link_integration(db, access_token=LINEAR_TOKEN, workspace_id="ws-acme",
+                            workspace_name="Acme")
+    db.expire_all()
+    return linear
+
+
+def _linear_row(db):
+    return db.scalars(select(Installation).where(Installation.connector == "linear")).one()
+
+
+def test_linking_linear_seats_a_tracker_row_with_workspace_teams_and_fingerprint(
+        db, linear_linked):
+    row = _linear_row(db)
+    assert (row.shelf, row.holder, row.holder_deployment_id) == ("tracker", "box", "dep_this")
+    assert row.account_label == "Acme"
+    assert row.permissions == ["read", "write", "comment:create"]
+    assert row.key_fingerprint == linear_linked.token_fingerprint(LINEAR_TOKEN)
+    assert LINEAR_TOKEN not in row.key_fingerprint
+    assert [(g.project_id, g.repo_url) for g in row.grants] == [
+        ("local-app", "linear.app/ws-acme/team-eng")]
+    assert row.base_hash is None  # seated, not published: linking is not publishing
+
+
+def test_publishing_the_linear_catalog_adds_no_credential_on_the_console(
+        client, auth, db, console, linear_linked, monkeypatch):
+    from app.models import Credential
+
+    console.install(monkeypatch)
+    credentials_before = db.query(Credential).count()
+
+    pub = client.post(f"{BASE}/linear/publish", headers=auth)
+
+    assert pub.status_code == 200, pub.text
+    assert pub.json()["result"]["status"] == "published"
+    ins_id = pub.json()["result"]["id"]
+    # One catalog POST, no credential call: the console holds no secret for the row.
+    assert [(r["method"], r["path"]) for r in console.requests] == [("POST", PATH)]
+    assert console.calls("POST", "/credential") == []
+    assert console.secrets == {}
+    sent = console.requests[0]["body"]
+    assert not any(k in sent for k in SECRET_FIELDS)
+    assert LINEAR_TOKEN not in json.dumps(console.requests)
+    assert (sent["connector"], sent["shelf"], sent["account"]) == ("linear", "tracker", "Acme")
+    assert sent["grants"] == [{"project": "prj_1", "repo": "linear.app/ws-acme/team-eng"}]
+    assert sent["fingerprint"] == linear_linked.token_fingerprint(LINEAR_TOKEN)
+    assert sent["holder"] == "box" and sent["holder_deployment"] == "dep_this"
+    assert console.rows[ins_id]["holder"] == "box"
+    assert console.rows[ins_id]["fingerprint"] is None  # the org holds no Linear secret
+    # Nor on this box: publishing writes no credential row, and the token stays where it was.
+    db.expire_all()
+    assert db.query(Credential).count() == credentials_before
+    assert linear_linked.get_integration(db).token_set
+    assert LINEAR_TOKEN not in pub.text
+    tracker = pub.json()["shelves"]["tracker"]
+    assert [r["id"] for r in tracker] == [ins_id] and tracker[0]["base_hash"]
+
+    again = client.post(f"{BASE}/linear/publish", headers=auth)
+    assert again.json()["result"]["status"] == "unchanged"
+    assert console.calls("POST", "/credential") == []
+
+
+def test_publishing_linear_with_no_link_is_refused_and_sends_nothing(
+        client, auth, db, console, linked, monkeypatch):
+    console.install(monkeypatch)
+    out = client.post(f"{BASE}/linear/publish", headers=auth)
+    assert out.status_code == 200
+    assert out.json()["result"]["reason"] == "linear_not_linked"
+    assert console.requests == []
+    assert db.scalars(select(Installation)).all() == []
+
+
+def test_unlinking_linear_takes_an_unpublished_seat_and_keeps_a_published_row(
+        db, console, linear_linked):
+    linear_linked.unlink_integration(db)
+    db.expire_all()
+    assert db.scalars(select(Installation)).all() == []
+
+    linear_linked.link_integration(db, access_token=LINEAR_TOKEN, workspace_id="ws-acme",
+                                   workspace_name="Acme")
+    out = _publish(db, console, _linear_row(db).id)
+    assert out.status == "published"
+    linear_linked.unlink_integration(db)
+    db.expire_all()
+    row = db.get(Installation, out.id)
+    assert row is not None and row.key_fingerprint is None  # the catalog retires it
