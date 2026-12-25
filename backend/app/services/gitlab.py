@@ -34,13 +34,18 @@ midnight UTC. GitLab has no shorter expiry, so **the holder revokes the token it
   GitLab's own expiry passes. `account_view` counts those rows, so the page can say that a
   handed-out token is past its hour and still live.
 
-A group access token and a person's PAT are not this connector; refusing them at consent is
-GRPH-2860. The token never travels in the catalog body: it arrives on the credential call.
+**Only a service account's token is this connector (GRPH-2860).** GitLab's own answer to
+`GET /user` decides which kind of token was pasted (`token_kind`): a group access token acts
+as a bot named `group_<id>_bot_…`, a project access token as `project_<id>_bot_…`, and a
+person's PAT as an account that is not a bot. Each is refused at consent and at a pasted
+rotation, the refusal names the kind that was offered, and nothing is written. The token
+never travels in the catalog body: it arrives on the credential call.
 """
 from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote, urlsplit
@@ -80,6 +85,25 @@ UNREACHABLE = "gitlab_unreachable"
 RATE_LIMITED = "gitlab_rate_limited"
 #: Rotation named a fingerprint that is not the stored token's.
 FINGERPRINT_MISMATCH = "gitlab_fingerprint_mismatch"
+#: The pasted token is not a service account's: a group or project access token, or a PAT.
+NOT_SERVICE_ACCOUNT = "gitlab_not_service_account"
+
+#: The kinds of token `token_kind` tells apart. Only `SERVICE_ACCOUNT` is accepted.
+SERVICE_ACCOUNT = "service_account"
+GROUP_ACCESS_TOKEN = "group_access_token"
+PROJECT_ACCESS_TOKEN = "project_access_token"
+PERSONAL_ACCESS_TOKEN = "personal_access_token"
+UNKNOWN_KIND = "unknown"
+#: GitLab names the bot behind a group or project access token `group_<id>_bot_<hash>` /
+#: `project_<id>_bot_<hash>`; that username cannot be chosen.
+_GROUP_BOT = re.compile(r"^group_\d+_bot(_|$)")
+_PROJECT_BOT = re.compile(r"^project_\d+_bot(_|$)")
+_KIND_WORDS = {
+    GROUP_ACCESS_TOKEN: "a group access token",
+    PROJECT_ACCESS_TOKEN: "a project access token",
+    PERSONAL_ACCESS_TOKEN: "a person's personal access token (PAT)",
+    UNKNOWN_KIND: "a token GitLab did not say is a bot account's",
+}
 
 
 class GitLabError(Exception):
@@ -217,15 +241,42 @@ class Account:
     expires_at: datetime | None
 
 
+def token_kind(user: dict) -> str:
+    """Which kind of token GitLab's `GET /user` answer is for. A group or project access token
+    acts as GitLab's generated bot (`group_<id>_bot_…`, `project_<id>_bot_…`); a person's PAT
+    acts as an account GitLab does not call a bot; any other bot account is a service account.
+    An answer without `bot` is `unknown`: it decides nothing."""
+    username = user.get("username") if isinstance(user.get("username"), str) else ""
+    if _GROUP_BOT.match(username):
+        return GROUP_ACCESS_TOKEN
+    if _PROJECT_BOT.match(username):
+        return PROJECT_ACCESS_TOKEN
+    bot = user.get("bot")
+    if bot is True:
+        return SERVICE_ACCOUNT
+    if bot is False:
+        return PERSONAL_ACCESS_TOKEN
+    return UNKNOWN_KIND
+
+
 def whoami(base_url: str, token: str, *,
            transport: httpx.BaseTransport | None = None) -> Account:
-    """The account the token acts as, and the expiry GitLab reports for the token."""
+    """The account the token acts as, and the expiry GitLab reports for the token. Refuses
+    (`NOT_SERVICE_ACCOUNT`) a token that is not a service account's, naming the kind offered,
+    before anything else is asked of GitLab."""
     resp = _call("GET", base_url, "/user", token, transport=transport)
     if resp.status_code != 200:
         raise _not_ok(resp, "the account lookup", token)
     user = _json(resp)
     if user.get("id") in (None, "") or not isinstance(user.get("username"), str):
         raise GitLabError("gitlab_error", "GitLab answered the account lookup without an account")
+    kind = token_kind(user)
+    if kind != SERVICE_ACCOUNT:
+        raise GitLabError(NOT_SERVICE_ACCOUNT,
+                          f"the token offered is {_KIND_WORDS[kind]} (it acts as "
+                          f"{user['username']!r}), not the GitLab service account's token. "
+                          "The GitLab connector is a service account on the top-level group: "
+                          "paste that account's token. Nothing was written.")
     expires_at = None
     resp = _call("GET", base_url, "/personal_access_tokens/self", token, transport=transport)
     if resp.status_code == 200:

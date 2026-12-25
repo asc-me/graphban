@@ -257,6 +257,14 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "have not seen; nothing changes on a refusal.",
          "enforced", _src("app/routers/settings.py", "rotate_gitlab_token"), "code",
          scope="org", risk="standard"),
+    Rule("installation.gitlab_service_account_only", "build",
+         "The GitLab connector takes only a service account's token",
+         "The GitLab connector is a service account on the top-level group. GitLab's answer "
+         "to `GET /user` says which kind of token was pasted: a group access token, a project "
+         "access token or a person's PAT is refused at consent and at a pasted rotation, the "
+         "refusal names the kind offered, and nothing is written.",
+         "enforced", _src("app/services/gitlab.py", "whoami"), "code",
+         scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",
