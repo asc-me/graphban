@@ -1,18 +1,23 @@
 import { test as base } from "@playwright/test";
 
 import { COMPILE } from "./compile-wait";
-import { LAYOUT_ORIGIN } from "./ports";
+import { BENCH_ORIGIN, LAYOUT_ORIGIN } from "./ports";
+
+/** Both e2e Vite servers: the layout harness and the canvas bench page (GRPH-3034). */
+const ORIGINS = [LAYOUT_ORIGIN, BENCH_ORIGIN];
 
 /**
- * GRPH-3033. `test` for the layout harness files. Its `page` differs in two ways.
+ * GRPH-3033. `test` for every `.play.ts` file. Its `page` differs in two ways.
  *
- * 1. Requests to the harness server go through Node (`route.fetch`), not Chrome's network
+ * 1. Requests to the e2e servers go through Node (`route.fetch`), not Chrome's network
  *    stack. Chrome on Linux aborts every request in flight with `net::ERR_NETWORK_CHANGED`
  *    when the host gains or loses a network interface, loopback requests included, and
  *    starting a container does that. The first page on each worker holds its module requests
  *    open for seconds while Vite optimizes dependencies, so one container started on the
  *    host blanked all of them for good; the next page loads in under a second and passed.
  *    Each request is still made once: a request that fails here fails in the page.
+ *    The bench page has no dependencies to optimize, so its window is short, and it is
+ *    loaded the same way. Its timings start after the load and make no requests.
  * 2. When a test fails, it prints what the browser reported. A blank page used to fail with
  *    only "element(s) not found".
  */
@@ -37,19 +42,21 @@ export const test = base.extend({
     page.on("requestfinished", (req) => pending.delete(req.url()));
     page.on("requestfailed", (req) => pending.delete(req.url()));
 
-    await page.route(`${LAYOUT_ORIGIN}/**`, async (route) => {
-      // The server holds a dependency request until its first optimize ends, so this waits as
-      // long as the landmark does. route.fetch's own default is 30s.
-      const response = await route.fetch({ timeout: COMPILE.timeout }).catch((err: Error) => {
-        if (!page.isClosed()) problems.push(`fetch failed: ${route.request().url()} ${err.message}`);
+    for (const origin of ORIGINS) {
+      await page.route(`${origin}/**`, async (route) => {
+        // The server holds a dependency request until its first optimize ends, so this waits
+        // as long as the landmark does. route.fetch's own default is 30s.
+        const response = await route.fetch({ timeout: COMPILE.timeout }).catch((err: Error) => {
+          if (!page.isClosed()) problems.push(`fetch failed: ${route.request().url()} ${err.message}`);
+        });
+        if (response) await route.fulfill({ response });
+        else await route.abort();
       });
-      if (response) await route.fulfill({ response });
-      else await route.abort();
-    });
 
-    // Vite's reload channel is answered here and stays silent. Chrome refuses the real socket
-    // from a page served this way, and no test wants a reload in the middle of it.
-    await page.routeWebSocket(`${LAYOUT_ORIGIN.replace("http", "ws")}/**`, () => {});
+      // Vite's reload channel is answered here and stays silent. Chrome refuses the real
+      // socket from a page served this way, and no test wants a reload in the middle of it.
+      await page.routeWebSocket(`${origin.replace("http", "ws")}/**`, () => {});
+    }
 
     await use(page);
 

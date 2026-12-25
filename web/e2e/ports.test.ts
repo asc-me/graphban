@@ -76,14 +76,14 @@ describe("portFrom", () => {
 /**
  * GRPH-3033: a layout page loaded over Chrome's own network goes blank for good when the
  * host gains a network interface mid-load. `harness-test.ts` is what keeps it off that path.
+ * GRPH-3034: the canvas bench page is loaded the same way, so no `.play.ts` file is exempt.
  */
-describe("layout harness files", () => {
-  const files = readdirSync(resolve(WEB, "e2e")).filter(
-    (f) => f.endsWith(".play.ts") && f !== "canvas-bench.play.ts",
-  );
+describe("playwright test files", () => {
+  const files = readdirSync(resolve(WEB, "e2e")).filter((f) => f.endsWith(".play.ts"));
 
   it("take `test` from harness-test, not from playwright", () => {
-    expect(files.length).toBeGreaterThan(0);
+    expect(files).toContain("canvas-bench.play.ts");
+    expect(files.length).toBeGreaterThan(1);
     for (const file of files) {
       const source = readFileSync(resolve(WEB, "e2e", file), "utf-8");
       expect(source, file).toContain('import { test } from "./harness-test";');
