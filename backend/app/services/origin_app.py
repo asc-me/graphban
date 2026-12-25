@@ -17,6 +17,14 @@ box ever outlives it.
 installation — they act as a person or a team — so storing one would make every drain act as
 that person. Only an Ed25519 private key is stored; anything else is refused before a write.
 
+**Before it calls Origin, the box checks that the upload parses as an Ed25519 private key**
+(GRPH-2868). An upload that does not parse is refused, the refusal says the key is malformed
+and why, and Origin is never asked: `origin_key_malformed` for a key file that does not parse
+(truncated or altered, passphrase-protected, a public key, an RSA or EC key), and
+`origin_installation_required` for an upload that is no key file at all, which is what a user
+API key or a team admin key is. Only a key that parsed reaches the test mint, so a failure
+after that point is Origin's own and carries Origin's error text.
+
 **The holder mints one test token before it saves the installation** (GRPH-2866). `install`
 signs the app JWT with the uploaded key and exchanges it at Origin *before any write*. Origin
 verifies that JWT against the public key it kept when it generated the pair, as GitHub does
@@ -37,6 +45,7 @@ is not being told their key was refused.
 from __future__ import annotations
 
 import hashlib
+import re
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -45,7 +54,9 @@ from urllib.parse import quote
 
 import httpx
 import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy.orm import Session
 
@@ -75,12 +86,23 @@ UNREACHABLE = "origin_unreachable"
 
 #: The refusal code (the contract's `origin_installation_required`).
 INSTALLATION_REQUIRED = "origin_installation_required"
-#: What the page says when the pasted secret is not the app's private key.
+#: The refusal code for a key file that does not parse as an Ed25519 private key.
+KEY_MALFORMED = "origin_key_malformed"
+#: What a person does about an upload that did not parse.
+_UPLOAD_THE_KEY = ("Upload the private key the Origin App gave you when you created it, "
+                   "including the BEGIN and END lines.")
+#: What the page says when the upload is not a key file at all: a user API key, a team admin
+#: key, an empty upload, or a key pasted without its BEGIN and END lines.
 NOT_THE_INSTALLATION = (
-    "that is not the Origin App's Ed25519 private key. A user API key or a team admin key "
-    "does not act as the installation — it acts as a person or a team — so it is not stored. "
-    "Install the Origin App in your namespace and paste the private key it gave you, "
-    "including the BEGIN and END lines.")
+    "The key is malformed: the upload does not parse as the Origin App's Ed25519 private key, "
+    "because it is not a private key file — it has no BEGIN and END lines. A user API key or "
+    "a team admin key does not act as the installation — it acts as a person or a team — so "
+    "it is not stored. Install the Origin App in your namespace. " + _UPLOAD_THE_KEY)
+#: The PEM armour a key file carries. An upload without it is not a key file.
+_ARMOUR = b"-----BEGIN"
+_ARMOUR_LABEL = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
+#: A key that parsed but is not Ed25519, named for the person who uploaded it.
+_OTHER_KEYS = ((rsa.RSAPrivateKey, "an RSA key"), (ec.EllipticCurvePrivateKey, "an EC key"))
 
 
 class OriginAppError(Exception):
@@ -114,24 +136,54 @@ def _unreachable(how: str, *, origin_error: str = "") -> OriginAppError:
 # ---- the key --------------------------------------------------------------------------------
 
 
-def load_private_key(secret: str) -> Ed25519PrivateKey:
-    """The pasted secret as an Ed25519 private key, or `OriginAppError(INSTALLATION_REQUIRED)`.
+def _malformed(why: str) -> OriginAppError:
+    """The refusal for a key file that does not parse. Says the key is malformed and why;
+    never quotes the upload or the parser's own message, either of which could carry key bytes."""
+    return OriginAppError(
+        KEY_MALFORMED,
+        f"The key is malformed: the upload does not parse as an Ed25519 private key — {why}. "
+        + _UPLOAD_THE_KEY)
 
-    PEM (PKCS#8) and OpenSSH encodings are read. An RSA or EC key, an encrypted key, a user API
-    key and a team admin key are all the same refusal: none of them signs as the app.
+
+def load_private_key(secret: str) -> Ed25519PrivateKey:
+    """The upload as an Ed25519 private key, or an `OriginAppError` that says it is malformed.
+
+    This is the whole check the box makes before it calls Origin: it makes no request, and
+    every caller that goes on to Origin calls it first. PEM (PKCS#8) and OpenSSH encodings are
+    read, with or without text before the BEGIN line.
+
+    An upload with no BEGIN line is not a key file — a user API key and a team admin key are
+    that — and is `INSTALLATION_REQUIRED`. A key file that does not parse as an Ed25519
+    private key is `KEY_MALFORMED`, naming which of these it was: a public key or a
+    certificate, a passphrase-protected key, an RSA, EC or other key, or a file that is
+    truncated or altered.
     """
-    data = (secret or "").strip().encode()
-    key = None
-    if data.startswith(b"-----BEGIN"):
-        for load in (serialization.load_pem_private_key, serialization.load_ssh_private_key):
-            try:
-                key = load(data + b"\n", password=None)
-                break
-            except (ValueError, TypeError, UnicodeError):
-                continue
-    if not isinstance(key, Ed25519PrivateKey):
+    data = (secret or "").strip().lstrip("\ufeff").encode()
+    if _ARMOUR not in data:
         raise OriginAppError(INSTALLATION_REQUIRED, NOT_THE_INSTALLATION)
-    return key
+    key, encrypted = None, False
+    for load in (serialization.load_pem_private_key, serialization.load_ssh_private_key):
+        try:
+            key = load(data + b"\n", password=None)
+            break
+        except TypeError:  # what both loaders raise for a key that needs a passphrase
+            encrypted = True
+        except (ValueError, UnicodeError, UnsupportedAlgorithm):
+            continue
+    if isinstance(key, Ed25519PrivateKey):
+        return key
+    if key is not None:
+        kind = next((name for cls, name in _OTHER_KEYS if isinstance(key, cls)),
+                    "a private key of another kind")
+        raise _malformed(f"it is {kind}, and an Origin App signs with an Ed25519 key")
+    if encrypted:
+        raise _malformed("it is protected by a passphrase, which the box does not have")
+    label = _ARMOUR_LABEL.search(data)
+    label = label.group(1).decode() if label else ""
+    if "PRIVATE KEY" not in label and ("PUBLIC KEY" in label or "CERTIFICATE" in label):
+        what = "a certificate" if "CERTIFICATE" in label else "a public key"
+        raise _malformed(f"it is {what}, not the private key")
+    raise _malformed("the key file is truncated or was altered, so it cannot be read")
 
 
 def fingerprint(key: Ed25519PrivateKey) -> str:
@@ -170,9 +222,9 @@ def store_key(db: Session, *, installation_id: str, app_id: str, origin_installa
     """Store the Origin App's private key for a box-held Origin installation. Flushes; the
     caller commits.
 
-    Refuses, writing nothing: a secret that is not an Ed25519 private key (a user API key or a
-    team admin key included), an installation that is not `origin`, one whose holder is not
-    this box, and a missing app id or Origin installation id.
+    Refuses, writing nothing: a secret that does not parse as an Ed25519 private key (a
+    malformed key file, and a user API key or a team admin key), an installation that is not
+    `origin`, one whose holder is not this box, and a missing app id or Origin installation id.
     """
     key = load_private_key(secret)
     app_id, origin_installation_id = _ids(app_id, origin_installation_id)
@@ -434,9 +486,12 @@ def install(db: Session, *, app_id: str, origin_installation_id: str, secret: st
     `OriginTestMintFailed` is raised with the mint's code and Origin's own error text, and
     nothing was written — no installation, no key, no fingerprint. The test token is dropped.
 
-    Everything the box can refuse on its own is refused before Origin is asked: a secret that
-    is not an Ed25519 private key, a missing app id or installation id, an unknown, non-origin
-    or org-held target, and grants a local save would refuse. Flushes; the caller commits.
+    Everything the box can refuse on its own is refused before Origin is asked. The upload is
+    parsed first: one that does not parse as an Ed25519 private key is refused as malformed
+    (`KEY_MALFORMED`, or `INSTALLATION_REQUIRED` for an upload that is no key file) and no
+    call to Origin is made, so a failure after that point is Origin's answer about a key that
+    parsed. Then a missing app id or installation id, an unknown, non-origin or org-held
+    target, and grants a local save would refuse. Flushes; the caller commits.
     """
     key = load_private_key(secret)
     app_id, origin_installation_id = _ids(app_id, origin_installation_id)
