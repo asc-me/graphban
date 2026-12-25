@@ -70,20 +70,26 @@ def _drain_text(prd_key: str, outcome: str, open_items: list[dict],
 
 
 def post_drain_notice(db: Session, project_id: str, prd: Prd, outcome: str,
-                      open_items: list[dict] | None = None, *, drain: str = "") -> dict:
+                      open_items: list[dict] | None = None, *, drain: str = "",
+                      held: list[dict] | None = None) -> dict:
     """Turn a drain notice into the PRD's live alert (GRPH-1913, P99 D6/D7). Commits.
 
     `drain` (GRPH-2399) names the multi-scope drain the PRD is a scope of: its `drained`
     notice says the PRD left that drain and the drain runs on, and a stall says which drain.
+
+    `held` (GRPH-2935) replaces the drain's held set, whatever the outcome; None is a notice
+    with no held field, kept as "not reported" (`services/hold_reasons.py`).
 
     One live alert per (PRD, recipient). `working` clears it. The same outcome with the same
     text changes nothing; the same outcome with new text updates the row in place; a changed
     outcome replaces the row. Returns `{"alerts": [ids], "push": [ids to push]}` — the caller
     pushes AFTER this commit, best-effort.
     """
+    from app.services import hold_reasons as hold_svc
     from app.services.question_recipients import question_recipients
 
     now = utcnow()
+    hold_svc.record(db, prd.project_id, prd_id=prd.id, drain=drain, held=held)
     live = list(db.scalars(select(Alert).where(
         Alert.prd_id == prd.id, Alert.kind.in_(tuple(DRAIN_KINDS.values())),
         Alert.cleared_at.is_(None)).order_by(Alert.created_at, Alert.id)))

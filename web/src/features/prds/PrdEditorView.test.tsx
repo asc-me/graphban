@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
 import type { PrdCoverage, PrdCoverageSection } from "@/lib/types";
@@ -66,6 +66,10 @@ function coverage(): PrdCoverage {
   };
 }
 
+// GRPH-2996: a client built per render and never torn down left a notify batch on a
+// setTimeout that ran after jsdom was gone ("window is not defined"), turning a passing run red.
+const clients: QueryClient[] = [];
+
 async function show(status: string) {
   mocks.prd.mockResolvedValue({
     id: "GRPH-P103", title: "Closed one", status, version: "v1.0",
@@ -80,6 +84,7 @@ async function show(status: string) {
   ]);
   mocks.prdCoverage.mockResolvedValue(coverage());
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(qc);
   render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={["/prds/GRPH-P103"]}>
@@ -97,6 +102,16 @@ async function show(status: string) {
 async function openTab(name: string) {
   await userEvent.setup().click(within(screen.getByTestId("prd-editor-tabs")).getByRole("button", { name }));
 }
+
+afterEach(async () => {
+  cleanup();
+  for (const qc of clients.splice(0)) {
+    await qc.cancelQueries();
+    qc.clear();
+  }
+  // Let any notify batch already scheduled run while the window still exists.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+});
 
 beforeEach(() => {
   Object.values(mocks).forEach((m) => m.mockReset());
