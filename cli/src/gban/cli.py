@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, flow as flow_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, prd as prd_mod, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
@@ -544,14 +545,31 @@ def _finish_login(args, url: str, email: str, pair: dict) -> int:
         print(f"{PROG}: the server returned no refresh token", file=sys.stderr)
         return EXIT_REFUSED
     path = config.save_session(refresh, user=email)
-    asked = config.resolve(args.project, config.PROJECT_ENV, "project")
-    chosen, projects, why = _default_project(url, asked)
-    config.save_settings(url=url, project=chosen)
+    # EXPLICIT ONLY (GRPH-3038). `config.resolve` folded in the default an earlier login
+    # stored, and login then reported it as though this directory had matched it.
+    asked = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+    stored = _stored_project()
+    pick = _default_project(url, asked, stored)
+    chosen, projects, why, source = pick.project, pick.projects, pick.why, pick.source
+    # Only a project named outright, or the one discovery found where none is stored, becomes
+    # the default. A directory match or an unmatched checkout leaves the stored one as it was.
+    # (`save_settings(project="")` would DELETE the stored one, so it is passed only when set.)
+    keep = chosen if source == "named" or (chosen and not stored) else ""
+    config.save_settings(url=url, **({"project": keep} if keep else {}))
     human = [f"{PROG}: signed in to {url} as {email}",
              f"     session stored at {path} (mode 600)"]
-    if chosen:
-        human.append(f"     project {chosen}" + (" (the only one you can read)"
-                                                 if not asked and len(projects) == 1 else ""))
+    if pick.directory == "unmatched":
+        human.append("     this directory matches no project"
+                     + (f" — the stored default {stored!r} is not used here and stays the "
+                        f"default" if stored else ""))
+        human.append(f"     next: `{PROG} adopt` here creates a project for this checkout")
+    elif pick.directory == "ambiguous":
+        human.append(f"     this directory: {why}")
+        human.append(f"     pick one: `{PROG} setup --project <id>`")
+    elif chosen:
+        human.append(f"     project {chosen} ({LOGIN_SOURCES[source]})")
+        if source == "directory" and stored and stored != chosen:
+            human.append(f"     the stored default {stored!r} is not used in this directory")
         human.append(f"     next: `{PROG} setup` enables delegation on it")
     elif len(projects) > 1:
         human.append(f"     {len(projects)} projects — none set as default:")
@@ -563,30 +581,70 @@ def _finish_login(args, url: str, email: str, pair: dict) -> int:
         human.append(f"     WARNING: could not list your projects ({why}).")
         human.append(f"     Name one when you need it: `{PROG} setup --project <id>`")
     else:
-        human.append("     you can read no projects yet — create one in the web app first")
+        human.append(f"     you can read no projects yet — `{PROG} adopt` in a checkout "
+                     f"creates one, or create one in the web app")
     _out({"server": url, "session": str(path), "user": email, "project": chosen,
+          "project_source": source, "directory": pick.directory,
           "projects": [p.get("id") for p in projects]}, "\n".join(human), args.as_json)
     return 0
 
 
-def _default_project(url: str, asked: str) -> tuple[str, list[dict], str]:
-    """What `login` should store as the default, the projects it saw, and why it saw none.
+#: Where `login`'s project came from, in words (GRPH-3038) — `--json` carries the key.
+LOGIN_SOURCES = {
+    "named": "named by --project or $GRAPHBAN_PROJECT",
+    "directory": "from this directory",
+    "stored": "the stored default; this is not a git checkout",
+    "only": "the only one you can read",
+}
 
-    ONE project is chosen for you; several are listed and none is chosen. Picking the first of
-    several would be a coin toss whose result is invisible until a key lands in the wrong
-    project, and the list is short enough to read.
 
-    An explicit `--project` is never overridden — the person naming one has said the thing
-    this function exists to guess.
+@dataclass
+class _LoginPick:
+    """What `login` found: the project (or ""), where it came from (a `LOGIN_SOURCES` key or
+    ""), the projects it saw, why it saw none, and what the directory said — "matched",
+    "unmatched", "ambiguous", or "" when it was not asked (named, or not a git checkout)."""
+    project: str = ""
+    source: str = ""
+    projects: list = field(default_factory=list)
+    why: str = ""
+    directory: str = ""
+
+
+def _default_project(url: str, asked: str, stored: str = "") -> _LoginPick:
+    """Which project `login` reports, and where it came from.
+
+    An explicit `--project` / `$GRAPHBAN_PROJECT` is never overridden — the person naming one
+    has said the thing this function exists to guess.
+
+    In a git checkout the DIRECTORY decides, as it does for `setup` and `whoami` (GRPH-3038):
+    the checkout's remote, then its name. One that matches nothing reports no project — the
+    stored default is some other repository's, and naming it read as "this repo is that
+    project". Outside a checkout the stored default stands; failing that, the only readable
+    project. Several are listed and none is chosen: picking the first would be a coin toss
+    whose result is invisible until a key lands in the wrong project.
     """
     if asked:
-        return asked, [], ""
+        return _LoginPick(asked, "named")
+    here = Path.cwd()
+    checkout = setup_mod.in_checkout(here)
+    if stored and not checkout:
+        return _LoginPick(stored, "stored")
     try:
         rows = authenticated(url, act="login").call("GET", "/api/projects")
     except (Unreachable, Refused, NoSession) as exc:
-        return "", [], str(exc)
+        return _LoginPick(why=str(exc))
     projects = [p for p in (rows if isinstance(rows, list) else []) if isinstance(p, dict)]
-    return (projects[0].get("id", "") if len(projects) == 1 else ""), projects, ""
+    if checkout and projects:
+        try:
+            found, _how = setup_mod.match_directory(projects, here, stored)
+        except setup_mod.NoProject:
+            return _LoginPick(projects=projects, directory="unmatched")
+        except setup_mod.Unresolved as exc:
+            return _LoginPick(projects=projects, why=str(exc), directory="ambiguous")
+        return _LoginPick(found, "directory", projects, directory="matched")
+    if len(projects) == 1:
+        return _LoginPick(str(projects[0].get("id") or ""), "only", projects)
+    return _LoginPick(projects=projects)
 
 
 def cmd_logout(args) -> int:
