@@ -296,6 +296,7 @@ _WRITES = {
     "report_utilization", "request_rebaseline", "resolve_finding", "retire_wave",
     "review_recommendation", "set_entitlement", "sign_off", "submit_verdict",
     "unlink_code", "unlink_items", "update_item", "update_prd",
+    "request_review",
     "request_prd_link", "decide_prd_link", "post_comment", "file_suggested_item",
     # GRPH-2394: unknown `settings` keys are refused in the service, by name.
     "add_to_drain", "remove_from_drain",
