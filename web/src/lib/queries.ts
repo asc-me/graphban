@@ -3,7 +3,7 @@ import * as React from "react";
 
 import { api, type OriginAppInstallBody, type OwnerCloseBody } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
-import type { CountsInclude, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
+import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
 
 export const keys = {
@@ -27,6 +27,8 @@ export const keys = {
     ["harness-guidance", projectId, windowDays ?? null] as const,
   harnessCapacity: (projectId: string) => ["harness-capacity", projectId] as const,
   harnessImpact: (projectId: string, days: number) => ["harness-impact", projectId, days] as const,
+  flowPage: (projectId: string, query: FlowPageQuery) => ["flow-page", projectId, query] as const,
+  flowItem: (projectId: string, itemKey: string) => ["flow-item", projectId, itemKey] as const,
   harnessSavings: (projectId: string, windowDays?: number) =>
     ["harness-savings", projectId, windowDays ?? null] as const,
   harnessLadder: (projectId: string) => ["harness-ladder", projectId] as const,
@@ -2142,6 +2144,24 @@ export function useHarnessImpact(projectId: string | undefined, days: number) {
     queryKey: keys.harnessImpact(projectId ?? "", days),
     queryFn: () => api.harnessImpact(projectId!, { days }),
     enabled: !!projectId,
+  });
+}
+
+/** GRPH-2984: the Flow page; the period, filters and comparison are part of the key. */
+export function useFlowPage(projectId: string | undefined, query: FlowPageQuery) {
+  return useQuery({
+    queryKey: keys.flowPage(projectId ?? "", query),
+    queryFn: () => api.flowPage(projectId!, query),
+    enabled: !!projectId,
+  });
+}
+
+/** GRPH-2984: one item's timeline; fetched only once the row is opened. */
+export function useFlowItem(projectId: string | undefined, itemKey: string | null) {
+  return useQuery({
+    queryKey: keys.flowItem(projectId ?? "", itemKey ?? ""),
+    queryFn: () => api.flowItem(projectId!, itemKey!),
+    enabled: !!projectId && !!itemKey,
   });
 }
 
