@@ -200,6 +200,7 @@ def reset_state() -> None:
         _next_poll.clear()
         _origin_backoff.clear()
         _app_tokens.clear()
+        _rate_recorded.clear()
     from app.db import SessionLocal
 
     db = SessionLocal()
@@ -266,6 +267,8 @@ def _poll(db: Session, clock: float) -> None:
             holders[k] = _github_token(db, k[0], owner, repo)
             if holders[k].backoff:
                 _set_backoff(clock + holders[k].backoff)
+                _record_rate_limit(db, f"app:{k[1]}/{k[2]}", holders[k].rate,
+                                   holders[k].backoff)
         return holders[k]
 
     problems: list[str] = []
@@ -316,6 +319,7 @@ def _poll(db: Session, clock: float) -> None:
             _forget_holder_token(db, holder)
         if fault.backoff:
             _set_backoff(clock + fault.backoff)
+            _record_rate_limit(db, holder.key or _LEGACY, fault.rate, fault.backoff)
         _blame_pulls(db, rows, problem)
         problems.append(problem)
         if fault.backoff or (fault.stop and holder.key == _LEGACY):
@@ -359,6 +363,7 @@ def _poll(db: Session, clock: float) -> None:
         _mark_polled(key, clock)
         if fetched.backoff:
             _set_backoff(clock + fetched.backoff)
+            _record_rate_limit(db, holder.key or _LEGACY, fetched.rate, fetched.backoff)
         if fetched.problem:
             # A 401 is the token, so every head still waiting on that token gets the
             # same sentence. Heads already attested in this pass are left alone.
@@ -427,7 +432,8 @@ class _Holder:
 
     def __init__(self, *, token: str = "", problem: str = "", key: str = "",
                  backoff: float = 0.0, installation_id: str = "", repo_url: str = "",
-                 app_cache: str = ""):
+                 app_cache: str = "", rate: dict | None = None):
+        self.rate = rate
         self.token = token
         self.problem = problem
         #: Heads sharing a key share a token, so a 401 on one is the answer for all of them.
@@ -551,7 +557,7 @@ def _mint_here(row, owner: str, repo: str) -> _Holder:
     headers = _header_map(resp)
     if _rate_limited(status, headers, resp):
         return _Holder(problem=f"{PREFIX}: {who} could not mint a token: rate limited",
-                       backoff=_backoff_seconds(headers) or 60.0)
+                       backoff=_backoff_seconds(headers) or 60.0, rate=_rate_info(headers))
     if status not in (200, 201):
         return _Holder(problem=f"{PREFIX}: GitHub refused {who}'s token mint ({status})")
     try:
@@ -610,8 +616,10 @@ class _Fetched:
     def __init__(self, *, runs: list | None = None, problem: str = "",
                  backoff: float = 0.0, stop: bool = False, forbidden: bool = False,
                  noun: str = "check-runs", one: str = "check", run_ref: str = "",
-                 status: int = 0):
+                 status: int = 0, rate: dict | None = None):
         self.runs = runs
+        #: Set on a rate-limit answer: `{"limit", "reset"}` read off its headers.
+        self.rate = rate
         self.problem = problem
         self.backoff = backoff
         self.stop = stop
@@ -689,7 +697,7 @@ def _fetch_check_runs(owner: str, repo: str, sha: str, token: str) -> _Fetched:
             if _rate_limited(status, headers, resp):
                 return _Fetched(
                     problem="the box could not read GitHub checks: rate limited",
-                    backoff=_backoff_seconds(headers) or 60.0)
+                    backoff=_backoff_seconds(headers) or 60.0, rate=_rate_info(headers))
             return _Fetched(
                 problem=f"the box could not read GitHub checks: GitHub answered {status}",
                 forbidden=status == 403)
@@ -756,7 +764,8 @@ def _send(url: str, token: str):
         if _rate_limited(status, headers, resp):
             return None, _Fetched(
                 problem="the box could not read GitHub checks: rate limited",
-                backoff=_backoff_seconds(headers) or 60.0, status=status)
+                backoff=_backoff_seconds(headers) or 60.0, status=status,
+                rate=_rate_info(headers))
     return None, _Fetched(
         problem=f"the box could not read GitHub checks: GitHub answered {status}",
         forbidden=status == 403, status=status)
@@ -1144,6 +1153,45 @@ def _header_map(resp) -> dict:
     except (TypeError, ValueError):
         pairs = []
     return {str(key).lower(): str(value) for key, value in pairs}
+
+
+def _rate_info(headers: dict) -> dict:
+    """The `X-RateLimit-Limit` and the reset epoch (`Retry-After` first) a rate-limit answer
+    carried. A missing figure is None, never a guess."""
+    limit = reset = None
+    try:
+        limit = int(headers.get("x-ratelimit-limit") or "") or None
+    except (TypeError, ValueError):
+        pass
+    wait = _backoff_seconds(headers)
+    if wait > 0:
+        reset = time.time() + wait
+    return {"limit": limit, "reset": reset}
+
+
+#: Identity -> the reset already recorded, so one rate limit is one event.
+_rate_recorded: dict[str, float] = {}
+
+
+def _record_rate_limit(db: Session, identity: str, rate: dict | None, backoff: float) -> None:
+    """One `github_rate_limited` event per rate limit: the limit, the identity (the holder's
+    key, never a token) and the reset. The backoff set beside it stops every GitHub call
+    until the reset; a build that needs no GitHub call never reaches here."""
+    if rate is None:
+        return
+    reset = rate.get("reset") or (time.time() + (backoff or 60.0))
+    with _lock:
+        if _rate_recorded.get(identity, 0.0) >= reset - 1.0:
+            return
+        _rate_recorded[identity] = reset
+    from datetime import datetime, timezone
+    from app.services import events as events_svc
+    events_svc.record(
+        db, actor_type="system", actor_label="ci_pull", surface="system",
+        action="github_rate_limited", target_type="github", target_id=identity,
+        meta={"limit": rate.get("limit"), "identity": identity,
+              "reset_at": datetime.fromtimestamp(reset, timezone.utc).isoformat(
+                  timespec="seconds").replace("+00:00", "Z")})
 
 
 def _backoff_seconds(headers: dict) -> float:
