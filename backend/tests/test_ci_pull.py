@@ -2354,3 +2354,152 @@ def test_a_second_pr_recorded_only_as_evidence_is_the_one_asked_about(db, monkey
     assert [u.rsplit("/", 1)[-1] for u in seen] == ["501", "502"]
     db.expire_all()
     assert fs.rows_for(db, item.id)[-1].ended_at is None
+
+
+def _numbers(urls):
+    return [u.rsplit("/", 1)[-1] for u in urls]
+
+
+def test_rows_that_never_resolve_do_not_keep_the_rows_behind_them_from_being_asked(
+        db, monkeypatch):
+    """More unresolved rows than one MERGE_POLL_SECONDS window of passes can read: at one
+    read a pass, 60 s apart, a window reads 10 items. With 12 older PRs GitHub answers 404
+    for, the oldest are due again at pass 11. A pass that takes the oldest due row first
+    gives them every read from then on and never asks the 13th."""
+    from app.services import flow_stages as fs
+
+    monkeypatch.setattr(ci_pull, "MERGE_READS_PER_PASS", 1)
+    assert ci_pull.MERGE_POLL_SECONDS // 60 < 12
+    lost = [_waiting(db, number=7000 + n) for n in range(12)]
+    merged = _waiting(db, number=7100)
+    merged_at = (utcnow() - timedelta(hours=20)).replace(microsecond=0)
+    answers = {str(7000 + n): _Resp(404) for n in range(12)}
+    answers["7100"] = _Resp(200, _merged_body(merged_at))
+    seen = []
+    _github(monkeypatch, _pulls(answers, seen))
+
+    for n in range(13):
+        ci_pull.run_once(db, now=1000.0 + 60.0 * n)
+    # One read a pass, and every PR was asked once before any was asked twice.
+    assert _numbers(seen) == [str(7000 + n) for n in range(12)] + ["7100"]
+    db.expire_all()
+    assert [fs._aware(r.ended_at) for r in fs.rows_for(db, merged.id)] == [merged_at]
+
+    # The rows that stay unreadable are asked again in turn, longest ago first.
+    del seen[:]
+    for n in range(13, 37):
+        ci_pull.run_once(db, now=1000.0 + 60.0 * n)
+    assert len(seen) == 24
+    assert _numbers(seen[:12]) == [str(7000 + n) for n in range(12)]
+    assert _numbers(seen[12:]) == [str(7000 + n) for n in range(12)]
+    page = _flow(db)
+    assert page["merge_wait_left_out"]["count"] == len(lost)
+    # Only the merged PR's wait is counted: two days ago to 20 hours ago.
+    assert _w2m_hours(page) == pytest.approx(28.0, abs=0.01)
+
+
+def test_an_item_with_no_token_is_noted_without_spending_one_of_the_pass_s_reads(
+        db, monkeypatch):
+    """No token costs no request, so it is not charged against MERGE_READS_PER_PASS: every
+    such item is left out after one pass, however many there are."""
+    monkeypatch.setattr(ci_pull, "MERGE_READS_PER_PASS", 2)
+    for n in range(7):
+        _waiting(db, number=7200 + n)
+    monkeypatch.setattr(settings, "github_token", "", raising=False)
+    calls = _github(monkeypatch, _pulls({}))
+    ci_pull.run_once(db, now=1000.0)
+
+    assert calls == []
+    page = _flow(db)
+    assert page["merge_wait_left_out"]["count"] == 7
+    assert _w2m_hours(page) == 0
+
+
+def test_the_items_one_pass_looks_at_are_bounded_and_the_rest_follow(db, monkeypatch):
+    monkeypatch.setattr(ci_pull, "MERGE_LOOKS_PER_PASS", 3)
+    for n in range(7):
+        _waiting(db, number=7300 + n)
+    monkeypatch.setattr(settings, "github_token", "", raising=False)
+    _github(monkeypatch, _pulls({}))
+
+    counts = []
+    for n in range(3):
+        ci_pull.run_once(db, now=1000.0 + 60.0 * n)
+        counts.append(_flow(db)["merge_wait_left_out"]["count"])
+    assert counts == [3, 6, 7]
+
+
+def test_a_pr_that_is_not_on_github_does_not_take_a_read_from_one_that_is(db, monkeypatch):
+    from app.services import flow_stages as fs
+
+    monkeypatch.setattr(ci_pull, "MERGE_READS_PER_PASS", 1)
+    elsewhere = []
+    for n in range(3):
+        item = _waiting(db, number=7400 + n)
+        item.github_url = f"https://gitlab.com/asc-me/graphban/-/merge_requests/{7400 + n}"
+        db.commit()
+        elsewhere.append(item)
+    merged = _waiting(db, number=7500)
+    merged_at = (utcnow() - timedelta(hours=20)).replace(microsecond=0)
+    seen = []
+    _github(monkeypatch, _pulls({"7500": _Resp(200, _merged_body(merged_at))}, seen))
+    ci_pull.run_once(db, now=1000.0)
+
+    assert _numbers(seen) == ["7500"]
+    db.expire_all()
+    assert [fs._aware(r.ended_at) for r in fs.rows_for(db, merged.id)] == [merged_at]
+    left = _flow(db)["merge_wait_left_out"]
+    assert left["count"] == 3
+    assert left["reasons"][0]["reason"] == ci_pull.NOT_ON_GITHUB
+
+
+def test_after_a_restart_an_item_never_noted_is_asked_before_the_noted_ones(db, monkeypatch):
+    """`_next_poll` dies with the process; the `merge/{item}` notes do not. A new leader
+    asks the item with no note first, then the noted ones, the oldest note first, and not
+    the oldest row first."""
+    from app.services import flow_stages as fs
+
+    monkeypatch.setattr(ci_pull, "MERGE_READS_PER_PASS", 1)
+    _waiting(db, number=7600)
+    _waiting(db, number=7601)
+    answers = {"7600": _Resp(404), "7601": _Resp(404)}
+    seen = []
+    _github(monkeypatch, _pulls(answers, seen))
+    ci_pull.run_once(db, now=1000.0)
+    ci_pull.run_once(db, now=1060.0)
+    # 7600 is due again before 7601 is, so its note becomes the newer of the two.
+    ci_pull.run_once(db, now=1000.0 + ci_pull.MERGE_POLL_SECONDS)
+    assert _numbers(seen) == ["7600", "7601", "7600"]
+
+    merged = _waiting(db, number=7602)
+    merged_at = (utcnow() - timedelta(hours=20)).replace(microsecond=0)
+    answers["7602"] = _Resp(200, _merged_body(merged_at))
+    with ci_pull._lock:
+        ci_pull._next_poll.clear()      # a new leader: no memory of what was asked
+    del seen[:]
+    for n in range(3):
+        ci_pull.run_once(db, now=5.0 + 60.0 * n)
+    assert _numbers(seen) == ["7602", "7601", "7600"]
+    db.expire_all()
+    assert [fs._aware(r.ended_at) for r in fs.rows_for(db, merged.id)] == [merged_at]
+
+
+def test_a_rate_limit_leaves_the_item_first_in_the_queue(db, monkeypatch):
+    """A spent budget asks nothing more and notes nothing; the item it stopped on was not
+    answered, so it is asked first once the budget is back, not MERGE_POLL_SECONDS later."""
+    monkeypatch.setattr(ci_pull, "MERGE_READS_PER_PASS", 1)
+    _waiting(db, number=7700)
+    _waiting(db, number=7701)
+    answers = {"7700": _Resp(429, headers={"Retry-After": "120"}),
+               "7701": _Resp(200, {"state": "open", "merged_at": None})}
+    seen = []
+    _github(monkeypatch, _pulls(answers, seen))
+    ci_pull.run_once(db, now=1000.0)
+    ci_pull.run_once(db, now=1060.0)        # inside the backoff: nothing is asked
+    assert _numbers(seen) == ["7700"]
+    assert _flow(db)["merge_wait_left_out"] is None
+
+    answers["7700"] = _Resp(200, {"state": "open", "merged_at": None})
+    ci_pull.run_once(db, now=1121.0)
+    ci_pull.run_once(db, now=1181.0)
+    assert _numbers(seen) == ["7700", "7700", "7701"]

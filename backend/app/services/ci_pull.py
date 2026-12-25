@@ -41,8 +41,10 @@ later attempt is polled on the same gap until one of them passes.
 
 A pull request merged outside the drain (GRPH-3035) is learned here too: `_poll_merges`
 asks `GET /pulls/{n}` for done items whose `waiting_to_merge` row is still open, at most
-`MERGE_READS_PER_PASS` of them a pass, oldest first, under the same token and the same
-rate-limit backoff. A merged or closed PR becomes a `forge:` note on the item, which ends
+`MERGE_READS_PER_PASS` requests a pass, under the same token and the same rate-limit
+backoff. The item never asked goes first, then the one asked longest ago (`_merge_queue`),
+so rows that never resolve do not keep the reads from the rows behind them; an item that
+costs no request (no token, not a GitHub PR) is noted without spending one. A merged or closed PR becomes a `forge:` note on the item, which ends
 the stage at GitHub's time (`flow_stages.forge_outcome`); it is not a drain merge receipt.
 A PR GitHub would not show is stored as a `merge/{item}` note naming why, and the Flow page
 leaves that item's waiting time out and counts it.
@@ -577,6 +579,10 @@ def _poll_timings(db: Session, clock: float, holder_for, stopped: set) -> None:
 #: The most done items one pass asks GitHub about. A box carrying a backlog of open rows
 #: (the backfill writes one per old item) closes them over several passes, not in one burst.
 MERGE_READS_PER_PASS = 25
+#: The most done items one pass looks at. An item that costs no request (no token, a pull
+#: request that is not on GitHub) is noted without spending a read, so this is what bounds
+#: the pass's own writes.
+MERGE_LOOKS_PER_PASS = 500
 #: Seconds before the same item is asked again: an open PR, or one GitHub would not show.
 MERGE_POLL_SECONDS = 600
 MERGE_PREFIX = "the box could not read the pull request on GitHub"
@@ -590,6 +596,37 @@ def _merge_candidates(db: Session) -> list[str]:
         .where(FlowStage.stage == fs.WAITING_TO_MERGE, FlowStage.ended_at.is_(None),
                Item.status == "done")
         .order_by(FlowStage.started_at, FlowStage.id))))
+
+
+def _merge_queue(waiting: list[str], noted: dict[str, datetime], clock: float) -> list[str]:
+    """The due items of `waiting` in the order a pass takes them: never asked first, then
+    the one asked longest ago, the older row first among equals.
+
+    Row age alone starves: a re-ask comes due after `MERGE_POLL_SECONDS`, so once more rows
+    stay unresolved than the passes of one such window can read, the oldest are due again and
+    take every read, and a row behind them is never asked. `_next_poll` is this process's
+    memory. After a restart an item nobody asked here but which carries a `merge/{item}`
+    note (`noted`: key -> when it was written) was asked by an earlier process: it goes
+    behind the items with no note, the oldest note first. An item whose PR was still open
+    leaves no note, so across a restart it reads as never asked.
+    """
+    with _lock:
+        polls = {i: _next_poll.get(fs.merge_note_key(i)) for i in waiting}
+    ranked = []
+    for row, item_id in enumerate(waiting):
+        due_at = polls[item_id]
+        if due_at is not None:
+            if clock < due_at:
+                continue
+            ranked.append(((2, due_at), row, item_id))
+            continue
+        note_at = noted.get(fs.merge_note_key(item_id))
+        if note_at is None:
+            ranked.append(((0, 0.0), row, item_id))
+        else:
+            ranked.append(((1, fs._aware(note_at).timestamp()), row, item_id))
+    ranked.sort(key=lambda entry: entry[:2])
+    return [item_id for _, _, item_id in ranked]
 
 
 def _merge_reason(problem: str) -> str:
@@ -630,45 +667,65 @@ def _poll_merges(db: Session, clock: float) -> None:
     waiting = _merge_candidates(db)
     # A note for an item that is no longer waiting is stale: its row closed some other way.
     keep = {fs.merge_note_key(i) for i in waiting}
-    stale = [k for k in db.scalars(select(CiPullNote.key).where(
-        CiPullNote.key.like(f"{fs.MERGE_NOTE_PREFIX}%"))) if k not in keep]
+    noted: dict[str, datetime] = {}
+    stale: list[str] = []
+    for note_key, at in db.execute(select(CiPullNote.key, CiPullNote.updated_at).where(
+            CiPullNote.key.like(f"{fs.MERGE_NOTE_PREFIX}%"))):
+        if note_key in keep:
+            noted[note_key] = at
+        else:
+            stale.append(note_key)
     if stale:
         db.execute(delete(CiPullNote).where(CiPullNote.key.in_(stale)))
         db.commit()
-    batch = [i for i in waiting if _due(fs.merge_note_key(i), clock)][:MERGE_READS_PER_PASS]
-    if not batch:
-        return
-    items = [it for it in (db.get(Item, i) for i in batch) if it is not None]
-    origin = _origin_projects(db, {it.project_id for it in items})
+    queue = _merge_queue(waiting, noted, clock)[:MERGE_LOOKS_PER_PASS]
+    origin: dict[str, bool] = {}
     holders: dict[tuple[str, str, str], _Holder] = {}
     gap = max(_poll_gap(), float(MERGE_POLL_SECONDS))
-    for item in items:
-        key = fs.merge_note_key(item.id)
+    reads = 0
+
+    def asked(note_key: str) -> None:
         with _lock:
-            _next_poll[key] = clock + gap
+            _next_poll[note_key] = clock + gap
+
+    for item_id in queue:
+        item = db.get(Item, item_id)
+        if item is None:
+            continue
+        key = fs.merge_note_key(item.id)
+        project_id = str(item.project_id or "")
+        if project_id not in origin:
+            origin[project_id] = bool(_origin_projects(db, {item.project_id}))
         # The PR the item records NOW (`flow_stages.waited_pr_url`), the one the stage record
         # reads the answer back for: a reopened item's newest PR, not the first it ever had.
         url = fs.waited_pr_url(item)
         match = _GH_PR.search(url or "")
-        if match is None or item.project_id in origin:
+        if match is None or origin[project_id]:
+            asked(key)
             _upsert(db, key, NOT_ON_GITHUB)
             db.commit()
             continue
         owner, repo, number = match.group(1), match.group(2), match.group(3)
-        hk = (str(item.project_id or ""), owner.lower(), repo.lower())
+        hk = (project_id, owner.lower(), repo.lower())
         if hk not in holders:
             holders[hk] = _github_token(db, hk[0], owner, repo)
         holder = holders[hk]
         if holder.backoff:
-            # A spent budget is not a PR nobody can read: nothing is noted, and nothing more
-            # is asked until the reset.
+            # A spent budget is not a PR nobody can read: nothing is noted, the item keeps
+            # its place in the queue, and nothing more is asked until the reset.
             _set_backoff(clock + holder.backoff)
             _record_rate_limit(db, f"app:{hk[1]}/{hk[2]}", holder.rate, holder.backoff)
             return
         if holder.problem:
+            asked(key)
             _upsert(db, key, _merge_reason(holder.problem))
             db.commit()
             continue
+        if reads >= MERGE_READS_PER_PASS:
+            # This pass's requests are spent. The item was not asked, so it stays ahead of
+            # everything asked in this pass and is first in a later one.
+            break
+        reads += 1
         got, fault = _send(f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}",
                            holder.token)
         if fault is not None:
@@ -676,6 +733,7 @@ def _poll_merges(db: Session, clock: float) -> None:
                 _set_backoff(clock + fault.backoff)
                 _record_rate_limit(db, holder.key or _LEGACY, fault.rate, fault.backoff)
                 return
+            asked(key)
             if fault.status == 401:
                 _forget_holder_token(db, holder)
             reason = (f"{MERGE_PREFIX}: GitHub answered {fault.status}" if fault.status
@@ -683,6 +741,7 @@ def _poll_merges(db: Session, clock: float) -> None:
             _upsert(db, key, reason)
             db.commit()
             continue
+        asked(key)
         _clear_observation(db, key)
         seen = pull_outcome(got[0])
         if seen is None:
