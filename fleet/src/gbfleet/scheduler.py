@@ -37,6 +37,7 @@ outlives one: an item that changed PRD, or a scope added to the record, is seen 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -303,6 +304,15 @@ class Verification:
         enabled = {p.strip() for p in os.environ.get("GB_VERIFY_OBSERVE_PROJECTS", "").split(",")}
         if project not in enabled:
             return None
+        # An optional end to a controlled capture. A bad deadline cannot enable
+        # observation indefinitely. Existing opt-ins without a deadline still work.
+        deadline = os.environ.get("GB_VERIFY_OBSERVE_UNTIL")
+        if deadline is not None:
+            try:
+                if not time.time() < float(deadline) < math.inf:
+                    return None
+            except ValueError:
+                return None
         # Called BEFORE review.staff_every_row may widen the usual P143 pass.
         found = {r["id"]: r for r in rows if r.get("id") and r.get("project_id") == project}
         if not found:
@@ -321,7 +331,7 @@ class Verification:
         if isinstance(data, dict) and isinstance(data.get(self.project), dict):
             self.capacity = data[self.project]
 
-    def _measurement(self, repo: str, head: str, now: float):
+    def _measurement(self, repo: str, head: str, now: float, row: dict):
         """A missing, expired or malformed sample cannot create runner slots."""
         def obj(value):
             return value if isinstance(value, dict) else {}
@@ -334,7 +344,19 @@ class Verification:
         if (not repo or not self.base or type(expires) not in (int, float)
                 or not now < expires < float("inf")):
             return None, None, None
+        if "measured_at" in pool:
+            at = pool["measured_at"]
+            if type(at) not in (int, float) or not 0 < at <= now:
+                return None, None, None
         estimate = obj(obj(pool.get("heads")).get(head)) if head else {}
+        if estimate.get("pr"):
+            from .propose import pr_selector
+
+            # A revision can be shared by multiple PRs. A contradictory ledger
+            # receipt must never lend this PR somebody else's pending requests.
+            selector = pr_selector(row)
+            if "/pull/" in selector and selector.rstrip("/") != f"https://{repo}/pull/{estimate['pr']}":
+                return None, None, None
         return (count(pool.get("free_runners")), count(estimate.get("demand"), 1),
                 count(estimate.get("pending_updates")))
 
@@ -413,7 +435,7 @@ class Verification:
             merger = record.get("merger") or {}
             owner = merger.get("agent_id") if merger.get("live") is True else None
             reconsider = "next_cycle"
-            free, demand, pending = self._measurement(repo, head, now)
+            free, demand, pending = self._measurement(repo, head, now, row)
 
             reason = spend.get("stop_all") or (spend.get("stopped") or {}).get(scope)
             if row.get("review_claimed_by"):
@@ -465,7 +487,8 @@ class Verification:
                                          age_order="measured" if aged else "unknown",
                                          reconsider=reconsider, reason=reason, demand=demand,
                                          pending_updates=pending, free_runners=free,
-                                         capacity="unknown" if free is None else "measured")))
+                                         capacity=("unknown" if None in (free, demand, pending)
+                                                   else "measured"))))
         # Compute the same queue on either host. A foreign owner's place in it
         # consumes the same measured demand even though this host would wait.
         left = {}
@@ -491,7 +514,18 @@ class Verification:
                     decision = "admit"
                     candidate["reason"] = ("consolidate pending updates after P143 checks"
                                            if candidate["pending_updates"] else "capacity available")
-            result.append({**candidate, "would": decision})
+            # All additions stay on this side of the gate. Preserve the exact
+            # pending set witnessed by the owner, before a newer sample replaces it.
+            observation = {**candidate, "would": decision, "observed_at": now,
+                           "observer": self.agent}
+            if candidate["capacity"] == "measured":
+                pool = self.capacity[repo][self.base]
+                estimate = pool["heads"][head]
+                observation.update(measured_at=pool.get("measured_at"),
+                                   expires_at=pool["expires_at"], pr=estimate.get("pr"),
+                                   requests=estimate.get("requests"),
+                                   demand_run=estimate.get("demand_run"))
+            result.append(observation)
         return result
 
 
@@ -802,3 +836,273 @@ def shadow_report(results: Iterable[dict], excluded: dict[str, str] | None = Non
         "wait_to_form_seconds": total("wait_to_form_seconds"),
         "isolate_seconds": total("isolate_seconds", only_where_run=True),
     }
+
+
+# GRPH-3043. These commands consume exports, never a live client. In particular
+# a drain cannot trigger a runner listing, a jobs call or another ledger read.
+def _in_capture(capture: dict, run: dict) -> bool:
+    repo = run.get("repository")
+    if isinstance(repo, dict):
+        repo = repo.get("full_name")
+    return (run.get("project_id", capture["project_id"]) == capture["project_id"]
+            and repo == capture["repo"].removeprefix("github.com/")
+            and run.get("base") == capture["base"] and run.get("event") == "pull_request"
+            and type(run.get("pr")) is int and run["pr"] > 0
+            and type(run.get("id")) is int and run["id"] > 0
+            and type(run.get("run_attempt")) is int and run["run_attempt"] > 0
+            and isinstance(run.get("head_sha"), str) and bool(run["head_sha"]))
+
+
+def _linux_demand(run: dict, at: float) -> int | None:
+    """Peak concurrent general Linux jobs of a completed exact-head reference run."""
+    from .drain_outcome import _epoch
+
+    jobs = run.get("jobs") or []
+    if (run.get("conclusion") != "success" or run.get("error")
+            or type(run.get("job_count")) is not int
+            or len(jobs) != run.get("job_count") or len({j.get("id") for j in jobs}) != len(jobs)):
+        return None
+    changes = []
+    for job in jobs:
+        if job.get("conclusion") == "skipped":
+            continue
+        if (not job.get("id") or not job.get("labels")
+                or job.get("run_attempt", run["run_attempt"]) != run["run_attempt"]):
+            return None
+        start, end = _epoch(job.get("started_at")), _epoch(job.get("completed_at"))
+        if start is None or end is None or not start <= end <= at:
+            return None
+        if "graphban-ci" in job["labels"] and end > start:
+            changes.extend([(start, 1), (end, -1)])
+    running = peak = 0
+    for _, delta in sorted(changes):  # an ending job frees its slot before the next begins
+        running += delta
+        peak = max(peak, running)
+    return peak or None
+
+
+def verification_sample(capture: dict) -> dict:
+    """Build one expiring P145 snapshot from a runner census, CI jobs and pending requests."""
+    from .drain_outcome import _epoch
+
+    at, expiry = _epoch(capture.get("measured_at")), _epoch(capture.get("expires_at"))
+    if at is None or expiry is None or not 0 < at < expiry:
+        raise ValueError("a measured_at and a later expires_at are required")
+    inventory = capture.get("runners") or []
+    runners = {}
+    free = None
+    for runner in inventory:
+        labels = [label.get("name") if isinstance(label, dict) else label
+                  for label in runner.get("labels") or []]
+        identity = runner.get("id")
+        if (not identity or identity in runners or not labels
+                or not all(isinstance(label, str) and label for label in labels)
+                or runner.get("status") not in {"online", "offline"}
+                or type(runner.get("busy")) is not bool):
+            break
+        runners[identity] = ("graphban-ci" in labels, runner["status"] == "online"
+                             and not runner["busy"])
+    else:
+        if (type(capture.get("runner_count")) is int and len(runners) == capture["runner_count"]
+                and any(eligible for eligible, _ in runners.values())):
+            free = sum(eligible and idle for eligible, idle in runners.values())
+
+    # Validate IDs across the entire request set, before grouping by head. A
+    # duplicate ID on another PR is still an ambiguous link to a submission.
+    pending = capture.get("pending")
+    grouped, ids, sources = {}, set(), {}
+    pending_complete = False
+    if (isinstance(pending, list) and type(capture.get("pending_count")) is int
+            and len(pending) == capture["pending_count"]):
+        for req in pending:
+            key, requested = req.get("id"), _epoch(req.get("requested_at"))
+            if (not isinstance(key, str) or not key or key in ids or not req.get("base_sha")
+                    or not req.get("source_head") or type(req.get("pr")) is not int
+                    or requested is None or requested > at
+                    or any(req.get(k, capture[k]) != capture[k] for k in ("project_id", "repo", "base"))
+                    or sources.setdefault(req["pr"], req["source_head"]) != req["source_head"]):
+                break
+            ids.add(key)
+            grouped.setdefault(req["source_head"], []).append({
+                "pr": req["pr"], "id": key, "base_sha": req["base_sha"], "requested_at": requested})
+        else:
+            pending_complete = True
+    heads = {}
+    for run in capture["runs"]:
+        if not _in_capture(capture, run):
+            continue
+        head = run["head_sha"]
+        if head in heads:
+            # No guessing between PRs sharing a revision or possible reference attempts.
+            heads[head] = {}
+            continue
+        requests = grouped.get(head, [])
+        valid = (pending_complete and sources.get(run["pr"], head) == head
+                 and all(r["pr"] == run["pr"] for r in requests))
+        heads[head] = {
+            "pr": run["pr"], "demand": _linux_demand(run, at), "demand_run": run["id"],
+            "pending_updates": len(requests) if valid else None,
+            "requests": requests if valid else None,
+        }
+    pool = {"measured_at": at, "expires_at": expiry, "free_runners": free,
+            "heads": heads}
+    return {capture["project_id"]: {capture["repo"]: {capture["base"]: pool}}}
+
+
+def _submission_cost(run: dict, charged: dict) -> dict | None:
+    """Use P145's accounting for skipped jobs, duplicate IDs and carried retry jobs."""
+    from .drain_outcome import _epoch, _measure_attempt
+
+    created = _epoch(run.get("created_at"))
+    if created is None or type(run.get("job_count")) is not int or not run["job_count"]:
+        return None
+    # Occupancy needs no workflow DAG. Raw Actions jobs don't carry needs.
+    jobs = [{"needs": [], **job} for job in run.get("jobs") or []]
+    repo = run["repository"]
+    if isinstance(repo, dict):
+        repo = repo["full_name"]
+    measured = _measure_attempt({**run, "repository": repo,
+                                 "created_at": created, "jobs": jobs}, 0, math.inf, charged)
+    if measured["errors"] or not measured["timed"]:
+        return None
+    return {pool: seconds / 60 for pool, seconds in measured["occupied"].items()}
+
+
+def _safe_pair(event: dict, runs: list[dict]) -> bool:
+    """Two submissions from the witnessed pending set, the newer covering both bases.
+
+    Tree equality is the recorded result of replaying that source alone onto each
+    base. A message saying 'merge main' cannot stand in for that evidence.
+    """
+    from .drain_outcome import _epoch
+
+    if (len(runs) != 2 or event.get("pending_updates") != 2 or event.get("would") != "admit"
+            or not event.get("owner") or event["owner"] != event.get("observer")):
+        return False
+    requests = {r["id"]: r for r in event["requests"]}
+    if len(requests) != 2 or set(requests) != {r.get("request_id") for r in runs}:
+        return False
+    a, b = runs
+    for run in runs:
+        request = requests[run["request_id"]]
+        submitted = _epoch(run.get("submitted_at"))
+        created = _epoch(run.get("created_at"))
+        requested = _epoch(request.get("requested_at"))
+        if (submitted is None or created is None or requested is None
+                or request.get("pr") != run["pr"]
+                or not requested <= event["measured_at"] <= event["observed_at"] < submitted <= created
+                or submitted >= event["expires_at"] or run.get("owner") != event["owner"]
+                or run.get("reason") != "base_refresh" or run.get("run_attempt") != 1
+                or not run.get("base_sha") or run["base_sha"] != request.get("base_sha")
+                or run.get("source_head") != event["head"] or run.get("head_sha") == event["head"]
+                or not run.get("tree_sha") or run["tree_sha"] != run.get("clean_replay_tree")
+                or not all(run.get(key) is True for key in (
+                    "lease_live", "reservations_clear", "worktree_idle", "conflict_free"))):
+            return False
+    return (a["id"] != b["id"] and a["head_sha"] != b["head_sha"]
+            and _epoch(a["submitted_at"]) < _epoch(b["submitted_at"])
+            and a["base_sha"] != b["base_sha"] and isinstance(b.get("base_ancestors"), list)
+            and a["base_sha"] in b["base_ancestors"])
+
+
+def verification_replay(capture: dict, events: Iterable[dict]) -> dict:
+    """Join observations to actual submissions, never giving ambiguous work a saving."""
+    from .drain_outcome import _epoch
+
+    unique = {}
+    for run in capture["runs"]:
+        if _in_capture(capture, run):
+            key = run["id"], run["run_attempt"]
+            if key in unique and unique[key] != run:
+                unique[key] = {**run, "error": "inconsistent attempt"}
+            else:
+                unique[key] = run
+    runs = sorted(unique.values(), key=lambda r: (r["id"], r["run_attempt"]))
+    complete = (capture.get("complete") is True and type(capture.get("run_count")) is int
+                and len(runs) == capture["run_count"])
+    submissions = Counter(r.get("request_id") for r in runs)
+    charged, costs, avoidable, comparisons = {}, {}, set(), []
+    for run in runs:
+        costs[run["id"], run["run_attempt"]] = _submission_cost(run, charged)
+
+    for event in events:
+        if (event.get("event") != "verification_observation"
+                or any(event.get(k) != capture[k] for k in ("project_id", "repo", "base"))):
+            continue
+        at, measured, expires = (_epoch(event.get(k))
+                                 for k in ("observed_at", "measured_at", "expires_at"))
+        requests = event.get("requests")
+        known = (event.get("capacity") == "measured" and event.get("pr") and event.get("head")
+                 and None not in (at, measured, expires) and measured <= at < expires
+                 and isinstance(requests, list) and len(requests) == event.get("pending_updates")
+                 and all(isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]
+                         and submissions[r["id"]] <= 1 for r in requests)
+                 and len({r["id"] for r in requests}) == len(requests))
+        matched = []
+        certain = known and complete
+        if known:
+            # A third submission at the same PR can invalidate a pair, including
+            # a source edit that would disappear if we grouped by source first.
+            for run in runs:
+                if run["pr"] != event["pr"]:
+                    continue
+                submitted = _epoch(run.get("submitted_at"))
+                if submitted is None or run.get("error"):
+                    certain = False
+                elif at < submitted < expires:
+                    if (run.get("source_head") or run["head_sha"]) != event["head"]:
+                        certain = False
+                    matched.append(run)
+            matched.sort(key=lambda r: _epoch(r["submitted_at"]))
+        expected = {"admit": 1, "hold": 0}.get(event.get("would")) if known else None
+        revisions = sorted({r["head_sha"] for r in matched})
+        comparisons.append({"item": event.get("item"), "pr": event.get("pr"),
+                            "observed_at": at, "source_head": event.get("head"),
+                            "predicted": expected, "submitted": revisions if certain else None,
+                            "comparison": ("unknown" if not certain or expected is None else
+                                           "match" if len(revisions) == expected else "different")})
+        if (certain and all(costs[r["id"], r["run_attempt"]] is not None for r in matched)
+                and _safe_pair({**event, "measured_at": measured, "observed_at": at,
+                                "expires_at": expires}, matched)):
+            avoidable.add((matched[0]["id"], matched[0]["run_attempt"]))
+
+    results, minutes = [], 0.0
+    for run in runs:
+        key = run["id"], run["run_attempt"]
+        reason = run.get("reason")
+        if key in avoidable:
+            reason = "repeated_base_refresh"
+            minutes += sum(costs[key].values())
+        elif run.get("error") or reason not in {
+                "source_edit", "conflict_resolution", "infrastructure_retry"}:
+            reason = "unknown"
+        results.append({"pr": run["pr"], "run": run["id"], "attempt": run["run_attempt"],
+                        "head": run["head_sha"], "runner_minutes": costs[key],
+                        "reason": reason, "avoidable": key in avoidable})
+    return {"comparisons": comparisons, "runs": results, "avoidable_runner_minutes": minutes,
+            "coverage": {"attempts": len(results), "timed": sum(c is not None for c in costs.values()),
+                         "submissions_complete": complete, "observations": len(comparisons),
+                         "unknown": sum(c["comparison"] == "unknown" for c in comparisons)}}
+
+
+def _main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Offline verification measurement. See docs/fleet.md.")
+    parser.add_argument("mode", choices=("sample", "replay"))
+    parser.add_argument("capture", type=Path)
+    parser.add_argument("logs", nargs="*", type=Path)
+    args = parser.parse_args()
+    capture = json.loads(args.capture.read_text(encoding="utf-8"))
+    if args.mode == "sample":
+        result = verification_sample(capture)
+    else:
+        events = (json.loads(line) for path in args.logs
+                  for line in path.read_text(encoding="utf-8").splitlines()
+                  if '"verification_observation"' in line)
+        result = verification_replay(capture, events)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    _main()

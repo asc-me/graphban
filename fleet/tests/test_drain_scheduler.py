@@ -829,6 +829,8 @@ def test_observing_a_real_tick_adds_no_ledger_or_github_reads(
     measured, on = tick(True)
     assert not off
     assert sorted(row["item"] for row in on) == sorted(expected)
+    assert all(row["observed_at"] > 0 and row["observer"] for row in on)
+    assert {row["drain"] for row in on} == ({"main"} if mode == "drain" else {None})
     if mode == "drain":
         assert {row["owner"] for row in on} == {"GRPH-P1"}
     assert any(isinstance(call, tuple) and call[0] == "github" for call in baseline)
@@ -949,7 +951,7 @@ def test_age_is_when_the_row_entered_review_and_a_missing_age_is_not_a_young_one
         assert replay([_candidate("G-1", review_since=bad)])["G-1"]["review_since"] == "unknown"
 
 
-def _dead_host_tick(repo, tmp_path, scripts, monkeypatch, ci):
+def _dead_host_tick(repo, tmp_path, scripts, monkeypatch, ci, *, installed=False):
     """One real drain cycle over GRPH-0, whose cluster lease expired with its host.
 
     The lease row stays on the roster, as the server leaves it. The documented capacity
@@ -970,10 +972,14 @@ def _dead_host_tick(repo, tmp_path, scripts, monkeypatch, ci):
     workspace = tmp_path / "ws"
     state = tmp_path / "state"
     state.mkdir()
+    # Model a linked PR. Otherwise a host with gh installed can attempt a
+    # real open and hold the row before the stubbed CI check ever sees it.
+    monkeypatch.setattr(until, "_pr_opened", lambda rows, *a, **kw: (rows, []))
+    monkeypatch.setattr(until, "state_root", lambda: state)
     head = "head-gb/GRPH-0"
     (state / "verification-capacity.json").write_text(json.dumps({"core": {REPO: {"main": {
-        "expires_at": 4_000_000_000, "free_runners": 2,
-        "heads": {head: {"demand": 1, "pending_updates": 0}}}}}}))
+        "measured_at": 1, "expires_at": 4_000_000_000, "free_runners": 2,
+        "heads": {head: {"demand": 1, "pending_updates": 0, "pr": 7, "requests": []}}}}}}))
     rows = [_candidate("GRPH-0", review_since=1_798_000_000)]
     board = Board(Ledger([_scope(A)]))
     payload = board.ledger.payload
@@ -993,9 +999,9 @@ def _dead_host_tick(repo, tmp_path, scripts, monkeypatch, ci):
 
     with until.observe.listening(heard), pytest.raises(PollComplete):
         until.run(repo, _factory(scripts, "works_then_exits"), planner, supervisor,
-                  api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
-                  workspace=workspace, poll=0, sleep=finish, empty_ticks=3,
-                  limits=Limits(max_workers=1), drain="main")
+                  api_key=KEY, server="http://gb.invalid", adapter="fake",
+                  state=None if installed else state, workspace=workspace,
+                  poll=0, sleep=finish, empty_ticks=3, limits=Limits(max_workers=1), drain="main")
     assert seen and {d["item"] for d in seen} == {"GRPH-0"}
     assert {(d["lease"], d["lease_head"], d["lease_branch"]) for d in seen} == {
         ("lapsed", head, "gb/GRPH-0")}
@@ -1003,13 +1009,27 @@ def _dead_host_tick(repo, tmp_path, scripts, monkeypatch, ci):
     return seen, minted
 
 
-def test_the_running_loop_matches_the_documented_capacity_file(tmp_path, scripts, monkeypatch):
+def test_the_running_loop_matches_the_documented_capacity_file(tmp_path, scripts, monkeypatch, capsys):
     """A clone with a remote: the loop holds `origin/main`, the file says `main`."""
+    import json
     from tests.test_supervisor import _cloned_repo
 
-    seen, _ = _dead_host_tick(_cloned_repo(tmp_path), tmp_path, scripts, monkeypatch, "green")
+    seen, _ = _dead_host_tick(_cloned_repo(tmp_path), tmp_path, scripts, monkeypatch,
+                              "green", installed=True)
     assert {(d["base"], d["repo"], d["capacity"], d["free_runners"]) for d in seen} == {
         ("main", REPO, "measured", 2)}
+    # Feed the actual emitted JSON lines, including the logger's event key,
+    # through the operator command. A listener alone does not prove the wire.
+    log = tmp_path / "drain.log"
+    log.write_text(capsys.readouterr().out)
+    history = tmp_path / "actual.json"
+    history.write_text(json.dumps({"project_id": "core", "repo": REPO, "base": "main",
+                                   "runs": [], "run_count": 0, "complete": True}))
+    monkeypatch.setattr("sys.argv", ["scheduler", "replay", str(history), str(log)])
+    scheduler._main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["comparisons"][0]["source_head"] == "head-gb/GRPH-0"
+    assert report["comparisons"][0]["comparison"] == "match"
 
 
 @pytest.mark.parametrize("ci, reason", [
@@ -1236,3 +1256,207 @@ def test_the_experiment_leaves_the_seat_plan_and_report_shadow_only(shadow_repo)
     # Shadow work takes no seat and changes no decision the drain makes.
     assert scheduler.plan(clusters, SCOPES, live_n=0, max_workers=4, capacity=None) == planned
     assert len(planned.chosen) == 2
+
+
+# ---- GRPH-3043: one bounded P145 observation, then offline reconciliation -----------------
+
+def _run_export(identity, pr, head, start, **extra):
+    return {"repository": "org/repo", "base": "main", "pr": pr, "head_sha": head,
+            "id": identity, "run_attempt": 1, "event": "pull_request", "conclusion": "success",
+            "created_at": start, "job_count": 3, "jobs": [
+                {"id": i, "labels": ["self-hosted", "graphban-ci"], "created_at": start,
+                 "started_at": start + offset, "completed_at": start + offset + 60}
+                for i, offset in enumerate([0, 30, 60], 1)], **extra}
+
+
+def _inventory():
+    return {"project_id": "core", "repo": REPO, "base": "main", "measured_at": 500,
+            "expires_at": 600, "runner_count": 7, "runners": [
+                {"id": i, "labels": [{"name": "graphban-ci" if i != 6 else "graphban-ledger"}],
+                 "busy": i == 4, "status": "offline" if i == 5 else "online"}
+                for i in range(1, 8)],
+            "runs": [_run_export(100, 7, "source", 100), _run_export(101, 8, "other", 100)],
+            "pending_count": 2, "pending": [
+                {"id": "one", "source_head": "source", "pr": 7, "base_sha": "base-a",
+                 "requested_at": "1970-01-01T00:08:00Z"},
+                {"id": "two", "source_head": "source", "pr": 7, "base_sha": "base-b",
+                 "requested_at": 490}]}
+
+
+def _observation(monkeypatch, inventory=None):
+    verification = _verification(monkeypatch, [_candidate("item"), _candidate("other", B)])
+    verification.checked = {"item": ("unknown", "source"), "other": ("unknown", "other")}
+    verification.capacity = scheduler.verification_sample(inventory or _inventory())["core"]
+    decisions = verification.decisions(SCOPES, 510)
+    return {d["item"]: {"event": "verification_observation", **d} for d in decisions}
+
+
+def _submissions():
+    common = dict(owner="host-a", reason="base_refresh", source_head="source",
+                  lease_live=True, reservations_clear=True, worktree_idle=True, conflict_free=True)
+    return {"project_id": "core", "repo": REPO, "base": "main", "complete": True, "run_count": 3,
+            "runs": [
+                _run_export(201, 7, "first", 521, request_id="one", base_sha="base-a",
+                            tree_sha="tree-1", clean_replay_tree="tree-1",
+                            submitted_at="1970-01-01T00:08:40Z", **common),
+                _run_export(202, 7, "second", 531, request_id="two", base_sha="base-b",
+                            tree_sha="tree-2", clean_replay_tree="tree-2", submitted_at=530,
+                            base_ancestors=["base-a"], **common),
+                _run_export(203, 8, "other", 545, submitted_at=540, reason="source_edit")]}
+
+
+def test_export_replay_correlates_actual_revisions_and_proves_only_one_saving(
+        tmp_path, monkeypatch, capsys):
+    import json
+
+    # Exercise the operator's commands. The duplicate log and repeated page
+    # represent the same observation and executions seen by two drain exports.
+    sample = tmp_path / "snapshot.json"
+    sample.write_text(json.dumps(_inventory()))
+    monkeypatch.setattr("sys.argv", ["scheduler", "sample", str(sample)])
+    scheduler._main()
+    (tmp_path / "verification-capacity.json").write_text(capsys.readouterr().out)
+    verification = _verification(monkeypatch, [_candidate("item")])
+    verification.checked["item"] = ("unknown", "source")
+    verification.read_capacity(tmp_path)
+    decision = verification.decisions(SCOPES, 510)[0]
+    assert (decision["free_runners"], decision["demand"], decision["pending_updates"]) == (4, 2, 2)
+    assert decision["would"] == "admit" and decision["demand_run"] == 100
+    assert verification.decisions(SCOPES, 600)[0]["capacity"] == "unknown"
+    assert verification.decisions(SCOPES, 499)[0]["capacity"] == "unknown"
+    assert verification.decisions(SCOPES, 510)[0]["pr"] == 7
+    verification.rows["item"]["pr"] = {"url": "https://github.com/org/repo/pull/9"}
+    assert verification.decisions(SCOPES, 510)[0]["capacity"] == "unknown"
+    event = {"event": "verification_observation", **decision}
+    log = tmp_path / "gbfleet.log"
+    log.write_text(json.dumps(event) + "\n" + json.dumps(_observation(monkeypatch)["other"]))
+    capture = _submissions()
+    for reason in ("conflict_resolution", "infrastructure_retry", None):
+        identity = len(capture["runs"]) + 300
+        capture["runs"].append(_run_export(identity, identity, f"head-{identity}", 550,
+                                           submitted_at=549, reason=reason))
+    capture["run_count"] = len(capture["runs"])
+    capture["runs"].append(capture["runs"][0])
+    sample.write_text(json.dumps(capture))
+    monkeypatch.setattr("sys.argv", ["scheduler", "replay", str(sample), str(log), str(log)])
+    scheduler._main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["avoidable_runner_minutes"] == 3
+    assert [r["run"] for r in report["runs"] if r["avoidable"]] == [201]
+    assert [r["reason"] for r in report["runs"]] == [
+        "repeated_base_refresh", "unknown", "source_edit", "conflict_resolution",
+        "infrastructure_retry", "unknown"]
+    first, other = report["comparisons"][:2]
+    assert (first["predicted"], first["submitted"], first["comparison"]) == (
+        1, ["first", "second"], "different")
+    assert other["submitted"] == ["other"] and other["source_head"] == "other"
+
+
+@pytest.mark.parametrize("defect", [
+    "runner_page", "labels", "request_page", "duplicate_id", "job_page", "wrong_repo",
+    "wrong_head", "future_job", "wrong_pr", "wrong_base", "missing_pending",
+    "stale_pending", "wrong_project"])
+def test_partial_samples_cannot_claim_capacity(monkeypatch, defect):
+    capture = _inventory()
+    run = capture["runs"][0]
+    if defect == "runner_page":
+        capture["runners"].pop()
+    elif defect == "labels":
+        capture["runners"][0].pop("labels")
+    elif defect == "request_page":
+        capture["pending"].pop()
+    elif defect == "duplicate_id":
+        capture["pending"][1]["id"] = "one"
+    elif defect == "job_page":
+        run["jobs"].pop()
+    elif defect == "wrong_repo":
+        run["repository"] = "org/elsewhere"
+    elif defect == "wrong_head":
+        run["head_sha"] = "older"
+    elif defect == "future_job":
+        run["jobs"][0]["completed_at"] = 501
+    elif defect == "wrong_pr":
+        capture["pending"][0]["pr"] = 11
+    elif defect == "wrong_base":
+        run["base"] = "release"
+    elif defect == "stale_pending":
+        capture["pending"][0]["source_head"] = "stale"
+    elif defect == "wrong_project":
+        capture["pending"][0]["project_id"] = "elsewhere"
+    else:
+        capture.pop("pending")
+    decision = _observation(monkeypatch, capture)["item"]
+    assert decision["would"] == decision["capacity"] == "unknown"
+
+
+@pytest.mark.parametrize("defect", [
+    "before_observation", "after_expiry", "wrong_owner", "missing_trace", "source_changed",
+    "ambiguous_id", "source_edit", "conflict_resolution", "infrastructure_retry", "wrong_tree",
+    "lease_live", "reservations_clear", "worktree_idle", "conflict_free", "different_pr",
+    "unknown_base", "other_submission", "intervening_edit", "unknown_time", "partial_capture",
+    "first_jobs", "second_jobs", "expired_sample", "wrong_project", "ambiguous_sample",
+    "already_submitted", "missing_submission"])
+def test_uncertain_or_necessary_work_never_earns_savings(monkeypatch, defect):
+    event = _observation(monkeypatch)["item"]
+    capture = _submissions()
+    # Each negative case must start with a genuinely eligible pair. If another
+    # PR used all the slots, these tests would pass with every proof check gone.
+    assert scheduler.verification_replay(capture, [event])["avoidable_runner_minutes"] == 3
+    first, second, _ = capture["runs"]
+    if defect == "before_observation":
+        first["submitted_at"] = 509
+    elif defect == "after_expiry":
+        second["submitted_at"] = 601
+    elif defect == "wrong_owner":
+        second["owner"] = "another"
+    elif defect == "missing_trace":
+        second.pop("request_id")
+    elif defect == "source_changed":
+        second["source_head"] = "new"
+    elif defect == "ambiguous_id":
+        second["request_id"] = "one"
+    elif defect in ("source_edit", "conflict_resolution", "infrastructure_retry"):
+        first["reason"] = defect
+    elif defect == "wrong_tree":
+        second["tree_sha"] = "source-edit"
+    elif defect in ("lease_live", "reservations_clear", "worktree_idle", "conflict_free"):
+        first[defect] = False
+    elif defect == "different_pr":
+        second["pr"] = 9
+    elif defect == "unknown_base":
+        second.pop("base_ancestors")
+    elif defect in ("other_submission", "intervening_edit"):
+        capture["runs"].append({**first, "id": 205, "head_sha": "third", "submitted_at": 525,
+                                "source_head": "source" if defect == "other_submission" else "new"})
+        capture["run_count"] += 1
+    elif defect == "already_submitted":
+        capture["runs"].append({**first, "id": 206, "submitted_at": 495})
+        capture["run_count"] += 1
+    elif defect == "missing_submission":
+        capture["run_count"] += 1
+    elif defect == "unknown_time":
+        second.pop("submitted_at")
+    elif defect == "partial_capture":
+        capture["complete"] = False
+    elif defect in ("first_jobs", "second_jobs"):
+        (first if defect == "first_jobs" else second)["jobs"].pop()
+    elif defect == "expired_sample":
+        event["expires_at"] = 510
+    elif defect == "wrong_project":
+        event["project_id"] = "another"
+    else:
+        event["requests"][0]["id"] = "two"
+    report = scheduler.verification_replay(capture, [event])
+    assert report["avoidable_runner_minutes"] == 0
+    assert not any(r["avoidable"] for r in report["runs"])
+
+
+def test_opted_in_project_stops_observing_at_deadline(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("GB_VERIFY_OBSERVE_PROJECTS", "agentledger")
+    rows = [_candidate("I", project_id="agentledger")]
+    monkeypatch.setattr(scheduler, "time", SimpleNamespace(time=lambda: 500))
+    for value, enabled in [("501", True), ("500", False), ("inf", False), ("bad", False)]:
+        monkeypatch.setenv("GB_VERIFY_OBSERVE_UNTIL", value)
+        assert bool(scheduler.Verification.start("agentledger", "host", BASE_REF, rows)) == enabled

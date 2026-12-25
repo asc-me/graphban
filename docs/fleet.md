@@ -59,6 +59,87 @@ has no line filter, so the run filters the clusters to the line's items itself.
 - Run the line drain in its own clone. There is one supervisor lock per checkout, unchanged,
   so do not start `--line` on a checkout a `--prd` drain holds.
 
+### Measure repeated verification across drains
+
+This is a read-only experiment for the merger host. It leaves P143 scheduling, leases,
+PR updates, checks and merge authority unchanged. The two commands below read local exports.
+They never contact Graphban or GitHub. Run them with the Python environment that has the
+updated fleet package installed.
+
+1. Choose a UTC stop time and record the package revision and active scopes for each
+   participating drain. Record only the previous values of the two observation variables
+   below. Keep credentials and the full service environment out of receipts. During the
+   approved window, set
+   `GB_VERIFY_OBSERVE_PROJECTS=agentledger` and `GB_VERIFY_OBSERVE_UNTIL=<Unix stop seconds>`
+   in **both** drains' environments. Apply at a normal service start without interrupting a
+   running job. The opt-in matches the exact `--project` ID. An invalid or elapsed deadline
+   disables observation. Leaving the deadline unset retains the original unbounded opt-in.
+2. From an existing CI export and pending-request record, prepare `sample.json` as described
+   below. Publish it to the drain owner's state directory. Run as that same user with the
+   service's temporary directory. The command assumes one project, repository and base in
+   the file. Preserve other entries when a state directory is shared.
+
+   ```sh
+   state=$(python -c 'from gbfleet.state import state_root; print(state_root())')
+   python -m gbfleet.scheduler sample sample.json > "$state/verification-capacity.json.new" &&
+     mv "$state/verification-capacity.json.new" "$state/verification-capacity.json"
+   ```
+
+3. Archive the samples and the rotating `gbfleet.log` files from both drains. Check for
+   `verification_observation` with the expected project, repository, base branch, head,
+   observer and deadline. A missing sample, an expired one, a different head or an unread
+   queue gives unknown capacity. Publish a fresh sample only when a fresh export is
+   available. No new GitHub polls or ledger reads are needed. The observer uses the
+   current PRD or line's scoped candidates, or their deduplicated union for a drain,
+   before review staffing can widen the pass.
+4. At the deadline restore those two variables and the previous capacity file. Keep the archived
+   logs. Once the recorded jobs have finished, run the comparison offline.
+
+   ```sh
+   python -m gbfleet.scheduler replay actual.json drain-a.log drain-b.log > comparison.json
+   ```
+
+#### Export fields
+
+Both JSON inputs contain `project_id` (`agentledger`), `repo` (`github.com/asc-me/graphban`),
+`base` (`main`) and `runs`. Timestamps may be Unix seconds or ISO 8601 with an explicit
+offset. Each run is a GitHub Actions pull request run with its `repository` object or
+`owner/name`, `event`, `id`, `run_attempt`, `head_sha`, `created_at` and `conclusion`.
+Attach the matching PR number as `pr`, target branch as `base`, all Actions jobs of that
+attempt as `jobs`, and the source's total as `job_count`. Match the PR to the actual
+revision. A recycled branch name alone is insufficient.
+
+For **sample.json** include one completed successful reference run per measured head.
+Add `measured_at`, a short `expires_at` within the window, `runners` from the existing
+runner census, and its independent `runner_count`. Available slots count idle online
+`graphban-ci` runners. Estimated demand is peak concurrent jobs on that pool for the
+exact revision. Ledger and Windows slots stay separate. Supply the entire pending
+set at the sample instant as `pending`, with its independent `pending_count`.
+Each unsubmitted request names its unique string `id`, `pr`, full `source_head`,
+requested `base_sha` and `requested_at`. Carry the request IDs from the drain decision
+record. If that record is unavailable, omit the field. An empty array with count zero
+means the queue was actually read. Never substitute a page length for a source total.
+
+For **actual.json** include all matching submissions and attempts through sample expiry.
+Set `run_count` to the expected distinct run-attempt count and `complete` to true only
+when that history is complete. Attach `submitted_at`, `request_id`, `source_head`,
+`owner`, `base_sha` and the recorded `reason` to each run. The reasons are `source_edit`,
+`conflict_resolution`, `infrastructure_retry` and `base_refresh`. Missing evidence
+stays unknown. For a base refresh also attach the revision's `tree_sha`, the
+`clean_replay_tree` from replaying only the recorded source onto that base in an isolated
+checkout, `base_ancestors` from the base's Git history, and the recorded booleans
+`lease_live`, `reservations_clear`, `worktree_idle` and `conflict_free`. Omit any
+unguaranteed fact. Never infer it from the PR title or a green run.
+
+`comparisons` pairs predicted submissions with actual submitted revisions between
+observation and expiry. `runs` reports occupied minutes by pool. Only the earlier of
+two distinct base-only submissions can count as avoidable. Both requests must already
+be pending together under the admitting owner, both clean trees must match the actual
+revisions, the newer base must include the older one, and both job exports must be
+usable. An unknown result earns zero savings. A report with no matched observations
+cannot establish that there is no waste. This report grants no permission to combine
+updates or change a drain's behavior.
+
 ### One worker for items that share files (batched hotspots)
 
 When two or more ready items share a declared touchpoint, and so sit in one collision

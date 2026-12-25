@@ -3131,7 +3131,9 @@ def _loop(
                 roster = reads.get("fleet_status", {"project_id": verification.project,
                                                      "view": "roster"})
                 verification.drains = (roster or {}).get("drains") or []
-                verification.read_capacity(state)
+                # The installed CLI leaves state unset. Use the directory this
+                # process already uses for its GitHub budget and rotating log.
+                verification.read_capacity(Path(state) if state else state_root())
                 verification.delegated = delegated
                 verification.withheld = withheld
                 if drain is not None:
@@ -3141,7 +3143,9 @@ def _loop(
                     scopes = [sched.Scope(line, "line")] if line else [sched.Scope(prd)] if prd else []
                 replay = sched.cycle(planner, scopes, verification=verification)
                 for decision in replay["verification"]:
-                    observe.emit("verification_observation", **decision)
+                    observe.emit("verification_observation",
+                                 drain=drain.ref if drain is not None else None,
+                                 **decision)
             except Exception as exc:  # noqa: BLE001 — observation must never delay P143
                 observe.emit("verification_unread", capacity="unknown", detail=str(exc))
         # GRPH-1387: the gate's reason is kept so the wait below names it, read once per poll
