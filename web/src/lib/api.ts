@@ -1875,8 +1875,12 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
-  runSyncStorage: (projectId: string) =>
-    request<SyncStorageStatus>(`/platform/sync-storage/run${projectQuery(projectId)}`, { method: "POST" }),
+  /** `exportPaths` names export-only files a person chose to export again over a store edit. */
+  runSyncStorage: (projectId: string, exportPaths?: string[]) =>
+    request<SyncStorageStatus>(`/platform/sync-storage/run${projectQuery(projectId)}`, {
+      method: "POST",
+      ...(exportPaths && exportPaths.length ? { body: JSON.stringify({ export: exportPaths }) } : {}),
+    }),
   // The box's publish destination (GRPH-1761). One pair for the deployment. The org admin
   // owns it while the box is linked; this save is the unlinked local path and branch.
   saveDestination: (body: { path: string; branch: string }) =>
@@ -2342,6 +2346,22 @@ export interface SyncReport {
   in_sync: number;
   /** Files the box could not read (permissions, corrupt bytes). Not conflicts, never blank bodies. */
   read_failures?: SyncReadFailure[];
+  /** Export-only files (everything but PRDs/) a person edited in the store: not imported, and
+   * not written over until a person exports them again (GRPH-3022). */
+  store_changed?: SyncStoreChanged[];
+}
+
+export interface SyncStoreChanged {
+  path: string;
+  id: string;
+  kind: string;
+  title: string;
+  version: number;
+  ledger_hash: string;
+  file_hash: string | null;
+  /** Why the file could not be read, when it could not; empty otherwise. */
+  error: string;
+  state: "changed in the store, not imported";
 }
 
 export interface SyncReadFailure {

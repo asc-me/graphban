@@ -259,6 +259,10 @@ def _scan(db: Session, project_id: str, root: str,
         elif ROW_STATES[action] == "in_sync":
             report["in_sync"] += 1
         rows.append(row)
+    # Export-only files a person edited in the store (GRPH-3022): reported, never imported.
+    report["store_changed"] = [drive_sync.store_changed_entry(e)
+                               for e in drive_sync.document_plan(db, project_id, store)
+                               if e["state"] == "changed"]
     return rows, report
 
 
@@ -266,7 +270,7 @@ def _empty_report(root: str) -> dict:
     return {"folder": root, "prds_dir": os.path.join(root, drive_sync.PRDS_SUBDIR),
             "exported": [], "imported": [], "updated_db": [], "updated_file": [],
             "conflicts": [], "conflict_details": [], "export_status": "ok", "in_sync": 0,
-            "read_failures": [], "written": 0, "error": ""}
+            "read_failures": [], "written": 0, "error": "", "store_changed": []}
 
 
 def _iso(dt) -> str | None:
@@ -343,8 +347,12 @@ def frozen_status(db: Session, project_id: str) -> dict:
     }
 
 
-def run(db: Session, project_id: str) -> dict:
+def run(db: Session, project_id: str, export: list[str] | None = None) -> dict:
     """Run sync for this project, then refresh the three facts and the row sync states.
+
+    `export` names export-only paths a person chose to export again: a file there that was
+    changed in the store is written over with the ledger's copy. Without it, such a file is
+    reported and left alone (GRPH-3022).
 
     An unreadable folder is reported on the folder fact and nothing is written. A failed export
     is `export_status: failed` on the report; the ledger rows stay as they were."""
@@ -359,7 +367,8 @@ def run(db: Session, project_id: str) -> dict:
     else:
         root = project_root(row, project_id)
         try:
-            result = drive_sync.sync(db, project_id, backend=project_store(row, project_id))
+            result = drive_sync.sync(db, project_id, backend=project_store(row, project_id),
+                                     export=frozenset(export or ()))
             result = {**_empty_report(root), **result}
             export_status, error = result["export_status"], result.get("error") or ""
         except (OSError, spec_store.StoreError) as e:
