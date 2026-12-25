@@ -2063,12 +2063,25 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                  mint: Callable[[dict], str], start: Callable[[str, str], object],
                  log: Callable[[str], None] = print,
                  busy: Callable[[], str | None] = lambda: None,
-                 gate: Callable[[], str] = lambda: "") -> list[str]:
+                 gate: Callable[[], str] = lambda: "",
+                 allow_outside: bool = False,
+                 outside_gate: Callable[[dict], str] = lambda row: "",
+                 start_outside: Callable[[dict, str], object] | None = None,
+                 note: Callable[[str, str], None] = lambda item, why: None) -> list[str]:
     """One poll. Mints one review-only seat and starts one child for the longest-waiting
     review item nothing else owns; returns the item ids started.
 
     Every cycle ends on one summary line (read, skipped, started), so a cycle that found
-    nothing to review is told apart from one that never ran."""
+    nothing to review is told apart from one that never ran.
+
+    GRPH-3053. An outside item (`request_review`, tag `outside-review`) is code built somewhere
+    else. A watcher started without `--allow-outside-review` never starts a reviewer for one,
+    and one started with it starts it only through `start_outside` — in a container — and only
+    when `outside_gate` names no reason not to (no container runtime, a token that expires
+    before the time limit); that reason is written on the item once (`note`). An ordinary
+    seat never reaches an outside item: one is treated as refused for every other row's seat."""
+    from .outside_container import ALLOW_FLAG, is_outside
+
     rows = view.reviews()
     skipped = 0
 
@@ -2121,6 +2134,14 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             log(f"watcher: {iid} skipped: line {row['line_id']} has a live drain, which "
                 "starts its own reviewers")
             unsafe.append((row, f"line {row['line_id']} has a live drain"))
+        elif is_outside(row) and not (allow_outside and start_outside is not None):
+            log(f"watcher: {iid} skipped: an outside item (code built somewhere else), and this "
+                f"watcher was not started with {ALLOW_FLAG}")
+            unsafe.append((row, f"an outside item; this watcher has no {ALLOW_FLAG}"))
+        elif is_outside(row) and (why := outside_gate(row)):
+            log(f"watcher: {iid} skipped: no outside reviewer started: {why}")
+            note_outside_refusal(directory, iid, why, note, log)
+            unsafe.append((row, "an outside item that cannot be started here"))
         elif same_harness(adapter, model, row.get("builder_vendor") or "",
                           row.get("builder_model") or ""):
             log(f"watcher: {iid} skipped: built by {row.get('builder_vendor')}:"
@@ -2143,8 +2164,12 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
     if held:
         log(f"watcher: {candidates[0]['id']} waiting: one until per clone, and {held}")
         return done([])
+    outside = [r for r in candidates if is_outside(r)]
     for row in candidates:
-        reach = exposure(row, unsafe)
+        # An ordinary seat runs on this host: it must never be able to claim outside code.
+        guard = unsafe if is_outside(row) else unsafe + [
+            (r, "an outside item, reviewed only in its container") for r in outside]
+        reach = exposure(row, guard)
         if reach:
             other, why = reach[0]
             log(f"watcher: {row['id']} skipped: a seat for {seat_label(row)} could also "
@@ -2155,10 +2180,123 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             log(f"watcher: {row['id']} waiting: {stop}")
             return done([])
         code = mint(row)
-        start(row["id"], code)
-        log(f"watcher: {row['id']} started a review-only child scoped to {seat_label(row)}")
+        if is_outside(row) and start_outside is not None:
+            start_outside(row, code)
+            log(f"watcher: {row['id']} started an outside reviewer in a container, on a "
+                f"review-only seat scoped to {seat_label(row)}")
+        else:
+            start(row["id"], code)
+            log(f"watcher: {row['id']} started a review-only child scoped to {seat_label(row)}")
         return done([row["id"]])
     return done([])
+
+
+def note_outside_refusal(directory: Path, item: str, why: str,
+                         note: Callable[[str, str], None],
+                         log: Callable[[str], None] = print) -> None:
+    """Write on the item why no outside reviewer started — once per reason, not every poll."""
+    marker = directory / f"review-{item}.outside"
+    try:
+        if marker.read_text() == why:
+            return
+    except OSError:
+        pass
+    try:
+        note(item, why)
+    except Exception as exc:  # noqa: BLE001 - the log line still says it
+        log(f"watcher: {item}: could not write the reason on the item: {exc}")
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    marker.write_text(why)
+
+
+#: The tools a watcher started with `--allow-outside-review` adds to `WATCHER_TOOLS`: the
+#: reason on an item it cannot start (`update_item`) and the seat's revocation (`retire_wave`).
+OUTSIDE_TOOLS: frozenset[str] = frozenset({"update_item", "retire_wave"})
+
+
+def outside_gate(row: dict, *, runtime: Callable[[], str] | None = None,
+                 token: Callable[[], object] | None = None,
+                 limit: int | None = None) -> str:
+    """Why no outside reviewer can start on this machine now, or ""."""
+    from . import outside_container as oc
+
+    why = (runtime or oc.runtime_problem)()
+    if why:
+        return why
+    try:
+        tok = (token or oc.load_access_token)()
+    except oc.OutsideRefused as exc:
+        return str(exc)
+    return oc.token_problem(tok, limit=limit or oc.REVIEW_TIME_LIMIT_SEC)
+
+
+def prepare_outside_checkout(repo: Path, dest: Path, pr_number: int,
+                             run: Callable[..., subprocess.CompletedProcess] = subprocess.run
+                             ) -> Path:
+    """A fresh clone of `repo` at the pull request's head, with no remote left in it: the
+    container gets this checkout and nothing that could fetch or push with a host login."""
+    import shutil as _sh
+
+    from .outside_container import OutsideRefused
+
+    if dest.exists():
+        _sh.rmtree(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    steps = [["git", "clone", "--quiet", "--no-local", str(repo), str(dest)],
+             ["git", "-C", str(dest), "fetch", "--quiet", "origin",
+              f"pull/{pr_number}/head:outside-review"],
+             ["git", "-C", str(dest), "checkout", "--quiet", "outside-review"],
+             ["git", "-C", str(dest), "remote", "remove", "origin"]]
+    for argv in steps:
+        got = run(argv, capture_output=True, text=True, timeout=600)
+        if got.returncode != 0:
+            raise OutsideRefused(f"could not prepare the checkout: `{' '.join(argv[3:6])}` "
+                                 f"exited {got.returncode}: {(got.stderr or '').strip()[:200]}")
+    return dest
+
+
+def spawn_outside_reviewer(row: dict, code: str, *, repo: Path, directory: Path, server: str,
+                           model: str, revoke: Callable[[], None],
+                           refused: Callable[[str], None], log: Callable[[str], None] = print,
+                           prepare: Callable[..., Path] = prepare_outside_checkout,
+                           runner=None):
+    """Start one outside review in a container (`outside_container`); returns a child whose
+    `poll()` `watch_reviews` reads. The seat file is 0600 and mounted read-only; the seat is
+    revoked when the review ends, refused or not."""
+    import os
+
+    from . import outside_container as oc
+
+    item = str(row["id"])
+    directory.mkdir(parents=True, exist_ok=True)
+    seats = directory / f"review-{item}.seats"
+    fd = os.open(seats, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(code + "\n")
+    (directory / f"review-{item}.pid").write_text(str(os.getpid()))
+    pr = row.get("pr") if isinstance(row.get("pr"), dict) else {}
+    url = str(pr.get("url") or row.get("github_url") or "")
+    m = re.search(r"/pull/(\d+)", url)
+
+    def job_runner(job, log=log):
+        try:
+            if not m:
+                raise oc.OutsideRefused(f"{item} names no pull request to check out")
+            prepare(repo, directory / f"outside-{item}" / "work", int(m.group(1)))
+            return (runner or oc.run_outside_review)(job, log=log)
+        except oc.OutsideRefused:
+            job.revoke_seat()  # refused before the container: the seat goes all the same
+            raise
+        finally:
+            # This process's pid marks the review as running; it ends with the review.
+            (directory / f"review-{item}.pid").unlink(missing_ok=True)
+
+    job = oc.OutsideReview(
+        item=item, checkout=directory / f"outside-{item}" / "work", seat_file=seats,
+        server=server, package_sites=[str(x) for x in (pr.get("package_sites") or [])],
+        revoke=revoke, model=model)
+    return oc.ReviewThread(job, refused=refused, log=log, runner=job_runner)
 
 
 def seat_scope(row: dict) -> dict:
@@ -2412,7 +2550,11 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
                   announce: Callable[[str, str], None] = lambda kind, subject: None,
                   merge_note: Callable[[str], None] | None = None,
                   merge_tick: Callable[[], bool] = lambda: False,
-                  outage: RestartWait | None = None) -> None:
+                  outage: RestartWait | None = None,
+                  allow_outside: bool = False,
+                  outside_gate: Callable[[dict], str] = lambda row: "",
+                  start_outside: Callable[[dict, str], object] | None = None,
+                  note: Callable[[str, str], None] = lambda item, why: None) -> None:
     """As `watch`: stay alive while a reviewer this process started runs.
 
     GRPH-2359. With `--merge` the caller passes `merge_note` (hand an item to the merger) and
@@ -2440,12 +2582,21 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
             record_merge(directory, item)
         announce("started", item)
 
+    def begin_outside(row: dict, code: str) -> None:
+        proc = start_outside(row, code)
+        children.append((str(row["id"]), time.monotonic(), proc))
+        if merge_note is not None:
+            record_merge(directory, str(row["id"]))
+        announce("started", str(row["id"]))
+
     while True:
         if not paused_now(paused, log):
             open_cycle(gate, log)
             if not ride_out(outage, lambda: review_cycle(
                     view, adapter=adapter, model=model, directory=directory, mint=mint,
-                    busy=busy, log=log, gate=gate, start=begin)):
+                    busy=busy, log=log, gate=gate, start=begin,
+                    allow_outside=allow_outside, outside_gate=outside_gate, note=note,
+                    start_outside=begin_outside if start_outside is not None else None)):
                 continue
         running = []
         for item, began, child in children:
