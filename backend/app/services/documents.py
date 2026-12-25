@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from app import errors
 from app.hashing import content_hash
 from app.models import Document, DocumentChunk, Prd, Project
+from app.services import citations as citations_svc
 from app.services import prds as prd_svc
 from app.services import spec_alignment
 from app.spec_store import Unreadable
@@ -287,6 +288,18 @@ def references_for(db: Session, *, prd_id: str | None = None, item_id: str | Non
 
 
 def put_document(
+    db: Session, *, project_id: str, kind: str, body: str, prd_id: str | None,
+    title: str = "", created_by: str = "", item_id: str | None = None,
+) -> dict:
+    """Write a preamble or reference row. The reply carries `diagram_problems` and
+    `unresolved_citations` for the body (GRPH-3011): always present, empty when the body was
+    checked and nothing was found, and never a reason to refuse the write."""
+    out = _put_document_row(db, project_id=project_id, kind=kind, body=body, prd_id=prd_id,
+                            title=title, created_by=created_by, item_id=item_id)
+    return out | citations_svc.write_feedback(db, project_id, body)
+
+
+def _put_document_row(
     db: Session, *, project_id: str, kind: str, body: str, prd_id: str | None,
     title: str = "", created_by: str = "", item_id: str | None = None,
 ) -> dict:

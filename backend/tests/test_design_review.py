@@ -626,3 +626,20 @@ def test_mcp_file_finding_carries_the_code_citation(client, auth, db, pid, world
     db.expire_all()
     c = db.get(DesignCorrection, body["result"]["structuredContent"]["correction_id"])
     assert (c.cited_path, c.cited_hash) == ("routing.py::warn", "h1")
+
+
+def test_put_document_names_a_citation_to_a_missing_item(db, pid):
+    """GRPH-3011: a citation that does not resolve comes back with its reason, and the row is
+    still written — an unresolved citation is reported, never a refusal."""
+    out = docs.put_document(
+        db, project_id=pid, kind="reference", title="Notes", prd_id=None, created_by=KEY,
+        body="Follows on from @item:GRPH-999999 and nothing else.\n")
+    assert out["unresolved_citations"] == [{"token": "@item:GRPH-999999", "reason": "no such item"}]
+    assert out["diagram_problems"] == []
+    assert db.get(Document, out["id"]) is not None
+
+
+def test_put_document_with_no_diagram_and_no_citation_answers_both_lists_empty(db, pid):
+    out = docs.put_document(db, project_id=pid, kind="preamble", body="Plain words only.\n",
+                            prd_id=None, created_by=KEY)
+    assert out["diagram_problems"] == [] and out["unresolved_citations"] == []
