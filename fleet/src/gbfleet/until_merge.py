@@ -1749,14 +1749,15 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                 observe.emit("review_ci_red", item=item, commit=head, job=job,
                              detail=f"{item}: CI failed at {head[:12]}: {job}")
             job_logs: dict = {}  # read each job's log once across both probes below
+            if planner is not None and _take_attestation_failure(
+                    planner, repo, branch, item, head, logged, job_logs, agent_id):
+                # GRPH-3025: scans passed, the box refused the receipt. Not the branch's fault.
+                # Asked first: its `Bad Gateway` also reads as a transport flake.
+                waiting.append(row)
+                continue
             if planner is not None and _rerun_transport_flake(
                     repo, branch, item, head, logged, job_logs):
                 # GRPH-1501: the check could not run; it was rerun, so wait for it.
-                waiting.append(row)
-                continue
-            if planner is not None and _take_attestation_failure(
-                    repo, branch, item, head, logged, job_logs):
-                # GRPH-3025: scans passed, the box refused the receipt. Not the branch's fault.
                 waiting.append(row)
                 continue
             if planner is not None and _return_or_block_ci_red(
@@ -1806,8 +1807,11 @@ def read_job_log(repo: Path, job_id: str) -> subprocess.CompletedProcess:
 
 #: The step's own message when the scanners passed and only the attestation write failed
 #: (`scan_ci._attest_error`, GRPH-3025). It is the box that failed, not the branch.
+#: Matches the message body: the job log prints `##[error]<message>` and drops the `title=`.
+#: `scans were clean;` is required. The step prints the rest of the line for a run whose scans
+#: did NOT pass too, and exits before it names the finding.
 _ATTEST_WRITE_FAILURE = re.compile(
-    r"scans_clean attestation failed.{0,400}?This is not a scan finding", re.S)
+    r"scans were clean; the attestation write to the box .*This is not a scan finding")
 #: Reruns of an attestation-write failure per head before the item is held, not bounced.
 ATTEST_RERUN_LIMIT = 3
 
@@ -1863,14 +1867,14 @@ def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
     return jobs
 
 
-def _take_attestation_failure(repo: Path, branch: str, item: str, head: str,
-                              logged: set, logs: dict) -> bool:
+def _take_attestation_failure(planner: Graphban, repo: Path, branch: str, item: str, head: str,
+                              logged: set, logs: dict, agent_id: str) -> bool:
     """True when the red is only a failed attestation write after clean scans (GRPH-3025).
 
-    The job's own log says "This is not a scan finding": the box answered 502/503/504 on every
-    write. That is not a branch defect, so it is never bounced and never counts an attempt.
-    The job is rerun up to `ATTEST_RERUN_LIMIT` times per head; after that the item waits in
-    review, named in the log as an attestation-write failure, until a person or the box acts.
+    The job's own log says the scans were clean and the box did not take the write. That is not
+    a branch defect, so it is never bounced and never counts an attempt. The item's record gets
+    one note per head saying so. The job is rerun up to `ATTEST_RERUN_LIMIT` times per head;
+    after that the item waits in review until a person or the box acts.
     """
     from . import propose
     if not branch:
@@ -1879,20 +1883,13 @@ def _take_attestation_failure(repo: Path, branch: str, item: str, head: str,
                               stderr_ok=False, logs=logs)
     if not jobs:
         return False
+    note_key = ("ci_attest_note", item, head)
+    if note_key not in logged and _note_attestation_failure(planner, item, head, jobs, agent_id):
+        logged.add(note_key)
     n = 0
     while ("ci_attest_rerun", item, f"{head}#{n + 1}") in logged:
         n += 1
-    if n < ATTEST_RERUN_LIMIT:
-        logged.add(("ci_attest_rerun", item, f"{head}#{n + 1}"))
-        for job in jobs:
-            try:
-                propose._gh(repo, "run", "rerun", "--job", job)
-            except (OSError, subprocess.SubprocessError):
-                break
-        observe.emit("review_ci_attestation_rerun", item=item, commit=head,
-                     detail=f"{item}: attestation-write failure, not a scan finding, at "
-                            f"{head[:12]}; rerun {','.join(jobs)} ({n + 1}/{ATTEST_RERUN_LIMIT})")
-    else:
+    if n >= ATTEST_RERUN_LIMIT:
         key = ("ci_attest_held", item, head)
         if key not in logged:
             logged.add(key)
@@ -1900,6 +1897,34 @@ def _take_attestation_failure(repo: Path, branch: str, item: str, head: str,
                          detail=f"{item}: attestation write to the box still failing at "
                                 f"{head[:12]} after {ATTEST_RERUN_LIMIT} reruns; scans were "
                                 "clean. Held in review, not bounced.")
+        return True
+    logged.add(("ci_attest_rerun", item, f"{head}#{n + 1}"))
+    for job in jobs:
+        try:
+            propose._gh(repo, "run", "rerun", "--job", job)
+        except (OSError, subprocess.SubprocessError):
+            break
+    observe.emit("review_ci_attestation_rerun", item=item, commit=head,
+                 detail=f"{item}: attestation-write failure, not a scan finding, at "
+                        f"{head[:12]}; rerun {','.join(jobs)} ({n + 1}/{ATTEST_RERUN_LIMIT})")
+    return True
+
+
+def _note_attestation_failure(planner: Graphban, item: str, head: str, jobs: list[str],
+                              agent_id: str) -> bool:
+    """Name the run on the item's record. False when the write was refused: retried next read."""
+    args: dict = {"id": item, "evidence": [{"kind": "note", "detail": (
+        f"gbfleet: CI red at {head[:12]} is an attestation-write failure, not a scan finding: "
+        f"the scans were clean and the box did not take the write (job {', '.join(jobs)}). "
+        f"Rerun up to {ATTEST_RERUN_LIMIT} times, then held in review. Not returned to the "
+        "author; no attempt counted.")}]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("review_ci_attestation_unrecorded", item=item, detail=str(exc))
+        return False
     return True
 
 

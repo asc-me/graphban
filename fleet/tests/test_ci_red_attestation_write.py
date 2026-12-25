@@ -5,20 +5,37 @@ Sabotage: make `_take_attestation_failure` return False and
 """
 from __future__ import annotations
 
+import importlib
 import json
 import subprocess
+import sys
+import urllib.error
 from pathlib import Path
 
 from gbfleet import propose, until, until_merge
+from gbfleet.client import ServerUnreachable
 
 ROW = {"id": "GRPH-1", "branch": "gb/x"}
 HEAD = "abcdef1234567890"
-LOG = (
-    "npm audit clean\n"
-    "::error title=scans_clean attestation failed::GRPH-1: scans were clean; the attestation "
-    "write to the box answered HTTP 502 after 3 attempts (HTTPError: HTTP Error 502: Bad "
-    "Gateway). This is not a scan finding.\n"
-)
+#: The Actions job log's form: the `::error title=...::` command is rendered as `##[error]` and
+#: its title is not in the log. The message is the step's own, so a rewording there fails here.
+STAMP = "2026-12-25T09:14:02.1234567Z "
+
+
+def _log(*, scans_passed: bool) -> str:
+    exc = urllib.error.HTTPError("https://box", 502, "Bad Gateway", None, None)
+    message = _scan_ci()._attest_error("GRPH-1", exc, scans_passed=scans_passed)
+    return (f"{STAMP}pip-audit fleet/ done\n{STAMP}##[error]{message}\n"
+            f"{STAMP}##[error]Process completed with exit code 1.\n")
+
+
+def _scan_ci():
+    scripts = Path(__file__).resolve().parents[2] / "scripts"
+    sys.path.insert(0, str(scripts))
+    try:
+        return importlib.import_module("scan_ci")
+    finally:
+        sys.path.remove(str(scripts))
 
 
 def _cp(out="", rc=0, err=""):
@@ -54,17 +71,64 @@ class _Planner:
         return {}
 
 
+def _read(planner, logged):
+    return until._ci_attested([ROW], Path("."), logged, planner=planner, agent_id="P")
+
+
+def test_the_log_is_the_line_actions_printed():
+    """The line quoted in GRPH-2942's bounce note, from PR 3863's Security scans job."""
+    assert ("##[error]GRPH-1: scans were clean; the attestation write to the box answered HTTP "
+            "502 after 3 attempts (HTTPError: HTTP Error 502: Bad Gateway). This is not a scan "
+            "finding.") in _log(scans_passed=True)
+
+
 def test_attestation_write_failure_reruns_and_never_bounces(monkeypatch):
-    calls = _forge(monkeypatch, LOG)
+    calls = _forge(monkeypatch, _log(scans_passed=True))
     planner = _Planner()
     logged: set = set()
     for _ in range(until_merge.ATTEST_RERUN_LIMIT + 2):
-        ready, waiting, blocked = until._ci_attested(
-            [ROW], Path("."), logged, planner=planner, agent_id="P")
-        assert (ready, waiting, blocked) == ([], [ROW], [])
-    assert not [c for c in planner.calls if c[0] == "bounce"]
+        assert _read(planner, logged) == ([], [ROW], [])
     reruns = [a for a in calls if a[:2] == ("run", "rerun")]
-    assert len(reruns) >= until_merge.ATTEST_RERUN_LIMIT
+    assert len(reruns) == until_merge.ATTEST_RERUN_LIMIT
+    # The only write is one note per head, and it leaves status and blocker alone.
+    [(tool, args)] = planner.calls
+    assert tool == "update_item" and set(args) == {"id", "agent_id", "evidence"}
+    [note] = args["evidence"]
+    assert note["kind"] == "note" and HEAD[:12] in note["detail"]
+    assert "attestation-write failure, not a scan finding" in note["detail"]
+
+
+def test_a_refused_note_is_written_on_the_next_read(monkeypatch):
+    _forge(monkeypatch, _log(scans_passed=True))
+
+    class Refuses(_Planner):
+        def call(self, tool, /, **args):
+            super().call(tool, **args)
+            if len(self.calls) == 1:
+                raise ServerUnreachable("HTTP 502")
+            return {}
+
+    planner = Refuses()
+    logged: set = set()
+    for _ in range(3):
+        assert _read(planner, logged) == ([], [ROW], [])
+    assert [tool for tool, _ in planner.calls] == ["update_item"] * 2
+
+
+def test_a_failed_write_after_a_finding_is_not_read_as_clean(monkeypatch):
+    """The step says "not a scan finding" here too, and exits before it names the finding.
+
+    Sabotage: drop `scans were clean;` from `_ATTEST_WRITE_FAILURE` and this is held forever.
+    """
+    log = _log(scans_passed=False)
+    assert "This is not a scan finding" in log
+    _forge(monkeypatch, log)
+    planner = _Planner()
+    logged: set = set()
+    _read(planner, logged)  # GRPH-1501: one rerun for the transport error
+    assert _read(planner, logged)[2] == [ROW]
+    assert "bounce" in [tool for tool, _ in planner.calls]
+    assert "attestation-write failure" not in json.dumps(planner.calls)
 
 
 def test_a_real_failure_with_other_text_still_bounces(monkeypatch):
