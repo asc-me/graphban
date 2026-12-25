@@ -489,3 +489,154 @@ class TestGetClient:
             lc.close()
         finally:
             db.close()
+
+
+# ---- The tracker stays authoritative (PRD-P136 §Linear on the record) ----
+
+_STATES = [
+    {"id": "s_backlog", "name": "Backlog", "type": "backlog"},
+    {"id": "s_todo", "name": "Todo", "type": "unstarted"},
+    {"id": "s_doing", "name": "In Progress", "type": "started"},
+    {"id": "s_done", "name": "Done", "type": "completed"},
+]
+
+
+def _fake_client(*, update_state_type: str | None):
+    """A LinearClient stand-in: answers the team-states query and the status
+    mutation, recording every GraphQL call."""
+    fake = MagicMock()
+    calls: list[tuple[str, dict]] = []
+
+    def graphql(query, variables=None):
+        calls.append((query, variables or {}))
+        if "workflowStates" in query:
+            return {"workflowStates": {"nodes": _STATES}}
+        if "UpdateIssueStatus" in query:
+            state = next(s for s in _STATES if s["id"] == variables["stateId"])
+            if update_state_type is not None:
+                state = {**state, "type": update_state_type}
+            return {"issueUpdate": {"success": True, "issue": {"id": variables["id"], "state": state}}}
+        if "AddComment" in query:
+            return {"commentCreate": {"success": True, "comment": {"id": "c1", "body": variables["body"]}}}
+        if "UpdateAssignee" in query:
+            return {"issueUpdate": {"success": True, "issue": {"id": variables["id"]}}}
+        raise AssertionError(f"unexpected query: {query}")
+
+    fake.graphql.side_effect = graphql
+    return fake, calls
+
+
+class TestWriteBackSet:
+    def test_write_back_set_is_status_comments_assignee(self):
+        assert linear.WRITE_BACK_FIELDS == frozenset({"status", "comment", "assignee"})
+        assert "description" in linear.NEVER_WRITTEN_BACK
+        assert not linear.WRITE_BACK_FIELDS & linear.NEVER_WRITTEN_BACK
+
+    def test_description_write_back_refused_naming_why(self):
+        with pytest.raises(linear.LinearError, match="never written back"):
+            linear.check_write_back("description")
+
+    def test_field_outside_set_refused(self):
+        with pytest.raises(linear.LinearError, match="not in the Linear write-back set"):
+            linear.check_write_back("title")
+
+    @pytest.mark.parametrize("field_name", ["status", "comment", "assignee"])
+    def test_write_back_fields_allowed(self, field_name):
+        linear.check_write_back(field_name)
+
+    def test_no_mutation_writes_description(self):
+        mutations = [
+            linear._UPDATE_STATUS_MUTATION,
+            linear._ADD_COMMENT_MUTATION,
+            linear._UPDATE_ASSIGNEE_MUTATION,
+        ]
+        for m in mutations:
+            assert "description" not in m
+
+    def test_adapter_has_no_description_writer(self):
+        names = [n for n in dir(linear) if "description" in n.lower()]
+        assert names == []
+
+
+class TestStatusWriteBackMapping:
+    @pytest.mark.parametrize("status,state_id,canonical", [
+        ("backlog", "s_todo", "backlog"),
+        ("in_progress", "s_doing", "in_progress"),
+        ("review", "s_doing", "in_progress"),
+        ("done", "s_done", "done"),
+    ])
+    def test_status_maps_through_state_type(self, status, state_id, canonical):
+        fake, calls = _fake_client(update_state_type=None)
+        issue = linear.update_issue_status(fake, "iss_1", status, "team_1")
+        mutation_vars = [v for q, v in calls if "UpdateIssueStatus" in q]
+        assert mutation_vars == [{"id": "iss_1", "stateId": state_id}]
+        assert issue["canonical_status"] == canonical
+        assert issue["canonical_status"] == linear.LINEAR_STATE_TYPE_TO_STATUS[issue["state"]["type"]]
+
+    def test_canonical_status_follows_the_tracker_not_the_request(self):
+        # The tracker is authoritative: if Linear answers with a different state
+        # type than asked for, Graphban records what Linear says.
+        fake, _ = _fake_client(update_state_type="canceled")
+        issue = linear.update_issue_status(fake, "iss_1", "in_progress", "team_1")
+        assert issue["canonical_status"] == linear.LINEAR_STATE_TYPE_TO_STATUS["canceled"] == "done"
+
+    def test_invalid_status_refused_before_any_call(self):
+        fake, calls = _fake_client(update_state_type=None)
+        with pytest.raises(linear.LinearError, match="Invalid status"):
+            linear.update_issue_status(fake, "iss_1", "blocked", "team_1")
+        assert calls == []
+
+    def test_comment_and_assignee_still_write_back(self):
+        fake, calls = _fake_client(update_state_type=None)
+        assert linear.add_comment(fake, "iss_1", "hi")["body"] == "hi"
+        linear.update_assignee(fake, "iss_1", None)
+        assert [("AddComment" in q, "UpdateAssignee" in q) for q, _ in calls] == [
+            (True, False), (False, True),
+        ]
+
+
+class TestDescriptionNeverFingerprinted:
+    def test_sync_engine_refuses_description_fingerprint(self, client):
+        from app.db import SessionLocal
+        from app.services import sync_engine
+        db = SessionLocal()
+        try:
+            with pytest.raises(ValueError, match="never written back"):
+                sync_engine.fingerprint_write(
+                    db, link_id="trl_x", issue_id="iss_1",
+                    field_name="description", expected_version="v1",
+                )
+        finally:
+            db.close()
+
+
+class TestUnlinkLeavesMirror:
+    def test_unlink_keeps_mirrored_rows(self, client):
+        from app.db import SessionLocal
+        from app.models import Organization, TrackerLink
+        from app.services import sync_engine
+        db = SessionLocal()
+        try:
+            if db.get(Organization, "org_unlink") is None:
+                db.add(Organization(id="org_unlink", name="Unlink Org"))
+                db.commit()
+            link = TrackerLink(
+                id="trl_unlink", org_id="org_unlink", project_id="core",
+                tracker_kind="linear", tracker_team_id="t1", tracker_team_name="Eng",
+                authority=True, field_mapping={}, write_back_comment=True,
+            )
+            db.add(link)
+            db.commit()
+            issue = linear.LinearIssue(
+                id="lin_unlink", identifier="ENG-1", title="T", description="D",
+                assignee_id=None, assignee_name=None, state_id="s1", state_name="Todo",
+                state_type="unstarted", team_id="t1", team_name="Eng", labels=[],
+                updated_at="2026-12-25T00:00:00Z", url="https://linear.app/i/ENG-1",
+            )
+            sync_engine.mirror_issue(db, link_id=link.id, issue=issue)
+            linear.link_integration(db, access_token="tok", workspace_id="ws", workspace_name="W")
+            assert linear.unlink_integration(db) is True
+            db.expire_all()
+            assert sync_engine.get_mirror(db, issue_id="lin_unlink") is not None
+        finally:
+            db.close()
