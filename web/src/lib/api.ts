@@ -283,6 +283,9 @@ export interface GitLabAccountView {
   /** Of those, the ones past their window whose revocation GitLab has not accepted: each is
    *  still live at GitLab until GitLab's own expiry, the next midnight UTC. */
   minted_revocations_failed: number;
+  /** Reach per granted project, GitLab's answer (GRPH-2863). `reason` is null when
+   *  `reachable`; an `unreachable` project says why, never an empty pipeline list. */
+  projects?: { project_id: string; repo_url: string; reach: string; reason: string | null }[];
 }
 /** POST /api/settings/installations/{id}/gitlab/rotate. Rotation names the current token by
  *  its fingerprint; without `token`, GitLab rotates the stored token itself. */

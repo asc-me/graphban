@@ -412,6 +412,12 @@ export function GitLabTokenRow({ installationId, account }: {
         </span>
       </div>
       <div className="font-mono text-small text-faint">Token {account.token_fingerprint}</div>
+      {(account.projects ?? []).filter((p) => p.reach !== "reachable").map((p) => (
+        <div key={p.repo_url} data-testid={`gitlab-reach-${p.repo_url}`}
+          className={cn("text-body", p.reach === "unreachable" ? "text-danger" : "text-faint")}>
+          {p.repo_url}: {p.reach}{p.reason ? ` — ${p.reason}` : ""}
+        </div>
+      ))}
       {account.minted_revocations_failed > 0 && (
         <div className="text-body text-danger" data-testid="gitlab-revocations-failed">
           {account.minted_revocations_failed === 1
