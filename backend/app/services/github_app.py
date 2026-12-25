@@ -158,8 +158,19 @@ def _base_url() -> str:
     return (settings.app_base_url or "").rstrip("/")
 
 
-def manifest(db: Session, *, org: str, name: str, started_by: str = "") -> dict:
+#: Where an App can be created: an organization, or the operator's own personal account
+#: (GRPH-3051 — an outside builder posts review verdicts from an App under their own account).
+ACCOUNT_TYPES = ("org", "user")
+
+
+def manifest(db: Session, *, org: str = "", name: str, started_by: str = "",
+             account: str = "org") -> dict:
     """Prepare the manifest and the one-click URL the operator opens on GitHub.
+
+    `account="org"` creates the App in the organization `org`; `account="user"` creates it
+    under whichever personal account is signed in to GitHub when the operator opens the URL
+    (`org` is then optional and only shown back). Either way the App is private
+    (`public: False`), so it can be installed only on the account that owns it.
 
     No `hook_attributes` and no `default_events`: nothing here needs a webhook. The box reads
     CI by polling (services/ci_pull.py), and a webhook would need an inbound route GitHub can
@@ -167,8 +178,12 @@ def manifest(db: Session, *, org: str, name: str, started_by: str = "") -> dict:
     """
     org = (org or "").strip()
     name = (name or "").strip()
-    if not org:
-        raise GitHubAppError("name the GitHub organization the App should be created in")
+    account = (account or "org").strip().lower()
+    if account not in ACCOUNT_TYPES:
+        raise GitHubAppError(f"account must be one of {list(ACCOUNT_TYPES)}")
+    if account == "org" and not org:
+        raise GitHubAppError("name the GitHub organization the App should be created in, or "
+                             "create it under your personal account instead")
     if not name:
         raise GitHubAppError("name the App — GitHub requires a name and it must be unique")
     base = _base_url()
@@ -196,7 +211,9 @@ def manifest(db: Session, *, org: str, name: str, started_by: str = "") -> dict:
         "default_permissions": dict(PERMISSIONS),
     }
     return {
-        "url": f"{GITHUB}/organizations/{org}/settings/apps/new?state={state}",
+        "url": (f"{GITHUB}/settings/apps/new?state={state}" if account == "user"
+                else f"{GITHUB}/organizations/{org}/settings/apps/new?state={state}"),
+        "account": account,
         "manifest": body,
         "state": state,
         "redirect_url": redirect_url,

@@ -4799,6 +4799,22 @@ def _red_at(arrived: list, head: str) -> tuple[dict, list[str]] | None:
     return None
 
 
+#: What `scripts/attest_ci.py` writes in a failed receipt when it names the failing tests, says
+#: why it could not, or says a job was killed and so has none (GRPH-3088).
+CI_RED_CAUSE_MARKS = ("first failing tests: ", "no failing test named: ", "timed out: ")
+
+
+def _red_cause(why: list[str]) -> str:
+    """The failure details CI wrote, plus a plain statement when they name no failing test and
+    give no reason. A job name alone reads as complete and is not (GRPH-3088)."""
+    if not why:
+        return "CI named no failing job and no failing test, and did not say why"
+    text = "; ".join(why)
+    if any(mark in text for mark in CI_RED_CAUSE_MARKS):
+        return text
+    return f"{text}; CI's receipt names no failing test and does not say why"
+
+
 def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str | None,
                        lease_seconds: int = DEFAULT_LEASE_SECONDS) -> bool:
     """Bounce a row parked `not_yet_unchanged` when CI answers red on the held head (GRPH-2025).
@@ -4832,7 +4848,7 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
         return False
     att, why = red
     run = str(att.get("run_ref") or "") or "no run url recorded"
-    jobs = "; ".join(why) if why else "CI named no failing job"
+    jobs = _red_cause(why)
     hold = WITHHELD_REVIEW_WAIT if saved.get("head") == held_head else WITHHELD_NOT_YET
     reason = (f"{CI_RED_BOUNCE_PREFIX} {items_svc.CI_PREDICATE} failed at {held_head[:12]}, "
               f"the head reviewers held for CI ({hold}) — failing: {jobs}; "
@@ -5154,6 +5170,12 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
             "with extra steps. Redeem your own enrolment seat at register_agent, or declare "
             "a distinct capabilities.instance, or use a per-role credential"
         )
+    # GRPH-3051. An outside review whose pull request moved on during the review: the verdict
+    # is saved on the item, nothing is posted, and the item waits for a review of the new head.
+    from app.services import pr_verdict
+    if pr_verdict.hold_if_stale(db, item, kind=pr_verdict.APPROVE, agent_id=agent_id,
+                                commit=commit, evidence=evidence):
+        return item
     # The adversarial gate (PRD-17 D9). Reviewer and adversary are different jobs and must not
     # become one habit: a reviewer CONVERGES — the queue is three deep and an agent that blocks
     # everything is a bad reviewer — while an adversary DIVERGES, where finding nothing is
@@ -5598,6 +5620,10 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     remember_gate_work(db, item.id, work_before)
     observations_svc.on_sign_off(db, item, fresh)
     observations_svc.on_rules_passed(db, item, SIGN_OFF_RULES, work=rule_work)
+    # GRPH-3051. The approving review on the pull request, after the verdict is committed:
+    # a post that fails is recorded on the item and retried, and never undoes the sign-off.
+    pr_verdict.post_verdict(db, item, kind=pr_verdict.APPROVE, agent_id=agent_id,
+                            commit=commit)
     return item
 
 
@@ -5837,6 +5863,12 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
         refusal = blocks_svc.bounce_refusal(item.description or "", reason)
         if refusal:
             raise ValueError(refusal)
+    # GRPH-3051. The head of an outside review's pull request moved during the review: the
+    # findings are saved on the item, nothing is posted, and it stays in review for the new head.
+    from app.services import pr_verdict
+    if not unmerged and pr_verdict.hold_if_stale(
+            db, item, kind=pr_verdict.REQUEST_CHANGES, agent_id=agent_id, reason=reason):
+        return item
     release_reservations(db, item_id=item.id)
     author = None if needs_tier else item.built_by
     item.status = "next"
@@ -5882,6 +5914,11 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     db.refresh(item)
     from app.services import observations as observations_svc
     observations_svc.on_bounce(db, item)
+    if not unmerged:
+        # GRPH-3051. The review requesting changes, one thread per finding naming a file and
+        # line. Posted after the bounce is committed; a failed post is recorded and retried.
+        pr_verdict.post_verdict(db, item, kind=pr_verdict.REQUEST_CHANGES,
+                                agent_id=agent_id, reason=reason)
     return item
 
 

@@ -8,6 +8,8 @@ for a person.
 """
 from __future__ import annotations
 
+import pytest
+
 from app.services import fleet as fleet_svc
 from app.services import items as items_svc
 from tests.test_claim_review_not_yet import HEAD, _park, _ready
@@ -18,12 +20,13 @@ RUN = "https://github.com/o/r/actions/runs/46197397810"
 JOBS = "backend-sqlite failed; backend-postgres (2) failed; backend-postgres (4) failed"
 
 
-def _post(client, key, item, *, passed: bool, commit: str = HEAD) -> None:
+def _post(client, key, item, *, passed: bool, commit: str = HEAD,
+          detail: str = JOBS) -> None:
     _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [{
         "kind": "attestation", "adapter": "github-actions", "commit": commit,
         "run_ref": RUN, "branch": "gb/p95",
         "predicates": [{"name": items_svc.CI_PREDICATE, "passed": passed,
-                        "detail": JOBS if not passed else "CI passed"}]}]}))
+                        "detail": detail if not passed else "CI passed"}]}]}))
 
 
 def test_a_red_suite_green_on_the_held_head_bounces_it_to_next(client, key, proj, db):
@@ -76,3 +79,28 @@ def test_a_red_suite_green_on_a_blocked_review_row_leaves_the_persons_hold(clien
     _post(client, key, item, passed=False)
     row = _stored(db, item)
     assert row.status == "review" and row.blocker
+
+
+_NO_CAUSE = "CI's receipt names no failing test and does not say why"
+_NAMED = "CI failed on gb/p95 — failing jobs: backend-sqlite; first failing tests: tests/t.py::test_a"
+_WHY = ("CI failed on gb/p95 — failing jobs: backend-sqlite; no failing test named: Backend "
+        "tests (SQLite) (2/3) — its job log could not be read (HTTP 403)")
+
+
+@pytest.mark.parametrize("detail,said,flagged", [
+    (_NAMED, "tests/t.py::test_a", False),
+    (_WHY, "its job log could not be read (HTTP 403)", False),
+    # What run 51852527978 posted: a job name and nothing else.
+    ("CI failed on gb/p95 — failing jobs: backend-sqlite", _NO_CAUSE, True),
+    ("", "CI named no failing job and no failing test, and did not say why", False),
+], ids=["named", "says_why", "job_only", "no_detail"])
+def test_the_bounce_of_a_held_head_names_the_tests_or_says_why_not(
+        client, key, proj, db, detail, said, flagged):
+    """GRPH-3088. Sabotage: build the reason from `"; ".join(why)` alone. `job_only` fails."""
+    planner, item = _ready(client, key, db)
+    _park(client, key, proj, db, planner, item)
+    _post(client, key, item, passed=False, detail=detail)
+    row = _stored(db, item)
+    assert row.status == "next"
+    assert said in row.bounce_reason, row.bounce_reason
+    assert (_NO_CAUSE in row.bounce_reason) is flagged

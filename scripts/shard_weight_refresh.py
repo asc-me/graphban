@@ -12,12 +12,13 @@ The item is filed with `GRAPHBAN_GATE_KEY`, the credential CI already uses to
 attest. The server lets that key only find or file this one kind of item.
 
 Called from a step in the `ci` gate job, after the checkout (`fetch-depth: 0`).
-An empty `--base` means this tree is main (a push, not a pull request): there
-are no "new" files, and the count is the tree's own.
+An empty `--base` means a push, not a pull request: there are no "new" files.
 
 GRPH-2908. For a pull request, `--base` is the base recorded on the PR event,
 which can predate main's current tip. It names the PR's own new files only.
-Main's count comes from main's tip, fetched here from `--main-remote` /
+GRPH-3086. A pushed commit can be behind main's tip too, by the time its run gets
+here, so its own tree is not counted as main either. For both kinds of run, main's
+count comes from main's tip, fetched here from `--main-remote` /
 `--main-branch`. If that tip cannot be read, main is not judged and nothing is
 filed: a stale base once refiled a refresh that had already merged.
 
@@ -45,6 +46,10 @@ TAGS = ["bug", "maintenance", "shard-weight"]
 #: Where the fetched main tip is kept. A private ref, deleted before each fetch,
 #: so a failed fetch cannot leave an older tip to be read as current.
 MAIN_TIP_REF = "refs/shard-weight/main-tip"
+
+#: The summary line when the item the ledger named is finished but not merged.
+AWAITING_MERGE = ("{key} is done and waiting to land on main, so no second refresh "
+                  "item was filed.")
 
 #: The summary line when main's tip could not be read.
 MAIN_NOT_JUDGED = ("Main was not judged: could not read the current tip of main "
@@ -146,10 +151,10 @@ def judge(base: str, head: str, sharding, *, main: str | None = None,
     An unreadable base must not be treated as "every file is new", and must not
     file off a count taken from the wrong tree.
 
-    For a pull request (`base` set), new files are named against `base` and
-    main's count is taken from `main`, the current tip of main. With no `main`
-    the verdict carries `main_judged: False` and is never over the limit, so
-    nothing is filed off the PR's possibly stale base (GRPH-2908).
+    New files are named against `base`; a push has no `base` and names none. Main's
+    count is taken from `main`, the current tip of main. With no `main` the verdict
+    carries `main_judged: False` and is never over the limit, so nothing is filed
+    off a PR's stale base (GRPH-2908) or an older pushed commit (GRPH-3086).
     """
     head = (head or "").strip() or "HEAD"
     base = (base or "").strip()
@@ -158,10 +163,8 @@ def judge(base: str, head: str, sharding, *, main: str | None = None,
             "could not read the base tree, so this run did not judge shard weights")
     head_files = _files_at(head)
     head_weights = _weights_at(head)
-    # A push to main has no base sha. This tree is main: no file is "new".
-    if not base:
-        return sharding.pr_weight_verdict(
-            head_files, head_files, head_weights, head_weights)
+    # A push has no base sha. Compared with itself, no file is "new".
+    base = base or head
     if not _commit_exists(base):
         raise Unreadable(
             "could not read the base tree, so this run did not judge shard weights")
@@ -280,18 +283,16 @@ def find_open(url: str, key: str) -> dict | None:
 def _main(argv: list[str] | None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--base", default="",
-                    help="pull request base sha; empty means this tree is main")
+                    help="pull request base sha; empty means a push")
     ap.add_argument("--head", default="",
                     help="head sha; defaults to HEAD")
     ap.add_argument("--main-remote", default="origin",
-                    help="remote to fetch main's current tip from (pull requests only)")
+                    help="remote to fetch main's current tip from")
     ap.add_argument("--main-branch", default="main",
-                    help="branch whose tip is main (pull requests only)")
+                    help="branch whose tip is main")
     args = ap.parse_args(argv)
     sharding = load_sharding()
-    main_sha = main_error = None
-    if (args.base or "").strip():
-        main_sha, main_error = fetch_main_tip(args.main_remote, args.main_branch)
+    main_sha, main_error = fetch_main_tip(args.main_remote, args.main_branch)
     try:
         verdict = judge(args.base, args.head, sharding,
                         main=main_sha, main_error=main_error)
@@ -299,8 +300,8 @@ def _main(argv: list[str] | None) -> int:
         print(f"::warning title=Shard weights not judged::{exc}")
         return 0
     if verdict.get("main_judged") is False:
-        # Main's count is unknown. Neither file nor look up: an answer off the
-        # PR's base is the stale count this guards against (GRPH-2908).
+        # Main's count is unknown. Neither file nor look up: an answer off the PR's
+        # base or the pushed commit is the stale count this guards against (GRPH-2908).
         why = verdict.get("main_error") or "unknown"
         print(f"::warning title=Main shard weights not judged::{why}")
         text = sharding.weight_summary(verdict)
@@ -333,6 +334,8 @@ def _main(argv: list[str] | None) -> int:
     item_key, file_note = outcome(
         verdict, ledger=ledger, found=found, filed=filed, error=error)
     text = sharding.weight_summary(verdict, item_key=item_key, file_note=file_note)
+    if item_key and isinstance(filed, dict) and filed.get("status") == "done":
+        text = f"{text}\n{AWAITING_MERGE.format(key=item_key)}"
     if error and not verdict.get("main_over_limit"):
         # A failed lookup is not "no refresh item is open".
         extra = f"Could not look up an open refresh item: {error}."
