@@ -28,13 +28,22 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Installation, InstallationCatalog, SyncLink, SyncProject, utcnow
+from app.models import (
+    Installation,
+    InstallationCatalog,
+    InstallationToken,
+    SyncLink,
+    SyncProject,
+    utcnow,
+)
+from app.security import secrets as secret_store
 from app.services import projects
 from app.services.code_sync import NotLinked, _console_auth
 from app.services.project_sync_client import CONTRACT, RELEASE_BEFORE_REQUEST, TIMEOUT
@@ -294,6 +303,8 @@ class TokenResult:
     reset_at: str | None = None
     #: The org answered that it cannot mint. No further pull is made for this installation.
     org_secret_gone: bool = False
+    #: `forge_token` only: the token came from the box's cache and no request was made.
+    cached: bool = False
 
 
 def installation_token(db: Session, *, installation_id: str, repo: str,
@@ -352,3 +363,68 @@ def installation_token(db: Session, *, installation_id: str, repo: str,
     holder = data.get("holder")
     return TokenResult(status="refused", reason=detail,
                        holder=holder if isinstance(holder, str) else None)
+
+
+# ---- the on-demand token cache (GRPH-2870) ---------------------------------------------------
+
+def _expiry(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _aware(when: datetime) -> datetime:
+    # SQLite hands a timezone column back naive; it was written as UTC.
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def forge_token(db: Session, *, installation_id: str, repo: str, now: datetime | None = None,
+                transport: httpx.BaseTransport | None = None) -> TokenResult:
+    """A token for one forge call on `repo`, minted only when the box has none that is live.
+
+    The same on-demand rule for every forge — GitHub, GitLab and Origin: the box mints when
+    its cached token for this installation and repository is missing or past `expires_at`,
+    and reuses it otherwise. There is no refresh timer. The token a call started with is the
+    caller's to keep; a later mint replaces only the cache. So a drain that outlives one
+    token (Origin's last 15 minutes) does not abort — its next call here mints a new one.
+
+    Every refusal `installation_token` makes before a request (no row, a connector this box
+    does not know, an org secret that is gone, a repository that is not `host/owner/name`) is
+    made here first, so a stopped installation never hands out a cached token. A minted token
+    whose expiry this box cannot read is returned and not cached.
+    """
+    now = _aware(now or utcnow())
+    inst = db.get(Installation, installation_id)
+    try:
+        repo_name = projects.normalize_repo_url(repo)
+    except ValueError:
+        repo_name = ""
+    if (inst is None or inst.connector not in projects.KNOWN_CONNECTORS or inst.token_stop
+            or not repo_name):
+        return installation_token(db, installation_id=installation_id, repo=repo,
+                                  transport=transport)
+    row = db.scalar(select(InstallationToken).where(
+        InstallationToken.installation_id == inst.id, InstallationToken.repo == repo_name))
+    if row is not None and _aware(row.expires_at) > now:
+        return TokenResult(status="ok", token=secret_store.decrypt(row.token),
+                           expires_at=_aware(row.expires_at).isoformat(), forge=row.forge,
+                           cached=True)
+    out = installation_token(db, installation_id=installation_id, repo=repo,
+                             transport=transport)
+    if out.status != "ok":
+        return out
+    expires = _expiry(out.expires_at)
+    if expires is None or expires <= now:
+        log.info("installations token for %s: expiry unreadable or past, not cached", inst.id)
+        return out
+    if row is None:
+        row = InstallationToken(installation_id=inst.id, repo=repo_name)
+        db.add(row)
+    row.token, row.forge = secret_store.encrypt(out.token), out.forge
+    row.expires_at, row.minted_at = expires, now
+    db.commit()
+    return out
