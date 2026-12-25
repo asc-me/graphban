@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import stat
-import tomllib
+import sys
 from pathlib import Path
 
 import pytest
 
 from gbagent import config
 
-REPO = Path(__file__).resolve().parents[2]
+#: The stand-in pnpm is a `#!/bin/sh` script; Windows cannot exec one without a shell.
+_posix = pytest.mark.skipif(sys.platform == "win32", reason="stand-in pnpm is a sh script")
 
 
 def _root(tmp_path, entries: str) -> Path:
@@ -31,21 +32,17 @@ def _fake_pnpm(tmp_path, monkeypatch, code=0) -> Path:
     return log
 
 
-def test_repo_installs_web_dependencies_from_web(tmp_path, monkeypatch):
+@_posix
+def test_pnpm_install_runs_from_web(tmp_path, monkeypatch):
+    # Corepack reads the pnpm pin from the directory it starts in, so the install must start
+    # in web/. The config is the test's own: `.gbagent.toml` switches in a later item.
     log = _fake_pnpm(tmp_path, monkeypatch)
-    work = tmp_path / "wt"
-    (work / "web").mkdir(parents=True)
-    data = tomllib.loads((REPO / config.CONFIG_NAME).read_text())
-    pnpm = [e for e in data["setup"]["commands"] if "pnpm" in str(e)]
-    assert len(pnpm) == 1 and "--frozen-lockfile" in pnpm[0]["run"]
-    (work / config.CONFIG_NAME).write_text(
-        '[tests]\ncommand = "git hi"\n[setup]\ncommands = [{ run = "%s", cwd = "%s" }]\n'
-        % (pnpm[0]["run"], pnpm[0]["cwd"])
-    )
-    config.prepare(work)
-    assert Path(log.read_text().strip()).name == "web"
+    root = _root(tmp_path, '{ run = "pnpm install --frozen-lockfile", cwd = "web" }')
+    assert config.prepare(root) == ["pnpm install --frozen-lockfile"]
+    assert Path(log.read_text().strip()) == (root / "web").resolve()
 
 
+@_posix
 def test_plain_string_runs_in_root(tmp_path, monkeypatch):
     log = _fake_pnpm(tmp_path, monkeypatch)
     root = _root(tmp_path, '"pnpm install"')
@@ -61,9 +58,23 @@ def test_bad_directory_refuses_and_names_entry(tmp_path, cwd):
     assert "'true'" in str(exc.value) and cwd in str(exc.value)
 
 
+@_posix
 def test_failure_names_directory(tmp_path, monkeypatch):
     _fake_pnpm(tmp_path, monkeypatch, code=1)
     root = _root(tmp_path, '{ run = "pnpm install", cwd = "web" }')
     with pytest.raises(config.SetupFailed) as exc:
         config.prepare(root)
     assert str(root.resolve() / "web") in str(exc.value)
+
+
+def test_table_entry_without_run_refuses(tmp_path):
+    root = _root(tmp_path, '{ cwd = "web" }')
+    with pytest.raises(config.SetupFailed, match="no `run`"):
+        config.prepare(root)
+
+
+def test_bad_entry_names_setup_not_tests(tmp_path):
+    root = _root(tmp_path, "3")
+    with pytest.raises(config.ConfigRefused) as exc:
+        config.prepare(root)
+    assert "[setup]" in str(exc.value) and "[tests]" not in str(exc.value)
