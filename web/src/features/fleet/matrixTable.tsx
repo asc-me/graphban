@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Link } from "react-router-dom";
 
+import { AgentFace } from "@/components/kit/AgentFace";
 import { FETCH_FAILED, PlannerError, TableSkeleton } from "@/components/planner/PlannerStates";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/cn";
@@ -386,6 +387,14 @@ function TierMapForm({ cells, saving, clearing, saveError, clearError, onSave, o
                   return (
                     <td key={tier} className="px-3 py-2">
                       <div className="flex min-w-[13rem] items-start gap-2">
+                        {/* GRPH-2942: the face of the model family this cell runs — the draft's
+                            pick, else the packaged model. The harness names the vendor. */}
+                        <AgentFace
+                          size={16}
+                          vendor={harness}
+                          model={value ?? cell.packaged_model ?? ""}
+                          className="mt-1"
+                        />
                         {/* `measured.grade` is the letter; null (unmeasured or below the floor) is "–". */}
                         <span
                           className={cn(
