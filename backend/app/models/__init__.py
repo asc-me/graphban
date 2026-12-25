@@ -2817,6 +2817,9 @@ class SyncState(Base):
     prd_id: Mapped[str] = mapped_column(String, primary_key=True)
     file_name: Mapped[str] = mapped_column(String, default="")
     last_hash: Mapped[str] = mapped_column(String, default="")
+    # The store object's hash (sha256 of its bytes) after the last sync (GRPH-3017): a run
+    # reads the body only when the listed hash differs. "" matches nothing.
+    object_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

@@ -926,6 +926,192 @@ def test_the_credential_path_is_never_shown_on_the_console(client, auth, tmp_pat
     assert str(cred) not in str(fact)
 
 
+# ---- GRPH-3017: sync takes the configured adapter; reads only changed bodies; manifest last ----
+
+import json  # noqa: E402
+
+from app.models import SyncState  # noqa: E402
+from app.services import sync_storage  # noqa: E402
+from app.spec_store import PrefixedStore, SpecStore, content_hash  # noqa: E402
+
+
+class MemoryStore(SpecStore):
+    """In-memory adapter that counts calls; `fail_on_put=n` raises on the n-th put."""
+
+    name = "memory"
+
+    def __init__(self, fail_on_put: int | None = None):
+        self.objects: dict[str, bytes] = {}
+        self.gets: list[str] = []
+        self.puts: list[str] = []
+        self.fail_on_put = fail_on_put
+
+    def list(self, prefix=""):
+        return [{"path": p, "hash": content_hash(b), "size": len(b)}
+                for p, b in sorted(self.objects.items()) if p.startswith(prefix)]
+
+    def get(self, path):
+        self.gets.append(path)
+        return self.objects.get(path)
+
+    def put(self, path, data, if_hash=None):
+        self.puts.append(path)
+        if self.fail_on_put is not None and len(self.puts) == self.fail_on_put:
+            raise OSError("store went away")
+        self.objects[path] = data
+        return content_hash(data)
+
+    def delete(self, path):
+        self.objects.pop(path, None)
+
+
+def _ledger():
+    db = SessionLocal()
+    prds = {p.id: (p.body, p.version, p.status) for p in prd_svc.list_prds(db, project_id="sync")}
+    states = db.query(SyncState).count()
+    db.close()
+    return prds, states
+
+
+def test_unset_spec_store_reads_a_previous_version_folder_as_in_sync(client, auth, tmp_path,
+                                                                      monkeypatch):
+    assert settings.spec_store == "local"
+    _project(client, auth)
+    for i in range(3):
+        _prd(f"Old {i}", f"# Old {i}\n\nbody {i}\n")
+    _configure(client, auth, tmp_path)
+    db = SessionLocal()
+    drive_sync.sync(db, "sync", root_dir=tmp_path / "sync")
+    # The previous version recorded no object hash and wrote no manifest.
+    for st in db.query(SyncState).all():
+        st.object_hash = ""
+    db.commit()
+    db.close()
+    (tmp_path / "sync" / "manifest.json").unlink()
+    before = {p.name: p.read_bytes() for p in (tmp_path / "sync" / "PRDs").iterdir()}
+    puts = []
+    real_put = drive_sync.LocalFolderBackend.put
+    monkeypatch.setattr(drive_sync.LocalFolderBackend, "put",
+                        lambda self, path, data, if_hash=None: (puts.append(path),
+                                                                real_put(self, path, data))[1])
+    ran = client.post(f"{URL}/run?project_id=sync", headers=auth).json()["run"]
+    assert ran["in_sync"] == 3 and ran["export_status"] == "ok"
+    assert ran["exported"] == ran["updated_file"] == ran["updated_db"] == ran["imported"] == []
+    assert [p for p in puts if p.startswith("PRDs/")] == []
+    assert {p.name: p.read_bytes() for p in (tmp_path / "sync" / "PRDs").iterdir()} == before
+
+
+def test_run_takes_the_configured_adapter(client, auth, tmp_path, monkeypatch):
+    _project(client, auth)
+    pid = _prd("Remote", "# Remote\n\nbody\n")
+    _configure(client, auth, tmp_path)
+    mem = MemoryStore()
+    monkeypatch.setattr(sync_storage, "configured_store", lambda: mem)
+    ran = client.post(f"{URL}/run?project_id=sync", headers=auth).json()["run"]
+    assert ran["exported"] == [pid]
+    assert any(p.startswith("sync/PRDs/") for p in mem.objects)
+    assert "sync/manifest.json" in mem.objects
+    assert not (tmp_path / "sync").exists()  # nothing went to the local folder
+
+
+def test_corrupt_manifest_is_replaced_from_the_ledger_and_not_read(client, auth):
+    _project(client, auth)
+    a = _prd("Alpha", "# Alpha\n\nbody\n")
+    b = _prd("Beta", "# Beta\n\nbody\n")
+    mem = MemoryStore()
+    mem.objects["manifest.json"] = b'{"documents": [ {"id": "GHOST", not json'
+    db = SessionLocal()
+    rep = drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    assert rep["export_status"] == "ok"
+    assert "manifest.json" not in mem.gets
+    manifest = json.loads(mem.objects["manifest.json"])
+    docs = {d["id"]: d for d in manifest["documents"]}
+    assert set(docs) == {a, b}
+    for d in docs.values():
+        assert d["kind"] == "prd" and d["path"] in mem.objects
+        assert set(d) == {"id", "kind", "title", "version", "content_hash", "path"}
+
+
+def test_interrupted_run_keeps_what_it_wrote_and_the_next_run_writes_the_rest(client, auth):
+    _project(client, auth)
+    for i in range(4):
+        _prd(f"Spec {i}", f"# Spec {i}\n\nbody {i}\n")
+    ledger_before = _ledger()
+    mem = MemoryStore(fail_on_put=3)
+    db = SessionLocal()
+    rep = drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    written = [p for p in mem.objects if p.startswith("PRDs/")]
+    # 1. the two objects written before the failure are kept
+    assert sorted(written) == sorted(mem.puts[:2]) and len(written) == 2
+    # 2. no manifest lists an absent object: none was written
+    assert "manifest.json" not in mem.objects
+    # 3. reported failed with a written count of two
+    assert rep["export_status"] == "failed" and rep["written"] == 2 and rep["error"]
+    # 4. no ledger row changed (PRDs and sync state)
+    assert _ledger() == ledger_before
+    failed_path = mem.puts[2]
+    first_written = set(mem.puts[:2])
+
+    counting = MemoryStore()
+    counting.objects = dict(mem.objects)
+    db = SessionLocal()
+    rep2 = drive_sync.sync(db, "sync", backend=counting)
+    db.close()
+    assert rep2["export_status"] == "ok"
+    prd_puts = counting.puts[:-1]
+    assert counting.puts[-1] == "manifest.json"
+    assert not first_written & set(prd_puts)
+    assert len(prd_puts) == 2 and failed_path in prd_puts
+    manifest = json.loads(counting.objects["manifest.json"])
+    assert len(manifest["documents"]) == 4
+    assert all(d["path"] in counting.objects for d in manifest["documents"])
+
+
+def test_a_second_run_with_nothing_changed_reads_no_body(client, auth):
+    _project(client, auth)
+    _prd("Once", "# Once\n\nbody\n")
+    _prd("Twice", "# Twice\n\nbody\n")
+    mem = MemoryStore()
+    db = SessionLocal()
+    drive_sync.sync(db, "sync", backend=mem)
+    mem.gets.clear()
+    rep = drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    assert rep["in_sync"] == 2 and mem.gets == []
+
+
+def test_a_changed_object_is_read_and_imported(client, auth):
+    _project(client, auth)
+    pid = _prd("Draft", "# Draft\n\noriginal\n")
+    mem = MemoryStore()
+    db = SessionLocal()
+    drive_sync.sync(db, "sync", backend=mem)
+    path = next(p for p in mem.objects if p.startswith("PRDs/"))
+    mem.objects[path] = mem.objects[path].replace(b"original", b"edited in the store")
+    mem.gets.clear()
+    rep = drive_sync.sync(db, "sync", backend=mem)
+    assert mem.gets == [path] and rep["updated_db"] == [pid]
+    db.expire_all()
+    assert "edited in the store" in db.get(Prd, pid).body
+    mem.gets.clear()
+    drive_sync.sync(db, "sync", backend=mem)  # the import recorded the new hash
+    db.close()
+    assert mem.gets == []
+
+
+def test_prefixed_store_roots_a_project_in_a_shared_store():
+    mem = MemoryStore()
+    view = PrefixedStore(mem, "proj")
+    view.put("PRDs/a.md", b"x")
+    assert mem.objects == {"proj/PRDs/a.md": b"x"}
+    assert [o["path"] for o in view.list("PRDs/")] == ["PRDs/a.md"]
+    assert view.get("PRDs/a.md") == b"x" and view.exists("PRDs/a.md")
+    view.delete("PRDs/a.md")
+    assert mem.objects == {}
+
+
 # ---- the store in use (GRPH-3018) ----------------------------------------------------------
 
 def _s3_settings(monkeypatch, **over):
@@ -938,6 +1124,22 @@ def _s3_settings(monkeypatch, **over):
     for k, v in values.items():
         monkeypatch.setattr(settings, k, v)
     monkeypatch.setattr(sync_storage, "_s3_stores", {})
+    # The status read lists the project's objects (GRPH-3017): answer it from a fake bucket,
+    # so no name is looked up.
+    import httpx
+
+    from app import spec_store as _ss
+
+    def empty_bucket(request):
+        return httpx.Response(200, content=b'<?xml version="1.0"?><ListBucketResult>'
+                                           b"<IsTruncated>false</IsTruncated></ListBucketResult>")
+
+    real = _ss.S3Store.__init__
+
+    def init(self, **kw):
+        real(self, **{**kw, "transport": httpx.MockTransport(empty_bucket)})
+
+    monkeypatch.setattr(_ss.S3Store, "__init__", init)
     return values
 
 
@@ -1025,3 +1227,32 @@ def test_a_secret_with_a_slash_question_mark_or_hash_in_the_endpoint_is_not_show
             for piece in ("AKIDPROBE", "sEcReT", "sE", "probe+key", "@"):
                 assert piece not in r.json()["store"]["endpoint"]
             assert "AKIDPROBE" not in r.text and "probe+key" not in r.text
+
+
+def test_a_store_error_names_the_endpoint_without_its_credential(client, auth, monkeypatch):
+    # GRPH-3017: status and run read through the s3 store, and its error names the URL.
+    import httpx
+
+    from app import spec_store as _ss
+
+    _project(client, auth)
+    _prd("Remote", "# Remote\n\nbody\n")
+    _s3_settings(monkeypatch, s3_endpoint="https://AKIDLEAK:pl41nsecret@minio.test:9000")
+
+    def refuse(request):  # a connection failure: the store's error names the request URL
+        raise httpx.ConnectError("connection refused", request=request)
+
+    orig = _ss.S3Store.__dict__["__init__"]
+
+    def init(self, **kw):
+        orig(self, **kw)
+        self._client = httpx.Client(transport=httpx.MockTransport(refuse))
+
+    monkeypatch.setattr(_ss.S3Store, "__init__", init)
+    got = client.get(f"{URL}?project_id=sync", headers=auth)
+    ran = client.post(f"{URL}/run?project_id=sync", headers=auth)
+    for r in (got, ran):
+        assert r.status_code == 200, r.text
+        assert "pl41nsecret" not in r.text and "AKIDLEAK" not in r.text
+    assert got.json()["folder"]["ok"] is False and "minio.test:9000" in got.json()["folder"]["error"]
+    assert ran.json()["last_run"]["export_status"] == "failed"

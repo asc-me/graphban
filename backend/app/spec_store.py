@@ -330,6 +330,41 @@ class S3Store(SpecStore):
             raise self._fail(resp, f"delete {path}")
 
 
+class PrefixedStore(SpecStore):
+    """A view of `store` under `prefix/` (GRPH-3017): one project's root in a shared store.
+
+    Paths in and out are relative to the prefix, so the sync engine reads `PRDs/...` whichever
+    adapter holds it.
+    """
+
+    def __init__(self, store: SpecStore, prefix: str):
+        self.store = store
+        self.prefix = check_path(prefix)
+        self.name = store.name
+
+    def _p(self, path: str) -> str:
+        return f"{self.prefix}/{check_path(path)}"
+
+    def list(self, prefix: str = "") -> list[ObjectInfo]:
+        root = f"{self.prefix}/"
+        out: list[ObjectInfo] = []
+        for obj in self.store.list(root + prefix):
+            out.append({**obj, "path": obj["path"][len(root):]})
+        return out
+
+    def get(self, path: str) -> bytes | None:
+        return self.store.get(self._p(path))
+
+    def put(self, path: str, data: bytes, if_hash: str | None = None) -> str:
+        return self.store.put(self._p(path), data, if_hash=if_hash)
+
+    def delete(self, path: str) -> None:
+        self.store.delete(self._p(path))
+
+    def exists(self, path: str) -> bool:
+        return self.store.exists(self._p(path))
+
+
 class BlobStore:
     """Content-addressed blobs on any `SpecStore`, at `blobs/<sha256>` (GRPH-3016).
 

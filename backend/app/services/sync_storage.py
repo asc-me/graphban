@@ -96,6 +96,15 @@ def configured_store():
     return store
 
 
+def project_store(row: SyncStorageConfig | None, project_id: str) -> spec_store.SpecStore:
+    """The configured adapter rooted at this project (GRPH-3017): `SPEC_STORE=s3`, the
+    bucket under `<prefix>/<project_id>/`; `local`, the folder `project_root` names."""
+    store = configured_store()
+    if store is not None:
+        return spec_store.PrefixedStore(store, project_id)
+    return drive_sync.LocalFolderBackend(project_root(row, project_id))
+
+
 def blob_backend(db: Session | None = None):
     """The blob store `documents.put_blob` / `read_blob` use. `SPEC_STORE=s3`: the bucket, at
     `blobs/<sha256>` under the prefix. `local`: the box's blob directory, as before."""
@@ -130,6 +139,16 @@ def _endpoint_shown(endpoint: str) -> str:
     return f"{scheme}{sep}{rest}".rstrip("/")
 
 
+def _scrub(text: str) -> str:
+    """`text` with the configured store's endpoint shown as `_endpoint_shown` shows it: a store
+    error names its URL, and a credential written into the endpoint never reaches a reply."""
+    store = configured_store()
+    raw = getattr(store, "endpoint", "") if store is not None else ""
+    if not text or not raw:
+        return text
+    return text.replace(raw, _endpoint_shown(raw))
+
+
 def store_fact() -> dict:
     """The adapter that holds this box's documents (GRPH-3018): `{adapter}`, and for `s3` its
     `endpoint` and `bucket`. Read from the store `configured_store` built, so it names the one
@@ -138,8 +157,8 @@ def store_fact() -> dict:
     store = configured_store()
     if store is None:
         return {"adapter": "local"}
-    return {"adapter": store.name, "endpoint": _endpoint_shown(store.endpoint),
-            "bucket": store.bucket}
+    return {"adapter": store.name, "endpoint": _endpoint_shown(getattr(store, "endpoint", "")),
+            "bucket": getattr(store, "bucket", "")}
 
 
 def _validate(name: str, value: str) -> str:
@@ -202,21 +221,17 @@ def index_fact(db: Session, project_id: str) -> dict:
     return {"available": True, "reason": "", "chunks": chunks, "mode": mode}
 
 
-def _scan(db: Session, project_id: str, root: str) -> tuple[list[dict], dict]:
-    """(rows, preview report) — what a run would do, computed read-only."""
+def _scan(db: Session, project_id: str, root: str,
+          store: spec_store.SpecStore | None = None) -> tuple[list[dict], dict]:
+    """(rows, preview report) — what a run would do, computed read-only. A body is read only
+    for an object whose hash differs from the one recorded at the last sync."""
     prds = prd_svc.list_prds(db, project_id=project_id)
-    files = drive_sync.read_folder(drive_sync.LocalFolderBackend(root), drive_sync.PRDS_SUBDIR)
-    by_id: dict[str, dict] = {}
-    unreadable: dict[str, dict] = {}
-    for f in files:
-        if f.get("content") is None:
-            unreadable[f["name"]] = f
-            continue
-        fid = drive_sync.parse_front_matter_id(f["content"])
-        if fid:
-            by_id[fid] = f
     states = {s.prd_id: s for s in db.scalars(
         select(SyncState).where(SyncState.prd_id.in_([p.id for p in prds])))}
+    store = store if store is not None else drive_sync.LocalFolderBackend(root)
+    files = drive_sync.read_folder(store, drive_sync.PRDS_SUBDIR,
+                                   known=drive_sync.known_hashes(states.values()))
+    by_id, _unmatched, unreadable = drive_sync.split_files(files, states)
     report = _empty_report(root)
     report["read_failures"] = [
         {"file_name": n, "path": f"{drive_sync.PRDS_SUBDIR}/{n}", "error": f.get("error") or "",
@@ -251,7 +266,7 @@ def _empty_report(root: str) -> dict:
     return {"folder": root, "prds_dir": os.path.join(root, drive_sync.PRDS_SUBDIR),
             "exported": [], "imported": [], "updated_db": [], "updated_file": [],
             "conflicts": [], "conflict_details": [], "export_status": "ok", "in_sync": 0,
-            "read_failures": []}
+            "read_failures": [], "written": 0, "error": ""}
 
 
 def _iso(dt) -> str | None:
@@ -292,11 +307,20 @@ def frozen_status(db: Session, project_id: str) -> dict:
     root = project_root(row, project_id)
     folder["project_path"] = root
     blobs = path_fact(blob_dir(row), configured=bool(row.blob_dir))
-    if folder["ok"]:
+    remote = configured_store() is not None
+    if folder["ok"] or remote:
         try:
-            rows, report = _scan(db, project_id, root)
+            rows, report = _scan(db, project_id, root, project_store(row, project_id))
+        except spec_store.StoreError as e:
+            folder.update(ok=False, error=_scrub(f"the store cannot be read ({e})"))
+            rows, report = None, None
         except OSError as e:
             folder.update(ok=False, error=f"the box cannot read {root} ({e.strerror or e})")
+            rows, report = None, None
+        except Exception as e:  # noqa: BLE001 — a remote store's failure is a fact, never a 500
+            if not remote:
+                raise
+            folder.update(ok=False, error=f"the store cannot be read ({type(e).__name__})")
             rows, report = None, None
     else:
         rows, report = None, None
@@ -326,19 +350,29 @@ def run(db: Session, project_id: str) -> dict:
     is `export_status: failed` on the report; the ledger rows stay as they were."""
     row = get_config(db)
     folder = path_fact(folder_path(row), configured=bool(row.folder_path))
+    remote = configured_store() is not None
     result: dict | None = None
-    if not folder["ok"]:
+    if not folder["ok"] and not remote:
         # Nothing was read or written: a folder fact failure, not an export failure.
         error = f"{folder['path']} {folder['error']}"
         export_status = "not_run"
     else:
+        root = project_root(row, project_id)
         try:
-            result = drive_sync.sync(db, project_id, root_dir=project_root(row, project_id))
-            result = {**_empty_report(project_root(row, project_id)), **result}
-            export_status, error = result["export_status"], ""
-        except OSError as e:
+            result = drive_sync.sync(db, project_id, backend=project_store(row, project_id))
+            result = {**_empty_report(root), **result}
+            export_status, error = result["export_status"], result.get("error") or ""
+        except (OSError, spec_store.StoreError) as e:
             db.rollback()
-            export_status, error = "failed", f"{type(e).__name__}: {e.strerror or e}"
+            export_status, error = "failed", f"{type(e).__name__}: {getattr(e, 'strerror', None) or e}"
+        except Exception as e:  # noqa: BLE001 — a remote store's failure is reported, never a 500
+            if not remote:
+                raise
+            db.rollback()
+            export_status, error = "failed", f"{type(e).__name__}: the store could not be reached"
+        error = _scrub(error)
+        if result is not None and result.get("error"):
+            result = {**result, "error": _scrub(result["error"])}
     row = get_config(db)
     row.last_run_at = utcnow()
     row.last_export_status = export_status

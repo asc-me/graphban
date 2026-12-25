@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.models import SyncState, utcnow
 from app.services import prds as prd_svc
-from app.spec_store import LocalFolderStore, SpecStore, Unreadable
+from app.spec_store import LocalFolderStore, SpecStore, Unreadable, content_hash
 
 PRDS_SUBDIR = "PRDs"
 
@@ -62,13 +62,18 @@ class LocalFolderBackend(LocalFolderStore):
         return self._blobs.get(self._blob_path(key))
 
 
-def read_folder(store: SpecStore, subdir: str) -> list[dict]:
-    """`[{"name", "content"}]` for each `*.md` directly in `subdir`, through the port.
+def read_folder(store: SpecStore, subdir: str, known: dict[str, str] | None = None) -> list[dict]:
+    """`[{"name", "content", "hash"}]` for each `*.md` directly in `subdir`, through the port.
+
+    `known` maps a path to the object hash recorded at the last sync (GRPH-3017). An object
+    whose listed hash is that one is not read: it comes back `unchanged` with no `content`.
+    Every other body is read with `get`.
 
     A file the store cannot read (permissions, a corrupt or non-UTF-8 file) is a read failure on
     that file, never an empty body: `content` None plus the reason. A file listed and gone by the
     time it is read is left out, as if listed a moment later.
     """
+    known = known or {}
     out = []
     prefix = f"{subdir}/"
     for obj in store.list(prefix):
@@ -76,20 +81,55 @@ def read_folder(store: SpecStore, subdir: str) -> list[dict]:
         if "/" in name or not name.endswith(".md"):
             continue
         if obj.get("error"):
-            out.append({"name": name, "content": None, "error": obj["error"]})
+            out.append({"name": name, "content": None, "error": obj["error"], "hash": None})
+            continue
+        h = obj.get("hash")
+        if h and known.get(obj["path"]) == h:
+            out.append({"name": name, "content": None, "hash": h, "unchanged": True})
             continue
         try:
             data = store.get(obj["path"])
         except Unreadable as e:
-            out.append({"name": name, "content": None, "error": str(e)})
+            out.append({"name": name, "content": None, "error": str(e), "hash": h})
             continue
         if data is None:
             continue
         try:
-            out.append({"name": name, "content": data.decode("utf-8")})
+            out.append({"name": name, "content": data.decode("utf-8"),
+                        "hash": content_hash(data)})
         except UnicodeDecodeError as e:
-            out.append({"name": name, "content": None, "error": _read_error(e)})
+            out.append({"name": name, "content": None, "error": _read_error(e), "hash": h})
     return out
+
+
+def known_hashes(states) -> dict[str, str]:
+    """`{path: object_hash}` from sync-state rows, for `read_folder(known=...)`."""
+    return {f"{PRDS_SUBDIR}/{st.file_name}": st.object_hash
+            for st in states if st.file_name and st.object_hash}
+
+
+def split_files(files: list[dict], states: dict) -> tuple[dict, list, dict]:
+    """(by PRD id, unmatched, unreadable by name) for a `read_folder` result.
+
+    An `unchanged` file belongs to the PRD whose sync state names it; a read file to the PRD
+    its front matter names; a file with no id is unmatched.
+    """
+    by_name = {st.file_name: pid for pid, st in states.items() if st.file_name}
+    by_id: dict[str, dict] = {}
+    unmatched: list[dict] = []
+    unreadable: dict[str, dict] = {}
+    for f in files:
+        if f.get("unchanged"):
+            pid = by_name.get(f["name"])
+            if pid:
+                by_id[pid] = f
+            continue
+        if f.get("content") is None:
+            unreadable[f["name"]] = f
+            continue
+        fid = parse_front_matter_id(f["content"])
+        (by_id.__setitem__(fid, f) if fid else unmatched.append(f))
+    return by_id, unmatched, unreadable
 
 
 def _read_error(e: Exception) -> str:
@@ -160,7 +200,11 @@ def classify(prd, st, f: dict | None, *, unreadable_names: set[str] = frozenset(
     name = st.file_name if st and st.file_name else _safe_name(prd)
     if f is None:
         return ("read_failed" if name in unreadable_names else "export_new"), db_hash, None
-    file_hash = _hash(strip_front_matter(f["content"]))
+    if f.get("unchanged"):
+        # The object is the one recorded at the last sync, so its body hash is too (GRPH-3017).
+        file_hash = st.last_hash
+    else:
+        file_hash = _hash(strip_front_matter(f["content"]))
     last = st.last_hash if st else None
     if last is None:
         # First time we see this file for this PRD: adopt if identical, else flag.
@@ -181,43 +225,68 @@ def classify(prd, st, f: dict | None, *, unreadable_names: set[str] = frozenset(
 
 
 
-def sync(db: Session, project_id: str, root_dir: str | os.PathLike, backend: SpecStore | None = None) -> dict:
-    backend = backend or LocalFolderBackend(root_dir)
+MANIFEST = "manifest.json"
+
+
+class _PutFailed(Exception):
+    pass
+
+
+def render_manifest(entries: list[dict]) -> bytes:
+    """The manifest, rendered from the ledger only: one entry per document in the store."""
+    import json
+
+    docs = sorted(entries, key=lambda e: e["path"])
+    return (json.dumps({"documents": docs}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None,
+         backend: SpecStore | None = None) -> dict:
+    """One sync run against `backend` (the configured adapter, rooted at the project; a local
+    folder at `root_dir` when none is passed).
+
+    A body is read only for an object whose hash differs from the one recorded at the last
+    sync. Writes come first and each object is written on its own: when a `put` fails the run
+    stops, keeps what it wrote, writes no manifest, changes no ledger row, and is reported
+    `export_status: failed` with `written` (GRPH-3017). The manifest is rendered from the
+    ledger and written whole, last; an existing one is never read.
+    """
+    if backend is None:
+        if root_dir is None:
+            raise ValueError("sync needs a backend or a root_dir")
+        backend = LocalFolderBackend(root_dir)
     report = {"exported": [], "imported": [], "updated_db": [], "updated_file": [], "conflicts": [], "in_sync": 0,
-              "conflict_details": [], "export_status": "ok", "read_failures": []}
+              "conflict_details": [], "export_status": "ok", "read_failures": [], "written": 0,
+              "error": ""}
 
     prds = prd_svc.list_prds(db, project_id=project_id)
-    files = read_folder(backend, PRDS_SUBDIR)
-    files_by_id: dict[str, dict] = {}
-    unmatched = []
-    unreadable: dict[str, dict] = {}
-    for f in files:
-        if f.get("content") is None:
-            # Not a conflict and not an import: nothing is known about the file but its name.
-            unreadable[f["name"]] = f
-            report["read_failures"].append({
-                "file_name": f["name"], "path": f"{PRDS_SUBDIR}/{f['name']}",
-                "error": f.get("error") or "unreadable", "prd_id": None})
-            continue
-        fid = parse_front_matter_id(f["content"])
-        (files_by_id.__setitem__(fid, f) if fid else unmatched.append(f))
-
     states = {s.prd_id: s for s in db.query(SyncState).filter(SyncState.prd_id.in_([p.id for p in prds])).all()}
+    files = read_folder(backend, PRDS_SUBDIR, known=known_hashes(states.values()))
+    present = {f"{PRDS_SUBDIR}/{f['name']}" for f in files}
+    files_by_id, unmatched, unreadable = split_files(files, states)
+    for f in unreadable.values():
+        # Not a conflict and not an import: nothing is known about the file but its name.
+        report["read_failures"].append({
+            "file_name": f["name"], "path": f"{PRDS_SUBDIR}/{f['name']}",
+            "error": f.get("error") or "unreadable", "prd_id": None})
 
-    def save_state(prd_id: str, name: str, h: str) -> None:
+    def save_state(prd_id: str, name: str, h: str, object_hash: str | None) -> None:
         st = states.get(prd_id) or SyncState(prd_id=prd_id)
         st.file_name, st.last_hash, st.updated_at = name, h, utcnow()
+        st.object_hash = object_hash or ""
         db.add(st)
         states[prd_id] = st
 
-    def safe_write(name: str, content: str) -> bool:
-        """Export is best-effort: a failed write leaves the ledger row intact (never rolls back)."""
+    def put(path: str, data: bytes) -> str:
         try:
-            backend.put(f"{PRDS_SUBDIR}/{name}", content.encode("utf-8"))
-            return True
-        except Exception:
+            h = backend.put(path, data)
+        except Exception as e:  # noqa: BLE001 — any store failure stops the run
             report["export_status"] = "failed"
-            return False
+            report["error"] = f"put {path}: {type(e).__name__}: {e}"[:400]
+            raise _PutFailed() from e
+        report["written"] += 1
+        present.add(path)
+        return h
 
     def conflict(prd, f: dict, db_hash: str, file_hash: str) -> None:
         # `conflicts` stays the PRD id list the web reads; the detail carries hashes, name,
@@ -229,25 +298,36 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike, backend: Spe
             "file_name": f["name"], "byte_length": len(f["content"].encode("utf-8")),
             "path": f"{PRDS_SUBDIR}/{f['name']}"})
 
-    # 1. Reconcile each existing PRD with its file.
+    plan = []
     for prd in prds:
         st = states.get(prd.id)
         f = files_by_id.get(prd.id)
         name = st.file_name if st and st.file_name else _safe_name(prd)
         action, db_hash, file_hash = classify(prd, st, f, unreadable_names=set(unreadable))
+        plan.append((prd, f, name, action, db_hash, file_hash))
 
+    # 1. Writes: export each PRD whose file is missing or behind the ledger. A failed put
+    #    stops the run before any ledger row changes.
+    try:
+        for prd, f, name, action, db_hash, file_hash in plan:
+            if action in ("export_new", "export_ledger"):
+                h = put(f"{PRDS_SUBDIR}/{name}", render(prd).encode("utf-8"))
+                save_state(prd.id, name, db_hash, h)
+                report["exported" if action == "export_new" else "updated_file"].append(prd.id)
+    except _PutFailed:
+        db.rollback()
+        return report
+
+    # 2. Reconcile the rest: nothing here writes to the store.
+    for prd, f, name, action, db_hash, file_hash in plan:
         if action == "read_failed":
             # This PRD's own file is there but unreadable: do not export over it, and do not
             # read it as a blank body. The ledger row is untouched.
             for rf in report["read_failures"]:
                 if rf["file_name"] == name:
                     rf["prd_id"] = prd.id
-        elif action == "export_new":
-            if safe_write(name, render(prd)):
-                save_state(prd.id, name, db_hash)
-                report["exported"].append(prd.id)
         elif action in ("adopt", "converged"):
-            save_state(prd.id, f["name"], db_hash)
+            save_state(prd.id, f["name"], db_hash, f.get("hash"))
             report["in_sync"] += 1
         elif action == "conflict":
             conflict(prd, f, db_hash, file_hash)
@@ -257,23 +337,42 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike, backend: Spe
             prd_svc.update_prd(db, prd.id, body=strip_front_matter(f["content"]),
                                outside_baseline=True)
             prd_svc.create_version(db, prd.id, note="Body came from the Drive folder (file edit).")
-            save_state(prd.id, f["name"], file_hash)
+            save_state(prd.id, f["name"], file_hash, f.get("hash"))
             report["updated_db"].append(prd.id)
-        elif action == "export_ledger":
-            if safe_write(name, render(prd)):
-                save_state(prd.id, name, db_hash)
-                report["updated_file"].append(prd.id)
-        else:
+        elif action == "in_sync":
+            st = states[prd.id]
+            if f.get("hash") and st.object_hash != f["hash"]:
+                # Read this run (no recorded hash yet): record it so the next run does not.
+                save_state(prd.id, st.file_name or f["name"], st.last_hash, f["hash"])
             report["in_sync"] += 1
 
-    # 2. Unmatched files → new PRDs (import). Write the id back into the same file.
-    for f in unmatched:
-        body = strip_front_matter(f["content"])
-        title = extract_title(body) or f["name"].rsplit(".", 1)[0]
-        prd = prd_svc.create_prd(db, title=title, project_id=project_id, body=body)
-        safe_write(f["name"], render(prd))
-        save_state(prd.id, f["name"], _hash(body))
-        report["imported"].append(prd.id)
+    entries = {prd.id: prd for prd in prds}
+    try:
+        # 3. Unmatched files -> new PRDs (import). Write the id back into the same file.
+        for f in unmatched:
+            body = strip_front_matter(f["content"])
+            title = extract_title(body) or f["name"].rsplit(".", 1)[0]
+            prd = prd_svc.create_prd(db, title=title, project_id=project_id, body=body)
+            entries[prd.id] = prd
+            report["imported"].append(prd.id)
+            h = put(f"{PRDS_SUBDIR}/{f['name']}", render(prd).encode("utf-8"))
+            save_state(prd.id, f["name"], _hash(body), h)
+
+        # 4. The manifest, last, so it never lists an object the store does not hold.
+        listed = []
+        for pid, prd in entries.items():
+            st = states.get(pid)
+            path = f"{PRDS_SUBDIR}/{st.file_name}" if st and st.file_name else None
+            if path is None:
+                f = files_by_id.get(pid)
+                path = f"{PRDS_SUBDIR}/{f['name']}" if f else None
+            if path and path in present:
+                listed.append({"id": prd.id, "kind": "prd", "title": prd.title,
+                               "version": prd.version, "content_hash": _hash(prd.body),
+                               "path": path})
+        put(MANIFEST, render_manifest(listed))
+    except _PutFailed:
+        pass  # reported failed; what was written is kept and recorded
 
     db.commit()
     return report
