@@ -414,5 +414,5 @@ def register(db: Session, body, registered_from: str = "") -> dict:
         "redirect_uris": checked,
         "grant_types": grants,
         "response_types": ["code"],
-        "token_endpoint_auth_method": "none",
+        "token_endpoint_auth_method": "none",  # nosec B105 — the RFC 7591 auth method name, not a secret
     }
