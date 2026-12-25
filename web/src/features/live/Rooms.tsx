@@ -58,7 +58,7 @@ export function RoomAlerts({ rooms, alerts }: { rooms: LiveRoom[]; alerts: Alert
         {outside > 0 && (
           <span
             data-testid="alerts-outside-filter"
-            className="rounded-md border border-st-blocked/40 px-1.5 py-0.5 text-[11px] text-st-blocked"
+            className="rounded-md border border-st-blocked/40 px-1.5 py-0.5 text-small text-st-blocked"
           >
             {outside} {outside === 1 ? "needs" : "need"} a person outside the filter
           </span>
