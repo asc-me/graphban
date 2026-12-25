@@ -156,6 +156,7 @@ def test_a_drain_host_gets_a_repo_scoped_token_valid_at_most_an_hour(
     assert out["token"] == TOKEN
     assert out["repository"] == "acme/widgets"
     assert out["kind"] == "app" and out["identity"] == "graphban-drains[bot]"
+    assert out["connector"] == "github" and out["holder"] == "box"
     expires = datetime.fromisoformat(out["expires_at"])
     assert expires <= before + timedelta(hours=1) + timedelta(seconds=5)
 
@@ -454,6 +455,8 @@ def test_a_box_that_can_pull_a_token_hands_the_drain_host_one_without_holding_th
     assert out["kind"] == "app" and out["holder"] == "org"
     assert out["repository"] == "acme/widgets"
     assert "held by the org" in out["identity"]
+    # GRPH-2875: the drain's start line names the connector and the holder from this answer.
+    assert out["connector"] == "github"
     assert datetime.fromisoformat(out["expires_at"]) <= before + timedelta(hours=1, seconds=5)
     assert asks == [("ins_gh_org", REPO)]
     assert gh.calls == [], "the key is not here, so this box signs nothing and asks GitHub nothing"
@@ -602,7 +605,7 @@ def test_a_gitlab_drain_host_gets_the_orgs_project_token_and_two_calls_make_one_
     assert first.status_code == 200, first.text
     a, b = first.json(), second.json()
     assert a["token"] == b["token"] == LAB_TOKEN
-    assert a["kind"] == "gitlab" and a["holder"] == "org"
+    assert a["kind"] == "gitlab" and a["holder"] == "org" and a["connector"] == "gitlab"
     assert a["repository"] == "acme/widgets" and a["base_url"] == "https://gitlab.com"
     assert "held by the org" in a["identity"]
     assert datetime.fromisoformat(a["expires_at"]) <= expires + timedelta(seconds=1)

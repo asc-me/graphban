@@ -51,3 +51,71 @@ def test_a_422_from_the_box_is_observation_refused_with_the_body():
         client.post_github_token(agent_id="GRPH-A1", drain="main", host="box-a")
     assert caught.value.status == 422
     assert "no GitHub App is connected" in (caught.value.body or "")
+
+
+# ---- GRPH-2875: the start line names the connector and the holder ---------------------------
+#
+# Sabotage: drop `holder {grant.holder ...}` from `github_token.TokenGrant`'s start line, or
+# `connector gitlab, holder {holder}` from `gitlab_remote`'s, and the org tests below fail.
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from gbfleet import github_token, gitlab_remote  # noqa: E402
+
+_NOW = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+_EXPIRES = (_NOW + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+
+
+class _Box:
+    def __init__(self, reply: dict):
+        self.reply = reply
+
+    def post_github_token(self, **kw):
+        return dict(self.reply)
+
+    def post_gitlab_token(self, **kw):
+        return dict(self.reply)
+
+
+@pytest.fixture
+def _clock(monkeypatch):
+    github_token.reset()
+    gitlab_remote.reset()
+    monkeypatch.setattr(github_token, "wall_now", lambda: _NOW)
+    monkeypatch.setattr(gitlab_remote, "wall_now", lambda: _NOW)
+    yield
+    github_token.reset()
+    gitlab_remote.reset()
+
+
+def _ask(mod, reply):
+    mod.bind(_Box(reply), agent_id="GRPH-A1", drain="main", host="box-a")
+    return mod.start_line()
+
+
+def test_a_drain_that_used_an_org_github_token_names_the_org_as_the_holder(_clock):
+    """Acceptance: the start line of a drain that used an org token names the org."""
+    line = _ask(github_token, {
+        "token": "ghs_org", "expires_at": _EXPIRES, "repository": "acme/widgets",
+        "kind": "app", "connector": "github", "holder": "org",
+        "identity": "the GitHub App installation on acme (held by the org)"})
+    assert "connector github" in line
+    assert "holder the org" in line
+    assert "acme/widgets" in line
+
+
+def test_a_box_minted_github_token_names_the_box_as_the_holder(_clock):
+    line = _ask(github_token, {
+        "token": "ghs_box", "expires_at": _EXPIRES, "repository": "acme/widgets",
+        "kind": "app", "holder": "box", "identity": "graphban-drains[bot]"})
+    assert "holder the box" in line and "holder the org" not in line
+    assert "connector github" in line, "an older box that omits `connector` is still GitHub"
+
+
+def test_a_drain_that_used_an_org_gitlab_token_names_the_org_as_the_holder(_clock):
+    line = _ask(gitlab_remote, {
+        "token": "glpat_org", "expires_at": _EXPIRES, "repository": "acme/widgets",
+        "base_url": "https://gitlab.com", "kind": "gitlab", "connector": "gitlab",
+        "holder": "org", "identity": "the GitLab service account on acme (held by the org)"})
+    assert "connector gitlab" in line
+    assert "holder the org" in line
