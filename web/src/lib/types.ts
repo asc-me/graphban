@@ -5329,6 +5329,8 @@ export interface FlowFinding {
   share: number;
   items: string[];
   try: string;
+  /** The shipped gban skill to run for this finding. */
+  skill: string;
 }
 
 export interface FlowItemRow {

@@ -56,6 +56,7 @@ def test_stage_rule_at_threshold_finds_and_just_under_does_not(rule, stage, thre
     assert f["share"] == pytest.approx(threshold, abs=0.001)
     assert f["items"] == ["A-1", "A-2"]          # largest contribution first
     assert f["try"] and f["title"]
+    assert f["skill"] == ff.SKILLS[rule]
     assert rule not in _rules(_stage_facts(stage, threshold * 100 - 0.5))
 
 
