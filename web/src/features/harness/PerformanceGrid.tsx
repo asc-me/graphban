@@ -1,9 +1,11 @@
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronsLeft, ChevronsRight, X } from "lucide-react";
 
+import { AgentFace } from "@/components/kit/AgentFace";
+import "@/components/kit/kit.css";
 import { cn } from "@/lib/cn";
 import type { HarnessBaseline, HarnessBaselineIncomplete, HarnessCell, HarnessCost, HarnessReport, HarnessRoutingRow, HarnessSampling, HarnessUnavailable } from "@/lib/types";
-import { TIER, accentMap, modelFamily, modelVendor, pairKey, pct, tierOf } from "@/features/harness/look";
+import { TIER, modelFamily, modelVendor, pct, tierOf } from "@/features/harness/look";
 
 const EFFORTS = ["All", "S", "M", "L"] as const;
 type Effort = (typeof EFFORTS)[number];
@@ -294,7 +296,6 @@ export function PerformanceGrid({
     return { rows: allRows, columns, grid };
   }, [data.cells, catalog, data.floor, effort]);
 
-  const accents = useMemo(() => accentMap(rows.map((r) => pairKey(r.vendor, r.model))), [rows]);
   const visibleCols = columns.filter((c) => c.kind === "family" || !c.family || expanded.has(c.family));
 
   const removedAt = useMemo(
@@ -551,7 +552,6 @@ export function PerformanceGrid({
           </div>
 
           {visibleRows.map((row, i) => {
-            const accent = accents.get(pairKey(row.vendor, row.model));
             // A vendor group: one header, its models (and its model-not-reported row) beneath.
             const grouped = !!row.vendor;
             const opensGroup = grouped && (i === 0 || visibleRows[i - 1].vendor !== row.vendor);
@@ -581,7 +581,9 @@ export function PerformanceGrid({
                     <div className="font-mono text-[12px] text-muted" title={UNATTRIBUTED_HINT}>Unattributed</div>
                   ) : (
                     <div className="flex items-center gap-[7px]">
-                      <span className="size-[7px] flex-none rounded-[2px]" style={{ background: accent }} data-testid="harness-row-accent" />
+                      {/* The row's Agent Face: shape and colour are the family, from the shared kit
+                          module, so a pair reads the same here as on Usage and Activity. */}
+                      <AgentFace vendor={row.vendor} model={row.model ?? ""} size={12} />
                       {row.model ? (
                         <span className="truncate font-mono text-[12px] text-fg" title={row.model}>{row.model}</span>
                       ) : (
@@ -721,7 +723,7 @@ export function PerformanceGrid({
 function RateBar({ rate, tier }: { rate: number | null; tier: keyof typeof TIER }) {
   return (
     <span className="flex h-[3px] overflow-hidden rounded-[2px] bg-line-2/70" aria-hidden>
-      <span className={TIER[tier].bar} style={{ width: `${(rate ?? 0) * 100}%` }} />
+      <span className={cn("kit-grow", TIER[tier].bar)} style={{ width: `${(rate ?? 0) * 100}%` }} />
     </span>
   );
 }

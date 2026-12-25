@@ -18,11 +18,12 @@ only fail.
 """
 from __future__ import annotations
 
+import dataclasses
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app import errors
@@ -374,6 +375,89 @@ def save_installation(body: InstallationIn, db: Session = Depends(get_db),
                            meta={"connector": inst.connector, "shelf": inst.shelf})
     db.commit()
     return installation_sync.catalog_view(db)
+
+
+# ---- publishing an installation (GRPH-2852 / GRPH-P136 "Publishing and pulling") -----------
+
+def _result(obj) -> dict:
+    return dataclasses.asdict(obj)
+
+
+class PublishIn(BaseModel):
+    """`over_current`: after a `stale_base_hash`, publish this box's change over the console's
+    version. Without it a refused publish is never pushed again."""
+
+    over_current: bool = False
+
+
+@router.post("/installations/{installation_id}/publish")
+def publish_installation(installation_id: str, body: PublishIn | None = None,
+                         db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Publish one installation to the org's catalog. The body sent carries no secret.
+
+    Always 200 with `result` and the installations view: a conflict, a refusal and no answer
+    are results a person reads, and each leaves both versions as they were."""
+    out = installation_sync.publish_installation(
+        db, installation_id=installation_id, over_current=bool(body and body.over_current))
+    events_svc.record_user(db, user, action="installation_published",
+                           target_type="installation", target_id=out.id or installation_id,
+                           meta={"status": out.status, "reason": out.reason,
+                                 "current_hash": out.current_hash})
+    db.commit()
+    return {"result": _result(out), **installation_sync.catalog_view(db)}
+
+
+@router.post("/installations/{installation_id}/discard-local-change")
+def discard_installation_change(installation_id: str, db: Session = Depends(get_db),
+                                user: User = Depends(_operator)):
+    """Give up this box's refused change. The next pull is a snapshot and takes the console's
+    row; until it lands the row still shows this box's change.
+
+    Always 200 with `result` and the installations view. `result.status` is `discarded`, or
+    `no_conflict` when the console had refused no publish of this row and nothing changed."""
+    if not installation_sync.discard_local_change(db, installation_id=installation_id):
+        return {"result": {"status": "no_conflict"}, **installation_sync.catalog_view(db)}
+    events_svc.record_user(db, user, action="installation_change_discarded",
+                           target_type="installation", target_id=installation_id, meta={})
+    db.commit()
+    return {"result": {"status": "discarded"}, **installation_sync.catalog_view(db)}
+
+
+class CredentialIn(BaseModel):
+    """The secret this box holds, sent once to the org. Never stored or echoed by this box."""
+
+    secret: str = Field(repr=False)
+    local_copy: bool = False
+
+
+@router.post("/installations/{installation_id}/credential")
+def transfer_installation_credential(installation_id: str, body: CredentialIn,
+                                     db: Session = Depends(get_db),
+                                     user: User = Depends(_operator)):
+    """Transfer the key to the org, or rotate the org-held one. The answer never carries the
+    secret: `result.fingerprint` names it, and `result.drop_local_copy` says whether the copy
+    sent should now be deleted from this box."""
+    out = installation_sync.transfer_credential(
+        db, installation_id=installation_id, secret=body.secret, local_copy=body.local_copy)
+    events_svc.record_user(db, user, action="installation_credential_sent",
+                           target_type="installation", target_id=installation_id,
+                           meta={"status": out.status, "reason": out.reason,
+                                 "rotation": out.rotation, "fingerprint": out.fingerprint})
+    db.commit()
+    return {"result": _result(out), **installation_sync.catalog_view(db)}
+
+
+@router.delete("/installations/{installation_id}/publish")
+def unpublish_installation(installation_id: str, db: Session = Depends(get_db),
+                           user: User = Depends(_operator)):
+    """Remove the row from the org's catalog and delete the org-held secret. A key this box
+    still holds is kept."""
+    out = installation_sync.unpublish_installation(db, installation_id=installation_id)
+    events_svc.record_user(db, user, action="installation_unpublished",
+                           target_type="installation", target_id=installation_id,
+                           meta={"status": out.status, "reason": out.reason})
+    db.commit()
+    return {"result": _result(out), **installation_sync.catalog_view(db)}
 
 
 class OriginAppKeyIn(BaseModel):
