@@ -261,3 +261,120 @@ def test_a_transport_flake_nobody_can_rerun_is_bounced_not_held_forever(monkeypa
     assert hub.reruns() == until_merge.RERUN_REFUSED_LIMIT
     assert "not asked again" in hub.said("review_ci_flake_rerun_refused")[-1]
     assert not hub.said("review_ci_flake_rerun")
+
+
+# GRPH-3028. Two transport-flake jobs in one run: GitHub takes the first rerun and refuses the
+# second while the run is in progress. A taken rerun opens a new run attempt, and that attempt
+# lists EVERY job under a new id (rerun or carried), as GitHub does.
+# Sabotage: key the pending marker by job id again and the held-under-a-new-id read bounces.
+FLAKE = "Connection reset by peer\n"
+
+
+class _Run:
+    """One Actions run of jobs `a` and `b`; each taken rerun is a new attempt with new ids."""
+
+    def __init__(self, refuse_while_running=True):
+        self.attempt = 1
+        self.running: set = set()          # job names in progress in this attempt
+        self.red = {"a", "b"}              # job names that read FAILURE
+        self.refuse_while_running = refuse_while_running
+
+    def id(self, name):
+        return f"{self.attempt}{'ab'.index(name) + 1}"
+
+    def name(self, job_id):
+        assert job_id[:-1] == str(self.attempt), f"rerun asked by a stale id {job_id}"
+        return "ab"[int(job_id[-1]) - 1]
+
+    def rollup(self):
+        rows = []
+        for n in "ab":
+            verdict = ("IN_PROGRESS" if n in self.running
+                       else "FAILURE" if n in self.red else "SUCCESS")
+            row = {"name": f"job {n}", "workflowName": "CI", "detailsUrl":
+                   f"https://github.com/o/r/actions/runs/9/job/{self.id(n)}"}
+            row["status" if verdict == "IN_PROGRESS" else "conclusion"] = verdict
+            rows.append(row)
+        return rows
+
+    def rerun(self, job_id):
+        if self.running and self.refuse_while_running:
+            return _cp(rc=1, err="This workflow is already running\n")
+        name = self.name(job_id)
+        self.attempt += 1
+        self.running.add(name)
+        return _cp()
+
+    def finish(self, *, red=()):
+        for n in self.running:
+            self.red.discard(n)
+        self.red |= set(red)
+        self.running.clear()
+
+
+def _two_job_forge(monkeypatch, run, events):
+    calls = []
+
+    def fake(repo, *args, **kw):
+        calls.append(args)
+        if args[0] == "pr":
+            return _cp(json.dumps({"statusCheckRollup": run.rollup()}))
+        if args[0] == "api":
+            return _cp(FLAKE)
+        if args[:2] == ("run", "rerun"):
+            return run.rerun(args[-1])
+        return _cp()
+
+    monkeypatch.setattr(propose, "_gh", fake)
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", HEAD, "job"))
+    monkeypatch.setattr(until.observe, "emit", lambda name, **k: events.append((name, k)))
+    return calls
+
+
+def _reruns(calls):
+    return [a[-1] for a in calls if a[:2] == ("run", "rerun")]
+
+
+def _first_pass(monkeypatch):
+    events: list = []
+    run = _Run()
+    calls = _two_job_forge(monkeypatch, run, events)
+    logged: set = set()
+    assert _read(_Planner(), logged) == ([], [ROW], [])
+    assert _reruns(calls) == ["11", "12"]          # a taken, b refused
+    refused = next(k for n, k in events if n == "review_ci_flake_rerun_refused")
+    assert "This workflow is already running" in refused["detail"]
+    return run, calls, events, logged
+
+
+def test_a_refused_flake_job_under_a_new_id_is_held_then_rerun_by_that_id(monkeypatch):
+    run, calls, events, logged = _first_pass(monkeypatch)
+    # Attempt 2: a is running as 21, b carried as 22 and still FAILURE. Held, not bounced.
+    assert _read(_Planner(), logged) == ([], [ROW], [])
+    assert "review_ci_red_bounced" not in [e[0] for e in events]
+    # a passed; the run finished. b is rerun once, by the id the rollup shows now.
+    run.finish()
+    assert _read(_Planner(), logged) == ([], [ROW], [])
+    assert _reruns(calls)[-1] == "22"
+    n = len(_reruns(calls))
+    # b is red again under attempt 3's id: its one rerun was taken, so it is a real red.
+    run.finish(red="b")
+    assert _read(_Planner(), logged)[1] == []
+    assert len(_reruns(calls)) == n
+
+
+def test_a_taken_flake_job_red_again_under_a_new_id_is_bounced(monkeypatch):
+    run, calls, events, logged = _first_pass(monkeypatch)
+    run.finish(red="a")                            # a failed again in attempt 2, as 21
+    n = len(_reruns(calls))
+    assert _read(_Planner(), logged)[1] == []
+    assert len(_reruns(calls)) == n
+
+
+def test_a_taken_job_red_again_bounces_while_the_other_is_still_pending(monkeypatch):
+    run, calls, events, logged = _first_pass(monkeypatch)
+    run.running.clear()
+    run.red = {"a", "b"}                           # a red again, b never rerun
+    n = len(_reruns(calls))
+    assert _read(_Planner(), logged)[1] == []
+    assert len(_reruns(calls)) == n
