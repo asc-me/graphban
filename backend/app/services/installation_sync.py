@@ -282,6 +282,13 @@ def catalog_view(db: Session) -> dict:
             # the token (GRPH-2859). None when this box holds no token for the row.
             view["gitlab"] = gitlab.account_view(db, inst.id)
         shelves.get(view["shelf"], other).append(view)
+    # The existing Linear OAuth link is the tracker shelf's `linear` row (GRPH-2879), unless a
+    # stored `linear` row already stands there. Derived on read; nothing calls Linear.
+    if not any(v["connector"] == "linear" for v in shelves["tracker"]):
+        from app.services import linear
+        derived = linear.tracker_installation(db)
+        if derived is not None:
+            shelves["tracker"].append(derived)
     return {
         "catalog": {
             "state": "known" if known else projects.UNKNOWN,

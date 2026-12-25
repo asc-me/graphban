@@ -253,7 +253,10 @@ export interface GitHubAppView {
  *  from the box's known list when the row is shown, never stored. An unsupported row is
  *  `read_only` and carries `unsupported_label`: the box shows it, and never mints, calls or
  *  saves for it (GRPH-2848). */
-export interface InstallationGrant { project_id: string; repo_url: string; reach: string }
+/** A tracker grant (GRPH-2879) also names the Linear team whose issues reach the project. */
+export interface InstallationGrant {
+  project_id: string; repo_url: string; reach: string; team_id?: string; team_name?: string;
+}
 export interface InstallationView {
   id: string; shelf: string; connector: string; supported: boolean; read_only: boolean;
   unsupported_label: string | null; account_label: string; permissions: string[];
@@ -263,6 +266,9 @@ export interface InstallationView {
   /** GitLab rows on the installations page only (GRPH-2859): the service account's token as
    *  the page shows it — never the token. `null` when this box holds no token for the row. */
   gitlab?: GitLabAccountView | null;
+  /** `linear_link`: the existing Linear OAuth link shown on the tracker shelf (GRPH-2879).
+   *  Derived on read — never saved, published or transferred from this page. */
+  derived?: string;
 }
 export interface GitLabAccountView {
   base_url: string; group: string; account_username: string; token_fingerprint: string;
@@ -1169,6 +1175,21 @@ export const api = {
     const q = new URLSearchParams({ project_id: projectId, from: day(from), to: day(to) });
     return request<import("@/lib/types").ImpactReport>(`/harness/impact?${q.toString()}`);
   },
+  /** GRPH-2984: the Flow page for the last `days` days, with its filters and comparison. */
+  flowPage: (projectId: string, query: import("@/lib/types").FlowPageQuery) => {
+    const end = new Date();
+    const start = new Date(end.getTime() - query.days * 86_400_000);
+    const q = new URLSearchParams({ project_id: projectId, start: start.toISOString(), end: end.toISOString() });
+    for (const k of ["prd", "line", "kind", "compare", "at", "label"] as const) {
+      const v = query[k];
+      if (v) q.set(k, v);
+    }
+    return request<import("@/lib/types").FlowPage>(`/flow?${q.toString()}`);
+  },
+  /** GRPH-2984: one item's timeline, as the slowest-items table opens it. */
+  flowItem: (projectId: string, itemKey: string) =>
+    request<import("@/lib/types").FlowItemTimeline>(
+      `/flow/items/${encodeURIComponent(itemKey)}?${new URLSearchParams({ project_id: projectId }).toString()}`),
   /** GRPH-P108: the open bench request, else the latest, else null. */
   benchRequest: (projectId: string) =>
     request<{ request: import("@/lib/types").BenchRequest | null }>(
