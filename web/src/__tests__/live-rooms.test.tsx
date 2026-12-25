@@ -269,6 +269,53 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(screen.getByRole("button", { name: "Show Side" })).toBeInTheDocument();
   });
 
+  it("an alert outside the filter has no row; its needs-a-person ones count in the outside badge (GRPH-2940)", async () => {
+    const mk = (id: string, project: string, kind: AlertRow["kind"], title: string): AlertRow => ({
+      id, kind, project, title, question: "", body: "", wait: null, ticket: null, prd: null,
+      asked_by: null, created_at: null, read: false,
+    });
+    alerts = [
+      mk("in1", "core", "drain_stuck", "core drain is stuck"),
+      mk("out1", "far", "response_needed", "Far asks a question"),
+      mk("out2", "far", "response_needed", "Far asks another"),
+      mk("out3", "far", "drain_stuck", "far drain is stuck"),
+    ];
+    renderLive();
+    const list = within(await screen.findByRole("region", { name: "Alerts" }));
+    expect(list.getAllByTestId("live-alert").map((li) => li.getAttribute("data-project"))).toEqual(["core"]);
+    expect(list.queryByText(/Far asks/)).not.toBeInTheDocument();
+    expect(list.queryByText("far drain is stuck")).not.toBeInTheDocument();
+    // Only the two that need a person count; the stuck drain outside the filter does not.
+    expect(list.getByTestId("alerts-outside-filter")).toHaveTextContent("2 need a person outside the filter");
+  });
+
+  it("with only outside alerts the list still shows the badge and says none are in the filter", async () => {
+    alerts = [{
+      id: "o1", kind: "response_needed", project: "far", title: "Far asks", question: "", body: "",
+      wait: null, ticket: null, prd: null, asked_by: null, created_at: null, read: false,
+    }];
+    renderLive();
+    const list = within(await screen.findByRole("region", { name: "Alerts" }));
+    expect(list.getByTestId("alerts-outside-filter")).toHaveTextContent("1 needs a person outside the filter");
+    expect(list.getByText("None in the filter.")).toBeInTheDocument();
+    expect(list.queryAllByTestId("live-alert")).toHaveLength(0);
+  });
+
+  it("choosing one project and linked hides rooms outside that set", async () => {
+    vi.mocked(api.liveRooms).mockImplementation(async (id: string) => ({
+      served_at: "", project_id: id,
+      rooms: id === "core"
+        ? [room("core", "Core", board([])), room("side", "Side", board([]), "out")]
+        : [room("side", "Side", board([]))],
+    }));
+    renderLive();
+    await roomEl("Core");
+    await roomEl("Side");
+    fireEvent.change(screen.getByLabelText("Project filter"), { target: { value: "side" } });
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Room Core" })).not.toBeInTheDocument());
+    expect(screen.getAllByTestId("live-room").map((r) => r.getAttribute("data-project"))).toEqual(["side"]);
+  });
+
   it("groups by PRD with a maintenance line for tickets with no PRD", async () => {
     rooms.rooms[0] = room("core", "Core", board([
       agent("a1", [holding("CORE-1", "build", { prd: "CORE-P1" })]),
