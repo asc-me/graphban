@@ -646,7 +646,9 @@ def _poll_merges(db: Session, clock: float) -> None:
         key = fs.merge_note_key(item.id)
         with _lock:
             _next_poll[key] = clock + gap
-        url = _pull_url(item)
+        # The PR the item records NOW (`flow_stages.waited_pr_url`), the one the stage record
+        # reads the answer back for: a reopened item's newest PR, not the first it ever had.
+        url = fs.waited_pr_url(item)
         match = _GH_PR.search(url or "")
         if match is None or item.project_id in origin:
             _upsert(db, key, NOT_ON_GITHUB)

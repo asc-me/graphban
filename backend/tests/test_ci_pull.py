@@ -2028,7 +2028,7 @@ def test_a_pr_merged_by_a_person_closes_the_wait_at_merged_at(db, monkeypatch):
     assert fs._aware(rows[0].ended_at) == merged_at
     it = db.get(type(item), item.id)
     # The note says what GitHub answered; it is not the drain's merge receipt.
-    assert fs.forge_outcome(it.evidence) == (fs.FORGE_MERGED, merged_at)
+    assert fs.forge_outcome(it) == (fs.FORGE_MERGED, merged_at)
     assert not fleet_svc.merge_landed(it)
     page = _flow(db)
     assert page["headline"]["items_merged"] == 1
@@ -2102,7 +2102,7 @@ def test_a_pr_github_will_not_show_adds_no_merge_wait_and_is_counted(db, monkeyp
     # Nothing on the item claims a merge.
     from app.services import flow_stages as fs
     db.expire_all()
-    assert fs.forge_outcome(db.get(type(item), item.id).evidence) is None
+    assert fs.forge_outcome(db.get(type(item), item.id)) is None
 
 
 def test_no_token_asks_nothing_and_leaves_the_wait_out(db, monkeypatch):
@@ -2167,7 +2167,7 @@ def test_a_drain_merge_is_recorded_as_today_with_no_second_row(db, monkeypatch):
     db.expire_all()
     rows = fs.rows_for(db, item.id)
     assert len(rows) == 1 and rows[0].ended_at is not None
-    assert fs.forge_outcome(db.get(type(item), item.id).evidence) is None
+    assert fs.forge_outcome(db.get(type(item), item.id)) is None
 
 
 def test_one_pass_stores_the_timings_and_closes_the_merge_wait_of_one_item(db, monkeypatch):
@@ -2195,3 +2195,162 @@ def test_one_pass_stores_the_timings_and_closes_the_merge_wait_of_one_item(db, m
     assert run["elapsed_seconds"] == 240
     [row] = fs.rows_for(db, item.id)
     assert fs._aware(row.ended_at) == merged_at
+
+
+# ---- a note is about one pull request (GRPH-3035, review of 1113e44e) -----------------------
+
+def _closed_body(at):
+    return {"state": "closed", "merged_at": None,
+            "closed_at": at.isoformat().replace("+00:00", "Z")}
+
+
+def _redeliver(db, item, url):
+    """Send a done item back, then deliver it again on another pull request."""
+    items_svc.update_item(db, item.id, status="next")
+    it = db.get(type(item), item.id)
+    it.github_url = url
+    it.status = "done"
+    db.commit()
+    db.expire_all()
+    return db.get(type(item), item.id)
+
+
+def _closed_then_redelivered(db, monkeypatch, url, answers, seen):
+    """PR #3035 closed unmerged and noted; the item is then redelivered on `url`."""
+    item = _waiting(db)
+    closed_at = (utcnow() - timedelta(days=1)).replace(microsecond=0)
+    answers["3035"] = _Resp(200, _closed_body(closed_at))
+    _github(monkeypatch, _pulls(answers, seen))
+    ci_pull.run_once(db, now=1000.0)
+    db.expire_all()
+    from app.services import flow_stages as fs
+    assert fs.forge_outcome(db.get(type(item), item.id)) == (fs.FORGE_CLOSED, closed_at)
+    return _redelivered_open(db, _redeliver(db, item, url))
+
+
+def _redelivered_open(db, item):
+    from app.services import flow_stages as fs
+    rows = fs.rows_for(db, item.id)
+    # The old PR's note says nothing about the new PR: its wait is open and measured.
+    assert fs.forge_outcome(item) is None
+    assert (rows[-1].stage, rows[-1].ended_at) == (fs.WAITING_TO_MERGE, None)
+    assert len([r for r in rows if r.stage == fs.WAITING_TO_MERGE]) == 2
+    return item
+
+
+def test_a_note_about_the_old_pr_does_not_end_the_wait_of_the_new_one(db, monkeypatch):
+    from app.services import flow_stages as fs
+
+    answers, seen = {"3099": _Resp(200, {"state": "open", "merged_at": None})}, []
+    item = _closed_then_redelivered(
+        db, monkeypatch, "https://github.com/asc-me/graphban/pull/3099", answers, seen)
+    later = 1000.0 + ci_pull.MERGE_POLL_SECONDS
+    ci_pull.run_once(db, now=later)
+    # The pull asks about the PR the item records now, and an open PR keeps its wait.
+    assert seen[-1] == "https://api.github.com/repos/asc-me/graphban/pulls/3099"
+    assert len(seen) == 2
+    db.expire_all()
+    assert fs.rows_for(db, item.id)[-1].ended_at is None
+    assert _flow(db)["headline"]["items_merged"] == 0
+
+    merged_at = utcnow().replace(microsecond=0) + timedelta(seconds=1)
+    answers["3099"] = _Resp(200, _merged_body(merged_at))
+    ci_pull.run_once(db, now=later + ci_pull.MERGE_POLL_SECONDS)
+    db.expire_all()
+    it = db.get(type(item), item.id)
+    assert fs.forge_outcome(it) == (fs.FORGE_MERGED, merged_at)
+    assert fs._aware(fs.rows_for(db, item.id)[-1].ended_at) == merged_at
+    assert fs.stage_for(db, it) is None
+
+
+def test_a_drain_merge_of_the_new_pr_is_merged_whatever_the_old_pr_s_note_says(
+        db, monkeypatch):
+    from app.services import fleet as fleet_svc
+    from app.services import flow_stages as fs
+
+    item = _closed_then_redelivered(
+        db, monkeypatch, "https://github.com/asc-me/graphban/pull/3099", {}, [])
+    items_svc.update_item(db, item.id, evidence=[{
+        "kind": "url", "detail": f"{fleet_svc.MERGE_RECEIPT_PREFIX} abc", "commit": "e" * 40,
+        "url": "https://github.com/asc-me/graphban/commit/eee"}])
+    db.commit()
+    db.expire_all()
+    assert fleet_svc.merge_landed(db.get(type(item), item.id))
+    assert all(r.ended_at is not None for r in fs.rows_for(db, item.id))
+    page = _flow(db)
+    assert page["headline"]["items_merged"] == 1
+    assert [m["item"] for m in page["merged"]] == [item.key]
+
+
+def test_a_drain_merge_receipt_wins_over_a_closed_note_about_the_same_pr(db, monkeypatch):
+    """GitHub showed the PR closed before the drain's receipt landed: the receipt decides."""
+    from app.services import fleet as fleet_svc
+
+    item = _waiting(db)
+    closed_at = (utcnow() - timedelta(days=1)).replace(microsecond=0)
+    _github(monkeypatch, _pulls({"3035": _Resp(200, _closed_body(closed_at))}))
+    ci_pull.run_once(db, now=1000.0)
+    assert _flow(db)["headline"]["items_merged"] == 0
+    items_svc.update_item(db, item.id, evidence=[{
+        "kind": "url", "detail": f"{fleet_svc.MERGE_RECEIPT_PREFIX} abc", "commit": "e" * 40,
+        "url": "https://github.com/asc-me/graphban/commit/eee"}])
+    db.commit()
+    assert _flow(db)["headline"]["items_merged"] == 1
+
+
+def test_the_same_number_in_another_repository_is_another_pull_request(db, monkeypatch):
+    from app.services import flow_stages as fs
+
+    seen = []
+    item = _closed_then_redelivered(
+        db, monkeypatch, "https://github.com/asc-me/other/pull/3035", {}, seen)
+    ci_pull.run_once(db, now=1000.0 + ci_pull.MERGE_POLL_SECONDS)
+    assert seen == ["https://api.github.com/repos/asc-me/graphban/pulls/3035",
+                    "https://api.github.com/repos/asc-me/other/pulls/3035"]
+    # GitHub says the same of the second one: a note of its own ends its wait.
+    db.expire_all()
+    it = db.get(type(item), item.id)
+    assert fs.forge_outcome(it) is not None and fs.forge_outcome(it)[0] == fs.FORGE_CLOSED
+    assert all(r.ended_at is not None for r in fs.rows_for(db, item.id))
+
+
+def test_a_second_pr_recorded_only_as_evidence_is_the_one_asked_about(db, monkeypatch):
+    """What a drain leaves: no `github_url`, one `draft PR opened` row per pull request."""
+    from app.services import fleet as fleet_svc
+    from app.services import flow_stages as fs
+
+    def opened(number):
+        return {"kind": "url", "detail": f"{fleet_svc.PR_RECEIPT_PREFIX} for b{number}",
+                "url": f"https://github.com/asc-me/graphban/pull/{number}"}
+
+    def deliver(item, number):
+        items_svc.update_item(db, item.id, evidence=[opened(number)])
+        it = db.get(type(item), item.id)
+        it.status = "done"
+        db.commit()
+        db.expire_all()
+        return db.get(type(item), item.id)
+
+    item = items_svc.create_item(db, project_id="core", title="two PRs", status="next")
+    item = deliver(item, 501)
+    assert fs.rows_for(db, item.id)[-1].stage == fs.WAITING_TO_MERGE
+    closed_at = utcnow().replace(microsecond=0) + timedelta(seconds=1)
+    answers = {"501": _Resp(200, _closed_body(closed_at)),
+               "502": _Resp(200, {"state": "open", "merged_at": None})}
+    seen = []
+    _github(monkeypatch, _pulls(answers, seen))
+    ci_pull.run_once(db, now=1000.0)
+    db.expire_all()
+    assert fs.stage_for(db, db.get(type(item), item.id)) is None
+
+    it = db.get(type(item), item.id)
+    it.status = "next"
+    db.commit()
+    item = deliver(item, 502)
+    assert fs.waited_pr_url(item).endswith("/pull/502")
+    assert (fs.rows_for(db, item.id)[-1].stage, fs.rows_for(db, item.id)[-1].ended_at) == (
+        fs.WAITING_TO_MERGE, None)
+    ci_pull.run_once(db, now=1000.0 + ci_pull.MERGE_POLL_SECONDS)
+    assert [u.rsplit("/", 1)[-1] for u in seen] == ["501", "502"]
+    db.expire_all()
+    assert fs.rows_for(db, item.id)[-1].ended_at is None

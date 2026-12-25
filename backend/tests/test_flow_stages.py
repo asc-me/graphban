@@ -916,3 +916,68 @@ def test_backfill_ends_an_old_merge_wait_at_the_forge_time(client, key, db):
     rows = _rows(db, old)
     assert [r.stage for r in rows] == [fs.BUILDING, fs.WAITING_FOR_REVIEW, fs.WAITING_TO_MERGE]
     assert _aware(rows[-1].ended_at) == merged
+
+
+def test_an_old_merged_note_does_not_end_the_wait_of_a_second_pull_request(client, key, db):
+    """Evidence only grows: a reopened item still carries what GitHub said of its first PR."""
+    item = _item(client, key, "delivered twice")
+    it = db.get(Item, item)
+    it.status = "done"
+    it.github_url = "https://github.com/o/r/pull/80"
+    it.evidence = items_svc.append_evidence(it.evidence, [{
+        "kind": "note", "url": "https://github.com/o/r/pull/80",
+        "detail": fs.forge_note("80", fs.FORGE_MERGED,
+                                datetime(2026, 12, 21, 9, tzinfo=timezone.utc))}])
+    db.commit()
+    assert fs.stage_for(db, db.get(Item, item)) is None
+    it = db.get(Item, item)
+    it.status = "next"
+    db.commit()
+    it = db.get(Item, item)
+    it.status = "done"
+    it.github_url = "https://github.com/o/r/pull/81"
+    db.commit()
+    it = db.get(Item, item)
+    assert fs.forge_outcome(it) is None
+    assert fs.stage_for(db, it) == fs.WAITING_TO_MERGE
+    assert _stages(db, item)[-1] == fs.WAITING_TO_MERGE
+    assert _rows(db, item)[-1].ended_at is None
+
+
+def test_a_forge_note_counts_only_for_the_pull_request_on_the_record():
+    from types import SimpleNamespace
+
+    when = datetime(2026, 12, 21, 9, tzinfo=timezone.utc)
+
+    def note(number, url=None, state=fs.FORGE_MERGED):
+        row = {"kind": "note", "detail": fs.forge_note(number, state, when)}
+        return row if url is None else dict(row, url=url)
+
+    def item(github_url="", evidence=()):
+        return SimpleNamespace(github_url=github_url, pr=None, evidence=list(evidence))
+
+    def opened(url):
+        return {"kind": "url", "detail": "draft PR opened by gbfleet for b", "url": url}
+
+    seven = "https://github.com/o/r/pull/7"
+    # The same PR, however its url is written; a note without a url goes by its number.
+    assert fs.forge_outcome(item(seven, [note("7", seven)])) == (fs.FORGE_MERGED, when)
+    assert fs.forge_outcome(item(seven + "/files", [note("7", "https://GitHub.com/O/R/pull/7")]))
+    assert fs.forge_outcome(item(seven, [note("7")])) == (fs.FORGE_MERGED, when)
+    # Another number, or the same number in another repository, is another pull request.
+    assert fs.forge_outcome(item(seven, [note("6", "https://github.com/o/r/pull/6")])) is None
+    assert fs.forge_outcome(item(seven, [note("7", "https://github.com/o/other/pull/7")])) is None
+    # The newest note about the current PR wins; a newer one about another PR does not.
+    assert fs.forge_outcome(item(seven, [
+        note("7", seven, fs.FORGE_CLOSED), note("7", seven),
+        note("6", "https://github.com/o/r/pull/6", fs.FORGE_CLOSED)])) == (fs.FORGE_MERGED, when)
+    # Evidence only: the newest recorded PR is current, and a note never records one — a note
+    # about the old PR written after the new PR was opened leaves the new one current.
+    six = "https://github.com/o/r/pull/6"
+    late = item("", [opened(six), opened(seven), note("6", six, fs.FORGE_CLOSED)])
+    assert fs.waited_pr_url(late) == seven
+    assert fs.forge_outcome(late) is None
+    assert fs.forge_outcome(item("", [opened(six), note("6", six)])) == (fs.FORGE_MERGED, when)
+    # No other pull request on the record: the note stands.
+    assert fs.forge_outcome(item("", [note("6", six)])) == (fs.FORGE_MERGED, when)
+    assert fs.waited_pr_url(item()) == ""
