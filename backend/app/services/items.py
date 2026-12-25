@@ -924,7 +924,46 @@ def create_item(
     return item
 
 
-_EVIDENCE_KINDS = {"test", "url", "screenshot", "health", "note", "sabotage", "attestation", "lesson"}
+_EVIDENCE_KINDS = {"test", "url", "screenshot", "health", "note", "sabotage", "attestation", "lesson",
+                   "recheck"}
+
+#: The `recheck` receipt (GRPH-2843, P143 "Re-review of conflicted hunks"). After a rebase
+#: that conflicted, the drain records which hunks the resolution changed: the head they are
+#: read against and a list of `{path, start_line, end_line}` on that head. The entry is the
+#: contract between the drain, the reviewer's brief and the sign-off.
+RECHECK_KIND = "recheck"
+_RECHECK_FIELDS = ("commit", "hunks")
+
+
+def _normalize_hunks(raw) -> list[dict] | None:
+    """A `recheck` receipt's hunks as `[{path, start_line, end_line}]`, or None when malformed.
+
+    An EMPTY list is a valid answer: the resolved head is exactly what git replays, so
+    nothing is left to recheck. A missing list, or one entry that is not a path with two
+    line numbers, is not that answer and makes the whole receipt a note. Line 0 names a
+    file with no line to point at (removed, or binary).
+    """
+    if not isinstance(raw, list):
+        return None
+    out: list[dict] = []
+    for h in raw:
+        if not isinstance(h, dict):
+            return None
+        path = str(h.get("path") or "").strip()
+        start, end = h.get("start_line"), h.get("end_line")
+        if not path or any(not isinstance(n, int) or isinstance(n, bool) for n in (start, end)):
+            return None
+        if start < 0 or end < start:
+            return None
+        row = {"path": path, "start_line": start, "end_line": end}
+        if row not in out:
+            out.append(row)
+    return out
+
+
+def hunk_label(hunk: dict) -> str:
+    """How a recheck hunk is named in prose and in a sign-off: `path:start-end`."""
+    return f"{hunk.get('path')}:{hunk.get('start_line')}-{hunk.get('end_line')}"
 
 # What a `sabotage` receipt must carry to be one (GRPH-321). Without these it is a `note`
 # wearing a stronger name, and a gate that counted it would be satisfied by prose.
@@ -1019,8 +1058,9 @@ def normalize_evidence(raw) -> list[dict]:
     accepts unstructured input is the free-text field with a new name, and anything gating
     on it would be checking a label rather than a fact. `sabotage` needs claim / mutation /
     tests_failed (GRPH-321); `attestation` needs adapter / commit / predicates; `lesson`
-    needs `shard_id` of a published shard this item's project can already search. Missing
-    structure demotes to `note`, never drops.
+    needs `shard_id` of a published shard this item's project can already search; `recheck`
+    needs the head commit and the hunk list (GRPH-2843). Missing structure demotes to
+    `note`, never drops.
 
     Graphban owns the RECEIPT, not the run. It cannot verify the mutation happened; what it
     can do is make the claim falsifiable and queryable, which is the same trade PRD-12 already
@@ -1191,6 +1231,30 @@ def normalize_evidence_report(raw) -> tuple[list[dict], list[dict]]:
             commit = str(e.get("commit") or "").strip()
             if commit:
                 row["commit"] = commit
+        elif kind == RECHECK_KIND:
+            # GRPH-2843. The head the line ranges are read against, and the ranges. Both are
+            # the structure; without them this is prose about a rebase, kept as a note.
+            commit = str(e.get("commit") or "").strip().lower()
+            hunks = _normalize_hunks(e.get("hunks"))
+            if _COMMIT.match(commit) and hunks is not None:
+                row.update({"commit": commit, "hunks": hunks})
+                # The head the rebase started from. Optional: what the server can say about
+                # an earlier sign-off depends on it, and absent is "not recorded".
+                was = str(e.get("from_commit") or "").strip().lower()
+                if _COMMIT.match(was):
+                    row["from_commit"] = was
+                if not detail:
+                    row["detail"] = (
+                        f"recheck at {commit[:12]}: "
+                        + (", ".join(hunk_label(h) for h in hunks) if hunks
+                           else "no hunk differs from what git replays"))
+            else:
+                row["kind"] = "note"
+                if not row["detail"]:
+                    said = [f"{k}={e.get(k)!r}" for k in _RECHECK_FIELDS
+                            if e.get(k) is not None]
+                    row["detail"] = ("incomplete recheck receipt (" + ", ".join(said) + ")"
+                                     if said else "")
         elif kind == "lesson":
             # shard_id is the structure. Visibility of the shard is checked in update_item
             # after persist (needs the item's project); missing id demotes here so a
@@ -1502,6 +1566,24 @@ def attestation_receipts(evidence) -> list[dict]:
     return [e for e in (evidence or [])
             if isinstance(e, dict) and e.get("kind") == "attestation"
             and not _is_run_marker(e)]
+
+
+def open_recheck(evidence) -> dict | None:
+    """The `recheck` receipt a review still has to answer, or None (GRPH-2843).
+
+    The latest one on the item, unless a `fleet.sign_off` attestation was stored after it:
+    that verdict answered it, and a later conflict writes its own entry. Evidence only
+    grows and is kept in order, so "after" is position in the list.
+    """
+    found: dict | None = None
+    for e in evidence or []:
+        if not isinstance(e, dict):
+            continue
+        if e.get("kind") == RECHECK_KIND and isinstance(e.get("hunks"), list):
+            found = e
+        elif e.get("kind") == "attestation" and e.get("adapter") == SIGN_OFF_ADAPTER:
+            found = None
+    return found
 
 
 def _ci_run_records(evidence) -> list[dict]:

@@ -4935,7 +4935,7 @@ def tool_claim_review(call: ToolCall) -> Any:
         # GRPH-1652: and NAME what was withheld, by item and rule. An item in review that
         # nobody is handed is otherwise indistinguishable from an empty queue.
         return {"claimed": False, "item": None, "branch": "", "worker_agent": None,
-                "merge_commit": "",
+                "merge_commit": "", "recheck": None,
                 "reason": fleet_svc.review_block_reason(
                     db, agent_id=args.get("agent_id") or agent, project_id=pid),
                 "withheld": fleet_svc.review_withheld(
@@ -4945,9 +4945,12 @@ def tool_claim_review(call: ToolCall) -> Any:
     # the declared outputSchema: the manifest is at its token ceiling, and every key
     # would pay for a field only a post-merge review ever fills.
     gone = fleet_svc.branch_gone(item)
+    # GRPH-2843: the hunks a conflicted rebase changed, when this review follows one. None
+    # when it does not. Undeclared in the outputSchema for the same reason as `merge_commit`.
     return {"claimed": True, "item": _item_dict(item), "branch": item.branch or "",
             "worker_agent": item.claimed_by, "reason": "", "withheld": [],
-            "merge_commit": gone[1] if gone else ""}
+            "merge_commit": gone[1] if gone else "",
+            "recheck": fleet_svc.recheck_brief(item)}
 
 
 def tool_sign_off(call: ToolCall) -> Any:
