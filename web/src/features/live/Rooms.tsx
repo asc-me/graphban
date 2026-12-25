@@ -97,7 +97,7 @@ export function Rooms({ rooms, view, hidden, onHide, onShow }: RoomsProps) {
               key={r.project_id}
               type="button"
               onClick={() => onShow(r.project_id)}
-              className="rounded-md border border-line px-1.5 py-0.5 hover:text-fg-2"
+              className="rounded-md border border-control px-1.5 py-0.5 hover:border-control-hover hover:text-fg-2"
             >
               Show {r.name}
             </button>

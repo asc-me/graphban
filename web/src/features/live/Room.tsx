@@ -97,8 +97,8 @@ export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide }:
     >
       <header className="flex flex-wrap items-baseline gap-2">
         <h3 className="text-[13px] font-semibold">{room.name}</h3>
-        <span className="text-[11px] text-faint">{DIRECTION[room.direction]}</span>
-        <p data-testid="room-counts" className="ml-auto font-mono text-[11px] text-muted">
+        <span className="text-small text-faint">{DIRECTION[room.direction]}</span>
+        <p data-testid="room-counts" className="ml-auto font-mono text-small text-muted">
           {formatCount(counts.inFlight)} in flight ·{" "}
           <span title="No done-today count is recorded on the Live read.">done today not reported</span>{" "}
           · {formatCount(counts.bounces)} {counts.bounces === 1 ? "bounce" : "bounces"} ·{" "}
@@ -123,11 +123,11 @@ export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide }:
         <div className="mt-1 space-y-1">
           {ticketsByPrd(tickets).map((g) => (
             <div key={g.key} data-testid="room-prd" data-prd={g.key}>
-              <div className="px-1 text-[11px] font-medium text-fg-2">{g.key}</div>
+              <div className="px-1 text-small font-medium text-fg-2">{g.key}</div>
               <StageRow tickets={g.tickets} moved={moved} reduced={reduced} label={g.key} />
             </div>
           ))}
-          {tickets.length === 0 && <p className="px-1 text-[11px] text-faint">No tickets held.</p>}
+          {tickets.length === 0 && <p className="px-1 text-small text-faint">No tickets held.</p>}
         </div>
       )}
       {open && <RoomQueues tickets={tickets} name={room.name} />}

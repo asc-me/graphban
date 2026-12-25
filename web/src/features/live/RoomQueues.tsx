@@ -34,7 +34,7 @@ export function RoomQueues({ tickets, name }: { tickets: RoomTicket[]; name: str
             {STAGE_LABEL[s]} <span className="font-mono text-faint">{byStage[s].length}</span>
           </h4>
           {byStage[s].length === 0 ? (
-            <p className="mt-1 text-[11px] text-faint">
+            <p className="mt-1 text-small text-faint">
               {s === "release" ? "No releases are recorded." : "Nothing here."}
             </p>
           ) : (
