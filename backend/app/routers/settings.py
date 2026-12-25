@@ -31,7 +31,7 @@ from app.db import get_db
 from app.models import User
 from app.security.deps import get_current_user
 from app.services import events as events_svc
-from app.services import github_app, installation_sync, logexport
+from app.services import github_app, installation_sync, logexport, origin_app
 from app.services import projects as projects_svc
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -358,5 +358,38 @@ def save_installation(body: InstallationIn, db: Session = Depends(get_db),
     events_svc.record_user(db, user, action="installation_saved", target_type="installation",
                            target_id=inst.id,
                            meta={"connector": inst.connector, "shelf": inst.shelf})
+    db.commit()
+    return installation_sync.catalog_view(db)
+
+
+class OriginAppKeyIn(BaseModel):
+    """The Origin App installed in the customer's namespace (GRPH-2864): its app id, Origin's
+    id for the installation, and its Ed25519 private key. Never returned."""
+
+    app_id: str
+    origin_installation_id: str
+    private_key: str
+
+
+@router.post("/installations/{installation_id}/origin-app")
+def install_origin_app(installation_id: str, body: OriginAppKeyIn,
+                       db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Store the Origin App's private key on this box, the holder, and return the installations
+    view. A user API key or a team admin key is refused with 422
+    (`origin_installation_required`): those do not act as the installation, and the refusal
+    says so. Nothing is written on a refusal."""
+    try:
+        row = origin_app.store_key(db, installation_id=installation_id, app_id=body.app_id,
+                                   origin_installation_id=body.origin_installation_id,
+                                   secret=body.private_key)
+    except origin_app.OriginAppError as exc:
+        db.rollback()
+        if exc.code == origin_app.INSTALLATION_REQUIRED:
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.origin_installation_required") from None
+        raise HTTPException(404 if exc.code == "not_installed" else 422, exc.detail) from None
+    events_svc.record_user(db, user, action="origin_app_key_stored", target_type="installation",
+                           target_id=installation_id,
+                           meta={"app_id": row.app_id, "fingerprint": row.key_fingerprint})
     db.commit()
     return installation_sync.catalog_view(db)
