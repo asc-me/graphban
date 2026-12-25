@@ -76,12 +76,14 @@ interface RoomsProps {
   rooms: LiveRoom[];
   view: RoomsView;
   hidden: Set<string>;
+  /** Not updating: tickets stop showing as moving. */
+  stale?: boolean;
   onHide: (projectId: string) => void;
   onShow: (projectId: string) => void;
 }
 
 /** Each project in the filter is a room (GRPH-2937). */
-export function Rooms({ rooms, view, hidden, onHide, onShow }: RoomsProps) {
+export function Rooms({ rooms, view, hidden, stale = false, onHide, onShow }: RoomsProps) {
   const reduced = useReducedMotion();
   const moved = useMovedTickets(rooms);
   const [openId, setOpenId] = React.useState<string | null>(null);
@@ -115,7 +117,7 @@ export function Rooms({ rooms, view, hidden, onHide, onShow }: RoomsProps) {
             view={view}
             open={openId === r.project_id}
             moved={roomMoved}
-            reduced={reduced}
+            reduced={reduced || stale}
             onToggleOpen={() => setOpenId((id) => (id === r.project_id ? null : r.project_id))}
             onHide={() => onHide(r.project_id)}
           />

@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 
 import { LiveBoardSkeleton, PlannerEmpty, PlannerError } from "@/components/planner/PlannerStates";
@@ -22,6 +23,34 @@ import { RoomAlerts, Rooms } from "./Rooms";
 import { TicketLanes } from "./TicketLanes";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
 import { formatCount } from "@/lib/format";
+
+const MISSED_POLLS_LIMIT = 3;
+
+/** Failed polls since the last good read, and when that read was. A good read resets the
+ *  count; nothing is reconciled by timestamp. */
+function useMissedPolls(projectIds: string[], queries: { dataUpdatedAt: number; errorUpdatedAt: number; isFetching: boolean }[]) {
+  const cache = useQueryClient().getQueryCache();
+  const lastRead = queries.reduce((m, q) => Math.max(m, q.dataUpdatedAt), 0);
+  // Reading `errorUpdatedAt` subscribes this render to every failed poll, not only the first.
+  void queries.reduce((m, q) => Math.max(m, q.errorUpdatedAt) + (q.isFetching ? 1 : 0), 0);
+  // Read from the cache: the observer's result does not carry the error count, and two
+  // failures inside one millisecond share an `errorUpdatedAt`.
+  const lastError = projectIds.reduce(
+    (n, id) => n + (cache.find({ queryKey: ["live-rooms", id], exact: true })?.state.errorUpdateCount ?? 0),
+    0,
+  );
+  const [missed, setMissed] = React.useState(0);
+  const seen = React.useRef({ read: lastRead, error: lastError });
+  React.useEffect(() => {
+    if (lastRead > seen.current.read) setMissed(0);
+    else if (lastError > seen.current.error) {
+      const failed = lastError - seen.current.error;
+      setMissed((n) => n + failed);
+    }
+    seen.current = { read: lastRead, error: lastError };
+  }, [lastRead, lastError]);
+  return { missed, lastRead };
+}
 
 type LiveViewMode = "stage" | "prd" | "agents";
 
@@ -75,10 +104,15 @@ export function LiveView() {
   const roomsLoading = allMode ? roomsAll.some((q) => q.isPending) && rooms.length === 0 : roomsOne.isPending;
   // "All projects": a project whose read failed has no room, so it is named rather than
   // dropped. `roomsAll` is index-aligned with `projects`.
-  const failedProjects = allMode ? projects.filter((_, i) => roomsAll[i]?.isError) : [];
+  const failedProjects = allMode ? projects.filter((_, i) => roomsAll[i]?.isError && !roomsAll[i]?.data) : [];
   const roomsError = allMode
-    ? projects.length > 0 && failedProjects.length === projects.length
-    : roomsOne.isError;
+    ? projects.length > 0 && failedProjects.length === projects.length && rooms.length === 0
+    : roomsOne.isError && !roomsOne.data;
+  // The page keeps the last good read (GRPH-2939): a failed poll keeps `data`, so a project
+  // that has a read is not "failed"; only a project with nothing to show is named.
+  const queries = allMode ? roomsAll : [roomsOne];
+  const { missed, lastRead } = useMissedPolls(allMode ? projects.map((p) => p.id) : [filterId], queries);
+  const notUpdating = missed >= MISSED_POLLS_LIMIT && rooms.length > 0;
   const failedNames = failedProjects.map((p) => p.name).join(", ");
   function retryRooms() {
     if (allMode) roomsAll.forEach((q) => q.isError && void q.refetch());
@@ -236,11 +270,21 @@ export function LiveView() {
                   </button>
                 </div>
               )}
+              {notUpdating && (
+                <div
+                  role="status"
+                  data-testid="rooms-not-updating"
+                  className="rounded-[11px] border border-st-blocked/30 bg-st-blocked/[0.06] px-3.5 py-2 text-[11.5px] text-st-blocked"
+                >
+                  Not updating — last read {lastRead ? new Date(lastRead).toLocaleTimeString() : "unknown"}
+                </div>
+              )}
               <RoomAlerts rooms={rooms} alerts={alerts} />
               <PlannerStrip rooms={rooms.filter((r) => !hidden.has(r.project_id))} />
               <Rooms
                 rooms={rooms}
                 view={view}
+                stale={notUpdating}
                 hidden={hidden}
                 onHide={(id) => setHidden((h) => new Set(h).add(id))}
                 onShow={(id) =>

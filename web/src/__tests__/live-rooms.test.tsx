@@ -389,6 +389,8 @@ describe("Live rooms (GRPH-2937)", () => {
     vi.mocked(api.liveRooms).mockImplementation(async () => {
       throw new Error("boom");
     });
+    // The page keeps the last good read, so drop the single-room cache to start with none.
+    qc.removeQueries({ queryKey: ["live-rooms"] });
     fireEvent.change(screen.getByLabelText("Project filter"), { target: { value: "__all__" } });
     expect(await screen.findByText("The live rooms could not be loaded: Core, Side.")).toBeInTheDocument();
     vi.mocked(api.liveRooms).mockClear();
@@ -447,5 +449,26 @@ describe("Live rooms (GRPH-2937)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("after three failed polls shows Not updating with the last read's time and keeps the rooms; a good read removes it (GRPH-2939)", async () => {
+    renderLive();
+    await roomEl("Core");
+    expect(screen.queryByTestId("rooms-not-updating")).toBeNull();
+    vi.mocked(api.liveRooms).mockImplementation(async () => {
+      throw new Error("down");
+    });
+    const poll = () => act(async () => { await qc.refetchQueries({ queryKey: ["live-rooms"] }); });
+    await poll();
+    await poll();
+    expect(screen.queryByTestId("rooms-not-updating")).toBeNull();
+    await poll();
+    const notice = await screen.findByTestId("rooms-not-updating");
+    expect(notice).toHaveTextContent("Not updating");
+    expect(notice).toHaveTextContent(/last read/);
+    expect(screen.getAllByTestId("live-room").length).toBeGreaterThan(0);
+    vi.mocked(api.liveRooms).mockImplementation(async () => rooms);
+    await poll();
+    await waitFor(() => expect(screen.queryByTestId("rooms-not-updating")).toBeNull());
   });
 });
