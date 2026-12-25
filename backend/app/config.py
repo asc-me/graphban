@@ -460,6 +460,10 @@ class Settings(BaseSettings):
     # path, amortised — there is no scheduler here and this did not add one. `0` or negative
     # keeps everything.
     agent_call_retention_days: int = 7
+    # The stage record (`flow_stages`, GRPH-2978 / P146 "Stage record"). How long a closed stage
+    # row is kept after it ENDS; older rows are deleted and the period they covered reports
+    # not measured rather than a shorter time. `0` or negative keeps everything.
+    flow_stage_retention_days: int = 180
 
     # Org invites (AL-74b). Delivered by email; when SMTP is unconfigured the email
     # service falls back to a console/outbox transport (fine for self-host + tests).

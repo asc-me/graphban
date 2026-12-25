@@ -16,17 +16,27 @@ same way `live_stage.derive_stage` derives the board's stage. Rewriting an item 
 stage it is already in writes nothing, so a repeated update is not a second row.
 
 `backfill()` rebuilds rows from the event log for history written before the recorder
-existed. Those rows are marked `derived`, and a second run writes nothing new.
+existed. Those rows are marked `derived`, and a second run writes nothing new. The app runs
+it once per box at boot (`backfill_once`), and until that has finished `coverage` reports the
+time before the first live row as not measured.
+
+RETENTION (GRPH-2978). A closed row is kept `flow_stage_retention_days` (180) after it ends,
+then `purge_expired()` deletes it and writes the horizon it purged to into the event log. A
+period that starts before the record's horizon (`coverage`) reports not measured: before the
+retention horizon its rows are gone, and before the first event the log holds there was
+nothing to backfill from. Neither is a zero.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import event, inspect, select
+from sqlalchemy import JSON, Text, and_, case, cast, delete, event, func, inspect, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import Delegation, Enrolment, Event, FlowStage, Item, utcnow
+from app import tagging
+from app.config import settings
+from app.models import Delegation, Enrolment, Event, FlowStage, Item, Project, ProjectTagHistory, utcnow
 
 READY = "ready"
 STARTING = "starting"
@@ -332,17 +342,54 @@ _STATUS_STAGE = {"in_progress": BUILDING, "review": WAITING_FOR_REVIEW, "blocked
                  "next": READY}
 
 
-def _event_stage(ev: Event) -> str | None:
-    if ev.action in _ACTION_STAGE:
-        return _ACTION_STAGE[ev.action]
-    status = (ev.meta or {}).get("status") if isinstance(ev.meta, dict) else None
-    if ev.action == "sign_off" or status == "done":
+def _event_stage(action: str, status: str | None) -> str | None:
+    """The stage an audit row put its item in. `status` is the row's `meta.status`, if any."""
+    if action in _ACTION_STAGE:
+        return _ACTION_STAGE[action]
+    if action == "sign_off" or status == "done":
         return "done"
-    if ev.action in ("update_item", "release_item") and status in _STATUS_STAGE:
+    if action in ("update_item", "release_item") and status in _STATUS_STAGE:
         return _STATUS_STAGE[status]
-    if ev.action == "release_item":
+    if action == "release_item":
         return READY
     return None
+
+
+def _status_of(db: Session):
+    """`meta.status` as SQL text, without sending `meta` to the app.
+
+    On Postgres `->>` decodes every escape it passes, and raises on one with no text form (a
+    NUL or half a surrogate pair in a pasted receipt). One such row would fail the backfill at
+    every boot, so the escapes are neutralised first. A status is plain ASCII and has none.
+    """
+    if db.get_bind().dialect.name != "postgresql":
+        return Event.meta["status"].as_string()
+    return cast(func.replace(cast(Event.meta, Text), "\\u", "\\/"), JSON)["status"].as_string()
+
+
+def _read_log(db: Session, refs: dict[str, str]) -> dict[str, list[tuple[datetime, str]]]:
+    """Item id -> its (time, stage) steps in log order, for the items `refs` names.
+
+    ONE pass over the log, however many items there are: `events.target_id` has no index, so
+    each filtered read is a full scan. Only rows that can name a stage are read, and of those
+    only four short columns. `meta` carries an item's whole evidence on each row, gigabytes
+    on a busy box, and this runs at boot.
+    """
+    status = _status_of(db)
+    rows = db.execute(
+        select(Event.target_id, Event.ts, Event.action,
+               case((Event.action.in_(("update_item", "release_item")), status))
+               .label("status"))
+        .where(or_(Event.action.in_((*_ACTION_STAGE, "sign_off", "release_item")),
+                   and_(Event.action == "update_item", status.in_((*_STATUS_STAGE, "done")))))
+        .order_by(Event.ts, Event.id))
+    out: dict[str, list[tuple[datetime, str]]] = {}
+    for target, ts, action, value in rows:
+        item_id = refs.get(target)
+        stage = _event_stage(action, value) if item_id else None
+        if stage is not None:
+            out.setdefault(item_id, []).append((_aware(ts), stage))
+    return out
 
 
 def backfill(db: Session, *, project_id: str | None = None) -> int:
@@ -352,29 +399,52 @@ def backfill(db: Session, *, project_id: str | None = None) -> int:
     nothing. History stops where the live record starts — the first live row's start — so the
     two never overlap. An item the log says nothing about gets nothing, not an invented
     stage.
-    """
-    from app.services import fleet as fleet_svc
 
-    stmt = select(Item)
+    Reads the log once (`_read_log`), then writes and commits a chunk of items at a time. A
+    run that dies part way keeps the chunks it finished, and the next run skips them.
+    """
+    stmt = select(Item.id, Item.number, Item.project_id).order_by(Item.id)
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
+    horizon = retention_horizon(db)
+    items = db.execute(stmt).all()
+    # The log names an item by its key at the time, which a tag change makes different from
+    # the stored id. A tag is never reused, so every tag the project has held is safe to match.
+    tags: dict[str, list[str]] = {}
+    for model, column in ((ProjectTagHistory, ProjectTagHistory.project_id), (Project, Project.id)):
+        for pid, tag in db.execute(select(column, model.tag)):
+            tags.setdefault(pid, []).append(tag)
+    refs = {tagging.render(tag, "item", number): item_id
+            for item_id, number, pid in items for tag in tags[pid]}
+    refs.update({item_id: item_id for item_id, _number, _pid in items})
+    log = _read_log(db, refs)
+    ids = [item_id for item_id, _number, _pid in items if item_id in log]
     written = 0
-    for item in db.scalars(stmt).all():
-        rows = rows_for(db, item.id)
+    for at in range(0, len(ids), _CHUNK):
+        written += _backfill_chunk(db, ids[at:at + _CHUNK], log, horizon)
+        db.commit()
+    return written
+
+
+def _backfill_chunk(db: Session, ids: list[str], log: dict[str, list[tuple[datetime, str]]],
+                    horizon: datetime | None) -> int:
+    from app.services import fleet as fleet_svc
+
+    rows_by: dict[str, list[FlowStage]] = {i: [] for i in ids}
+    for row in db.scalars(select(FlowStage).where(FlowStage.item_id.in_(ids))
+                          .order_by(FlowStage.started_at, FlowStage.id)):
+        rows_by[row.item_id].append(row)
+    written = 0
+    for item in db.scalars(select(Item).where(Item.id.in_(ids))).all():
+        rows = rows_by[item.id]
         if any(r.derived for r in rows):
             continue
         cutoff = _aware(rows[0].started_at) if rows else None
-        evs = db.scalars(select(Event).where(Event.target_id == item.id)
-                         .order_by(Event.ts, Event.id)).all()
         steps: list[tuple[datetime, str | None]] = []
         built = False
-        for ev in evs:
-            ts = _aware(ev.ts)
+        for ts, stage in log[item.id]:
             if cutoff is not None and ts >= cutoff:
                 break
-            stage = _event_stage(ev)
-            if stage is None:
-                continue
             if stage == "done":
                 stage = (WAITING_TO_MERGE if fleet_svc.pr_recorded(item) else None)
             elif stage == READY and built:
@@ -391,6 +461,10 @@ def backfill(db: Session, *, project_id: str | None = None) -> int:
             if stage is None:
                 continue
             end = steps[i + 1][0] if i + 1 < len(steps) else cutoff
+            if horizon is not None and end is not None and end < horizon:
+                # Past retention: the purge would delete it, so writing it would only bring
+                # back a row the record already reports as not measured.
+                continue
             new_rows.append(FlowStage(project_id=item.project_id, item_id=item.id,
                                       stage=stage, started_at=ts, ended_at=end, derived=True))
         if new_rows and new_rows[-1].ended_at is None and cutoff is None:
@@ -402,5 +476,126 @@ def backfill(db: Session, *, project_id: str | None = None) -> int:
         for r in new_rows:
             db.add(r)
         written += len(new_rows)
+    return written
+
+
+#: The audit action that says this box's history has been backfilled, start to finish.
+BACKFILLED = "flow_stages_backfilled"
+
+
+def backfill_complete(db: Session) -> bool:
+    return db.scalar(select(Event.id).where(Event.action == BACKFILLED).limit(1)) is not None
+
+
+def backfill_once(db: Session) -> int | None:
+    """Backfill the whole box the first time, and record that it finished. Commits.
+
+    Returns the rows written, or None when an earlier run already finished. The marker is
+    written only after every item was read, so a run that fails is tried again at the next
+    boot and `coverage` keeps saying the older period is not measured until one succeeds.
+    """
+    if backfill_complete(db):
+        return None
+    written = backfill(db)
+    db.add(Event(actor_type="system", actor_label="flow_stages", surface="system",
+                 action=BACKFILLED, target_type="flow_stages", meta={"written": written}))
     db.commit()
     return written
+
+
+# ---- retention ---------------------------------------------------------------------------
+
+#: The audit action the purge writes. Its `meta.horizon` is the instant before which rows
+#: were deleted, so raising the setting later cannot make a purged period read as measured.
+PURGED = "flow_stages_purged"
+
+
+def retention_days() -> int:
+    return int(getattr(settings, "flow_stage_retention_days", 180))
+
+
+def _retention_cutoff(now: datetime | None = None) -> datetime | None:
+    days = retention_days()
+    if days <= 0:
+        return None
+    return (now or utcnow()) - timedelta(days=days)
+
+
+def _purged_horizon(db: Session) -> datetime | None:
+    """The latest horizon a purge recorded, or None if no row was ever purged."""
+    best = None
+    for meta in db.scalars(select(Event.meta).where(Event.action == PURGED)).all():
+        raw = meta.get("horizon") if isinstance(meta, dict) else None
+        if not raw:
+            continue
+        try:
+            at = _aware(datetime.fromisoformat(raw))
+        except (TypeError, ValueError):
+            continue
+        if best is None or at > best:
+            best = at
+    return best
+
+
+def retention_horizon(db: Session, *, now: datetime | None = None) -> datetime | None:
+    """Before this instant the record no longer holds every row: the later of the current
+    setting's cutoff and the latest horizon a purge actually deleted to. None: nothing lost."""
+    marks = [m for m in (_retention_cutoff(now), _purged_horizon(db)) if m is not None]
+    return max(marks) if marks else None
+
+
+def purge_expired(db: Session, *, now: datetime | None = None) -> int:
+    """Delete closed stage rows that ended before the retention cutoff. Returns rows deleted.
+
+    An open row is never deleted: the item is still in that stage. When anything is deleted
+    the horizon is written to the event log, so `coverage` keeps reporting the period as not
+    measured even if the setting is raised afterwards. Commits.
+    """
+    cutoff = _retention_cutoff(now)
+    if cutoff is None:
+        return 0
+    res = db.execute(delete(FlowStage).where(FlowStage.ended_at.is_not(None),
+                                             FlowStage.ended_at < cutoff))
+    deleted = int(res.rowcount or 0)
+    if deleted:
+        db.add(Event(actor_type="system", actor_label="flow_stages", surface="system",
+                     action=PURGED, target_type="flow_stages",
+                     meta={"horizon": cutoff.isoformat(), "deleted": deleted,
+                           "retention_days": retention_days()}))
+    db.commit()
+    return deleted
+
+
+def coverage(db: Session, project_id: str, start: datetime, end: datetime | None = None, *,
+             now: datetime | None = None) -> dict:
+    """Whether the stage record measures the period `[start, end)` for a project.
+
+    `measured_from` is the later of the retention horizon and the start of what the record
+    could ever know: the first event the log holds for the project or its first stage row,
+    whichever is earlier. A period starting before it is not measured, and `reason` says why
+    (`retention`: its rows were deleted; `log`: the log no longer covers it; `backfill`: the
+    log may cover it, but `backfill_once` has not finished, so only time from the first live
+    row on is measured). A reader shows such a period as not measured, never as zero hours.
+    """
+    first_event = db.scalar(select(func.min(Event.ts)).where(Event.project_id == project_id))
+    first_row = db.scalar(select(func.min(FlowStage.started_at))
+                          .where(FlowStage.project_id == project_id))
+    known = [t for t in (_aware(first_event), _aware(first_row)) if t is not None]
+    log_from = min(known) if known else None
+    horizon = retention_horizon(db, now=now)
+    start = _aware(start)
+    measured_from, reason = log_from, "log"
+    if horizon is not None and log_from is not None and horizon > log_from:
+        measured_from, reason = horizon, "retention"
+    if log_from is not None and not backfill_complete(db):
+        # The log's start is only the record's start once the log has been read. A derived
+        # row does not count here: an unfinished run has written some items' and not others'.
+        live_from = _aware(db.scalar(select(func.min(FlowStage.started_at)).where(
+            FlowStage.project_id == project_id, FlowStage.derived.is_(False))))
+        if live_from is None or live_from > measured_from:
+            measured_from, reason = live_from, "backfill"
+    measured = measured_from is not None and start >= measured_from
+    return {"measured": measured,
+            "measured_from": measured_from.isoformat() if measured_from else None,
+            "reason": None if measured else reason,
+            "start": start.isoformat(), "end": _aware(end).isoformat() if end else None}
