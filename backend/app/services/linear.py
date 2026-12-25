@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import LinearIntegration, utcnow
+from app.models import LinearIntegration, SyncLink, TrackerLink, utcnow
 from app.security import secrets as sec
 
 logger = logging.getLogger("graphban.linear")
@@ -293,6 +293,7 @@ def integration_status(db: Session, *, org_id: str | None = None) -> dict:
     if integ is None:
         return {
             "linked": False,
+            "token_fingerprint": None,
             "workspace_id": "",
             "workspace_name": "",
             "token_set": False,  # nosec B105 — a flag, not a credential
@@ -303,6 +304,7 @@ def integration_status(db: Session, *, org_id: str | None = None) -> dict:
         }
     return {
         "linked": True,
+        "token_fingerprint": token_fingerprint(integ),
         "workspace_id": integ.workspace_id,
         "workspace_name": integ.workspace_name,
         "token_set": integ.token_set,
@@ -310,6 +312,68 @@ def integration_status(db: Session, *, org_id: str | None = None) -> dict:
         "linked_at": integ.linked_at.isoformat() if integ.linked_at else None,
         "last_sync_at": integ.last_sync_at.isoformat() if integ.last_sync_at else None,
         "last_webhook_at": integ.last_webhook_at.isoformat() if integ.last_webhook_at else None,
+    }
+
+
+def token_fingerprint(integ: LinearIntegration) -> str | None:
+    """`sha256:<16 hex>` over the stored access token — enough for a person to tell two links
+    apart, never enough to act as the token. None when the token is empty or cannot be read.
+    No route returns the token itself (GRPH-2879)."""
+    token = sec.decrypt(integ.access_token_enc) if integ.access_token_enc else ""
+    if not token:
+        return None
+    return "sha256:" + hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+#: The id the tracker-shelf row carries. It is derived from the Linear link, never stored.
+TRACKER_INSTALLATION_PREFIX = "linear:"
+
+
+def _box_id(db: Session) -> str | None:
+    """This box's id as `registration.deployment_id` reads it, without minting one: a GET of
+    the installations writes nothing."""
+    link = db.get(SyncLink, "instance")
+    return (link.instance_id or link.deployment_id or None) if link else None
+
+
+def tracker_installation(db: Session, *, org_id: str | None = None) -> dict | None:
+    """The existing Linear OAuth link as a `linear` installation on the `tracker` shelf
+    (GRPH-P136 "Linear on the record", part 3). None when nothing is linked.
+
+    Built from what is already here: no new consent, no call to Linear, no row written, and
+    the token stays on this box — the holder is the box that completed OAuth. Grants name the
+    Linear team and the Graphban project that already receives issues from it (`tracker_links`).
+    `key_fingerprint` is the token fingerprint `/api/linear/status` shows. The row is
+    `derived`: it is not saved, published or transferred from the installations page.
+    """
+    integ = get_integration(db, org_id=org_id)
+    if integ is None or not integ.token_set:
+        return None
+    stmt = select(TrackerLink).where(TrackerLink.tracker_kind == "linear")
+    if integ.org_id:
+        stmt = stmt.where(TrackerLink.org_id == integ.org_id)
+    links = db.scalars(stmt.order_by(TrackerLink.tracker_team_name, TrackerLink.id)).all()
+    return {
+        "id": f"{TRACKER_INSTALLATION_PREFIX}{integ.id}",
+        "shelf": "tracker",
+        "connector": "linear",
+        "supported": True,
+        "read_only": False,
+        "unsupported_label": None,
+        "account_label": integ.workspace_name or integ.workspace_id or "",
+        "permissions": ["issues:read", "status:write", "comments:write", "assignee:write"],
+        "key_fingerprint": token_fingerprint(integ),
+        "holder": "box",
+        "holder_deployment_id": _box_id(db),
+        "local_copy": False,
+        "holders": ["box"],
+        "grants": [{"project_id": ln.project_id, "repo_url": "", "reach": "unknown",
+                    "team_id": ln.tracker_team_id, "team_name": ln.tracker_team_name}
+                   for ln in links],
+        "base_hash": None,
+        "token_stop": None,  # nosec B105 — no stop recorded, not a credential
+        "publish_conflict": None,
+        "derived": "linear_link",
     }
 
 

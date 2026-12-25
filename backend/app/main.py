@@ -904,6 +904,8 @@ app.include_router(analytics.router, prefix=API)
 app.include_router(usage.router, prefix=API)
 app.include_router(platform.router, prefix=API)
 app.include_router(rules.router, prefix=API)
+from app.routers import flow as flow_routes  # noqa: E402
+app.include_router(flow_routes.router, prefix=API)
 # Deployment settings with no project to be scoped by (PRD-47 S15). Aliased because the
 # module name `settings` is already this process's configuration object, and shadowing it
 # here would turn every `settings.foo` below into an AttributeError at import time.

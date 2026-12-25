@@ -195,14 +195,20 @@ def _mean(values: list[float]) -> float | None:
 
 
 def summary(db: Session, project_id: str, start: datetime | None = None,
-            end: datetime | None = None, *, forge_error: str | None = None) -> dict:
+            end: datetime | None = None, *, forge_error: str | None = None,
+            item_ids: set[str] | None = None) -> dict:
     """Average CI timings over the runs that finished in [start, end).
+
+    `item_ids`, when given, keeps only the runs on those items (the Flow page's filters);
+    an empty set keeps none.
 
     Only measured runs enter the averages; `not_measured` counts the rest. With no measured
     run every average is None and `reason` says why — the forge's read error when one is
     given, else that no run was read. Never zero for an absence.
     """
     q = select(FlowCiJob).where(FlowCiJob.project_id == project_id)
+    if item_ids is not None:
+        q = q.where(FlowCiJob.item_id.in_(item_ids))
     jobs = list(db.scalars(q.order_by(FlowCiJob.id)).all())
     start, end = _aware(start), _aware(end)
 
