@@ -248,6 +248,7 @@ STATUS_WRITERS = {
     "app/services/harness.py": "flush",
     "app/services/items.py": "flush + explicit record() after the raw claim UPDATE",
     "app/services/memory.py": "flush",
+    "app/services/outside_review.py": "flush",
     "app/services/prds.py": "flush",
     "app/services/project_sync_proposals.py": "flush",
     "app/services/requests.py": "flush",

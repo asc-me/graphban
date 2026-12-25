@@ -307,7 +307,10 @@ CEILING = 20976
 # 20826 -> 20966, and CEILING 20836 -> 20976 with it (GRPH-3048): one tool, `request_review`, on
 # the opt-in `misc` tier (TIER_TOKENS["misc"] 2975 -> 3114). One-line description, three
 # properties, a one-field outputSchema. CORE_TOKENS does not move. Headroom 10.
-MEASURED_TOKENS = 20966  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 20966 -> 20965 (GRPH-3049): `request_review` takes `summary`, paid by a shorter description
+# and `acceptance` leaving `required` (the handler refuses it, showing the shape). misc
+# 3114 -> 3113. Headroom 11.
+MEASURED_TOKENS = 20965  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming
