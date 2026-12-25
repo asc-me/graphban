@@ -41,8 +41,9 @@ from statistics import median
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app import tagging
 from app.errors import NotFound, Validation
-from app.models import Delegation, Event, FlowStage, Item, utcnow
+from app.models import Delegation, Event, FlowStage, Item, Line, Prd, Project, utcnow
 from app.services import flow_ci
 from app.services import flow_findings as ff
 from app.services import flow_stages as fs
@@ -102,7 +103,7 @@ def _resolve_filters(db: Session, project_id: str, f: Filters) -> Filters:
     return Filters(prd=prd, line=line, kind=f.kind or None)
 
 
-def _keep(item: Item, f: Filters) -> bool:
+def _keep(item: _Row, f: Filters) -> bool:
     if f.kind and (item.kind or "") != f.kind:
         return False
     if f.prd and item.prd_id != f.prd:
@@ -112,12 +113,46 @@ def _keep(item: Item, f: Filters) -> bool:
     return True
 
 
-def _items_in(db: Session, project_id: str, start: datetime, end: datetime) -> list[Item]:
-    """Every item with stage time in `[start, end)`: the same rows `facts_for` clips."""
+@dataclass(frozen=True)
+class _Row:
+    """The fields of an item the summary reads, and nothing it does not."""
+    id: str
+    key: str
+    status: str
+    kind: str | None
+    prd_id: str | None
+    line_id: str | None
+
+
+def _items_in(db: Session, project_id: str, start: datetime, end: datetime) -> list[_Row]:
+    """Every item with stage time in `[start, end)`: the same rows `facts_for` clips.
+
+    Plain columns, not ORM rows (GRPH-2987): building 3,000 `Item`s, each decoding every JSON
+    column it carries, was most of the read's second."""
     ids = select(FlowStage.item_id).distinct().where(
         FlowStage.project_id == project_id, FlowStage.started_at < end,
         (FlowStage.ended_at.is_(None)) | (FlowStage.ended_at > start))
-    return list(db.scalars(select(Item).where(Item.id.in_(ids))))
+    return [_Row(id=i, key=tagging.render(tag, "item", number), status=status, kind=kind,
+                 prd_id=prd, line_id=line)
+            for i, number, tag, status, kind, prd, line in db.execute(
+                select(Item.id, Item.number, Project.tag, Item.status, Item.kind, Item.prd_id,
+                       Item.line_id)
+                .join(Project, Project.id == Item.project_id).where(Item.id.in_(ids)))]
+
+
+def _keys_of(db: Session, model, ids: set[str], kind: str) -> list[str]:
+    """The rendered keys of the PRDs or lines `ids` name, in one statement (GRPH-2987) —
+    `Item.prd_key` is a lookup per distinct PRD. Same answer as that property: an id no row
+    holds, or one two projects share, stays as stored rather than guessing a project."""
+    if not ids:
+        return []
+    found: dict[str, list[str]] = {}
+    for stored, number, tag in db.execute(
+            select(model.id, model.number, Project.tag)
+            .join(Project, Project.id == model.project_id).where(model.id.in_(ids))):
+        found.setdefault(stored, []).append(tagging.render(tag, kind, number))
+    return sorted(rows[0] if rows is not None and len(rows) == 1 else stored
+                  for stored in ids for rows in [found.get(stored)])
 
 
 def percentile(values: list[float], q: float) -> float | None:
@@ -129,7 +164,7 @@ def percentile(values: list[float], q: float) -> float | None:
     return ordered[max(0, math.ceil(q * len(ordered)) - 1)]
 
 
-def _merged(db: Session, items: list[Item], start: datetime, end: datetime) -> list[dict]:
+def _merged(db: Session, items: list[_Row], start: datetime, end: datetime) -> list[dict]:
     """The items that left flow in the period, with their time from ready to merged."""
     done = {i.id: i for i in items if i.status == "done"}
     if not done:
@@ -197,8 +232,8 @@ def period(db: Session, project_id: str, start: datetime, end: datetime,
         "slowest": summary["items"][:SLOWEST],
         "merged": merged,
         "available_filters": {
-            "prds": sorted({i.prd_key for i in items if i.prd_id}),
-            "lines": sorted({i.line_key for i in items if i.line_id}),
+            "prds": _keys_of(db, Prd, {i.prd_id for i in items if i.prd_id}, "prd"),
+            "lines": _keys_of(db, Line, {i.line_id for i in items if i.line_id}, "line"),
             "kinds": list(KINDS),
         },
     }
