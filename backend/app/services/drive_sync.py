@@ -226,6 +226,57 @@ def classify(prd, st, f: dict | None, *, unreadable_names: set[str] = frozenset(
 
 
 MANIFEST = "manifest.json"
+PREAMBLE_FILE = "preamble.md"
+REFERENCES_SUBDIR = "references"
+CONTRACTS_SUBDIR = "contracts"
+
+
+def _file_title(title: str) -> str:
+    """A title as one path segment: no separator, no leading dot, nothing a store refuses."""
+    safe = re.sub(r"[^\w \-.,()&+]", "", title or "").strip().lstrip(".").strip()
+    return safe[:120]
+
+
+def documents_to_store(db: Session, project_id: str) -> list[tuple]:
+    """(Document, path) for every non-PRD document this project keeps in its store.
+
+    `preamble.md` is the governing preamble; `references/<title>.md` the newest version of each
+    reference document; `contracts/<link id>.md` the governing contract of each live link this
+    project owns (it is the link's `to` side). A contract on a link this project only reaches
+    is the other project's, and is not written here.
+    """
+    from sqlalchemy import select
+
+    from app.models import Document, ProjectLink
+    from app.services import documents as doc_svc
+
+    out: list[tuple] = []
+    rows = list(db.scalars(select(Document).where(
+        Document.project_id == project_id,
+        Document.kind.in_(("preamble", doc_svc.REFERENCE, doc_svc.CONTRACT)),
+    ).order_by(Document.version, Document.id)))
+    preamble = [r for r in rows if r.kind == "preamble" and r.governing
+                and r.set_id == "" and r.screen == ""]
+    if preamble:
+        out.append((preamble[-1], PREAMBLE_FILE))
+    latest: dict = {}
+    for r in rows:
+        if r.kind == doc_svc.REFERENCE and r.set_id == "":
+            latest[r.title] = r  # ordered by version: the last one is the newest
+    used: set[str] = set()
+    for title in sorted(latest):
+        doc = latest[title]
+        name = _file_title(title) or doc.id
+        if name.lower() in used:
+            name = f"{name} ({doc.id})"  # two titles that read the same on disk stay apart
+        used.add(name.lower())
+        out.append((doc, f"{REFERENCES_SUBDIR}/{name}.md"))
+    owned = {link.id for link in db.scalars(select(ProjectLink).where(
+        ProjectLink.to_project_id == project_id, ProjectLink.removed_at.is_(None)))}
+    for r in rows:
+        if r.kind == doc_svc.CONTRACT and r.governing and r.set_id in owned:
+            out.append((r, f"{CONTRACTS_SUBDIR}/{r.set_id}.md"))
+    return out
 
 
 class _PutFailed(Exception):
@@ -358,8 +409,19 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
             h = put(f"{PRDS_SUBDIR}/{f['name']}", render(prd).encode("utf-8"))
             save_state(prd.id, f["name"], _hash(body), h)
 
-        # 4. The manifest, last, so it never lists an object the store does not hold.
-        listed = []
+        # 4. The other document kinds, export-only (GRPH-3021): the governing preamble, the
+        #    newest version of each reference document, and each contract this project owns.
+        from app.services import documents as doc_svc
+
+        exported_docs = []
+        for doc, path in documents_to_store(db, project_id):
+            put(path, doc_svc.body_text(doc).encode("utf-8"))
+            exported_docs.append({"id": doc.id, "kind": doc.kind, "title": doc.title,
+                                  "version": doc.version, "content_hash": doc.content_hash,
+                                  "path": path})
+
+        # 5. The manifest, last, so it never lists an object the store does not hold.
+        listed = list(exported_docs)
         for pid, prd in entries.items():
             st = states.get(pid)
             path = f"{PRDS_SUBDIR}/{st.file_name}" if st and st.file_name else None
