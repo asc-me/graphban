@@ -180,5 +180,25 @@ process-local flag cannot carry the sentence.
 
 A head is polled at most every 60 seconds (`CI_PULL_SECONDS`; `0` disables the loop) and
 less often while GitHub's rate-limit reset is still in the future. Zero check-runs is not a
-green suite. Checks that are still running write nothing. Only `suite_green` is written;
+green suite. Checks that are still running write nothing.
+
+Visible checks that have all finished are not enough for a pass either (GRPH-3031): a small
+workflow can finish before the main one has created its jobs. Before it writes a pass, the
+loop also reads two things:
+
+- the pull request's base branch, `GET .../branches/{branch}`. Every one of its required
+  status checks must be present and finished without failing. A required check that is a
+  commit status is read from `GET .../commits/{sha}/status`. The base comes from the
+  `pull_requests[]` on the head's runs, else `GET .../pulls/{n}`, else the project's base
+  branch setting. Checks required only by a repository ruleset are not in this answer;
+- the head's workflow runs, `GET .../actions/runs?head_sha={sha}`. A run that is queued,
+  pending, waiting or in progress means wait, even with no job yet. A run that failed
+  without a job is a failing `suite_green`.
+
+The done refusal names the check or the workflow run it is waiting for. One of the two reads
+is enough, so **Actions: Read** alone still works; **Contents: Read** adds the required
+checks. A base branch that requires nothing does not count as a read, because it cannot say
+what is missing. When neither can be read, nothing is written and `ci_pull.last_error` names
+the permission. A required check the token has no way to see holds the item until the token
+is given that permission, and the refusal says which one. Only `suite_green` is written;
 `scans_clean` still needs its own source.
