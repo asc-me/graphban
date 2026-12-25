@@ -549,9 +549,11 @@ def test_a_truncated_list_is_not_a_green_suite(db, monkeypatch):
 # ---- who gets polled -----------------------------------------------------------------
 
 def test_backlog_already_answered_and_gitlab_are_not_fetched(db, monkeypatch):
+    """An answered head is not read for a verdict. Since GRPH-3036 it gets one timing-only
+    read (after the verdict reads), which writes nothing on the item."""
     _item(db, status="backlog", head=_sha("backlog"))
     answered = _sha("answered")
-    _item(db, head=answered, evidence=[{
+    answered_item = _item(db, head=answered, evidence=[{
         "kind": "attestation", "adapter": "github-actions", "commit": answered,
         "predicates": [{"name": "suite_green", "passed": True, "detail": "ok"}],
     }])
@@ -559,9 +561,13 @@ def test_backlog_already_answered_and_gitlab_are_not_fetched(db, monkeypatch):
           github_url="https://gitlab.com/acme/widget/-/merge_requests/4")
     wanted = _item(db, head=_sha("wanted"))
     calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
+    before = list(answered_item.evidence)
     ci_pull.run_once(db, now=0)
-    assert len(calls) == 1
+    assert len(calls) == 2
     assert wanted.head_commit in calls[0]["url"]
+    assert answered in calls[1]["url"]
+    db.refresh(answered_item)
+    assert answered_item.evidence == before
 
 
 def test_a_pull_request_url_in_evidence_is_enough(db, monkeypatch):

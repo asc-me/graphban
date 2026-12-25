@@ -143,7 +143,8 @@ def test_an_unread_forge_is_not_measured_with_its_reason(db, monkeypatch):
     assert s["measured"] is False
     assert s["mean_elapsed_seconds"] is None
     assert "401" in s["reason"]
-    assert flow_ci.summary(db, item.project_id)["reason"] == flow_ci.NOT_MEASURED_NO_RUNS
+    # GRPH-3036: the page passes no forge error; the box's own note for the project names it.
+    assert "401" in flow_ci.summary(db, item.project_id)["reason"]
 
 
 def test_the_period_bounds_select_runs_by_when_they_finished(db):
@@ -285,3 +286,106 @@ def test_an_item_with_no_ci_shows_the_panel_as_not_measured_not_zero(db):
     ci = view["ci"]
     assert ci["runs"] == [] and ci["measured"] is False
     assert ci["reason"] == flow_ci.NOT_MEASURED_NO_RUNS
+
+
+# ---- GRPH-3036: heads whose own workflow already posted `suite_green` ---------------------
+
+def _gate_answered(db, tag: str, *, status: str = "review"):
+    """An item whose head got `suite_green` from the CI gate (adapter `github-actions`)."""
+    head = _sha(tag)
+    item = _item(db, head=head, github_url=f"https://github.com/asc-me/graphban/pull/"
+                 f"{int(head[:6], 16) % 9000 + 100}", evidence=[{
+                     "kind": "attestation", "adapter": "github-actions", "commit": head,
+                     "run_ref": "https://github.com/asc-me/graphban/actions/runs/77",
+                     "predicates": [{"name": "suite_green", "passed": True, "detail": "ok"}]}])
+    if status != "review":
+        item = ci_pull.items_svc.update_item(db, item.id, status=status)
+    return item
+
+
+def test_a_head_answered_by_the_ci_gate_has_its_jobs_stored_and_nothing_else_changes(
+        db, monkeypatch):
+    item = _gate_answered(db, "gate-answered")
+    evidence, status = list(item.evidence), item.status
+    calls = _actions(monkeypatch, [
+        _job(1, "backend", started=_at(1), completed=_at(5)),
+        _job(2, "frontend", started=_at(3), completed=_at(7)),
+    ])
+    ci_pull.run_once(db, now=0)
+
+    assert calls, "the answered head was never read"
+    [run] = flow_ci.item_runs(db, item.id)
+    assert run["measured"] is True and run["elapsed_seconds"] == 420
+    db.refresh(item)
+    # Timing only: no attestation written, no status or evidence change.
+    assert item.evidence == evidence
+    assert item.status == status
+    s = flow_ci.summary(db, item.project_id)
+    assert s["measured"] is True and s["runs"] == 1
+    assert flow_ci.item_view(db, item)["ci"]["measured"] is True
+
+
+def test_a_head_whose_timings_are_stored_is_not_read_again(db, monkeypatch):
+    _gate_answered(db, "read-once")
+    calls = _actions(monkeypatch, [_job(1, "test", started=_at(1), completed=_at(2))])
+    ci_pull.run_once(db, now=0)
+    first = len(calls)
+    assert first > 0
+    ci_pull.run_once(db, now=10_000)
+    assert len(calls) == first
+
+
+def test_a_head_whose_jobs_are_still_running_is_stored_once_they_finish(db, monkeypatch):
+    item = _gate_answered(db, "still-running")
+    running = dict(_job(2, "frontend", started=_at(3), completed=None),
+                   status="in_progress", conclusion=None)
+    _actions(monkeypatch, [_job(1, "backend", started=_at(1), completed=_at(5)), running])
+    ci_pull.run_once(db, now=0)
+    assert flow_ci.item_runs(db, item.id) == []
+
+    _actions(monkeypatch, [_job(1, "backend", started=_at(1), completed=_at(5)),
+                           _job(2, "frontend", started=_at(3), completed=_at(7))])
+    ci_pull.run_once(db, now=10_000)
+    [run] = flow_ci.item_runs(db, item.id)
+    assert len(run["jobs"]) == 2
+
+
+def test_a_done_item_signed_off_on_the_gate_verdict_still_gets_its_timings(db, monkeypatch):
+    item = _gate_answered(db, "done-already", status="done")
+    _actions(monkeypatch, [_job(1, "test", started=_at(1), completed=_at(2))])
+    ci_pull.run_once(db, now=0)
+    assert len(flow_ci.item_runs(db, item.id)) == 1
+
+
+def test_timing_reads_are_bounded_per_pass(db, monkeypatch):
+    items = [_gate_answered(db, f"bounded-{n}") for n in range(ci_pull.TIMING_PER_PASS + 3)]
+    _actions(monkeypatch, [_job(1, "test", started=_at(1), completed=_at(2))])
+    ci_pull.run_once(db, now=0)
+    read = [i for i in items if flow_ci.item_runs(db, i.id)]
+    assert len(read) == ci_pull.TIMING_PER_PASS
+    ci_pull.run_once(db, now=10_000)
+    assert all(flow_ci.item_runs(db, i.id) for i in items)
+
+
+def test_an_unreadable_timing_names_the_missing_permission(db, monkeypatch):
+    item = _gate_answered(db, "no-permission")
+    _github(monkeypatch, lambda url, headers: _Resp(403))
+    ci_pull.run_once(db, now=0)
+    assert flow_ci.item_runs(db, item.id) == []
+    s = flow_ci.summary(db, item.project_id)
+    assert s["measured"] is False
+    assert "Actions: Read" in s["reason"]
+    assert s["reason"] != flow_ci.NOT_MEASURED_NO_RUNS
+    assert "Actions: Read" in flow_ci.item_view(db, item)["ci"]["reason"]
+    # The Flow sentence is never a done-gate sentence for the head.
+    assert ci_pull.refusal_clause([item.head_commit], db) == ""
+
+
+def test_an_unreadable_timing_names_the_missing_token(db, monkeypatch):
+    item = _gate_answered(db, "no-token")
+    monkeypatch.setattr(ci_pull.settings, "github_token", "", raising=False)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, {}))
+    ci_pull.run_once(db, now=0)
+    assert calls == []
+    reason = flow_ci.summary(db, item.project_id)["reason"]
+    assert ci_pull.NO_TOKEN in reason

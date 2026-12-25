@@ -3,8 +3,11 @@
 
 WHERE THE TIMES COME FROM. `ci_pull` already reads a head's check-runs (or Actions jobs) to
 write `suite_green`. When that read reaches a verdict, it hands the same entries to `store()`,
-which keeps one `FlowCiJob` row per job. No poll is added per item: a head that is never read
-for `suite_green` has no timings, and that is reported as not measured.
+which keeps one `FlowCiJob` row per job. A head whose `suite_green` the project's own workflow
+already posted through the CI gate is never read for a verdict, so `ci_pull` reads its
+timings once in a bounded, timing-only pass that writes no attestation (GRPH-3036). A head
+that is never read has no timings, and that is reported as not measured; when the read
+could not be made, the reason names the missing permission or token.
 
 WHAT A JOB HOLDS. `queued_at` is when the job asked for a runner (an Actions job's
 `created_at`; a check-run carries no such time), `started_at` when a runner took it, and
@@ -27,7 +30,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import FlowCiJob, Item, utcnow
+from app.models import CiPullNote, FlowCiJob, Item, utcnow
 from app.services import flow_stages
 
 NOT_MEASURED_MISSING_TIME = "a job in this run has no start or end time"
@@ -73,6 +76,53 @@ def _job_key(entry: dict) -> str:
     if entry.get("id") is not None and not isinstance(entry.get("id"), bool):
         return str(entry["id"])
     return f"{entry.get('name') or ''}@{entry.get('started_at') or ''}"
+
+
+#: GRPH-3036. Why the box could not read one project's CI timings, kept for every worker as a
+#: `ci_pull_notes` row keyed by this prefix and the project. Its tail never names a commit, so
+#: the done gate's `refusal_clause` (which matches the text after the last `@`) never reads it.
+READ_ERROR_PREFIX = "flow-ci-read/"
+
+
+def _read_error_key(project_id: str) -> str:
+    return f"{READ_ERROR_PREFIX}{project_id}"
+
+
+def note_read_error(db: Session, project_id: str, text: str) -> None:
+    """Keep (or, with an empty `text`, clear) why `project_id`'s CI timings could not be read.
+
+    Written by `ci_pull` on every read it makes for a project, the timing-only read included;
+    the last outcome wins. Commits its own row.
+    """
+    if not project_id:
+        return
+    key = _read_error_key(project_id)
+    row = db.get(CiPullNote, key)
+    if not text:
+        if row is not None:
+            db.delete(row)
+            db.commit()
+        return
+    if row is None:
+        db.add(CiPullNote(key=key, body=text, updated_at=utcnow()))
+    elif row.body != text:
+        row.body = text
+        row.updated_at = utcnow()
+    else:
+        return
+    db.commit()
+
+
+def read_error(db: Session, project_id: str) -> str | None:
+    """Why the last read of `project_id`'s CI could not be made, or None."""
+    row = db.get(CiPullNote, _read_error_key(project_id)) if project_id else None
+    return (row.body or None) if row is not None else None
+
+
+def stored(db: Session, item_id: str, commit: str) -> bool:
+    """Whether any job is already kept for `item_id` at `commit` (GRPH-3036)."""
+    return db.scalar(select(FlowCiJob.id).where(
+        FlowCiJob.item_id == item_id, FlowCiJob.head_commit == commit).limit(1)) is not None
 
 
 def store(db: Session, item: Item, commit: str, entries: list) -> int:
@@ -204,7 +254,8 @@ def summary(db: Session, project_id: str, start: datetime | None = None,
 
     Only measured runs enter the averages; `not_measured` counts the rest. With no measured
     run every average is None and `reason` says why — the forge's read error when one is
-    given, else that no run was read. Never zero for an absence.
+    given, else the one `ci_pull` last noted for this project (a missing permission or
+    token, GRPH-3036), else that no run was read. Never zero for an absence.
     """
     q = select(FlowCiJob).where(FlowCiJob.project_id == project_id)
     if item_ids is not None:
@@ -225,6 +276,7 @@ def summary(db: Session, project_id: str, start: datetime | None = None,
                if j["running_seconds"] is not None]
     reason = None
     if not measured:
+        forge_error = forge_error or read_error(db, project_id)
         reason = (f"the forge could not be read: {forge_error}" if forge_error
                   else NOT_MEASURED_NO_RUNS)
     return {
@@ -240,6 +292,11 @@ def summary(db: Session, project_id: str, start: datetime | None = None,
         "label": CI_PANEL_LABEL,
         "in_total": False,
     }
+
+
+def _no_runs_reason(db: Session, project_id: str) -> str:
+    error = read_error(db, project_id)
+    return f"the forge could not be read: {error}" if error else NOT_MEASURED_NO_RUNS
 
 
 def item_view(db: Session, item: Item, *, now: datetime | None = None) -> dict:
@@ -265,7 +322,7 @@ def item_view(db: Session, item: Item, *, now: datetime | None = None) -> dict:
             "in_total": False,
             "measured": any(r["measured"] for r in runs),
             "reason": None if any(r["measured"] for r in runs) else (
-                NOT_MEASURED_MISSING_TIME if runs else NOT_MEASURED_NO_RUNS),
+                NOT_MEASURED_MISSING_TIME if runs else _no_runs_reason(db, item.project_id)),
             "runs": runs,
         },
     }
