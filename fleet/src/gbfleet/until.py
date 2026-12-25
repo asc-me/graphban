@@ -2257,9 +2257,9 @@ def _loop(
         sentence = outcome_mod.hold_sentence(hold)
         wave.model_holds[_candidate] = sentence
         return sentence
-    prune_state: dict = {}
     #: GRPH-3024: the last pass read the server all the way to its worker count.
     answered = False
+    prune_state: dict = {}
     while True:
         if answered and outage is not None:
             outage.recovered()
