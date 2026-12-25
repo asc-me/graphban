@@ -1683,3 +1683,33 @@ def test_an_unmatched_adopt_with_no_project_named_offers_to_join_one(unmatched, 
     text = capsys.readouterr().out
     assert "project: create repo" in text
     assert "gban adopt --project <id>` (core)" in text
+
+
+# ---- `--project` by tag, and a value naming nothing (GRPH-3047) ---------------------------------
+
+@pytest.mark.parametrize("typed", ["CORE", "core", "Core"])
+def test_a_named_tag_plans_onto_the_project_it_names_by_id_and_tag(world, capsys, typed):
+    world["server"].listing = [{"id": "core", "name": "Core", "tag": "CORE", "repo_url": None}]
+
+    code = cli_mod.main(["--server", URL, "--project", typed, "adopt", "--no-report"])
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "onto core (CORE) at" in out
+    assert "project: core (CORE) — named" in out
+    assert world["server"].writes == []
+
+
+def test_a_named_value_matching_no_project_is_refused_before_any_plan(world, capsys):
+    """It used to print a normal dry run "onto nonsense-xyz"."""
+    world["server"].listing = [{"id": "core", "name": "Core", "tag": "CORE", "repo_url": None}]
+
+    code = cli_mod.main(["--json", "--server", URL, "--project", "nonsense-xyz", "adopt",
+                         "--no-report"])
+
+    assert code == cli_mod.EXIT_REFUSED
+    got = capsys.readouterr()
+    assert got.out == "", "a plan was printed for a project that does not exist"
+    assert "'nonsense-xyz'" in got.err and "core (CORE)" in got.err
+    assert world["server"].writes == []
+    assert adopt.current(world["repo"]) is None

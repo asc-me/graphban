@@ -40,7 +40,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--server", default=None,
                         help=f"Graphban base URL (or ${config.URL_ENV}, or {config.SETTINGS_FILE})")
     parser.add_argument("--project", default=None,
-                        help=f"project id (or ${config.PROJECT_ENV}, or {config.SETTINGS_FILE})")
+                        help=f"project id or tag, the tag in any case — `unbound` or `UNBD` "
+                             f"(or ${config.PROJECT_ENV}, or {config.SETTINGS_FILE})")
     sub = parser.add_subparsers(dest="command", required=True)
 
     login_cmd = sub.add_parser(
@@ -579,13 +580,16 @@ def _default_project(url: str, asked: str) -> tuple[str, list[dict], str]:
     An explicit `--project` is never overridden — the person naming one has said the thing
     this function exists to guess.
     """
-    if asked:
-        return asked, [], ""
     try:
         rows = authenticated(url, act="login").call("GET", "/api/projects")
     except (Unreachable, Refused, NoSession) as exc:
-        return "", [], str(exc)
+        return asked, [], "" if asked else str(exc)
     projects = [p for p in (rows if isinstance(rows, list) else []) if isinstance(p, dict)]
+    if asked:
+        # Its id, when it is a readable project's id or tag (GRPH-3047): the stored default is
+        # what every later verb sends, and routes take the id.
+        found = setup_mod.find_named(projects, asked)
+        return (str(found.get("id")) if found else asked), [], ""
     return (projects[0].get("id", "") if len(projects) == 1 else ""), projects, ""
 
 
@@ -760,8 +764,8 @@ def cmd_setup(args) -> int:
     if not args.no_report:
         lines += machine_mod.send(url, project, lines, repo=Path.cwd())
     human = [doctor_mod.render(lines)]
-    if how != "named":
-        human.insert(0, f"{PROG}: {project} — {how}")
+    human.insert(0, f"{PROG}: {_project_label(args, project)} — "
+                    f"{PROJECT_SOURCES['named'] if how == 'named' else how}")
     if code == 0:
         human.append(f"\n     delegation is enabled on {project}. An agent can now "
                      f"`delegate(id=…, lane=…, tier=…, seat=true)` then `spawn`.")
@@ -1263,7 +1267,8 @@ def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre
     unarchived = target.get("action") == "unarchive"
     joined = target.get("repo_url") if target.get("action") == "add_repo" else None
     human = [f"{PROG}: server {url}",
-             f"     project: {project} — {'created by this adopt' if create else how}"
+             f"     project: {_project_label(args, project)} — "
+             f"{'created by this adopt' if create else how}"
              + (" — unarchived by this adopt, same id and tag" if unarchived else "")
              + (f" — repository {joined} added to it by this adopt" if joined else ""),
              doctor_mod.render(lines)]
@@ -1443,7 +1448,8 @@ def _adopt_dry_run(args, repo: Path, client, project: str, how: str, url: str, c
     _out({"ok": True, "applied": False, "project": project or None, "plan": planned,
           "server": url, "project_how": how},
          "\n".join(_adopt_plan_lines(repo, project, url, planned,
-                                      verbose=getattr(args, "verbose", False))),
+                                      verbose=getattr(args, "verbose", False),
+                                      shown=_project_label(args, project))),
          args.as_json)
     return 0
 
@@ -1500,11 +1506,13 @@ def _would_words(would: list[dict]) -> list[str]:
 
 
 def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
-                      verbose: bool = False) -> list[str]:
+                      verbose: bool = False, shown: str = "") -> list[str]:
     """`gban adopt` without --apply: every item --apply would touch, and what stays outside.
     The first lines name the server, the project and how it was matched (GRPH-2442); the
-    skills are one line unless `verbose`."""
+    skills are one line unless `verbose`. `shown` is the project as a person reads it, id and
+    tag (GRPH-3047); `project` when not given."""
     target = planned.get("project") or {}
+    shown = shown or project
     if target.get("action") == "create":
         human = [f"{PROG}: adopt {repo} onto a new project at {url} — dry run, nothing written",
                  f"     server: {url}",
@@ -1518,20 +1526,20 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
             human.append(f"     or add this repository to an existing project instead: "
                          f"`{PROG} adopt --project <id>` ({', '.join(target['could_join'])})")
     elif target.get("action") == "add_repo":
-        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+        human = [f"{PROG}: adopt {repo} onto {shown} at {url} — dry run, nothing written",
                  f"     server: {url}",
-                 f"     project: add to project {project} — named; no project lists "
+                 f"     project: add to project {shown} — named; no project lists "
                  f"{target['repo_url']}, so `--apply` appends it to {project}'s repositories "
                  f"(no new project, no new key); `{PROG} adopt --undo` removes it again"]
     elif target.get("action") == "unarchive":
-        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+        human = [f"{PROG}: adopt {repo} onto {shown} at {url} — dry run, nothing written",
                  f"     server: {url}",
                  f"     project: unarchive {project} — {target.get('how')}: `--apply` brings "
                  "it back with the same id and tag; no new project is made"]
     else:
-        human = [f"{PROG}: adopt {repo} onto {project} at {url} — dry run, nothing written",
+        human = [f"{PROG}: adopt {repo} onto {shown} at {url} — dry run, nothing written",
                  f"     server: {url}",
-                 f"     project: {project} — {target.get('how') or 'named'}"]
+                 f"     project: {shown} — {target.get('how') or 'named'}"]
     rec = planned.get("recommendation") or {}
     if rec.get("governed"):
         # Said up front (GRPH-2439): a trial never changes the rules of a governed project.
@@ -2753,10 +2761,56 @@ def _adopt_keys(args) -> None:
         print(f"{PROG}: {line}", file=sys.stderr)
 
 
+#: Verbs that never resolve a named project through the session first: `login` makes the
+#: session (and resolves its own), `logout` ends it, and `mcp` is a harness's long-lived server
+#: that signs in with a key, never as a person.
+_NO_PROJECT_LOOKUP = frozenset({"login", "logout", "mcp"})
+
+
+def _resolve_named_project(args) -> None:
+    """Turn a project NAMED by `--project` or `$GRAPHBAN_PROJECT` into its id (GRPH-3047).
+
+    People type the tag they see on every item (`UNBD`), and every route takes the id
+    (`unbound`). With a stored session the readable projects are listed once and the value is
+    matched by `setup.find_named` — exact id first, then the tag in any case — and `args.project`
+    becomes the id, so every verb after this one uses it. The matched row is kept on `args` so
+    output can name the project as `unbound (UNBD)`.
+
+    Never fatal, and never a guess: no session, no server, or a value naming nothing leaves the
+    value as typed. `gban setup` and `gban adopt` refuse an unknown value themselves, through
+    `setup.resolve_project`, before any plan is printed.
+    """
+    args.project_row = None
+    named = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+    if not named or args.command in _NO_PROJECT_LOOKUP:
+        return
+    url = config.resolve(args.server, config.URL_ENV, "url")
+    if not url:
+        return
+    try:
+        # No stored session raises `NoSession` before any request is made.
+        rows = authenticated(url).call("GET", "/api/projects")
+    except Exception:  # noqa: BLE001 — a lookup that cannot run changes nothing
+        return
+    found = setup_mod.find_named(rows, named)
+    if found is not None and found.get("id"):
+        args.project = str(found["id"])
+        args.project_row = found
+
+
+def _project_label(args, project: str) -> str:
+    """`unbound (UNBD)` when the project was named and resolved, else the id as given."""
+    row = getattr(args, "project_row", None)
+    if isinstance(row, dict) and str(row.get("id") or "") == project:
+        return setup_mod.label(row)
+    return project
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     _poll(args)
     _adopt_keys(args)
+    _resolve_named_project(args)
     try:
         return COMMANDS[args.command](args)
     except NoSession as exc:
