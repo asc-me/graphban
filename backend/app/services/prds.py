@@ -11736,7 +11736,8 @@ def route_level_by_inline(
     return whole, {h: [t for t, _c in rows] for h, rows in split.items()}, duplicates, unassigned
 
 
-def _split_file_deps(touchpoints: list[list[str]]) -> list[tuple[int, int]]:
+def _split_file_deps(touchpoints: list[list[str]],
+                     creators: dict[str, int] | None = None) -> list[tuple[int, int]]:
     """`(later, earlier)` index pairs for consecutive pieces of a split that share a
     touchpoint (GRPH-2730). Two pieces editing one file cannot be built at the same
     time — the drain did exactly that on GRPH-P2's "Diagram blocks" and the later piece
@@ -11747,8 +11748,109 @@ def _split_file_deps(touchpoints: list[list[str]]) -> list[tuple[int, int]]:
     def files(paths: list[str]) -> set[str]:
         return {p.split("::", 1)[0] for p in paths
                 if p and not p.split("::", 1)[0].endswith("/")}
-    return [(i, i - 1) for i in range(1, len(touchpoints))
-            if files(touchpoints[i]) & files(touchpoints[i - 1])]
+    sets = [files(t) for t in touchpoints]
+    # GRPH-3057. A piece carrying a file another piece of the split creates builds after
+    # that piece, wherever it sits. Those pairs come first, so a consecutive pair that
+    # would run the other way (the creator after a piece that needs its file) is dropped.
+    candidates: list[tuple[int, int]] = []
+    for file, c in sorted((creators or {}).items(), key=lambda kv: (kv[1], kv[0])):
+        if c >= len(sets):
+            continue
+        candidates += [(j, c) for j in range(len(sets)) if j != c and file in sets[j]]
+    candidates += [(i, i - 1) for i in range(1, len(sets)) if sets[i] & sets[i - 1]]
+    after: dict[int, set[int]] = {}
+
+    def reaches(a: int, b: int) -> bool:
+        seen, todo = set(), [a]
+        while todo:
+            n = todo.pop()
+            if n == b:
+                return True
+            if n not in seen:
+                seen.add(n)
+                todo.extend(after.get(n, ()))
+        return False
+
+    out: list[tuple[int, int]] = []
+    for later, earlier in candidates:
+        if (later, earlier) in out or reaches(earlier, later):
+            continue
+        after.setdefault(later, set()).add(earlier)
+        out.append((later, earlier))
+    return sorted(out)
+
+
+def _opening_paragraph(text: str) -> str:
+    """The section's first paragraph, its heading lines left out (GRPH-3057)."""
+    for para in re.split(r"\n\s*\n", text or ""):
+        lines = [ln for ln in para.splitlines()
+                 if ln.strip() and not ln.lstrip().startswith("#")]
+        if lines:
+            return "\n".join(lines)
+    return ""
+
+
+def _tp_files(paths: list[str]) -> set[str]:
+    return {p.split("::", 1)[0] for p in paths or [] if p}
+
+
+def share_created_files(db: Session, prd: Prd, body: str, subs: list[dict]) -> None:
+    """Hand the new files a split section creates to every piece of it (GRPH-3057).
+
+    A path the section's opening paragraph says it makes (`_outright_paths`' creates) is
+    created by the first piece that carries it, which is recorded as `creates_files`.
+    Every other piece extends what that one makes, so it carries the path too, with
+    evidence naming the creator; `_split_file_deps` then orders it after the creator.
+    Split "Asking for a review" gave its second piece none of the new files the first
+    paragraph named, and nothing held it out of the drain until they existed.
+    Idempotent: filing runs it again over the pieces it files, remainder included.
+    """
+    if len(subs) < 2:
+        return
+    opening = _opening_paragraph(body)
+    if not opening:
+        return
+    all_nodes, edges = _graph_for(db, prd.project_id)
+    nodes, gone = _live_nodes(all_nodes)
+    creates = _outright_paths(opening, all_nodes, nodes, gone, edges)[1]
+    if not creates:
+        return
+    low = opening.lower()
+    for path in sorted(creates, key=lambda t: (low.find(t.lower()), t)):
+        file = path.split("::", 1)[0]
+        if file.endswith("/"):
+            continue
+        # A piece already named as the creator stays it: once the others carry the
+        # file too, "the first that carries it" would no longer find it.
+        creator = next((i for i, s in enumerate(subs)
+                        if file in (s.get("creates_files") or [])), None)
+        if creator is None:
+            creator = next((i for i, s in enumerate(subs)
+                            if file in _tp_files(s.get("touchpoints") or [])), None)
+        if creator is None:
+            continue
+        made = subs[creator].setdefault("creates_files", [])
+        if file not in made:
+            made.append(file)
+        name = subs[creator].get("heading") or _REMAINDER_HEADING
+        for i, sub in enumerate(subs):
+            if i == creator or file in _tp_files(sub.get("touchpoints") or []):
+                continue
+            sub["touchpoints"] = [*(sub.get("touchpoints") or []), file]
+            sub["touchpoint_evidence"] = [
+                *(sub.get("touchpoint_evidence") or []),
+                {"path": file, "evidence": (
+                    f"created by piece {name}: the section's opening paragraph names it "
+                    "as a new file, and this piece builds on it")}]
+
+
+def _creators(subs: list[dict]) -> dict[str, int]:
+    """`file -> index` of the piece that creates it (`share_created_files`)."""
+    out: dict[str, int] = {}
+    for i, sub in enumerate(subs):
+        for file in sub.get("creates_files") or []:
+            out.setdefault(file, i)
+    return out
 
 
 def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[dict]) -> list[str]:
@@ -11785,15 +11887,21 @@ def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[d
             ))
     # GRPH-2730. Consecutive pieces that share a file are ordered, not just related:
     # a semantic link does not hold a piece out of the drain's ready set.
-    for later, earlier in _split_file_deps([s.get("touchpoints") or [] for s in subs]):
+    creators = _creators(subs)
+    for later, earlier in _split_file_deps([s.get("touchpoints") or [] for s in subs],
+                                           creators):
         later_name = subs[later].get("heading") or _REMAINDER_HEADING
         earlier_name = subs[earlier].get("heading") or _REMAINDER_HEADING
+        made_here = [f for f, c in creators.items() if c == earlier
+                     and f in _tp_files(subs[later].get("touchpoints") or [])]
+        reason = (f"decompose_prd: {section} — piece {later_name} builds on "
+                  f"{', '.join(made_here)}, which piece {earlier_name} creates"
+                  if made_here else
+                  f"decompose_prd: {section} — piece {later_name} shares files with "
+                  f"piece {earlier_name}, so it builds after it")
         db.add(Link(
             project_id=prd.project_id, a=made[later][0].id, b=made[earlier][0].id,
-            type="dependency",
-            reason=(f"decompose_prd: {section} — piece {later_name} shares files with "
-                    f"piece {earlier_name}, so it builds after it"),
-            confidence=1.0,
+            type="dependency", reason=reason, confidence=1.0,
         ))
     for item, blocker in made:
         if blocker:
@@ -13284,6 +13392,13 @@ def _remainder_piece(prd: Prd, pr: dict, left: list[dict], context: str) -> dict
         pr.get("touchpoint_evidence") or [])
     blocker = _piece_blocker(
         prd.key, no_clause, not touchpoints, pr.get("_gate_blocker") or "")
+    # GRPH-3057. A piece that creates a file is still its creator once it is folded in
+    # here. Without this the next piece carrying the file was taken for the creator, and
+    # the remainder was filed waiting on the piece that needs its file.
+    carried = _tp_files(touchpoints)
+    creates = list(dict.fromkeys(
+        f for sub in [*left, *(pr.get("_remainder_creators") or [])]
+        for f in sub.get("creates_files") or [] if f in carried))
     return {
         "title": f"Implement: {pr['section']} — remainder",
         "description": _compose_task(
@@ -13292,6 +13407,7 @@ def _remainder_piece(prd: Prd, pr: dict, left: list[dict], context: str) -> dict
         "touchpoints": touchpoints,
         "touchpoint_evidence": evidence,
         "blocker": f"{blocker}\n{_unevidenced_blocker(touchpoints, evidence)}".strip(),
+        **({"creates_files": creates} if creates else {}),
     }
 
 
@@ -14456,9 +14572,15 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         # GRPH-2730. The same ordering the filing writes, shown before anything is
         # created: the heading of the piece before this one it shares files with, or
         # None. Always present on a piece — None means no shared-file dependency.
+        # GRPH-3057. A new file the opening paragraph names reaches every piece, and the
+        # pieces that did not create it are ordered after the one that does.
+        share_created_files(db, prd, split_body, sub_items)
         for sub in sub_items:
             sub["depends_on_piece"] = None
-        for later, earlier in _split_file_deps([s["touchpoints"] for s in sub_items]):
+            sub["depends_on_pieces"] = []
+        for later, earlier in _split_file_deps([s["touchpoints"] for s in sub_items],
+                                               _creators(sub_items)):
+            sub_items[later]["depends_on_pieces"].append(sub_items[earlier]["heading"])
             sub_items[later]["depends_on_piece"] = sub_items[earlier]["heading"]
         # `split` includes the pieces' own `propose_touchpoints`, also in `touchpoints`.
         clock = _lap("split", clock)
@@ -14780,8 +14902,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 # need the remainder even when every piece was accepted.
                 remainder = bool(chosen) and bool(left or pr["_level_clauses"])
                 if remainder:
-                    chosen = [*chosen, _remainder_piece(prd, pr, left, context)]
+                    # GRPH-3057. The remainder the dry run offered may itself be the
+                    # creator; the one rebuilt here keeps that.
+                    chosen = [*chosen, _remainder_piece(prd, {
+                        **pr, "_remainder_creators": [
+                            s for s in pr["sub_items"] if s.get("remainder")],
+                    }, left, context)]
                 if chosen:
+                    share_created_files(db, prd, bodies.get(pr["section"], ""), chosen)
                     ids = _file_split(
                         db, prd, pr["section"], pr["fidelity"], chosen)
                     created.extend(ids)
