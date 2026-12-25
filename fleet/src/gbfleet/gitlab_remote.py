@@ -9,6 +9,11 @@ it holds the service account's token, pulled from the org — expiring within th
 the org does. The box caches it until `expires_at`; this host keeps the grant in memory only
 and asks again inside `REFRESH_MARGIN` of the expiry.
 
+Merging is not decided here. `propose._merge` is the one set of merge gates for both forges;
+this module only reads a merge request in the shape those gates read (`view`, `as_pr`,
+`changed_files`) and carries out what they decided (`ready`, `update_branch`, `merge`,
+`close`).
+
 A missing token names the holder and the box's reason, and nothing is tried in its place: not
 `gh`, not a person's login. The token rides only the calls that need it (`GITLAB_TOKEN` in
 a `glab` call's environment, `GIT_CONFIG_*` for a push), is never written to disk, never logged, never posted back.
@@ -34,15 +39,29 @@ GITLAB_REMOTE = "gitlab_remote"
 #: No token from the holder: the box's reason follows.
 TOKEN_MISSING = "gitlab_token_missing"  # nosec B105 — a refusal code, not a credential
 
+#: GitLab was asked and did not answer something readable. Not "no merge request": the
+#: merge is held and asked again, never proposed a second time or taken out of `done`.
+UNREADABLE = "gitlab could not be read"
+#: A merge request GitLab would not mark ready, and one it would not merge. Both are final
+#: for this pass, as `gh pr ready failed` and `gh pr merge failed` are (the Merger's
+#: leave-done markers name these two sentences too).
+READY_FAILED = "GitLab did not mark the merge request ready"
+MERGE_FAILED = "GitLab did not merge the merge request"
+
 REFRESH_MARGIN = timedelta(minutes=5)
 RETRY_AFTER = timedelta(seconds=60)
 TIMEOUT = 60.0
-MERGE_METHODS = ("merge", "squash", "rebase")
+#: Rows per page GitLab allows, and how many pages of one listing are read before the
+#: listing is called unreadable — a listing cut short must never read as the whole of it.
+PAGE = 100
+MAX_PAGES = 50
 
 _URL = re.compile(
     r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/]*@)?(?P<h1>[^/:]+)(?::\d*)?/|(?:[^@/]*@)?(?P<h2>[^/:]+):)"
     r"(?P<path>.+?)(?:\.git)?/?$", re.IGNORECASE)
 _MR_URL = re.compile(r"/-/merge_requests/(\d+)")
+#: The title prefixes GitLab reads as "draft".
+_DRAFT = re.compile(r"^\s*(?:\[draft\]|draft:|\(draft\))\s*", re.IGNORECASE)
 
 
 def wall_now() -> datetime:
@@ -244,6 +263,14 @@ class _Answer:
     status: int = 0
     body: object = None
     problem: str = ""
+    #: What GitLab (or `glab`) said on a refusal, without the endpoint this asked for.
+    said: str = ""
+
+    @property
+    def not_found(self) -> bool:
+        """GitLab answered 404. Read from its words only: the endpoint can hold a `404`
+        of its own (merge request !404)."""
+        return bool(self.problem) and bool(re.search(r"\b404\b", self.said))
 
 
 def find() -> str:
@@ -282,7 +309,7 @@ def _call(grant: GitlabGrant, method: str, path: str, *, params: dict | None = N
     if done.returncode != 0:
         said = " ".join(((done.stderr or "") + " " + text).replace(grant.token, "[removed]")
                         .split())[:300]
-        return _Answer(status=done.returncode, body=body,
+        return _Answer(status=done.returncode, body=body, said=said,
                        problem=f"GitLab refused {method} {path}" + (f': "{said}"' if said else ""))
     return _Answer(status=0, body=body)
 
@@ -351,56 +378,269 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str):
     return Proposed(branch=branch, url=str(got.body.get("web_url") or ""), ok=True)
 
 
-def merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set[str],
-          method: str = "squash", branch: str = ""):
-    """Merge the item's merge request when its head is the reviewed commit and CI attested
-    `suite_green` on it; pinned to that head (`sha`), so a push in between is refused by
-    GitLab. Returns `propose.Merged`. Never raises; never calls `gh`."""
-    from .propose import Merged
-    grant, path, why = _ready(repo, branch, "")
-    if grant is None:
-        return Merged(item=item_id, selector=selector, skipped=True, reason=why)
-    match = _MR_URL.search(selector or "")
-    if match or (selector or "").lstrip("!").isdigit():
-        iid = match.group(1) if match else selector.lstrip("!")
-        got = _call(grant, "GET", f"{_project(path)}/merge_requests/{iid}")
-        mr, problem = (got.body if isinstance(got.body, dict) else None), got.problem
-    else:
-        mr, problem = find_merge_request(grant, path, branch or selector)
-    if problem or mr is None:
-        return Merged(item=item_id, selector=selector, skipped=True,
-                      reason=f"no open merge request for {branch or selector}"
-                             + (f": {problem}" if problem else ""))
-    url, iid = str(mr.get("web_url") or ""), mr.get("iid")
+# ---- a merge request, read in the shape `propose._merge` gates on ------------------------------
+#
+# GRPH-2862 (bounce). There is ONE merge: `propose._merge`. It compares the head with the
+# reviewed commit (also on a MERGED request), requires `suite_green` on it, refuses a red one,
+# refuses files no sign-off covers, asks for `scans_clean` on the release ref, looks at the
+# item's siblings and renumbers a stale migration. What follows is only the forge's
+# side of that — read a merge request, list its files, mark it ready, rebase it, merge it
+# pinned, close it — so a GitLab repository goes through the same gates as a GitHub one.
+
+#: `detailed_merge_status` values that are a rule of the project, not a moment: the same
+#: answer as GitHub's `BLOCKED` with every check finished.
+_BLOCKING = frozenset({
+    "ci_must_pass", "not_approved", "discussions_not_resolved", "blocked_status",
+    "requested_changes", "jira_association_missing", "external_status_checks",
+    "security_policy_violations", "locked_paths", "locked_lfs_files", "title_regex",
+    "merge_time", "commits_status",
+})
+_STATES = {"opened": "OPEN", "merged": "MERGED", "closed": "CLOSED"}
+
+
+def _iid(selector: str) -> str:
+    """The merge request number a selector names (`…/-/merge_requests/7`, `!7`, `7`), or ""."""
+    text = (selector or "").strip()
+    match = _MR_URL.search(text)
+    if match:
+        return match.group(1)
+    bare = text.lstrip("!#")
+    return bare if bare.isdigit() else ""
+
+
+def _mergeability(mr: dict) -> tuple[str, str, list[dict]]:
+    """`(mergeable, mergeStateStatus, statusCheckRollup)` in GitHub's words.
+
+    Anything GitLab is still working out, and any status this does not know, is UNKNOWN: a
+    hold that is asked again, never a merge and never a terminal refusal."""
+    detail = str(mr.get("detailed_merge_status") or "").lower()
+    if not detail:
+        # Before GitLab 15.6 there is only `merge_status`, which knows about conflicts alone.
+        detail = {"can_be_merged": "mergeable",
+                  "cannot_be_merged": "conflict"}.get(str(mr.get("merge_status") or "").lower(), "")
+    if mr.get("has_conflicts") is True or detail == "conflict":
+        return "CONFLICTING", "DIRTY", []
+    if detail == "mergeable":
+        return "MERGEABLE", "CLEAN", []
+    if detail == "need_rebase":
+        return "MERGEABLE", "BEHIND", []
+    if detail == "ci_still_running":
+        return "UNKNOWN", "BLOCKED", [{"name": "pipeline", "status": "IN_PROGRESS"}]
+    if detail in _BLOCKING:
+        return "UNKNOWN", "BLOCKED", []
+    return "UNKNOWN", "UNKNOWN", []
+
+
+def as_pr(mr: dict) -> dict:
+    """A GitLab merge request under the field names `gh pr view --json` uses.
+
+    `headRefOid` is `sha`, the head of the source branch: the commit a sign-off can cover,
+    on a merged request too. `mergeCommit` is the commit that landed — the merge commit, the
+    squash commit, or under a fast-forward (GitLab names neither) the head itself.
+    `mergeStatusDetail` and `changesCount` are GitLab's own, kept for the reason a hold gives
+    and for checking that a file listing is whole."""
+    state = str(mr.get("state") or "").lower()
     head = str(mr.get("sha") or "")
-    if str(mr.get("state") or "") == "merged":
-        commit = str(mr.get("merge_commit_sha") or mr.get("squash_commit_sha") or "")
-        return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
-                      checked=("merged",), reason="" if commit else "merged, no merge commit")
-    if not reviewed or not head.startswith(reviewed[:7]) or not reviewed.startswith(head[:7]):
-        return Merged(item=item_id, selector=selector, url=url, checked=("reviewed",),
-                      reason=f"merge request !{iid} head {head[:12] or '?'} is not the "
-                             f"reviewed commit {reviewed[:12] or '?'}")
-    if not any(g and (g.startswith(head[:12]) or head.startswith(g)) for g in green):
-        return Merged(item=item_id, selector=selector, url=url, checked=("reviewed", "green"),
-                      reason=f"no suite_green on {head[:12]}")
-    if str(mr.get("title") or "").startswith("Draft:") or mr.get("draft") is True:
-        undraft = _call(grant, "PUT", f"{_project(path)}/merge_requests/{iid}",
-                        json_body={"title": str(mr.get("title"))[len("Draft:"):].strip()})
-        if undraft.problem:
-            return Merged(item=item_id, selector=selector, url=url,
-                          reason=f"could not mark !{iid} ready: {undraft.problem}")
-    got = _call(grant, "PUT", f"{_project(path)}/merge_requests/{iid}/merge",
-                json_body={"sha": head, "squash": method == "squash",
-                           "should_remove_source_branch": False})
-    if got.problem or not isinstance(got.body, dict):
-        return Merged(item=item_id, selector=selector, url=url,
-                      checked=("reviewed", "green"),
-                      reason=f"GitLab did not merge !{iid}: {got.problem or 'no answer body'}")
-    commit = str(got.body.get("merge_commit_sha") or got.body.get("squash_commit_sha") or "")
-    return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
-                  checked=("reviewed", "green", "merged"),
-                  reason="" if commit else "GitLab answered without a merge commit")
+    title = str(mr.get("title") or "")
+    mergeable, status, rollup = _mergeability(mr)
+    landed = ""
+    if state == "merged":
+        landed = str(mr.get("merge_commit_sha") or mr.get("squash_commit_sha") or head)
+    source, target = mr.get("source_project_id"), mr.get("target_project_id")
+    iid = mr.get("iid")
+    return {
+        "number": iid if isinstance(iid, int) and not isinstance(iid, bool) else None,
+        "url": str(mr.get("web_url") or ""),
+        "title": title,
+        "body": str(mr.get("description") or ""),
+        "state": _STATES.get(state, state.upper()),
+        "isDraft": bool(mr.get("draft") is True or mr.get("work_in_progress") is True
+                        or _DRAFT.match(title)),
+        "mergeable": mergeable,
+        "mergeStateStatus": status,
+        "headRefOid": head,
+        "headRefName": str(mr.get("source_branch") or ""),
+        "baseRefName": str(mr.get("target_branch") or ""),
+        "isCrossRepository": source is not None and target is not None and source != target,
+        "mergeCommit": {"oid": landed} if landed else None,
+        "statusCheckRollup": rollup,
+        "mergeStatusDetail": str(mr.get("detailed_merge_status") or mr.get("merge_status") or ""),
+        "changesCount": str(mr.get("changes_count") or ""),
+    }
+
+
+def _listing(grant: GitlabGrant, path: str, params: dict) -> tuple[list[dict], str]:
+    """Every row of one merge-request listing, or `([], problem)`. A listing longer than
+    `MAX_PAGES` pages is a problem, not its first pages."""
+    rows: list[dict] = []
+    for page in range(1, MAX_PAGES + 1):
+        got = _call(grant, "GET", _project(path) + "/merge_requests",
+                    params={**params, "per_page": PAGE, "page": page})
+        if got.problem:
+            return [], got.problem
+        if not isinstance(got.body, list):
+            return [], "GitLab's merge request listing was not a list"
+        rows += [r for r in got.body if isinstance(r, dict)]
+        if len(got.body) < PAGE:
+            return rows, ""
+    return [], (f"GitLab's merge request listing is longer than {MAX_PAGES * PAGE} rows; "
+                "not all of it was read")
+
+
+def _load(repo: Path, selector: str) -> tuple[GitlabGrant | None, str, dict | None, str]:
+    """`(grant, project path, merge request, error)` for a selector: a merge request URL of
+    this project, a number, or a branch (its open request, else its newest in any state).
+
+    Three kinds of miss, told apart by how the error starts: `TOKEN_MISSING` (the holder gave
+    no token), `UNREADABLE` (GitLab did not answer), and `no PR for` — GitLab answered, and
+    there is none."""
+    grant, path, why = _ready(repo, "", "")
+    if grant is None:
+        return None, path, None, why
+    text = (selector or "").strip()
+    iid = _iid(text)
+    if text.lower().startswith(("http://", "https://")):
+        if not iid or f"/{path.lower()}/-/merge_requests/" not in text.lower():
+            return grant, path, None, f"no PR for {text}: not a merge request of {path}"
+    elif not iid:
+        rows, problem = _listing(grant, path, {"source_branch": text, "state": "all",
+                                               "order_by": "created_at", "sort": "desc"})
+        if problem:
+            return grant, path, None, f"{UNREADABLE}: {problem}"
+        rows = [r for r in rows if r.get("iid") is not None]
+        if not rows:
+            return grant, path, None, (f"no PR for {text}: no merge request from that branch "
+                                       f"in {path}")
+        opened = [r for r in rows if str(r.get("state") or "").lower() == "opened"]
+        iid = str((opened or rows)[0].get("iid"))
+    # Always the single read: it is the one that carries `changes_count` and has GitLab
+    # work out `detailed_merge_status` afresh; a listing row is neither.
+    got = _call(grant, "GET", f"{_project(path)}/merge_requests/{iid}")
+    if got.not_found:
+        return grant, path, None, f"no PR for {text}: no merge request !{iid} in {path}"
+    if got.problem:
+        return grant, path, None, f"{UNREADABLE}: {got.problem}"
+    if not isinstance(got.body, dict) or got.body.get("iid") is None:
+        return grant, path, None, (f"{UNREADABLE}: GitLab's answer for !{iid} was not a "
+                                   "merge request")
+    return grant, path, got.body, ""
+
+
+def view(repo: Path, selector: str) -> tuple[dict | None, str]:
+    """`propose.view` for a GitLab repository: `(merge request as a PR, error)`."""
+    _grant, _path, mr, err = _load(repo, selector)
+    return (as_pr(mr), "") if mr is not None else (None, err)
+
+
+def existing_any(repo: Path, branch: str) -> dict:
+    """The merge request for `branch` in any state — the open one first — or {}."""
+    pr, _err = view(repo, branch) if (branch or "").strip() and not _iid(branch) else (None, "")
+    return pr or {}
+
+
+def open_requests(repo: Path) -> list[dict]:
+    """Every open merge request of this project as a PR, or [] when it cannot be read."""
+    grant, path, why = _ready(repo, "", "")
+    if grant is None:
+        return []
+    rows, problem = _listing(grant, path, {"state": "opened"})
+    return [] if problem else [as_pr(r) for r in rows]
+
+
+def changed_files(repo: Path, selector: str) -> tuple[list[str], str]:
+    """`(files, error)`: every file the merge request changes, as GitLab's own diff names
+    them (the new path; the old one for a deletion).
+
+    A listing that is not whole is an error, never a pass: GitLab stops listing past its
+    diff limits and says so only in `changes_count` (`"1000+"`), so the count is compared
+    with what was listed."""
+    grant, path, mr, err = _load(repo, selector)
+    if grant is None or mr is None:
+        return [], f"could not read the merge request's changed files: {err}"
+    iid = mr.get("iid")
+    files: list[str] = []
+    whole = False
+    for page in range(1, MAX_PAGES + 1):
+        got = _call(grant, "GET", f"{_project(path)}/merge_requests/{iid}/diffs",
+                    params={"per_page": PAGE, "page": page})
+        if got.problem or not isinstance(got.body, list):
+            return [], ("could not read the merge request's changed files: "
+                        + (got.problem or "GitLab's answer was not a list of diffs"))
+        for row in got.body:
+            name = str((row.get("new_path") or row.get("old_path") or "")
+                       if isinstance(row, dict) else "").strip()
+            if not name:
+                return [], (f"could not read the merge request's changed files: GitLab listed "
+                            f"a diff of !{iid} without a path")
+            if name not in files:
+                files.append(name)
+        if len(got.body) < PAGE:
+            whole = True
+            break
+    count = str(mr.get("changes_count") or "").strip()
+    if not whole or count.endswith("+") or (count.isdigit() and int(count) > len(files)):
+        return [], (f"could not read every changed file of !{iid}: GitLab counts "
+                    f"{count or 'more'} and listed {len(files)}")
+    return files, ""
+
+
+def _done(got: _Answer, what: str = "") -> subprocess.CompletedProcess:
+    """A GitLab call as the `CompletedProcess` `propose._merge` reads a `gh` call from."""
+    if got.problem:
+        return subprocess.CompletedProcess(["glab"], got.status or 1, "", got.problem + "\n")
+    return subprocess.CompletedProcess(["glab"], 0, what, "")
+
+
+def _failed(why: str) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(["glab"], 1, "", why + "\n")
+
+
+def ready(repo: Path, selector: str) -> subprocess.CompletedProcess:
+    """Take the merge request out of draft (`gh pr ready`): its title without the prefix."""
+    grant, path, mr, err = _load(repo, selector)
+    if grant is None or mr is None:
+        return _failed(err)
+    title = str(mr.get("title") or "")
+    while _DRAFT.match(title):
+        title = _DRAFT.sub("", title, count=1)
+    return _done(_call(grant, "PUT", f"{_project(path)}/merge_requests/{mr.get('iid')}",
+                       json_body={"title": title or str(mr.get("title") or "")}))
+
+
+def update_branch(repo: Path, selector: str) -> subprocess.CompletedProcess:
+    """Rebase the source branch onto its target (`gh pr update-branch --rebase`). GitLab has
+    no "merge the target in" call, and a request it reports `need_rebase` needs this one."""
+    grant, path, mr, err = _load(repo, selector)
+    if grant is None or mr is None:
+        return _failed(err)
+    return _done(_call(grant, "PUT",
+                       f"{_project(path)}/merge_requests/{mr.get('iid')}/rebase"))
+
+
+def merge(repo: Path, selector: str, *, head: str, method: str = "squash",
+          ) -> subprocess.CompletedProcess:
+    """Merge the request, PINNED to `head` (`sha`): a push since the gates looked makes
+    GitLab refuse instead of merging a head nobody reviewed. No head, no merge."""
+    if not (head or "").strip():
+        return _failed("no head commit to pin the merge to")
+    grant, path, mr, err = _load(repo, selector)
+    if grant is None or mr is None:
+        return _failed(err)
+    return _done(_call(grant, "PUT", f"{_project(path)}/merge_requests/{mr.get('iid')}/merge",
+                       json_body={"sha": head, "squash": method == "squash",
+                                  "should_remove_source_branch": False}))
+
+
+def close(repo: Path, selector: str, comment: str = "") -> subprocess.CompletedProcess:
+    """Close the merge request, with `comment` as a note first (`gh pr close --comment`).
+    The note is best effort; the close is the answer."""
+    grant, path, mr, err = _load(repo, selector)
+    if grant is None or mr is None:
+        return _failed(err)
+    base = f"{_project(path)}/merge_requests/{mr.get('iid')}"
+    if comment:
+        _call(grant, "POST", base + "/notes", json_body={"body": comment})
+    return _done(_call(grant, "PUT", base, json_body={"state_event": "close"}))
 
 
 def git_config(cwd: Path | str, now: datetime | None = None) -> list[tuple[str, str]] | None:
