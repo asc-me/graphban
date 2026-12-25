@@ -371,7 +371,7 @@ def tracker_installation(db: Session, *, org_id: str | None = None) -> dict | No
                     "team_id": ln.tracker_team_id, "team_name": ln.tracker_team_name}
                    for ln in links],
         "base_hash": None,
-        "token_stop": None,
+        "token_stop": None,  # nosec B105 — no stop recorded, not a credential
         "publish_conflict": None,
         "derived": "linear_link",
     }
