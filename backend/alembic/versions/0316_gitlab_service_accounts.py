@@ -5,16 +5,16 @@ service account belongs to, the account's GitLab id and username, its token (enc
 rest through `security.secrets`), the token's fingerprint and the expiry GitLab reports for
 it. A new table, so nothing to backfill.
 
-Revision ID: 0315
-Revises: 0314
+Revision ID: 0316
+Revises: 0315
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0315"
-down_revision: Union[str, None] = "0314"
+revision: str = "0316"
+down_revision: Union[str, None] = "0315"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

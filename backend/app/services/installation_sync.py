@@ -295,8 +295,12 @@ def catalog_view(db: Session) -> dict:
             view["gitlab"] = gitlab.account_view(db, inst.id)
         shelves.get(view["shelf"], other).append(view)
     # The existing Linear OAuth link is the tracker shelf's `linear` row (GRPH-2879), unless a
-    # stored `linear` row already stands there. Derived on read; nothing calls Linear.
-    if not any(v["connector"] == "linear" for v in shelves["tracker"]):
+    # stored `linear` row this box holds already stands there. Derived on read; nothing calls
+    # Linear. A row pulled from another deployment does not stand in for this box's own link:
+    # after a new OAuth here this box is the holder, and the old row stays read-only until a
+    # person removes it on the console (GRPH-2883).
+    if not any(v["connector"] == "linear" and not v.get("held_elsewhere")
+               for v in shelves["tracker"]):
         derived = linear.tracker_installation(db)
         if derived is not None:
             shelves["tracker"].append(derived)

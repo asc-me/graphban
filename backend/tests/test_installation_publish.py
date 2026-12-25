@@ -912,3 +912,57 @@ def test_the_linear_row_this_box_holds_is_not_read_only(db, console, linear_link
     assert view[0]["read_only"] is False
     assert "held_elsewhere" not in view[0]
     assert linear_linked.holding_deployment(db, _linear_row(db)) is None
+
+
+# ---- losing the box that completed OAuth (GRPH-2883, P136 part 8) ---------------------------
+
+
+def test_a_new_linear_oauth_on_another_box_makes_it_the_holder_and_keeps_mirrored_rows(
+        client, auth, db, console, linear_held_elsewhere, monkeypatch):
+    """The box that held the token is gone. The org holds no backup, so recovery is a new
+    OAuth here: this box becomes the holder, the mirrored rows stay, and the old catalog row
+    stays read-only for a person to remove on the console."""
+    from app.models import Organization, TrackerLink, TrackerMirror
+
+    linear = linear_held_elsewhere
+    console.install(monkeypatch)
+    db.add(Organization(id="org_lin", name="Lin Org"))
+    db.add(TrackerLink(id="trl_lin", org_id="org_lin", project_id="local-app",
+                       tracker_kind="linear", tracker_team_id="team-eng",
+                       tracker_team_name="Eng"))
+    db.add(TrackerMirror(issue_id="iss_1", link_id="trl_lin", identifier="ENG-1",
+                         title="Mirrored before the box was lost"))
+    db.commit()
+
+    linear.link_integration(db, access_token=LINEAR_TOKEN, workspace_id="ws-acme",
+                            workspace_name="Acme")
+    db.expire_all()
+
+    # This box holds the token now: its own row stands on the shelf beside the old one.
+    rows = {r["id"]: r for r in client.get(BASE, headers=auth).json()["shelves"]["tracker"]}
+    assert rows["ins_lin"]["read_only"] is True
+    assert rows["ins_lin"]["held_elsewhere"]["deployment_id"] == "dep_other"
+    mine = [r for r in rows.values() if r["id"] != "ins_lin"]
+    assert len(mine) == 1
+    assert (mine[0]["holder"], mine[0]["holder_deployment_id"]) == ("box", "dep_this")
+    assert mine[0]["read_only"] is False and "held_elsewhere" not in mine[0]
+    linear.get_client(db).close()  # the token is this box's: no held-elsewhere refusal
+
+    # Publishing seats this box's own row; the old row is not taken over or deleted here.
+    pub = client.post(f"{BASE}/linear/publish", headers=auth)
+    assert pub.status_code == 200, pub.text
+    assert pub.json()["result"]["status"] == "published"
+    new_id = pub.json()["result"]["id"]
+    assert new_id != "ins_lin"
+    assert console.rows[new_id]["holder_deployment"] == "dep_this"
+    db.expire_all()
+    new = db.get(Installation, new_id)
+    assert (new.holder, new.holder_deployment_id) == ("box", "dep_this")
+    assert linear.holding_deployment(db, new) is None
+    old = db.get(Installation, "ins_lin")
+    assert (old.holder_deployment_id, old.base_hash) == ("dep_other", "h_lin")
+    assert all(r["path"] != f"{PATH}/ins_lin" for r in console.requests)
+
+    # Mirrored rows stay as they were.
+    mirror = db.get(TrackerMirror, "iss_1")
+    assert mirror is not None and mirror.title == "Mirrored before the box was lost"
