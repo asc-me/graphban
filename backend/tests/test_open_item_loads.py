@@ -89,6 +89,40 @@ def test_the_partition_loads_no_finished_items_evidence(db, read, predict):
     assert loads.with_evidence == []
 
 
+def test_the_partition_builds_no_finished_item(db):
+    """Acceptance 1: 5 open items, 500 done ones with 20 KB of evidence each."""
+    blob = [{"kind": "note", "detail": "x" * 20_000, "url": ""}]
+    db.add_all([Item(id=f"n-{i}", project_id="core", number=9000 + i, title=f"n{i}", sort_order=i,
+                     status="next" if i < 5 else "done", touchpoints=["a.py"], evidence=blob)
+                for i in range(505)])
+    # One open item waits on a finished one: its blocker is not built either.
+    db.add(Link(project_id="core", a="n-0", b="n-10", type="dependency"))
+    db.commit()
+    db.expunge_all()
+    with _Loads() as loads:
+        clusters = collision.clusters_for_project(db, "core")
+    assert loads.done == []
+    assert {"n-0", "n-1", "n-2", "n-3", "n-4"} <= _ids(clusters)
+
+
+@pytest.mark.parametrize("open_only", [False, True])
+def test_a_finished_far_blocker_that_has_not_landed_still_blocks(db, monkeypatch, open_only):
+    """GRPH-2579 holds in the open-only context: done in a linked project is not landed."""
+    from app.models import Project
+    from app.services import project_links
+
+    db.add(Project(id="far2970", name="Far", tag="FARX"))
+    db.flush()
+    db.add(Item(id="far-dep", project_id="far2970", number=1, title="far", status="done",
+                evidence=[{"kind": "url", "url": "https://github.com/a/b/pull/1"}]))
+    db.add(Item(id="near", project_id="core", number=9950, title="near", status="next"))
+    db.add(Link(project_id="core", a="near", b="far-dep", type="dependency"))
+    db.commit()
+    monkeypatch.setattr(project_links, "reaches", lambda db, pid: ["far2970"])
+    ctx = prio.context(db, "core", open_only=open_only)
+    assert prio.blocked_by(ctx, ctx.by_id["near"]) == ["far-dep"]
+
+
 @pytest.mark.parametrize("read", [
     lambda db: collision.serialisation_preview(db, "core", ["a.py"]),
     lambda db: fleet.held_items(db, "core"),
@@ -98,6 +132,41 @@ def test_an_open_only_read_builds_no_finished_item(db, read):
     with _Loads() as loads:
         read(db)
     assert loads.done == []
+
+
+def test_a_prediction_still_learns_from_a_finished_linked_item(db, monkeypatch):
+    from app.services import code_graph
+
+    monkeypatch.setattr(code_graph, "search_code", lambda *a, **k: [])
+    _project(db, done=5)
+    db.add(Item(id="o-bare", project_id="core", number=9900, title="bare", status="next"))
+    db.add(Link(project_id="core", a="d-3", b="o-bare", type="semantic"))
+    db.commit()
+    db.expunge_all()
+    with _Loads() as loads:
+        clusters = collision.clusters_for_project(db, "core")
+    assert set(loads.done) == {"d-3"} and loads.with_evidence == []
+    mine = next(c for c in clusters if "o-bare" in c["items"])
+    assert "a.py" in mine["areas"]
+
+
+def test_a_reservation_is_scoped_to_its_project_without_building_items(db):
+    from app.models import Agent, AreaReservation, Project
+
+    _project(db, done=20)
+    db.add_all([Project(id="far2970", name="Far", tag="FARX"),
+                Agent(id="AG-2970", project_id="core", number=991, last_seen_at=utcnow())])
+    db.flush()
+    db.add(Item(id="elsewhere", project_id="far2970", number=1, title="far", status="next"))
+    db.flush()
+    later = utcnow() + timedelta(hours=1)
+    db.add_all([AreaReservation(item_id=i, agent_id="AG-2970", area="a.py", expires_at=later)
+                for i in ("o-next", "elsewhere")])
+    db.commit()
+    db.expunge_all()
+    with _Loads() as loads:
+        held = fleet.active_reservations(db, "core")
+    assert [r.item_id for r in held] == ["o-next"] and loads.done == []
 
 
 def test_the_answers_match_a_partition_over_every_item(db, monkeypatch):
@@ -119,6 +188,8 @@ def test_the_answers_match_a_partition_over_every_item(db, monkeypatch):
         return [i for i in real(db, project_id, status) if not (open_only and i.status == "done")]
 
     monkeypatch.setattr(items_svc, "list_items", full_then_filter)
+    whole = prio.context
+    monkeypatch.setattr(prio, "context", lambda db, pid, **_: whole(db, pid))
     monkeypatch.setattr(items_svc, "list_items_done_light", lambda db, pid=None: real(db, pid))
     old = answers()
     assert new == old

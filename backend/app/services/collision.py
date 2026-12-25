@@ -172,12 +172,12 @@ def _areas_for(db: Session, items: list[Item],
                project_id: str | None) -> tuple[dict[str, list[str]], dict[str, bool]]:
     """(areas, predicted) per item id — the partition's input, computed once.
 
-    The project's item list is loaded once, only if some item needs a prediction, and passed
-    down so `related_items` does not re-list it per item."""
+    What the items needing a prediction are linked to is loaded once and passed down, so
+    `related_items` does not list the project per item."""
     areas: dict[str, list[str]] = {}
     predicted: dict[str, bool] = {}
-    pool = (clustering.load_pool(db, project_id)
-            if any(not it.touchpoints for it in items) else None)
+    bare = [it.id for it in items if not it.touchpoints]
+    pool = clustering.load_pool(db, project_id, linked_to=bare) if bare else None
     index = _symbol_index(db, project_id, items)
     for it in items:
         a, src = touch_areas(db, it, project_id, pool, index=index)
@@ -449,7 +449,7 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     # item is a promise the divvy cannot keep — the seed may be pinned or refused, and the
     # rest of the glob becomes the seed, skip-ahead the DAG. Withholding blocked items from
     # the pool means the partition only contains work that can actually be delegated.
-    ctx = prio.context(db, project_id)
+    ctx = prio.context(db, project_id, open_only=True)
     pool = [it for it in pool if it.status in ("in_progress", "review") or prio.ready(ctx, it)]
     areas, predicted = _areas_for(db, pool, project_id)
     from app.services import fleet as fleet_svc

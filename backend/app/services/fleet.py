@@ -6183,9 +6183,10 @@ def active_reservations(db: Session, project_id: str | None = None, *,
             expires = expires.replace(tzinfo=timezone.utc)
         if expires is None or expires > now:
             out.append(r)
-    if project_id:
-        item_ids = {i.id for i in db.scalars(
-            select(Item).where(Item.project_id == project_id)).all()}
+    if project_id and out:
+        # Ids only, and only the held ones (GRPH-2970): this built every item of the project.
+        item_ids = set(db.scalars(select(Item.id).where(
+            Item.project_id == project_id, Item.id.in_({r.item_id for r in out}))))
         out = [r for r in out if r.item_id in item_ids]
     return out
 
