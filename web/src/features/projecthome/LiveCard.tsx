@@ -11,11 +11,11 @@ import { useLiveStages } from "@/lib/queries";
 export function LiveCard({ projectId, needsYouAt }: { projectId: string; needsYouAt?: Stage | null }) {
   const q = useLiveStages(projectId);
   const counts: Partial<Record<Stage, number>> = {};
-  let total = 0;
-  for (const s of q.data?.stages ?? []) {
-    counts[s.stage] = s.agents;
-    total += s.agents;
-  }
+  for (const s of q.data?.stages ?? []) counts[s.stage] = s.agents;
+  // Who is on is the server's count, never the sum of the strip: one agent can hold tickets
+  // at two stages, and an idle agent holds none (GRPH-2936).
+  const on = q.data?.online_agents;
+  const total = typeof on === "number" && Number.isFinite(on) ? on : null;
   return (
     <section data-testid="live-card" aria-labelledby="live-card-h">
       <div className="mb-2.5 flex flex-wrap items-baseline gap-x-1.5">
@@ -34,7 +34,13 @@ export function LiveCard({ projectId, needsYouAt }: { projectId: string; needsYo
           <>
             <StageStrip counts={counts} active={needsYouAt ?? null} />
             <p data-testid="live-agents-now" className="mt-3 text-body text-fg-2">
-              <span className="font-mono">{total}</span> {total === 1 ? "agent" : "agents"} on now
+              {total === null ? (
+                "Agents on now: not reported by this server."
+              ) : (
+                <>
+                  <span className="font-mono">{total}</span> {total === 1 ? "agent" : "agents"} on now
+                </>
+              )}
             </p>
             {needsYouAt && (
               <p data-testid="live-needs-you" className="mt-1 text-body text-st-needs_you">

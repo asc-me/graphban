@@ -108,7 +108,10 @@ vi.mock("@/lib/api", () => ({
     liveStages: vi.fn(async () => ({
       served_at: "2026-12-25T00:00:00Z",
       project_id: "prj_core",
-      stages: [{ stage: "build", agents: 2 }, { stage: "review", agents: 1 }],
+      // One agent holds a ticket in build and another in review: it counts at both stages,
+      // so the strip sums to 2 while one agent is on (GRPH-2936).
+      online_agents: 1,
+      stages: [{ stage: "build", agents: 1 }, { stage: "review", agents: 1 }],
     })),
   },
 }));
@@ -652,12 +655,39 @@ describe("Project home", () => {
     });
   });
 
-  it("PRD-144: the Live card draws the Stage Strip from the stage read and counts agents on now", async () => {
+  it("PRD-144: the Live card draws the Stage Strip and reads who is on, not the strip's sum", async () => {
     renderHome();
     const card = await screen.findByTestId("live-card");
     expect(await within(card).findByTestId("stage-strip")).toBeInTheDocument();
-    expect(within(card).getByTestId("live-agents-now")).toHaveTextContent("3 agents on now");
-    expect(within(card).getByTestId("live-needs-you")).toHaveTextContent("Needs you at Review");
+    // One agent at build and review: the strip sums to 2, the server says 1 is on.
+    expect(within(card).getByTestId("live-agents-now")).toHaveTextContent("1 agent on now");
+  });
+
+  it("PRD-144: a server without online_agents says so rather than summing the strip", async () => {
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.liveStages).mockResolvedValue({
+      served_at: "2026-12-25T00:00:00Z", project_id: "prj_core",
+      stages: [{ stage: "build", agents: 1 }, { stage: "review", agents: 1 }],
+    } as never);
+    renderHome();
+    const card = await screen.findByTestId("live-card");
+    expect(await within(card).findByTestId("live-agents-now")).toHaveTextContent("not reported");
+  });
+
+  it("PRD-144: Needs you at Review comes only from unsigned reviews, never from items in review", async () => {
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.projectSetup).mockResolvedValue(setup("2026-11-01T10:00:00+00:00") as never);
+    renderHome();
+    const card = await screen.findByTestId("live-card");
+    expect(await within(card).findByTestId("live-needs-you")).toHaveTextContent("Needs you at Review");
+  });
+
+  it("PRD-144: while the waiting-on-you read is off or unknown, no needs-you line shows", async () => {
+    // Not graduated: the waiting-on-you read never runs, though the dashboard has items in review.
+    renderHome();
+    const card = await screen.findByTestId("live-card");
+    await within(card).findByTestId("live-agents-now");
+    expect(within(card).queryByTestId("live-needs-you")).toBeNull();
   });
 
   it("PRD-144: a failed stage read shows a named empty state, not a strip of zeros", async () => {

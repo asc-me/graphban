@@ -244,7 +244,7 @@ export function ProjectHome() {
             <div className="space-y-6">
               <LiveCard
                 projectId={projectId}
-                needsYouAt={(waitQ.data?.review_unsigned ?? dash?.items_by_status?.review ?? 0) > 0 ? "review" : null}
+                needsYouAt={(waitQ.data?.review_unsigned ?? 0) > 0 ? "review" : null}
               />
               <Section title="Items" subtitle="Where the stream stands.">
                 <CountOr
