@@ -505,6 +505,16 @@ def _clean_github_token():
 
 
 @pytest.fixture(autouse=True)
+def _clean_gitlab_token():
+    """The GitLab grant is process state too (GRPH-2862)."""
+    from gbfleet import gitlab_remote
+
+    gitlab_remote.reset()
+    yield
+    gitlab_remote.reset()
+
+
+@pytest.fixture(autouse=True)
 def no_sweeping_your_real_state(tmp_path_factory, monkeypatch):
     """No test may reap a worktree the developer's own supervisors recorded (GRPH-1011).
 

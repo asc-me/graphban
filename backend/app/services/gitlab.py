@@ -750,3 +750,171 @@ def revoke_due(db: Session, *, installation_id: str | None = None,
         out[outcome] += 1
         db.commit()
     return out
+
+
+# ---- the connector's callers: drains and ci_pull (GRPH-2862) --------------------------------
+#
+# A repository uses this connector when its host is `gitlab.com`, or any other GitLab host the
+# person named on an installation (a granted `repo_url`, or the stored account's base URL). The
+# token a caller acts with is always the holder's: minted here when this box holds the service
+# account's token, pulled from the org when the org does (`installation_sync.forge_token`,
+# cached until `expires_at`). A missing token names the holder; nothing falls back to `gh`, and
+# an org that answers `gitlab_token_unavailable` is never replaced with a stored copy.
+
+#: The pipelines of one commit read per call: the newest decides.
+PIPELINES_PER_SHA = 20
+#: Jobs of one pipeline read per call (GitLab's own page ceiling).
+JOBS_PER_PIPELINE = 100
+#: GitLab job states that have not finished. Anything else is settled.
+_RUNNING_JOBS = frozenset({"created", "pending", "running", "waiting_for_resource",
+                           "preparing", "scheduled", "waiting_for_callback"})
+_JOB_CONCLUSION = {"success": "success", "failed": "failure", "canceled": "cancelled",
+                   "canceling": "", "skipped": "skipped", "manual": "skipped"}
+
+
+def gitlab_hosts(db: Session) -> set[str]:
+    """`gitlab.com` and every other GitLab host a person named on an installation."""
+    from app.models import InstallationGrant
+
+    hosts = {_host(DEFAULT_BASE_URL)}
+    for (url,) in db.execute(
+            select(InstallationGrant.repo_url)
+            .join(Installation, Installation.id == InstallationGrant.installation_id)
+            .where(Installation.connector == "gitlab")).all():
+        host = (url or "").strip().lower().partition("/")[0]
+        if host:
+            hosts.add(host)
+    for (base,) in db.execute(select(GitLabServiceAccount.base_url)).all():
+        if base:
+            hosts.add(_host(base))
+    return hosts
+
+
+def is_gitlab_repo(db: Session, repo_url: str | None) -> bool:
+    """Whether a normalized `host/group/…/project` is on a GitLab host this connector serves."""
+    host, _, path = (repo_url or "").strip().lower().partition("/")
+    return bool(host and "/" in path) and host in gitlab_hosts(db)
+
+
+def installation_for(db: Session, project_id: str, repo_url: str) -> Installation | None:
+    """The GitLab installation granted on this project's `repo_url`, or None."""
+    from app.models import InstallationGrant
+
+    want = (repo_url or "").strip().lower()
+    rows = db.execute(
+        select(Installation, InstallationGrant)
+        .join(InstallationGrant, InstallationGrant.installation_id == Installation.id)
+        .where(Installation.connector == "gitlab", InstallationGrant.project_id == project_id)
+        .order_by(Installation.created_at, Installation.id)).all()
+    return next((inst for inst, grant in rows
+                 if (grant.repo_url or "").strip().lower() == want), None)
+
+
+def box_is_holder(db: Session, inst: Installation) -> bool:
+    """This box mints for `inst`: the installation names a box as its holder, and that box is
+    this one (it holds the account's token, or the holder names this deployment). A box-held
+    installation whose token was removed is still this box's to mint for, so its refusal is
+    `gitlab_token_missing` naming this box, and the console is not asked.
+
+    A stored copy on a box the installation does not name as its holder is not a holder: the
+    org is asked, and an org that cannot mint (`gitlab_token_unavailable`) is not replaced
+    with that copy."""
+    from app.services.registration import deployment_id
+
+    if inst.connector != "gitlab" or inst.holder != "box":
+        return False
+    if holds_token(db, inst.id):
+        return True
+    named = inst.holder_deployment_id
+    return named in (None, "") or named == deployment_id(db)
+
+
+def holder_words(db: Session, inst: Installation) -> str:
+    """Who holds `inst`'s key, as a refusal names it."""
+    from app.services.registration import deployment_id
+
+    if inst.holder == "org":
+        return "the org"
+    if inst.holder == "box":
+        if inst.holder_deployment_id in (None, "", deployment_id(db)):
+            return "this box"
+        return f"deployment {inst.holder_deployment_id}"
+    return f"the {inst.holder or 'unnamed'} holder"
+
+
+def _job_as_check(job: dict) -> dict:
+    """One GitLab job in the shape `ci_pull.judge` reads (a check run)."""
+    status = str(job.get("status") or "").lower()
+    if status in _RUNNING_JOBS or status not in _JOB_CONCLUSION:
+        state, conclusion = "in_progress", ""
+    else:
+        conclusion = _JOB_CONCLUSION[status]
+        if conclusion == "failure" and job.get("allow_failure") is True:
+            conclusion = "neutral"  # GitLab itself lets the pipeline pass on this job
+        state = "completed" if conclusion else "in_progress"
+    return {"name": str(job.get("name") or "job"), "status": state, "conclusion": conclusion,
+            "html_url": str(job.get("web_url") or ""),
+            "started_at": job.get("started_at"), "completed_at": job.get("finished_at")}
+
+
+@dataclass
+class PipelineRead:
+    """One commit's newest pipeline at GitLab. `jobs` is None when the read failed, and then
+    `problem` says why; `status` is GitLab's HTTP answer, `backoff` seconds to wait."""
+
+    jobs: list | None = None
+    problem: str = ""
+    status: int = 0
+    backoff: float = 0.0
+    run_ref: str = ""
+
+
+def read_pipeline(repo_url: str, sha: str, token: str, *,
+                  transport: httpx.BaseTransport | None = None) -> PipelineRead:
+    """The jobs of the newest pipeline GitLab ran for `sha` on `repo_url`, as check runs.
+
+    No pipeline for the commit is an empty list (`judge` calls that absent, never a pass).
+    Read with the holder's project access token; GitHub is never asked."""
+    host, _, path = repo_url.partition("/")
+    base_url = f"https://{host}"
+    project = quote(path, safe="")
+    what = "the box could not read GitLab pipelines"
+    try:
+        resp = _call("GET", base_url, f"/projects/{project}/pipelines?sha={quote(sha, safe='')}"
+                                      f"&per_page={PIPELINES_PER_SHA}&order_by=id&sort=desc",
+                     token, transport=transport)
+        if resp.status_code != 200:
+            return PipelineRead(problem=f"{what}: GitLab answered {resp.status_code}",
+                                status=resp.status_code)
+        try:
+            pipelines = resp.json()
+        except ValueError:
+            pipelines = None
+        if not isinstance(pipelines, list):
+            return PipelineRead(problem=f"{what}: bad response", status=200)
+        if not pipelines:
+            return PipelineRead(jobs=[], status=200)
+        newest = max((p for p in pipelines if isinstance(p, dict)),
+                     key=lambda p: int(p.get("id") or 0), default=None)
+        if newest is None:
+            return PipelineRead(problem=f"{what}: bad response", status=200)
+        resp = _call("GET", base_url, f"/projects/{project}/pipelines/{int(newest['id'])}"
+                                      f"/jobs?per_page={JOBS_PER_PIPELINE}",
+                     token, transport=transport)
+    except GitLabError as e:
+        if e.code == RATE_LIMITED:
+            return PipelineRead(problem=f"{what}: gitlab_rate_limited", status=429,
+                                backoff=60.0)
+        return PipelineRead(problem=f"{what}: {e.detail}",
+                            status=401 if e.code == "gitlab_refused" else 0)
+    if resp.status_code != 200:
+        return PipelineRead(problem=f"{what}: GitLab answered {resp.status_code}",
+                            status=resp.status_code)
+    try:
+        jobs = resp.json()
+    except ValueError:
+        jobs = None
+    if not isinstance(jobs, list):
+        return PipelineRead(problem=f"{what}: bad response", status=200)
+    return PipelineRead(jobs=[_job_as_check(j) for j in jobs if isinstance(j, dict)],
+                        status=200, run_ref=str(newest.get("web_url") or ""))

@@ -765,6 +765,18 @@ def run(
                 host=str(registration_capabilities(None).get("host") or ""),
             )
             observe.emit("github_identity", detail=github_token.start_line())
+            # GRPH-2862. The GitLab connector is bound the same way; it asks the box only
+            # when a repository is on GitLab, so a GitHub drain makes no extra call.
+            from . import gitlab_remote
+            gitlab_remote.bind(
+                planner,
+                agent_id=wave.planner_agent_id,
+                drain=str(drain or (view.ref if view is not None else "") or ""),
+                scope=str(prd or (line if line is not None else "") or ""),
+                host=str(registration_capabilities(None).get("host") or ""),
+            )
+            if gitlab_remote.remote(repo) is not None:
+                observe.emit("gitlab_identity", detail=gitlab_remote.start_line())
             _refresh_entitlement_registry(planner, wave)
             _preflight_observations(supervisor)
             # GRPH-1648. The seats file's seats were minted by somebody else's planner; a

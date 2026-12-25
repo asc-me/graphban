@@ -112,6 +112,30 @@ def _git_config(repo: Path) -> Path | None:
         return None
 
 
+def remote_url(repo: Path, remote: str = "origin") -> str:
+    """`remote`'s url in the repository at `repo`, read off disk; "" when unknown."""
+    config = _git_config(repo)
+    if config is None:
+        return ""
+    try:
+        lines = config.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    section = ""
+    want = f'[remote "{remote}"]'
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith("["):
+            section = line
+            continue
+        if section != want or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.strip().lower() == "url":
+            return value.strip()
+    return ""
+
+
 def remote_host(repo: Path, remote: str = "origin") -> str:
     """The host of `remote`'s url in the repository at `repo`, lowercased; "" when unknown.
 
@@ -165,6 +189,12 @@ def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedPr
     from . import github_budget, github_rate, github_token
     # GRPH-2872. Origin is refused first: the rate gate may itself ask `gh` who it is.
     refused = origin_refusal(repo)
+    if refused is not None:
+        return refused
+    # GRPH-2862. A GitLab remote is never `gh`'s: each MR goes through the GitLab
+    # connector with the installation holder's token (`gitlab_remote`).
+    from . import gitlab_remote
+    refused = gitlab_remote.refusal(repo)
     if refused is not None:
         return refused
     blocked = github_rate.gate(repo, limit=_call_limit(args))
@@ -1264,6 +1294,11 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
         # not proposed, and `gh` is never the client for it.
         return Proposed(branch=branch, skipped=True,
                         reason=f"nothing proposed {branch}: {refused.stderr.strip()}")
+    from . import gitlab_remote
+    if gitlab_remote.remote(repo) is not None:
+        # GRPH-2862. GitLab before `gh`: the holder's token opens or updates the merge
+        # request, and a missing token is named, not handed to `gh`.
+        return gitlab_remote.propose(repo, branch, base, title=title, body=body)
     if not find():
         return Proposed(branch=branch, skipped=True,
                         reason=f"gh is not installed, so nothing proposed {branch}. {INSTALL}")
@@ -2423,6 +2458,13 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     Never raises and never fails a wave. Every path returns a `Merged` that says what it did,
     and names the release ref it used.
     """
+    from . import gitlab_remote
+    if gitlab_remote.remote(repo) is not None:
+        # GRPH-2862. A GitLab merge request is merged with the holder's token, pinned to the
+        # reviewed head with `suite_green` on it; `gh` is never asked.
+        got = gitlab_remote.merge(repo, item_id, selector, reviewed=reviewed, green=green,
+                                  method=method, branch=branch)
+        return replace(got, release=release_phrase(release))
     got = _merge(repo, item_id, selector, reviewed=reviewed, green=green, paths=paths,
                  release=release, method=method, scans=scans, siblings=tuple(siblings or ()),
                  covering=covering if callable(covering) else tuple(covering or ()),
