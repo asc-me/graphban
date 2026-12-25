@@ -262,7 +262,7 @@ function Select({ label, value, onChange, children }: { label: string; value: st
   return (
     <label className="flex flex-col text-xs text-muted">
       {label}
-      <select aria-label={label} className="mt-0.5 rounded border border-line bg-control px-1 py-0.5 text-sm text-fg"
+      <select aria-label={label} className="mt-0.5 rounded border border-control bg-surface px-1 py-0.5 text-sm text-fg"
         value={value} onChange={(e) => onChange(e.target.value)}>{children}</select>
     </label>
   );
@@ -318,14 +318,14 @@ export function FlowView() {
           <label className="flex flex-col text-xs text-muted">
             {compare === "release" ? "Release date" : "Date"}
             <input type="date" aria-label={compare === "release" ? "Release date" : "Date"} value={at}
-              onChange={(e) => setAt(e.target.value)} className="mt-0.5 rounded border border-line bg-control px-1 py-0.5 text-sm text-fg" />
+              onChange={(e) => setAt(e.target.value)} className="mt-0.5 rounded border border-control bg-surface px-1 py-0.5 text-sm text-fg" />
           </label>
         ) : null}
         {compare === "release" ? (
           <label className="flex flex-col text-xs text-muted">
             Release
             <input type="text" aria-label="Release" placeholder="v1.4.0" value={label}
-              onChange={(e) => setLabel(e.target.value)} className="mt-0.5 w-28 rounded border border-line bg-control px-1 py-0.5 text-sm text-fg" />
+              onChange={(e) => setLabel(e.target.value)} className="mt-0.5 w-28 rounded border border-control bg-surface px-1 py-0.5 text-sm text-fg" />
           </label>
         ) : null}
       </div>
