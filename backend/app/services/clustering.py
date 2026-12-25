@@ -343,14 +343,28 @@ class ItemPool(list):
     links: dict[str, dict[str, set[str]]]
 
 
-def load_pool(db: Session, project_id: str | None) -> ItemPool:
-    pool = ItemPool(items_svc.list_items(db, project_id=project_id))
+def load_pool(db: Session, project_id: str | None,
+              linked_to: list[str] | None = None) -> ItemPool:
+    """The project's items and the links between them. `linked_to` narrows it to the items linked
+    to those ids (GRPH-2970): all an item with no touchpoints can relate to, since it shares
+    none."""
+    if linked_to is None:
+        pool = ItemPool(items_svc.list_items_done_light(db, project_id))
+        ids = [i.id for i in pool]
+    else:
+        pool, ids = ItemPool(), list(linked_to)
     pool.links = {}
-    ids = [i.id for i in pool]
     if ids:
         for lk in db.scalars(select(Link).where(or_(Link.a.in_(ids), Link.b.in_(ids)))).all():
             pool.links.setdefault(lk.a, {}).setdefault(lk.b, set()).add(lk.type)
             pool.links.setdefault(lk.b, {}).setdefault(lk.a, set()).add(lk.type)
+    if linked_to is not None and pool.links:
+        stmt = select(Item).options(
+            defer(Item.evidence), defer(Item.description), defer(Item.bounce_reason),
+        ).where(Item.id.in_(list(pool.links)))
+        if project_id:
+            stmt = stmt.where(Item.project_id == project_id)
+        pool.extend(db.scalars(stmt.order_by(Item.sort_order.asc(), Item.created_at.desc())))
     return pool
 
 
