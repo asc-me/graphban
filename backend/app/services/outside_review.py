@@ -25,7 +25,7 @@ def parse_pr(address: str) -> tuple[str, str, int]:
     if not m:
         raise errors.Refused(
             422, "pr must be a GitHub pull request address, https://github.com/<owner>/<repo>/pull/<n>",
-            rule_id="outside_review.pr_address",
+            rule_id="outside_review.request_refused",
             hint="send the pull request's web address")
     return m.group(1), m.group(2), int(m.group(3))
 
@@ -37,7 +37,7 @@ def fetch_changed_files(db: Session, project_id: str, owner: str, repo: str, num
     holder = ci_pull._github_token(db, project_id, owner, repo)
     if not holder.token:
         raise errors.Refused(422, holder.problem or "no GitHub token for this repository",
-                             rule_id="outside_review.no_token")
+                             rule_id="outside_review.request_refused")
     paths: list[str] = []
     for page in range(1, _MAX_PAGES + 1):
         url = (f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}/files"
@@ -46,11 +46,11 @@ def fetch_changed_files(db: Session, project_id: str, owner: str, repo: str, num
             resp = httpx.get(url, headers=ci_pull._headers(holder.token), timeout=20.0)
         except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
             raise errors.Refused(502, f"could not read the pull request: {type(exc).__name__}",
-                                 rule_id="outside_review.github_unreachable")
+                                 rule_id="outside_review.request_refused")
         if resp.status_code != 200:
             raise errors.Refused(
                 422, f"could not read the pull request: GitHub answered {resp.status_code}",
-                rule_id="outside_review.github_refused")
+                rule_id="outside_review.request_refused")
         batch = resp.json()
         paths.extend(str(f.get("filename")) for f in batch if f.get("filename"))
         if len(batch) < _PAGE:
@@ -67,7 +67,7 @@ def request_review(
     points = [str(a).strip() for a in (acceptance or []) if str(a).strip()]
     if not points:
         raise errors.Refused(422, "acceptance needs at least one point",
-                             rule_id="outside_review.acceptance",
+                             rule_id="outside_review.request_refused",
                              hint="send the points a reviewer should check")
     files = fetch(owner, repo, number) if fetch else fetch_changed_files(
         db, project_id, owner, repo, number)
