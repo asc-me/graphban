@@ -1315,9 +1315,11 @@ def _spend_gate(directory, gate):
 
 def _restart_wait(client: Graphban) -> RestartWait:
     """A watcher's wait for a restarting server (GRPH-3024): its log is stdout. Flushed, since
-    the line has to be readable while the wait it announces is going on."""
+    the line has to be readable while the wait it announces is going on. A timed-out read is
+    waited out too (GRPH-3058): exiting on one stops the drain the watcher started."""
     return RestartWait(lambda: client.server_info(),
-                       lambda _event, detail: print(f"watcher: {detail}", flush=True))
+                       lambda _event, detail: print(f"watcher: {detail}", flush=True),
+                       timeouts=True)
 
 
 def _watch(args, api_key: str) -> int:

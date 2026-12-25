@@ -149,6 +149,19 @@ def is_restarting(exc: BaseException | None) -> bool:
     return bool(getattr(exc, "restarting", False))
 
 
+def is_timeout(exc: BaseException | None) -> bool:
+    """Whether `exc` is a server read that did not answer within its deadline (GRPH-3058). Not
+    a restart (`is_restarting`), and a one-off run still fails on it at once. A standing
+    watcher waits it out instead (`outage.RestartWait(timeouts=True)`): its cycle only reads,
+    so one cut short loses nothing, and exiting stops the drain it started."""
+    return bool(getattr(exc, "timed_out", False))
+
+
+def _timed_out(exc: BaseException) -> bool:
+    """httpx's half of `is_timeout`. `_Abandoned` (our own deadline) is a ReadTimeout too."""
+    return isinstance(exc, httpx.TimeoutException)
+
+
 def _connection_lost(exc: BaseException) -> bool:
     """httpx's half of `is_restarting`. A failed TLS check also arrives as a ConnectError, and
     no wait fixes a certificate."""
@@ -180,8 +193,10 @@ class ObservationRefused(RuntimeError):
     """
 
     def __init__(self, message: str = "", status: int | None = None, body: str = "",
-                 restarting: bool = False) -> None:
+                 restarting: bool = False, timed_out: bool = False) -> None:
         super().__init__(message)
+        #: See `is_timeout`.
+        self.timed_out = timed_out
         self.status = status
         #: See `is_restarting`.
         self.restarting = restarting or status in RESTART_HTTP
@@ -197,9 +212,12 @@ class ServerUnreachable(RuntimeError):
     tool error means the server is fine and answered.
     """
 
-    def __init__(self, message: str = "", tool: str = "", restarting: bool = False) -> None:
+    def __init__(self, message: str = "", tool: str = "", restarting: bool = False,
+                 timed_out: bool = False) -> None:
         super().__init__(message)
         self.tool = tool
+        #: See `is_timeout`.
+        self.timed_out = timed_out
         #: See `is_restarting`.
         self.restarting = restarting
 
@@ -1102,13 +1120,14 @@ class Graphban:
             self._http = None
             if strict:
                 raise ObservationRefused(
-                    f"{path}: no complete reply within {timeout:g}s"
+                    f"{path}: no complete reply within {timeout:g}s", timed_out=True,
                 ) from exc
             return None
         except httpx.HTTPError as exc:
             if strict:
                 raise ObservationRefused(
-                    f"{path}: {exc}", restarting=_connection_lost(exc)) from exc
+                    f"{path}: {exc}", restarting=_connection_lost(exc),
+                    timed_out=_timed_out(exc)) from exc
             return None
         finally:
             if path in item_cache_mod.ITEM_POSTS:
@@ -1186,7 +1205,8 @@ class Graphban:
                 # lands and get httpx's RuntimeError mid-request (the GRPH-1235 hazard).
                 self._http = None
             raise ServerUnreachable(f"{self.endpoint}: {exc!r}", tool=label,
-                                    restarting=_connection_lost(exc)) from exc
+                                    restarting=_connection_lost(exc),
+                                    timed_out=_timed_out(exc)) from exc
 
         if response.status_code >= 500:
             # A 5xx is the server failing to answer, which for D-i's purposes is the

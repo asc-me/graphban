@@ -1506,7 +1506,8 @@ def cycle(view: View, *, directory: Path, start: Callable[..., object],
 def ride_out(outage: RestartWait | None, turn: Callable[[], object]) -> bool:
     """Run one cycle's reads. False when a restarting server stopped them part way and is
     answering again, so the caller polls afresh (GRPH-3024). A cycle decides from what the
-    server says now, so one cut short loses nothing. Anything else, and a server still away
+    server says now, so one cut short loses nothing. A timed-out read ends the cycle the same
+    way when `outage` waits out timeouts (GRPH-3058). Anything else, and a server still away
     after the grace, is raised as it was."""
     try:
         turn()
