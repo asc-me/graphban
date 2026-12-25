@@ -3509,6 +3509,26 @@ export interface LiveStages {
   stages: LiveStageCount[];
 }
 
+/** How a room's project relates to the filter's project: itself, it links out, it is linked in, or both. */
+export type LiveRoomDirection = "self" | "out" | "in" | "both";
+
+/** One room on GET /live/rooms: a project in the filter set and its full Live board. */
+export interface LiveRoom {
+  project_id: string;
+  name: string;
+  direction: LiveRoomDirection;
+  board: LiveBoard;
+}
+
+/** GET /live/rooms (GRPH-P144): one project and every project linked to it, one link deep.
+ *  A linked project the caller cannot read, or one reached only through a link of a link, has
+ *  no room at all. The home project's room is always first. */
+export interface LiveRooms {
+  served_at: string;
+  project_id: string;
+  rooms: LiveRoom[];
+}
+
 export interface LiveUser {
   user_id: string | null;
   label: string;
