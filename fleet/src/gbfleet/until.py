@@ -2379,6 +2379,9 @@ def _loop(
             # the run `review-unsigned` over an item it was never able to review.
             staff_all = _staff_every_row(planner)
             rows, rows_outside = _split(_review_rows(planner))
+            # Capture only this run's rows, before staffing can widen the pass.
+            verification = sched.Verification.start(
+                getattr(planner, "project_id", ""), agent_id, base, rows)
             if staff_all:
                 # GRPH-1273, narrowed by GRPH-1697: other PRDs' rows are this run's to staff;
                 # line rows and rows with neither scope never are, and a line run never widens.
@@ -3067,10 +3070,30 @@ def _loop(
         if unheld_review and need <= 0 and not review_busy:
             unheld_review, ci_waiting, ci_blocked = _ci_attested(
                 unheld_review, repo, ci_logged, planner=planner, agent_id=agent_id,
-                base=base)
+                base=base, observed=verification.checked if verification else None)
             if ci_blocked:
                 rows = [r for r in rows if r not in ci_blocked]
                 reviews = [str(r["id"]) for r in rows + ci_stuck]
+        if verification is not None:
+            # Only inspect this tick's cache. A miss costs no RPC and cannot
+            # manufacture an owner. Never feed the replay back into the gate.
+            try:
+                roster = reads.get("fleet_status", {"project_id": verification.project,
+                                                     "view": "roster"})
+                verification.drains = (roster or {}).get("drains") or []
+                verification.read_capacity(state)
+                verification.delegated = delegated
+                verification.withheld = withheld
+                if drain is not None:
+                    scopes = list(drain.scopes)
+                    verification.spend = drain.spend.verdict()
+                else:
+                    scopes = [sched.Scope(line, "line")] if line else [sched.Scope(prd)] if prd else []
+                replay = sched.cycle(planner, scopes, verification=verification)
+                for decision in replay["verification"]:
+                    observe.emit("verification_observation", **decision)
+            except Exception as exc:  # noqa: BLE001 — observation must never delay P143
+                observe.emit("verification_unread", capacity="unknown", detail=str(exc))
         # GRPH-1387: the gate's reason is kept so the wait below names it, read once per poll
         # and only when this branch would otherwise spawn.
         review_gate = None
