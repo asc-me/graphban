@@ -1,0 +1,300 @@
+"""The stage record: where an item's time goes, one row per stage (GRPH-2976, P146 "Stage record").
+
+The server writes one row when an item enters a stage and closes it when the item leaves. An
+item is in one stage at a time, so its stage times add up to its total.
+
+ONE RECORDER. `record()` is the only writer of live rows, and it is reached from a session
+`before_flush` hook (`_on_flush`): any flush that changes an item's status, build claim,
+review claim or evidence, or that opens or closes a delegation on it, records the item's
+stage. That is how "every service that changes an item's status or claim goes through one
+recorder" holds for a path written next year: an ORM write cannot reach the database without
+flushing. The one way past a flush is a raw `UPDATE items` statement; each of those calls
+`record()` itself, and `test_flow_stages.py` fails on a raw status/claim update that does not.
+
+The stage is DERIVED from what the item holds at the moment of the write (`stage_for`), the
+same way `live_stage.derive_stage` derives the board's stage. Rewriting an item into the
+stage it is already in writes nothing, so a repeated update is not a second row.
+
+`backfill()` rebuilds rows from the event log for history written before the recorder
+existed. Those rows are marked `derived`, and a second run writes nothing new.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from sqlalchemy import event, inspect, select
+from sqlalchemy.orm import Session
+
+from app.models import Delegation, Event, FlowStage, Item, utcnow
+
+READY = "ready"
+STARTING = "starting"
+BUILDING = "building"
+WAITING_FOR_REVIEW = "waiting_for_review"
+REVIEWING = "reviewing"
+WAITING_FOR_REWORK = "waiting_for_rework"
+BLOCKED = "blocked"
+WAITING_TO_MERGE = "waiting_to_merge"
+
+STAGES = (READY, STARTING, BUILDING, WAITING_FOR_REVIEW, REVIEWING, WAITING_FOR_REWORK,
+          BLOCKED, WAITING_TO_MERGE)
+
+#: Item columns whose change can move the item to another stage. `evidence` carries the merge
+#: receipt and the PR url (`fleet.merge_landed` / `fleet.pr_recorded`), so a merge recorded
+#: only as evidence still closes `waiting_to_merge`.
+WATCHED = ("status", "claimed_by", "review_claimed_by", "evidence", "pr")
+
+
+def _aware(dt: datetime | None) -> datetime | None:
+    """SQLite hands datetimes back naive; every stored time here is UTC."""
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _handed_out(db: Session, item: Item) -> bool:
+    """An unlinked delegation is open on the item: handed to an agent nobody has claimed as.
+
+    Read from the session's pending objects too, because the hook runs before the flush that
+    inserts the delegation that made it so.
+    """
+    def unlinked(d: Delegation) -> bool:
+        return (d.item_id == item.id and not d.agent_id and not d.closed_reason
+                and not d.outcome)
+
+    if any(isinstance(o, Delegation) and unlinked(o) for o in db.new):
+        return True
+    rows = db.scalars(select(Delegation).where(
+        Delegation.item_id == item.id, Delegation.agent_id.is_(None),
+        Delegation.closed_reason.is_(None), Delegation.outcome.is_(None))).all()
+    return any(unlinked(d) for d in rows)
+
+
+def _built_before(db: Session, item: Item) -> bool:
+    """Has this item been in flow past the claim? Then a return to ready is rework."""
+    if item.bounce_pinned_to or (item.bounce_reason or "").strip():
+        return True
+    return db.scalar(select(FlowStage.id).where(
+        FlowStage.item_id == item.id,
+        FlowStage.stage.in_((BUILDING, WAITING_FOR_REVIEW, REVIEWING))).limit(1)) is not None
+
+
+def stage_for(db: Session, item: Item) -> str | None:
+    """The stage `item` is in now, or None when it is in none.
+
+    None is before flow (a `backlog` item never built) or after it (a `done` item whose merge
+    landed, or that has no pull request on the record to wait for).
+    """
+    from app.services import fleet as fleet_svc
+
+    status = item.status or "backlog"
+    if status == "in_progress":
+        return BUILDING
+    if status == "review":
+        return REVIEWING if item.review_claimed_by else WAITING_FOR_REVIEW
+    if status == "blocked":
+        return BLOCKED
+    if status == "done":
+        if fleet_svc.pr_recorded(item) and not fleet_svc.merge_landed(item):
+            return WAITING_TO_MERGE
+        return None
+    # backlog / next: not held by anybody.
+    if _handed_out(db, item):
+        return STARTING
+    if _built_before(db, item):
+        return WAITING_FOR_REWORK
+    return READY if status == "next" else None
+
+
+def _open_row(db: Session, item_id: str) -> FlowStage | None:
+    for o in db.new:
+        if isinstance(o, FlowStage) and o.item_id == item_id and o.ended_at is None:
+            return o
+    return db.scalars(select(FlowStage).where(
+        FlowStage.item_id == item_id, FlowStage.ended_at.is_(None))
+        .order_by(FlowStage.started_at.desc(), FlowStage.id.desc())).first()
+
+
+def record(db: Session, item: Item, *, at: datetime | None = None) -> FlowStage | None:
+    """THE recorder. Close the item's open stage and open the one it is in now.
+
+    Idempotent per stage: an item already in the stage it would enter writes nothing. Does not
+    commit; the caller's transaction (or the flush that called it) carries the rows.
+    Returns the open row after the call, or None when the item is in no stage.
+    """
+    if item is None or not item.id or not item.project_id:
+        return None
+    at = at or utcnow()
+    stage = stage_for(db, item)
+    current = _open_row(db, item.id)
+    if current is not None and current.stage == stage:
+        return current
+    if current is not None:
+        # Never before it started: a clock read out of order must not write a negative stage.
+        started = _aware(current.started_at)
+        current.ended_at = at if started is None or at >= started else started
+    if stage is None:
+        return None
+    row = FlowStage(project_id=item.project_id, item_id=item.id, stage=stage, started_at=at,
+                    derived=False)
+    db.add(row)
+    return row
+
+
+def _changed(item: Item) -> bool:
+    state = inspect(item)
+    if state.pending or state.transient:
+        return True
+    return any(state.attrs[name].history.has_changes() for name in WATCHED)
+
+
+def _on_flush(session: Session, _ctx, _instances) -> None:
+    """Route every item status/claim change in this flush through `record()`."""
+    targets: dict[str, Item] = {}
+    for obj in list(session.new) + list(session.dirty):
+        if isinstance(obj, Item) and obj.id and _changed(obj):
+            targets[obj.id] = obj
+        elif isinstance(obj, Delegation) and obj.item_id:
+            st = inspect(obj)
+            if st.pending or any(st.attrs[n].history.has_changes()
+                                 for n in ("agent_id", "closed_reason", "outcome")):
+                item = session.get(Item, obj.item_id)
+                if item is not None:
+                    targets.setdefault(item.id, item)
+    if not targets:
+        return
+    with session.no_autoflush:
+        for item in targets.values():
+            if item in session.deleted:
+                continue
+            record(session, item)
+
+
+event.listen(Session, "before_flush", _on_flush)
+
+
+# ---- reading -----------------------------------------------------------------------------
+
+def rows_for(db: Session, item_id: str) -> list[FlowStage]:
+    return list(db.scalars(select(FlowStage).where(FlowStage.item_id == item_id)
+                           .order_by(FlowStage.started_at, FlowStage.id)).all())
+
+
+def item_timeline(db: Session, item: Item, *, now: datetime | None = None) -> dict:
+    """An item's stages, each with its hours, and the totals they add up to.
+
+    `ready_to_merged_hours` runs from the first stage's start to the last stage's end and is
+    None while a stage is still open: an item still in flow has no total yet, which is not
+    zero. `handout_to_merged_hours` starts where the ready stage ends (the handout or a
+    direct claim), and is None for the same reason.
+    """
+    rows = rows_for(db, item.id)
+    now = now or utcnow()
+    stages = []
+    for r in rows:
+        start, end = _aware(r.started_at), _aware(r.ended_at)
+        stages.append({
+            "stage": r.stage, "started_at": start.isoformat() if start else None,
+            "ended_at": end.isoformat() if end else None,
+            "hours": ((end or now) - start).total_seconds() / 3600 if start else None,
+            "open": end is None, "derived": bool(r.derived),
+        })
+    closed = bool(rows) and all(r.ended_at is not None for r in rows)
+    total = handout = None
+    if closed:
+        first, last = _aware(rows[0].started_at), _aware(rows[-1].ended_at)
+        total = (last - first).total_seconds() / 3600
+        handout_at = next((_aware(r.ended_at) for r in rows if r.stage == READY), first)
+        handout = (last - handout_at).total_seconds() / 3600
+    return {"item": item.key, "stages": stages, "ready_to_merged_hours": total,
+            "handout_to_merged_hours": handout, "measured": bool(rows)}
+
+
+# ---- backfill ----------------------------------------------------------------------------
+
+#: The audit actions that say which stage an item went into, for history older than the
+#: recorder. `update_item` and `release_item` say it through the status they carry.
+_ACTION_STAGE = {
+    "claim_next": BUILDING, "claim_item": BUILDING, "claim_cluster": BUILDING,
+    "next_cluster": BUILDING,
+    "claim_review": REVIEWING,
+    "bounce": WAITING_FOR_REWORK,
+    "claim_requeued_offline": WAITING_FOR_REWORK,
+    "delegate": STARTING,
+}
+_STATUS_STAGE = {"in_progress": BUILDING, "review": WAITING_FOR_REVIEW, "blocked": BLOCKED,
+                 "next": READY}
+
+
+def _event_stage(ev: Event) -> str | None:
+    if ev.action in _ACTION_STAGE:
+        return _ACTION_STAGE[ev.action]
+    status = (ev.meta or {}).get("status") if isinstance(ev.meta, dict) else None
+    if ev.action == "sign_off" or status == "done":
+        return "done"
+    if ev.action in ("update_item", "release_item") and status in _STATUS_STAGE:
+        return _STATUS_STAGE[status]
+    if ev.action == "release_item":
+        return READY
+    return None
+
+
+def backfill(db: Session, *, project_id: str | None = None) -> int:
+    """Rebuild stage rows from the event log, marked `derived`. Returns rows written.
+
+    Once per item: an item that already has a derived row is skipped, so a second run writes
+    nothing. History stops where the live record starts — the first live row's start — so the
+    two never overlap. An item the log says nothing about gets nothing, not an invented
+    stage.
+    """
+    from app.services import fleet as fleet_svc
+
+    stmt = select(Item)
+    if project_id:
+        stmt = stmt.where(Item.project_id == project_id)
+    written = 0
+    for item in db.scalars(stmt).all():
+        rows = rows_for(db, item.id)
+        if any(r.derived for r in rows):
+            continue
+        cutoff = _aware(rows[0].started_at) if rows else None
+        evs = db.scalars(select(Event).where(Event.target_id == item.id)
+                         .order_by(Event.ts, Event.id)).all()
+        steps: list[tuple[datetime, str | None]] = []
+        built = False
+        for ev in evs:
+            ts = _aware(ev.ts)
+            if cutoff is not None and ts >= cutoff:
+                break
+            stage = _event_stage(ev)
+            if stage is None:
+                continue
+            if stage == "done":
+                stage = (WAITING_TO_MERGE if fleet_svc.pr_recorded(item) else None)
+            elif stage == READY and built:
+                stage = WAITING_FOR_REWORK
+            if stage in (BUILDING, WAITING_FOR_REVIEW, REVIEWING):
+                built = True
+            if steps and steps[-1][1] == stage:
+                continue
+            steps.append((ts, stage))
+        if not steps:
+            continue
+        new_rows = []
+        for i, (ts, stage) in enumerate(steps):
+            if stage is None:
+                continue
+            end = steps[i + 1][0] if i + 1 < len(steps) else cutoff
+            new_rows.append(FlowStage(project_id=item.project_id, item_id=item.id,
+                                      stage=stage, started_at=ts, ended_at=end, derived=True))
+        if new_rows and new_rows[-1].ended_at is None and cutoff is None:
+            # The last derived stage is still open. Leave it open only if the item is still
+            # in it; otherwise it ended when the item was last written.
+            if stage_for(db, item) != new_rows[-1].stage:
+                last = _aware(item.updated_at) or utcnow()
+                new_rows[-1].ended_at = max(last, _aware(new_rows[-1].started_at))
+        for r in new_rows:
+            db.add(r)
+        written += len(new_rows)
+    db.commit()
+    return written

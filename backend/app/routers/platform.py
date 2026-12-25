@@ -8,10 +8,9 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import get_db
-from app.models import ApiKey, User
+from app.models import ApiKey, Project, User
 from app.schemas import (
     GdriveConnectIn,
-    GithubConnectIn,
     GithubIssueIn,
     PlatformConfigOut,
     PlatformUpdate,
@@ -32,6 +31,7 @@ from app.services import plan_grant as plan_grant_svc
 from app.services import auto_update as auto_update_svc
 from app.services import instance_update
 from app.services import platform as platform_svc
+from app.services import projects as projects_svc
 from app.services import harness as harness_svc
 from app.services import stack as stack_svc
 from app.services import scans as scans_svc
@@ -725,16 +725,19 @@ def update_platform(body: PlatformUpdate, project_id: str = "core", db: Session 
         raise HTTPException(422, str(e))
 
 
-@router.post("/github/connect", response_model=PlatformConfigOut)
-def github_connect(body: GithubConnectIn, project_id: str = "core", db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    authz.require_writable(db, user.id, project_id)
-    return platform_svc.connect_github(db, project_id, account=body.account, repo=body.repo)
+@router.get("/installations")
+def project_installations(project_id: str = "core", db: Session = Depends(get_db),
+                          user: User = Depends(get_current_user)):
+    """The installations granted onto this project (GRPH-P136 "The installation").
 
-
-@router.post("/github/disconnect", response_model=PlatformConfigOut)
-def github_disconnect(project_id: str = "core", db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    authz.require_writable(db, user.id, project_id)
-    return platform_svc.disconnect_github(db, project_id)
+    An installation replaced the per-project account-and-repo connection: `github` is listed
+    here only when a GitHub installation has a grant onto the project. A project whose only
+    GitHub data is the old `github_connected` / `github_account` / `github_repo` strings lists
+    none. Reads this box's rows; it never calls the console."""
+    authz.require_readable(db, user.id, project_id)
+    return {"project_id": project_id,
+            "installations": [projects_svc.installation_view(i)
+                              for i in projects_svc.project_installations(db, project_id)]}
 
 
 @router.post("/github/create-issue")
@@ -747,7 +750,7 @@ def github_create_issue(
     GitHub API requires a connected account with a token (out of scope offline).
     """
     authz.require_writable(db, user.id, project_id)
-    cfg = platform_svc.get_config(db, project_id)
+    repo = projects_svc.project_repo_slug(db, project_id, "github")
     item = items_svc.create_item(
         db, title=body.title, description=body.body, tags=["github", body.type],
         project_id=project_id, reporter={"name": user.name, "handle": handles.project_handle(db, user, project_id), "avatar": user.avatar},
@@ -756,8 +759,8 @@ def github_create_issue(
         "item": {"id": item.id, "title": item.title},
         "pushed_to_github": False,
         "detail": (
-            f"Would open an issue in {cfg.github_repo}" if cfg.github_connected
-            else "GitHub not connected — item created locally only"
+            f"Would open an issue in {repo}" if repo
+            else "No GitHub installation is granted onto this project — item created locally only"
         ),
     }
 

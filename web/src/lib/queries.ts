@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type OwnerCloseBody } from "./api";
+import { api, type OriginAppInstallBody, type OwnerCloseBody } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
@@ -1562,11 +1562,32 @@ export function useInstallations() {
   });
 }
 
+/** The installations granted onto one project (GRPH-P136). Readable by project members. */
+export function useProjectInstallations(projectId: string) {
+  return useQuery({
+    queryKey: ["installations", "project", projectId],
+    queryFn: () => api.projectInstallations(projectId),
+    enabled: !!projectId,
+    staleTime: 0,
+    retry: false,
+  });
+}
+
 /** Pull the org's catalog once. A failed pull still answers the page, as `unknown`. */
 export function usePullInstallations() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: () => api.installationsPull(),
+    onSuccess: (page) => qc.setQueryData(keys.installations, page),
+  });
+}
+
+/** Install the Origin App with an uploaded key (GRPH-2867). The caller resets the mutation
+ *  once it settles, so the key does not stay behind in the mutation's variables. */
+export function useInstallOriginApp() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: OriginAppInstallBody) => api.installOriginApp(body),
     onSuccess: (page) => qc.setQueryData(keys.installations, page),
   });
 }
@@ -2165,6 +2186,16 @@ export function useHarnessReplay(projectId: string | undefined, proposal: Routin
   });
 }
 
+/** A block's pieces (GRPH-2840). A drain moves them while the panel is open, so it re-reads. */
+export function useItemPieces(itemId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["item-pieces", itemId] as const,
+    queryFn: () => api.itemPieces(itemId),
+    enabled,
+    refetchInterval: 15_000,
+  });
+}
+
 export function useHarnessRouting(itemId?: string) {
   return useQuery({
     queryKey: ["harness-routing", itemId ?? ""] as const,
@@ -2501,6 +2532,34 @@ export function useLive(projectId?: string, user?: string | null) {
       return res;
     },
     refetchInterval: intervalMs,
+    enabled: !!projectId,
+  });
+}
+
+/** The Live rooms (GRPH-P144): one project and its linked projects, each with its board.
+ *  Polls at the interval the server reports, like the single board. */
+export function useLiveRooms(projectId?: string) {
+  const [intervalMs, setIntervalMs] = React.useState(50_000);
+  return useQuery({
+    queryKey: ["live-rooms", projectId],
+    queryFn: async () => {
+      const res = await api.liveRooms(projectId!);
+      const secs = res.rooms[0]?.board.heartbeat_interval_seconds ?? 0;
+      if (secs > 0) setIntervalMs(secs * 1000);
+      return res;
+    },
+    refetchInterval: intervalMs,
+    enabled: !!projectId,
+  });
+}
+
+/** The Stage Strip for one project (GRPH-P144): agents working at each stage now. Polled at
+ *  heartbeat cadence like the board it is read from. */
+export function useLiveStages(projectId?: string) {
+  return useQuery({
+    queryKey: ["live-stages", projectId],
+    queryFn: () => api.liveStages(projectId!),
+    refetchInterval: 50_000,
     enabled: !!projectId,
   });
 }

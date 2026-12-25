@@ -277,6 +277,85 @@ def test_delegation_skips_a_scope_at_its_ceiling(tmp_path: Path):
     assert seed == "B-1"
 
 
+def _shared(clusters, items, scopes, *, delegated=None, live_scopes=None, tmp_path):
+    details = {k: _detail(k) for k in items}
+    server = _Server(clusters, items, details)
+    seed, _c, _w = until._delegate_next(server, "GRPH-A1", "w", delegated or set(), None,
+                                        repo=tmp_path, base="", scopes=scopes, ours=set(),
+                                        live_scopes=live_scopes)
+    return server, seed
+
+
+@pytest.mark.parametrize("first", ["A-1", "B-1"])
+def test_a_mixed_cluster_binds_each_seat_to_its_own_items_prd(tmp_path: Path, first):
+    """GRPH-2971. One cluster holds an item of each PRD; the cluster is seated under the
+    better scope (A). Whichever member is delegated, its seat carries ITS PRD. Sabotage: bind
+    to the cluster's `seat_scope` (the code before) and B-1's seat says A — refused at claim
+    as out-of-scope."""
+    other = "B-1" if first == "A-1" else "A-1"
+    server, seed = _shared([{"items": ["A-1", "B-1"]}],
+                           {"A-1": {"prd_id": A}, "B-1": {"prd_id": B}},
+                           [Scope(A, priority=1), Scope(B, priority=2)],
+                           delegated={other}, tmp_path=tmp_path)
+    assert seed == first
+    assert server.delegated[-1]["scope"] == {"A-1": A, "B-1": B}[first]
+
+
+def test_a_member_in_none_of_the_drains_scopes_is_passed_over(tmp_path: Path):
+    """X-1 is on a PRD this drain does not serve: it is never delegated, and the next member
+    that is in scope is."""
+    server, seed = _shared([{"items": ["X-1", "A-1"]}],
+                           {"X-1": {"prd_id": "GRPH-P9"}, "A-1": {"prd_id": A}},
+                           SCOPES, tmp_path=tmp_path)
+    assert seed == "A-1" and server.delegated[-1]["scope"] == A
+    assert [kw["id"] for kw in server.delegated] == ["A-1"]
+
+
+def test_bound_scope_passes_over_an_item_out_of_every_scope():
+    from gbfleet import until_delegate
+    assert until_delegate._bound_scope("X-1", A, SCOPES, {"A-1": [A]}, None) == (
+        None, "in none of this drain's scopes")
+
+
+def test_an_item_whose_scope_is_full_is_not_delegated_under_another(tmp_path: Path):
+    """A is at max_seats, so the cluster is seated under B. A-1 (first by rank) is not put on
+    a B seat; B-1 is delegated under B."""
+    server, seed = _shared([{"items": ["A-1", "B-1"]}],
+                           {"A-1": {"prd_id": A}, "B-1": {"prd_id": B}},
+                           [Scope(A, priority=1, max_seats=1), Scope(B, priority=2)],
+                           live_scopes=Counter({A: 1}), tmp_path=tmp_path)
+    assert seed == "B-1"
+    assert [(kw["id"], kw.get("scope")) for kw in server.delegated] == [("B-1", B)]
+
+
+def test_a_member_off_the_clusters_scope_takes_its_own_when_it_has_room(tmp_path: Path):
+    """B has room but A does too: the cluster is seated under A, and B-1 (A-1 already
+    delegated) is bound under B, counted against B's ceiling, not A's."""
+    server, seed = _shared([{"items": ["A-1", "B-1"]}],
+                           {"A-1": {"prd_id": A}, "B-1": {"prd_id": B}},
+                           [Scope(A, priority=1), Scope(B, priority=2, max_seats=2)],
+                           delegated={"A-1"}, live_scopes=Counter({B: 1}), tmp_path=tmp_path)
+    assert seed == "B-1" and server.delegated[-1]["scope"] == B
+    # B full: B-1 waits, and is not seated under A, whose ceiling has room.
+    server, seed = _shared([{"items": ["A-1", "B-1"]}],
+                           {"A-1": {"prd_id": A}, "B-1": {"prd_id": B}},
+                           [Scope(A, priority=1), Scope(B, priority=2, max_seats=1)],
+                           delegated={"A-1"}, live_scopes=Counter({B: 1}), tmp_path=tmp_path)
+    assert seed is None and server.delegated == []
+
+
+def test_a_line_item_and_a_prd_item_in_one_cluster_get_their_own_kind(tmp_path: Path):
+    items = {"L-1": {"line_id": L}, "A-1": {"prd_id": A}}
+    scopes = [Scope(A, "prd", priority=1), Scope(L, "line")]
+    server, seed = _shared([{"items": ["L-1", "A-1"]}], items, scopes,
+                           delegated={"A-1"}, tmp_path=tmp_path)
+    assert seed == "L-1"
+    assert server.delegated[-1].get("bound_only") is True and "scope" not in server.delegated[-1]
+    server, seed = _shared([{"items": ["L-1", "A-1"]}], items, scopes,
+                           delegated={"L-1"}, tmp_path=tmp_path)
+    assert seed == "A-1" and server.delegated[-1]["scope"] == A
+
+
 def test_a_single_scope_wave_sends_what_it_sent_before(tmp_path: Path):
     """No `scopes`: the `--prd` divvy is still filtered by the server, as before."""
     server = _Server([{"items": ["A-1"]}], {"A-1": {"prd_id": A}}, {"A-1": _detail("A-1")})

@@ -1712,3 +1712,59 @@ describe("FleetView roster order (GRPH-2157)", () => {
     expect(rows[2]).toHaveTextContent("GB-OLD");
   });
 });
+
+/** GRPH-2844: builds beside a review, and reviews waiting on a conflicted rebase. */
+describe("Fleet view: review siblings", () => {
+  const SIBLINGS = {
+    building: [{ id: "i2", key: "GB-2", title: "Sibling", builder: "GB-A1",
+                 review_id: "i1", review_key: "GB-1", files: ["src/a.py", "src/b.py"] }],
+    rechecks: [
+      { id: "i3", key: "GB-3", title: "Resolved", commit: "c0ffee3", recheck_only: true,
+        hunks: ["src/a.py:4-9"] },
+      { id: "i4", key: "GB-4", title: "Never signed", commit: "c0ffee4", recheck_only: false,
+        hunks: ["src/b.py:1-2"] },
+    ],
+    undeclared: ["GB-5"],
+  };
+
+  it("lists items building on files held by an item in review", async () => {
+    fleet.data = { ...BASE, review_siblings: SIBLINGS };
+    const user = userEvent.setup();
+    renderView();
+    await openWork(user);
+    const list = within(screen.getByTestId("building-on-review"));
+    expect(list.getByText("GB-2")).toBeInTheDocument();
+    expect(list.getByText("shares files with GB-1")).toBeInTheDocument();
+    expect(list.getByText("src/a.py, src/b.py")).toBeInTheDocument();
+    expect(list.getByText(/Not known for GB-5/)).toBeInTheDocument();
+  });
+
+  it("lists items waiting for a recheck, and says when the review is a full one", async () => {
+    fleet.data = { ...BASE, review_siblings: SIBLINGS };
+    const user = userEvent.setup();
+    renderView();
+    await openWork(user);
+    const list = within(screen.getByTestId("waiting-for-recheck"));
+    expect(list.getByText("1 hunk to recheck")).toBeInTheDocument();
+    expect(list.getByText("src/a.py:4-9")).toBeInTheDocument();
+    expect(list.getByText(/full review/)).toBeInTheDocument();
+  });
+
+  it("does not read an older server's silence as nothing overlapping", async () => {
+    fleet.data = { ...BASE };
+    const user = userEvent.setup();
+    renderView();
+    await openWork(user);
+    expect(screen.getAllByText("This server does not report it.")).toHaveLength(2);
+    expect(screen.queryByText(/shares a declared file/)).not.toBeInTheDocument();
+  });
+
+  it("says so when it looked and found none", async () => {
+    fleet.data = { ...BASE, review_siblings: { building: [], rechecks: [], undeclared: [] } };
+    const user = userEvent.setup();
+    renderView();
+    await openWork(user);
+    expect(screen.getByText(/No item being built shares a declared file/)).toBeInTheDocument();
+    expect(screen.getByText(/No item in review is waiting/)).toBeInTheDocument();
+  });
+});

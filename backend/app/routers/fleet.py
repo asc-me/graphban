@@ -53,6 +53,9 @@ def fleet_overview(project_id: str | None = None, db: Session = Depends(get_db),
     return {
         **status,
         "review_queue": fleet_svc.review_queue(db, project_id),
+        # GRPH-2844: builds that share a file with a review, and reviews waiting on the hunks
+        # of a conflicted rebase. Always present; empty lists mean it looked and found none.
+        "review_siblings": fleet_svc.review_siblings(db, project_id),
         "clusters": fleet_svc.cluster_board(db, project_id),
         # Seats ride with the roster because they are read together: "three agents online,
         # one seat still unused" is one question, and two calls would let the page render a
@@ -1084,6 +1087,9 @@ class ObservationIn(BaseModel):
     outcome: str | None = None
     #: GRPH-2611. The pushed diff. Absent — not empty — means it could not be read.
     diff: ReservationDiff | None = None
+    #: `kind="pieces"` (GRPH-2840): attempts at a block's pieces, as `services/pieces.py`
+    #: documents them. Idempotent by attempt id.
+    pieces: list[dict] | None = None
 
 
 @router.post("/observations")
@@ -1104,6 +1110,7 @@ def post_observation(body: ObservationIn, db: Session = Depends(get_db),
             agent_id=body.agent_id, seats=body.seats,
             rule_id=body.rule_id, outcome=body.outcome,
             diff=body.diff.model_dump() if body.diff is not None else None,
+            pieces=body.pieces,
         )
     except fleet_svc.ObservationError as exc:
         raise HTTPException(exc.status, str(exc)) from exc

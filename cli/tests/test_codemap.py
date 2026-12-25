@@ -134,7 +134,10 @@ def test_python_symbols_are_sent_as_owns_edges(tmp_path):
                     base + "Project", base + "Project.repo_url", base + "Project.name"}, owns
     # Never a node: nothing new to embed.
     assert not any("::" in p for p in graph.nodes)
-    assert not any(kind == "owns" for src, _d, kind in graph.edges if src.endswith(".ts"))
+    # GRPH-2923: a TS file's exported consts are owned the same way.
+    assert {(src, dst) for src, dst, kind in graph.edges
+            if kind == "owns" and src.endswith(".ts")} == {
+        ("web/src/a.ts", "web/src/a.ts::a"), ("web/src/b.ts", "web/src/b.ts::b")}
 
 
 def test_rerun_keeps_existing_summary_byte_for_byte(tmp_path):
@@ -173,7 +176,7 @@ def test_dry_run_writes_nothing_and_prints_counts(tmp_path, monkeypatch, capsys)
     assert code == 0
     assert codemap.head(repo) in out
     assert "10 tracked" in out and "7 to describe" in out and "0 existing" in out
-    assert "7 new" in out and "0 gone" in out and "4 edges" in out
+    assert "7 new" in out and "0 gone" in out and "6 edges" in out
     assert [t for t, _ in graph.calls] == ["get_code_map"]
 
 
@@ -341,9 +344,9 @@ def test_alias_heavy_web_tree_gains_its_alias_edges(tmp_path):
             "import { api } from '@/lib/api'\nimport { q } from '@/lib/queries'\n"
             f"import {{ x }} from './C{(i + 1) % 20}'\nexport const x = 1\n")
     built = codemap.build(_commit(tmp_path, files))
-    alias = {(s, d) for s, d in _edges(built) if d.startswith("web/src/lib/")}
+    alias = {(s, d) for s, d in _edges(built) if d.startswith("web/src/lib/") and "::" not in d}
     assert len(alias) == 41  # 20 * 2 + queries -> api; all were dropped before GRPH-2172
-    assert len(built["edges"]) == 61
+    assert len([e for e in built["edges"] if e["type"] == "imports"]) == 61
     assert built["unresolved"] == {}
 
 

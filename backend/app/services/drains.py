@@ -1175,6 +1175,25 @@ def _refuse_outside_scopes(db: Session, drain: Drain, *, host: str, agent_id: st
         f"this host seats only {allowed}; {', '.join(outside)} is outside those scopes")
 
 
+def _known_commits(db: Session, item_id: str) -> list[str]:
+    """The commits gbfleet recorded on the item that owns a lapsed lease's branch (GRPH-2990).
+
+    A `gbfleet: committed` note is written by the supervisor that reaped the item's own
+    child, so a branch tip among these is the item's own known work — the lease lapsed while
+    its child kept building — not somebody else's push. The caller takes such a cluster over
+    from that tip instead of holding it for a person; a tip the ledger does not know holds."""
+    from app.services import items as items_svc
+
+    item = db.get(Item, item_id)
+    if item is None:
+        return []
+    seen: list[str] = []
+    for sha in items_svc.committed_commits(item.evidence):
+        if sha not in seen:
+            seen.append(sha)
+    return seen
+
+
 def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                   items: Iterable[str], host: str = "", takeover: bool = False,
                   release: bool = False, now: datetime | None = None,
@@ -1233,7 +1252,8 @@ def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str
         elif row.branch and not takeover:
             lapsed.append({"item": key, "host": row.host, "agent_id": row.agent_id,
                            "branch": row.branch, "head": row.head,
-                           "lapsed_at": _aware(row.expires_at).isoformat()})
+                           "lapsed_at": _aware(row.expires_at).isoformat(),
+                           "known_commits": _known_commits(db, item_id)})
     refused = {"drain": drain.name, "drain_id": drain.id, "granted": False,
                "held_by": held_by, "lapsed": lapsed, "items": [k for _, k in wanted],
                "expires_at": None}

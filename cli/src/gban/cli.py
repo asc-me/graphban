@@ -219,7 +219,7 @@ def _parser() -> argparse.ArgumentParser:
                      "key goes in an owner-only file the unit references."))
     svc_do = svc.add_subparsers(dest="svc_act", required=True)
     for name, text in (("install", "write and load the unit"),
-                       ("status", "last run, outcome, sha mapped, how far behind origin"),
+                       ("status", "last run, outcome, sha mapped, how far behind origin, symbols by language"),
                        ("uninstall", "remove the unit and the key file"),
                        ("run", "one scheduled run (what the unit executes)")):
         sp = svc_do.add_parser(name, help=text)
@@ -1929,6 +1929,7 @@ def cmd_code(args) -> int:
               f"{planned['existing']} existing nodes, {planned['new']} new, "
               f"{planned['kept']} kept, "
               f"{len(planned['gone'])} gone, {len(planned['edges'])} edges")
+        print(f"{PROG}: {codemap.symbol_line(planned['symbols'])}")
         if args.dry_run:
             print(f"{PROG}: dry run, nothing written")
             return 0
@@ -2019,6 +2020,7 @@ def _code_map_since(args, start: Path, url: str, key: str, project: str) -> int:
             print(f"{PROG}: {result['reason']}; fell back to a full scan of {ref} {target}")
             print(f"{PROG}: target {target}: {built['tracked']} tracked, {len(planned['nodes'])} to describe, "
                   f"{len(planned['gone'])} gone, {len(planned['edges'])} edges")
+            print(f"{PROG}: {codemap.symbol_line(planned['symbols'])}")
         else:
             c = planned["counts"]
             moved = (f"{planned['restamped']} re-stamped" if not planned.get("advance_from")

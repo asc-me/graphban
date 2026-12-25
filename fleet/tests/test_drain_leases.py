@@ -171,6 +171,39 @@ def test_moved_reads_the_remote_against_the_last_reported_head():
     assert leases.moved("gb/x", None) is True  # present, nothing to compare: a person looks
 
 
+# ---- GRPH-2990: a move only to the item's own recorded commits is not a hold -------------------
+
+def _lapsed_with(known):
+    return {"granted": False, "held_by": [], "lapsed": [
+        {"item": "GRPH-1", "host": "box-a", "branch": "gb/wave-9", "head": "a" * 40,
+         "lapsed_at": "2026-12-24T00:53:59+00:00", "known_commits": known}]}
+
+
+def test_a_lapsed_lease_whose_tip_is_a_recorded_commit_of_the_item_is_taken_over():
+    """Acceptance: the lease lapsed while the same drain's child kept building; the branch tip
+    is a commit gbfleet recorded on the item that owns the branch. Nothing is held; the
+    cluster is taken over.
+
+    Sabotage: drop the `known_tip` consult in `acquire` and this asks for a hold."""
+    server = _Server([_lapsed_with(["c" * 40, "b" * 9]), {"granted": True}])
+    leases = _leases(server, tip=lambda branch: (True, "b" * 40))
+    assert leases.acquire("GRPH-1", ["GRPH-1"]) is True
+    assert server.asks[1]["takeover"] is True
+    assert not any(a.get("hold") for a in server.asks), "held the item over its own commits"
+    assert leases.held == {"GRPH-1": ["GRPH-1"]}
+
+
+def test_a_lapsed_lease_whose_tip_is_not_recorded_on_the_item_is_still_held():
+    """Acceptance: a tip the ledger does not know still holds for a person — with other
+    recorded commits, with none, and with the field absent (an older server)."""
+    for reply in (_lapsed_with(["c" * 40]), _lapsed_with([]), LAPSED):
+        server = _Server([reply, {"held": True, "blocked": ["GRPH-1"]}])
+        leases = _leases(server, tip=lambda branch: (True, "b" * 40))
+        assert leases.acquire("GRPH-1", ["GRPH-1"]) is False
+        assert server.asks[1]["hold"] is True and "takeover" not in server.asks[1]
+        assert leases.held == {}
+
+
 # ---- GRPH-2677: a move whose work already landed is not a hold ----------------------------------
 
 def test_a_moved_branch_whose_pr_merged_with_an_identical_tree_is_taken_over():

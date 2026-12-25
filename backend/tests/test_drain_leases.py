@@ -175,6 +175,30 @@ def test_a_lapsed_lease_with_a_branch_is_taken_only_after_the_branch_check(
     assert back["lost"] == [i0] and back["renewed"] == []
 
 
+def test_a_lapsed_lease_names_the_commits_gbfleet_recorded_on_its_item(
+        db, proj, planner, host_b, drain):
+    """GRPH-2990: a lapsed row carries the commits gbfleet recorded on the item that owns the
+    branch, so the host can tell the item's own child's push from a stranger's. An item with
+    no such note carries none, and a note that is not gbfleet's is not a recorded commit.
+
+    Sabotage: return [] from `_known_commits` and the recorded tip is not offered."""
+    i0, i1, _ = drain["items"]
+    item = db.get(Item, keys_svc.resolve_item(db, i0))
+    item.evidence = [
+        {"kind": "note", "detail": f"gbfleet: committed {'b' * 40} on `gb/wave-1`"},
+        {"kind": "note", "detail": f"gbfleet: committed {'c' * 9} on `gb/wave-1`"},
+        {"kind": "note", "detail": f"pushed {'d' * 40} by hand"}]
+    db.commit()
+    assert _ask(db, proj, planner, [i0, i1], now=T0, host="box-a")["granted"]
+    _keep(db, proj, planner, "box-a", [{"item": i0, "branch": "gb/wave-1", "head": "a" * 40},
+                                       {"item": i1, "branch": "gb/wave-1", "head": "a" * 40}],
+          now=T0)
+    asked = _ask(db, proj, host_b, [i0, i1], now=T0 + timedelta(seconds=151), host="box-b")
+    assert asked["granted"] is False
+    known = {x["item"]: x["known_commits"] for x in asked["lapsed"]}
+    assert known == {i0: ["b" * 40, "c" * 9], i1: []}
+
+
 def test_a_moved_branch_holds_the_cluster_for_a_person(db, proj, planner, host_b, drain):
     i0, i1, _ = drain["items"]
     assert _ask(db, proj, planner, [i0, i1], now=T0, host="box-a")["granted"]
