@@ -53,6 +53,9 @@ def fleet_overview(project_id: str | None = None, db: Session = Depends(get_db),
     return {
         **status,
         "review_queue": fleet_svc.review_queue(db, project_id),
+        # GRPH-2844: builds that share a file with a review, and reviews waiting on the hunks
+        # of a conflicted rebase. Always present; empty lists mean it looked and found none.
+        "review_siblings": fleet_svc.review_siblings(db, project_id),
         "clusters": fleet_svc.cluster_board(db, project_id),
         # Seats ride with the roster because they are read together: "three agents online,
         # one seat still unused" is one question, and two calls would let the page render a

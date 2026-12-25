@@ -1562,6 +1562,17 @@ export function useInstallations() {
   });
 }
 
+/** The installations granted onto one project (GRPH-P136). Readable by project members. */
+export function useProjectInstallations(projectId: string) {
+  return useQuery({
+    queryKey: ["installations", "project", projectId],
+    queryFn: () => api.projectInstallations(projectId),
+    enabled: !!projectId,
+    staleTime: 0,
+    retry: false,
+  });
+}
+
 /** Pull the org's catalog once. A failed pull still answers the page, as `unknown`. */
 export function usePullInstallations() {
   const qc = useQueryClient();
@@ -2511,6 +2522,17 @@ export function useLive(projectId?: string, user?: string | null) {
       return res;
     },
     refetchInterval: intervalMs,
+    enabled: !!projectId,
+  });
+}
+
+/** The Stage Strip for one project (GRPH-P144): agents working at each stage now. Polled at
+ *  heartbeat cadence like the board it is read from. */
+export function useLiveStages(projectId?: string) {
+  return useQuery({
+    queryKey: ["live-stages", projectId],
+    queryFn: () => api.liveStages(projectId!),
+    refetchInterval: 50_000,
     enabled: !!projectId,
   });
 }

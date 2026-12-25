@@ -52,6 +52,7 @@ from gbagent.config import SetupFailed, prepare
 from .headroom import Headroom
 from .hostos import restrict_to_owner
 from .lock import Acquired, hold
+from . import item_cache
 from . import observe
 from . import seat as seat_mod
 from . import propose as propose_mod
@@ -343,6 +344,9 @@ class Wave:
     #: branch -> the commit its `touched` was last measured from (GRPH-2888), so a hold can
     #: say it. Absent means the measurement did not record one.
     measured_from: dict[str, str] = field(default_factory=dict)
+    #: branch -> the worktree record `touched` was last measured on, so the gate can read the
+    #: symbols a `file::symbol` declaration is judged by (GRPH-2958).
+    measured_tree: dict[str, Worktree] = field(default_factory=dict)
     #: id -> declared touchpoints, as they stood when work was handed out. NOT the operand
     #: `_note_touchpoints` compares against: that is the item as it stands at reap (GRPH-1025).
     #: This is the fallback for when the item cannot be read then.
@@ -3315,6 +3319,8 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
             continue
         piece_report.final(wave, child, client)
         child.reaped = True
+        # GRPH-2795. Its last calls moved its items after any list this pass read.
+        item_cache.distrust(client)
         try:
             # Resolving the repo is inside the guard with the reap itself: a Child rebuilt
             # around a pid (adopt) or assembled by hand may name a worktree that is gone, and
@@ -3581,7 +3587,27 @@ def _measure(wave: Wave, tree: Worktree) -> list[str]:
     wave.measured_from.pop(tree.branch, None)
     measured = tp_mod.measure(tree)
     wave.measured_from[tree.branch] = tp_mod.own_base(tree)
+    wave.measured_tree[tree.branch] = tree
     return measured
+
+
+def _gate_symbols(wave: Wave, branch: str, declared: list[str]) -> list[str] | None:
+    """`diff_symbols` for `branch` when a declaration names a symbol, else None (GRPH-2958).
+
+    A failed read is None and noted: the file-level comparison then stands, as before."""
+    if not any("::" in (d or "") for d in declared):
+        return None
+    tree = wave.measured_tree.get(branch)
+    if tree is None:
+        return None
+    try:
+        symbols = tp_mod.diff_symbols(tree)
+    except Exception as exc:  # noqa: BLE001 — an unread diff falls back to the file
+        _note_once(wave, f"{branch}: changed symbols not read for the gate ({exc})")
+        return None
+    if symbols is None:
+        _note_once(wave, f"{branch}: changed symbols not read for the gate")
+    return symbols
 
 
 def _from_base(wave: Wave, branch: str) -> str:
@@ -3738,7 +3764,7 @@ def _undeclared_on(wave: Wave, client: Graphban | None, child, branch: str,
     child's own branch against every item that can be on it; `_gate_batch_mates` asks it
     for a later batch item's own branch against that item alone (GRPH-2562).
     """
-    missing = tp_mod.undeclared(measured, declared)
+    missing = tp_mod.undeclared(measured, declared, _gate_symbols(wave, branch, declared))
     configured, observing, _unread = _generated_rule(client)
     # GRPH-1778: an observing loosening applies the pre-rule list, and says what the
     # configured one would have let through. `_unread` is for check-touchpoints, which
@@ -7806,6 +7832,7 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             continue
         piece_report.final(wave, child, client)
         child.reaped = True
+        item_cache.distrust(client)  # GRPH-2795: as in `_reap_exited`
         tree = Worktree(
             path=child.worktree, branch=child.branch, repo=_repo_of(child), base=child.base
         )

@@ -293,7 +293,10 @@ CEILING = 20643
 # `get_contract`, both on the opt-in `misc` tier (TIER_TOKENS["misc"] 2331 -> 2789).
 # CORE_TOKENS does not move. One-line descriptions. The owning side writes a version;
 # the linking side files the change. Headroom 15.
-MEASURED_TOKENS = 20628  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 20628 -> 20636 (GRPH-2914): `update_prd` gains `withdraw`, a bare boolean, for the PRD a
+# project filed on another through a link. CEILING does not move. Headroom 7.
+# 20636 -> 20635 (GRPH-2964): `related_work` says which rows are full items. Headroom 8.
+MEASURED_TOKENS = 20635  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming
@@ -396,7 +399,7 @@ def test_search_items_is_lean_by_default(client, auth):
     page = _call(client, key, "search_items", {"query": "footprint fixture"})
     assert page["results"], "fixture item should be found"
     row = page["results"][0]
-    assert set(row) == {"id", "title", "status"}
+    assert set(row) == {"id", "title", "status", "version"}
     # the fat fields are absent by default
     for fat in ("touchpoints", "assignee", "claimed_by", "prd_id", "fidelity", "effort"):
         assert fat not in row

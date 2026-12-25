@@ -4,16 +4,16 @@
 piece an attempt built, and `attempt_telemetry.grain` says whether the row measures a piece, a
 whole block, or neither. NULL on both is a plain item, which is what every existing row is.
 
-Revision ID: 0307
-Revises: 0306
+Revision ID: 0309
+Revises: 0308
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0307"
-down_revision: Union[str, None] = "0306"
+revision: str = "0309"
+down_revision: Union[str, None] = "0308"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

@@ -989,3 +989,121 @@ def stage_totals_line(last: dict | None) -> str:
     if last.get("merged") is False:
         tail += "; done, not merged by this drain"
     return f"{last.get('item')}: {', '.join(parts)} ({tail})"
+
+
+# ---- GRPH-2844: per merge, what became of the siblings that share its files ----------------
+#
+# P143 "Telemetry". `until_review.rebase_siblings` answers one sibling at a time, and a
+# conflict is resolved later, by a child, often in another run of the drain. This is the
+# arithmetic that adds those up per merged item. It reads and writes nothing.
+#
+# A record is `{"merges": {merged item: {"commit", "read", "siblings": {item: {"outcome",
+# "old"}}, "resolved": {item: head}, "logged": the counts last logged}}}`.
+
+#: Outcomes of a sibling whose replay ran (`until_review.REBASE_*`). `handed_off` is a
+#: conflict an earlier run already gave to a child: the same conflict, seen again.
+_REPLAYED = {"clean": "clean", "conflict": "conflicted", "handed_off": "conflicted"}
+#: Merges kept in the record once nothing about them is still open.
+REBASE_MERGES_KEPT = 200
+
+
+def note_rebases(record: dict | None, merged: str, commit: str, results: list,
+                 *, read: bool) -> dict:
+    """The record with one pass over the siblings of `merged` added.
+
+    `results` are that pass's `SiblingRebase` rows. `read` is whether every sibling was
+    looked at: without it a count of 0 is "not looked", which `rebase_counts` says. A
+    sibling that replayed keeps that answer over a later `live` or `moved`.
+    """
+    new = {"merges": dict((record or {}).get("merges") or {})}
+    entry = dict(new["merges"].get(merged) or {})
+    siblings = dict(entry.get("siblings") or {})
+    for got in results or []:
+        had = (siblings.get(got.item) or {}).get("outcome")
+        if had in _REPLAYED and got.outcome not in _REPLAYED:
+            continue
+        siblings[got.item] = {"outcome": got.outcome, "old": got.old}
+    entry.update(commit=commit or entry.get("commit") or "", siblings=siblings,
+                 read=bool(read or entry.get("read")),
+                 resolved=dict(entry.get("resolved") or {}))
+    new["merges"][merged] = entry
+    return new
+
+
+def open_conflicts(record: dict | None) -> list[tuple[str, str, dict]]:
+    """`(merged, sibling, entry)` for each conflicted sibling no child has resolved yet."""
+    return [(merged, item, entry)
+            for merged, entry in ((record or {}).get("merges") or {}).items()
+            for item, sib in (entry.get("siblings") or {}).items()
+            if _REPLAYED.get(sib.get("outcome")) == "conflicted"
+            and item not in (entry.get("resolved") or {})]
+
+
+def note_resolved(record: dict | None, merged: str, item: str, head: str) -> dict:
+    """The record with the conflict of `item` against `merged` resolved at `head`."""
+    new = {"merges": dict((record or {}).get("merges") or {})}
+    entry = dict(new["merges"].get(merged) or {})
+    entry["resolved"] = {**(entry.get("resolved") or {}), item: head}
+    new["merges"][merged] = entry
+    return new
+
+
+def rebase_counts(entry: dict) -> dict:
+    """The counts of one merge: `rebased` (siblings replayed onto the trunk) is `clean` plus
+    `conflicted`; `resolved` is how many of the conflicted ones a child has resolved so far;
+    `not_rebased` is siblings left on purpose or that failed.
+
+    `complete` is False when some sibling was not looked at. The four counts are then None if
+    nothing at all was seen: 0 would say that no sibling needed anything.
+    """
+    siblings = entry.get("siblings") or {}
+    kinds = [_REPLAYED.get(sib.get("outcome")) for sib in siblings.values()]
+    clean, conflicted = kinds.count("clean"), kinds.count("conflicted")
+    complete = bool(entry.get("read"))
+    known = complete or bool(siblings)
+    return {"rebased": clean + conflicted if known else None,
+            "clean": clean if known else None,
+            "conflicted": conflicted if known else None,
+            "resolved": len(entry.get("resolved") or {}) if known else None,
+            "not_rebased": {i: str(sib.get("outcome") or "") for i, sib in sorted(siblings.items())
+                            if sib.get("outcome") not in _REPLAYED},
+            "complete": complete}
+
+
+def rebase_counts_line(merged: str, counts: dict) -> str:
+    """The drain log's sentence for one merge."""
+    if counts["rebased"] is None:
+        return (f"{merged} merged: its siblings could not be read, so how many were rebased "
+                "is not known")
+    line = (f"{merged} merged: {counts['rebased']} sibling(s) rebased, {counts['clean']} clean, "
+            f"{counts['conflicted']} conflicted, {counts['resolved']} resolved by a child")
+    left = counts["not_rebased"]
+    if left:
+        line += "; not rebased: " + ", ".join(f"{i} ({why})" for i, why in left.items())
+    if not counts["complete"]:
+        line += "; not every sibling could be read, so these are the ones that were"
+    return line
+
+
+def unlogged_rebases(record: dict | None) -> tuple[dict, list[tuple[str, dict]]]:
+    """`(record, [(merged, counts)])`: the merges whose counts changed since they were last
+    logged, marked as logged in the record returned."""
+    new = {"merges": dict((record or {}).get("merges") or {})}
+    out: list[tuple[str, dict]] = []
+    for merged, entry in new["merges"].items():
+        counts = rebase_counts(entry)
+        if entry.get("logged") != counts:
+            new["merges"][merged] = {**entry, "logged": counts}
+            out.append((merged, counts))
+    return new, out
+
+
+def trim_rebases(record: dict | None) -> dict:
+    """The record without its oldest settled merges. One with an open conflict is kept: the
+    child that resolves it may come back days later."""
+    merges = dict((record or {}).get("merges") or {})
+    waiting = {merged for merged, _item, _entry in open_conflicts(record)}
+    settled = [m for m in merges if m not in waiting]
+    for merged in settled[:max(0, len(settled) - REBASE_MERGES_KEPT)]:
+        del merges[merged]
+    return {"merges": merges}

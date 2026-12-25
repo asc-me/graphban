@@ -1,5 +1,5 @@
 import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice } from "@/lib/types";
-import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
+import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
  * localStorage so a reload can silently re-auth. On a 401 the client attempts one
@@ -596,6 +596,8 @@ export const api = {
     if (user) q.set("user", user);
     return request<LiveBoard>(`/live?${q.toString()}`);
   },
+  liveStages: (projectId: string) =>
+    request<LiveStages>(`/live/stages?${new URLSearchParams({ project_id: projectId }).toString()}`),
   mintFleetKey: (body: { project_id: string; role: string; wave: string; label?: string }) =>
     request<{ id: string; plaintext: string; role: string; wave: string; prefix: string }>(
       "/fleet/keys", { method: "POST", body: JSON.stringify(body) }),
@@ -1802,10 +1804,11 @@ export const api = {
     request<ReindexStatus>(`/platform/reindex${projectQuery(projectId)}`),
   saveProviders: (projectId: string, body: { active_chat_provider?: string; providers?: Record<string, ProviderConfigUpdate> }) =>
     request<PlatformConfig>(`/platform${projectQuery(projectId)}`, { method: "PATCH", body: JSON.stringify(body) }),
-  githubConnect: (projectId: string, account: string, repo: string) =>
-    request<PlatformConfig>(`/platform/github/connect${projectQuery(projectId)}`, { method: "POST", body: JSON.stringify({ account, repo }) }),
-  githubDisconnect: (projectId: string) =>
-    request<PlatformConfig>(`/platform/github/disconnect${projectQuery(projectId)}`, { method: "POST" }),
+  /** The installations granted onto one project (GRPH-P136). GitHub is connected for a
+   *  project only when a GitHub installation is listed here — never from the old
+   *  `github_connected` / `github_account` strings, which no longer have a form. */
+  projectInstallations: (projectId: string) =>
+    request<{ project_id: string; installations: InstallationView[] }>(`/platform/installations${projectQuery(projectId)}`),
   gdriveConnect: (projectId: string, account: string, folder: string) =>
     request<PlatformConfig>(`/platform/gdrive/connect${projectQuery(projectId)}`, { method: "POST", body: JSON.stringify({ account, folder }) }),
   gdriveDisconnect: (projectId: string) =>

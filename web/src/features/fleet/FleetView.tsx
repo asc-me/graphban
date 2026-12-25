@@ -19,7 +19,7 @@ import { FLEET_ADAPTERS, INSTALL_CLI, INSTALL_SUPERVISOR } from "./install";
 import { WAVE_ROLES } from "./wave";
 import { ReservationWaits } from "./reservationWaits";
 import { WatchersPanel } from "./WatchersPanel";
-import type { FleetAgent, FleetDrain, FleetDrainHost } from "@/lib/types";
+import type { FleetAgent, FleetDrain, FleetDrainHost, FleetReviewSiblings } from "@/lib/types";
 import { formatCount } from "@/lib/format";
 
 /**
@@ -1379,6 +1379,8 @@ export function FleetView() {
           )}
         </Section>
 
+        <ReviewSiblings siblings={data?.review_siblings} />
+
         <Section title="Clusters" desc="Non-colliding work, and why anything held back is waiting.">
           {(data?.clusters ?? []).length === 0 ? (
             <Empty>No ready work to partition.</Empty>
@@ -1537,6 +1539,70 @@ function DrainRecords({ drains, loading, failed }: {
         </ul>
       )}
     </Section>
+  );
+}
+
+/** What builds beside a review, and which reviews wait on a conflicted rebase (GRPH-2844). */
+function ReviewSiblings({ siblings }: { siblings?: FleetReviewSiblings }) {
+  // An older server sends nothing: that is "not reported", never "nothing overlaps".
+  const unreported = <Empty>This server does not report it.</Empty>;
+  const row = "rounded-[11px] border border-line-2 bg-surface-2 px-3 py-2.5";
+  return (
+    <>
+      <Section title="Building on files in review"
+               desc="Each is rebased when the item in review merges.">
+        {!siblings ? unreported : (
+          <div className="space-y-2" data-testid="building-on-review">
+            {siblings.building.length === 0 && (
+              <Empty>No item being built shares a declared file with an item in review.</Empty>
+            )}
+            {siblings.building.map((b) => (
+              <div key={`${b.id}-${b.review_id}`} className={row}>
+                <div className="flex items-center gap-3">
+                  <span className="font-mono text-small text-faint">{b.key}</span>
+                  <span className="min-w-0 flex-1 truncate text-[13px] text-fg-2">{b.title}</span>
+                  <span className="text-small text-[color:var(--color-st-review)]">
+                    shares files with {b.review_key}
+                  </span>
+                </div>
+                <div className="mt-0.5 font-mono text-[10.5px] text-faint">{b.files.join(", ")}</div>
+              </div>
+            ))}
+            {siblings.undeclared.length > 0 && (
+              <p className="text-small text-muted">
+                Not known for {siblings.undeclared.join(", ")}: no files declared.
+              </p>
+            )}
+          </div>
+        )}
+      </Section>
+
+      <Section title="Waiting for a recheck"
+               desc="A rebase conflicted and was resolved; these hunks changed.">
+        {!siblings ? unreported : siblings.rechecks.length === 0 ? (
+          <Empty>No item in review is waiting on a conflicted rebase.</Empty>
+        ) : (
+          <div className="space-y-2" data-testid="waiting-for-recheck">
+            {siblings.rechecks.map((r) => (
+              <div key={r.id} className={row}>
+                <div className="flex items-center gap-3">
+                  <span className="font-mono text-small text-faint">{r.key}</span>
+                  <span className="min-w-0 flex-1 truncate text-[13px] text-fg-2">{r.title}</span>
+                  <span className="text-small text-[color:var(--color-st-review)]">
+                    {r.recheck_only
+                      ? `${r.hunks.length} hunk${r.hunks.length === 1 ? "" : "s"} to recheck`
+                      : "full review: not signed off before the rebase"}
+                  </span>
+                </div>
+                <div className="mt-0.5 font-mono text-[10.5px] text-faint">
+                  {r.hunks.join(", ") || "no hunk differs from a clean replay"}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </Section>
+    </>
   );
 }
 

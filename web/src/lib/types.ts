@@ -3041,6 +3041,18 @@ export interface FleetDrain {
   github_rate_limits?: FleetGithubRateLimits | null;
 }
 
+export interface FleetReviewSiblings {
+  /** One row per pair: `key` is being built on `files`, which `review_key`, in review, also names. */
+  building: { id: string; key: string; title: string; builder: string | null;
+              review_id: string; review_key: string; files: string[] }[];
+  /** Items in review whose conflicted rebase no sign-off has answered. `recheck_only` false:
+   *  the head before the rebase was never signed off, so the whole item is reviewed. */
+  rechecks: { id: string; key: string; title: string; commit: string;
+              recheck_only: boolean; hunks: string[] }[];
+  /** Items building or in review that name no file, so their overlap is not known. */
+  undeclared: string[];
+}
+
 export interface FleetOverview {
   agents: FleetAgent[];
   /** Offline agents holding nothing, folded into an exact count (GRPH-1229). */
@@ -3083,6 +3095,9 @@ export interface FleetOverview {
      *  on a person (or on an agent who declares the tool), not on the next child. */
     needs_human?: boolean;
   }[];
+  /** Builds beside a review, and reviews waiting on a conflicted rebase (GRPH-2844). Absent
+   *  from a server that predates it — not "none". */
+  review_siblings?: FleetReviewSiblings;
   clusters: {
     items: string[]; areas: string[]; predicted: boolean;
     held_by: string | null; blocked_on: string | null;
@@ -3473,6 +3488,25 @@ export interface LiveBoard {
   retention_days: number;
   users: LiveUser[];
   user_counts: { user_id: string | null; label: string; online: number; total: number }[];
+  /** GRPH-P144: every stage in order with the agents working at it now. Release is always 0.
+   *  Absent on a server that predates it. */
+  stages?: LiveStageCount[];
+}
+
+/** The seven stages, in order, as `backend/app/services/live_stage.py:STAGES` names them.
+ *  The server derives a ticket's stage; the frontend only reads it. */
+export const LIVE_STAGES = ["spec", "plan", "build", "review", "merge", "release", "learn"] as const;
+export type LiveStage = (typeof LIVE_STAGES)[number];
+
+export interface LiveStageCount {
+  stage: LiveStage;
+  agents: number;
+}
+
+/** GET /live/stages — the Dashboard's Stage Strip for one project. */
+export interface LiveStages {
+  project_id: string;
+  stages: LiveStageCount[];
 }
 
 export interface LiveUser {
@@ -3532,6 +3566,10 @@ export interface LiveAgent {
   key: string;
   label: string;
   role: string | null;
+  /** From `Agent.capabilities`; the word `"undeclared"` when the agent declared none.
+   *  Absent on a server that predates GRPH-P144. */
+  vendor?: string;
+  model?: string;
   state: string;
   /** Quarantine verdict, shown apart from presence: a quarantined agent is always `offline`. */
   quarantined?: boolean;
@@ -3557,6 +3595,12 @@ export interface LiveAgent {
     phase: string;
     phase_basis: string;
     pr: { state: "recorded" | "unrecorded"; url?: string };
+    /** GRPH-P144, server-derived. `null` is a done ticket past Merge with nothing later
+     *  recorded — never Release. Absent on a server that predates it. */
+    stage?: LiveStage | null;
+    blocked?: boolean;
+    bounces?: number;
+    escalated?: boolean;
   }[];
 }
 

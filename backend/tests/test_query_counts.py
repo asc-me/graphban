@@ -530,6 +530,8 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
         # GRPH-2675: ids the offline sweep released on this call. The settle call above
         # already released the silent holders, so this read is empty.
         assert got[part].pop("requeued") == []
+    # GRPH-2844: added after this snapshot, and covered in test_review_siblings.py.
+    assert set(got["route"].pop("review_siblings")) == {"building", "rechecks", "undeclared"}
     # GRPH-2280 added `availability` to each tier map cell after this snapshot; it is read from
     # the harness inventory, not the batched paths, and is covered in test_harness_models.py.
     for cell in got["route"]["matrix"]["cells"]:
@@ -584,7 +586,9 @@ def _seed_big(client, auth, db):
     proj = client.post("/api/projects", json={"name": "Big"}, headers=auth).json()["id"]
     now = dsvc._now()
     old = now - timedelta(days=30)
-    db.execute(insert(Agent), [
+    # A Core executemany on the table, not the ORM bulk insert: the same rows and column
+    # defaults, without the mapper's per-row pass over 50,000 dicts (GRPH-2968).
+    db.connection().execute(Agent.__table__.insert(), [
         dict(id=f"{proj}-A{i}", project_id=proj, number=i, label=f"a{i} @ host{i % 7}",
              capabilities={"vendor": "v", "model": "m"}, registered_at=old,
              last_seen_at=now if i <= BIG_ONLINE else old)

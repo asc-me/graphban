@@ -701,7 +701,7 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
           test_engines: list[str] | None = None,
           checklist_matched: list[str] | None = None, found_bug: str | None = None,
           answered: list[dict] | None = None, guidance: list[dict] | None = None,
-          contract: dict | None = None) -> str:
+          contract: dict | None = None, recheck: dict | None = None) -> str:
     """Prose for a spawn prompt, derived from the fields and nothing else (D16). Deliberately
     excludes the lane and tier suggestions so a pasted brief cannot become the default."""
     lines = [f"Item {item.key}: {item.title}"]
@@ -731,11 +731,7 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
     # planner note was ignored.
     bounced_on = (item.branch or "").strip()
     if (item.bounce_reason or "").strip() and bounced_on:
-        lines.append(
-            f"Standing: `{bounced_on}` is this item's own prior work after a bounce. "
-            "Resume from that head (merged with the base). Do not refuse to merge it "
-            "and do not rebuild from the base."
-        )
+        lines.append(_standing(item, bounced_on))
     for a in answered or []:
         if a.get("unanswered"):
             lines.append(f"Open question: {a['wait']} ({a['question']}) was closed with no "
@@ -764,10 +760,41 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
             lines.append("Contract:\n" + body)
         else:
             lines.append("Contract: " + (contract.get("reason") or "the link carries no contract"))
+    if recheck is not None:
+        # GRPH-2843. An item in review after a conflicted rebase: which hunks the
+        # resolution changed, on which head, and the receipt's text with the diff.
+        lines.append(recheck["text"])
+        if recheck.get("detail"):
+            lines.append(recheck["detail"])
     lines.append(FIX_EXITS_LINE)
     if len(attempts) > 1:
         lines.append(f"Attempts so far: {len(attempts)}")
     return "\n".join(lines)
+
+
+def _standing(item: Item, branch: str) -> str:
+    """Where a bounced item's own prior work is (GRPH-1031, GRPH-2959).
+
+    The item's `branch` is the last one a child registered. A rework cut from the base
+    registers an empty one, and calling that the prior work sent the child to build on
+    nothing. When the supervisor's own notes say the branch is empty, the branch and the
+    commit an earlier attempt left are named instead.
+    """
+    from app.services import items as items_svc
+
+    earlier = [(b, sha) for _i, b, sha in items_svc.branch_heads(item.evidence) if b != branch]
+    if not earlier or not items_svc.cut_without_work(item.evidence, branch):
+        return (f"Standing: `{branch}` is this item's own prior work after a bounce. "
+                "Resume from that head (merged with the base). Do not refuse to merge it "
+                "and do not rebuild from the base.")
+    if "start over" in (item.bounce_reason or "").lower():
+        return (f"Standing: `{branch}` was cut fresh from the base because the bounce says "
+                "to start over. It carries none of the earlier attempt.")
+    name, sha = earlier[-1]
+    return (f"Standing: `{branch}` was cut from the base and holds none of this item's work. "
+            f"The item's own prior work after a bounce is `{name}` at {sha}. Merge that "
+            "commit into your branch first. Do not refuse to merge it and do not rebuild "
+            "from the base.")
 
 
 _SOURCE_QUOTE_MAX = 120
@@ -882,12 +909,16 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     if item.filed_from_project_id:
         from app.services import project_links as project_links_svc
         contract = project_links_svc.contract_for_filed_item(db, item)
+    # GRPH-2843. Only an item in review has one: the brief a reviewer reads carries the
+    # hunks a conflicted rebase changed. None is "no open recheck", looked for and absent.
+    recheck = _fleet().recheck_brief(item)
     lane = lane_for(touchpoints, path_classes)
     out = {
         "item": item.key,
         "title": item.title,
         "summary": summary,
         "answered_decisions": answered,
+        "recheck": recheck,
         # P91 D8: adopted advisory text for this item's stage. Not enforced.
         "guidance": guidance,
         "touchpoints": touchpoints,
@@ -915,7 +946,8 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
                       checklist=checklist, lessons=lessons, previous=previous,
                       attempts=attempts, test_scope=test_scope_text,
                       test_engines=test_engines, checklist_matched=checklist_matched, found_bug=found_bug,
-                      answered=answered, guidance=guidance, contract=contract),
+                      answered=answered, guidance=guidance, contract=contract,
+                      recheck=recheck),
         "test_scope": test_scope,
         "found_bug": found_bug,
         # PRD-41 D5 / D15: the set the resolver will score, inside the measured_for_lane cap.

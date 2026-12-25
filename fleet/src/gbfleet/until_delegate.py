@@ -65,6 +65,8 @@ def _item_brief(client, item_id: str | None) -> dict | None:
     """
     if not item_id or client is None:
         return None
+    # A read WITH the brief is never answered from the cross-tick cache (GRPH-2795,
+    # `ItemCache.holds`): the item's `version` does not cover the mix this read is for.
     try:
         details = client.call("get_item_details", id=item_id, include_brief=True)
     except Exception:  # noqa: BLE001
@@ -715,7 +717,12 @@ def _spawn_one(
         # a seat minted into a full machine is a consumed enrolment nothing registers on.
         # Passing one here would gate the same spawn twice and count the refusal as a
         # reviewer failure.
-        rows = _declared_into(wave, item_status(planner))
+        rows = item_status(planner)
+        if rework is not None and rework.item == seat.item:
+            # GRPH-2959. A failed board read, or a branch an unproductive child registered,
+            # used to cut a sent-back item from the base with its work sitting in the clone.
+            rows = warm_mod.seat_rows(repo, base, rows, rework)
+        rows = _declared_into(wave, rows)
         # GRPH-2563. The item's own branch, left in `occupied` by a child that has exited,
         # is the branch its PR is on: free it so `_start` resumes it.
         release_own_branch(occupied, children, seat.item, rows)
@@ -2061,6 +2068,32 @@ def _reach_of(details: dict) -> str:
     return str((reach.get("value") if isinstance(reach, dict) else reach) or "")
 
 
+def _bound_scope(candidate: str, under: str, scopes: "list[sched.Scope]",
+                 owner_map: dict[str, list[str]],
+                 live_scopes: dict | None) -> tuple[str | None, str]:
+    """The drain scope `candidate`'s seat is bound under, or None and why (GRPH-2971).
+
+    `under` is the scope `sched.plan` seated the cluster under, which is the best scope of
+    ANY member. A cluster joins items of several scopes, so that scope is not necessarily
+    this member's: a seat bound to a PRD the item is not on is refused at claim as
+    out-of-scope. The cluster's scope when the item is in it, else the item's own best scope
+    of this drain whose `max_seats` has room. None when no scope of this drain holds the
+    item, or when every one that does is at its ceiling — never another scope's seat."""
+    by_key = {s.key: s for s in scopes}
+    mine = sorted({k for k in owner_map.get(candidate) or [] if k in by_key},
+                  key=lambda k: (by_key[k].rank(), k))
+    if not mine:
+        return None, "in none of this drain's scopes"
+    if under in mine:
+        return under, ""
+    used = live_scopes or {}
+    for key in mine:
+        ceiling = by_key[key].max_seats
+        if ceiling is None or used.get(key, 0) < ceiling:
+            return key, ""
+    return None, f"its scope{'s' if len(mine) > 1 else ''} {', '.join(mine)} at max_seats"
+
+
 def _in_scope(details: dict, scope: str) -> bool:
     """Is this item on the PRD or line `scope` names, by the item's own `prd_id`/`line_id`."""
     return scope in (str(details.get("prd_id") or ""), str(details.get("line_id") or ""))
@@ -2397,6 +2430,9 @@ def _delegate_next(
         scopes = _spend_gate(scopes, spend)
         if not scopes:
             return None, None, None
+    if scopes is not None and owner is None:
+        # GRPH-2971. One map for the divvy and for each seat's binding below.
+        owner = sched.CycleOwners(scopes)
     try:
         clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner,
                              leased=leased)
@@ -2631,6 +2667,20 @@ def _delegate_next(
     for row in ordered:
         details_for = row["details_for"]
         for candidate in row["ranked"]:
+            under = ""
+            if scopes is not None:
+                # The seat is bound to a scope the item is in (GRPH-2396, GRPH-2971): the
+                # cluster's when it holds this member, else the member's own. Checked before
+                # the lease, so a member no seat can carry does not lease its cluster.
+                got_scope, why_not = _bound_scope(
+                    candidate, row["seat_scope"], scopes,
+                    owner.get(planner) if owner is not None else {}, live_scopes)
+                if got_scope is None:
+                    observe.emit("delegate_out_of_scope", item=candidate,
+                                 detail=f"{candidate}: {why_not}; not delegated under "
+                                        f"{row['seat_scope'] or 'another scope'}")
+                    continue
+                under = got_scope
             # GRPH-2411. Several hosts serve one drain: the cluster is leased from the server
             # before it is seated, and the server grants it to one host only. Refused (another
             # host holds it, or a lapsed one is held for a person) or unread, this cluster is
@@ -2712,8 +2762,6 @@ def _delegate_next(
             # it; every other call stays the call it was, with the argument absent.
             bind = (prd, line)
             if scopes is not None:
-                # The seat is bound to the scope this cluster was seated under (GRPH-2396).
-                under = row["seat_scope"]
                 bind = (None, under) if scope_kind.get(under) == "line" else (under, None)
             if bound_out is not None:
                 # GRPH-2395. Handed back so a seat the loop mints itself (a server that
@@ -2797,7 +2845,7 @@ def _delegate_next(
                 bound_out["rework"] = warm_mod.read(candidate, details)
             if code and bound_out is not None and not bound_out.get("bound_only"):
                 mates = batch_mates(seed, row["ranked"], details_for, request, batch_cap,
-                                    scope=row["seat_scope"] if scopes is not None else None,
+                                    scope=under if scopes is not None else None,
                                     prior=_prior_work_check(repo, base),
                                     lane_tiers=lane_tiers)
                 if mates and row["predicted"]:
