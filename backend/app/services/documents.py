@@ -419,8 +419,9 @@ def to_dict(doc: Document) -> dict:
 
 
 def default_backend(db: Session | None = None):
-    """The box's blob directory (GRPH-1320: `sync_storage_config.blob_dir`, default
-    `<SYNC_DIR>/blobs`). Changing it does not move bytes already stored."""
+    """The blob store of the configured adapter (GRPH-3017): `SPEC_STORE=s3`, the bucket at
+    `blobs/<sha256>`; `local`, the box's blob directory (GRPH-1320: `sync_storage_config.blob_dir`,
+    default `<SYNC_DIR>/blobs`). Changing either does not move bytes already stored."""
     from app.services.sync_storage import blob_backend
 
     return blob_backend(db)
