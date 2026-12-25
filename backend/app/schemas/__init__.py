@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import ClassVar, Literal
 
 from pydantic import (
     BaseModel, ConfigDict, EmailStr, Field, computed_field, field_validator, model_serializer,
@@ -872,16 +872,22 @@ class ItemOut(ORMModel):
     #: stays the pinned set; a vendor or model never declared reads `undeclared`.
     holder: dict | None = None
 
+    #: The fields a reply leaves out when they are null. One list for every serializer of
+    #: an item (GRPH-3026): `ItemWritten` replaces `_omit_absent_filing` with its own, and a
+    #: copy of the omissions there missed `holder`, so a write answered `"holder": null`
+    #: where every read omitted the key.
+    _OMITTED_WHEN_NULL: ClassVar[tuple[str, ...]] = ("filed_from", "holder", "backport")
+
+    @classmethod
+    def _omit_null(cls, data: dict) -> dict:
+        for name in cls._OMITTED_WHEN_NULL:
+            if data.get(name) is None:
+                data.pop(name, None)
+        return data
+
     @model_serializer(mode="wrap")
     def _omit_absent_filing(self, handler):
-        data = handler(self)
-        if data.get("filed_from") is None:
-            data.pop("filed_from", None)
-        if data.get("holder") is None:
-            data.pop("holder", None)
-        if data.get("backport") is None:
-            data.pop("backport", None)
-        return data
+        return self._omit_null(handler(self))
 
     @field_validator("decision", mode="before")
     @classmethod
@@ -913,12 +919,9 @@ class ItemWritten(ItemOut):
         data = handler(self)
         if not data.get("line_defaulted"):
             data.pop("line_defaulted", None)
-        # The parent serializer does not run for this subclass. Same omission.
-        if data.get("filed_from") is None:
-            data.pop("filed_from", None)
-        if data.get("backport") is None:
-            data.pop("backport", None)
-        return data
+        # The parent serializer does not run for this subclass. Same omissions, from the
+        # same list, so a write reply and a read of one item differ in no null field.
+        return self._omit_null(data)
 
 
 #: What the project list leaves out by default (GRPH-1228): the per-item fields that are large

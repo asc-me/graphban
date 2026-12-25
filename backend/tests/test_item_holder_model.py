@@ -120,3 +120,30 @@ def test_holder_lookup_is_batched(client, auth, db):
 
     assert sum(1 for r in rows.values() if r.get("holder")) == 15
     assert len(small.sql) == len(big.sql), Counter(big.sql) - Counter(small.sql)
+
+
+def test_write_reply_omits_holder_for_an_unclaimed_item(client, auth):
+    """A create or update reply has the read's shape: no `holder` key when nobody holds it
+    (GRPH-3026). `ItemWritten` serializes itself, so it does not inherit the read's omission."""
+    made = client.post("/api/items", json={"title": "probe", "project_id": "core"}, headers=auth)
+    assert made.status_code == 201, made.text
+    assert "holder" not in made.json()
+
+    key = made.json()["id"]
+    patched = client.patch(f"/api/items/{key}", json={"title": "probe, renamed"}, headers=auth)
+    assert patched.status_code == 200, patched.text
+    assert "holder" not in patched.json()
+
+    one = client.get(f"/api/items/{key}", headers=auth).json()
+    assert "holder" not in one
+    # The write reply and the read agree on every null field the read leaves out.
+    assert {k for k, v in patched.json().items() if v is None} <= set(one)
+
+
+def test_update_reply_for_a_claimed_item_carries_its_holder(client, auth, db):
+    _agent(db, "AG-OPUS", {"vendor": "anthropic", "model": "opus", "tier": "frontier"})
+    key = _item(db, "held", holder="AG-OPUS")
+
+    patched = client.patch(f"/api/items/{key}", json={"effort": 2}, headers=auth)
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["holder"] == {"agent": "AG-OPUS", "vendor": "anthropic", "model": "opus"}
