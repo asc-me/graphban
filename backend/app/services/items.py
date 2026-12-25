@@ -261,8 +261,13 @@ def check_fix_shape(*, description: str, touchpoints) -> None:
 #: stored row always carries the canonical tags, body and touchpoints below.
 SHARD_WEIGHT_TITLE = "Refresh backend shard weights"
 SHARD_WEIGHT_TAGS = ("bug", "maintenance", "shard-weight")
-#: Anything except `done`. A finished refresh does not block the next time main passes 25.
+#: Anything except `done`. A refresh that landed does not block the next time main passes 25;
+#: a `done` one still waiting to merge does (`landing_shard_weight_item`).
 SHARD_WEIGHT_OPEN = ("backlog", "next", "in_progress", "review", "blocked")
+#: How long a `done` refresh whose merge is not recorded holds off the next filing. Merges
+#: follow sign-off within hours. A merge nobody records (by hand, on a box with no GitHub
+#: link) would otherwise stop every later refresh, with nothing saying so.
+SHARD_WEIGHT_LANDING_WAIT = timedelta(days=7)
 SHARD_WEIGHT_TOUCHPOINTS = [
     "backend/tests/shard_weights.json",
     "backend/tests/sharding.py",
@@ -293,27 +298,52 @@ def shard_weight_request(args) -> bool:
     return title == SHARD_WEIGHT_TITLE and "shard-weight" in tags
 
 
-def open_shard_weight_item(db: Session, project_id: str) -> Item | None:
-    """The open refresh item on this project's maintenance line, or None.
+def _shard_weight_items(db: Session, project_id: str, *where) -> list[Item]:
+    """The refresh items on this project's maintenance line that match `where`.
 
     `search_items` matches tags as an OR, so this filters the line in Python for all
-    three tags and the canonical title. A `done` item is not open: the next pass may
-    file again. No line means there is nothing open, not that the count is fine.
+    three tags and the canonical title.
     """
     from app.services import lines as lines_svc
 
     line = lines_svc.get_line(db, project_id)
     if line is None:
-        return None
+        return []
     rows = db.scalars(select(Item).where(
         Item.project_id == project_id,
         Item.line_id == line.id,
-        Item.status.in_(SHARD_WEIGHT_OPEN),
+        Item.title == SHARD_WEIGHT_TITLE,
+        *where,
     )).all()
     want = set(SHARD_WEIGHT_TAGS)
+    return [it for it in rows
+            if want <= {str(t).strip().lower() for t in (it.tags or [])}]
+
+
+def open_shard_weight_item(db: Session, project_id: str) -> Item | None:
+    """The open refresh item on this project's maintenance line, or None.
+
+    A `done` item is not open. No line means there is nothing open, not that the
+    count is fine.
+    """
+    rows = _shard_weight_items(db, project_id, Item.status.in_(SHARD_WEIGHT_OPEN))
+    return rows[0] if rows else None
+
+
+def landing_shard_weight_item(db: Session, project_id: str) -> Item | None:
+    """A `done` refresh item whose pull request has not landed yet, or None (GRPH-3086).
+
+    `done` is written at sign-off, before the merge. Until the merge, main is still over
+    the limit although the refresh is finished, and filing then asks for the same work
+    twice. "Not landed" is the stage record's `waiting_to_merge`: a pull request is on the
+    record, with no merge receipt and no word from GitHub that it merged or closed. An
+    item closed as a duplicate delivers nothing, so it is not waited for.
+    """
+    rows = _shard_weight_items(
+        db, project_id, Item.status == "done",
+        Item.done_at >= utcnow() - SHARD_WEIGHT_LANDING_WAIT)
     for it in rows:
-        tags = {str(t).strip().lower() for t in (it.tags or [])}
-        if want <= tags and it.title == SHARD_WEIGHT_TITLE:
+        if it.delivered and flow_stages_svc.stage_for(db, it) == flow_stages_svc.WAITING_TO_MERGE:
             return it
     return None
 
@@ -322,8 +352,8 @@ def ensure_shard_weight_refresh(db: Session, project_id: str) -> dict:
     """Find the open refresh item, or file one on the project's maintenance line.
 
     Status `next`, tags bug and maintenance (plus `shard-weight`, so it is not confused
-    with every other line bug), kind fix, no deadline. A second call while one is open
-    returns that row with `created` false.
+    with every other line bug), kind fix, no deadline. A second call while one is open,
+    or is done and waiting to land on main, returns that row with `created` false.
 
     `agent_create` is false on purpose. CI holds no item, and `check_duplicates` would
     refuse the filing whenever any other open line item already touches
@@ -336,7 +366,8 @@ def ensure_shard_weight_refresh(db: Session, project_id: str) -> dict:
     line = lines_svc.get_line(db, project_id)
     if line is None:
         raise ValueError(lines_svc.NO_LINE)
-    existing = open_shard_weight_item(db, project_id)
+    existing = (open_shard_weight_item(db, project_id)
+                or landing_shard_weight_item(db, project_id))
     if existing is not None:
         return {"item": existing, "created": False}
     item = create_item(
