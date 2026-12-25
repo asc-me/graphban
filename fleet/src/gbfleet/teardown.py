@@ -336,8 +336,11 @@ def gh_open_prs(clone: Path) -> list[dict] | str:
     """Open PRs on the clone's repository, or the reason `gh` could not say."""
     if not shutil.which("gh"):
         return "gh is not installed, so the wave's PRs cannot be checked"
+    from . import github_token
+    refused = github_token.gh_refusal()
+    if refused:
+        return refused  # GRPH-2874: not read as the person in the holder's place
     try:
-        from . import github_token
         # GRPH-2828: REST, not `gh pr list` — the GraphQL allowance is the account's.
         done = subprocess.run(
             ["gh", "api", "--paginate",

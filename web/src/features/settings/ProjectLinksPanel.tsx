@@ -1,4 +1,5 @@
 import * as React from "react";
+import { Link } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -69,6 +70,35 @@ function removalText(link: ProjectLinkView): string {
 
 export function isLive(link: ProjectLinkView): boolean {
   return removalText(link) === "live";
+}
+
+/** Whether the link carries a contract, and the way to the reader (GRPH-3014). An empty
+ *  `contract_spec_ids` is "no contract". The owning end (`in`) of a live link with none gets a
+ *  way to write one. A removed link's contract cannot be read through it, so it is only named. */
+export function ContractCell({ link, live }: { link: ProjectLinkView; live: boolean }) {
+  const ids = Array.isArray(link.contract_spec_ids) ? link.contract_spec_ids.filter(Boolean) : [];
+  const href = `/prds/contracts/${encodeURIComponent(link.id)}`;
+  if (ids.length === 0) {
+    return (
+      <span className="text-faint" data-testid="link-contract">
+        no contract
+        {live && link.direction === "in" && (
+          <>
+            {" · "}
+            <Link to={href} className="text-fg-2 underline">Write one</Link>
+          </>
+        )}
+      </span>
+    );
+  }
+  if (!live) {
+    return <span className="text-faint" data-testid="link-contract">carried a contract</span>;
+  }
+  return (
+    <span data-testid="link-contract">
+      <Link to={href} className="text-fg-2 underline">Read the contract</Link>
+    </span>
+  );
 }
 
 /** The one create path. Settings renders it inline; {@link CreateProjectLinkDialog} is the same form. */
@@ -211,6 +241,7 @@ export function ProjectLinksPanel() {
                   <span className="text-faint">Created by {creator(link)}</span>
                   <time dateTime={link.created_at ?? undefined} className="text-faint">{day(link.created_at)}</time>
                   <span className="text-faint">{removalText(link)}</span>
+                  <ContractCell link={link} live={live} />
                 </div>
                 {live && pendingRemove !== link.id && (
                   <Button

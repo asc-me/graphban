@@ -186,9 +186,10 @@ def read_rate_limit(repo: Path | str | None) -> dict | None:
     None is "unread". It is not a spend of zero: a probe that did not answer must
     not look like a cycle that was free.
     """
+    from . import github_token
+    if github_token.gh_refusal():
+        return None  # GRPH-2874: unread — the person's allowance is not the holder's
     try:
-        from . import github_token
-
         # GRPH-2632: read the allowance of the identity the drain's calls act as.
         done = _RUN(
             ["gh", "api", "rate_limit"],

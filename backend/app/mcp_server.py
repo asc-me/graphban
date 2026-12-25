@@ -48,7 +48,7 @@ from app.db import get_db
 from app.models import (Agent, ApiKey, ArtifactRecommendation, Item, Link, MemoryShard,
                         Prd, Project, User)
 from app.security import authz
-from app.security.deps import get_agent_key
+from app.security.deps import get_mcp_key
 from app.services import clustering as cluster_svc
 from app.services import code_graph as code_svc
 from app.services import design_sets as design_sets_svc
@@ -6790,7 +6790,7 @@ def _tool_error(id_: Any, code: str, message: str, hint: str | None = None,
 async def mcp_endpoint(
     request: Request,
     db: Session = Depends(get_db),
-    key: ApiKey = Depends(get_agent_key),
+    key: ApiKey = Depends(get_mcp_key),
 ):
     # Body parsing is inside the guard now — a malformed or non-object body is a
     # JSON-RPC parse error, not a raw HTTP 500 that escapes the envelope (AL-47).
