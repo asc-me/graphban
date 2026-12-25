@@ -3252,6 +3252,23 @@ def _paginate(rows: list, args: dict, *, fields: tuple[str, ...] | None = None) 
     return out
 
 
+def _with_versions(db: Session, page: dict, items: list, readable: list[str]) -> dict:
+    """Put each item's `version` on a page of `search_items` rows (GRPH-2795).
+
+    After paging, on the page's rows alone: a version costs a read of the item's links and
+    attempts, and the rows a caller did not ask for should not pay it. `items` is the full
+    list the page was cut from, in the same order. `readable` is the scope `get_item_details`
+    renders with, so the two answers are comparable."""
+    start = page["offset"]
+    shown = items[start:start + page["limit"]]
+    versions = items_svc.item_versions(db, shown, readable)
+    for row, item in zip(page["results"], shown):
+        row["version"] = versions[item.id]
+    if "fields" in page:
+        page["fields"].append("version")
+    return page
+
+
 def _idempotent_get(db: Session, args: dict, tool: str, model) -> Any | None:
     """If the call carries an idempotency_key already seen, return the original
     resource. A key remembered for a DIFFERENT tool is a conflict, not a silent
@@ -4312,7 +4329,8 @@ def tool_search_items(call: ToolCall) -> Any:
         block_scope = readable if pid in readable else [*readable, pid]
         ctx = prioritization.context(db, pid) if rows else None
         shaped = [_hold_item(db, item, ctx, block_scope) for item in rows] if ctx else []
-        return _paginate(shaped, args, fields=HOLD_FIELDS)
+        return _with_versions(db, _paginate(shaped, args, fields=HOLD_FIELDS), rows,
+                              block_scope)
     lean = not _full(args)
     # GRPH-1182: the full row carries `blocker`, the field this search matches on. Without
     # it a hit on blocker text read as unblocked, and `gbfleet until` adopted no hold.
@@ -4327,8 +4345,10 @@ def tool_search_items(call: ToolCall) -> Any:
         for shaped_row, item in zip(shaped, rows):
             shaped_row["cross_project_waits"] = prioritization.cross_project_waits(
                 ctx, item)
-    return _paginate(shaped, args, fields=_fields_with_filing(
-        LEAN_FIELDS if lean else None, shaped))
+    return _with_versions(
+        db, _paginate(shaped, args, fields=_fields_with_filing(
+            LEAN_FIELDS if lean else None, shaped)),
+        rows, readable if pid in readable else [*readable, pid])
 
 
 def tool_add_memory(call: ToolCall) -> Any:
@@ -4915,7 +4935,7 @@ def tool_claim_review(call: ToolCall) -> Any:
         # GRPH-1652: and NAME what was withheld, by item and rule. An item in review that
         # nobody is handed is otherwise indistinguishable from an empty queue.
         return {"claimed": False, "item": None, "branch": "", "worker_agent": None,
-                "merge_commit": "",
+                "merge_commit": "", "recheck": None,
                 "reason": fleet_svc.review_block_reason(
                     db, agent_id=args.get("agent_id") or agent, project_id=pid),
                 "withheld": fleet_svc.review_withheld(
@@ -4925,9 +4945,12 @@ def tool_claim_review(call: ToolCall) -> Any:
     # the declared outputSchema: the manifest is at its token ceiling, and every key
     # would pay for a field only a post-merge review ever fills.
     gone = fleet_svc.branch_gone(item)
+    # GRPH-2843: the hunks a conflicted rebase changed, when this review follows one. None
+    # when it does not. Undeclared in the outputSchema for the same reason as `merge_commit`.
     return {"claimed": True, "item": _item_dict(item), "branch": item.branch or "",
             "worker_agent": item.claimed_by, "reason": "", "withheld": [],
-            "merge_commit": gone[1] if gone else ""}
+            "merge_commit": gone[1] if gone else "",
+            "recheck": fleet_svc.recheck_brief(item)}
 
 
 def tool_sign_off(call: ToolCall) -> Any:

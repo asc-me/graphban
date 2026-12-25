@@ -51,6 +51,7 @@ from gbagent.config import SetupFailed, prepare
 from .headroom import Headroom
 from .hostos import restrict_to_owner
 from .lock import Acquired, hold
+from . import item_cache
 from . import observe
 from . import seat as seat_mod
 from . import propose as propose_mod
@@ -3312,6 +3313,8 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
         if child.running or child.reaped:
             continue
         child.reaped = True
+        # GRPH-2795. Its last calls moved its items after any list this pass read.
+        item_cache.distrust(client)
         try:
             # Resolving the repo is inside the guard with the reap itself: a Child rebuilt
             # around a pid (adopt) or assembled by hand may name a worktree that is gone, and
@@ -7802,6 +7805,7 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             # failure for work that is safely on its branch.
             continue
         child.reaped = True
+        item_cache.distrust(client)  # GRPH-2795: as in `_reap_exited`
         tree = Worktree(
             path=child.worktree, branch=child.branch, repo=_repo_of(child), base=child.base
         )

@@ -37,6 +37,25 @@ agent's writes are identical to a user's and appear instantly in the UI.
 - **Lean list rows** — `search_items` and `get_backlog` return a compact row
   (`id`/`title`/`status`, plus the ranking fields for the backlog) by default. Pass
   `fields: "full"` for every item field, or call `get_item_details` once you pick one.
+- **`version` on item rows** (GRPH-2795) — every `search_items` row (lean, full and
+  `hold`) and every `get_item_details` reply carries `version`, an opaque string. Equal
+  versions, read with the same key, mean `get_item_details` would say the same about the
+  item, so a poller that holds the last answer can skip the read. It moves on any change to
+  the item's fields, evidence, claim, review claim, blocker, branch, links (including the
+  title and status at the far end), linked memory, requests and reference documents; also
+  when a lease, review hold or bounce pin lapses on the clock. A heartbeat moves it, because
+  `claimed_at` moves. It does **not** move for anything only the `brief` reports. That is
+  the item's own delegations and attempts, and the parts of `brief` that are about the
+  project or the caller: `tier` when a decider suggests
+  it (basis `decider`, `holdout`, or `none` when the decider did not answer — a decider
+  that comes back, or a changed threshold, moves the suggestion and not the version),
+  `lane` and `checklist` where the project's path classes decide them, `measured_for_lane`,
+  `mix`, `spend.period_*`, `policy`, `profile`, `guidance`, and the rule modes
+  (`test_scope`, `found_bug`, and the `text` that states them). So equal versions vouch
+  for the read **without its brief** (`include_brief: false`); read the brief whenever you
+  decide on it. gbfleet does exactly that: it reuses a held answer only for a read that
+  left the brief out, and every read that asks for the brief reaches the server. Compare
+  for equality only; the value has no order.
 
 ## Connecting clients
 
@@ -481,7 +500,7 @@ In `agent_targeted`, a passing CI `suite_green` attestation at the item's curren
 the item is waiting for CI's Postgres run; an attestation at another commit, or a failing one,
 does not count. `agent_and_pr` keeps the local full receipt and requires CI at merge.
 `agent_full` still needs the local receipt to reach review, and at merge full local receipts on
-Postgres and SQLite stand in for a missing CI attestation (a failing CI still blocks). Two kinds are structured, and a
+Postgres and SQLite stand in for a missing CI attestation (a failing CI still blocks). Three kinds are structured, and a
 receipt that claims one without the required fields is **demoted to `note`, never
 dropped** — the claim stays readable even when it doesn't validate:
 
@@ -489,6 +508,7 @@ dropped** — the claim stays readable even when it doesn't validate:
 | --- | --- | --- |
 | `sabotage` | `claim`, `mutation`, `tests_failed` | `tests_failed: 0` means the test *cannot* fail — a finding, not a pass |
 | `attestation` | `adapter`, `commit`, `predicates` | Needs the `gate` scope. `predicates` is `[{name, passed, detail}]` — at least one, all `passed`, and `passed` must be a real boolean |
+| `recheck` | `commit`, `hunks` | Written by `gbfleet` when a rebase that conflicted comes back to review (GRPH-2843). `commit` is the head the line ranges are read against; `hunks` is `[{path, start_line, end_line}]` on that head, `[]` when nothing differs from what git replays. Optional `from_commit` is the head the rebase started from. The latest entry with no `fleet.sign_off` after it is the open one: `claim_review` returns it as `recheck` (also in `get_item_details.brief`), with `recheck_only: true` only when a sign-off on the item attests `from_commit`. A `sign_off` at that commit records a `recheck_scope` predicate: a recheck when its evidence names every hunk as `path:start-end`, otherwise a full review. It never refuses |
 
 An attestation binds to the commit it names, and that binding is now read. `head_commit`
 records what an adapter last **observed** — written whether its run passed or failed — and
