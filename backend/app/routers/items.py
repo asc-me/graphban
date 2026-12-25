@@ -373,11 +373,11 @@ def _blocker_action(db: Session, user: User, item_id: str, run):
 
 
 @router.post("/{item_id}/answer")
-def answer_wait(item_id: str, body: WaitAnswerIn, db: Session = Depends(get_db),
-                user: User = Depends(get_current_user)):
+def answer_wait(item_id: str, body: WaitAnswerIn, background: BackgroundTasks,
+                db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """Answer a decision wait: stores the answer, marks it done, releases what waited on it."""
     return _blocker_action(db, user, item_id, lambda i: waits_svc.answer_wait(
-        db, i, choice=body.option, text=body.text, actor=user))
+        db, i, choice=body.option, text=body.text, actor=user, defer=background.add_task))
 
 
 @router.post("/{item_id}/unblock")

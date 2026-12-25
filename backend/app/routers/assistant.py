@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -282,9 +282,10 @@ def _action_or_404(db: Session, user: User, action_id: str) -> AssistantProposed
 
 
 @router.post("/actions/{action_id}/apply")
-def apply_action(action_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def apply_action(action_id: str, background: BackgroundTasks, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
     _action_or_404(db, user, action_id)
-    action, result = approval.apply(db, action_id, user_id=user.id)
+    action, result = approval.apply(db, action_id, user_id=user.id, defer=background.add_task)
     return {"status": action.status if action else "not_found", "result": result}
 
 
