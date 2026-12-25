@@ -33,12 +33,14 @@ interface RoomProps {
   reduced: boolean;
   onToggleOpen: () => void;
   onHide: () => void;
+  /** Clicking a ticket id filters the side panel's stream to that ticket (GRPH-2941). */
+  onTicket?: (ticketId: string) => void;
 }
 
 /** A ticket in a stage cell: its chip and status. A ticket at Review also draws a Hand-off,
  *  builder to reviewer — or to "no one yet" while no reviewer has claimed it (GRPH-2938).
  *  A builder off the board in this read is undeclared, never guessed from the reviewer. */
-function Chip({ t, travel }: { t: RoomTicket; travel: boolean }) {
+function Chip({ t, travel, onTicket }: { t: RoomTicket; travel: boolean; onTicket?: (id: string) => void }) {
   return (
     <span
       data-testid="room-ticket"
@@ -47,11 +49,26 @@ function Chip({ t, travel }: { t: RoomTicket; travel: boolean }) {
       className={cn("inline-flex flex-wrap items-center gap-1", travel && "live-travel")}
       title={`${t.id} · ${t.title} · ${t.holderLabel}`}
     >
-      <TicketChip
-        id={t.id}
-        bounces={t.bounces}
-        face={{ vendor: t.vendor, model: t.model, name: t.holderLabel }}
-      />
+      {onTicket ? (
+        <button
+          type="button"
+          onClick={() => onTicket(t.id)}
+          aria-label={`Filter the stream to ${t.id}`}
+          className="rounded-md hover:bg-surface-3"
+        >
+          <TicketChip
+            id={t.id}
+            bounces={t.bounces}
+            face={{ vendor: t.vendor, model: t.model, name: t.holderLabel }}
+          />
+        </button>
+      ) : (
+        <TicketChip
+          id={t.id}
+          bounces={t.bounces}
+          face={{ vendor: t.vendor, model: t.model, name: t.holderLabel }}
+        />
+      )}
       <QueueStatus t={t} />
       {t.stage === "review" && (
         <HandOff
@@ -76,11 +93,13 @@ function StageRow({
   moved,
   reduced,
   label,
+  onTicket,
 }: {
   tickets: RoomTicket[];
   moved: Set<string>;
   reduced: boolean;
   label?: string;
+  onTicket?: (id: string) => void;
 }) {
   const byStage = ticketsByStage(tickets);
   return (
@@ -94,7 +113,7 @@ function StageRow({
           className="flex min-h-7 min-w-0 flex-wrap content-start gap-1 px-1 py-1"
         >
           {byStage[s].map((t) => (
-            <Chip key={t.id} t={t} travel={moved.has(t.id) && !reduced} />
+            <Chip key={t.id} t={t} travel={moved.has(t.id) && !reduced} onTicket={onTicket} />
           ))}
         </div>
       ))}
@@ -104,7 +123,7 @@ function StageRow({
 
 /** One room (GRPH-2937): a project's seven stages, its tickets as Ticket Chips, the agents
  *  working at each stage, and a count line. */
-export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide }: RoomProps) {
+export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide, onTicket }: RoomProps) {
   const tickets = roomTickets(room.board);
   const counts = roomCounts(room.board, tickets);
   return (
@@ -137,13 +156,13 @@ export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide }:
       </header>
       <StageStrip className="mt-2" counts={stageAgentCounts(room.board)} />
       {view === "stage" ? (
-        <StageRow tickets={tickets} moved={moved} reduced={reduced} />
+        <StageRow tickets={tickets} moved={moved} reduced={reduced} onTicket={onTicket} />
       ) : (
         <div className="mt-1 space-y-1">
           {ticketsByPrd(tickets).map((g) => (
             <div key={g.key} data-testid="room-prd" data-prd={g.key}>
               <div className="px-1 text-small font-medium text-fg-2">{g.key}</div>
-              <StageRow tickets={g.tickets} moved={moved} reduced={reduced} label={g.key} />
+              <StageRow tickets={g.tickets} moved={moved} reduced={reduced} label={g.key} onTicket={onTicket} />
             </div>
           ))}
           {tickets.length === 0 && <p className="px-1 text-small text-faint">No tickets held.</p>}

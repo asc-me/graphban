@@ -1,7 +1,7 @@
 import * as React from "react";
 
 import { useReducedMotion } from "@/components/kit/shapes";
-import type { AlertRow, LiveRoom } from "@/lib/types";
+import type { LiveRoom } from "@/lib/types";
 
 import { Room, type RoomsView } from "./Room";
 import { roomTickets } from "./liveUtils";
@@ -29,66 +29,6 @@ function useMovedTickets(rooms: LiveRoom[]): Set<string> {
   return moved;
 }
 
-/** Each alert kind's own word. Only `response_needed` says a person is needed. No kind is
- *  called handled: the alerts read does not say whether an unstick seat is live on a stuck
- *  drain, so the list claims nothing it cannot show. */
-const ALERT_WORD: Record<AlertRow["kind"], string> = {
-  response_needed: "Needs a person",
-  drain_drained: "Drain drained",
-  drain_stalled: "Drain stalled",
-  drain_stuck: "Drain stuck",
-  watcher_cap: "Watcher cap",
-  watcher_refused: "Watcher refused",
-  watcher_notice: "Watcher notice",
-};
-
-/** The alerts of every room in the filter, hidden rooms included: hiding a room hides its
- *  stages, never what needs a person. A project outside the filter has no row here; its
- *  alerts that need a person are counted in a badge instead (GRPH-2940). The shell's bell
- *  is not this list: it shows every project's alerts whatever the filter. */
-export function RoomAlerts({ rooms, alerts }: { rooms: LiveRoom[]; alerts: AlertRow[] }) {
-  const names = new Map(rooms.map((r) => [r.project_id, r.name]));
-  const mine = alerts.filter((a) => names.has(a.project));
-  const outside = alerts.filter((a) => !names.has(a.project) && a.kind === "response_needed").length;
-  if (mine.length === 0 && outside === 0) return null;
-  return (
-    <section aria-label="Alerts" className="rounded-[11px] border border-line-2 bg-surface-2 p-3.5">
-      <div className="flex items-center gap-2">
-        <h2 className="text-[13px] font-semibold">Alerts</h2>
-        {outside > 0 && (
-          <span
-            data-testid="alerts-outside-filter"
-            className="rounded-md border border-st-blocked/40 px-1.5 py-0.5 text-small text-st-blocked"
-          >
-            {outside} {outside === 1 ? "needs" : "need"} a person outside the filter
-          </span>
-        )}
-      </div>
-      {mine.length === 0 ? (
-        <p className="mt-1.5 text-[11.5px] text-faint">None in the filter.</p>
-      ) : (
-        <ul className="mt-1.5 space-y-1">
-          {mine.map((a) => (
-            <li
-              key={a.id}
-              data-testid="live-alert"
-              data-project={a.project}
-              data-kind={a.kind}
-              className="text-[11.5px]"
-            >
-              <span className={a.kind === "response_needed" ? "text-st-blocked" : "text-muted"}>
-                {ALERT_WORD[a.kind] ?? a.kind}
-              </span>{" "}
-              <span className="text-faint">{names.get(a.project)}</span>{" "}
-              <span className="text-fg-2">{a.title || a.question}</span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
-  );
-}
-
 interface RoomsProps {
   rooms: LiveRoom[];
   view: RoomsView;
@@ -97,10 +37,12 @@ interface RoomsProps {
   stale?: Set<string>;
   onHide: (projectId: string) => void;
   onShow: (projectId: string) => void;
+  /** A ticket id clicked in a room: the side panel's stream filters to it (GRPH-2941). */
+  onTicket?: (ticketId: string) => void;
 }
 
 /** Each project in the filter is a room (GRPH-2937). */
-export function Rooms({ rooms, view, hidden, stale, onHide, onShow }: RoomsProps) {
+export function Rooms({ rooms, view, hidden, stale, onHide, onShow, onTicket }: RoomsProps) {
   const reduced = useReducedMotion();
   const moved = useMovedTickets(rooms);
   const [openId, setOpenId] = React.useState<string | null>(null);
@@ -137,6 +79,7 @@ export function Rooms({ rooms, view, hidden, stale, onHide, onShow }: RoomsProps
             reduced={reduced || !!stale?.has(r.project_id)}
             onToggleOpen={() => setOpenId((id) => (id === r.project_id ? null : r.project_id))}
             onHide={() => onHide(r.project_id)}
+            onTicket={onTicket}
           />
         );
       })}
