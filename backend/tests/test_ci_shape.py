@@ -532,6 +532,45 @@ def test_the_wheel_job_keeps_its_bounds_on_the_work():
     assert job["timeout-minutes"] - longest >= 15, (job["timeout-minutes"], longest)
 
 
+def test_only_the_disposable_postgres_service_silences_checkpoint_records(tmp_path):
+    """GRPH-3039: FILE_COPY produced 600 checkpoint lines per 100 template copies.
+
+    Exercise the real step against a stand-in for the service container. The
+    initdb setting alone cannot prove that the running server honored it.
+    """
+    jobs = _workflow()["jobs"]
+    overrides = {
+        (name, key): service["env"]["POSTGRES_INITDB_ARGS"]
+        for name, job in jobs.items()
+        for key, service in job.get("services", {}).items()
+        if "log_checkpoints" in service.get("env", {}).get("POSTGRES_INITDB_ARGS", "")
+    }
+    assert overrides == {("backend-postgres", "db"): "--set=log_checkpoints=off"}
+
+    steps = jobs["backend-postgres"]["steps"]
+    suite = next(i for i, step in enumerate(steps) if "-m pytest" in step.get("run", ""))
+    probes = [s for s in steps[:suite] if "SHOW log_checkpoints" in s.get("run", "")]
+    assert len(probes) == 1, "check the effective setting before pytest"
+    probe = probes[0]
+    assert "if" not in probe and not probe.get("continue-on-error")
+    assert probe["env"]["DB_CONTAINER"] == "${{ job.services.db.id }}"
+
+    docker = tmp_path / "docker"
+    docker.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$@" > "$TRACE"\nprintf "%s\\n" "$ANSWER"\nexit "$CODE"\n')
+    docker.chmod(0o755)
+    for answer, code in (("off", 0), ("on", 0), ("", 0), ("off", 1)):
+        trace = tmp_path / f"query-{answer}-{code}"
+        env = {"PATH": str(tmp_path), "TRACE": str(trace), "DB_CONTAINER": "job-db",
+               "ANSWER": answer, "CODE": str(code)}
+        result = subprocess.run(["/bin/bash", "-e", "-c", probe["run"]], env=env,
+                                capture_output=True, text=True, timeout=10)
+        args = trace.read_text().splitlines()
+        assert args[:3] == ["exec", "job-db", "psql"]
+        assert args[-2:] == ["-c", "SHOW log_checkpoints"]
+        assert (result.returncode == 0) == (answer == "off" and code == 0), result
+
+
 def test_the_postgres_shards_let_idle_workers_take_a_held_workers_queue():
     """GRPH-2033: one held worker stalled a Postgres shard at 94% until the job bound.
 
