@@ -572,3 +572,233 @@ def plan(clusters: list[dict], scopes: Iterable[Scope], *, live_n: int, max_work
     elif len(out.chosen) < len(free):
         out.bound = "ceiling"
     return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Grouped integration in shadow (GRPH-2957, P145 "Evaluate grouped integration without merging")
+#
+# Two or three independent PRs are replayed together on a pinned base, in isolation, and
+# verified once. The result is EVIDENCE FOR A FUTURE GO/NO-GO and nothing else:
+#
+# - A+B passing cannot approve either PR. Each still needs its own green CI on its exact head
+#   and an independent sign-off; the existing authorized merger decides under those rules.
+# - A failing group is split. A member that fails alone is evidence against that member alone;
+#   a failure reproduced only in combination belongs to the combination, and each PR goes on
+#   to its individual checks.
+# - No result approves, rejects or merges, satisfies a required check, or writes a ref. Every
+#   result says so in fixed fields (`SHADOW_ONLY`), so a reader cannot take it for one.
+# - A result whose inputs moved while it ran is discarded, not reported as a verdict.
+# - The experiment spends only runner slots the required checks do not need, and a pool it
+#   cannot measure gives it none.
+# ---------------------------------------------------------------------------------------------
+
+#: Paths a shadow group never carries: the migration path the fleet already treats as a hard
+#: hold (one Alembic head per tree, decided by the merge gate). A project adds its own
+#: `plan.exclusive_areas` through `hard_areas`.
+SHADOW_HARD_AREAS: tuple[str, ...] = ("alembic/versions",)
+
+#: Groups are pairs or triples. One is an individual run; four is past what a split can
+#: isolate in a bounded number of extra runs.
+SHADOW_GROUP_SIZES = (2, 3)
+
+#: What every shadow result states, whatever its outcome.
+SHADOW_ONLY = {"approves": False, "rejects": False, "merges": False,
+               "satisfies_required_check": False, "attestation": None, "writes_refs": False}
+
+
+@dataclass(frozen=True)
+class ShadowInput:
+    """One PR offered to the shadow experiment.
+
+    `paths` None means the changed files are unknown; `depends_on` None means the
+    dependencies are unknown. Unknown is ambiguous, and ambiguous is excluded.
+    `minutes` is the measured runner-minutes of this PR's own run, None when unmeasured.
+    `ready_since` is when it became ready to group (seconds), None when unknown."""
+
+    item: str
+    head: str
+    paths: tuple[str, ...] | None = None
+    depends_on: tuple[str, ...] | None = None
+    coupled: bool = False
+    minutes: float | None = None
+    ready_since: float | None = None
+
+
+def _under(path: str, area: str) -> bool:
+    p, a = path.strip().lstrip("/"), area.strip().rstrip("*").rstrip("/").lstrip("/")
+    return bool(a) and (p == a or p.startswith(a + "/") or f"/{a}/" in f"/{p}")
+
+
+def shadow_exclusions(inputs: Iterable[ShadowInput], *,
+                      hard_areas: Iterable[str] = SHADOW_HARD_AREAS) -> dict[str, str]:
+    """Why each excluded input cannot join a group: hard-held paths, coupled changes and
+    ambiguous dependencies. An input absent from the answer is eligible."""
+    rows = list(inputs)
+    hards = tuple(hard_areas)
+    keys = {r.item for r in rows}
+    out: dict[str, str] = {}
+    for r in rows:
+        if not r.head:
+            out[r.item] = "no head"
+        elif r.paths is None:
+            out[r.item] = "changed paths unknown"
+        elif r.depends_on is None:
+            out[r.item] = "dependencies unknown"
+        elif r.coupled:
+            out[r.item] = "coupled change"
+        elif held := next((p for p in r.paths for a in hards if _under(p, a)), None):
+            out[r.item] = f"hard-held path {held}"
+        elif linked := sorted(set(r.depends_on) & keys - {r.item}):
+            out[r.item] = f"depends on {linked[0]}"
+    # A dependency in either direction couples both ends.
+    for r in rows:
+        for dep in r.depends_on or ():
+            if dep in keys and dep not in out:
+                out[dep] = f"{r.item} depends on it"
+    # Two eligible inputs on one file are coupled: their combination is not independent.
+    eligible = [r for r in rows if r.item not in out]
+    for i, r in enumerate(eligible):
+        for other in eligible[:i]:
+            shared = sorted(set(r.paths or ()) & set(other.paths or ()))
+            if shared:
+                out.setdefault(r.item, f"shares {shared[0]} with {other.item}")
+                out.setdefault(other.item, f"shares {shared[0]} with {r.item}")
+    return out
+
+
+def shadow_groups(inputs: Iterable[ShadowInput], *, size: int = 2, max_groups: int | None = None,
+                  hard_areas: Iterable[str] = SHADOW_HARD_AREAS
+                  ) -> tuple[list[list[ShadowInput]], dict[str, str]]:
+    """Independent inputs in item order, cut into groups of `size` (2 or 3).
+
+    A remainder too small to be a group is left to its individual runs."""
+    if size not in SHADOW_GROUP_SIZES:
+        raise ValueError(f"a shadow group is {SHADOW_GROUP_SIZES}, not {size}")
+    rows = list(inputs)
+    excluded = shadow_exclusions(rows, hard_areas=hard_areas)
+    eligible = sorted((r for r in rows if r.item not in excluded), key=lambda r: natural(r.item))
+    groups = [eligible[i:i + size] for i in range(0, len(eligible) - size + 1, size)]
+    if max_groups is not None:
+        groups = groups[:max(0, max_groups)]
+    return groups, excluded
+
+
+def shadow_budget(free_runners, required_demand, *, max_runs: int) -> int:
+    """Verification runs the experiment may spend now without starving required checks.
+
+    Only slots left after the required demand count. An unmeasured pool or demand gives
+    nothing: a guess must not take a runner a required check would have used."""
+    if type(free_runners) is not int or type(required_demand) is not int:
+        return 0
+    return max(0, min(max_runs, free_runners - max(0, required_demand)))
+
+
+def evaluate_group(repo, base: str, group: list[ShadowInput], *, verify, read_head,
+                   budget: int, replay=None, clock=time.monotonic,
+                   now: float | None = None) -> dict:
+    """Replay `group` on `base`, verify it, split a failure, and report — in shadow only.
+
+    `verify(commit)` runs the checks on a dangling commit: True passed, False failed, None
+    could not run. `read_head(item)` is the PR's head NOW; a head that differs from the one
+    replayed, before or after, makes the result stale and it is discarded. `budget` is the
+    run allowance from `shadow_budget`; a split that would exceed it stops unfinished.
+    """
+    if replay is None:
+        from .worktree import replay_group as replay
+    runs = {"n": 0, "minutes": 0.0}
+
+    def run(members: list[ShadowInput]) -> dict:
+        replayed = replay(repo, base, [m.head for m in members])
+        step = {"order": [m.item for m in members], "heads": list(replayed.heads),
+                "base": replayed.base, "tree": replayed.tree, "outcome": None}
+        if replayed.conflicted is True:
+            step["outcome"] = "conflict"
+        elif not replayed.ok:
+            step.update(outcome="unknown", reason=replayed.reason)
+        elif runs["n"] >= budget:
+            step.update(outcome="unknown", reason="run budget spent")
+        else:
+            runs["n"] += 1
+            began = clock()
+            passed = verify(replayed.commit)
+            runs["minutes"] += (clock() - began) / 60.0
+            step["outcome"] = {True: "passed", False: "failed"}.get(passed, "unknown")
+        return step
+
+    def moved() -> list[str]:
+        return [m.item for m in group if not same_commit(read_head(m.item) or "", m.head)]
+
+    result = {"group": [m.item for m in group], **SHADOW_ONLY}
+    if len(group) not in SHADOW_GROUP_SIZES:
+        return {**result, "outcome": "not a group", "attribution": None}
+    stale = moved()
+    combined = run(group) if not stale else None
+    members: list[dict] = []
+    isolate = 0.0
+    if combined and combined["outcome"] in ("failed", "conflict"):
+        began = clock()
+        members = [run([m]) for m in group]
+        isolate = clock() - began
+    stale = stale or moved()
+    known = [s["outcome"] for s in members]
+    if stale:
+        outcome, attribution = "stale", None
+    elif combined["outcome"] == "passed":
+        outcome, attribution = "passed", None
+    elif combined["outcome"] == "unknown":
+        outcome, attribution = "unknown", None
+    elif any(o in ("failed", "conflict") for o in known):
+        outcome = combined["outcome"]
+        attribution = {"members": [s["order"][0] for s in members
+                                   if s["outcome"] in ("failed", "conflict")]}
+    elif known and all(o == "passed" for o in known):
+        outcome, attribution = combined["outcome"], {"combination": [m.item for m in group]}
+    else:
+        outcome, attribution = combined["outcome"], None  # the split did not finish
+    individual = [m.minutes for m in group]
+    readies = [m.ready_since for m in group]
+    wait = (max(readies) - min(readies)) if None not in readies else None
+    result.update(
+        outcome=outcome, attribution=attribution, moved=stale,
+        steps=[] if stale else [s for s in (combined, *members) if s],
+        cost={"shadow_runs": runs["n"], "shadow_runner_minutes": round(runs["minutes"], 4),
+              "individual_runner_minutes": (round(sum(individual), 4)
+                                            if None not in individual else None),
+              "wait_to_form_seconds": wait,
+              "isolate_seconds": round(isolate, 4) if members else None},
+        at=now,
+    )
+    if stale:
+        result["reason"] = f"discarded: {', '.join(stale)} moved"
+    return result
+
+
+def shadow_report(results: Iterable[dict], excluded: dict[str, str] | None = None) -> dict:
+    """The cost and safety evidence for a future go/no-go on grouped integration.
+
+    A total over an unmeasured value is None, not a smaller number."""
+    rows = list(results)
+    counted = [r for r in rows if r.get("outcome") != "stale"]
+
+    def total(key, *, only_where_run=False):
+        vals = [r["cost"][key] for r in counted if r.get("cost")]
+        if only_where_run:  # a group that needed no split has nothing to isolate
+            vals = [v for v in vals if v is not None]
+        return None if not vals or None in vals else round(sum(vals), 4)
+
+    return {
+        **SHADOW_ONLY,
+        "groups": len(rows),
+        "passed": sum(r.get("outcome") == "passed" for r in rows),
+        "member_failures": sorted({m for r in rows for m in
+                                   ((r.get("attribution") or {}).get("members") or [])}),
+        "combination_failures": [r["group"] for r in rows
+                                 if (r.get("attribution") or {}).get("combination")],
+        "unknown": sum(r.get("outcome") == "unknown" for r in rows),
+        "stale_discarded": sum(r.get("outcome") == "stale" for r in rows),
+        "excluded": dict(sorted((excluded or {}).items())),
+        "shadow_runner_minutes": total("shadow_runner_minutes"),
+        "individual_runner_minutes": total("individual_runner_minutes"),
+        "wait_to_form_seconds": total("wait_to_form_seconds"),
+        "isolate_seconds": total("isolate_seconds", only_where_run=True),
+    }

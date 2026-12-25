@@ -1023,3 +1023,216 @@ def test_the_running_loop_does_not_hold_a_dead_hosts_row_for_a_takeover(
     seen, minted = _dead_host_tick(git_repo, tmp_path, scripts, monkeypatch, ci)
     assert {(d["ci"], d["reason"], d["head"]) for d in seen} == {(ci, reason, "head-gb/GRPH-0")}
     assert bool(minted) == (ci == "green")
+
+
+# ---------------------------------------------------------------------------------------------
+# Grouped integration in shadow (GRPH-2957). Acceptance: a clean pair, a pair that fails only
+# together, an excluded Alembic revision under the existing hard hold and a moved head. No
+# scenario writes to an original branch or satisfies a required check, and the report carries
+# the cost and safety evidence for a future go/no-go.
+# ---------------------------------------------------------------------------------------------
+
+import subprocess  # noqa: E402
+
+from gbfleet import worktree  # noqa: E402
+from gbfleet.scheduler import ShadowInput  # noqa: E402
+
+
+def _g(repo, *args):
+    return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def _pr(repo, name, files, base="HEAD"):
+    """A PR branch off `base` with `files`; the checkout is left where it was."""
+    here = _g(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    _g(repo, "checkout", "-q", "-b", name, base)
+    for path, text in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+    _g(repo, "add", "-A")
+    _g(repo, "commit", "-q", "-m", name)
+    sha = _g(repo, "rev-parse", "HEAD")
+    _g(repo, "checkout", "-q", here)
+    return sha
+
+
+def _refs(repo):
+    return (_g(repo, "for-each-ref", "--format=%(refname) %(objectname)"),
+            _g(repo, "worktree", "list", "--porcelain"))
+
+
+def _input(key, sha, paths, **kw):
+    return ShadowInput(key, sha, tuple(paths), kw.pop("depends_on", ()), **kw)
+
+
+#: The required checks of this toy repo: a.txt and b.txt each fit the budget alone, not both.
+#: bad.txt fails on its own.
+CHECK = ["sh", "-c", "test ! -e bad.txt && { test ! -e a.txt || test ! -e b.txt; }"]
+
+
+@pytest.fixture
+def shadow_repo(git_repo):
+    base = _g(git_repo, "rev-parse", "HEAD")
+    heads = {
+        "GRPH-1": _pr(git_repo, "pr/c", {"c.txt": "c\n"}),
+        "GRPH-2": _pr(git_repo, "pr/d", {"d.txt": "d\n"}),
+        "GRPH-3": _pr(git_repo, "pr/a", {"a.txt": "a\n"}),
+        "GRPH-4": _pr(git_repo, "pr/b", {"b.txt": "b\n"}),
+        "GRPH-5": _pr(git_repo, "pr/bad", {"bad.txt": "x\n"}),
+        "GRPH-6": _pr(git_repo, "pr/mig", {"backend/alembic/versions/0002_x.py": "rev\n"}),
+    }
+    return git_repo, base, heads
+
+
+def _verify(repo):
+    return lambda commit: worktree.verify_in_checkout(repo, commit, CHECK, timeout=60)
+
+
+def test_merge_tree_conflicts_answers_three_ways(shadow_repo):
+    repo, base, heads = shadow_repo
+    clash = _pr(repo, "pr/clash", {"c.txt": "other\n"})
+    assert worktree.merge_tree_conflicts(repo, heads["GRPH-1"], heads["GRPH-2"]) is False
+    assert worktree.merge_tree_conflicts(repo, heads["GRPH-1"], clash) is True
+    assert worktree.merge_tree_conflicts(repo, heads["GRPH-1"], "no-such-ref") is None
+
+
+def test_a_clean_pair_passes_in_shadow_and_approves_nothing(shadow_repo):
+    repo, base, heads = shadow_repo
+    before = _refs(repo)
+    pair = [_input("GRPH-1", heads["GRPH-1"], ["c.txt"], minutes=10.0, ready_since=100.0),
+            _input("GRPH-2", heads["GRPH-2"], ["d.txt"], minutes=12.0, ready_since=160.0)]
+    out = scheduler.evaluate_group(repo, base, pair, verify=_verify(repo),
+                                   read_head=heads.get, budget=3)
+    assert out["outcome"] == "passed" and out["attribution"] is None
+    step = out["steps"][0]
+    assert step["order"] == ["GRPH-1", "GRPH-2"]
+    assert step["heads"] == [heads["GRPH-1"], heads["GRPH-2"]] and step["base"] == base
+    files = _g(repo, "ls-tree", "--name-only", step["tree"]).split()
+    assert {"c.txt", "d.txt"} <= set(files)
+    assert out["cost"]["shadow_runs"] == 1 and out["cost"]["individual_runner_minutes"] == 22.0
+    assert out["cost"]["wait_to_form_seconds"] == 60.0 and out["cost"]["isolate_seconds"] is None
+    for key, value in scheduler.SHADOW_ONLY.items():
+        assert out[key] == value
+    assert _refs(repo) == before  # no branch, trunk, tag or worktree moved
+
+
+def test_a_pair_that_fails_only_together_is_the_combinations_failure(shadow_repo):
+    repo, base, heads = shadow_repo
+    before = _refs(repo)
+    pair = [_input("GRPH-3", heads["GRPH-3"], ["a.txt"]),
+            _input("GRPH-4", heads["GRPH-4"], ["b.txt"])]
+    out = scheduler.evaluate_group(repo, base, pair, verify=_verify(repo),
+                                   read_head=heads.get, budget=3)
+    assert out["outcome"] == "failed"
+    assert out["attribution"] == {"combination": ["GRPH-3", "GRPH-4"]}
+    assert [s["outcome"] for s in out["steps"]] == ["failed", "passed", "passed"]
+    assert out["cost"]["shadow_runs"] == 3 and out["cost"]["isolate_seconds"] is not None
+    assert out["rejects"] is False and out["merges"] is False
+    assert _refs(repo) == before
+
+
+def test_a_member_that_fails_alone_is_evidence_against_it_alone(shadow_repo):
+    repo, base, heads = shadow_repo
+    pair = [_input("GRPH-1", heads["GRPH-1"], ["c.txt"]),
+            _input("GRPH-5", heads["GRPH-5"], ["bad.txt"])]
+    out = scheduler.evaluate_group(repo, base, pair, verify=_verify(repo),
+                                   read_head=heads.get, budget=3)
+    assert out["attribution"] == {"members": ["GRPH-5"]}
+
+
+def test_a_split_past_the_budget_stops_unattributed(shadow_repo):
+    repo, base, heads = shadow_repo
+    pair = [_input("GRPH-3", heads["GRPH-3"], ["a.txt"]),
+            _input("GRPH-4", heads["GRPH-4"], ["b.txt"])]
+    out = scheduler.evaluate_group(repo, base, pair, verify=_verify(repo),
+                                   read_head=heads.get, budget=1)
+    assert out["outcome"] == "failed" and out["attribution"] is None
+    assert [s.get("reason") for s in out["steps"][1:]] == ["run budget spent"] * 2
+
+
+def test_an_alembic_revision_stays_under_the_hard_hold(shadow_repo):
+    repo, base, heads = shadow_repo
+    rows = [_input("GRPH-6", heads["GRPH-6"], ["backend/alembic/versions/0002_x.py"]),
+            _input("GRPH-1", heads["GRPH-1"], ["c.txt"]),
+            _input("GRPH-2", heads["GRPH-2"], ["d.txt"])]
+    groups, excluded = scheduler.shadow_groups(rows)
+    assert excluded == {"GRPH-6": "hard-held path backend/alembic/versions/0002_x.py"}
+    assert [[m.item for m in g] for g in groups] == [["GRPH-1", "GRPH-2"]]
+
+
+def test_coupled_and_ambiguous_inputs_are_excluded():
+    rows = [ShadowInput("GRPH-1", "a" * 40, ("x.py",), ()),
+            ShadowInput("GRPH-2", "b" * 40, ("x.py",), ()),           # shares x.py
+            ShadowInput("GRPH-3", "c" * 40, None, ()),                # paths unknown
+            ShadowInput("GRPH-4", "d" * 40, ("y.py",), None),         # deps unknown
+            ShadowInput("GRPH-5", "e" * 40, ("z.py",), ("GRPH-6",)),  # depends on a peer
+            ShadowInput("GRPH-6", "f" * 40, ("w.py",), ()),
+            ShadowInput("GRPH-7", "1" * 40, ("v.py",), (), coupled=True),
+            ShadowInput("GRPH-8", "2" * 40, ("u.py",), ("GRPH-99",)),  # outside: independent
+            ShadowInput("GRPH-9", "3" * 40, ("t.py",), ())]
+    groups, excluded = scheduler.shadow_groups(rows, size=2)
+    assert set(excluded) == {"GRPH-1", "GRPH-2", "GRPH-3", "GRPH-4", "GRPH-5", "GRPH-6",
+                             "GRPH-7"}
+    assert [[m.item for m in g] for g in groups] == [["GRPH-8", "GRPH-9"]]
+    with pytest.raises(ValueError):
+        scheduler.shadow_groups(rows, size=4)
+
+
+def test_a_moved_head_discards_the_result(shadow_repo):
+    repo, base, heads = shadow_repo
+    pair = [_input("GRPH-1", heads["GRPH-1"], ["c.txt"]),
+            _input("GRPH-2", heads["GRPH-2"], ["d.txt"])]
+    seen = []
+
+    def read_head(item):  # GRPH-2 is pushed to while the group runs
+        seen.append(item)
+        return "9" * 40 if item == "GRPH-2" and len(seen) > 2 else heads[item]
+
+    out = scheduler.evaluate_group(repo, base, pair, verify=_verify(repo),
+                                   read_head=read_head, budget=3)
+    assert out["outcome"] == "stale" and out["moved"] == ["GRPH-2"]
+    assert out["steps"] == [] and out["attribution"] is None
+    assert out["approves"] is False
+
+    # Moved before it starts: nothing runs at all.
+    calls = []
+    out = scheduler.evaluate_group(repo, base, pair, verify=lambda c: calls.append(c) or True,
+                                   read_head=lambda item: "9" * 40, budget=3)
+    assert out["outcome"] == "stale" and calls == []
+
+
+def test_the_budget_never_takes_a_required_checks_runner():
+    assert scheduler.shadow_budget(5, 3, max_runs=4) == 2
+    assert scheduler.shadow_budget(2, 3, max_runs=4) == 0
+    assert scheduler.shadow_budget(None, 0, max_runs=4) == 0
+    assert scheduler.shadow_budget(9, None, max_runs=4) == 0
+    assert scheduler.shadow_budget(9, 0, max_runs=4) == 4
+
+
+def test_the_experiment_leaves_the_seat_plan_and_report_shadow_only(shadow_repo):
+    repo, base, heads = shadow_repo
+    clusters = [{"items": ["GRPH-1"], "scopes": [A]}, {"items": ["GRPH-3"], "scopes": [B]}]
+    planned = scheduler.plan(clusters, SCOPES, live_n=0, max_workers=4, capacity=None)
+    rows = [_input("GRPH-1", heads["GRPH-1"], ["c.txt"], minutes=10.0, ready_since=0.0),
+            _input("GRPH-2", heads["GRPH-2"], ["d.txt"], minutes=10.0, ready_since=30.0),
+            _input("GRPH-3", heads["GRPH-3"], ["a.txt"], minutes=10.0, ready_since=0.0),
+            _input("GRPH-4", heads["GRPH-4"], ["b.txt"], minutes=10.0, ready_since=0.0),
+            _input("GRPH-6", heads["GRPH-6"], ["backend/alembic/versions/0002_x.py"])]
+    groups, excluded = scheduler.shadow_groups(rows)
+    budget = scheduler.shadow_budget(6, 2, max_runs=4)
+    results = [scheduler.evaluate_group(repo, base, g, verify=_verify(repo),
+                                        read_head=heads.get, budget=budget) for g in groups]
+    report = scheduler.shadow_report(results, excluded)
+    assert report["groups"] == 2 and report["passed"] == 1
+    assert report["combination_failures"] == [["GRPH-3", "GRPH-4"]]
+    assert report["member_failures"] == [] and report["stale_discarded"] == 0
+    assert report["excluded"] == {"GRPH-6": "hard-held path backend/alembic/versions/0002_x.py"}
+    assert report["individual_runner_minutes"] == 40.0
+    assert report["shadow_runner_minutes"] is not None and report["isolate_seconds"] is not None
+    assert report["wait_to_form_seconds"] == 30.0
+    for key, value in scheduler.SHADOW_ONLY.items():
+        assert report[key] == value
+    # Shadow work takes no seat and changes no decision the drain makes.
+    assert scheduler.plan(clusters, SCOPES, live_n=0, max_workers=4, capacity=None) == planned
+    assert len(planned.chosen) == 2
