@@ -1,4 +1,16 @@
 import "@testing-library/jest-dom/vitest";
+import { cleanup } from "@testing-library/react";
+
+// GRPH-2996: React Query hands store-change callbacks to React through a batch it runs on a
+// setTimeout. A batch queued just before the last test's unmount ran after jsdom was torn
+// down, and React's update read `window` ("window is not defined") — an unhandled error that
+// failed a run whose every test passed. Unmount, then drain that macrotask while the window
+// exists. Covers every file that builds a QueryClient per render with no teardown of its own.
+afterAll(async () => {
+  cleanup();
+  if (vi.isFakeTimers()) vi.useRealTimers();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+});
 
 // CodeGraphView reads layout, sel, depth, iso, and cell once on mount and
 // writes them back with replaceState. A test that opens Matrix or selects a
