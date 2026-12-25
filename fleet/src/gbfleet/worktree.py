@@ -3337,6 +3337,20 @@ def shared_with_missed(repo: Path | str, base: str, ref: str, branch: str) -> li
     return sorted(set(missed) & set(own))
 
 
+def _both_commits(repo: Path | str, *refs: str) -> bool:
+    """Every ref names a commit here. merge-tree exits 1 for a ref it cannot resolve (git
+    2.53: "not something we can merge"), the same status as a conflict, so an unresolvable
+    ref is caught before it is asked — "could not ask" must not read as "conflicts"."""
+    for ref in refs:
+        if not (ref or "").strip():
+            return False
+        proc = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref.strip()}^{{commit}}"],
+                              cwd=str(repo), capture_output=True, text=True)
+        if proc.returncode != 0:
+            return False
+    return True
+
+
 def merge_tree_conflicts(repo: Path | str, ref: str, branch: str) -> bool | None:
     """Does `git merge-tree --write-tree ref branch` report a conflict?
 
@@ -3348,7 +3362,7 @@ def merge_tree_conflicts(repo: Path | str, ref: str, branch: str) -> bool | None
     of the old path on the other need not share a name in `git diff --name-only`, and
     they still conflict.
     """
-    if not (ref or "").strip() or not (branch or "").strip():
+    if not _both_commits(repo, ref, branch):
         return None
     proc = subprocess.run(
         ["git", "merge-tree", "--write-tree", ref, branch],
@@ -3367,7 +3381,7 @@ def conflicted_paths(repo: Path | str, ref: str, branch: str) -> list[str] | Non
     Empty on a clean merge. None when merge-tree could not be asked, for the same reason
     `merge_tree_conflicts` returns None: "could not ask" is not "clean".
     """
-    if not (ref or "").strip() or not (branch or "").strip():
+    if not _both_commits(repo, ref, branch):
         return None
     proc = subprocess.run(
         ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", ref, branch],
@@ -3379,6 +3393,111 @@ def conflicted_paths(repo: Path | str, ref: str, branch: str) -> list[str] | Non
         return None
     # The first line is the tree; the conflicted names follow it, one per line.
     return sorted({line.strip() for line in proc.stdout.splitlines()[1:] if line.strip()})
+
+
+@dataclass
+class GroupReplay:
+    """A group of heads replayed onto a pinned base in isolation (GRPH-2957).
+
+    Nothing here moves a ref. The intermediate merges are commit OBJECTS with no branch, tag
+    or reflog naming them, so no original branch, trunk or check can see them, and `git gc`
+    drops them. `base` and `heads` are the resolved commits, in replay order; `tree` is the
+    resulting tree and `commit` the dangling commit over it. `conflicted` is None when git
+    could not be asked — that is not a clean merge.
+    """
+
+    base: str = ""
+    heads: tuple[str, ...] = ()
+    tree: str = ""
+    commit: str = ""
+    conflicted: bool | None = None
+    reason: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.conflicted is False and bool(self.tree) and bool(self.commit)
+
+
+def _resolve_commit(repo: Path | str, ref: str) -> str:
+    if not (ref or "").strip():
+        return ""
+    return _git(repo, "rev-parse", "--verify", "--quiet", f"{ref.strip()}^{{commit}}",
+                check=False).strip()
+
+
+def replay_group(repo: Path | str, base: str, heads: list[str] | tuple[str, ...]) -> GroupReplay:
+    """Merge each of `heads`, in order, onto `base` without writing a ref (GRPH-2957).
+
+    Each step asks `merge_tree_conflicts` first, so a conflict, or a git that cannot answer,
+    stops the replay with the order so far recorded. A clean step writes its tree with
+    `merge-tree --write-tree` and a parentage-only commit object (`commit-tree`), so the next
+    head merges against what the earlier ones built — the order is part of the result.
+    """
+    pinned = _resolve_commit(repo, base)
+    resolved = tuple(_resolve_commit(repo, h) for h in heads)
+    out = GroupReplay(base=pinned, heads=resolved)
+    if not pinned:
+        out.reason = f"base {base!r} does not resolve"
+        return out
+    missing = [h for h, sha in zip(heads, resolved) if not sha]
+    if missing:
+        out.reason = f"head {missing[0]!r} does not resolve"
+        return out
+    current, tree = pinned, _git(repo, "rev-parse", f"{pinned}^{{tree}}").strip()
+    env = _identity_env(repo)
+    for sha in resolved:
+        conflict = merge_tree_conflicts(repo, current, sha)
+        if conflict is not False:
+            out.conflicted = conflict
+            out.reason = (f"{sha[:12]} conflicts with the replay so far" if conflict
+                          else f"merge-tree could not be asked for {sha[:12]}")
+            return out
+        proc = subprocess.run(["git", "merge-tree", "--write-tree", current, sha],
+                              cwd=str(repo), capture_output=True, text=True)
+        tree = proc.stdout.splitlines()[0].strip() if proc.returncode == 0 and proc.stdout else ""
+        made = subprocess.run(
+            ["git", "commit-tree", tree, "-p", current, "-p", sha,
+             "-m", "gbfleet shadow replay (no ref)"],
+            cwd=str(repo), capture_output=True, text=True, env=env,
+        ) if tree else None
+        if made is None or made.returncode != 0 or not made.stdout.strip():
+            out.reason = f"the replay could not write {sha[:12]}'s merge"
+            return out
+        current = made.stdout.strip()
+    out.conflicted, out.tree, out.commit = False, tree, current
+    return out
+
+
+def verify_in_checkout(repo: Path | str, commit: str, argv: list[str], *,
+                       timeout: float = 1800.0) -> bool | None:
+    """Run `argv` in a throwaway DETACHED checkout of `commit` (GRPH-2957).
+
+    True on exit 0, False on any other exit, None when the checkout could not be made or the
+    run timed out — "could not verify" is not a failure of the code. The checkout has no
+    branch and is removed afterwards, whatever happened.
+    """
+    import shutil
+    import tempfile
+
+    if not (commit or "").strip() or not argv:
+        return None
+    where = Path(tempfile.mkdtemp(prefix="gbfleet-shadow-"))
+    tree = where / "tree"
+    try:
+        made = subprocess.run(["git", "worktree", "add", "--detach", str(tree), commit],
+                              cwd=str(repo), capture_output=True, text=True)
+        if made.returncode != 0:
+            return None
+        try:
+            ran = subprocess.run(argv, cwd=str(tree), capture_output=True, text=True,
+                                 timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return ran.returncode == 0
+    finally:
+        subprocess.run(["git", "worktree", "remove", "--force", str(tree)],
+                       cwd=str(repo), capture_output=True, text=True)
+        shutil.rmtree(where, ignore_errors=True)
 
 
 @dataclass
