@@ -126,9 +126,23 @@ def test_compare_with_a_release_is_the_same_length_before_it_and_carries_its_lab
     assert cmp["values"]["item_count"] == {"current": 3, "baseline": 0, "difference": 3}
 
 
+def test_a_release_inside_the_period_splits_it_into_after_and_the_same_length_before(client, auth, db):
+    _seed(db)
+    at = START + timedelta(days=3)
+    r = client.get("/api/flow", params={**Q, "compare": "release", "at": at.isoformat(),
+                                        "label": "v1.5.0"}, headers=auth)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["start"] == at.isoformat() and body["end"] == END.isoformat()
+    cmp = body["comparison"]
+    assert cmp["baseline"]["end"] == at.isoformat()
+    assert cmp["baseline"]["start"] == (at - (END - at)).isoformat()
+    assert "item_count" in cmp["values"] and cmp["baseline"]["item_count"] is not None
+
+
 @pytest.mark.parametrize("params", [
     {"compare": "date"},                                          # no `at`
-    {"compare": "date", "at": (START + timedelta(days=1)).isoformat()},  # overlaps
+    {"compare": "date", "at": END.isoformat()},                   # nothing after it
     {"compare": "sometime"},
     {"kind": "epic"},
     {"start": END.isoformat(), "end": START.isoformat()},

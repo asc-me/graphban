@@ -33,6 +33,9 @@ LINEAR_API_URL = "https://api.linear.app/graphql"
 LINEAR_AUTH_URL = "https://linear.app/oauth/approve"
 LINEAR_TOKEN_URL = "https://api.linear.app/oauth/token"  # nosec B105 — an endpoint URL
 
+#: The scopes the OAuth consent asks for. The installation record lists them as its permissions.
+SCOPES = ("read", "write", "comment:create")
+
 # Canonical status mapping: Linear workflow state type → Graphban status.
 # Linear states have a `type` field: backlog, unstarted, started, completed, canceled, triage.
 # Map: backlog→backlog, unstarted→backlog, started→in_progress, completed→done,
@@ -58,6 +61,26 @@ STATUS_TO_LINEAR_STATE_TYPE: dict[str, str] = {
     "review": "started",
     "done": "completed",
 }
+
+# The constrained write-back set (PRD-P136 §Linear on the record): the tracker
+# stays authoritative, and Graphban writes back status, comments, and assignee
+# only. Description is read from the tracker and never written back.
+WRITE_BACK_FIELDS: frozenset[str] = frozenset({"status", "comment", "assignee"})
+NEVER_WRITTEN_BACK: frozenset[str] = frozenset({"description"})
+
+
+def check_write_back(field_name: str) -> None:
+    """Refuse a write-back of any field outside WRITE_BACK_FIELDS, naming why."""
+    if field_name in NEVER_WRITTEN_BACK:
+        raise LinearError(
+            f"'{field_name}' is never written back to Linear: the tracker is authoritative "
+            "and write-back is status, comments, and assignee only"
+        )
+    if field_name not in WRITE_BACK_FIELDS:
+        raise LinearError(
+            f"'{field_name}' is not in the Linear write-back set "
+            f"({', '.join(sorted(WRITE_BACK_FIELDS))})"
+        )
 
 # Linear GraphQL rate limit: 50 points/second, bucket of 1500. Queries cost 1-10 points.
 # Track remaining budget and back off when low.
@@ -185,7 +208,7 @@ def oauth_url(state: str | None = None) -> str:
         "client_id": settings.linear_client_id,
         "redirect_uri": redirect,
         "response_type": "code",
-        "scope": "read,write,comment:create",
+        "scope": ",".join(SCOPES),
         "state": state,
         "actor": "application",
     }
@@ -272,6 +295,11 @@ def link_integration(
     if webhook_secret:
         integ.webhook_secret_enc = sec.encrypt(webhook_secret)
     integ.updated_at = utcnow()
+    db.flush()
+    if org_id is None and seated_installation(db) is not None:
+        # A row already published keeps naming the token this box holds. Linking alone
+        # seats nothing: the page shows the link as a derived row until a person publishes.
+        seat_installation(db, integ)
     db.commit()
     db.refresh(integ)
     return integ
@@ -283,6 +311,8 @@ def unlink_integration(db: Session, *, org_id: str | None = None) -> bool:
     if integ is None:
         return False
     db.delete(integ)
+    if org_id is None:
+        unseat_installation(db)
     db.commit()
     return True
 
@@ -325,6 +355,10 @@ def token_fingerprint(integ: LinearIntegration) -> str | None:
     return "sha256:" + hashlib.sha256(token.encode()).hexdigest()[:16]
 
 
+#: What the tracker-shelf row lists as granted: the constrained write-back set. The derived row
+#: and the seated one carry the same list, so publishing does not change what the page shows.
+TRACKER_PERMISSIONS = ("issues:read", "status:write", "comments:write", "assignee:write")
+
 #: The id the tracker-shelf row carries. It is derived from the Linear link, never stored.
 TRACKER_INSTALLATION_PREFIX = "linear:"
 
@@ -361,7 +395,7 @@ def tracker_installation(db: Session, *, org_id: str | None = None) -> dict | No
         "read_only": False,
         "unsupported_label": None,
         "account_label": integ.workspace_name or integ.workspace_id or "",
-        "permissions": ["issues:read", "status:write", "comments:write", "assignee:write"],
+        "permissions": list(TRACKER_PERMISSIONS),
         "key_fingerprint": token_fingerprint(integ),
         "holder": "box",
         "holder_deployment_id": _box_id(db),
@@ -375,6 +409,88 @@ def tracker_installation(db: Session, *, org_id: str | None = None) -> dict | No
         "publish_conflict": None,
         "derived": "linear_link",
     }
+
+
+# ---- the installation record (GRPH-P136 "Linear on the record") ---------------------------
+#
+# Publishing seats the existing link as a stored installation: connector `linear`, held
+# by this box, the workspace as the account, `TRACKER_PERMISSIONS`, the
+# token's fingerprint (never the token), and one grant per project linked to a Linear team.
+# Seating reads only what this box already stored: it never calls Linear, and only publishing
+# seats a row — until then the page shows `tracker_installation`'s derived row. Publishing the row
+# sends that catalog row and nothing else — the token stays on the box that completed OAuth
+# and is never sent to the org (`installation_sync.transfer_credential` refuses `linear`).
+
+CONNECTOR = "linear"
+SHELF = "tracker"
+#: A grant names a team as `linear.app/<workspace id>/<team id>`: the catalog's `repo` is
+#: `host/owner/name`, and the team is what a Linear grant reaches.
+GRANT_HOST = "linear.app"
+
+
+def seated_installation(db: Session):
+    """The installation record this box's Linear link is seated on, or None: a `linear` row
+    held by this box. A catalog row another box holds is not this link's."""
+    from app.models import Installation
+    from app.services.registration import deployment_id
+
+    me = deployment_id(db)
+    return db.scalars(
+        select(Installation)
+        .where(Installation.connector == CONNECTOR, Installation.holder == "box",
+               Installation.holder_deployment_id == me)
+        .order_by(Installation.created_at, Installation.id)
+    ).first()
+
+
+def _team_grants(db: Session, integ: LinearIntegration) -> list[dict]:
+    """One grant per project linked to a Linear team of this workspace, from the stored links."""
+    from app.models import Project
+
+    stmt = select(TrackerLink).where(TrackerLink.tracker_kind == CONNECTOR)
+    if integ.org_id:
+        stmt = stmt.where(TrackerLink.org_id == integ.org_id)
+    grants = []
+    for link in db.scalars(stmt.order_by(TrackerLink.id)):
+        team = (link.tracker_team_id or "").strip()
+        if not team or "/" in team or db.get(Project, link.project_id) is None:
+            continue
+        grants.append({"project_id": link.project_id, "reach": "unknown",
+                       "repo_url": f"{GRANT_HOST}/{integ.workspace_id or 'workspace'}/{team}"})
+    return grants
+
+
+def seat_installation(db: Session, integ: LinearIntegration | None = None):
+    """Seat this box's Linear link on the installation record, or bring that seat up to date.
+
+    Only the self-host link (`org_id` NULL) is this box's to seat. Returns None when there is
+    no link or no token. Reads stored rows only: no Linear call. Flushes; the caller commits."""
+    from app.services import projects
+
+    integ = integ if integ is not None else get_integration(db)
+    if integ is None or integ.org_id is not None or not integ.token_set:
+        return None
+    seated = seated_installation(db)
+    return projects.save_installation(
+        db, connector=CONNECTOR, shelf=SHELF, account_label=integ.workspace_name or "",
+        permissions=list(TRACKER_PERMISSIONS),
+        key_fingerprint=token_fingerprint(integ),
+        holder="box", grants=_team_grants(db, integ),
+        installation_id=seated.id if seated is not None else None)
+
+
+def unseat_installation(db: Session) -> None:
+    """Unlinking forgets the token, so its seat goes too. A seat the console holds a version
+    of is the org's catalog row as well: it is left for the catalog to retire, with no
+    fingerprint, since the token it named is gone. Flushes; the caller commits."""
+    seated = seated_installation(db)
+    if seated is None:
+        return
+    if seated.base_hash is None:
+        db.delete(seated)
+    else:
+        seated.key_fingerprint = None
+    db.flush()
 
 
 def touch_webhook(db: Session, *, org_id: str | None = None) -> None:
@@ -581,7 +697,10 @@ def update_issue_status(
     team_id: str,
 ) -> dict:
     """Update an issue's status. Maps Graphban status → Linear workflow state.
-    Returns the updated issue data."""
+    Returns the updated issue data with `canonical_status`: the Graphban status the
+    resulting Linear state type maps to through LINEAR_STATE_TYPE_TO_STATUS — the
+    tracker's state, not the requested one, is what Graphban records."""
+    check_write_back("status")
     if target_status not in VALID_STATUSES:
         raise LinearError(f"Invalid status: {target_status}")
     states = fetch_team_states(client, team_id)
@@ -593,11 +712,15 @@ def update_issue_status(
     result = data.get("issueUpdate", {})
     if not result.get("success"):
         raise LinearError("Linear issueUpdate (status) returned success=false")
-    return result.get("issue", {})
+    issue = dict(result.get("issue") or {})
+    state_type = (issue.get("state") or {}).get("type") or target_type
+    issue["canonical_status"] = LINEAR_STATE_TYPE_TO_STATUS.get(state_type, "backlog")
+    return issue
 
 
 def add_comment(client: LinearClient, issue_id: str, body: str) -> dict:
     """Add a comment to a Linear issue."""
+    check_write_back("comment")
     data = client.graphql(_ADD_COMMENT_MUTATION, {"issueId": issue_id, "body": body})
     result = data.get("commentCreate", {})
     if not result.get("success"):
@@ -611,6 +734,7 @@ def update_assignee(
     assignee_id: str | None,
 ) -> dict:
     """Update an issue's assignee. Pass None to unassign."""
+    check_write_back("assignee")
     data = client.graphql(_UPDATE_ASSIGNEE_MUTATION, {"id": issue_id, "assigneeId": assignee_id})
     result = data.get("issueUpdate", {})
     if not result.get("success"):

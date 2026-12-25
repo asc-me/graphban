@@ -465,3 +465,75 @@ def test_reopening_a_removed_link_writes_the_create_again(client, auth):
         assert project_links_svc.filing_block(s, source, target) is None
     finally:
         s.close()
+
+
+def test_a_person_reads_and_writes_the_contract_through_the_link(client, auth):
+    source = _project(client, auth, "Contract Source")
+    target = _project(client, auth, "Contract Target")
+    link_id = client.post(
+        f"/api/projects/{source}/links", json={"to_project_id": target}, headers=auth,
+    ).json()["id"]
+    me = client.get("/api/auth/me", headers=auth).json()["id"]
+
+    linker = _register(client, "Tess Lee", "tess-contract@example.com", "tesscontract")
+    tess = client.get("/api/auth/me", headers=linker).json()["id"]
+    stranger = _register(client, "Uma Lee", "uma-contract@example.com", "umacontract")
+    s = SessionLocal()
+    try:
+        s.add(Membership(user_id=tess, project_id=source, role="member", access="write"))
+        s.commit()
+    finally:
+        s.close()
+
+    from app.services import lines as lines_svc
+    s = SessionLocal()
+    try:
+        lines_svc.create_line(s, target)
+    finally:
+        s.close()
+
+    url = f"/api/project-links/{link_id}/contract"
+    # a person who can read neither project gets 404 on both routes
+    assert client.get(url, headers=stranger).status_code == 404
+    assert client.put(url, json={"body": "x"}, headers=stranger).status_code == 404
+
+    # owner writes a version stamped user:<id>; the linking person reads it
+    put = client.put(url, json={"body": "Contract v1"}, headers=auth)
+    assert put.status_code == 200, put.text
+    assert put.json()["edited"] is True
+    got = client.get(url, headers=linker)
+    assert got.status_code == 200, got.text
+    assert got.json()["body"] == "Contract v1"
+    assert got.json()["attached"] is True
+    from app.models import Document
+    s = SessionLocal()
+    try:
+        docs = list(s.scalars(select(Document).where(Document.kind == "contract")))
+        assert [d.created_by for d in docs] == [f"user:{me}"]
+    finally:
+        s.close()
+
+    # the linking person files a fix on the owner and stores no version
+    proposed = client.put(url, json={"body": "Contract v2"}, headers=linker)
+    assert proposed.status_code == 200, proposed.text
+    filed = proposed.json()["filed"]
+    assert filed["project_id"] == target
+    assert proposed.json()["edited"] is False
+    s = SessionLocal()
+    try:
+        assert s.scalar(select(Document).where(
+            Document.kind == "contract", Document.version == 2)) is None
+    finally:
+        s.close()
+    assert client.get(url, headers=linker).json()["body"] == "Contract v1"
+
+    # filing does not let that person read the owner's items: the filed item
+    # itself is 404 to them and 200 to the owner
+    owner_read = client.get(f"/api/items/{filed['id']}", headers=auth)
+    assert owner_read.status_code == 200, owner_read.text
+    assert owner_read.json()["project_id"] == target
+    assert owner_read.json()["kind"] == "fix"
+    assert "Contract v2" in owner_read.json()["description"]
+    assert owner_read.json()["reporter"]["name"] == "Tess Lee"
+    linker_read = client.get(f"/api/items/{filed['id']}", headers=linker)
+    assert linker_read.status_code == 404, linker_read.text

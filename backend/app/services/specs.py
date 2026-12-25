@@ -2,7 +2,8 @@
 
 `library` is the one list the Specs page reads (GRPH-1318): PRD rows, the preamble,
 design-set documents, and (GRPH-2997) reference documents and link contracts, with each PRD's sync fact and no document bodies. `prd_facts`,
-`preamble_view`, and `design_set_view` are the Spec reader (GRPH-1319). Every write goes
+`preamble_view`, and `design_set_view` are the Spec reader (GRPH-1319), and `reference_view`
+is its read of one reference document (GRPH-2998). Every write goes
 through the owning service (`prds`, `design_sets`, `documents`); nothing here writes.
 `sync_storage.status` may create an empty config row on its first read. That is the only
 side effect, and this module never runs a sync.
@@ -21,6 +22,7 @@ from app import errors
 from app.hashing import content_hash
 from app.models import DesignAcceptance, DesignSet, Document
 from app.services import design_sets as design_svc
+from app.services import documents as documents_svc
 from app.services import prds as prd_svc
 from app.services import spec_pull
 
@@ -96,6 +98,58 @@ def preamble_view(db: Session, project_id: str) -> dict | None:
         "history": [{"version": r.version, "content_hash": r.content_hash,
                      "created_by": r.created_by, "governing": r.governing} for r in rows],
         "stale_sets": pinned_old,
+    }
+
+
+def _reference_text(doc: Document) -> str | None:
+    """The reference document's text, when the row's chunks rebuild it; else None.
+
+    The row keeps `documents.extract`'s sections, not the text as written, and extraction
+    drops the spacing around a heading. So two shapes are tried, and a shape counts only
+    when it hashes to the row: `documents.body_text` (a heading directly over its text), and
+    a blank line after each heading with the pieces of one long section joined back.
+    Anything else is not guessed at: the caller says `unreadable` and returns the sections.
+    """
+    chunks = sorted(doc.chunks, key=lambda c: c.ordinal)
+    merged: list[tuple[str, str]] = []
+    for c in chunks:
+        if merged and c.heading and merged[-1][0] == c.heading:
+            merged[-1] = (c.heading, f"{merged[-1][1]}\n\n{c.text}")
+        else:
+            merged.append((c.heading, c.text))
+    spaced = "\n\n".join(f"## {h}\n\n{t}" if h else t for h, t in merged)
+    for text in (documents_svc.body_text(doc), spaced):
+        if content_hash(text) == doc.content_hash:
+            return text
+    return None
+
+
+def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
+    """One reference document as the reader shows it (GRPH-2998): the body state, the body
+    when it hashes to its row, the sections the row holds, and every version of its title.
+
+    `documents.get_document` is the agent read and returns any kind. This one is the person's
+    read and serves `reference` only: a contract is read through its link, and the preamble
+    and set constraints have their own views. Another project's id, or another kind, is
+    NotFound. `history` is oldest first; `current` marks the newest version, which is the one
+    search reads, and each row's `id` opens that version here.
+    """
+    doc = db.get(Document, doc_id)
+    if doc is None or doc.project_id != project_id or doc.kind != documents_svc.REFERENCE:
+        raise errors.NotFound(f"reference document not found in this project: {doc_id}")
+    rows = list(db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == documents_svc.REFERENCE,
+        Document.set_id == doc.set_id, Document.screen == doc.screen,
+    ).order_by(Document.version)))
+    newest = rows[-1].id if rows else doc.id
+    return {
+        "id": doc.id, "kind": doc.kind, "title": doc.title, "version": doc.version,
+        "content_hash": doc.content_hash, "created_by": doc.created_by,
+        "sections": [{"heading": c.heading, "text": c.text}
+                     for c in sorted(doc.chunks, key=lambda c: c.ordinal)],
+        **_body(_reference_text(doc), doc.content_hash, doc.blob_status),
+        "history": [{"id": r.id, "version": r.version, "content_hash": r.content_hash,
+                     "created_by": r.created_by, "current": r.id == newest} for r in rows],
     }
 
 
