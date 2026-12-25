@@ -433,34 +433,54 @@ def s3_from_settings(settings) -> S3Store:
 
 
 class MemoryStore(SpecStore):
-    """Objects in a dict. For tests and for a dry run; nothing outlives the process."""
+    """Objects in a dict. For tests and for a dry run; nothing outlives the process.
+
+    It ships with the port's conformance suite (`tests/test_spec_store.py`, GRPH-3020) and
+    passes it like any other adapter. A path in `unreadable` is held but cannot be read: `get`
+    raises `Unreadable` and `list` names it with an `error` and no hash, as a disk or a bucket
+    would answer for an object it holds and cannot read."""
 
     name = "memory"
 
     def __init__(self, objects: dict[str, bytes] | None = None):
         self.objects: dict[str, bytes] = {}
+        self.unreadable: set[str] = set()
         for path, data in (objects or {}).items():
             self.put(path, data)
 
     def list(self, prefix: str = "") -> list[ObjectInfo]:
-        return [{"path": p, "hash": content_hash(d), "size": len(d)}
-                for p, d in sorted(self.objects.items()) if p.startswith(prefix)]
+        out: list[ObjectInfo] = []
+        for p, d in sorted(self.objects.items()):
+            if not p.startswith(prefix):
+                continue
+            if p in self.unreadable:
+                out.append({"path": p, "hash": None, "size": len(d),
+                            "error": f"{p}: held but unreadable"})
+            else:
+                out.append({"path": p, "hash": content_hash(d), "size": len(d)})
+        return out
 
     def get(self, path: str) -> bytes | None:
-        return self.objects.get(check_path(path))
+        path = check_path(path)
+        if path in self.unreadable and path in self.objects:
+            raise Unreadable(f"{path}: held but unreadable")
+        return self.objects.get(path)
 
     def put(self, path: str, data: bytes, if_hash: str | None = None) -> str:
         path = check_path(path)
         if if_hash is not None:
-            current = self.objects.get(path)
+            current = self.get(path)
             actual = content_hash(current) if current is not None else None
             if actual != if_hash:
                 raise HashMismatch(path, if_hash, actual)
         self.objects[path] = bytes(data)
+        self.unreadable.discard(path)
         return content_hash(data)
 
     def delete(self, path: str) -> None:
-        self.objects.pop(check_path(path), None)
+        path = check_path(path)
+        self.objects.pop(path, None)
+        self.unreadable.discard(path)
 
     def exists(self, path: str) -> bool:
         return check_path(path) in self.objects
