@@ -675,8 +675,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "related_work",
         "description": (
-            "Items related to a given item by shared touchpoints (files/globs/modules it affects) "
-            "and typed links, best-first — the code-neighborhood around a task. Read-only."
+            "Items sharing touchpoints or links with one, best-first. Read-only. Only dependency "
+            "rows are full; others: id/title/status/project_id/tags, score/shared/link_types."
         ),
         "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
     },
@@ -4588,11 +4588,22 @@ def tool_suggest_next(call: ToolCall) -> Any:
 def tool_related_work(call: ToolCall) -> Any:
     db, args, key, readable = call.db, call.args, call.key, call.readable
     item = _scoped_item(db, args["id"], readable, key=key, tool="related_work")
-    rel = cluster_svc.related_items(db, item, item.project_id)
+    rel = cluster_svc.related_items(db, item, item.project_id, light=True)
     return {"results": [
-        {**_item_dict(r["item"]), "score": r["score"], "shared": r["shared"], "link_types": r["link_types"]}
+        {**(_item_dict(r["item"]) if "dependency" in r["link_types"] else _related_small(r["item"])),
+         "score": r["score"], "shared": r["shared"], "link_types": r["link_types"]}
         for r in rel
     ]}
+
+
+def _related_small(item) -> dict:
+    """A `related_work` row for an item joined only by shared files or a non-dependency link
+    (GRPH-2964). Every item touching a hub file came back whole, evidence included: 8-14 MB
+    and 11-32 s an answer, so a drain's dependency check timed out. A dependency row stays
+    full — gbfleet's deps.py reads its commits and PR, and drains already running must not
+    need an upgrade."""
+    return {"id": item.key, "title": item.title, "status": item.status,
+            "project_id": item.project_id, "tags": item.tags}
 
 
 def tool_next_cluster(call: ToolCall) -> Any:
