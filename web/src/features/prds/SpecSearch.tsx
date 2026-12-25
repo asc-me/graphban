@@ -151,7 +151,7 @@ function Hit({ hit, q }: { hit: SpecSearchHit; q: string }) {
         <span className="font-mono text-[10px] uppercase tracking-wide text-faint" data-testid="spec-hit-kind">
           {hitKindLabel(hit)}
         </span>
-        {id && <span className="font-mono text-[11px] text-muted-2">{id}</span>}
+        {id && <span className="font-mono text-[10px] text-muted-2">{id}</span>}
         {hit.title && <span className="min-w-0 truncate text-[13px] text-fg-2">{hit.title}</span>}
       </span>
       <span className="mt-0.5 block text-[13px] font-medium text-fg" data-testid="spec-hit-heading">
