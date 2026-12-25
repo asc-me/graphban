@@ -1753,6 +1753,11 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                 # GRPH-1501: the check could not run; it was rerun, so wait for it.
                 waiting.append(row)
                 continue
+            if planner is not None and _take_attestation_failure(
+                    repo, branch, item, head, logged):
+                # GRPH-3025: scans passed, the box refused the receipt. Not the branch's fault.
+                waiting.append(row)
+                continue
             if planner is not None and _return_or_block_ci_red(
                     planner, row, head, job, agent_id,
                     repo=repo, branch=branch):
@@ -1798,13 +1803,23 @@ def read_job_log(repo: Path, job_id: str) -> subprocess.CompletedProcess:
     return got
 
 
-def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
+#: The step's own message when the scanners passed and only the attestation write failed
+#: (`scan_ci._attest_error`, GRPH-3025). It is the box that failed, not the branch.
+_ATTEST_WRITE_FAILURE = re.compile(
+    r"scans_clean attestation failed.{0,400}?This is not a scan finding", re.S)
+#: Reruns of an attestation-write failure per head before the item is held, not bounced.
+ATTEST_RERUN_LIMIT = 3
+
+
+def transport_flake_jobs(repo: Path, branch: str, *, pattern=None,
+                         stderr_ok: bool = True) -> list[str]:
     """Job ids of failed checks whose log shows a transport error and no test failure.
 
     GRPH-1501: a check that could not talk to the server did not run, which is not a fail.
     A log with any pytest `FAILED` or `ERROR <nodeid>` line is a real failure and is never listed.
     """
     from . import propose
+    pattern = pattern or _TRANSPORT_ERROR
     not_failed = propose._PASSING | propose._RUNNING
     try:
         done = propose._pr_view(repo, branch, "statusCheckRollup")
@@ -1828,14 +1843,54 @@ def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
         except (OSError, subprocess.SubprocessError):
             return []
         if got.returncode != 0:
-            if not _TRANSPORT_ERROR.search(got.stderr or ""):
+            if not stderr_ok or not pattern.search(got.stderr or ""):
                 return []
         else:
             log = _ANSI.sub("", got.stdout or "")
-            if _failed_tests_from_log(log) or not _TRANSPORT_ERROR.search(log):
+            if _failed_tests_from_log(log) or not pattern.search(log):
                 return []
         jobs.append(m.group(1))
     return jobs
+
+
+def _take_attestation_failure(repo: Path, branch: str, item: str, head: str,
+                              logged: set) -> bool:
+    """True when the red is only a failed attestation write after clean scans (GRPH-3025).
+
+    The job's own log says "This is not a scan finding": the box answered 502/503/504 on every
+    write. That is not a branch defect, so it is never bounced and never counts an attempt.
+    The job is rerun up to `ATTEST_RERUN_LIMIT` times per head; after that the item waits in
+    review, named in the log as an attestation-write failure, until a person or the box acts.
+    """
+    from . import propose
+    if not branch:
+        return False
+    jobs = transport_flake_jobs(repo, branch, pattern=_ATTEST_WRITE_FAILURE,
+                                stderr_ok=False)
+    if not jobs:
+        return False
+    n = 0
+    while ("ci_attest_rerun", item, f"{head}#{n + 1}") in logged:
+        n += 1
+    if n < ATTEST_RERUN_LIMIT:
+        logged.add(("ci_attest_rerun", item, f"{head}#{n + 1}"))
+        for job in jobs:
+            try:
+                propose._gh(repo, "run", "rerun", "--job", job)
+            except (OSError, subprocess.SubprocessError):
+                break
+        observe.emit("review_ci_attestation_rerun", item=item, commit=head,
+                     detail=f"{item}: attestation-write failure, not a scan finding, at "
+                            f"{head[:12]}; rerun {','.join(jobs)} ({n + 1}/{ATTEST_RERUN_LIMIT})")
+    else:
+        key = ("ci_attest_held", item, head)
+        if key not in logged:
+            logged.add(key)
+            observe.emit("review_ci_attestation_held", item=item, commit=head,
+                         detail=f"{item}: attestation write to the box still failing at "
+                                f"{head[:12]} after {ATTEST_RERUN_LIMIT} reruns; scans were "
+                                "clean. Held in review, not bounced.")
+    return True
 
 
 def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged: set) -> bool:
