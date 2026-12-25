@@ -320,9 +320,11 @@ def merged_landed(repo):
     """`(branch, head) -> bool | None` for `DrainLeases(landed=…)` (GRPH-2677).
 
     True when the branch's PR is MERGED and the remote head's tree is exactly the merge
-    commit's tree: the move carries nothing a person needs to look at, so a lapsed lease on
-    it is taken, not held. False when the forge could be read and the PR is not merged, or
-    the trees could be read and differ. None when any of it could not be read — an unread
+    commit's tree, or merging the head into the merge commit's first parent is clean and gives
+    exactly that tree (main moved before the squash, GRPH-2989): the move carries nothing a
+    person needs to look at, so a lapsed lease on it is taken, not held. False when the forge
+    could be read and the PR is not merged, or the trees could be read and the head carries
+    work the merge does not. None when any of it could not be read — an unread
     landing is not a landed one, and the hold stands.
 
     `head` is the last commit the lease holder reported: it tells this branch's PR apart from
@@ -358,7 +360,26 @@ def merged_landed(repo):
                                  f"{merge}^{{tree}}", check=False).strip()
         if not tip_tree or not merge_tree:
             return None
-        return tip_tree == merge_tree
+        if tip_tree == merge_tree:
+            return True
+        # Main may have moved between the head's last merge from trunk and the squash
+        # (GRPH-2989): the trees then differ by other work that landed first. The head has
+        # landed when merging it into the merge commit's first parent is clean and gives
+        # exactly the merge commit's tree.
+        parent = wt_mod._git(repo, "rev-parse", "--verify", "--quiet", f"{merge}^1",
+                             check=False).strip()
+        if not parent:
+            return None
+        proc = wt_mod._bounded_git(
+            ["git", "merge-tree", "--write-tree", parent, named.sha], repo)
+        if proc.returncode == 1:
+            return False  # conflicts: the head carries work the merge does not
+        if proc.returncode != 0:
+            return None
+        replayed = (proc.stdout.splitlines() or [""])[0].strip()
+        if not replayed:
+            return None
+        return replayed == merge_tree
 
     return landed
 
@@ -439,7 +460,7 @@ class DrainLeases:
     supervisor's Graphban client (`post_cluster_lease`, `post_drain_host`); `tip(branch)` is how
     a moved branch is read (`remote_tip(repo)`), injectable so the decision is tested without git.
     `landed(branch, head)` is how a moved branch whose work already landed is read
-    (`merged_landed(repo)`, GRPH-2677): its PR merged and the head's tree the merge commit's.
+    (`merged_landed(repo)`, GRPH-2677/2989): its PR merged and the head's work in the merge commit.
     Every failure to reach the server fails CLOSED: a cluster whose lease was not granted is
     never seated, an unread remote tip never takes a lapsed lease, and an unread landing is
     not a landed one — the hold stands.
