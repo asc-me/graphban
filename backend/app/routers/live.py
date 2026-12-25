@@ -31,6 +31,23 @@ def get_live(project_id: str, user: str | None = None,
         raise HTTPException(500, "live board could not be composed") from exc
 
 
+@router.get("/rooms")
+def get_live_rooms(project_id: str,
+                   db: Session = Depends(get_db),
+                   current: User = Depends(get_current_user)):
+    """The Live rooms (GRPH-P144): the board for one project and every project linked to
+    it in either direction, one link deep. A linked project the caller cannot read is left
+    out entirely. Same posture and failure rule as the single board."""
+    authz.require_readable(db, current.id, project_id)
+    readable = frozenset(authz.readable_project_ids(db, current.id))
+    try:
+        return live_svc.rooms(db, project_id, readable=readable, viewer_id=current.id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(500, "live rooms could not be composed") from exc
+
+
 @router.get("/stages")
 def get_live_stages(project_id: str,
                     db: Session = Depends(get_db),
