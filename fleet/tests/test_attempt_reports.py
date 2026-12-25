@@ -757,3 +757,79 @@ def test_the_child_event_names_the_directory_that_child_wrote_to(
         assert event["log_dir"], "the event does not say where this child's output is"
         said = (Path(event["log_dir"]) / "stdout.log").read_text(encoding="utf-8").strip()
         assert said == Path(event["worktree"]).name
+
+
+def test_the_exit_post_carries_setup_and_test_seconds(recorded, tmp_path: Path):
+    """GRPH-2981: both ride the exit post already sent. Sabotage: drop either kwarg and fail."""
+    fleet, posts = recorded
+    child = _exited()
+    child.log_dir = tmp_path
+    child.setup_seconds = 4.5
+    (tmp_path / "test-seconds").write_text("1.5\n2.0\n", encoding="utf-8")
+    _tick(fleet.client, [child])
+
+    report = [b for path, b in posts if b.get("enrolment_id")][0]
+    assert report["setup_seconds"] == 4.5
+    assert report["test_seconds"] == 3.5
+
+
+def test_an_untimed_child_reports_no_split_rather_than_zero(recorded, tmp_path: Path):
+    fleet, posts = recorded
+    child = _exited()
+    child.log_dir = tmp_path
+    _tick(fleet.client, [child])
+
+    report = [b for path, b in posts if b.get("enrolment_id")][0]
+    assert report.get("setup_seconds") is None and report.get("test_seconds") is None
+
+
+def _counted(client: Graphban, seen: list) -> Graphban:
+    """`client` with every request it sends (MCP or REST) appended to `seen` as `(path, tool)`."""
+    inner = client.transport.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else {}
+        seen.append((request.url.path, (body.get("params") or {}).get("name")))
+        return inner(request)
+
+    return Graphban("http://gb.invalid", KEY, allowed=ALLOWED_TOOLS,
+                    transport=httpx.MockTransport(handler))
+
+
+@pytest.mark.parametrize("kind", ["prd", "line", "drain"])
+def test_step_timings_add_no_server_call_to_a_cycle_on_a_prd_line_or_drain_run(
+        kind, git_repo: Path, tmp_path: Path, scripts):
+    """GRPH-2981 acceptance: a test counts server calls over one cycle on a `--prd`, a
+    `--line` and a `--drain` run and finds no more than before the change.
+
+    One cycle is one `watch_tick` over an exited child, the part of a cycle this change
+    touches; the run kind only picks `scope_prd` (set on `--prd`, none on `--line` and `--drain`), and none of them reads
+    items for the timings. "Before" is the same tick with neither duration known (an older
+    gbfleet), so the exit post carries no timing fields. The requests must be identical, and
+    the timed one must carry the fields on the post already sent.
+
+    Sabotage: send the timings in a second `post_attempt` (or fetch the item to find them)
+    and the timed tick makes more requests than the untimed one.
+    """
+    def one_cycle(timed: bool) -> tuple[list, dict]:
+        workspace = tmp_path / f"ws-{timed}"
+        posts: list = []
+        seen: list = []
+        client = _counted(_recording_server(workspace, posts), seen)
+        child = _exited()
+        if timed:
+            child.setup_seconds = 4.5
+        wave = Wave()
+        # `--prd` hands the tick its PRD; `--line` and `--drain` run with none.
+        watch_tick(wave, [child], Limits(), client, debug=False,
+                   scope_prd="GRPH-P1" if kind == "prd" else None)
+        reports = [b for _p, b in posts if b.get("enrolment_id")]
+        assert len(reports) == 1, reports
+        return seen, reports[0]
+
+    before, plain = one_cycle(False)
+    after, timed = one_cycle(True)
+    assert len(after) <= len(before), f"{kind}: {len(after)} calls vs {len(before)} before"
+    assert after == before
+    assert timed["setup_seconds"] == 4.5
+    assert "setup_seconds" not in plain or plain["setup_seconds"] is None

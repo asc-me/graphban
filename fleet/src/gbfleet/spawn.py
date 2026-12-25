@@ -336,6 +336,22 @@ def inherited_environment(launch: Launch, base: dict[str, str] | None = None) ->
     return {**{k: v for k, v in base.items() if k not in drop}, **launch.env}
 
 
+TEST_SECONDS_FILE = "test-seconds"
+
+
+def timed_test_seconds(log_dir: Path | str) -> float | None:
+    """Total seconds the child's declared test commands ran, or None when none were timed.
+
+    None is not zero: a vendor CLI that runs its own tests is not timed, and reporting 0 for it
+    would claim a measurement nobody made.
+    """
+    try:
+        lines = (Path(log_dir) / TEST_SECONDS_FILE).read_text(encoding="utf-8").split()
+        return round(sum(float(x) for x in lines), 3) if lines else None
+    except (OSError, ValueError):
+        return None
+
+
 @dataclass
 class Child:
     adapter: str
@@ -436,6 +452,9 @@ class Child:
     #: PRD-41 S1. Set by the on-exit reap so the exit post can carry the diff; None
     #: until then, which the server stores as null rather than as a zero-file shape.
     diff_shape: dict | None = None
+    #: GRPH-2981. Seconds spent preparing the worktree before launch; None when not measured
+    #: (an adopted child). Not persisted.
+    setup_seconds: float | None = None
     #: Monotonic time this process last posted `kind=lease` (GRPH-1116). 0 means it
     #: has not, so the next watch tick posts immediately. Not persisted: an adopted
     #: child starts at 0 and posts on the first tick, which is the right gap to close
@@ -523,6 +542,9 @@ def spawn(
     # The shim goes on LAST so nothing downstream can put the real binary back in front
     # (GRPH-818). One place, because a second env-building site is a second thing to forget.
     env = shim_mod.environment(inherited_environment(launch), shim_dir)
+    # GRPH-2981: where a child's declared test runs append their duration. Beside its logs,
+    # never inside the worktree, which is salvaged into the child's own branch.
+    env["GBFLEET_TEST_SECONDS_FILE"] = str(log_dir / TEST_SECONDS_FILE)
     started = time.monotonic()
     stdin = subprocess.DEVNULL
     if launch.stdin_file is not None:

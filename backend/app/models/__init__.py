@@ -3915,6 +3915,11 @@ class AttemptTelemetry(Base):
     #: GRPH-2447: the adapter's own "context is full" signal for this attempt, posted at
     #: child exit. NULL means the adapter reported none; the rework after a true one is fresh.
     context_full: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    #: GRPH-2981 (P146). Seconds `gbfleet` spent preparing this child's worktree, and seconds
+    #: the child's declared test commands ran. NULL is not measured (an older `gbfleet`, or an
+    #: agent it did not start) and never a zero.
+    setup_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    test_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     derived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
