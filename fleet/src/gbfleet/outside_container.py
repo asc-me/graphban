@@ -60,7 +60,7 @@ TOKEN_MARGIN_SEC = 300
 MODEL_TARGETS = ("api.anthropic.com:443",)
 OUTSIDE_ADAPTERS = ("claude",)
 #: The one credential variable, passed by name.
-TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"  # nosec B105 - a variable name, not its value
 #: The image the reviewer runs in: `gbfleet` and its Python, nothing of the host's. Built by the
 #: operator (docs/fleet-adapters.md); the `claude` binary is mounted read-only into it.
 DEFAULT_IMAGE = "gbfleet-outside-reviewer:latest"
@@ -68,7 +68,7 @@ PROXY_IMAGE = "python:3.12-alpine"
 PROXY_PORT = 3128
 #: Where the host's Docker answers for its own address on an ordinary network.
 HOST_ALIAS = "host.docker.internal"
-_LOCAL_NAMES = ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+_LOCAL_NAMES = ("localhost", "127.0.0.1", "::1", "0.0.0.0")  # nosec B104 - names recognised as this host, never bound
 
 #: Host paths (relative to the home folder) no container mount may reach: logins and keys.
 _SECRET_DIRS = (".ssh", ".config/gh", ".claude", ".docker", ".aws", ".gnupg", ".config/gcloud",
@@ -267,7 +267,7 @@ def network_create_argv(docker: str, net: str) -> list[str]:
 def _hardening(user: str) -> list[str]:
     return ["--read-only", "--user", user, "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--pids-limit", "512",
-            "--memory", "4g", "--cpus", "2", "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g"]
+            "--memory", "4g", "--cpus", "2", "--tmpfs", "/tmp:rw,nosuid,nodev,size=1g"]  # nosec B108 - a tmpfs inside the container, not a host temp path
 
 
 def proxy_argv(docker: str, *, name: str, net: str, allowed: list[str], exempt: list[str],
