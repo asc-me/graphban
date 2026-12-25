@@ -5491,6 +5491,56 @@ class DocumentChunk(Base):
     document: Mapped[Document | None] = relationship(back_populates="chunks")
 
 
+class Citation(Base):
+    """One citation in one stored body, at the version that was saved (GRPH-3007, P142).
+
+    Derived from stored bodies and rebuilt from them: never the source of truth. A save
+    replaces the rows of its source, so the rows of a source are those of its current text.
+    `source_kind` is prd | item | preamble | reference | contract; `source_id` is the PRD,
+    item or document row id (a document version is its own row). `target_kind`/`target_ref`/
+    `target_section` are the parsed token (`@prd:<ref>#<section>`); a token that does not
+    parse keeps an empty kind. `status`/`reason` are from the last check: resolved |
+    unresolved | unchecked (written by the migration, which runs no lookup).
+    """
+
+    __tablename__ = "citations"
+    __table_args__ = (
+        Index("ix_citations_source", "project_id", "source_kind", "source_id"),
+        Index("ix_citations_target", "target_kind", "target_ref"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # A foreign key so `delete_project` purges the project's rows with it.
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    source_kind: Mapped[str] = mapped_column(String)
+    source_id: Mapped[str] = mapped_column(String)
+    source_hash: Mapped[str] = mapped_column(String, default="", server_default="")
+    token: Mapped[str] = mapped_column(Text)
+    target_kind: Mapped[str] = mapped_column(String, default="", server_default="")
+    target_ref: Mapped[str] = mapped_column(String, default="", server_default="")
+    target_section: Mapped[str] = mapped_column(Text, default="", server_default="")
+    status: Mapped[str] = mapped_column(String, default="unchecked", server_default="unchecked")
+    reason: Mapped[str] = mapped_column(String, default="", server_default="")
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CitationIndexState(Base):
+    """Whether the citation table is built (GRPH-3007). One row, `id = "box"`.
+
+    No row, or `state = "not_built"`, is not built: a failed migration or a rebuild in
+    progress. Reads then report `cited_by_state: "not_built"`, never an empty list. Saves
+    are never blocked by it and write their own rows regardless.
+    """
+
+    __tablename__ = "citation_index_state"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    state: Mapped[str] = mapped_column(String, default="not_built", server_default="not_built")
+    reason: Mapped[str] = mapped_column(String, default="", server_default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class PlatformRuleRollup(Base):
     """A library rule's effect across every org that opted in (PRD-P63 D8, on PRD-38 D13).
 

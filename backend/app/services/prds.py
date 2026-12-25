@@ -141,6 +141,10 @@ def create_prd(
     db.flush()
     db.add(PrdVersion(prd_id=prd.id, project_id=project_id, version="v0.1", date="just now",
                       note=note, body=content))
+    from app.services import citations as citations_svc
+
+    citations_svc.record(db, project_id=project_id, source_kind="prd", source_id=prd.id,
+                         body=content)  # GRPH-3007; never refuses the PRD
     db.commit()
     db.refresh(prd)
     return prd
@@ -332,11 +336,19 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
     # Stamped only when the text actually differs (GRPH-430). A caller that saves the whole
     # object every keystroke, or echoes an unchanged body back, must not read as an edit —
     # otherwise "the body has absorbed the grill" becomes true by autosave.
-    if fields.get("body") is not None and fields["body"] != prd.body:
+    body_changed = fields.get("body") is not None and fields["body"] != prd.body
+    if body_changed:
         prd.body_updated_at = utcnow()
     for key in ("title", "status", "body"):
         if fields.get(key) is not None:
             setattr(prd, key, fields[key])
+    if body_changed:
+        from app.services import citations as citations_svc
+
+        # GRPH-3007: the saved body's citations replace the old ones, whether or not the
+        # table is built (a save during a rebuild is never blocked); never refuses the save.
+        citations_svc.record(db, project_id=prd.project_id, source_kind="prd",
+                             source_id=prd.id, body=prd.body)
     db.commit()
     db.refresh(prd)
     return prd
