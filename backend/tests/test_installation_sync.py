@@ -672,6 +672,60 @@ def test_the_stop_lifts_when_the_consoles_row_changes_and_not_before(db, console
     assert _token(db, console).status == "ok"
 
 
+def test_a_new_consent_lifts_the_stop_on_a_row_whose_publish_was_refused(db, console, linked):
+    """GRPH-2854: a refused publish keeps this box's change, and the pulled row is not written
+    over it — but the console's row moving is still the new consent, so the stop lifts."""
+    console.put("ins_a")
+    _pull(db, console)
+    inst = db.get(Installation, "ins_a")
+    inst.publish_conflict, inst.publish_current_hash = "stale_base_hash", inst.base_hash
+    inst.account_label = "this box's change"
+    db.commit()
+    console.token_answer = (409, {"detail": "org_secret_missing"})
+    _token(db, console)
+
+    db.get(InstallationCatalog, sync.CATALOG_ID).revision = None
+    db.commit()
+    _pull(db, console)  # the same row again: no consent yet
+    assert db.get(Installation, "ins_a").token_stop == "org_secret_missing"
+
+    new = console.put("ins_a", fingerprint="SHA256:new")  # a person consented again
+    console.token_answer = (200, {"token": MINTED, "expires_at": "2026-12-24T15:00:00Z",
+                                  "forge": "github"})
+    _pull(db, console)
+
+    inst = db.get(Installation, "ins_a")
+    assert inst.token_stop is None and inst.token_stopped_at is None
+    assert inst.account_label == "this box's change"  # the refused change is still kept
+    assert inst.publish_current_hash == new["base_hash"]
+    assert _token(db, console).status == "ok"
+
+
+def test_a_lost_org_secret_is_shown_until_a_person_consents_again(
+        client, auth, db, console, linked, monkeypatch):
+    """The acceptance end to end through the page: the stop is shown, the box itself starts
+    nothing, and the person's new consent on the console clears it on the next pull."""
+    console.install(monkeypatch)
+    console.put("ins_a")
+    assert client.post(f"{BASE}/pull", headers=auth).status_code == 200
+    console.token_answer = (404, {"detail": "unknown_installation"})
+    assert _token(db, console).org_secret_gone
+
+    page = client.post(f"{BASE}/pull", headers=auth).json()
+    stop = page["shelves"]["forge"][0]["token_stop"]
+    assert stop["reason"] == "unknown_installation" and "new consent" in stop["detail"]
+    assert [r["path"] for r in console.requests if r["method"] == "POST"] == [
+        f"{PATH}/ins_a/token"]  # one token pull, and no consent started by the box
+
+    console.put("ins_a", fingerprint="SHA256:new")
+    console.token_answer = (200, {"token": MINTED, "expires_at": "2026-12-24T15:00:00Z",
+                                  "forge": "github"})
+    page = client.post(f"{BASE}/pull", headers=auth).json()
+
+    assert page["shelves"]["forge"][0]["token_stop"] is None
+    assert _token(db, console).status == "ok"
+
+
 # ---- the Settings routes --------------------------------------------------------------------
 
 
