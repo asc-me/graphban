@@ -5842,6 +5842,11 @@ def clear_satisfied_blocker(db: Session, item: Item, *, commit: bool = True) -> 
 #: Statuses a blocker may not sit on without `blocked` (GRPH-1961).
 UNBLOCKED_OPEN_STATUSES = ("backlog", "next")
 
+#: Moving from `blocked` to one of these settles the old blocker: cleared or refused. `review`
+#: is here and not above (GRPH-3029) because a blocker written on a review row is a person-only
+#: step that holds it; only the one carried over from `blocked` is stale.
+LEAVING_BLOCKED_STATUSES = (*UNBLOCKED_OPEN_STATUSES, "review")
+
 
 class BlockerDisagrees(ValueError):
     """Status and blocker would disagree after this write (GRPH-1961)."""
@@ -5919,7 +5924,7 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
     Returns the fields to write and the blocker text this call clears, if any.
     Raises `BlockerDisagrees` before anything is written.
 
-    1. Leaving `blocked` for `backlog`/`next` with the blocker untouched: refused,
+    1. Leaving `blocked` for `backlog`/`next`/`review` with the blocker untouched: refused,
        naming the blocker, while it waits on an open item or a typed wait.
        Otherwise the blocker clears in the same call and the caller writes a note.
     2. A non-empty blocker on a `backlog`/`next` item: the item becomes `blocked`.
@@ -5932,7 +5937,7 @@ def reconcile_blocker_status(db: Session, item: Item, fields: dict) -> tuple[dic
     new_status = asked_status if asked_status is not None else item.status
     blocker_given = fields.get("blocker") is not None
     current = (item.blocker or "").strip()
-    if (item.status == "blocked" and new_status in UNBLOCKED_OPEN_STATUSES
+    if (item.status == "blocked" and new_status in LEAVING_BLOCKED_STATUSES
             and not blocker_given and current):
         open_waits = blocker_open_waits(db, item, current)
         if open_waits:
