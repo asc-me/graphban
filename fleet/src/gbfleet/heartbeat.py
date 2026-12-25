@@ -495,6 +495,8 @@ class DrainLeases:
         self._kept_at = 0.0
         self._kept_key: tuple | None = None
         self._said: dict[str, str] = {}
+        #: The remote tip `moved` last read per branch (GRPH-2990).
+        self._tips: dict[str, str | None] = {}
         #: Why the last `acquire` got no answer; "" when it got one (GRPH-2816).
         self.unread = ""
 
@@ -532,11 +534,25 @@ class DrainLeases:
             return None
         if not known:
             return None
+        self._tips[branch] = sha
         if sha is None:
             return False
         if not head:
             return True
         return not _same_commit(sha, head)
+
+    def known_tip(self, branch: str, commits) -> str | None:
+        """The branch tip `moved` just read when it is one of `commits` — what gbfleet recorded
+        on the item that owns the branch (GRPH-2990) — else None. A lease that lapsed while
+        the same drain's child kept building and pushing moves the branch only to commits the
+        ledger already knows; that move is the item's own work, not a stranger's push."""
+        sha = self._tips.get(branch)
+        if not sha:
+            return None
+        for c in commits or ():
+            if isinstance(c, str) and _same_commit(sha, c):
+                return sha
+        return None
 
     def landed(self, branch: str, head: str | None) -> bool | None:
         """Whether a moved branch's work already landed (GRPH-2677): its PR merged and the
@@ -597,7 +613,13 @@ class DrainLeases:
         branches = sorted({(str(x.get("branch") or ""), x.get("head") or None,
                             str(x.get("host") or "another host"),
                             str(x.get("lapsed_at") or "")) for x in lapsed})
+        # GRPH-2990. The commits gbfleet recorded on the items that own each branch.
+        recorded: dict[str, set[str]] = {}
+        for x in lapsed:
+            recorded.setdefault(str(x.get("branch") or ""), set()).update(
+                str(c) for c in x.get("known_commits") or [] if c)
         landed_branches: list[str] = []
+        own_branches: list[tuple[str, str]] = []
         for branch, head, host, lapsed_at in branches:
             moved = self.moved(branch, head)
             if moved is None:
@@ -606,6 +628,17 @@ class DrainLeases:
                           "not be read on the remote; not taken until it can be", item=seed)
                 return False
             if moved:
+                # GRPH-2990. A tip the ledger recorded as this item's own commit is known
+                # work: the lease lapsed while its child kept building. Taken over, from it.
+                own = self.known_tip(branch, recorded.get(branch))
+                if own:
+                    if (branch, own) not in own_branches:
+                        own_branches.append((branch, own))
+                    self._say(f"own:{seed}:{branch}", "cluster_lapse_own_commits",
+                              f"{seed}: host {host}'s branch {branch} moved after its cluster "
+                              f"lease lapsed, to {own[:12]}, a commit gbfleet recorded on the "
+                              "item; taken over from that tip", item=seed)
+                    continue
                 # GRPH-2677. A move whose work already landed — the branch's PR merged and
                 # the head's tree the merge commit's — carries nothing a person must look at.
                 if self.landed(branch, head) is True:
@@ -629,9 +662,14 @@ class DrainLeases:
         took = self._ask(items, takeover=True)
         if took is not None and took.get("granted"):
             self.held[seed] = items
-            branch_note = (
-                f"the moved branch {', '.join(landed_branches)} already landed (PR merged, "
-                "identical tree)" if landed_branches else "its branch did not move")
+            notes = []
+            if landed_branches:
+                notes.append(f"the moved branch {', '.join(landed_branches)} already landed "
+                             "(PR merged, identical tree)")
+            if own_branches:
+                notes.append("the branch moved only to its own recorded commit "
+                             + ", ".join(f"{b} at {sha[:12]}" for b, sha in own_branches))
+            branch_note = "; ".join(notes) or "its branch did not move"
             observe.emit("cluster_taken_over", item=seed,
                          detail=f"{seed}: host {branches[0][2]}'s cluster lease lapsed and "
                                 f"{branch_note}; this host builds it")
