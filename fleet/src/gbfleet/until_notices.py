@@ -365,7 +365,12 @@ def notify_outcome(planner: Graphban, wave: Wave, reason: str, prd: str, *,
             delegate_refused=list(wave.delegate_refused),
             touchpoints_missing=list(wave.touchpoints_missing))
         open_items = [{"item": i, "reason": why} for i, why in sorted(found.reasons.items())]
-        got = planner.post_drain_notice(prd=prd, outcome=found.state, open_items=open_items)
+        # GRPH-2935. The ready tickets this cycle held back, and why. Absent for a stand-in
+        # wave that keeps no ledger: the server then reads "not reported", not "none".
+        ledger = ledger_mod.of(wave)
+        extra = {"held": ledger.held()} if ledger is not None else {}
+        got = planner.post_drain_notice(prd=prd, outcome=found.state, open_items=open_items,
+                                        **extra)
     except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
         observe.emit("drain_notice_failed", detail=str(exc))
         return None
