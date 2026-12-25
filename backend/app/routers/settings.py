@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from app import errors
 from app.config import settings
 from app.db import get_db
-from app.models import User
+from app.models import Installation, User
 from app.security.deps import get_current_user
 from app.services import events as events_svc
 from app.services import github_app, gitlab, installation_sync, logexport, origin_app
@@ -605,8 +605,8 @@ class GitLabTokenIn(BaseModel):
     """The GitLab service account on the top-level group: the group, the account's token, and
     the GitLab URL (gitlab.com when omitted). The token is never returned."""
 
-    group: str
-    token: str
+    group: str = ""
+    token: str = ""
     base_url: str | None = None
 
 
@@ -625,6 +625,70 @@ def _gitlab_refusal(db: Session, exc: gitlab.GitLabError) -> Exception:
     if exc.code in (gitlab.UNREACHABLE, gitlab.RATE_LIMITED):
         return HTTPException(502, exc.detail)
     return HTTPException(422, exc.detail)
+
+
+class GitLabProjectIn(BaseModel):
+    """One project the consent names: this box's project and the GitLab project
+    (`group/project`, or `host/group/project`)."""
+
+    project_id: str = ""
+    repo_url: str = ""
+
+
+class GitLabConsentIn(BaseModel):
+    """The box-held GitLab consent form (GRPH-2861): the top-level group, the projects, and
+    the service account's token, all mandatory. Every field defaults to empty so a missing one
+    is refused by the consent itself, naming it — request validation's 422 would echo the
+    pasted token back."""
+
+    group: str = ""
+    projects: list[GitLabProjectIn] = []
+    token: str = ""
+    base_url: str | None = None
+    account_label: str = ""
+
+
+@router.post("/installations/gitlab")
+def gitlab_consent(body: GitLabConsentIn, db: Session = Depends(get_db),
+                   user: User = Depends(_operator)):
+    """The box-held GitLab consent: a new GitLab installation held by this box, on the named
+    group and projects, with the service account's token. A missing group, projects or token is
+    422 (rule `installation.gitlab_consent_complete`) naming the missing field, and GitLab is not
+    asked. There is no token-format check: GitLab is asked what kind of token it is (anything
+    but a service account's is 422, rule `installation.gitlab_service_account_only`) and
+    whether the account is a member of each named project. A project GitLab says it is not a
+    member of is 422 (rule `installation.gitlab_consent_membership`) naming that project. A
+    refusal saves nothing. Returns the installations view; the token is never returned."""
+    try:
+        row = gitlab.consent(db, group=body.group,
+                             projects_named=[p.model_dump() for p in body.projects],
+                             token=body.token, base_url=body.base_url,
+                             account_label=body.account_label)
+    except gitlab.GitLabError as exc:
+        db.rollback()
+        if exc.code == gitlab.CONSENT_INCOMPLETE:
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_consent_complete") from None
+        if exc.code == gitlab.NOT_A_MEMBER:
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_consent_membership") from None
+        if exc.code == gitlab.NOT_SERVICE_ACCOUNT:
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_service_account_only") from None
+        if exc.code == gitlab.MEMBERSHIP_UNKNOWN:
+            raise HTTPException(502, exc.detail) from None
+        raise _gitlab_refusal(db, exc) from None
+    except ValueError as exc:  # grants a local save refuses
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    events_svc.record_user(db, user, action="gitlab_consent_stored", target_type="installation",
+                           target_id=row.installation_id,
+                           meta={"group": row.group_path, "account": row.account_username,
+                                 "fingerprint": row.token_fingerprint,
+                                 "projects": sorted(g.repo_url for g in
+                                                    db.get(Installation, row.installation_id).grants)})
+    db.commit()
+    return installation_sync.catalog_view(db)
 
 
 @router.post("/installations/{installation_id}/gitlab")

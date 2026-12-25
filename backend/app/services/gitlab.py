@@ -375,6 +375,109 @@ def store_token(db: Session, *, installation_id: str, group: str, token: str,
     return row
 
 
+#: GRPH-2861: the consent form names a field it refused by its own name.
+CONSENT_INCOMPLETE = "gitlab_consent_incomplete"
+#: GRPH-2861: GitLab said the service account is not a member of a named project.
+NOT_A_MEMBER = "gitlab_not_a_member"
+#: GRPH-2861: GitLab gave no answer on a named project's membership.
+MEMBERSHIP_UNKNOWN = "gitlab_membership_unknown"
+#: GRPH-2861: a named project is not a `host/group/…/project` on this GitLab.
+PROJECT_INVALID = "gitlab_project_invalid"
+
+
+def _consent_repo(base: str, raw: str) -> str:
+    """A named GitLab project as `host/group/…/project`. A bare `group/project` is on the
+    GitLab URL's host; a project on another host is refused, naming it."""
+    value = (raw or "").strip()
+    host = _host(base)
+    first = value.split("/", 1)[0] if "://" not in value and "@" not in value else ""
+    if first and "." not in first and ":" not in first:
+        value = f"{host}/{value}"
+    try:
+        repo = projects.normalize_repo_url(value) or ""
+    except ValueError:
+        raise GitLabError(PROJECT_INVALID, f"the project {raw!r} is not a GitLab project path "
+                                           "(group/project). Nothing was saved.") from None
+    if _project_path(base, repo) is None:
+        raise GitLabError(PROJECT_INVALID, f"the project {raw!r} is not on {host}. "
+                                           "Nothing was saved.")
+    return repo
+
+
+def consent(db: Session, *, group: str, projects_named: list[dict], token: str,
+            base_url: str | None = None, account_label: str = "",
+            transport: httpx.BaseTransport | None = None) -> GitLabServiceAccount:
+    """The box-held consent form (GRPH-2861): a new box-held GitLab installation on the named
+    group and projects, holding the service account's token. Flushes; the caller commits.
+
+    The group, the projects and the token are all mandatory: a missing one is refused
+    (`CONSENT_INCOMPLETE`) naming the field, before GitLab is asked. There is no token-format
+    check — GitLab's answer is the validation. GitLab is asked what kind of token it is
+    (only a service account's is taken) and whether the account is a member of each named
+    project. A project GitLab says the account is not a member of is refused (`NOT_A_MEMBER`)
+    naming that project; one GitLab gave no answer on is refused (`MEMBERSHIP_UNKNOWN`)
+    naming it. Every refusal comes before anything is written, so a refusal saves nothing.
+
+    Each entry of `projects_named` is `{"project_id": <this box's project>, "repo_url":
+    <the GitLab project, `group/project` or `host/group/project`>}`.
+    """
+    group = (group or "").strip().strip("/")
+    token = (token or "").strip()
+    named = [p if isinstance(p, dict) else {} for p in projects_named or []]
+    named = [{"project_id": str(p.get("project_id") or "").strip(),
+              "repo_url": str(p.get("repo_url") or "").strip()} for p in named]
+    named = [p for p in named if p["project_id"] or p["repo_url"]]
+    missing = [field for field, value in (("group", group), ("projects", named),
+                                          ("token", token)) if not value]
+    if missing:
+        raise GitLabError(CONSENT_INCOMPLETE,
+                          f"the GitLab consent needs the {_and(missing)}: "
+                          f"{'it is' if len(missing) == 1 else 'they are'} missing. "
+                          "Nothing was saved.")
+    for p in named:
+        if not p["project_id"] or not p["repo_url"]:
+            which = "repo_url" if p["project_id"] else "project_id"
+            raise GitLabError(CONSENT_INCOMPLETE,
+                              f"the project {p['project_id'] or p['repo_url']!r} is missing "
+                              f"its {'GitLab project' if which == 'repo_url' else 'Graphban project'}. "
+                              "Nothing was saved.")
+    base = _base_url(base_url)
+    grants = []
+    for p in named:
+        repo = _consent_repo(base, p["repo_url"])
+        if not _project_path(base, repo).startswith(group.lower() + "/"):
+            raise GitLabError(PROJECT_INVALID,
+                              f"the project {repo!r} is not under the group {group!r}. "
+                              "Nothing was saved.")
+        grants.append({"project_id": p["project_id"], "repo_url": repo})
+    account = whoami(base, token, transport=transport)
+    for g in grants:
+        reach = member_reach(base, token, account.id, g["repo_url"], transport=transport)
+        if reach == "unreachable":
+            raise GitLabError(NOT_A_MEMBER,
+                              f"GitLab says the service account {account.username!r} is not a "
+                              f"member of the project {g['repo_url']!r}. Add it to that project "
+                              "in GitLab, or leave the project out. Nothing was saved.")
+        if reach != "reachable":
+            raise GitLabError(MEMBERSHIP_UNKNOWN,
+                              f"GitLab did not answer whether the service account "
+                              f"{account.username!r} is a member of the project "
+                              f"{g['repo_url']!r}. Try again. Nothing was saved.")
+        g["reach"] = reach
+    inst = projects.save_installation(db, connector="gitlab", shelf="forge", holder="box",
+                                      account_label=account_label,
+                                      permissions=list(MINT_SCOPES), grants=grants)
+    row = GitLabServiceAccount(installation_id=inst.id, base_url=base, group_path=group)
+    db.add(row)
+    _write(row, inst, token, account)
+    db.flush()
+    return row
+
+
+def _and(words: list[str]) -> str:
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
 def _stored_token(row: GitLabServiceAccount) -> str:
     token = secrets.decrypt(row.token)
     if not token:

@@ -30,7 +30,7 @@ import { copyText } from "@/lib/clipboard";
 import { errorDetail } from "@/lib/errors";
 import { api, type GitLabAccountView, type InstallationView } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { keys, useConfig, useInstallations, useMembers, useMintIngestToken, useInstallOriginApp, usePlatform, useProjectInstallations, usePullInstallations, useRotateGitLabToken, useUpdateProject } from "@/lib/queries";
+import { keys, useConfig, useGitLabConsent, useInstallations, useMembers, useMintIngestToken, useInstallOriginApp, usePlatform, useProjectInstallations, usePullInstallations, useRotateGitLabToken, useUpdateProject } from "@/lib/queries";
 import { adminPath, settingsPath } from "@/lib/routes";
 import type { PlatformConfig, Project } from "@/lib/types";
 import { Link, NavLink, Navigate, useLocation } from "react-router-dom";
@@ -373,6 +373,7 @@ export function InstallationsSection() {
         ))}
       </ul>
       <OriginAppInstallForm />
+      <GitLabConsentForm />
     </Section>
   );
 }
@@ -530,6 +531,101 @@ export function OriginAppInstallForm() {
       {saved && <div className="text-body text-muted" data-testid="origin-app-saved">Installed: the test mint succeeded.</div>}
       <Button type="submit" size="sm" disabled={install.isPending || !appId.trim() || !key}>
         {install.isPending ? "Minting a test token…" : "Install"}
+      </Button>
+    </form>
+  );
+}
+
+/**
+ * The box-held GitLab consent form (GRPH-P136 "GitLab", parts 4 and 5). The person names the
+ * top-level group, the projects (one per line: the Graphban project, then the GitLab
+ * project `group/project`) and pastes the service account's token. All three are mandatory:
+ * a submit with one missing is refused here, naming it, and the box refuses it again. There
+ * is no token-format check — GitLab's answer is the validation: the box asks GitLab what kind
+ * of token it is and whether the account is a member of each project, and a refusal saves
+ * nothing and names the project. The token leaves the form with each attempt.
+ */
+export function GitLabConsentForm() {
+  const consent = useGitLabConsent();
+  const [group, setGroup] = React.useState("");
+  const [projectLines, setProjectLines] = React.useState("");
+  const [token, setToken] = React.useState("");
+  const [baseUrl, setBaseUrl] = React.useState("");
+  const [failure, setFailure] = React.useState<string | null>(null);
+  const [saved, setSaved] = React.useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFailure(null);
+    setSaved(false);
+    const lines = projectLines.split("\n").map((l) => l.trim()).filter(Boolean);
+    const missing = [
+      !group.trim() && "group",
+      lines.length === 0 && "projects",
+      !token.trim() && "token",
+    ].filter(Boolean) as string[];
+    if (missing.length) {
+      setFailure(`Missing: ${missing.join(", ")}. Nothing was saved.`);
+      return;
+    }
+    const projects = lines.map((l) => l.split(/\s+/));
+    const half = projects.find((parts) => parts.length !== 2);
+    if (half) {
+      setFailure(`The projects line "${half.join(" ")}" needs the Graphban project, then the GitLab project. Nothing was saved.`);
+      return;
+    }
+    const body = {
+      group: group.trim(), token,
+      projects: projects.map(([project_id, repo_url]) => ({ project_id, repo_url })),
+      ...(baseUrl.trim() ? { base_url: baseUrl.trim() } : {}),
+    };
+    setToken("");
+    try {
+      await consent.mutateAsync(body);
+      setGroup("");
+      setProjectLines("");
+      setBaseUrl("");
+      setSaved(true);
+    } catch (err) {
+      setFailure(errorDetail(err, "The consent failed; nothing was saved."));
+    } finally {
+      consent.reset();
+    }
+  };
+
+  return (
+    <form onSubmit={submit} noValidate className="mt-4 space-y-2 border-t border-line pt-3" data-testid="gitlab-consent">
+      <div className="text-body font-medium">Connect GitLab</div>
+      <div className="text-faint">
+        The GitLab service account on the top-level group. GitLab is asked whether the account
+        is a member of each project before anything is saved.
+      </div>
+      <label className="block text-body">
+        Top-level group
+        <Input value={group} onChange={(e) => setGroup(e.target.value)} aria-label="Top-level group" />
+      </label>
+      <label className="block text-body">
+        Projects (one per line: Graphban project, then group/project)
+        <Textarea
+          value={projectLines}
+          onChange={(e) => setProjectLines(e.target.value)}
+          aria-label="Projects"
+          rows={3}
+          className="font-mono"
+        />
+      </label>
+      <label className="block text-body">
+        Service account token
+        <Input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} aria-label="Service account token" />
+      </label>
+      <label className="block text-body">
+        GitLab URL (gitlab.com when empty)
+        <Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} aria-label="GitLab URL" />
+      </label>
+      {failure && <div className="text-body text-danger" data-testid="gitlab-consent-failure">{failure}</div>}
+      {saved && <div className="text-body text-muted" data-testid="gitlab-consent-saved">Connected: GitLab confirmed every project.</div>}
+      <Button type="submit" size="sm" disabled={consent.isPending}>
+        {consent.isPending ? "Asking GitLab…" : "Connect"}
       </Button>
     </form>
   );
