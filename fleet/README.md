@@ -345,6 +345,21 @@ or sign anything.
 `gbfleet piece run` exits 0 when every piece it was asked for is done, 1 when any was returned
 or not started, and 2 when it could not run (no block in this checkout, an unreadable branch).
 
+**What is recorded.** Each start and end of a subagent is one line in the checkout's git
+directory (`gbfleet-pieces/attempts.jsonl`), with its tier, lane, tokens and, when it came back,
+why. The supervisor reads that file and the `Block-Piece` commits once per lease interval and a
+last time before it reaps the parent. On a change it logs `block_pieces`, for example
+`GRPH-7: pieces 1 done (P1), 1 running (P3), 1 waiting (P2)`, and posts the attempts, which the
+item page and `get_item_details` show per piece. A piece the parent builds itself reads `waiting`
+until its commit lands, and has no token count of its own: its tokens are the parent's. A piece a
+bounce sends back reads `waiting` until it is built again.
+
+The tier scorer's measured cells come from these attempts, not from the block. An attempt counts
+as signed off when it finished its piece and the block is signed off, and as not when it came back,
+a bounce named its piece, or its piece was built again. One that ended for a reason not about its model (its parent stopped,
+several subagents were running when a stray file changed, git failed) is in no cell; its tokens
+still count as spend. An older server refuses the report: the drain says so once and carries on.
+
 Limits:
 
 - One worktree is shared, so a change is attributed by path, not by process. With several
@@ -725,7 +740,13 @@ claims the item server-side, so the child holds it from its first call and never
 frontier=claude:opus` — fixed for the life of the process, and an explicit `adapter`
 overrides it. `gbfleet until` takes the same `--tier` table plus `--request cheap|frontier`
 for what its own delegations ask, and mints bound seats for the seeds it delegates, so the
-divvy no longer decides what its children claim. The outcome comes back through the ledger
+divvy no longer decides what its children claim. `--lane-tier frontend=frontier`
+(repeatable, GRPH-2913) requests one lane at a named tier while every other lane keeps
+`--request`, else the brief; a bounce's `needs_tier` and a block parent still outrank it.
+The drain logs the lane tiers in force at startup (`preferences`), and a delegation a lane
+preference set carries `tier <t> by lane_preference <lane>=<t>` in its note. Without a
+preference, the brief itself suggests `frontier` (basis `fidelity`) for a first-attempt
+high-fidelity frontend item. The outcome comes back through the ledger
 — the item moving on the board — never as a reply in the parent's context.
 
 **The preference matrix (PRD-37).** A tier with no `--tier` flag resolves through

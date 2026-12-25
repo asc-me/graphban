@@ -27,8 +27,8 @@ from app.services.credential_retry import DECIDE_FAIL_PREFIX as _DECIDE_FAIL_PRE
 from app.providers import probe
 from app.providers import registry as provider_registry
 from app.providers.base import ChatModel, Extractor
-from app.models import (Credential, DeciderAnswer, DeploymentConfig, PlatformConfig, Project,
-                        TierScorer)
+from app.models import (Credential, DeciderAnswer, DeploymentConfig, Organization, PlatformConfig,
+                        Project, TierScorer)
 from app.security import secrets
 
 
@@ -1201,28 +1201,6 @@ def update_config(db: Session, project_id: str, fields: dict) -> PlatformConfig:
     db.refresh(cfg)
     if _LLM_FIELDS & touched:
         apply_llm(cfg)
-    return cfg
-
-
-def connect_github(db: Session, project_id: str, *, account: str, repo: str) -> PlatformConfig:
-    cfg = get_config(db, project_id)
-    cfg.github_connected = True
-    cfg.github_account = account
-    cfg.github_repo = repo
-    cfg.github_scope = "repo · read/write"
-    db.commit()
-    db.refresh(cfg)
-    return cfg
-
-
-def disconnect_github(db: Session, project_id: str) -> PlatformConfig:
-    cfg = get_config(db, project_id)
-    cfg.github_connected = False
-    cfg.github_account = ""
-    cfg.github_repo = ""
-    cfg.github_scope = ""
-    db.commit()
-    db.refresh(cfg)
     return cfg
 
 

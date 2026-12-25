@@ -24,6 +24,17 @@ from app.services import platform as platform_svc
 from tests.stubserver import StubServer
 
 
+class _Bridge(StubServer):
+    """`StubServer` whose serve loop polls every 10 ms rather than 500 ms.
+
+    `shutdown()` — which `server_close()` calls — waits for the loop's next poll, so at the
+    default interval every test here spent half a second closing its bridge (GRPH-2968). The
+    loop is still `serve_forever` on this server, which is what conftest's leak check reads."""
+
+    def serve_forever(self, poll_interval: float = 0.01) -> None:
+        super().serve_forever(poll_interval)
+
+
 def _serve(script: list):
     """script: (status, payload) per request. Records (path, headers, body)."""
 
@@ -46,7 +57,7 @@ def _serve(script: list):
             pass
 
     # StubServer: its `server_close()` also ends the serve loop (GRPH-2333).
-    httpd = StubServer(("127.0.0.1", 0), Handler).start()
+    httpd = _Bridge(("127.0.0.1", 0), Handler).start()
     return httpd, Handler, f"http://127.0.0.1:{httpd.server_address[1]}/v1"
 
 
@@ -394,7 +405,7 @@ def _bridge(token="bridge-tok"):
             pass
 
     # StubServer: its `server_close()` also ends the serve loop (GRPH-2333).
-    httpd = StubServer(("127.0.0.1", 0), Handler).start()
+    httpd = _Bridge(("127.0.0.1", 0), Handler).start()
     return httpd, Handler, f"http://127.0.0.1:{httpd.server_address[1]}/v1"
 
 
@@ -668,7 +679,8 @@ def test_the_bridge_coming_up_is_the_next_call_succeeding_with_no_retry_state(
     up.socket.close()
     up.socket = sock
     up.server_activate()
-    threading.Thread(target=up.serve_forever, daemon=True).start()
+    threading.Thread(target=up.serve_forever, kwargs={"poll_interval": 0.01},
+                     daemon=True).start()
     try:
         assert chat.chat(system="s", context="", question="q") == "up now"
     finally:

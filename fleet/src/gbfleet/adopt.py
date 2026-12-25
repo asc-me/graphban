@@ -95,9 +95,17 @@ def save(path: Path, snapshots: list[Snapshot]) -> None:
         "children": [_as_dict(s) for s in snapshots],
     }
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=None) + "\n", encoding="utf-8")
-    restrict_to_owner(tmp)
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(payload, indent=None) + "\n", encoding="utf-8")
+        restrict_to_owner(tmp)
+        os.replace(tmp, path)
+    except OSError:
+        # A partial temp must not linger; the previous roster is untouched.
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def load(path: Path) -> list[Snapshot] | UnadoptableFile:
@@ -153,8 +161,25 @@ def snapshot_of(child: Child, slot: str = "") -> Snapshot:
 
 def persist(path: Path, children: list[Child]) -> None:
     """Running children only. A reaped child is gone from the file so the next
-    takeover does not salvage a tree that is already gone."""
-    save(path, [snapshot_of(c) for c in children if c.running])
+    takeover does not salvage a tree that is already gone.
+
+    The roster is a convenience for re-adoption: a failed write (a full /tmp) is
+    logged once per errno and retried on the next tick, never raised into the loop."""
+    key = str(path)
+    try:
+        save(path, [snapshot_of(c) for c in children if c.running])
+    except OSError as exc:
+        errno_ = exc.errno
+        if _persist_failed.get(key, "unset") != errno_:
+            _persist_failed[key] = errno_
+            emit("roster_write_failed", path=key, errno=errno_ if errno_ is not None else -1,
+                 error=str(exc))
+        return
+    if _persist_failed.pop(key, "unset") != "unset":
+        emit("roster_write_recovered", path=key)
+
+
+_persist_failed: dict[str, int | None] = {}
 
 
 def classify(snap: Snapshot) -> Verdict:

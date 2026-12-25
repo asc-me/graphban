@@ -113,7 +113,11 @@ def create_prd(
     project_id: str = "core",
     body: str | None = None,
     created_by: str | None = None,
+    through_link: dict | None = None,
 ) -> Prd:
+    """`through_link` (GRPH-2914) is `{project_id, agent_id, key_id}` of the project that
+    files this PRD across a project link; the boundary decides whether it may."""
+    filed = through_link or {}
     # An imported markdown body wins over the template.
     imported = body is not None
     if imported:
@@ -129,7 +133,10 @@ def create_prd(
     prd_id, number, provisional = spec_ids.allocate_for_create(db, project_id)
     prd = Prd(id=prd_id, number=number, project_id=project_id, title=title, status="draft",
               version="v0.1", body=content, linked=[], created_by=created_by,
-              spec_id_provisional=provisional)
+              spec_id_provisional=provisional,
+              filed_from_project_id=filed.get("project_id"),
+              filed_by_agent_id=filed.get("agent_id"),
+              filed_by_key_id=filed.get("key_id"))
     db.add(prd)
     db.flush()
     db.add(PrdVersion(prd_id=prd.id, project_id=project_id, version="v0.1", date="just now",
@@ -3514,6 +3521,48 @@ def close_prd(
     return prd.close_record
 
 
+def taken_up(db: Session, prd: Prd) -> bool:
+    """Whether the receiving project has started on a PRD filed through a link (GRPH-2914).
+
+    True once it is off `draft`, a grill has asked or recorded anything, or an item is
+    filed on it. From then the filing project may read it and no longer change it."""
+    if prd.status != "draft" or prd.close_record is not None or prd.grill_round:
+        return True
+    if grill_turns(db, prd.id, project_id=prd.project_id):
+        return True
+    return db.scalar(select(Item.id).where(
+        Item.project_id == prd.project_id, Item.prd_id == prd.id).limit(1)) is not None
+
+
+def withdraw_filed_prd(db: Session, prd: Prd, *, closed_by: str) -> Prd:
+    """Take back a PRD filed through a link, before the receiving project took it up.
+
+    A PRD has no tag to hold the take-back, and `closed` already means what is needed: it
+    is terminal, off the open list, and readable. `mode: withdrawn` is what tells it from
+    a delivered one. There is no baseline yet, so no section needs a disposition. The
+    boundary checks the window and writes the audit event on both ledgers."""
+    prd.close_record = {
+        "closed_at": utcnow().isoformat(),
+        "closed_by": closed_by,
+        "mode": "withdrawn",
+        "baseline_version": "",
+        "verdict": "",
+        "disclosure": (
+            f"withdrawn through the link from {prd.filed_from_project_id} before this "
+            "project took it up; nothing was delivered or judged"),
+        "dispositions": [],
+    }
+    prd.status = "closed"
+    db.commit()
+    from app.services import design_sets as design_svc
+    from app.services import oversight as oversight_svc
+
+    design_svc.freeze_for_prd(db, prd.id, project_id=prd.project_id)
+    oversight_svc.on_prd_closed(db, prd.id)
+    db.refresh(prd)
+    return prd
+
+
 class MalformedVerdict(ValueError):
     """A verdict that cites nothing, or cites something that does not resolve."""
 
@@ -6834,6 +6883,10 @@ _CLI_COMMAND = re.compile(r"^([A-Za-z][\w.-]*)\s+([a-z][\w-]*)")
 #: No hyphen and no slash on purpose: a git attribute (`linguist-generated`) is not a name
 #: the graph holds, and a path belongs to the tiers that already read paths.
 _CODE_NAME = re.compile(r"^[A-Za-z_][\w.]*$")
+#: `foo()`, `Item.claim()`: a name written as a call (GRPH-2922). Group 1 is the name.
+_CALL_FORM = re.compile(r"^([A-Za-z_][\w.]*)\(\)$")
+#: The same call form inside a section's text, so the resolver knows `foo` was `foo()`.
+_CALL_SPAN = re.compile(r"`([A-Za-z_][\w.]*)\(\)`")
 #: A capitalized product surface and the UI word after it: "the Rules page", "a Live view".
 _SURFACE_NAME = re.compile(r"\b([A-Z][\w-]*)\s+(page|view|screen|panel|board|dialog)\b")
 #: A path that tests, fixtures or migrates a definition rather than holding it.
@@ -6903,6 +6956,10 @@ def _named_things(text: str, *, keep_quoted: bool = False) -> list[tuple[str, st
     seen: set[str] = set()
     for span in _BACKTICK_SPAN.finditer(body):
         token = " ".join(span.group(1).split())
+        # GRPH-2922. `foo()` is the function `foo`, written as a call.
+        call = _CALL_FORM.match(token)
+        if call:
+            token = call.group(1)
         low = token.lower()
         if not token or low in seen or "/" in token or "*" in token:
             continue
@@ -7722,8 +7779,10 @@ def _resolve_named_things(nodes, text: str, edges=None,
     directory or package the section also names (GRPH-2028), never a
     file reached through a test or consumer that happens to use the word, and never one
     of two same-named files in different trees (`heartbeat`). A name the producer's
-    `owns` edges list places the file itself, never a `file::name` end, and a plain word
-    among them places only when the section names its home beside the word (GRPH-2671).
+    `owns` edges list reads as a symbol (and so becomes `file::name` in the proposal) when
+    exactly one file holds it (GRPH-2922), and a plain word among them places only when the
+    section names its home beside the word (GRPH-2671). A name written as a call (`foo()`)
+    is not a plain word.
     """
     symbols: dict[str, list[str]] = {}
     members: dict[str, list[str]] = {}
@@ -7806,10 +7865,12 @@ def _resolve_named_things(nodes, text: str, edges=None,
                         f"create: the section changes the shape of `{token}`, a field of "
                         f"`{path}`; its migration goes in `{directory}/`", True))
 
+    #: GRPH-2922. Names the section writes as a call: `foo()` is a function, not English.
+    called = {m.group(1).lower() for m in _CALL_SPAN.finditer(_FENCED_BLOCK.sub(" ", text or ""))}
     for token, kind in _named_things(text):
         if kind == "name":
             low = token.lower()
-            plain = _PLAIN_WORD.fullmatch(token) is not None
+            plain = _PLAIN_WORD.fullmatch(token) is not None and low not in called
             if not plain and not listed.get(low):
                 # GRPH-2513. A field the graph holds as a model's member (`repo_url` on
                 # `Project`), or a function an entry says its file defines.
@@ -7927,10 +7988,13 @@ def _resolve_named_things(nodes, text: str, edges=None,
             if tier == 1 and "." in token and _passing_mention(text, token):
                 # GRPH-2105: a file name in a noun phrase says which thing, not a change.
                 continue
-            if tier == 0 and best(hits) not in symbols.get(low, []):
-                # GRPH-2671. The producer's `owns` edges list every public name, not a
-                # symbol an agent described: the placement is the FILE, and its evidence
-                # must not read as the symbol-node tier that proposes `file::name`.
+            placed_in = set(listed.get(low, []))
+            if tier == 0 and (len(placed_in) != 1 or best(hits) not in placed_in):
+                # GRPH-2922. A symbol proposes `file::name` only when the code map puts
+                # that name in exactly one file, as a symbol node or an `owns` edge. A
+                # name two files define, or a member reached by its tail (`repo_url` of
+                # `Project`), places the FILE, and its evidence must not read as the
+                # symbol tier. GRPH-2671's plain-word rule is `defined_in`, upstream.
                 why = f"the section names `{token}`, a name in this file's symbol list"
             else:
                 why = {
@@ -9966,8 +10030,8 @@ def _section_describes_ui(text: str) -> bool:
 # The resolver still returns the FILE (its tests pin that). The proposal is where the
 # touchpoint becomes `file::name`, and only when the section did not also name the file
 # (a named file is the whole file, and the symbol beside it changes nothing). GRPH-2609.
-# Only a symbol NODE's placement reads this way: a name the producer's `owns` edges list
-# places the file, evidence and all — a touchpoint is a file or glob (GRPH-2671).
+# A name the producer's `owns` edges list reads this way too when it is in exactly one
+# file (GRPH-2922; GRPH-2671 had reduced every such name to its file).
 _SYMBOL_DEFINED = re.compile(r"the section names `([^`]+)`, a symbol this file defines")
 # Any "the section names `token`" placement, so an unchanged read drops the file whatever
 # tier resolved it (symbol node, owns-edge, or "the entry says it defines it").
@@ -10510,13 +10574,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
             named_symbol = _SYMBOL_DEFINED.search(evidence or "")
             token = named_symbol.group(1) if named_symbol else ""
             if token and "/" not in token:
-                symbol = f"{path}::{token}"
                 if path in found:
-                    # The section also named the file. The file touchpoint stays (the whole
-                    # file wins) and the symbol is recorded beside it.
-                    add(symbol, evidence, create)
+                    # The section also named the file: the whole file wins, and no
+                    # `file::name` for it is proposed (GRPH-2922).
                     continue
-                target = symbol
+                target = f"{path}::{token}"
         if _order == 4:
             command_creates.add(target)
         if _order == 5:
@@ -10661,10 +10723,27 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     # `nodes` is the live graph: a stale manifest is gone, and the disk is not a fallback.
     out = _place_behavior_of_reads(out, nodes, raw, section)
     out = _augment_touchpoints(out, raw, nodes, edges, section)
+    out = _whole_file_wins(out)
     record = _RECORD.get()
     if record is not None:
         record[key] = _jsonish(out)
     return out
+
+
+def _whole_file_wins(entries: list[dict]) -> list[dict]:
+    """Drop a `file::name` entry whose file the same section also proposes whole (GRPH-2922).
+
+    A section that names the file, or something in it the code map cannot place (a new
+    symbol, a module the section writes as `module.new_name`), changes the whole file; the
+    symbol beside it reserves nothing more and would read as a narrower claim than it is.
+    """
+    whole = {e["path"] for e in entries if "::" not in e["path"]}
+    return [e for e in entries if "::" not in e["path"] or e["path"].split("::", 1)[0] not in whole]
+
+
+def symbol_touchpoint_count(touchpoints) -> int:
+    """How many `file::name` entries a touchpoint list carries (GRPH-2922)."""
+    return sum(1 for t in touchpoints or () if "::" in t)
 
 
 # GRPH-1691. One section became one item, including sections that are more than
@@ -14857,7 +14936,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # item whose section changed, or the held items when the section itself did not move.
     # Empty still means every current clause is on an item.
     _strip_split_scratch(proposals)
+    # GRPH-2922. How many `file::name` touchpoints decompose proposed, per section and in
+    # total. Zero is a measured zero: a decomposition that placed no function-level work
+    # no longer reads the same as one that placed plenty.
+    per_proposal = {pr["section"]: symbol_touchpoint_count(pr.get("touchpoints"))
+                    for pr in proposals}
+    symbol_touchpoints = {"total": sum(per_proposal.values()), "per_proposal": per_proposal}
     return {"prd_id": prd.key, "proposals": proposals, "created": created,
+            "symbol_touchpoints": symbol_touchpoints,
             # GRPH-P141. Empty means no section's work is more than one piece.
             "blocks": blocks,
             "unassigned_clauses": unassigned, "unfiled_section_clauses": unfiled_clauses,

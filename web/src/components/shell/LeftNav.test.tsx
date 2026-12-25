@@ -204,4 +204,20 @@ describe("GRPH-2143 Home and the sidebar read one counts fixture", { timeout: 20
       for (const name of (include as readonly string[] | undefined) ?? []) expect(name).toBe("triage_waiting");
     }
   });
+
+  it("renders 216px expanded and 60px as a rail, and the choice survives a remount", async () => {
+    localStorage.removeItem("gb.sidebar.collapsed");
+    (await counts()).mockResolvedValue(COUNTS);
+    const first = renderShell();
+    const width = () => (document.querySelector("[data-collapsed]") as HTMLElement).style.width;
+    await waitFor(() => expect(document.querySelector("[data-collapsed]")).not.toBeNull());
+    expect(width()).toBe("216px");
+    await userEvent.keyboard("[[");
+    await waitFor(() => expect(width()).toBe("60px"));
+    first.unmount();
+    renderShell();
+    await waitFor(() => expect(document.querySelector("[data-collapsed]")).not.toBeNull());
+    expect(width()).toBe("60px");
+    localStorage.removeItem("gb.sidebar.collapsed");
+  });
 });

@@ -107,6 +107,44 @@ def test_a_fresh_item_briefs_cheap_with_basis_none(client, key):
     assert brief["previous"] is None and brief["attempts"] == []
 
 
+def test_a_high_fidelity_frontend_item_briefs_frontier_with_basis_fidelity(client, key):
+    """GRPH-2913. A first-attempt fidelity-high item in the frontend lane is not suggested
+    cheap, and the basis names the rule. Low fidelity, or high fidelity in the backend lane,
+    keeps the default.
+    Sabotage: return `suggested` unchanged in `fidelity_floor` — the first assert fails."""
+    web = ["web/src/features/live/LiveView.tsx"]
+    hi = _item(client, key, touchpoints=web, fidelity="high")
+    assert _details(client, key, hi)["brief"]["tier"] == {"value": "frontier",
+                                                         "basis": "fidelity"}
+    lo = _item(client, key, touchpoints=web, fidelity="low")
+    assert _details(client, key, lo)["brief"]["tier"] == {"value": "cheap", "basis": "none"}
+    back = _item(client, key, fidelity="high")
+    assert _details(client, key, back)["brief"]["tier"] == {"value": "cheap", "basis": "none"}
+
+
+def test_the_fidelity_floor_raises_only_the_default(client, key, db):
+    """GRPH-2913. The floor is for the default suggestion alone. A high-fidelity frontend
+    item whose last attempt was asked cheap and lost its lease is suggested cheap again,
+    basis `previous`: somebody asked for that tier, and the brief says so rather than
+    reporting `fidelity`. A decider's cheap keeps its basis too.
+    Sabotage: drop `suggested.get("basis") == "none"` from `fidelity_floor` — both read
+    frontier / fidelity."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, touchpoints=["web/src/features/live/LiveView.tsx"],
+                 fidelity="high")
+    assert _details(client, key, item)["brief"]["tier"]["basis"] == "fidelity"
+    _ok(_delegate(client, key, item, planner, lane="frontend", tier="cheap"))
+    child = _child(client, key, planner, model="haiku", tier="cheap")
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": child}))
+    brief = _details(client, key, item)["brief"]
+    assert brief["lane"]["value"] == "frontend"
+    assert brief["tier"] == {"value": "cheap", "basis": "previous"}
+
+    decided = {"value": "cheap", "basis": "decider"}
+    assert dsvc.fidelity_floor(decided, "frontend", _stored(db, item)) == decided
+
+
 def test_lane_is_decided_by_touchpoints_and_names_them(client, key):
     """2."""
     web = _item(client, key, touchpoints=["web/src/features/live/LiveView.tsx"])
@@ -163,6 +201,47 @@ def test_a_bounced_brief_says_the_prior_branch_is_own_work(client, key, db):
     assert "own prior work" in text
     assert "Do not refuse to merge it" in text
     assert "do not rebuild from the base" in text
+
+
+def test_a_bounced_brief_names_the_earlier_branch_when_the_new_one_is_empty(client, key, db):
+    """GRPH-2959. The receipts are the ones the supervisor route composes, in the order a
+    rework that was cut from the base leaves them. Sabotage: have `_standing` skip
+    `cut_without_work` and the empty branch is called the item's own prior work."""
+    from app.services import fleet as fleet_svc
+
+    head, base = "0e7c71bb2b2e722155aa9a67f5af4bebdb3127fc", "9" * 40
+    facts = dict(url=None, reason=None)
+
+    def note(kind, branch, **kw):
+        return fleet_svc._observation_receipt(
+            kind, branch=branch, **{"base": None, "commit": None, **facts, **kw})
+
+    item_key = _item(client, key)
+    stored = _stored(db, item_key)
+    stored.branch, stored.bounce_reason = "gb/line-16", "CI red"
+    stored.evidence = [
+        note("cut_from", "gb/line-14", base=base),
+        note("build_outcome", "gb/line-14", commit=head, outcome="committed"),
+        note("cut_from", "gb/line-16", base=base),
+    ]
+    db.commit()
+    text = _details(client, key, item_key)["brief"]["text"]
+    assert "`gb/line-16` was cut from the base and holds none of this item's work" in text
+    assert f"own prior work after a bounce is `gb/line-14` at {head}" in text
+    assert "`gb/line-16` is this item's own prior work" not in text
+
+    # The new branch gets a commit: it is the prior work from then on.
+    stored.evidence = [*stored.evidence,
+                       note("build_outcome", "gb/line-16", commit="a" * 40, outcome="committed")]
+    db.commit()
+    text = _details(client, key, item_key)["brief"]["text"]
+    assert "`gb/line-16` is this item's own prior work" in text
+
+    # A bounce that asked for the fresh cut is not sent back to what it dropped.
+    stored.evidence, stored.bounce_reason = stored.evidence[:3], "start over"
+    db.commit()
+    text = _details(client, key, item_key)["brief"]["text"]
+    assert "to start over" in text and "gb/line-14" not in text
 
 
 def test_the_brief_caps_summary_and_lessons(client, key):

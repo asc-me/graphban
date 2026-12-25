@@ -17,6 +17,7 @@ from app.services import delegation as delegation_svc
 from app.services import fleet as fleet_svc
 from app.services import handles
 from app.services import items as items_svc
+from app.services import live_stage as stage_svc
 
 # D9: hard cap on agents in the payload. Census (`user_counts`) is still the
 # full set. No number in the PRD; match presence's board size, not a page.
@@ -269,6 +270,9 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
     if stored_ids:
         for it in db.scalars(select(Item).where(Item.id.in_(stored_ids))).all():
             items[it.id] = it
+    # GRPH-P144: stage, bounces and escalation for every held ticket, in one batch.
+    staged = stage_svc.for_items(db, list(items.values()))
+    no_stage = {"stage": None, "blocked": False, "bounces": 0, "escalated": False}
 
     # PRD-34 D6/D19: two statements for the whole board, never one per agent. The board
     # composes; it does not query the feed table itself (PRD-33 A12 extended, A16).
@@ -295,6 +299,7 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
             "phase": h.get("phase"),
             "phase_basis": h.get("phase_basis"),
             "pr": _holding_pr(items.get(h.get("stored_id"))),
+            **staged.get(h.get("stored_id") or "", no_stage),
         } for h in holdings_in]
         state = a.get("state") or "offline"
         # Quarantine is a verdict, not presence: it passes through the roster whatever the
@@ -323,6 +328,7 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
             "key": a.get("key"),
             "label": a.get("label") or "",
             "role": a.get("active_role"),
+            **stage_svc.agent_identity(row),
             "state": state,
             "quarantined": quarantined,
             "last_seen_at": a.get("last_seen_at"),
@@ -344,6 +350,11 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         })
 
     online_agents = sum(1 for a in annotated if _is_online(a["state"]))
+    # "Working at a stage now": an online agent holding a ticket at that stage. Every online
+    # agent is loaded (the scoped roster drops only offline ones), so this count is exact.
+    stages = stage_svc.stage_counts({
+        a["id"]: {h["stage"] for h in a["holdings"] if h.get("stage")}
+        for a in annotated if _is_online(a["state"])})
     by_role_all = _by_role(annotated)
 
     groups: dict = {}
@@ -464,4 +475,58 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         "retention_days": calls_svc.retention_days(),
         "users": users_out,
         "user_counts": user_counts,
+        "stages": stages,
     }
+
+
+def linked_set(db: Session, project_id: str) -> dict[str, str]:
+    """The Live filter's "one project and linked": project id -> direction.
+
+    One project plus every project `project_links.list_touching()` returns for it, in
+    either direction (GRPH-P144 Live data read). Links of links are NOT followed: A→B and
+    B→C put B in A's set and never C — a project reached only that way has no room and no
+    placeholder. A removed link is a fact about the past, not a link, so it adds nothing.
+    `direction` is `self` for the home project, `out` when it links to the other, `in`
+    when the other links to it, `both` when each links to the other.
+    """
+    from app.services import project_links as links_svc
+
+    out: dict[str, str] = {project_id: "self"}
+    for link in links_svc.list_touching(db, project_id):
+        if link["removed_at"] is not None:
+            continue
+        other = link["to_project_id"] if link["direction"] == "out" else link["from_project_id"]
+        if other == project_id:
+            continue
+        seen = out.get(other)
+        out[other] = link["direction"] if seen in (None, link["direction"]) else "both"
+    return out
+
+
+def rooms(db: Session, project_id: str, *, readable: set[str] | frozenset[str],
+          viewer_id: str | None = None, board_fn=None) -> dict:
+    """One read for the Live rooms: the board of every project in `linked_set`.
+
+    `readable` is the caller's readable project ids; a linked project outside it is
+    dropped whole — no room, no name, no count — so the read never says a project the
+    caller cannot see exists. The home project is the router's to check. Each room
+    carries the same `board()` payload the single-project read returns, and the read
+    carries the time it was taken.
+    """
+    compose = board_fn if board_fn is not None else board
+    served_at = datetime.now(timezone.utc).isoformat()
+    members = {pid: d for pid, d in linked_set(db, project_id).items()
+               if pid == project_id or pid in readable}
+    names = dict(db.execute(
+        select(Project.id, Project.name).where(Project.id.in_(list(members)))).all())
+    order = [project_id] + sorted((p for p in members if p != project_id and p in names),
+                                  key=lambda p: ((names.get(p) or "").lower(), p))
+    out = []
+    for pid in order:
+        out.append({
+            "project_id": pid,
+            "name": names.get(pid) or pid,
+            "direction": members[pid],
+            "board": compose(db, pid, viewer_id=viewer_id),
+        })
+    return {"served_at": served_at, "project_id": project_id, "rooms": out}
