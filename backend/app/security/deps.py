@@ -101,3 +101,34 @@ def get_user_or_agent_key(
         if not is_api_key(candidate):
             return get_current_user(authorization=authorization, db=db)
     return get_agent_key(authorization=authorization, x_api_key=x_api_key, db=db)
+
+
+def get_mcp_key(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> ApiKey:
+    """`get_agent_key` for `POST /api/mcp`, with the OAuth challenge (GRPH-3068, P148 Discovery).
+
+    A request that brought no API key, at the HTTPS sign-in address, gets its 401 with a
+    `WWW-Authenticate` header naming the protected resource metadata, so a client that signs
+    in by address knows where to go. The body is unchanged. A request that brought an API key
+    (in `X-API-Key`, or a Bearer value shaped like one) keeps exactly the response it gets
+    today, idled-out `revoked_act` included, and so does any request over plain HTTP.
+    """
+    try:
+        return get_agent_key(request=request, authorization=authorization, x_api_key=x_api_key, db=db)
+    except HTTPException as e:
+        bearer = authorization.split(" ", 1)[1] if authorization and authorization.lower().startswith("bearer ") else ""
+        if e.status_code != status.HTTP_401_UNAUTHORIZED or x_api_key or is_api_key(bearer):
+            raise
+        from app.services import mcp_signin  # lazy: tls services import heavier modules
+
+        if not mcp_signin.over_https(request.headers, request.url.scheme):
+            raise
+        addr = mcp_signin.address(db)
+        if addr is None:
+            raise
+        raise HTTPException(e.status_code, e.detail,
+                            headers={"WWW-Authenticate": mcp_signin.www_authenticate(addr)})

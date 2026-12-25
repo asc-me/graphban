@@ -704,6 +704,20 @@ export function useLinkContract(projectId: string, linkId: string) {
   });
 }
 
+/** Write or propose the contract on one link (GRPH-3014). A stored version refreshes the
+ *  reader and the Specs list; a proposal changes neither, but the read is refetched anyway. */
+export function usePutLinkContract(projectId: string, linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: string) => api.putLinkContract(linkId, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.linkContract(projectId, linkId) });
+      qc.invalidateQueries({ queryKey: keys.specLibrary(projectId) });
+      qc.invalidateQueries({ queryKey: ["project-links", projectId] });
+    },
+  });
+}
+
 /** The Specs list (GRPH-1318). One read; the page filters it. A missing preamble is null, not an error. */
 export function useSpecLibrary(projectId?: string) {
   return useQuery({
@@ -2762,6 +2776,15 @@ export function useHttpsNames() {
     add: useMutation({ mutationFn: (n: string) => api.httpsAddName(n), onSuccess: done }),
     remove: useMutation({ mutationFn: (n: string) => api.httpsRemoveName(n), onSuccess: done }),
   };
+}
+
+/** The MCP sign-in address (GRPH-3068). An empty value goes back to the reported HTTPS address. */
+export function useHttpsSignin() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (address: string) => api.httpsSignin(address),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.https }),
+  });
 }
 
 /** Tier 2/3: upload, Let's Encrypt, stop using, and the redirect switch. Each returns the new status. */

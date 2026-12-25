@@ -480,3 +480,89 @@ def test_a_command_given_in_full_counts_towards_the_run_a_bare_word_needs():
     placed, missed = blocks_svc._place(
         "`gban seats`, `gban agents` and\n`keys` list live entries.", "", _graph())
     assert placed == _HANDLERS and missed == [], (placed, missed)
+
+
+# --- CRLF, search hits and blocks (GRPH-3084) ---------------------------------------------
+
+@pytest.mark.parametrize("now", _WRAPPED[:2])
+def test_p151_with_its_list_wrapped_and_crlf_line_endings_places_no_backend_file(
+        client, auth, monkeypatch, now):
+    """Sabotage: drop the `\\r\\n` replacement in `listed_command_words`."""
+    was = ("- `seats`, `agents` and `keys`: live entries are listed by default, with a count "
+           "of the rest and the flag that shows them.")
+    assert was in _P151
+    body = _P151.replace(was, now).replace("\n", "\r\n")
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": _TITLE, "body": body}, headers=auth).json()
+    assert "\r\n" in prd["body"], "the save normalised the body, so this tests nothing"
+    _describe(prd["id"], _NODES, _EDGES)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    tps = _all_touchpoints(_by_section(dry)["Commands"])
+    assert not [t for t in tps if t.startswith("backend/")], tps
+    assert _CLI in [t.split("::", 1)[0] for t in tps], tps
+
+
+def test_crlf_does_not_join_lists_a_blank_line_or_a_new_item_separates():
+    commands = prd_svc.prd_commands("Run `gban keys` and `gban seats`.")
+    for text in ("The table is `seats` and\r\n\r\n`keys` is another.",
+                 "Stored in `seats`,\r\n \t\r\n`keys` holds the rest.",
+                 "- the first is `seats` and\r\n- `keys` the second"):
+        assert prd_svc.listed_command_words(text, commands) == {}, text
+    assert prd_svc.listed_command_words("`seats`, and\r\n  `keys` list", commands) == {
+        "seats": "gban seats", "keys": "gban keys"}
+
+
+def test_a_search_hit_outside_the_program_is_dropped_for_a_section_that_names_no_file(
+        client, auth, monkeypatch):
+    """Every other test here stubs search to find nothing, so none reached this filter.
+
+    Sabotage: drop the `program_dir and not path.startswith(...)` check on search hits.
+    """
+    from types import SimpleNamespace as NS
+
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": _TITLE, "body": _P151}, headers=auth).json()
+    _describe(prd["id"], _NODES, _EDGES)
+    hits = [(NS(path=_KEYS, kind="file"), 0.95), (NS(path=f"{_GBAN}/config.py", kind="file"), 0.9)]
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: hits)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    tps = _all_touchpoints(_by_section(dry)["Terminal behaviour"])
+    # The hit inside the program is kept: search ran, and its score is over the floor.
+    assert f"{_GBAN}/config.py" in tps, tps
+    assert all(t.startswith(f"{_GBAN}/") for t in tps), tps
+
+
+def _blocks(*sections):
+    from types import SimpleNamespace as NS
+
+    nodes = [NS(path=n["path"], kind="file", name="", summary=n["summary"]) for n in _NODES]
+    edges = [NS(src=e["src"], dst=e["dst"], type=e["type"]) for e in _EDGES]
+    blocks, _unplaced = blocks_svc.propose(
+        [(name, "\n".join(clauses), clauses) for name, clauses in sections],
+        nodes, edges, set(), _P151)
+    return blocks
+
+
+_DOCTOR = "`gban doctor` prints at most 15 lines."
+_SEATS = "`gban seats` lists the 20 most recently active."
+
+
+def test_clauses_that_only_name_commands_do_not_start_a_block():
+    """Sabotage: `u["anchored"] = list(u["placed"])` in `blocks.propose`."""
+    assert _blocks(("Commands", [_DOCTOR, _SEATS])) == []
+    # The same two files named as files do make one.
+    assert len(_blocks(("Commands", [
+        f"`{_GBAN}/doctor.py` prints at most 15 lines.",
+        f"`{_CLI}` lists the 20 most recently active."]))) == 1
+
+
+def test_a_command_two_sections_name_does_not_join_their_blocks():
+    """Sabotage: `u["anchored"] = list(u["placed"])` in `blocks.propose`."""
+    keys = f"`{_KEYS}` returns the live keys `{_GBAN}/config.py` stores"
+    output = ("`backend/app/services/output.py` counts what `fleet/src/gbfleet/doctor.py` "
+              "reports")
+    apart = [b["sections"] for b in _blocks(("Keys", [keys]), ("Output", [output]))]
+    assert apart == [["Keys"], ["Output"]]
+    named = _blocks(("Keys", [f"{keys}, as `gban doctor` prints."]),
+                    ("Output", [f"{output}, as `gban doctor` prints."]))
+    assert [b["sections"] for b in named] == apart, named

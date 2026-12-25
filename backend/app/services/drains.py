@@ -47,6 +47,22 @@ class DrainRefused(ValueError):
     """A drain write the record will not take. The message names the reason."""
 
 
+class HolderRefused(DrainRefused):
+    """A token refusal from a box where a GitHub holder exists (GRPH-2874, P136 "Drains and
+    CI"). `holder` names it: `box` (this box holds the App), `the org`, or `deployment …`.
+    The drain host reads it as "do not fall back to the person's `gh` login"; a plain
+    `DrainRefused` "no GitHub App is connected" is the only refusal that says no holder exists.
+    """
+
+    def __init__(self, message: str, *, holder: str) -> None:
+        super().__init__(message)
+        self.holder = holder
+
+
+#: The one token refusal that says this box has no GitHub holder at all for the drain.
+NO_GITHUB_HOLDER = "no GitHub App is connected to this box — connect one in Settings → GitHub"
+
+
 class DrainNotFound(LookupError):
     """No drain by that id or name in this project."""
 
@@ -2148,25 +2164,33 @@ def grant_github_token(db: Session, *, project_id: str, agent_id: str, api_key_i
         # so the drain's `gh` calls act as the installation and not as a person.
         pulled = _pull_github_token(db, drain, now)
         if pulled is None:
-            raise DrainRefused(
-                "no GitHub App is connected to this box — connect one in Settings → GitHub")
+            raise DrainRefused(NO_GITHUB_HOLDER)
         return _record_github_grant(
             db, drain=drain, api_key_id=api_key_id, agent_id=agent_id, host=name,
             host_id=host_id, now=now, **pulled)
-    rhost, owner, rname = _token_repository(db, drain)
-    if rhost != "github.com":
-        raise DrainRefused(f"{rhost} is not GitHub, so a GitHub App cannot reach it")
+    # This box holds the App: every refusal from here names it as the holder, so the host
+    # does not fall back to a person's `gh` login (GRPH-2874).
     try:
-        jwt_token = github_app.app_jwt(row)
-    except github_app.GitHubAppError as exc:
-        raise DrainRefused(str(exc)) from exc
-    answer = github_app.ask_installation(jwt_token, owner, rname)
-    if answer["state"] == "not_installed":
-        raise DrainRefused(f"the App is not installed on {owner}/{rname}")
-    if answer["state"] != "reachable":
-        raise DrainRefused(
-            f"could not ask GitHub whether the App reaches {owner}/{rname}: {answer['detail']}")
-    token, expires = _mint_installation_token(jwt_token, answer["installation_id"], rname, now)
+        rhost, owner, rname = _token_repository(db, drain)
+        if rhost != "github.com":
+            raise DrainRefused(f"{rhost} is not GitHub, so a GitHub App cannot reach it")
+        try:
+            jwt_token = github_app.app_jwt(row)
+        except github_app.GitHubAppError as exc:
+            raise DrainRefused(str(exc)) from exc
+        answer = github_app.ask_installation(jwt_token, owner, rname)
+        if answer["state"] == "not_installed":
+            raise DrainRefused(f"the App is not installed on {owner}/{rname}")
+        if answer["state"] != "reachable":
+            raise DrainRefused(
+                f"could not ask GitHub whether the App reaches {owner}/{rname}: "
+                f"{answer['detail']}")
+        token, expires = _mint_installation_token(
+            jwt_token, answer["installation_id"], rname, now)
+    except HolderRefused:
+        raise
+    except DrainRefused as exc:
+        raise HolderRefused(str(exc), holder="box") from exc
     return _record_github_grant(
         db, drain=drain, api_key_id=api_key_id, agent_id=agent_id, host=name, host_id=host_id,
         now=now, token=token, expires=expires, repository=f"{owner}/{rname}",
@@ -2239,9 +2263,9 @@ def _pull_github_token(db: Session, drain: Drain, now: datetime) -> dict | None:
     if inst is None:
         return None
     if inst.holder == "box" and inst.holder_deployment_id == deployment_id(db):
-        raise DrainRefused(
+        raise HolderRefused(
             f"the holder for {owner}/{rname} is this box, and it holds no GitHub App key — "
-            f"connect the App again in Settings → GitHub")
+            f"connect the App again in Settings → GitHub", holder="box")
     who = "the org" if inst.holder == "org" else (
         f"deployment {inst.holder_deployment_id or 'unnamed'}")
 
@@ -2265,10 +2289,12 @@ def _pull_github_token(db: Session, drain: Drain, now: datetime) -> dict | None:
         why = minted.reason or minted.status
         if minted.detail:
             why = f"{why}: {minted.detail}"
-        raise DrainRefused(f"no token from the holder ({who}) for {owner}/{rname}: {why}")
+        raise HolderRefused(f"no token from the holder ({who}) for {owner}/{rname}: {why}",
+                            holder=who)
     if expires is None or expires <= now:
-        raise DrainRefused(
-            f"the holder ({who}) answered a token for {owner}/{rname} with no readable expiry")
+        raise HolderRefused(
+            f"the holder ({who}) answered a token for {owner}/{rname} with no readable expiry",
+            holder=who)
     label = (inst.account_label or "").strip()
     return {
         "token": minted.token, "expires": min(expires, now + TOKEN_TTL),

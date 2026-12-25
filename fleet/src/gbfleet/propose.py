@@ -205,6 +205,12 @@ def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedPr
     refused = gitlab_remote.refusal(repo)
     if refused is not None:
         return refused
+    # GRPH-2874. A GitHub holder that gave no token is not replaced by the person's login:
+    # the call answers the holder's refusal without running (before the rate gate, which
+    # may itself ask `gh` who it is).
+    refused = github_token.refused_gh(args)
+    if refused is not None:
+        return refused
     blocked = github_rate.gate(repo, limit=_call_limit(args))
     if blocked is not None:
         return blocked
