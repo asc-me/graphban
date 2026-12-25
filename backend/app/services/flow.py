@@ -181,12 +181,17 @@ def _merged(db: Session, items: list[_Row], start: datetime, end: datetime) -> l
             continue
         merged[item_id] = (last - first).total_seconds() / 3600
     if merged:
-        # GRPH-3035. A PR closed without merging left flow, but nothing merged.
-        for item_id, evidence in db.execute(
-                select(Item.id, Item.evidence).where(Item.id.in_(set(merged)))):
-            seen = fs.forge_outcome(evidence)
-            if seen is not None and seen[0] == fs.FORGE_CLOSED:
-                merged.pop(item_id, None)
+        # GRPH-3035. A PR closed without merging left flow, but nothing merged. Only the PR
+        # the item records now counts (a reopened item still carries the note about its old
+        # one), and a drain merge receipt or an owner close says it merged whatever a note says.
+        from app.services import fleet as fleet_svc
+        for row in db.execute(
+                select(Item.id, Item.evidence, Item.github_url, Item.pr)
+                .where(Item.id.in_(set(merged)))):
+            seen = fs.forge_outcome(row)
+            if (seen is not None and seen[0] == fs.FORGE_CLOSED
+                    and not fleet_svc.merge_landed(row)):
+                merged.pop(row.id, None)
     if not merged:
         return []
     refs = {i: i for i in merged} | {done[i].key: i for i in merged}

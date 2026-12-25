@@ -35,6 +35,13 @@ ends the stage at the time GitHub gives (`merged_at`, or `closed_at` for a PR cl
 merging). An item whose PR GitHub would not show is not a merge wait anybody measured: the
 pull stores why under `merge_note_key`, and the Flow read leaves its waiting hours out and says
 how many it left out (`unread_merges`).
+
+A `forge:` note is about ONE pull request. Evidence only grows, so the note outlives a reopen:
+an item sent back and delivered again on a second pull request still carries what GitHub said
+about its first. `forge_outcome` therefore reads only the notes that name the pull request the
+item records now (`waited_pr_url`), by number and, when the note carries its url, by
+repository — two repositories can share a number. The CI pull asks about that same pull
+request, so what it writes is always read back.
 """
 from __future__ import annotations
 
@@ -83,6 +90,9 @@ FORGE_CLOSED = "closed"
 _FORGE_WORDS = {FORGE_MERGED: "merged", FORGE_CLOSED: "closed without merging"}
 _FORGE_NOTE = re.compile(
     r"^forge: pull request #(\d+) (merged|closed without merging) on GitHub at (\S+)")
+#: A pull or merge request url: what comes before the marker names the repository.
+_PR_REF = re.compile(
+    r"https?://(\S+?)/(?:-/)?(?:pull|pull-requests|merge_requests)/(\d+)", re.IGNORECASE)
 #: `CiPullNote` key prefix for an item whose pull request GitHub would not show.
 MERGE_NOTE_PREFIX = "merge/"
 
@@ -95,15 +105,62 @@ def forge_note(number: str, state: str, at: datetime) -> str:
             "read from GitHub, not a drain merge receipt")
 
 
-def forge_outcome(evidence) -> tuple[str, datetime] | None:
-    """`(merged|closed, when)` from the newest `forge:` note in `evidence`, or None."""
+def _is_forge_note(entry) -> bool:
+    return (isinstance(entry, dict) and entry.get("kind") == "note"
+            and _FORGE_NOTE.match(str(entry.get("detail") or "")) is not None)
+
+
+def waited_pr_url(item) -> str:
+    """The pull request `item` is waiting on now, or "".
+
+    The url stored on the item (`items.recorded_pr_url`), else the NEWEST pull request url in
+    its evidence: an item delivered a second time records its second PR after its first. A
+    `forge:` note is what GitHub said about a PR, not a record of one, so it never names the
+    PR — a note written late about the old PR must not make the old PR current again.
+    `item` is anything carrying `evidence`, `github_url` and `pr`.
+    """
+    from app.services import items as items_svc
+
+    recorded = items_svc.recorded_pr_url(item)
+    if recorded:
+        return recorded
+    found = ""
+    for e in getattr(item, "evidence", None) or []:
+        if not isinstance(e, dict) or _is_forge_note(e):
+            continue
+        url = str(e.get("url") or "").strip()
+        if items_svc.is_pr_url(url):
+            found = url
+    return found
+
+
+def _pr_ref(url) -> tuple[str, str] | None:
+    """`(host/owner/repo, number)` of a pull request url, lower-cased; None for anything else."""
+    m = _PR_REF.search(str(url or ""))
+    return (m.group(1).lower(), m.group(2)) if m else None
+
+
+def forge_outcome(item) -> tuple[str, datetime] | None:
+    """`(merged|closed, when)` from the newest `forge:` note about the pull request `item`
+    records now, or None.
+
+    A note about another pull request — the one the item had before it was reopened — says
+    nothing about this one. The number must match, and so must the repository when the note
+    carries its url. An item with no pull request left on the record but the note's own keeps
+    the note: there is no other PR for it to be confused with.
+    """
+    current = _pr_ref(waited_pr_url(item))
     found = None
-    for e in evidence or []:
+    for e in getattr(item, "evidence", None) or []:
         if not isinstance(e, dict) or e.get("kind") != "note":
             continue
         m = _FORGE_NOTE.match(str(e.get("detail") or ""))
         if m is None:
             continue
+        if current is not None:
+            noted = _pr_ref(e.get("url"))
+            if m.group(1) != current[1] or (noted is not None and noted[0] != current[0]):
+                continue
         text = m.group(3)
         try:
             when = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
@@ -133,7 +190,7 @@ def unread_merges(db: Session, ids) -> dict[str, str]:
 
 def _left_merge_wait_at(item: Item, started: datetime | None) -> datetime | None:
     """When GitHub says `item`'s PR merged or closed, never before the stage started."""
-    seen = forge_outcome(item.evidence)
+    seen = forge_outcome(item)
     if seen is None:
         return None
     return seen[1] if started is None or seen[1] >= started else started
@@ -205,7 +262,7 @@ def stage_for(db: Session, item: Item) -> str | None:
         return BLOCKED
     if status == "done":
         if (fleet_svc.pr_recorded(item) and not fleet_svc.merge_landed(item)
-                and forge_outcome(item.evidence) is None):
+                and forge_outcome(item) is None):
             return WAITING_TO_MERGE
         return None
     # backlog / next: not held by anybody.
