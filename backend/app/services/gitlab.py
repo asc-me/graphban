@@ -90,9 +90,9 @@ NOT_SERVICE_ACCOUNT = "gitlab_not_service_account"
 
 #: The kinds of token `token_kind` tells apart. Only `SERVICE_ACCOUNT` is accepted.
 SERVICE_ACCOUNT = "service_account"
-GROUP_ACCESS_TOKEN = "group_access_token"
-PROJECT_ACCESS_TOKEN = "project_access_token"
-PERSONAL_ACCESS_TOKEN = "personal_access_token"
+GROUP_ACCESS_TOKEN = "group_access_token"  # nosec B105 — a token kind's name, not a credential
+PROJECT_ACCESS_TOKEN = "project_access_token"  # nosec B105 — a token kind's name, not a credential
+PERSONAL_ACCESS_TOKEN = "personal_access_token"  # nosec B105 — a token kind's name, not a credential
 UNKNOWN_KIND = "unknown"
 #: GitLab names the bot behind a group or project access token `group_<id>_bot_<hash>` /
 #: `project_<id>_bot_<hash>`; that username cannot be chosen.
