@@ -18,8 +18,10 @@ else degrades to exit code plus tail rather than guessing.
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
+import time
 from pathlib import Path
 
 from .config import VerifyConfig
@@ -77,12 +79,28 @@ def _read_counts(out: str) -> tuple[int | None, int | None, list[str]]:
     return passed, failed, names
 
 
+def _note_test_seconds(seconds: float) -> None:
+    """Append this run's duration to the file `gbfleet` named (GRPH-2981); no-op without one.
+
+    Best effort: a timing that cannot be written must never fail a test run.
+    """
+    path = os.environ.get("GBFLEET_TEST_SECONDS_FILE")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{seconds:.3f}\n")
+    except OSError:
+        pass
+
+
 def run_tests(root: Path, cfg: VerifyConfig, *, timeout: int = DEFAULT_TIMEOUT) -> dict:
     """Run the declared command and report what happened.
 
     The agent does not compose test commands — a composed command is a turn spent and a chance
     to run the wrong thing (D3). It runs this one, or the config refused before spawn.
     """
+    began = time.monotonic()
     try:
         proc = subprocess.run(
             cfg.argv, cwd=str(cfg.cwd), capture_output=True, text=True, timeout=timeout,
@@ -97,6 +115,7 @@ def run_tests(root: Path, cfg: VerifyConfig, *, timeout: int = DEFAULT_TIMEOUT) 
             "whether it would have passed."
         ) from None
 
+    _note_test_seconds(time.monotonic() - began)
     out = (proc.stdout or "") + (proc.stderr or "")
     lines = out.splitlines()
     passed, failed, names = _read_counts(out)

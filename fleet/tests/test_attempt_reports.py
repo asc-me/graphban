@@ -757,3 +757,27 @@ def test_the_child_event_names_the_directory_that_child_wrote_to(
         assert event["log_dir"], "the event does not say where this child's output is"
         said = (Path(event["log_dir"]) / "stdout.log").read_text(encoding="utf-8").strip()
         assert said == Path(event["worktree"]).name
+
+
+def test_the_exit_post_carries_setup_and_test_seconds(recorded, tmp_path: Path):
+    """GRPH-2981: both ride the exit post already sent. Sabotage: drop either kwarg and fail."""
+    fleet, posts = recorded
+    child = _exited()
+    child.log_dir = tmp_path
+    child.setup_seconds = 4.5
+    (tmp_path / "test-seconds").write_text("1.5\n2.0\n", encoding="utf-8")
+    _tick(fleet.client, [child])
+
+    report = [b for path, b in posts if b.get("enrolment_id")][0]
+    assert report["setup_seconds"] == 4.5
+    assert report["test_seconds"] == 3.5
+
+
+def test_an_untimed_child_reports_no_split_rather_than_zero(recorded, tmp_path: Path):
+    fleet, posts = recorded
+    child = _exited()
+    child.log_dir = tmp_path
+    _tick(fleet.client, [child])
+
+    report = [b for path, b in posts if b.get("enrolment_id")][0]
+    assert report.get("setup_seconds") is None and report.get("test_seconds") is None

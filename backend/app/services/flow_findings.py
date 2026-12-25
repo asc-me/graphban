@@ -34,7 +34,7 @@ from typing import Mapping
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import Delegation, Event, FlowCiJob, FlowStage, Item, utcnow
+from app.models import AttemptTelemetry, Delegation, Event, FlowCiJob, FlowStage, Item, utcnow
 from app.services import flow_ci
 from app.services import flow_stages as fs
 
@@ -200,7 +200,32 @@ def _merge_wait(facts: FlowFacts, total: float) -> dict | None:
                     "on green.")
 
 
+def setup_gap(facts: FlowFacts) -> tuple[int, int]:
+    """`(items lacking the setup and test split, measured items)` (GRPH-2981).
+
+    Over half lacking means the setup finding is held back: a share worked out from a minority
+    of the items would read as the whole period's.
+    """
+    items = [it for it in facts.items
+             if any(h > 0 for s, h in it.stage_hours.items() if s != fs.READY)]
+    return sum(1 for it in items if it.setup_hours is None), len(items)
+
+
+def setup_notice(facts: FlowFacts) -> dict | None:
+    """The notice shown in place of the setup finding, or None when it can appear."""
+    missing, total = setup_gap(facts)
+    if not total or missing * 2 <= total:
+        return None
+    return {"missing": missing, "item_count": total,
+            "reason": (f"The worktree setup finding is held back: {missing} of {total} items "
+                       "have no setup and test timings. They come from `gbfleet`; update it "
+                       "(an agent not started by `gbfleet` reports none). Total building time "
+                       "is still shown.")}
+
+
 def _setup(facts: FlowFacts, _total: float) -> dict | None:
+    if setup_notice(facts) is not None:
+        return None
     measured = [it for it in facts.items if it.setup_hours is not None]
     building = sum(it.stage_hours.get(fs.BUILDING, 0.0) for it in measured)
     per = {it.key: float(it.setup_hours) for it in measured}
@@ -294,8 +319,8 @@ def facts_for(db: Session, project_id: str, start: datetime, end: datetime, *,
     reasons come from the attempt records (`Delegation.bounce_reason`) that finished in the
     period; an item with rework and no attempt record falls back to its last bounce reason.
     A block counts as explained when the item holds a blocker or the note `update_item`
-    writes when one is cleared. Setup hours are not reported yet (GRPH-2981), so they are
-    None and the setup rule yields nothing.
+    writes when one is cleared. Setup hours are the sum of the item's attempts' reported
+    `setup_seconds`; None when no attempt reported one (not measured, never zero).
     """
     start, end = _aware(start), _aware(end)
     now = _aware(now) or utcnow()
@@ -325,6 +350,15 @@ def facts_for(db: Session, project_id: str, start: datetime, end: datetime, *,
                 .order_by(Delegation.finished_at, Delegation.id)):
             reasons.setdefault(item_id, []).append(reason)
 
+    setup: dict[str, float] = {}
+    if hours:
+        for item_id, secs in db.execute(
+                select(AttemptTelemetry.item_id, func.sum(AttemptTelemetry.setup_seconds))
+                .where(AttemptTelemetry.item_id.in_(set(hours)),
+                       AttemptTelemetry.setup_seconds.is_not(None))
+                .group_by(AttemptTelemetry.item_id)):
+            setup[item_id] = float(secs) / 3600
+
     out = []
     for item_id, per in hours.items():
         item = items.get(item_id)
@@ -333,7 +367,8 @@ def facts_for(db: Session, project_id: str, start: datetime, end: datetime, *,
         said = reasons.get(item_id) or (
             [item.bounce_reason] if per.get(fs.WAITING_FOR_REWORK) and item.bounce_reason else [])
         out.append(ItemFacts(key=item.key, stage_hours=per, bounce_reasons=tuple(said),
-                             blocked_reason_recorded=_blocker_recorded(item)))
+                             blocked_reason_recorded=_blocker_recorded(item),
+                             setup_hours=setup.get(item_id)))
     out.sort(key=lambda it: it.key)
 
     runs = tuple(sorted(
@@ -440,6 +475,7 @@ def summary(facts: FlowFacts) -> dict:
         },
         "items": table,
         "findings": None if held else findings(facts),
+        "setup_notice": setup_notice(facts),
         "findings_held": {"reason": _held_reason(count), "min_items": MIN_ITEMS,
                           "item_count": count} if held else None,
     }

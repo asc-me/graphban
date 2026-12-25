@@ -655,3 +655,19 @@ def test_the_bands_split_a_cell_without_splitting_its_key(client, key, db):
         for name, b in cell["bands"].items():
             bands[name] = bands.get(name, 0) + b["n"]
     assert bands.get("S") == 1 and bands.get("L") == 1
+
+
+def test_setup_and_test_seconds_are_stored_and_an_older_gbfleet_reads_not_measured(
+        client, key, db):
+    """GRPH-2981. Sabotage: drop the fields from the route's values and the first assert fails."""
+    planner = _agent(client, key, "planner")
+    item, did, child = _linked(client, key, db, planner, "steps")
+    _sign_off(client, key, item, child)
+
+    old = _post(client, key, {"delegation_id": did, "wall_seconds": 10})
+    assert old["setup_seconds"] is None and old["test_seconds"] is None
+    new = _post(client, key, {"delegation_id": did, "setup_seconds": 12.5, "test_seconds": 40})
+    assert new["setup_seconds"] == 12.5 and new["test_seconds"] == 40
+    # A later post that says nothing does not clear them.
+    kept = _post(client, key, {"delegation_id": did, "wall_seconds": 11})
+    assert kept["setup_seconds"] == 12.5
