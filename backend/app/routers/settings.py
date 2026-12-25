@@ -581,9 +581,6 @@ class GitLabRotateIn(BaseModel):
 
 def _gitlab_refusal(db: Session, exc: gitlab.GitLabError) -> Exception:
     db.rollback()
-    if exc.code == gitlab.FINGERPRINT_MISMATCH:
-        return errors.Refused(409, exc.detail,
-                              rule_id="installation.gitlab_rotation_needs_fingerprint")
     if exc.code == "not_installed":
         return HTTPException(404, exc.detail)
     if exc.code in (gitlab.UNREACHABLE, gitlab.RATE_LIMITED):
@@ -623,6 +620,10 @@ def rotate_gitlab_token(installation_id: str, body: GitLabRotateIn,
         row = gitlab.rotate(db, installation_id=installation_id,
                             current_fingerprint=body.current_fingerprint, token=body.token)
     except gitlab.GitLabError as exc:
+        if exc.code == gitlab.FINGERPRINT_MISMATCH:
+            db.rollback()
+            raise errors.Refused(409, exc.detail,
+                                 rule_id="installation.gitlab_rotation_needs_fingerprint") from None
         raise _gitlab_refusal(db, exc) from None
     events_svc.record_user(db, user, action="gitlab_token_rotated", target_type="installation",
                            target_id=installation_id,

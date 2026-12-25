@@ -393,7 +393,7 @@ export function GitLabTokenRow({ installationId, account }: {
             : "GitLab named no expiry"}
         </span>
       </div>
-      <div className="font-mono text-[11px] text-faint">Token {account.token_fingerprint}</div>
+      <div className="font-mono text-small text-faint">Token {account.token_fingerprint}</div>
       <Button size="sm" variant="outline" disabled={rotate.isPending} onClick={onRotate}>
         {rotate.isPending ? "Rotating…" : "Rotate token"}
       </Button>
