@@ -337,7 +337,9 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
     # object every keystroke, or echoes an unchanged body back, must not read as an edit —
     # otherwise "the body has absorbed the grill" becomes true by autosave.
     body_changed = fields.get("body") is not None and fields["body"] != prd.body
-    old_body = prd.body
+    # GRPH-3009: section citations are checked against the baseline once there is one, so
+    # a draft edit to an approved PRD breaks nothing; only a rebaseline can.
+    old_body = citable_body(db, prd)
     if body_changed:
         prd.body_updated_at = utcnow()
     for key in ("title", "status", "body"):
@@ -352,7 +354,8 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
                              source_id=prd.id, body=prd.body)
         # GRPH-3008: other sources' citations into a heading this save removed or renamed.
         # Reported on the reply, never a refusal; null while the table is not built.
-        broken = citations_svc.broken_by_prd_save(db, prd, old_body, prd.body)
+        broken = citations_svc.broken_by_prd_save(db, prd, old_body,
+                                                  citable_body(db, prd))
     else:
         broken = []
     db.commit()
@@ -4173,6 +4176,13 @@ def freeze_baseline(db: Session, prd: Prd) -> PrdVersion:
     )
     db.add(row)
     prd.pending_rebaseline = None
+    db.flush()
+    if existing is not None:
+        from app.services import citations as citations_svc
+
+        # GRPH-3009: the new baseline is what section citations into this PRD now resolve
+        # against; refresh their stored status. Never refuses the approval.
+        citations_svc.broken_by_prd_save(db, prd, existing.body, row.body)
     db.commit()
     db.refresh(row)
     # Every classification was made against the intent this just superseded (GRPH-249).
@@ -15222,12 +15232,24 @@ def _resolve_prd(db: Session, project_id: str, prd_id: str, heading: str) -> tup
     if not heading:
         return "resolved", ""
     want = _section_key(heading)
-    hits = [title for title in parse_sections(prd.body or "") if _section_key(title) == want]
+    hits = [title for title in parse_sections(citable_body(db, prd))
+            if _section_key(title) == want]
     if not hits:
         return "unresolved", "renamed section"
     if len(hits) > 1:
         return "unresolved", "ambiguous section"
     return "resolved", ""
+
+
+def citable_body(db: Session, prd: Prd) -> str:
+    """The body a section citation into this PRD is checked against (GRPH-3009).
+
+    An approved PRD is cited by its baseline, not its live draft: a heading added to the
+    draft after approval is not yet agreed intent, and a heading the draft dropped still
+    is until a rebaseline freezes the change. A PRD never approved is cited by its body.
+    """
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
+    return (base.body if base is not None else prd.body) or ""
 
 
 def _stack_names(record) -> set[str]:
