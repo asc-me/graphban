@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # The insecure fallback secret. Anyone knowing it can mint tokens for any user, so
@@ -373,6 +373,38 @@ class Settings(BaseSettings):
     # Drive sync: base directory the filesystem backend syncs into. Mount this at a
     # Google Drive Desktop folder to reach Drive with no OAuth.
     sync_dir: str = "/data/sync"
+
+    # Storage port (GRPH-P142, GRPH-3016): which `SpecStore` adapter holds documents. Read once
+    # at start. `local` (default) keeps today's folders under SYNC_DIR; `s3` is any
+    # S3-compatible store (AWS, MinIO, R2, ...) reached at S3_ENDPOINT, path-style, with blobs at
+    # `<S3_PREFIX>/blobs/<sha256>`. Any other value stops start-up naming it.
+    spec_store: str = "local"
+    s3_endpoint: str = ""
+    s3_bucket: str = ""
+    s3_prefix: str = ""
+    s3_region: str = "us-east-1"
+    s3_access_key_id: str = Field(
+        default="", validation_alias=AliasChoices("S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"))
+    s3_secret_access_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"))
+
+    @field_validator("spec_store")
+    @classmethod
+    def _spec_store(cls, v: str) -> str:
+        value = (v or "").strip().lower()
+        if value not in ("local", "s3"):
+            raise ValueError(f"SPEC_STORE={v!r} is not a store; use local or s3")
+        return value
+
+    @model_validator(mode="after")
+    def _s3_configured(self):
+        if self.spec_store == "s3":
+            missing = [n for n, v in (("S3_ENDPOINT", self.s3_endpoint),
+                                      ("S3_BUCKET", self.s3_bucket)) if not v.strip()]
+            if missing:
+                raise ValueError(f"SPEC_STORE=s3 needs {' and '.join(missing)}")
+        return self
 
     # Linear integration (PRD-P10). OAuth app credentials for the Linear authorization
     # code flow; blank = the integration surface is unreachable (no OAuth URL to build).

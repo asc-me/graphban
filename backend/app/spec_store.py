@@ -75,6 +75,10 @@ class SpecStore:
     def delete(self, path: str) -> None:
         raise NotImplementedError
 
+    def exists(self, path: str) -> bool:
+        """Whether an object is at `path`. An adapter may answer without reading the body."""
+        return self.get(path) is not None
+
 
 _TMP = ".tmp"
 
@@ -136,3 +140,231 @@ class LocalFolderStore(SpecStore):
 
     def delete(self, path: str) -> None:
         self._file(path).unlink(missing_ok=True)
+
+
+# --- S3-compatible adapter (GRPH-3016) ---------------------------------------------------------
+#
+# Path-style requests (`<endpoint>/<bucket>/<key>`) signed with AWS Signature V4, so any
+# S3-compatible store answers (AWS, MinIO, R2, Ceph). httpx is already a dependency; the signer
+# is the documented algorithm and is pinned to AWS's published example in the tests.
+
+_SHA_META = "x-amz-meta-sha256"
+_EMPTY_SHA = hashlib.sha256(b"").hexdigest()
+
+
+def _sign(key: bytes, msg: str) -> bytes:
+    import hmac
+
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _uri_encode(s: str, *, keep_slash: bool) -> str:
+    from urllib.parse import quote
+
+    return quote(s, safe="-_.~/" if keep_slash else "-_.~")
+
+
+def sigv4_headers(method: str, url: str, headers: dict[str, str], payload_hash: str, *,
+                  access_key: str, secret_key: str, region: str, amz_date: str,
+                  service: str = "s3") -> dict[str, str]:
+    """`headers` plus `x-amz-date`, `x-amz-content-sha256` and `Authorization` (SigV4).
+
+    Every header passed in is signed; `host` is taken from the URL when absent.
+    """
+    import hmac
+    from urllib.parse import parse_qsl, urlsplit
+
+    parts = urlsplit(url)
+    out = {k.lower(): v for k, v in headers.items()}
+    out.setdefault("host", parts.netloc)
+    out["x-amz-date"] = amz_date
+    out["x-amz-content-sha256"] = payload_hash
+    names = sorted(out)
+    canonical_headers = "".join(f"{n}:{' '.join(str(out[n]).split())}\n" for n in names)
+    signed = ";".join(names)
+    query = "&".join(
+        f"{_uri_encode(k, keep_slash=False)}={_uri_encode(v, keep_slash=False)}"
+        for k, v in sorted(parse_qsl(parts.query, keep_blank_values=True)))
+    canonical = "\n".join([method, parts.path or "/", query, canonical_headers, signed,
+                           payload_hash])
+    day = amz_date[:8]
+    scope = f"{day}/{region}/{service}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope,
+                         hashlib.sha256(canonical.encode("utf-8")).hexdigest()])
+    k = _sign(_sign(_sign(_sign(f"AWS4{secret_key}".encode(), day), region), service),
+              "aws4_request")
+    signature = hmac.new(k, to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+    out["authorization"] = (f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, "
+                            f"SignedHeaders={signed}, Signature={signature}")
+    return out
+
+
+class S3Store(SpecStore):
+    """Objects are keys `<prefix>/<path>` in one bucket of an S3-compatible store.
+
+    The sha256 of the bytes is written as object metadata on `put`, so `list` reports it from a
+    HEAD instead of reading the body; an object written by something else (no metadata) is read
+    once to hash it. `put(..., if_hash=...)` compares then writes, as the local adapter does.
+    """
+
+    name = "s3"
+
+    def __init__(self, *, endpoint: str, bucket: str, prefix: str = "", region: str = "us-east-1",
+                 access_key: str = "", secret_key: str = "", transport=None,
+                 timeout: float = 30.0):
+        import httpx
+
+        if not endpoint or not bucket:
+            raise ValueError("an s3 store needs an endpoint and a bucket")
+        self.endpoint = endpoint.rstrip("/")
+        self.bucket = bucket
+        self.prefix = prefix.strip("/")
+        self.region = region or "us-east-1"
+        self.access_key, self.secret_key = access_key, secret_key
+        self._client = httpx.Client(transport=transport, timeout=timeout)
+
+    # -- wire ------------------------------------------------------------------------------
+    def _key(self, path: str) -> str:
+        path = check_path(path)
+        return f"{self.prefix}/{path}" if self.prefix else path
+
+    def _url(self, key: str = "") -> str:
+        base = f"{self.endpoint}/{_uri_encode(self.bucket, keep_slash=False)}"
+        return f"{base}/{_uri_encode(key, keep_slash=True)}" if key else base
+
+    def _request(self, method: str, url: str, *, params: dict | None = None,
+                 data: bytes = b"", headers: dict | None = None):
+        import datetime
+
+        import httpx
+
+        if params:
+            url = str(httpx.URL(url, params=params))
+        payload_hash = hashlib.sha256(data).hexdigest() if data else _EMPTY_SHA
+        amz_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        signed = sigv4_headers(method, url, headers or {}, payload_hash,
+                               access_key=self.access_key, secret_key=self.secret_key,
+                               region=self.region, amz_date=amz_date)
+        try:
+            return self._client.request(method, url, content=data or None, headers=signed)
+        except httpx.HTTPError as e:
+            raise Unreadable(f"{self.name} {method} {url}: {type(e).__name__}: {e}") from e
+
+    def _fail(self, resp, what: str) -> StoreError:
+        return Unreadable(f"{what}: {self.name} answered {resp.status_code} "
+                          f"{resp.text[:200].strip()}")
+
+    def _head_hash(self, key: str) -> tuple[bool, str | None]:
+        resp = self._request("HEAD", self._url(key))
+        if resp.status_code == 404:
+            return False, None
+        if resp.status_code >= 300:
+            raise self._fail(resp, key)
+        return True, resp.headers.get(_SHA_META)
+
+    # -- port ------------------------------------------------------------------------------
+    def exists(self, path: str) -> bool:
+        return self._head_hash(self._key(path))[0]
+
+    def list(self, prefix: str = "") -> list[ObjectInfo]:
+        import xml.etree.ElementTree as ET  # nosec B405 — parses the configured store's reply
+
+        root = f"{self.prefix}/" if self.prefix else ""
+        params = {"list-type": "2", "prefix": root + prefix}
+        out: list[ObjectInfo] = []
+        while True:
+            resp = self._request("GET", self._url(), params=params)
+            if resp.status_code >= 300:
+                raise self._fail(resp, f"list {prefix!r}")
+            doc = ET.fromstring(resp.content)  # nosec B314
+            ns = doc.tag[: doc.tag.index("}") + 1] if doc.tag.startswith("{") else ""
+            for c in doc.iter(f"{ns}Contents"):
+                key = c.findtext(f"{ns}Key") or ""
+                rel = key[len(root):]
+                if not rel or rel.endswith("/"):
+                    continue
+                info: ObjectInfo = {"path": rel, "hash": None,
+                                    "size": int(c.findtext(f"{ns}Size") or 0)}
+                try:
+                    _, digest = self._head_hash(key)
+                    if digest is None:
+                        body = self.get(rel)
+                        digest = content_hash(body) if body is not None else None
+                    info["hash"] = digest
+                except StoreError as e:
+                    info["error"] = str(e)
+                out.append(info)
+            token = doc.findtext(f"{ns}NextContinuationToken")
+            if (doc.findtext(f"{ns}IsTruncated") or "").lower() != "true" or not token:
+                return out
+            params = {**params, "continuation-token": token}
+
+    def get(self, path: str) -> bytes | None:
+        resp = self._request("GET", self._url(self._key(path)))
+        if resp.status_code == 404:
+            return None
+        if resp.status_code >= 300:
+            raise self._fail(resp, path)
+        return resp.content
+
+    def put(self, path: str, data: bytes, if_hash: str | None = None) -> str:
+        key = self._key(path)
+        digest = content_hash(data)
+        if if_hash is not None:
+            exists, actual = self._head_hash(key)
+            if exists and actual is None:
+                current = self.get(path)
+                actual = content_hash(current) if current is not None else None
+            if actual != if_hash:
+                raise HashMismatch(path, if_hash, actual)
+        resp = self._request("PUT", self._url(key), data=data,
+                             headers={_SHA_META: digest,
+                                      "content-type": "application/octet-stream"})
+        if resp.status_code >= 300:
+            raise self._fail(resp, f"put {path}")
+        return digest
+
+    def delete(self, path: str) -> None:
+        resp = self._request("DELETE", self._url(self._key(path)))
+        if resp.status_code >= 300 and resp.status_code != 404:
+            raise self._fail(resp, f"delete {path}")
+
+
+class BlobStore:
+    """Content-addressed blobs on any `SpecStore`, at `blobs/<sha256>` (GRPH-3016).
+
+    The interface `documents.put_blob` / `read_blob` call: `put_bytes(key, data)` and
+    `get_bytes(key)` -> bytes or None. A second put of a stored hash writes nothing.
+    """
+
+    def __init__(self, store: SpecStore, subdir: str = "blobs"):
+        self.store = store
+        self.subdir = subdir
+        self.name = store.name
+
+    def _path(self, key: str) -> str:
+        import re
+
+        if not re.fullmatch(r"[0-9a-f]{64}", key or ""):
+            raise ValueError(f"not a sha256 key: {key!r}")
+        return f"{self.subdir}/{key}"
+
+    def put_bytes(self, key: str, data: bytes) -> None:
+        if content_hash(data) != key:
+            raise ValueError(f"blob bytes do not hash to {key}")
+        if self.store.exists(self._path(key)):
+            return  # immutable: the same hash is the same bytes
+        self.store.put(self._path(key), data)
+
+    def get_bytes(self, key: str) -> bytes | None:
+        return self.store.get(self._path(key))
+
+
+SPEC_STORES = ("local", "s3")
+
+
+def s3_from_settings(settings) -> S3Store:
+    return S3Store(endpoint=settings.s3_endpoint, bucket=settings.s3_bucket,
+                   prefix=settings.s3_prefix, region=settings.s3_region,
+                   access_key=settings.s3_access_key_id,
+                   secret_key=settings.s3_secret_access_key)

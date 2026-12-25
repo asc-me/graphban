@@ -23,7 +23,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import errors
+from app import errors, spec_store
 from app.config import settings
 from app.models import DocumentChunk, Organization, Project, SyncState, SyncStorageConfig, utcnow
 from app.services import drive_sync
@@ -77,10 +77,32 @@ def project_root(row: SyncStorageConfig | None, project_id: str) -> str:
     return os.path.join(folder_path(row), project_id)
 
 
-def blob_backend(db: Session | None = None) -> drive_sync.LocalFolderBackend:
-    """The blob store `documents.put_blob` / `read_blob` use: the box's blob directory."""
+_s3_stores: dict[tuple, spec_store.S3Store] = {}
+
+
+def configured_store():
+    """The `SpecStore` `SPEC_STORE` names when it is not the local folder (GRPH-3016), else
+    None. One client per S3 configuration, reused across calls."""
     from app.config import settings
 
+    if settings.spec_store != "s3":
+        return None
+    key = (settings.s3_endpoint, settings.s3_bucket, settings.s3_prefix, settings.s3_region,
+           settings.s3_access_key_id, settings.s3_secret_access_key)
+    store = _s3_stores.get(key)
+    if store is None:
+        store = _s3_stores[key] = spec_store.s3_from_settings(settings)
+    return store
+
+
+def blob_backend(db: Session | None = None):
+    """The blob store `documents.put_blob` / `read_blob` use. `SPEC_STORE=s3`: the bucket, at
+    `blobs/<sha256>` under the prefix. `local`: the box's blob directory, as before."""
+    from app.config import settings
+
+    store = configured_store()
+    if store is not None:
+        return spec_store.BlobStore(store)
     row = _row(db) if db is not None else None
     return drive_sync.LocalFolderBackend(settings.sync_dir, blob_root=blob_dir(row))
 
