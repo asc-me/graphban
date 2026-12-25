@@ -21,6 +21,7 @@ so a crash before that commit re-delivers stored ids as no-ops.
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -35,6 +36,8 @@ from app.services import project_sync_client as sync_client
 from app.services import project_sync_outbox as outbox
 from app.services import project_sync_payload as payload
 from app.services import waits
+
+logger = logging.getLogger(__name__)
 
 # D11's max delay is the normal poll. D5 drops it while a decision is open.
 NORMAL_POLL_SECONDS = 60
@@ -401,15 +404,23 @@ def _apply_answer(db: Session, project: SyncProject, proposal_id: str, proposal:
         choice = body["option"]
     text = _text(body, "text", "body")
     actor = SimpleNamespace(handle=_actor_label(proposal), id="", name=_actor_label(proposal))
+    # Held until the commit: the judge and the extractor read the wait on their own session,
+    # which inside `_HoldCommit` still shows it blocked and unanswered (GRPH-3080).
+    after_commit: list = []
     with _HoldCommit(db):
         waits.answer_wait(
             db, item.id, choice=choice, text=text, actor=actor, surface="sync",
-            proposal_id=proposal_id,
+            proposal_id=proposal_id, defer=after_commit.append,
         )
         outcome = _persist(
             db, project.local_project_id, proposal_id, "applied", None, None,
         )
     db.commit()
+    for job in after_commit:
+        try:
+            job()
+        except Exception:  # noqa: BLE001 - the answer is applied; this cannot undo it
+            logger.exception("post-answer enrichment failed for proposal %s", proposal_id)
     return outcome
 
 
