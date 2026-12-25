@@ -27,6 +27,7 @@ function page(over: Partial<FlowPage> = {}): FlowPage {
     ci: { measured: true, reason: null, runs: 1, not_measured: 0, mean_elapsed_seconds: 10800, mean_job_runner_wait_seconds: 3600, mean_job_running_seconds: 10800, overlaps: "review", label: "CI overlaps review: shown beside the stages, never added to the total", in_total: false },
     findings: null,
     findings_held: { reason: "Findings are held back: only 3 items were measured in this period, and findings are shown from 10 on.", min_items: 10, item_count: 3 },
+    merge_wait_left_out: null,
     slowest: [
       { item: "GRPH-3", hours: 10, stages: { building: 2, waiting_for_rework: 6, waiting_to_merge: 2 } },
       { item: "GRPH-2", hours: 5, stages: { building: 3, reviewing: 2 } },
@@ -177,6 +178,26 @@ describe("FlowView", () => {
     expect(t).toHaveTextContent("Building");
     expect(t).toHaveTextContent("Ready to merged: 11.0 h");
     expect(t).toHaveTextContent("not in the total");
+  });
+
+  it("says how many items were left out of waiting to merge, and why", async () => {
+    flowPage.mockImplementation(async () => page({
+      merge_wait_left_out: {
+        count: 2, items: ["GRPH-7", "GRPH-8"],
+        reasons: [{ reason: "the box could not read the pull request on GitHub: GitHub answered 404", count: 2 }],
+        sentence: "2 items are left out of Waiting to merge: the box could not read whether their pull request merged.",
+      },
+    }));
+    show();
+    const note = await screen.findByTestId("flow-merge-left-out");
+    expect(note).toHaveTextContent("2 items are left out of Waiting to merge");
+    expect(note).toHaveTextContent("GitHub answered 404 (2)");
+  });
+
+  it("says nothing was left out by saying nothing", async () => {
+    show();
+    await screen.findByTestId("flow-stage-bar");
+    expect(screen.queryByTestId("flow-merge-left-out")).toBeNull();
   });
 
   it("says when the period is not fully measured", async () => {

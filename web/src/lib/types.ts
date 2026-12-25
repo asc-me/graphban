@@ -5355,6 +5355,14 @@ export interface FlowComparison {
   values: Record<"items_merged" | "median_hours" | "p90_hours" | "no_bounce_share" | "total_hours" | "item_count", FlowCompared>;
 }
 
+export interface FlowMergeWaitLeftOut {
+  count: number;
+  reasons: { reason: string; count: number }[];
+  /** At most 20 of them; `count` is all. */
+  items: string[];
+  sentence: string;
+}
+
 export interface FlowPage {
   project_id: string;
   filters: { prd: string | null; line: string | null; kind: string | null };
@@ -5368,6 +5376,8 @@ export interface FlowPage {
   ci: FlowCiPanel;
   findings: FlowFinding[] | null;
   findings_held: { reason: string; min_items: number; item_count: number } | null;
+  /** GRPH-3035: items whose merge wait was left out because their PR could not be read. */
+  merge_wait_left_out: FlowMergeWaitLeftOut | null;
   slowest: FlowItemRow[];
   merged: { item: string; ready_to_merged_hours: number; bounced: boolean }[];
   available_filters: { prds: string[]; lines: string[]; kinds: string[] };
