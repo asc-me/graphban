@@ -1151,10 +1151,17 @@ def cache_catalog_row(db: Session, row: dict, *,
                       local_projects: dict[str, str] | None = None) -> Installation:
     """Store (or replace) one pulled catalog row. Never refused for an unknown connector or
     shelf. A row that arrives at another `base_hash` than the one a token pull was stopped at
-    lifts the stop: the console's row changed, so the next token pull asks again. Flushes; the
-    caller commits."""
+    lifts the stop: the console's row changed, so the next token pull asks again.
+
+    A row whose last publish the console refused (`publish_conflict`) keeps this box's change:
+    the pulled version is not written over it, only its `base_hash` is noted as the console's
+    current one (GRPH-2852). Flushes; the caller commits."""
     fields, grants = installation_fields_from_catalog(row, local_projects=local_projects)
     inst = db.get(Installation, fields["id"])
+    if inst is not None and inst.publish_conflict:
+        inst.publish_current_hash = fields["base_hash"] or inst.publish_current_hash
+        db.flush()
+        return inst
     if inst is None:
         inst = Installation(id=fields["id"])
         db.add(inst)
@@ -1214,6 +1221,11 @@ def installation_view(inst: Installation) -> dict:
         "token_stop": {"reason": inst.token_stop, "detail": ORG_SECRET_GONE,
                        "at": iso_utc(inst.token_stopped_at)}
         if inst.token_stop else None,
+        # None: the console has not refused a publish of this row. Else why, and the
+        # console's version; both sides are kept until a person decides (GRPH-2852).
+        "publish_conflict": {"reason": inst.publish_conflict,
+                             "current_hash": inst.publish_current_hash}
+        if inst.publish_conflict else None,
     }
 
 
