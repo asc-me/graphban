@@ -112,6 +112,15 @@ sudo systemctl daemon-reload
 Restart a runner only while it is idle (`systemctl restart` cancels the job it is running).
 Check one with `systemctl show <unit> -p MemoryMax,MemoryHigh,OOMPolicy,Restart`.
 
+Writing this file is not applying it. On 2026-12-25 no CI runner on ms-s1-ubt had the
+drop-in (`MemoryMax=infinity`, `OOMPolicy=stop`, every `.env` at
+`PYTEST_XDIST_AUTO_NUM_WORKERS=8`). The host then ran out of memory: a host-wide kill took
+pytest worker `gw3` of run 51829059283 on ms-s1-ubt-ci-10, mid-way through a test that does
+no I/O, and systemd stopped five runners (GRPH-3064). A red backend job that saw an OOM kill
+now prints its own runner unit's `MemoryMax` and `OOMPolicy` and warns
+`Runner has no memory drop-in` when they are not the ones above (`backend/scripts/host_oom.sh`).
+That warning means the host needs this section applied, not that the code needs a fix.
+
 - `MemoryMax` is a cgroup ceiling. At it, the kernel kills the largest process **in that
   runner's cgroup**, which is a pytest worker, not the runner's listener and not a process
   in another runner. xdist then reports the crashed worker and its test, so the job is red
