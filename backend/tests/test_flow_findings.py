@@ -250,3 +250,79 @@ def _agent(db):
         db.add(agent)
         db.flush()
     return agent.id
+
+
+# ---- fewer than 10 measured items (GRPH-2983) ---------------------------------------------
+
+def _many(n):
+    items, runs = _busy()
+    while len(items) < n:
+        items += items
+    items = [ItemFacts(key=f"A-{i:02}", stage_hours=it.stage_hours,
+                       bounce_reasons=it.bounce_reasons, setup_hours=it.setup_hours)
+             for i, it in enumerate(items[:n])]
+    # An item only in the backlog is not a measured item, and does not lift the count.
+    items.append(_it("B-1", ready=100))
+    return FlowFacts(items=tuple(items), ci_runs=tuple(runs), reviewers_live=2)
+
+
+def test_nine_items_hold_the_findings_back_and_keep_total_bar_and_table():
+    view = ff.summary(_many(9))
+    assert view["item_count"] == 9
+    assert view["findings"] is None
+    held = view["findings_held"]
+    assert held["min_items"] == 10 and held["item_count"] == 9
+    assert "9 items" in held["reason"] and "not a statistical test" in held["reason"]
+    # 9 items x 15 hours from handout on; ready (and B-1) never enter the total.
+    assert view["total"]["hours"] == 135.0
+    bar = {s["stage"]: s["hours"] for s in view["stage_bar"]["stages"]}
+    assert fs.READY not in bar
+    assert sum(bar.values()) == view["stage_bar"]["total_hours"] == 135.0
+    assert bar[fs.BUILDING] == 45.0 and bar[fs.WAITING_FOR_REWORK] == 36.0
+    assert [row["item"] for row in view["items"]] == [f"A-{i:02}" for i in range(9)]
+    assert view["items"][0]["hours"] == 15.0
+
+
+def test_ten_items_show_the_findings():
+    view = ff.summary(_many(10))
+    assert view["item_count"] == 10
+    assert view["findings_held"] is None
+    assert view["findings"] == ff.findings(_many(10))
+    assert ff.REWORK in {f["rule"] for f in view["findings"]}
+    assert len(view["items"]) == 10
+
+
+def test_no_items_hold_the_findings_back_and_shares_are_not_zero():
+    view = ff.summary(FlowFacts())
+    assert view["item_count"] == 0 and view["findings"] is None
+    assert "only 0 items were" in view["findings_held"]["reason"]
+    assert all(s["share"] is None for s in view["stage_bar"]["stages"])
+    assert ff.summary(_many(1))["findings_held"]["reason"].startswith(
+        "Findings are held back: only 1 item was measured")
+
+
+def test_summary_for_period_counts_items_from_the_ledger(db):
+    made = [items_svc.create_item(db, project_id="core", title=f"flow few {i}")
+            for i in range(10)]
+    for it in made:
+        _rows(db, it, (fs.BUILDING, _h(1), _h(3)), (fs.WAITING_FOR_REWORK, _h(3), _h(4)))
+    db.commit()
+    keys = {it.key for it in made}
+
+    def view():
+        v = ff.summary_for_period(db, "core", START, END, now=_h(48))
+        mine = [row for row in v["items"] if row["item"] in keys]
+        return v, mine
+
+    v, mine = view()
+    assert len(mine) == 10 and all(row["hours"] == 3.0 for row in mine)
+    assert v["item_count"] >= 10 and v["findings"] is not None and v["findings_held"] is None
+
+    db.execute(delete(FlowStage).where(FlowStage.project_id == "core"))
+    for it in made[:9]:
+        _rows(db, it, (fs.BUILDING, _h(1), _h(3)), (fs.WAITING_FOR_REWORK, _h(3), _h(4)))
+    db.commit()
+    v, mine = view()
+    assert v["item_count"] == 9 and len(mine) == 9
+    assert v["total"]["hours"] == 27.0
+    assert v["findings"] is None and "9 items" in v["findings_held"]["reason"]
