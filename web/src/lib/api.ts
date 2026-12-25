@@ -2341,7 +2341,17 @@ export interface PublishDestination {
   code_remote_match: { checked: boolean; projects: { project_id: string; repo_url: string }[] };
 }
 
+/** The adapter that holds this box's documents (GRPH-3018), picked by `SPEC_STORE`: `local` or
+ * `s3`. `endpoint` and `bucket` are present for `s3` only. It never carries a credential. */
+export interface SyncStoreFact {
+  adapter: string;
+  endpoint?: string;
+  bucket?: string;
+}
+
 export interface SyncStorageStatus {
+  /** Omitted when this response did not name the store. That is "not reported", not local. */
+  store?: SyncStoreFact;
   folder: SyncPathFact;
   blob_dir: SyncPathFact;
   index: { available: boolean; reason: string; chunks: number | null; mode: "vector" | "lexical" | null };
