@@ -150,7 +150,7 @@ def test_rest_shard_edit_requires_write_membership(client, auth):
 
 def test_rest_platform_write_requires_membership(client):
     ops = _login(client, "ops@ascme-labs.com")
-    r = client.post("/api/platform/github/disconnect?project_id=web", headers=ops)
+    r = client.post("/api/platform/gdrive/disconnect?project_id=web", headers=ops)
     assert r.status_code == 404
     r = client.patch("/api/platform?project_id=core", json={"llm_mode": "local"}, headers=ops)
     assert r.status_code == 403
