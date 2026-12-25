@@ -473,6 +473,297 @@ def test_backfill_stops_where_the_live_record_starts(client, key, db):
     assert [r.stage for r in rows if not r.derived] == [fs.READY]
 
 
+# ---- retention (GRPH-2978) ---------------------------------------------------------------
+
+def _closed_row(db, item, stage, start, end, derived=False):
+    db.add(FlowStage(project_id=item.project_id, item_id=item.id, stage=stage,
+                     started_at=start, ended_at=end, derived=derived))
+
+
+def test_retention_is_180_days_by_default():
+    from app.config import Settings
+
+    assert Settings.model_fields["flow_stage_retention_days"].default == 180
+
+
+def test_rows_past_retention_are_deleted_and_their_period_is_not_measured(
+        client, key, db, monkeypatch):
+    monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 180)
+    now = datetime(2026, 12, 25, 12, tzinfo=timezone.utc)
+    it = db.get(Item, _item(client, key, "old work"))
+    old = now - timedelta(days=200)
+    recent = now - timedelta(days=10)
+    _closed_row(db, it, fs.BUILDING, old, old + timedelta(hours=2))
+    _closed_row(db, it, fs.REVIEWING, recent, recent + timedelta(hours=1))
+    # Started before the cutoff but ended after it: still covers measured time, kept.
+    _closed_row(db, it, fs.BLOCKED, now - timedelta(days=181), now - timedelta(days=179))
+    # The event log reaches back past the purged row. Without this the purged row is the
+    # project's earliest, the log's own start hides the purge horizon, and the checks below
+    # pass whether or not the horizon is read.
+    _event(db, it, "create_item", now - timedelta(days=300))
+    db.commit()
+    assert fs.coverage(db, it.project_id, old, old + timedelta(days=1), now=now)["measured"] \
+        is False  # past the setting's cutoff, even before the purge runs
+
+    assert fs.purge_expired(db, now=now) == 1
+    kept = [(r.stage, _aware(r.started_at)) for r in _rows(db, it.id)]
+    assert (fs.BUILDING, old) not in kept
+    assert (fs.REVIEWING, recent) in kept
+    # An open row is never purged, however old it is.
+    assert any(r.ended_at is None for r in _rows(db, it.id))
+
+    gone = fs.coverage(db, it.project_id, old, old + timedelta(days=1), now=now)
+    assert gone["measured"] is False and gone["reason"] == "retention"
+    here = fs.coverage(db, it.project_id, recent, recent + timedelta(days=1), now=now)
+    assert here["measured"] is True and here["reason"] is None
+
+    # Raising the setting afterwards does not bring the purged period back as measured.
+    # The setting's own cutoff (365 days) is now before `old` and so is the log's start, so
+    # only the horizon the purge recorded can say this.
+    monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 365)
+    raised = fs.coverage(db, it.project_id, old, now=now)
+    assert raised["measured"] is False and raised["reason"] == "retention"
+    assert raised["measured_from"] == (now - timedelta(days=180)).isoformat()
+    assert db.scalars(select(Event).where(Event.action == fs.PURGED)).first() is not None
+
+
+def test_retention_zero_keeps_everything(client, key, db, monkeypatch):
+    monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 0)
+    it = db.get(Item, _item(client, key, "kept"))
+    long_ago = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    _closed_row(db, it, fs.BUILDING, long_ago, long_ago + timedelta(hours=1))
+    db.commit()
+    assert fs.purge_expired(db) == 0
+    assert any(_aware(r.started_at) == long_ago for r in _rows(db, it.id))
+
+
+def test_a_period_the_log_does_not_cover_is_not_measured(client, key, db, monkeypatch):
+    monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 0)
+    it = db.get(Item, _item(client, key, "fresh"))
+    first = min(_aware(t) for t in db.scalars(
+        select(Event.ts).where(Event.project_id == it.project_id)).all())
+    before = fs.coverage(db, it.project_id, first - timedelta(days=3))
+    assert before["measured"] is False and before["reason"] == "log"
+    assert fs.coverage(db, it.project_id, first)["measured"] is True
+
+
+def _upgraded_box(client, key, db):
+    """An item with five-day-old history in the log, no stage rows, and no backfill marker:
+    a box that has just been upgraded to the release with the recorder."""
+    it = db.get(Item, _item(client, key, "before the recorder"))
+    it.status = "done"
+    db.commit()
+    db.query(FlowStage).delete()
+    db.query(Event).filter(Event.action == fs.BACKFILLED).delete()
+    t0 = datetime.now(timezone.utc) - timedelta(days=5)
+    _event(db, it, "claim_next", t0)
+    _event(db, it, "update_item", t0 + timedelta(hours=1), status="review")
+    _event(db, it, "sign_off", t0 + timedelta(hours=2))
+    db.commit()
+    return it, t0
+
+
+def _boot():
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    with TestClient(app):
+        pass
+
+
+def test_boot_backfills_history_once(client, key, db, monkeypatch):
+    it, t0 = _upgraded_box(client, key, db)
+    before = fs.coverage(db, it.project_id, t0, t0 + timedelta(days=1))
+    assert before["measured"] is False and before["reason"] == "backfill"
+    db.rollback()
+
+    _boot()
+    db.expire_all()
+    rows = _rows(db, it.id)
+    assert [(r.stage, r.derived) for r in rows] == [
+        (fs.BUILDING, True), (fs.WAITING_FOR_REVIEW, True)]
+    after = fs.coverage(db, it.project_id, t0, t0 + timedelta(days=1))
+    assert after["measured"] is True and after["reason"] is None
+    db.rollback()
+
+    # A later boot finds the marker and does not read the log again.
+    calls = []
+    monkeypatch.setattr(fs, "backfill", lambda *a, **k: calls.append(1) or 0)
+    _boot()
+    assert calls == []
+    assert len(db.scalars(select(Event).where(Event.action == fs.BACKFILLED)).all()) == 1
+
+
+def test_a_failed_backfill_does_not_stop_boot_or_the_purge_and_is_retried(
+        client, key, db, monkeypatch):
+    monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 180)
+    it, t0 = _upgraded_box(client, key, db)
+    long_ago = datetime.now(timezone.utc) - timedelta(days=400)
+    _closed_row(db, it, fs.BUILDING, long_ago, long_ago + timedelta(hours=1))
+    db.commit()
+
+    def broken(*_a, **_k):
+        raise RuntimeError("log unreadable")
+
+    with monkeypatch.context() as m:
+        m.setattr(fs, "backfill", broken)
+        _boot()
+    db.expire_all()
+    assert _rows(db, it.id) == []  # the purge still ran
+    assert fs.backfill_complete(db) is False
+    assert fs.coverage(db, it.project_id, t0)["reason"] == "backfill"
+    db.rollback()
+
+    _boot()
+    db.expire_all()
+    assert len(_rows(db, it.id)) == 2 and fs.backfill_complete(db) is True
+
+
+def test_before_the_backfill_only_time_from_the_first_live_row_is_measured(client, key, db):
+    it, t0 = _upgraded_box(client, key, db)
+    live = t0 + timedelta(days=3)
+    # What an unfinished run left behind must not stand for the items it never reached.
+    _closed_row(db, it, fs.BUILDING, t0, t0 + timedelta(hours=1), derived=True)
+    _closed_row(db, it, fs.REVIEWING, live, live + timedelta(hours=1))
+    db.commit()
+    early = fs.coverage(db, it.project_id, t0 + timedelta(days=1))
+    assert early["measured"] is False and early["reason"] == "backfill"
+    assert early["measured_from"] == live.isoformat()
+    assert fs.coverage(db, it.project_id, live)["measured"] is True
+
+
+def _log_reads(db, run) -> list[tuple[str, list[str]]]:
+    """(sql, result column names) of every statement `run` sends that reads item history from
+    `events`. The purge-horizon lookup reads the log by its own action and names no target."""
+    from sqlalchemy import event as sa_event
+
+    seen = []
+
+    def note(_c, cur, sql, *_a):
+        if "FROM events" in sql and "target_id" in sql:
+            seen.append((sql, [d[0] for d in cur.description]))
+
+    sa_event.listen(db.get_bind(), "after_cursor_execute", note)
+    try:
+        run()
+    finally:
+        sa_event.remove(db.get_bind(), "after_cursor_execute", note)
+    return seen
+
+
+def test_backfill_reads_the_log_once_however_many_chunks(client, key, db, monkeypatch):
+    """`events.target_id` has no index: a read per chunk is a full scan per chunk, at boot.
+    Sabotage: move the `_read_log` call into the chunk loop."""
+    it, t0 = _upgraded_box(client, key, db)
+    more = [_item(client, key, f"more {n}") for n in range(4)]
+    db.query(FlowStage).delete()
+    for item in more:
+        _event(db, db.get(Item, item), "claim_next", t0)
+    db.commit()
+    chunks = []
+    real = fs._backfill_chunk
+    monkeypatch.setattr(fs, "_backfill_chunk",
+                        lambda db, ids, *a: chunks.append(len(ids)) or real(db, ids, *a))
+
+    counts = {}
+    for size in (500, 1):
+        monkeypatch.setattr(fs, "_CHUNK", size)
+        chunks.clear()
+        reads = _log_reads(db, lambda: fs.backfill(db))
+        counts[size] = (len(chunks), len(reads))
+        assert len(_rows(db, it.id)) == 2
+        assert all(len(_rows(db, item)) == 1 for item in more)
+        db.query(FlowStage).delete()
+        db.commit()
+    assert counts == {500: (1, 1), 1: (5, 1)}
+
+
+def test_backfill_does_not_load_event_meta(client, key, db):
+    """`meta` holds an item's whole evidence on every row: gigabytes on a busy box.
+    Sabotage: select `Event.meta` beside the status."""
+    _upgraded_box(client, key, db)
+    reads = _log_reads(db, lambda: fs.backfill(db))
+    assert [cols for _sql, cols in reads] == [["target_id", "ts", "action", "status"]]
+
+
+def test_backfill_filters_the_log_in_the_database(client, key, db, monkeypatch):
+    """Sabotage: drop the `where` from `_read_log`."""
+    it, t0 = _upgraded_box(client, key, db)
+    _event(db, it, "heartbeat", t0 + timedelta(minutes=5), status="in_progress")
+    _event(db, it, "update_item", t0 + timedelta(minutes=6), status="backlog")
+    _event(db, it, "update_item", t0 + timedelta(minutes=7))
+    db.commit()
+    seen = []
+    real = fs._event_stage
+    monkeypatch.setattr(fs, "_event_stage",
+                        lambda action, status: seen.append((action, status)) or real(action, status))
+    fs.backfill(db, project_id=it.project_id)
+    mine = [s for s in seen if s[0] in ("heartbeat", "update_item")]
+    assert mine == [("update_item", "review")]
+
+
+def test_backfill_reads_a_status_from_any_shape_of_meta(client, key, db):
+    """A release with no status is a return to ready, whatever its meta is; a receipt holding
+    an escape Postgres cannot decode does not cost the box its history. Sabotage: read
+    `Event.meta["status"]` on Postgres without neutralising the escapes."""
+    it, t0 = _upgraded_box(client, key, db)
+    db.query(Event).filter(Event.target_id == it.id).delete()
+    hour = timedelta(hours=1)
+    _event(db, it, "claim_next", t0)
+    _event(db, it, "update_item", t0 + hour, status="review",
+           evidence=[{"detail": "nul \x00, half a pair \ud83d, a path C:\\u0000"}])
+    for n, meta in enumerate((None, ["status"], "review", 5, {"status": None})):
+        _event(db, it, "claim_next", t0 + (2 + 2 * n) * hour)
+        db.add(Event(ts=t0 + (3 + 2 * n) * hour, actor_type="apikey", surface="mcp",
+                     action="release_item", target_id=it.id, project_id=it.project_id,
+                     meta=meta))
+    _event(db, it, "update_item", t0 + 20 * hour, status="done")
+    db.commit()
+    fs.backfill(db, project_id=it.project_id)
+    assert _stages(db, it.id) == [
+        fs.BUILDING, fs.WAITING_FOR_REVIEW, *[fs.BUILDING, fs.WAITING_FOR_REWORK] * 5]
+    assert _aware(_rows(db, it.id)[-1].ended_at) == t0 + 20 * hour
+
+
+def test_backfill_finds_history_logged_under_a_tag_the_project_no_longer_holds(client, key, db):
+    """The log carries the key of the day; a miss here would read as measured with no rows.
+    Sabotage: match only the stored id."""
+    from app.models import Project, ProjectTagHistory
+
+    it, t0 = _upgraded_box(client, key, db)
+    db.query(Event).filter(Event.target_id == it.id).delete()
+    project = db.get(Project, it.project_id)
+    db.add(ProjectTagHistory(tag="OLDTAG", project_id=project.id))
+    project.tag = "NEWTAG"
+    db.commit()
+    for n, (ref, action) in enumerate(((f"OLDTAG-{it.number}", "claim_next"),
+                                       (f"NEWTAG-{it.number}", "claim_review"),
+                                       (it.id, "sign_off"))):
+        db.add(Event(ts=t0 + timedelta(hours=n), actor_type="apikey", surface="mcp",
+                     action=action, target_id=ref, project_id=it.project_id))
+    db.commit()
+    fs.backfill(db, project_id=it.project_id)
+    assert _stages(db, it.id) == [fs.BUILDING, fs.REVIEWING]
+
+
+def test_backfill_does_not_restore_rows_past_retention(client, key, db, monkeypatch):
+    monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 180)
+    it = db.get(Item, _item(client, key, "ancient"))
+    db.query(FlowStage).filter(FlowStage.item_id == it.id).delete()
+    it.status = "done"
+    db.commit()
+    db.query(FlowStage).filter(FlowStage.item_id == it.id).delete()
+    db.commit()
+    t0 = datetime.now(timezone.utc) - timedelta(days=400)
+    _event(db, it, "claim_next", t0)
+    _event(db, it, "update_item", t0 + timedelta(hours=1), status="review")
+    _event(db, it, "sign_off", t0 + timedelta(hours=2))
+    db.commit()
+    assert fs.backfill(db, project_id=it.project_id) == 0
+    assert _rows(db, it.id) == []
+
+
 # ---- the review listing says when a row entered review (GRPH-2955) ----------------------------
 
 def _review_row(client, key, item) -> dict:

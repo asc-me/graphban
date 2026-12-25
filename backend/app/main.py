@@ -174,6 +174,27 @@ async def lifespan(app: FastAPI):
         logger.warning("llm span retention pass failed; spans keep accumulating until "
                        "the next boot", exc_info=True)
 
+    # The build-flow stage record (GRPH-2978), each step guarded alone so neither one's
+    # failure skips the other. The backfill reads the event log once per box, before serving
+    # so no request writes a live row while an item's history is being derived; later boots
+    # find its marker. The boot lock keeps two workers from both deriving the same history.
+    from app.services import flow_stages as flow_stages_svc
+
+    try:
+        with leader.boot_lock(), SessionLocal() as _fdb:
+            derived = flow_stages_svc.backfill_once(_fdb)
+        if derived:
+            logger.info("flow stages: derived %s row(s) from the event log", derived)
+    except Exception:  # noqa: BLE001
+        logger.warning("flow stage backfill failed; history before the recorder reads as not "
+                       "measured until a later boot completes it", exc_info=True)
+    try:
+        with SessionLocal() as _fdb:
+            flow_stages_svc.purge_expired(_fdb)
+    except Exception:  # noqa: BLE001
+        logger.warning("flow stage retention pass failed; expired rows stay until the next "
+                       "boot", exc_info=True)
+
     # GRPH-55's deferral, evaluated (GRPH-540). It parked real scaling work behind a precise
     # trigger — first project over ~5k items — and nothing checked it, so the condition could
     # only fire if somebody re-measured on a hunch. Here rather than beside `check_security`
