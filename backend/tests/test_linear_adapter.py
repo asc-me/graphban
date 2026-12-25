@@ -489,3 +489,87 @@ class TestGetClient:
             lc.close()
         finally:
             db.close()
+
+
+# ---- GRPH-2879: the existing Linear link on the tracker shelf --------------------------------
+
+class TestTrackerShelf:
+    """GRPH-P136 "Linear on the record", part 3: the shelf is `tracker`, the connector is
+    `linear`, the holder is the box that completed OAuth, grants name the Linear team and the
+    Graphban project that receives its issues, and the fingerprint never is the token."""
+
+    TOKEN = "lin_oauth_secret_token_value_9f8e7d"  # nosec B105 — a test fixture
+
+    def _link(self, *, team: bool = True):
+        from app.db import SessionLocal
+        from app.models import Organization, TrackerLink
+        with SessionLocal() as db:
+            linear.link_integration(db, access_token=self.TOKEN,
+                                    workspace_id="ws_1", workspace_name="Acme")
+            if team:
+                if db.get(Organization, "org_lin") is None:
+                    db.add(Organization(id="org_lin", name="Lin Org"))
+                db.add(TrackerLink(id="trl_lin1", org_id="org_lin", project_id="core",
+                                   tracker_kind="linear", tracker_team_id="team_eng",
+                                   tracker_team_name="Platform Eng"))
+                db.commit()
+
+    def test_fingerprint_is_stable_and_is_not_the_token(self, client):
+        from app.db import SessionLocal
+        self._link(team=False)
+        with SessionLocal() as db:
+            integ = linear.get_integration(db)
+            fp = linear.token_fingerprint(integ)
+            assert fp == "sha256:" + hashlib.sha256(self.TOKEN.encode()).hexdigest()[:16]
+            assert self.TOKEN not in fp
+
+    def test_nothing_linked_is_no_row(self, client):
+        from app.db import SessionLocal
+        with SessionLocal() as db:
+            assert linear.tracker_installation(db) is None
+
+    def test_installations_page_shows_linear_on_the_tracker_shelf(self, client, auth):
+        self._link()
+        with patch("app.services.linear.httpx") as http:
+            r = client.get("/api/settings/installations", headers=auth)
+            assert not http.method_calls, "showing the shelf must not call Linear"
+        assert r.status_code == 200
+        body = r.json()
+        rows = [v for v in body["shelves"]["tracker"] if v["connector"] == "linear"]
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["shelf"] == "tracker" and row["holder"] == "box"
+        assert row["holders"] == ["box"] and row["account_label"] == "Acme"
+        assert row["grants"] == [{"project_id": "core", "repo_url": "", "reach": "unknown",
+                                  "team_id": "team_eng", "team_name": "Platform Eng"}]
+        assert row["key_fingerprint"].startswith("sha256:")
+        assert self.TOKEN not in r.text
+
+    def test_showing_the_shelf_writes_no_installation_row(self, client, auth):
+        from app.db import SessionLocal
+        from app.models import Installation
+        self._link()
+        client.get("/api/settings/installations", headers=auth)
+        with SessionLocal() as db:
+            assert db.query(Installation).filter_by(connector="linear").count() == 0
+
+    def test_a_stored_linear_row_is_not_doubled(self, client, auth):
+        from app.db import SessionLocal
+        from app.services import projects
+        self._link()
+        with SessionLocal() as db:
+            projects.save_installation(db, connector="linear", shelf="tracker")
+            db.commit()
+        body = client.get("/api/settings/installations", headers=auth).json()
+        assert [v["connector"] for v in body["shelves"]["tracker"]].count("linear") == 1
+
+    def test_status_route_returns_the_fingerprint_and_never_the_token(self, client, auth):
+        self._link(team=False)
+        r = client.get("/api/linear/status", headers=auth)
+        assert r.status_code == 200
+        assert r.json()["token_fingerprint"].startswith("sha256:")
+        assert self.TOKEN not in r.text
+
+    def test_status_when_unlinked_has_no_fingerprint(self, client, auth):
+        r = client.get("/api/linear/status", headers=auth)
+        assert r.json()["token_fingerprint"] is None
