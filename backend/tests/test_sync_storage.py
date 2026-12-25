@@ -149,10 +149,10 @@ def test_failed_export_does_not_roll_the_ledger_back(client, auth, tmp_path, mon
     pid = _prd("Fail", "# Fail\n\nbody\n")
     _configure(client, auth, tmp_path)
 
-    def broken(self, subdir, name, content):
+    def broken(self, path, data, if_hash=None):
         raise OSError("drive offline")
 
-    monkeypatch.setattr(drive_sync.LocalFolderBackend, "write", broken)
+    monkeypatch.setattr(drive_sync.LocalFolderBackend, "put", broken)
     ran = client.post(f"{URL}/run?project_id=sync", headers=auth).json()
     assert ran["run"]["export_status"] == "failed" and ran["run"]["conflicts"] == []
     assert ran["last_run"]["export_status"] == "failed"

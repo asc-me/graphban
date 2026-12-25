@@ -148,7 +148,7 @@ def index_fact(db: Session, project_id: str) -> dict:
 def _scan(db: Session, project_id: str, root: str) -> tuple[list[dict], dict]:
     """(rows, preview report) — what a run would do, computed read-only."""
     prds = prd_svc.list_prds(db, project_id=project_id)
-    files = drive_sync.LocalFolderBackend(root).list(drive_sync.PRDS_SUBDIR)
+    files = drive_sync.read_folder(drive_sync.LocalFolderBackend(root), drive_sync.PRDS_SUBDIR)
     by_id: dict[str, dict] = {}
     unreadable: dict[str, dict] = {}
     for f in files:

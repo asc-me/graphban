@@ -73,7 +73,7 @@ def test_failed_export_reports_failed_and_keeps_row(client, auth, tmp_path):
     prd = prd_svc.create_prd(db, title="Fail", project_id="sync", body="# Fail\n\nbody\n")
 
     class Broken(drive_sync.LocalFolderBackend):
-        def write(self, subdir, name, content):
+        def put(self, path, data, if_hash=None):
             raise OSError("drive offline")
 
     rep = drive_sync.sync(db, "sync", root_dir=tmp_path, backend=Broken(tmp_path))

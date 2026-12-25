@@ -33,6 +33,7 @@ from app.hashing import content_hash
 from app.models import Document, DocumentChunk, Prd, Project
 from app.services import prds as prd_svc
 from app.services import spec_alignment
+from app.spec_store import Unreadable
 
 KINDS = ("preamble", "set_constraints", "design_prompt", "design_review", "canvas", "reference",
          "contract")
@@ -482,9 +483,19 @@ def read_blob(db: Session, project_id: str, doc_id: str, backend=None) -> tuple[
             hint=f"blob {doc.content_hash} is pending; a retry of the put stores that same hash")
     if doc.blob_status != "stored":
         raise errors.NotFound(f"document has no bytes: {doc_id}")
-    data = (backend or default_backend(db)).get_bytes(doc.blob_key)
+    store = backend or default_backend(db)
+    name = getattr(store, "name", type(store).__name__)
+    try:
+        data = store.get_bytes(doc.blob_key)
+    except Unreadable as e:
+        # The object is there and cannot be read: not the same answer as absent.
+        raise errors.Unavailable(f"blob {doc.blob_key} is in store {name} but unreadable: {e}") from e
     if data is None:
-        raise errors.NotFound(f"blob {doc.blob_key} missing from the backend")
+        # The row says stored; the configured store does not hold the object. Never empty bytes.
+        raise errors.NotFound(
+            f"blob {doc.blob_key} is not in this store ({name})",
+            hint="the row says stored, but the configured store has no object at that hash; "
+                 "copy the blob into this store or point the box back at the store that holds it")
     return data, doc.blob_mime
 
 
