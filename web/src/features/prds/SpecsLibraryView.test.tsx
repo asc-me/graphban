@@ -199,3 +199,31 @@ describe("Specs lists reference documents and contracts (GRPH-2999)", () => {
     expect(screen.queryByRole("region", { name: /Contracts/ })).toBeNull();
   });
 });
+
+describe("Specs PRD status filter (GRPH-3002)", () => {
+  it("narrows the PRD list to the chosen status and counts each status", async () => {
+    show();
+    await screen.findByTestId("spec-row-prd-GRPH-P9");
+    const group = screen.getByRole("group", { name: "Filter PRDs by status" });
+    const chip = (name: string) => within(group).getByRole("button", { name: new RegExp(`^${name}`) });
+    expect(chip("All")).toHaveTextContent("3");
+    expect(chip("Draft")).toHaveTextContent("2");
+    expect(chip("Approved")).toHaveTextContent("1");
+    expect(chip("All")).toHaveAttribute("aria-pressed", "true");
+    expect(rowIds()).toEqual(["GRPH-P110", "GRPH-P9", "GRPH-P101"]);
+
+    const user = userEvent.setup();
+    await user.click(chip("Approved"));
+    expect(chip("Approved")).toHaveAttribute("aria-pressed", "true");
+    expect(rowIds()).toEqual(["GRPH-P9"]);
+
+    await user.click(chip("Draft"));
+    expect(rowIds()).toEqual(["GRPH-P110", "GRPH-P101"]);
+
+    await user.click(chip("Closed"));
+    expect(screen.queryByRole("grid", { name: "PRDs" })).not.toBeInTheDocument();
+
+    await user.click(chip("All"));
+    expect(rowIds()).toEqual(["GRPH-P110", "GRPH-P9", "GRPH-P101"]);
+  });
+});
