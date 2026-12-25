@@ -215,7 +215,7 @@ export function PrdEditorView() {
           <ul className="ml-4 list-disc">
             {broken.map((c) => (
               <li key={`${c.source_kind}:${c.source_id}:${c.token}`} data-testid="broken-citation">
-                <span className="font-mono text-[11px]">{c.source_id}</span> cites <span className="font-mono text-[11px]">{c.token}</span>
+                <span className="font-mono text-small">{c.source_id}</span> cites <span className="font-mono text-small">{c.token}</span>
               </li>
             ))}
           </ul>
