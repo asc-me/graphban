@@ -104,6 +104,12 @@ vi.mock("@/lib/api", () => ({
     orgGalaxy: vi.fn(async () => galaxy()),
     projectSetup: vi.fn(async () => setup(null)),
     waitingOnYou: vi.fn(async () => waitingOnYou()),
+    projectLinks: vi.fn(async () => ({ results: [] })),
+    liveStages: vi.fn(async () => ({
+      served_at: "2026-12-25T00:00:00Z",
+      project_id: "prj_core",
+      stages: [{ stage: "build", agents: 2 }, { stage: "review", agents: 1 }],
+    })),
   },
 }));
 
@@ -184,11 +190,11 @@ describe("Project home", () => {
     const row = key.closest("a")!;
     expect(within(row).getByTestId("activity-when")).toHaveTextContent("2h ago");
     // The event is named, not only coloured.
-    expect(within(row).getByText("moved to Review")).toBeInTheDocument();
+    expect(within(row).getByText("in review")).toBeInTheDocument();
     // Actor and item title are on the row; the legend names every dot colour in use.
     expect(within(row).getByTestId("activity-actor")).toHaveTextContent("agent-7");
     expect(within(row).getByText("Ship the home")).toBeInTheDocument();
-    expect(within(screen.getByTestId("activity-legend")).getByText("Review")).toBeInTheDocument();
+    expect(within(screen.getByTestId("activity-legend")).getByText("in review")).toBeInTheDocument();
   });
 
   it("GRPH-2343: the legend names every dot colour in use, and an unattributed row says so", async () => {
@@ -203,7 +209,7 @@ describe("Project home", () => {
     renderHome();
     const legend = await screen.findByTestId("activity-legend");
     expect(within(legend).getAllByRole("listitem").map((li) => li.textContent)).toEqual(
-      expect.arrayContaining(["Done", "Blocked"]),
+      expect.arrayContaining(["done", "blocked (needs you)"]),
     );
     expect(within(legend).getAllByRole("listitem")).toHaveLength(2);
     const two = screen.getByText("GRPH-2").closest("a")!;
@@ -644,5 +650,58 @@ describe("Project home", () => {
       expect(screen.getByRole("heading", { name: "Start-up prompts" })).toBeInTheDocument();
       expect(screen.queryByTestId("waiting-on-you")).not.toBeInTheDocument();
     });
+  });
+
+  it("PRD-144: the Live card draws the Stage Strip from the stage read and counts agents on now", async () => {
+    renderHome();
+    const card = await screen.findByTestId("live-card");
+    expect(await within(card).findByTestId("stage-strip")).toBeInTheDocument();
+    expect(within(card).getByTestId("live-agents-now")).toHaveTextContent("3 agents on now");
+    expect(within(card).getByTestId("live-needs-you")).toHaveTextContent("Needs you at Review");
+  });
+
+  it("PRD-144: a failed stage read shows a named empty state, not a strip of zeros", async () => {
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.liveStages).mockRejectedValue(new Error("boom"));
+    renderHome();
+    const card = await screen.findByTestId("live-card");
+    expect(await within(card).findByTestId("live-card-empty")).toHaveTextContent("Live stages could not be read");
+    expect(within(card).queryByTestId("stage-strip")).toBeNull();
+  });
+
+  it("PRD-144: each tracker status maps to its Ticket Status word", async () => {
+    const { api } = await import("@/lib/api");
+    const statuses = ["backlog", "next", "in_progress", "review", "done", "blocked"];
+    vi.mocked(api.dashboard).mockResolvedValue({
+      ...dash,
+      recent_items: statuses.map((st, i) => ({ id: `CORE-${i}`, title: `t${i}`, status: st, date: "Dec 1", updated_at: null, actor: null })),
+    } as never);
+    renderHome();
+    const rows = await screen.findAllByTestId("activity-key");
+    expect(rows).toHaveLength(6);
+    const words = ["queued", "next", "working", "in review", "done", "blocked (needs you)"];
+    const list = rows.map((r) => r.closest("a")!);
+    words.forEach((w, i) => expect(within(list[i]!).getByText(w)).toBeInTheDocument());
+  });
+
+  it("PRD-144: a project with no links renders no linked-projects error", async () => {
+    renderHome();
+    const card = await screen.findByTestId("linked-projects-card");
+    expect(await within(card).findByText("This project has no links.")).toBeInTheDocument();
+    expect(within(card).queryByRole("alert")).toBeNull();
+  });
+
+  it("PRD-144: a linked project shows its direction and scope", async () => {
+    const { api } = await import("@/lib/api");
+    vi.mocked(api.projectLinks).mockResolvedValue({
+      results: [{
+        id: "pjl_1", direction: "out", from_project_id: "prj_core", to_project_id: "prj_x",
+        rule_spec_ids: ["r1"], contract_spec_ids: [], removed_at: null, filing: "open",
+      }],
+    } as never);
+    renderHome();
+    const card = await screen.findByTestId("linked-projects-card");
+    expect(await within(card).findByText("outgoing")).toBeInTheDocument();
+    expect(within(card).getByTestId("link-scope")).toHaveTextContent("scope: 1 rule spec, 0 contract specs");
   });
 });

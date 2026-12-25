@@ -16,6 +16,14 @@ import { settingsPath } from "@/lib/routes";
 
 const SETTINGS_LINKS = `${settingsPath("project")}#project-links`;
 
+/** What a link carries: its rule and contract specs, counted. Empty says so — it is not blank. */
+function scopeWord(link: { rule_spec_ids?: string[]; contract_spec_ids?: string[] }): string {
+  const rules = link.rule_spec_ids?.length ?? 0;
+  const contracts = link.contract_spec_ids?.length ?? 0;
+  if (rules + contracts === 0) return "scope: no rule or contract specs";
+  return `scope: ${rules} rule ${rules === 1 ? "spec" : "specs"}, ${contracts} contract ${contracts === 1 ? "spec" : "specs"}`;
+}
+
 /**
  * Live project links on the dashboard (GRPH-2669). Removal and removed rows stay in
  * Settings — this card only lists what is live and opens the shared create dialog.
@@ -70,6 +78,9 @@ export function LinkedProjectsCard() {
               <li key={link.id} aria-label={`${direction} ${other}`} className="text-body text-fg-2">
                 <span className="font-medium">{direction}</span>
                 <span className="ml-2">{other}</span>
+                <span data-testid="link-scope" className="ml-2 text-[12px] text-faint">
+                  {scopeWord(link)}
+                </span>
               </li>
             );
           })}
