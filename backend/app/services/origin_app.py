@@ -36,14 +36,14 @@ from app.security import secrets
 #: Drains call the Origin API here (GRPH-P136 "Origin").
 API = "https://api.cursor.com/v1/origin"
 #: Origin's create-installation-access-token endpoint, under `API`.
-TOKEN_PATH = "/app/installations/{installation}/access_tokens"
+TOKEN_PATH = "/app/installations/{installation}/access_tokens"  # nosec B105 - a URL path, not a secret
 AUDIENCE = "origin-apps"
 ALGORITHM = "EdDSA"
 #: "`exp` about five minutes."
 JWT_TTL = timedelta(minutes=5)
 #: An installation token never outlives this, counted from the mint.
 TOKEN_MAX_TTL = timedelta(minutes=15)
-TOKEN_PREFIX = "oit_"
+TOKEN_PREFIX = "oit_"  # nosec B105 - the token type prefix, not a secret
 TIMEOUT = 10.0
 
 #: The refusal code (the contract's `origin_installation_required`).
