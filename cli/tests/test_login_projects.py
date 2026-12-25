@@ -75,13 +75,26 @@ def test_several_projects_are_listed_and_none_is_chosen(home, monkeypatch, capsy
 
 
 def test_an_explicit_project_is_never_overridden(home, monkeypatch):
-    """Naming one says the thing discovery exists to guess, so discovery does not run."""
-    code, server = _login(monkeypatch, rows=[{"id": "core", "name": "Core"}],
+    """Naming one says the thing discovery exists to guess: the only project readable is not
+    chosen instead of it, even when the named one is not a readable id or tag."""
+    code, server = _login(monkeypatch, rows=[{"id": "core", "name": "Core", "tag": "CORE"}],
                           argv=["--server", "http://gb.invalid", "--project", "mine", "login"])
 
     assert code == 0
     assert config.settings()["project"] == "mine"
-    assert server.calls == [], "asked the server about projects after being told one"
+
+
+@pytest.mark.parametrize("typed", ["UNBD", "unbd", "unbound"])
+def test_a_named_tag_is_stored_as_its_project_id(home, monkeypatch, capsys, typed):
+    """GRPH-3047: the default is what every later verb sends, and routes take the id."""
+    rows = [{"id": "core", "name": "Core", "tag": "CORE"},
+            {"id": "unbound", "name": "Unbound", "tag": "UNBD"}]
+    code, _ = _login(monkeypatch, rows=rows,
+                     argv=["--server", "http://gb.invalid", "--project", typed, "login"])
+
+    assert code == 0
+    assert config.settings()["project"] == "unbound"
+    assert "project unbound (UNBD) (named by --project" in capsys.readouterr().out
 
 
 def test_no_projects_says_so_rather_than_leaving_a_blank(home, monkeypatch, capsys):
@@ -195,7 +208,8 @@ def test_an_explicit_project_still_wins_in_an_unmatched_checkout(home, monkeypat
 
     assert code == 0
     assert config.settings()["project"] == "mine"
-    assert server.calls == []
+    # Listed, to turn a tag into its id (GRPH-3047); "mine" names nothing and is kept as typed.
+    assert server.calls == [("GET", "/api/projects")]
     out = capsys.readouterr().out
     assert "project mine (named by --project" in out
 

@@ -22,6 +22,15 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
+class _Projects:
+    """A session that can list the one project these tests name (GRPH-3047: a named project
+    is checked against the readable ones before setup runs)."""
+
+    def call(self, method, path, body=None):
+        assert (method, path) == ("GET", "/api/projects"), (method, path)
+        return [{"id": "core", "name": "Core", "tag": "CORE"}]
+
+
 def _never(*a, **k):
     pytest.fail("touched the service or the bridge with no harness to serve")
 
@@ -65,7 +74,7 @@ def test_setup_with_no_harness_cli_succeeds_and_prints_no_harness(tmp_path, monk
     here.mkdir()
     monkeypatch.chdir(here)
     monkeypatch.setenv("PATH", str(tmp_path / "empty-bin"))
-    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": object())
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": _Projects())
     monkeypatch.setattr(setup_mod, "run", lambda client, url, project, repo, **kw: (
         [_line("config", PASS, "written", "x")], 0, {}))
     monkeypatch.setattr(harness_mod, "install", _never)
@@ -164,7 +173,7 @@ def test_setup_runs_the_step_before_it_reports(tmp_path, monkeypatch):
     here.mkdir()
     monkeypatch.chdir(here)
     order = []
-    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": object())
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": _Projects())
     monkeypatch.setattr(setup_mod, "run", lambda client, url, project, repo, **kw: (
         [_line("config", PASS, "written", "x")], 0, {}))
     monkeypatch.setattr(setup_mod, "harness_step",
