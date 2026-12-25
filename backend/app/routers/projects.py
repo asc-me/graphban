@@ -23,6 +23,7 @@ from app.security.deps import get_current_user
 from app.services import code_sync
 from app.services import events as events_svc
 from app.services import gitops
+from app.services import handles
 from app.services import memory as memory_svc
 from app.services import project_links as project_links_svc
 from app.services import projects as projects_svc
@@ -617,8 +618,10 @@ def get_link_contract(
 ):
     """What `get_contract` returns, to a person who can read either end."""
     link = _link_for_person(db, user, link_id)
-    home = (link.from_project_id if authz.can_read(db, user.id, link.from_project_id)
-            else link.to_project_id)
+    # The owning side is not a read through the link, so a person who can read
+    # it is never refused by a link rule that drops `read`.
+    home = (link.to_project_id if authz.can_read(db, user.id, link.to_project_id)
+            else link.from_project_id)
     other = link.to_project_id if home == link.from_project_id else link.from_project_id
     try:
         return project_links_svc.contract_between(db, home, other, link.id)
@@ -649,6 +652,8 @@ def put_link_contract(
         result = project_links_svc.put_contract(
             db, home_project_id=home, counterparty_project_id=other,
             body=body.body, link_id=link.id, user_id=user.id,
+            reporter={"name": user.name, "avatar": user.avatar,
+                      "handle": handles.project_handle(db, user, home)},
         )
     except NotFound as e:
         raise HTTPException(404, str(e)) from e

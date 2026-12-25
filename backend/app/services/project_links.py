@@ -421,7 +421,7 @@ def _point_at(link: ProjectLink, doc_id: str) -> None:
 def put_contract(
     db: Session, *, home_project_id: str, counterparty_project_id: str, body: str,
     link_id: str | None = None, agent_id: str | None = None, key_id: str | None = None,
-    user_id: str | None = None,
+    user_id: str | None = None, reporter: dict | None = None,
 ) -> dict:
     """Write the contract, or file the change on the project that owns it.
 
@@ -490,7 +490,7 @@ def put_contract(
         project_id=link.to_project_id, touchpoints=[_CONTRACT_TOUCH],
         agent_create=True, status="backlog",
         through_link={"project_id": link.from_project_id, "agent_id": agent_id, "key_id": key_id},
-        reporter={"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
+        reporter=reporter or {"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
     )
     reason = (
         f"{'a person' if user_id else 'an agent'} on {link.from_project_id} cannot edit the contract; "

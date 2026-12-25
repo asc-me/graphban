@@ -527,6 +527,13 @@ def test_a_person_reads_and_writes_the_contract_through_the_link(client, auth):
         s.close()
     assert client.get(url, headers=linker).json()["body"] == "Contract v1"
 
-    # filing does not let that person read the owner's items
-    items = client.get(f"/api/projects/{target}/items", headers=linker)
-    assert items.status_code == 404
+    # filing does not let that person read the owner's items: the filed item
+    # itself is 404 to them and 200 to the owner
+    owner_read = client.get(f"/api/items/{filed['id']}", headers=auth)
+    assert owner_read.status_code == 200, owner_read.text
+    assert owner_read.json()["project_id"] == target
+    assert owner_read.json()["kind"] == "fix"
+    assert "Contract v2" in owner_read.json()["description"]
+    assert owner_read.json()["reporter"]["name"] == "Tess Lee"
+    linker_read = client.get(f"/api/items/{filed['id']}", headers=linker)
+    assert linker_read.status_code == 404, linker_read.text
