@@ -1,7 +1,7 @@
 """What Specs shows (GRPH-P66).
 
-`library` is the one list the Specs page reads (GRPH-1318): PRD rows, the preamble, and
-design-set documents, with each PRD's sync fact and no document bodies. `prd_facts`,
+`library` is the one list the Specs page reads (GRPH-1318): PRD rows, the preamble,
+design-set documents, and (GRPH-2997) reference documents and link contracts, with each PRD's sync fact and no document bodies. `prd_facts`,
 `preamble_view`, and `design_set_view` are the Spec reader (GRPH-1319). Every write goes
 through the owning service (`prds`, `design_sets`, `documents`); nothing here writes.
 `sync_storage.status` may create an empty config row on its first read. That is the only
@@ -14,7 +14,7 @@ body is never returned as an empty string, because a blank reader reads as an em
 """
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app import errors
@@ -224,4 +224,51 @@ def library(db: Session, project_id: str) -> dict:
         "documents": documents,
         "conflict_ids": [p["id"] for p in prd_rows if p["sync_state"] == "conflict"],
         "remote_prds": spec_pull.list_remote(db, project_id),
+        "documents_other": _other_documents(db, project_id),
     }
+
+
+def _other_documents(db: Session, project_id: str) -> list[dict]:
+    """Reference documents and link contracts (GRPH-2997). No bodies.
+
+    A reference row is the newest version of each title. A contract row is the governing
+    contract on each live link this project is an end of; `owner` is true when this project
+    holds the document (the link's `to` side). A link with no contract adds no row. A removed
+    link adds no row, even though its document is kept.
+    """
+    from app.models import ProjectLink
+    from app.services import project_links as links_svc
+
+    latest: dict[str, Document] = {}
+    for doc in db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == "reference",
+    ).order_by(Document.version)):
+        latest[doc.title] = doc
+    rows = [{
+        "kind": "reference",
+        "id": doc.id,
+        "title": doc.title,
+        "version": doc.version,
+        "content_hash": doc.content_hash,
+    } for doc in sorted(latest.values(), key=lambda d: d.title)]
+    links = db.scalars(select(ProjectLink).where(
+        or_(ProjectLink.from_project_id == project_id,
+            ProjectLink.to_project_id == project_id),
+        ProjectLink.removed_at.is_(None),
+    ).order_by(ProjectLink.id)).all()
+    for link in links:
+        doc = links_svc.load_contract(db, link, missing="soft")
+        if doc is None:
+            continue
+        rows.append({
+            "kind": "contract",
+            "id": doc.id,
+            "title": doc.title or "Contract",
+            "version": doc.version,
+            "content_hash": doc.content_hash,
+            "link_id": link.id,
+            "from_project_id": link.from_project_id,
+            "to_project_id": link.to_project_id,
+            "owner": doc.project_id == project_id,
+        })
+    return rows
