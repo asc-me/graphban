@@ -714,6 +714,20 @@ def _complete_adoption(db: Session, row: ApiKey) -> None:
         db.commit()
 
 
+def review_seat_alive(db: Session, row: ApiKey) -> bool:
+    """Whether a review-seat key's seat still grants anything (GRPH-3087).
+
+    `unused` (not yet redeemed, inside its TTL) and `consumed` (redeemed, wave not ended)
+    are alive. A revoked seat, an expired unredeemed one, and one that no longer exists
+    are not.
+    """
+    from app.models import Enrolment
+    from app.services.fleet import enrolment_state
+
+    seat = db.get(Enrolment, row.review_seat_id)
+    return seat is not None and enrolment_state(seat) in ("unused", "consumed")
+
+
 def verify_api_key(db: Session, raw: str) -> ApiKey | None:
     if not is_api_key(raw):
         return None
@@ -731,6 +745,11 @@ def verify_api_key(db: Session, raw: str) -> ApiKey | None:
         expires_at = row.expires_at if row.expires_at.tzinfo else row.expires_at.replace(tzinfo=timezone.utc)
         if expires_at <= utcnow():
             return None
+    # A review-seat key dies with its seat (GRPH-3087): revoked, or expired before it was
+    # redeemed, and the next call is refused. Derived on every call, like the seat's own
+    # state, so there is no sweep to forget.
+    if row.review_seat_id and not review_seat_alive(db, row):
+        return None
     alive, act = _owner_verdict(facts)
     if not alive:
         mark_revoked(row, act or "owner_ending")

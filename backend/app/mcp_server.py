@@ -3616,6 +3616,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     may do.
     """
     name = TOOL_ALIASES.get(name, name)
+    # A key bound to one review seat and one item makes only a reviewer's calls on that
+    # item (GRPH-3087). First, so every other tool is refused by name before anything else.
+    if key.review_seat_id:
+        authz.require_review_seat_key_call(db, key, name, args,
+                                           _agent_for_call(db, key, args, session_id))
     # Authority: a key's declared scopes ∩ its owner's memberships bound every call
     # (a key never out-ranks the user who minted it). `project_id` args can select
     # among in-scope projects but can no longer escape the scope.
@@ -3806,6 +3811,8 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     quotas.enforce_org_rate(_org_id)
     quotas.meter_call(db, _org_id)
 
+    if key.review_seat_id and name in ("fleet_status", "propose_allocation"):
+        return _review_seat_answer(db, key, name, pid)
     handler = TOOL_HANDLERS.get(name)
     if handler is None:
         raise errors.Validation(f"unknown tool: {name}",
@@ -3813,6 +3820,31 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     return handler(ToolCall(db=db, name=name, args=args, key=key, session_id=session_id,
                             defer=defer, scope_out=scope_out, readable=readable,
                             allowed=allowed, pid=pid))
+
+
+def _review_seat_answer(db: Session, key: ApiKey, name: str, pid: str | None) -> dict:
+    """`fleet_status` / `propose_allocation` for a review-seat key (GRPH-3087).
+
+    `gbfleet up` reads both before it starts a child. A key running beside outside code must
+    not read the project's roster, so the answer names only the agents this key registered
+    on its own seat, and what they hold of its own item.
+    """
+    agents = db.scalars(select(Agent).where(Agent.api_key_id == key.id,
+                                            Agent.enrolment_id == key.review_seat_id)).all()
+    item = db.get(Item, key.review_item_id) if key.review_item_id else None
+    rows = []
+    for a in agents:
+        holdings = []
+        if item is not None and item.review_claimed_by == a.id:
+            holdings.append({"id": item.key, "title": item.title, "status": item.status,
+                             "hold": "review"})
+        rows.append({"id": a.id, "label": a.label, "active_role": a.active_role,
+                     "presence": fleet_svc.presence_state(a), "holdings": holdings})
+    if name == "propose_allocation":
+        return {"project_id": pid, "workers": 0, "reviewers": 1, "mapping": [],
+                "rationale": "a review-seat key: one review seat, one item"}
+    return {"project_id": pid, "agents": rows,
+            "note": "a review-seat key sees only its own seat (GRPH-3087)"}
 
 
 def tool_get_context(call: ToolCall) -> Any:

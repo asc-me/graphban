@@ -604,6 +604,10 @@ flood the corpus it exists to improve.
 > `PATCH /api/items/{id}`. That is deliberate for now rather than decided; it is recorded
 > here so it is not mistaken for an oversight.
 
+### A key limited to one review seat (GRPH-3087)
+
+A reviewer running beside outside code holds a REVIEW-SEAT key, minted with `POST /api/fleet/keys` `review_seat` + `item` by the credential that minted that review-only seat. On `/api/mcp` it may call only `register_agent` (with its own seat's `enrolment_code`, and no other), `get_item_details` (its own item), `get_prd` (that item's PRD), `claim_review`, `heartbeat`, `report_entitlement_event`, `sign_off` and `bounce` (its own item, as the agent it registered on its seat), plus the reads `gbfleet up` makes before a child exists: `get_context`, and `fleet_status` / `propose_allocation`, which answer with its own seat only. `claim_review` hands it its own item or nothing, and never names the rest of the queue. Every other tool is refused by name with `keys.review_seat_limited`, whether or not the manifest advertises it. Once its seat is revoked, or expires unredeemed, the key authenticates no one.
+
 ### What a project link allows
 
 A live link from project A to project B lets a key scoped to A read B's items, PRDs, documents, and a contract spec the link names (`get_item_details`, `search_items`, `get_backlog`, `related_work`, `get_prd`, `prd_coverage`, `prd_acceptance`, `get_document`, `search_docs`). It files with `create_item(project_id=<B>, waiting_item_id=<an item of A>)`. It adds a dependency with `link_items` from an item in A onto an item in B.

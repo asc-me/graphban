@@ -2752,6 +2752,15 @@ class ApiKey(Base):
     #: the way `Enrolment.prd_id` bounds a seat, and the key is pinned to the PRD's project.
     #: A frozen id, not a ForeignKey, for the reason `Enrolment.prd_id` gives.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: A REVIEW-SEAT key (GRPH-3087, P149 "Running code from outside"): the one review-only
+    #: enrolment this key may register on, and the one item it reviews. Both set or both
+    #: NULL; NULL is every key minted before this change, which behaves as it did. Set, the
+    #: key registers only on that seat, does only a reviewer's calls on that item, reaches
+    #: only the MCP endpoint and the routes `gbfleet up` calls to start a child, and dies
+    #: with the seat (`authz.require_review_seat_key_call`, `verify_api_key`). Frozen ids,
+    #: not ForeignKeys, for the reason `prd_id` gives.
+    review_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    review_item_id: Mapped[str | None] = mapped_column(String, nullable=True)
     last_used: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Where the deployment using this credential says it can be reached (PRD-21 D6).
     #
