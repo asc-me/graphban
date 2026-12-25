@@ -306,6 +306,13 @@ def _mint_origin_here(db: Session, inst: Installation, repo_name: str,
     try:
         minted = origin_app.mint(db, installation_id=inst.id, transport=transport)
     except origin_app.OriginAppError as e:
+        if e.code == origin_app.RATE_LIMITED:
+            # The same answer the console gives for a holder inside a forge backoff: callers
+            # make no Origin call for this installation before `reset_at`.
+            reset_at = (e.reset_at.isoformat(timespec="seconds").replace("+00:00", "Z")
+                        if e.reset_at else None)
+            return TokenResult(status="refused", reason="rate_limited", detail=e.detail,
+                               reset_at=reset_at, forge="origin", holder="box")
         unknown = e.code in ("origin_unreachable", "origin_error")
         return TokenResult(status="unknown" if unknown else "refused",
                            reason=e.code, detail=e.detail, forge="origin", holder="box")
