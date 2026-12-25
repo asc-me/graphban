@@ -235,3 +235,29 @@ def test_an_agent_cannot_close_an_ordinary_item_as_not_reviewed(client, auth, db
     db.expire_all()
     got = db.get(Item, plain.id)
     assert got.status != "done" and not got.resolution
+
+
+def test_the_poll_closes_an_item_whose_pr_merged_before_a_verdict(db, monkeypatch):
+    """Through `ci_pull.run_once`: the close is committed, then the work it set off runs."""
+    item = _outside(db)
+
+    class _Resp:
+        status_code = 200
+        headers: dict = {}
+
+        def json(self):
+            return {"state": "closed", "merged_at": "2026-12-25T10:00:00Z",
+                    "closed_at": "2026-12-25T10:00:00Z", "head": {"sha": _sha("h1")}}
+
+    from app.config import settings
+    ci_pull.reset_state()
+    monkeypatch.setattr(settings, "github_token", "test-token", raising=False)
+    monkeypatch.setattr(ci_pull.httpx, "get", lambda url, headers=None, timeout=None: _Resp())
+    try:
+        ci_pull.run_once(db, now=1000.0)
+    finally:
+        ci_pull.reset_state()
+    db.expire_all()
+    got = db.get(Item, item.id)
+    assert got.status == "done" and got.resolution["kind"] == items_svc.NOT_REVIEWED
+    assert got.reviewed_by is None
