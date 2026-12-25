@@ -27,9 +27,10 @@ import { CloudTag } from "@/components/shell/CloudTag";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { prefersReducedMotion } from "@/features/onboarding/WizardGraphic";
 import { copyText } from "@/lib/clipboard";
+import { errorDetail } from "@/lib/errors";
 import { api, type InstallationView } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { keys, useConfig, useInstallations, useMembers, useMintIngestToken, usePlatform, useProjectInstallations, usePullInstallations, useUpdateProject } from "@/lib/queries";
+import { keys, useConfig, useInstallations, useMembers, useMintIngestToken, useInstallOriginApp, usePlatform, useProjectInstallations, usePullInstallations, useUpdateProject } from "@/lib/queries";
 import { adminPath, settingsPath } from "@/lib/routes";
 import type { PlatformConfig, Project } from "@/lib/types";
 import { Link, NavLink, Navigate, useLocation } from "react-router-dom";
@@ -355,7 +356,112 @@ export function InstallationsSection() {
           </li>
         ))}
       </ul>
+      <OriginAppInstallForm />
     </Section>
+  );
+}
+
+/**
+ * Install the Origin App on this box (GRPH-P136 "Origin", parts 4 and 5). The person uploads the
+ * App's private key with its app id; the box mints one test token before it saves anything.
+ * After a failed test mint the form keeps the app id and never the key: the key field is
+ * emptied, the mutation is reset so its variables do not hold the key either, and the person
+ * uploads the key again on the next attempt. Each attempt is judged alone.
+ */
+export function OriginAppInstallForm() {
+  const install = useInstallOriginApp();
+  const [appId, setAppId] = React.useState("");
+  const [originInstallationId, setOriginInstallationId] = React.useState("");
+  const [accountLabel, setAccountLabel] = React.useState("");
+  const [key, setKey] = React.useState("");
+  const [keyName, setKeyName] = React.useState("");
+  const [failure, setFailure] = React.useState<string | null>(null);
+  const [saved, setSaved] = React.useState(false);
+  const fileRef = React.useRef<HTMLInputElement>(null);
+
+  const dropKey = () => {
+    setKey("");
+    setKeyName("");
+    if (fileRef.current) fileRef.current.value = "";
+  };
+
+  const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f) return dropKey();
+    const text = await new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result ?? ""));
+      r.onerror = () => reject(r.error);
+      r.readAsText(f);
+    });
+    setKey(text);
+    setKeyName(f.name);
+  };
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFailure(null);
+    setSaved(false);
+    const body = {
+      app_id: appId, origin_installation_id: originInstallationId,
+      private_key: key, account_label: accountLabel,
+    };
+    // The key leaves the form with this attempt, whatever its outcome.
+    dropKey();
+    try {
+      await install.mutateAsync(body);
+      setAppId("");
+      setOriginInstallationId("");
+      setAccountLabel("");
+      setSaved(true);
+    } catch (err) {
+      setFailure(errorDetail(err, "The install failed; nothing was saved."));
+    } finally {
+      install.reset();
+    }
+  };
+
+  return (
+    <form onSubmit={submit} className="mt-4 space-y-2 border-t border-line pt-3" data-testid="origin-app-install">
+      <div className="text-body font-medium">Install the Origin App</div>
+      <div className="text-faint">
+        One test token is minted with the uploaded key before anything is saved. A failed test
+        mint saves nothing and keeps no copy of the key: upload it again to retry.
+      </div>
+      <label className="block text-body">
+        App id
+        <Input value={appId} onChange={(e) => setAppId(e.target.value)} aria-label="App id" />
+      </label>
+      <label className="block text-body">
+        Origin installation id
+        <Input
+          value={originInstallationId}
+          onChange={(e) => setOriginInstallationId(e.target.value)}
+          aria-label="Origin installation id"
+        />
+      </label>
+      <label className="block text-body">
+        Account label
+        <Input value={accountLabel} onChange={(e) => setAccountLabel(e.target.value)} aria-label="Account label" />
+      </label>
+      <label className="block text-body">
+        Private key
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".pem,.key,text/plain"
+          onChange={onFile}
+          aria-label="Private key"
+          className="block text-body"
+        />
+      </label>
+      {keyName && <div className="text-faint" data-testid="origin-app-key-name">Key: {keyName}</div>}
+      {failure && <div className="text-body text-danger" data-testid="origin-app-failure">{failure}</div>}
+      {saved && <div className="text-body text-muted" data-testid="origin-app-saved">Installed: the test mint succeeded.</div>}
+      <Button type="submit" size="sm" disabled={install.isPending || !appId.trim() || !key}>
+        {install.isPending ? "Minting a test token…" : "Install"}
+      </Button>
+    </form>
   );
 }
 

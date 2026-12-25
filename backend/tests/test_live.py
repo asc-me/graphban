@@ -315,3 +315,107 @@ def test_quarantined_agent_is_never_online_even_inside_the_presence_ttl(db, proj
     flat = {a["id"]: a for u in got["users"] for a in u["agents"]}
     assert flat["q1"]["state"] == "offline" and flat["q1"]["quarantined"] is True
     assert _badge_live(db, proj, agents) == got["online_agents"]
+
+
+# ---- GRPH-2932: the multi-project read (Live rooms) --------------------------------
+
+def _rooms_fixture(db, *, member_of=("lrB", "lrC")):
+    """core (seeded, readable by the login) plus lrB, lrC, lrD. The login reads `member_of`."""
+    from sqlalchemy import select
+
+    from app.models import Membership
+
+    alex = db.scalars(select(User).where(User.email == "alex@ascme-labs.com")).one()
+    for pid, name in (("lrB", "Bravo"), ("lrC", "Charlie"), ("lrD", "Delta")):
+        db.add(Project(id=pid, name=name, tag=pid.upper()))
+    db.flush()
+    for pid in member_of:
+        db.add(Membership(user_id=alex.id, project_id=pid, role="member", access="read"))
+    db.commit()
+    return alex
+
+
+def _link(db, a, b, removed=False):
+    from app.models import ProjectLink
+    db.add(ProjectLink(id=f"pjl_{a}_{b}", from_project_id=a, to_project_id=b,
+                       removed_at=datetime.now(timezone.utc) if removed else None))
+    db.commit()
+
+
+def _room_ids(client, auth, pid="core"):
+    r = client.get(f"/api/live/rooms?project_id={pid}", headers=auth)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_rooms_follow_an_inbound_link(client, auth, db):
+    """Only B links to A: the read for A still returns B."""
+    _rooms_fixture(db)
+    _link(db, "lrB", "core")
+    body = _room_ids(client, auth)
+    assert [(r["project_id"], r["direction"]) for r in body["rooms"]] == [
+        ("core", "self"), ("lrB", "in")]
+
+
+def test_rooms_follow_an_outbound_link(client, auth, db):
+    """Only A links to B: the read for A returns B, with the full board in the room."""
+    _rooms_fixture(db)
+    _link(db, "core", "lrB")
+    body = _room_ids(client, auth)
+    assert [(r["project_id"], r["direction"]) for r in body["rooms"]] == [
+        ("core", "self"), ("lrB", "out")]
+    room = body["rooms"][1]
+    assert room["name"] == "Bravo"
+    assert "users" in room["board"] and "stages" in room["board"]
+    assert body["served_at"]
+
+
+def test_rooms_both_directions_is_one_room(client, auth, db):
+    _rooms_fixture(db)
+    _link(db, "core", "lrB")
+    _link(db, "lrB", "core")
+    body = _room_ids(client, auth)
+    assert [(r["project_id"], r["direction"]) for r in body["rooms"]] == [
+        ("core", "self"), ("lrB", "both")]
+
+
+def test_rooms_do_not_follow_a_link_of_a_link(client, auth, db):
+    """A→B and B→C: C is left out entirely — no room, no placeholder."""
+    _rooms_fixture(db)
+    _link(db, "core", "lrB")
+    _link(db, "lrB", "lrC")
+    body = _room_ids(client, auth)
+    assert [r["project_id"] for r in body["rooms"]] == ["core", "lrB"]
+    assert "lrC" not in str(body)
+
+
+def test_rooms_drop_a_linked_project_the_caller_cannot_read(client, auth, db):
+    """Linked both ways, but the caller is no member of D: D has no room and is not named."""
+    _rooms_fixture(db)
+    _link(db, "core", "lrB")
+    _link(db, "core", "lrD")
+    _link(db, "lrD", "core")
+    body = _room_ids(client, auth)
+    assert [r["project_id"] for r in body["rooms"]] == ["core", "lrB"]
+    assert "lrD" not in str(body) and "Delta" not in str(body)
+
+
+def test_rooms_ignore_a_removed_link(client, auth, db):
+    _rooms_fixture(db)
+    _link(db, "core", "lrB", removed=True)
+    body = _room_ids(client, auth)
+    assert [r["project_id"] for r in body["rooms"]] == ["core"]
+
+
+def test_rooms_refuse_an_unreadable_home(client, auth, db):
+    _rooms_fixture(db)
+    r = client.get("/api/live/rooms?project_id=lrD", headers=auth)
+    assert r.status_code == 404
+
+
+def test_rooms_are_jwt_only(client, auth):
+    assert client.get("/api/live/rooms?project_id=core").status_code in (401, 403)
+    key = client.post("/api/api-keys", json={"name": "k", "project_id": "core"},
+                      headers=auth).json()["plaintext"]
+    r = client.get("/api/live/rooms?project_id=core", headers={"X-API-Key": key})
+    assert r.status_code in (401, 403)

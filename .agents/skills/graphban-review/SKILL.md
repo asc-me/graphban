@@ -21,4 +21,6 @@ Review is a second person. `claim_review` refuses the builder.
 
 Test scope follows the project's mode, which the delegation brief states. `agent_targeted`: read CI's `suite_green` for the head, rerun the targeted tests and do your own sabotage, without rerunning full suites. `agent_and_pr`: rerun the full suites per `AGENTS.md`'s operating loop. `agent_full`: rerun the full suites; receipts are the proof. In every mode, a full local run is still right when reproducing a CI failure.
 
+Read the test changes before the code. A diff that deletes, skips or loosens an existing test, raises a timeout or a budget, adds a retry, or edits CI configuration needs its reason on the item. Without one, bounce it as a `defect`. For a bug fix, run the new test against the base: a test that passes there proves nothing. A test that mocks the thing it claims to check is a test that cannot fail.
+
 `release_item` on a review claim leaves the item in `review`. A bounce is `bounce`.

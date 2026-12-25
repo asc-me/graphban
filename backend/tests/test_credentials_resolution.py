@@ -348,3 +348,28 @@ def test_used_by_stays_correct_at_thirty_credentials(db, project):
     assert rows["cred_007"]["used_by"] == ["p1", "p2"]
     assert rows["cred_008"]["used_by"] == [], \
         "a credential nothing points at reports users — used_by is not keyed per credential"
+
+
+def test_an_empty_put_to_the_project_credential_reads_it_back_unchanged(client, auth, db):
+    """GRPH-2966: `{}` names no field, so the route reads the project back. It used
+    `Project` without importing it and answered 500."""
+    _credential(db, "cred_empty_put")
+    core = db.get(Project, "core")
+    core.credential_id = "cred_empty_put"
+    core.model_override = "claude-pinned"
+    db.commit()
+
+    r = client.put("/api/platform/credentials/project?project_id=core", headers=auth, json={})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"project_id": "core", "credential_id": "cred_empty_put",
+                        "model_override": "claude-pinned", "decider_credential_id": None}
+
+    db.expire_all()
+    core = db.get(Project, "core")
+    assert (core.credential_id, core.model_override) == ("cred_empty_put", "claude-pinned")
+
+
+def test_an_empty_put_for_a_project_that_does_not_exist_is_refused(client, auth):
+    r = client.put("/api/platform/credentials/project?project_id=no-such-project",
+                   headers=auth, json={})
+    assert r.status_code in (403, 404), r.text

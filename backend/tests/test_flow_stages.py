@@ -1,0 +1,353 @@
+"""The stage record (GRPH-2976, P146 "Stage record" part 1).
+
+One row per stage an item passes through, written by one recorder that every status and
+claim change reaches. Acceptance:
+
+- one item driven through handout, claim, review, bounce, rework, sign-off and merge writes
+  rows whose durations add up to ready-to-merged, and also reports handout-to-merged;
+- a test lists every service that sets an item's status and fails if one does not reach the
+  recorder;
+- an expired claim closes `building` at the release; a repeated update writes no second row;
+- the backfill writes rows marked derived, and a second run writes nothing new.
+"""
+from __future__ import annotations
+
+import ast
+import pathlib
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import select
+
+from app.models import Agent, Event, FlowStage, Item
+from app.services import fleet as fleet_svc
+from app.services import flow_stages as fs
+from app.services import items as items_svc
+from tests.test_harness_telemetry import _agent, _item, _mcp, _ok, db, key, proj  # noqa: F401
+
+APP = pathlib.Path(__file__).resolve().parents[1] / "app"
+
+
+def _rows(db, item_id) -> list[FlowStage]:
+    db.expire_all()
+    return fs.rows_for(db, item_id)
+
+
+def _stages(db, item_id) -> list[str]:
+    return [r.stage for r in _rows(db, item_id)]
+
+
+def _aware(dt):
+    return fs._aware(dt)
+
+
+# ---- 1: the whole walk adds up ---------------------------------------------------------------
+
+def test_handout_claim_review_bounce_rework_signoff_merge_adds_up(client, key, db):
+    """Sabotage: drop the `before_flush` listener and no row past `ready` is written."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "walk")
+    _ok(_mcp(client, key, "delegate", {"id": item, "lane": "backend", "tier": "cheap",
+                                       "agent_id": planner}))
+    child = _agent(client, key, "child", parent_agent_id=planner,
+                   capabilities={"instance": "child"})
+    assert items_svc.claim_item(db, item, child) is not None
+    # A PR on the record, so a signed-off item waits to merge.
+    _ok(_mcp(client, key, "update_item", {
+        "id": item, "agent_id": child, "status": "review",
+        "evidence": [{"kind": "url", "detail": "PR", "url": "https://github.com/o/r/pull/7"}]}))
+    reviewer = _agent(client, key, "reviewer", capabilities={"instance": "rev"})
+    assert _ok(_mcp(client, key, "claim_review", {"agent_id": reviewer,
+                                                  "wait_seconds": 0}))["claimed"]
+    _ok(_mcp(client, key, "bounce", {"id": item, "agent_id": reviewer, "reason": "no tests"}))
+    db.expire_all()
+    assert items_svc.claim_item(db, item, child) is not None
+    _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": child, "status": "review"}))
+    reviewer2 = _agent(client, key, "reviewer2", capabilities={"instance": "rev2"})
+    assert _ok(_mcp(client, key, "claim_review", {"agent_id": reviewer2,
+                                                  "wait_seconds": 0}))["claimed"]
+    _ok(_mcp(client, key, "sign_off", {"id": item, "agent_id": reviewer2,
+                                       "evidence": [{"kind": "note", "detail": "read it"}]}))
+    assert _stages(db, item)[-1] == fs.WAITING_TO_MERGE
+    # The merge lands as the Merger's receipt.
+    it = db.get(Item, item)
+    it.evidence = items_svc.append_evidence(it.evidence, [{
+        "kind": "url", "detail": f"{fleet_svc.MERGE_RECEIPT_PREFIX} abc", "commit": "c" * 40,
+        "url": "https://github.com/o/r/commit/ccc"}])
+    db.commit()
+
+    rows = _rows(db, item)
+    assert [r.stage for r in rows] == [
+        fs.READY, fs.STARTING, fs.BUILDING, fs.WAITING_FOR_REVIEW, fs.REVIEWING,
+        fs.WAITING_FOR_REWORK, fs.BUILDING, fs.WAITING_FOR_REVIEW, fs.REVIEWING,
+        fs.WAITING_TO_MERGE]
+    assert all(r.ended_at is not None for r in rows)
+    assert not any(r.derived for r in rows)
+    # One stage at a time: each row starts where the one before ended.
+    for a, b in zip(rows, rows[1:]):
+        assert _aware(a.ended_at) == _aware(b.started_at)
+    summed = sum(((_aware(r.ended_at) - _aware(r.started_at)) for r in rows), timedelta())
+    total = _aware(rows[-1].ended_at) - _aware(rows[0].started_at)
+    assert summed == total
+
+    tl = fs.item_timeline(db, db.get(Item, item))
+    assert tl["ready_to_merged_hours"] == pytest.approx(total.total_seconds() / 3600)
+    handout = _aware(rows[-1].ended_at) - _aware(rows[0].ended_at)
+    assert tl["handout_to_merged_hours"] == pytest.approx(handout.total_seconds() / 3600)
+
+
+def test_a_direct_claim_has_no_starting_stage(client, key, db):
+    agent = _agent(client, key, "direct")
+    item = _item(client, key, "direct")
+    assert items_svc.claim_item(db, item, agent) is not None
+    assert _stages(db, item) == [fs.READY, fs.BUILDING]
+
+
+def test_claim_next_raw_update_reaches_the_recorder(client, key, db):
+    """`_try_claim` is a raw UPDATE that never flushes the item. Sabotage: remove its
+    `flow_stages_svc.record` call and the claim writes no `building` row."""
+    agent = _agent(client, key, "next-claimer")
+    item = _item(client, key, "via claim_next")
+    got = items_svc.claim_next(db, agent_id=agent, project_id=db.get(Item, item).project_id)
+    assert got is not None and got.id == item
+    assert _stages(db, item) == [fs.READY, fs.BUILDING]
+    assert _rows(db, item)[-1].ended_at is None
+
+
+# ---- 2: every service that sets an item's status reaches the recorder -------------------------
+
+#: Every module under app/ that writes an item's status or claim, and how that write reaches
+#: the recorder. "flush" is the session hook: the module writes through the ORM, and no ORM
+#: write reaches the database without flushing. A module that starts writing item state and is
+#: not listed here fails `test_every_status_writer_is_listed`: say how it reaches the recorder.
+STATUS_WRITERS = {
+    "app/mcp_server.py": "flush",
+    "app/services/assistant_approval.py": "flush",
+    "app/services/ci_pull.py": "flush",
+    "app/services/delegation.py": "flush",
+    "app/services/design_sets.py": "flush",
+    "app/services/fleet.py": "flush",
+    "app/services/gitops.py": "flush",
+    "app/services/harness.py": "flush",
+    "app/services/items.py": "flush + explicit record() after the raw claim UPDATE",
+    "app/services/memory.py": "flush",
+    "app/services/prds.py": "flush",
+    "app/services/project_sync_proposals.py": "flush",
+    "app/services/requests.py": "flush",
+    "app/services/rule_proposals.py": "flush",
+    "app/services/waits.py": "flush",
+}
+
+#: Raw `update(Item)` statements skip the flush. Each one either calls the recorder in the same
+#: function or is listed here with why it cannot move an item's stage.
+RAW_UPDATE_EXEMPT = {
+    ("app/services/fleet.py", "_record_lease"):
+        "heartbeat: writes claimed_at, updated_at, a committed-on note and head_commit only",
+}
+_WATCHED_ATTRS = {"status", "claimed_by", "review_claimed_by"}
+
+
+def _modules():
+    for p in sorted(APP.rglob("*.py")):
+        rel = "app/" + str(p.relative_to(APP))
+        yield rel, ast.parse(p.read_text())
+
+
+def _imports_item(tree) -> bool:
+    return any(isinstance(n, ast.ImportFrom) and (n.module or "").startswith("app.models")
+               and any(a.name == "Item" for a in n.names) for n in ast.walk(tree))
+
+
+def test_every_status_writer_is_listed():
+    found = set()
+    for rel, tree in _modules():
+        if not _imports_item(tree):
+            continue
+        for n in ast.walk(tree):
+            targets = n.targets if isinstance(n, ast.Assign) else (
+                [n.target] if isinstance(n, (ast.AugAssign, ast.AnnAssign)) else [])
+            if any(isinstance(t, ast.Attribute) and t.attr in _WATCHED_ATTRS for t in targets):
+                found.add(rel)
+                break
+    assert found, "the scan found no writer at all: it is broken, not clean"
+    assert found == set(STATUS_WRITERS), (
+        f"unlisted: {sorted(found - set(STATUS_WRITERS))}; "
+        f"listed but gone: {sorted(set(STATUS_WRITERS) - found)}")
+
+
+def test_every_raw_item_update_calls_the_recorder():
+    raw = []
+    for rel, tree in _modules():
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call)]
+            updates_item = any(
+                isinstance(c.func, ast.Name) and c.func.id == "update"
+                and c.args and isinstance(c.args[0], ast.Name) and c.args[0].id == "Item"
+                for c in calls)
+            if not updates_item:
+                continue
+            raw.append((rel, fn.name))
+            records = any(isinstance(c.func, ast.Attribute) and c.func.attr == "record"
+                          and isinstance(c.func.value, ast.Name)
+                          and c.func.value.id in ("flow_stages_svc", "flow_stages", "fs")
+                          for c in calls)
+            assert records or (rel, fn.name) in RAW_UPDATE_EXEMPT, (
+                f"{rel}:{fn.name} updates items with a raw statement and never calls "
+                f"flow_stages.record: the flush hook cannot see it")
+    assert ("app/services/items.py", "_try_claim") in raw, "the scan missed the known raw claim"
+
+
+def test_a_new_orm_path_reaches_the_recorder_without_a_call_of_its_own(client, key, db):
+    """What makes the list above safe: a write the recorder has never heard of is recorded."""
+    item = _item(client, key, "new path")
+    it = db.get(Item, item)
+    it.status = "blocked"
+    db.commit()
+    assert _stages(db, item) == [fs.READY, fs.BLOCKED]
+
+
+@pytest.mark.parametrize("path", ["update_item", "release_item", "bounce", "sign_off",
+                                  "claim_review", "requeue_offline"])
+def test_each_status_service_reaches_the_recorder(client, key, db, monkeypatch, path):
+    """Drive each service; the recorder must be called for the item. Sabotage: unhook the
+    listener and every case fails."""
+    worker = _agent(client, key, f"w-{path}", capabilities={"instance": f"w-{path}"})
+    item = _item(client, key, f"svc {path}")
+    assert items_svc.claim_item(db, item, worker) is not None
+    if path in ("bounce", "sign_off", "claim_review"):
+        # A PR on the record: the review queue hands out only published work.
+        _ok(_mcp(client, key, "update_item", {
+            "id": item, "agent_id": worker, "status": "review",
+            "evidence": [{"kind": "url", "detail": "PR",
+                          "url": "https://github.com/o/r/pull/1"}]}))
+    seen: list[str] = []
+    real = fs.record
+
+    def spy(session, it, **kw):
+        seen.append(it.id)
+        return real(session, it, **kw)
+
+    monkeypatch.setattr(fs, "record", spy)
+    reviewer = _agent(client, key, f"r-{path}", capabilities={"instance": f"r-{path}"})
+    if path == "update_item":
+        _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": worker,
+                                              "status": "review"}))
+    elif path == "release_item":
+        _ok(_mcp(client, key, "release_item", {"id": item, "agent_id": worker}))
+    elif path == "bounce":
+        _ok(_mcp(client, key, "bounce", {"id": item, "agent_id": reviewer, "reason": "x"}))
+    elif path == "sign_off":
+        _ok(_mcp(client, key, "sign_off", {"id": item, "agent_id": reviewer,
+                                           "evidence": [{"kind": "note", "detail": "ok"}]}))
+    elif path == "claim_review":
+        got = _ok(_mcp(client, key, "claim_review", {"agent_id": reviewer,
+                                                     "wait_seconds": 0}))
+        assert got["claimed"], got
+    elif path == "requeue_offline":
+        _expire(db, item, worker)
+        assert item in fleet_svc.requeue_offline_items(db)
+    assert item in seen
+
+
+# ---- 3: expiry and idempotence ----------------------------------------------------------------
+
+def _expire(db, item_id, agent_id):
+    long_ago = datetime.now(timezone.utc) - timedelta(hours=3)
+    db.expire_all()
+    it = db.get(Item, item_id)
+    it.claimed_at = long_ago
+    ag = db.get(Agent, agent_id)
+    ag.last_seen_at = long_ago
+    db.commit()
+
+
+def test_an_expired_claim_closes_building_at_the_release(client, key, db):
+    worker = _agent(client, key, "dies")
+    item = _item(client, key, "expires")
+    assert items_svc.claim_item(db, item, worker) is not None
+    building = _rows(db, item)[-1]
+    assert building.stage == fs.BUILDING and building.ended_at is None
+    _expire(db, item, worker)
+    before = datetime.now(timezone.utc)
+    assert item in fleet_svc.requeue_offline_items(db)
+    after = datetime.now(timezone.utc)
+
+    rows = _rows(db, item)
+    closed = next(r for r in rows if r.id == building.id)
+    # At the release, not at the claim and not at the lease's end.
+    assert before <= _aware(closed.ended_at) <= after
+    assert rows[-1].stage == fs.WAITING_FOR_REWORK and rows[-1].ended_at is None
+
+
+def test_a_repeated_update_to_the_same_stage_writes_no_second_row(client, key, db):
+    worker = _agent(client, key, "repeat")
+    item = _item(client, key, "repeat")
+    assert items_svc.claim_item(db, item, worker) is not None
+    n = len(_rows(db, item))
+    for _ in range(3):
+        _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": worker,
+                                              "status": "in_progress"}))
+        fs.record(db, db.get(Item, item))
+        db.commit()
+    assert len(_rows(db, item)) == n
+    # A field the stage does not depend on is not a new row either.
+    _ok(_mcp(client, key, "update_item", {"id": item, "agent_id": worker,
+                                          "evidence": [{"kind": "note", "detail": "x"}]}))
+    assert len(_rows(db, item)) == n
+
+
+# ---- 4: backfill ------------------------------------------------------------------------------
+
+def _event(db, item, action, ts, **meta):
+    db.add(Event(ts=ts, actor_type="apikey", surface="mcp", action=action, target_type="item",
+                 target_id=item.id, project_id=item.project_id, meta=meta or None))
+
+
+def test_backfill_writes_derived_rows_once(client, key, db):
+    old = _item(client, key, "history")
+    it = db.get(Item, old)
+    # History older than the recorder: no rows of its own.
+    db.query(FlowStage).filter(FlowStage.item_id == old).delete()
+    it.status = "done"
+    db.commit()
+    db.query(FlowStage).filter(FlowStage.item_id == old).delete()
+    db.commit()
+    t0 = datetime(2026, 12, 1, 9, tzinfo=timezone.utc)
+    _event(db, it, "claim_next", t0)
+    _event(db, it, "update_item", t0 + timedelta(hours=1), status="review")
+    _event(db, it, "claim_review", t0 + timedelta(hours=2))
+    _event(db, it, "bounce", t0 + timedelta(hours=3))
+    _event(db, it, "claim_next", t0 + timedelta(hours=4))
+    _event(db, it, "update_item", t0 + timedelta(hours=5), status="review")
+    _event(db, it, "sign_off", t0 + timedelta(hours=6))
+    db.commit()
+
+    written = fs.backfill(db, project_id=it.project_id)
+    rows = _rows(db, old)
+    assert written == len(rows) == 6
+    assert all(r.derived for r in rows)
+    assert [r.stage for r in rows] == [
+        fs.BUILDING, fs.WAITING_FOR_REVIEW, fs.REVIEWING, fs.WAITING_FOR_REWORK,
+        fs.BUILDING, fs.WAITING_FOR_REVIEW]
+    # No PR on the record: the sign-off ends the flow.
+    assert _aware(rows[-1].ended_at) == t0 + timedelta(hours=6)
+
+    assert fs.backfill(db, project_id=it.project_id) == 0
+    assert len(_rows(db, old)) == 6
+
+
+def test_backfill_stops_where_the_live_record_starts(client, key, db):
+    item = _item(client, key, "live")
+    live_start = _aware(_rows(db, item)[0].started_at)
+    it = db.get(Item, item)
+    _event(db, it, "delegate", live_start - timedelta(hours=2))
+    _event(db, it, "claim_next", live_start + timedelta(minutes=1))
+    db.commit()
+    fs.backfill(db, project_id=it.project_id)
+    rows = _rows(db, item)
+    derived = [r for r in rows if r.derived]
+    assert [r.stage for r in derived] == [fs.STARTING]
+    assert _aware(derived[0].ended_at) == live_start
+    assert [r.stage for r in rows if not r.derived] == [fs.READY]

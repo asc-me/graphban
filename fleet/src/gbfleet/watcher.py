@@ -842,8 +842,12 @@ def child_argv(argv: list[str], record: str, event: str = PRD_APPROVED) -> list[
     child lives as long as the record has work. Merging is the PRD owner's choice, not the
     watcher installer's, so any `--merge` / `--prd-merge` / `--follow-watcher-merge` on the
     installer argv is dropped and replaced by those two flags. The live flag does not share a
-    prefix with `--merge`, so `--merg` stays the unambiguous abbreviation of `--merge`."""
+    prefix with `--merge`, so `--merg` stays the unambiguous abbreviation of `--merge`.
+
+    The child also gets `--max-children standing` unless the installer named a number
+    (GRPH-2993): the one-off default of 8 is a total, and the record has no such end."""
     out: list[str] = []
+    capped = False
     skip = False
     for arg in argv:
         name, eq, _ = arg.partition("=")
@@ -863,8 +867,11 @@ def child_argv(argv: list[str], record: str, event: str = PRD_APPROVED) -> list[
         elif name == "--prd-merge":
             skip = not eq
         else:
+            capped |= name == "--max-children"
             out.append(arg)
     out += ["--merge", "--follow-watcher-merge"]
+    if not capped:
+        out += ["--max-children", "standing"]
     return [*out, "--drain", record, "--wave", f"{wave_tag(event)}shared"]
 
 

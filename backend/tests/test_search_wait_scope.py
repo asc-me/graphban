@@ -154,9 +154,9 @@ def test_the_flag_attaches_one_context_and_does_not_brief(client, auth, monkeypa
     calls = {"n": 0}
     real = prioritization.context
 
-    def counting(db, project_id):
+    def counting(db, project_id, **kwargs):
         calls["n"] += 1
-        return real(db, project_id)
+        return real(db, project_id, **kwargs)
 
     def boom(*_args, **_kwargs):
         raise AssertionError("search_items must not build a delegation brief")

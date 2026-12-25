@@ -43,6 +43,9 @@ credential wrote is not evidence this run checked anything.
 
     GRAPHBAN_URL=... GRAPHBAN_GATE_KEY=... python scripts/scan_ci.py \
         --base "$BASE_SHA" --head "$HEAD_SHA" --branch "$REF" --title "$PR_TITLE" --body "$PR_BODY"
+
+The separate --fleet-plan mode prints a proposed set of backend test files for a shadow
+comparison. It runs no scans or tests and writes no attestation. Required CI stays in force.
 """
 from __future__ import annotations
 
@@ -51,6 +54,7 @@ import fnmatch
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -94,6 +98,8 @@ MAPPED: tuple[tuple[str, str], ...] = (
     # The hook wiring test_cursor_hooks reads: Cursor's event map and Grok's matcher groups.
     (".cursor/hooks.json", "backend/"),
     (".grok/hooks/**", "backend/"),
+    # GRPH-2967: the lint config CI's `changes` job runs ruff with; test_ci_shape reads it.
+    ("ruff.toml", "backend/"),
 )
 
 #: Files that touch nothing. Anything else outside the prefixes is never-run "no component
@@ -212,6 +218,89 @@ def touched(files: list[str]) -> Touched:
         elif not any(fnmatch.fnmatch(path, pat) for pat in NOT_CODE):
             t.uncovered.append(path)
     return t
+
+
+# ---- fleet-only shadow comparison (GRPH-2952) -------------------------------------------
+
+# The MCP snapshot reads all Python sources. The three runtime readers import the checkout's
+# supervisor/client, scheduler and touchpoints respectively. Include them for the whole package
+# so moving an import, including a lazy import, cannot silently narrow the selection.
+_RUNTIME = ("fleet_observations", "reservation_shrink", "glob_collides_by_match")
+_SOURCE = ("mcp_contract_snapshot", *_RUNTIME)
+FLEET_READERS = {
+    "fleet/src/gbfleet/*.py": (*_SOURCE, "fleet_blocker_contract"),
+    "fleet/src/gbfleet/adapters/*.py": _SOURCE,
+    "fleet/src/gbfleet/bench/*.py": _SOURCE,
+    "fleet/src/gbagent/*.py": _SOURCE,
+    # Additional direct readers. A path takes the union of every matching row.
+    "fleet/src/gbfleet/block.py": ("blocks",),
+    "fleet/src/gbfleet/until.py": ("runs", "runs_lifecycle"),
+    "fleet/src/gbfleet/watcher.py": ("deploy_docs",),
+    "fleet/src/gbagent/coord.py": ("agent_calls",),
+    # The box's mirrored matrix, release stamp, version and locked test dependencies.
+    "fleet/src/gbfleet/matrix.toml": ("fleet_matrix", *_RUNTIME),
+    "fleet/src/gbfleet/server_compat.py": ("graphban_release",),
+    "fleet/pyproject.toml": ("mcp_contract_snapshot", "release_cut", "ci_shape",
+                             "graphban_release"),
+    "fleet/uv.lock": ("ci_shape", "graphban_release"),
+    # Already exercised by the fleet job. A test-only diff has no backend run to compare.
+    "fleet/tests/test_*.py": (),
+}
+
+# Drift guard for new readers using the repo's import, Path and release-helper idioms.
+# This is deliberately conservative. A match is a reason to inspect a new consumer, never
+# proof that an arbitrary new input has no readers.
+_FLEET_READ = re.compile(
+    r"""^\s*(?:from|import)\s+gb(?:fleet|agent)\b|import_module\(\s*["']gb(?:fleet|agent)\b"""
+    r"""|(?:/\s*|\b(?:Path|open|joinpath)\(\s*)["']fleet(?:/|["']\s*/\s*["'](?:src|pyproject|uv\.lock))"""
+    r"""|\b(?:REPO|ROOT)\s*/\s*rel\.(?:FLEET|SERVER_COMPAT)""", re.MULTILINE)
+
+
+def _full_plan(reason: str) -> dict:
+    return {"mode": "full", "tests": [], "reasons": [reason], "cost": "unmeasured"}
+
+
+def fleet_plan(repo: pathlib.Path, files: list[str]) -> dict:
+    """Propose only known, fleet-only diffs. Planning never counts as a timed execution."""
+    changes = touched(files)
+    fleet = changes.components.get("fleet/", [])
+    tests: set[str] = set()
+    reasons = []
+    for path in changes.considered:  # includes non-code and both sides of renames
+        if path not in fleet:
+            return _full_plan(f"outside fleet: {path}")
+        # fnmatch '*' crosses slashes. A new subpackage is an unknown input.
+        matches = [readers for pattern, readers in FLEET_READERS.items()
+                   if pattern.count("/") == path.count("/") and fnmatch.fnmatchcase(path, pattern)]
+        if not matches:
+            return _full_plan(f"unclassified fleet input: {path}")
+        readers = sorted({name for row in matches for name in row})
+        tests.update(f"backend/tests/test_{name}.py" for name in readers)
+        reasons.append(f"{path} -> {', '.join(readers) or 'fleet suite'}")
+    if not tests:
+        return _full_plan("no backend comparison for these changes: " + (", ".join(files) or "empty diff"))
+
+    declared = {f"backend/tests/test_{name}.py" for row in FLEET_READERS.values() for name in row}
+    for test in sorted(declared):
+        if not (repo / test).is_file():
+            return _full_plan(f"missing fleet reader: {test}")
+    try:
+        for test in (repo / "backend/tests").rglob("*.py"):
+            name = test.relative_to(repo).as_posix()
+            if name not in declared and _FLEET_READ.search(test.read_text(encoding="utf-8")):
+                return _full_plan(f"unmapped fleet reader: {name}")
+    except (OSError, UnicodeError) as e:
+        return _full_plan(f"cannot check fleet readers: {e}")
+    return {"mode": "shadow", "tests": sorted(tests), "reasons": reasons, "cost": "unmeasured"}
+
+
+def fleet_diff_plan(repo: pathlib.Path, *, base: str, head: str) -> dict:
+    try:
+        if _git(repo, "rev-parse", "HEAD").strip() != head:
+            return _full_plan(f"checkout does not match head {head}")
+        return fleet_plan(repo, changed_files(repo, base, head))
+    except DiffError as e:
+        return _full_plan(f"diff not computed: {e}")
 
 
 # ---- the tools --------------------------------------------------------------------------
@@ -597,8 +686,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-attempt", default=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
                     help="github.run_attempt; defaults to $GITHUB_RUN_ATTEMPT")
     ap.add_argument("--repo", default=".")
+    ap.add_argument("--fleet-plan", action="store_true",
+                    help="print shadow selection JSON only, without scanning or attesting")
     ap.add_argument("--timeout", type=float, default=TOOL_TIMEOUT)
     args = ap.parse_args(argv)
+
+    if args.fleet_plan:
+        print(json.dumps(fleet_diff_plan(pathlib.Path(args.repo).resolve(),
+                                         base=args.base, head=args.head)))
+        return 0
 
     verdict = evaluate(pathlib.Path(args.repo).resolve(), base=args.base, head=args.head,
                        timeout=args.timeout)

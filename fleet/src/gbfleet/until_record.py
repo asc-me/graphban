@@ -449,7 +449,13 @@ def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str 
                 return f"{key} is recorded as drain {held!r}"
             # GRPH-2594. The log line, once per start, in place of the GRPH-2556 sentence.
             return f"joined {held}"
-        planner.call("add_to_drain", drain=own, scope=key)
+        # GRPH-2960. `add_to_drain` is planner-gated, and on a credential already running a
+        # fleet the server refuses an unidentified caller. This runs before `run_until`
+        # registers its planner, so the write says who it is here, only when it writes (a
+        # reused record costs no roster row). The server still decides the role.
+        agent_id = _planner_identity(planner, label="gbfleet until scope record")
+        planner.call("add_to_drain", drain=own, scope=key,
+                     **({"agent_id": agent_id} if agent_id else {}))
         return f"{key} recorded as drain {own!r}"
     except Exception as exc:  # noqa: BLE001 — a record that cannot be written changes nothing
         return f"no drain record for this run ({exc}); it drains its one scope as before"
@@ -530,9 +536,19 @@ def _release_identity(planner: Graphban) -> str:
     still asked without an id, which a key running no fleet accepts, and a refusal then
     lands in `release_scope_record`'s "NOT released" sentence as before.
     """
+    return _planner_identity(planner, label="gbfleet service uninstall")
+
+
+def _planner_identity(planner: Graphban, *, label: str) -> str:
+    """Register as a planner under `label` and return the agent_id, or "" on any failure.
+
+    The record writes (`add_to_drain`, `remove_from_drain`) are planner-gated and refuse an
+    unidentified caller on a credential running a fleet (GRPH-2473, GRPH-2960). "" means the
+    write is still asked without an id: a key running no fleet accepts it, and a genuine
+    refusal comes back from the server with its own reason.
+    """
     try:
-        payload = planner.call("register_agent", label="gbfleet service uninstall",
-                               role_hint="planner")
+        payload = planner.call("register_agent", label=label, role_hint="planner")
     except Exception:  # noqa: BLE001 — see the docstring
         return ""
     if not isinstance(payload, dict):

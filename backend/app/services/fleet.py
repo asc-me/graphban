@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
-from app.models import Agent, AreaReservation, Enrolment, Item, Project
+from app.models import Agent, ApiKey, AreaReservation, Enrolment, Item, Project
 from app.services import harness as harness_svc
 from app.services import items as items_svc
 from app.services import keys as keys_svc
@@ -1607,7 +1607,7 @@ def held_items(db: Session, project_id: str | None) -> list[dict]:
     """Backlog/next items carrying a `blocker`, with the blocker as the reason."""
     return [
         {"id": it.key, "title": it.title, "waiting_on": it.blocker}
-        for it in items_svc.list_items(db, project_id=project_id)
+        for it in items_svc.list_items(db, project_id=project_id, open_only=True)
         if it.status in ("backlog", "next") and (it.blocker or "").strip()
     ]
 
@@ -4890,6 +4890,99 @@ def _external_ci_receipt(db, item, agent_id: str, commit: str | None, cited) -> 
     }
 
 
+#: The sign-off predicate that says what a review of a rebased head covered (GRPH-2843).
+RECHECK_PREDICATE = "recheck_scope"
+
+
+def _signed_off_at(item: Item, commit: str | None) -> bool:
+    """Whether a `fleet.sign_off` attestation on this item names `commit`."""
+    return bool(commit) and any(
+        a.get("adapter") == items_svc.SIGN_OFF_ADAPTER
+        and items_svc.same_commit(str(a.get("commit") or ""), commit)
+        for a in items_svc.attestation_receipts(item.evidence))
+
+
+def recheck_brief(item: Item) -> dict | None:
+    """What a reviewer is told about the hunks a conflicted rebase changed, or None.
+
+    P143 "Re-review of conflicted hunks". The drain's `recheck` receipt is the contract:
+    the head it was computed on and `{path, start_line, end_line}` for each hunk the
+    resolution changed. This carries the same list, the receipt's own text (which holds the
+    resolution diff) and one sentence on what to do with them.
+
+    `recheck_only` is decided here, from this item's own record: it is true only when a
+    sign-off attestation names the head the rebase started from. The receipt cannot grant
+    it. With no such sign-off the head was never reviewed, and the hunks are where to look
+    first in a full review, not all of it. Nothing here changes what `sign_off` requires.
+    """
+    if item.status != "review":
+        return None
+    entry = items_svc.open_recheck(item.evidence)
+    if entry is None:
+        return None
+    commit = str(entry.get("commit") or "")
+    was = str(entry.get("from_commit") or "")
+    hunks = [dict(h) for h in entry.get("hunks") or []]
+    labels = [items_svc.hunk_label(h) for h in hunks]
+    recheck_only = _signed_off_at(item, was)
+    listed = ", ".join(labels) if labels else "none: the head is exactly what git replays"
+    if recheck_only:
+        text = (
+            f"Recheck, not a full review: a sign-off attests {was[:12]}, and a conflicted "
+            f"rebase moved the branch to {commit[:12]}. Recheck the {len(labels)} hunk(s) the "
+            f"resolution changed, read against {commit[:12]} and not a later head: {listed}. "
+            "Name each hunk you rechecked as `path:start-end` in your sign_off evidence. A "
+            f"sign-off that does not name them all is recorded as a full review of "
+            f"{commit[:12]}. What sign_off requires is unchanged: your own receipt for each "
+            f"acceptance clause, and suite_green on {commit[:12]}.")
+    else:
+        text = (
+            f"Full review: a conflicted rebase moved the branch to {commit[:12]}, and no "
+            f"sign-off attests the head it started from"
+            + (f" ({was[:12]})" if was else "")
+            + f". The resolution changed {len(labels)} hunk(s), read against {commit[:12]}: "
+            f"{listed}. Read them first; the rest of the item has not been reviewed either.")
+    return {"commit": commit, "from_commit": was, "recheck_only": recheck_only,
+            "hunks": hunks, "detail": str(entry.get("detail") or ""), "text": text}
+
+
+def _recheck_predicate(item: Item, commit: str, review_evidence: list) -> dict | None:
+    """The `recheck_scope` predicate of a sign-off at `commit`, or None with no open recheck.
+
+    Reports, never refuses: the review must not stall on the list (owner decision,
+    2026-12-23). A sign-off that names every hunk of the entry for this commit, on an item
+    whose pre-rebase head was signed off, is a recheck of those hunks. Anything else is a
+    full review of the head, and the predicate says which hunks went unnamed. A hunk is
+    named when this sign-off's own evidence carries its `path:start-end`.
+    """
+    entry = items_svc.open_recheck(item.evidence)
+    if entry is None:
+        return None
+    at = str(entry.get("commit") or "")
+    was = str(entry.get("from_commit") or "")
+    labels = [items_svc.hunk_label(h) for h in entry.get("hunks") or []]
+    said = "\n".join(str(e.get("detail") or "") for e in review_evidence
+                     if isinstance(e, dict))
+    unnamed = [label for label in labels
+               if not re.search(r"(?<![\w./-])" + re.escape(label) + r"(?!\d)", said)]
+    if not items_svc.same_commit(at, commit):
+        detail = (f"full review of {commit[:12]}: the recheck entry is for {at[:12]}, and its "
+                  "line ranges are read against that commit only")
+    elif not _signed_off_at(item, was):
+        detail = (f"full review of {commit[:12]}: no sign-off attests the pre-rebase head"
+                  + (f" {was[:12]}" if was else "")
+                  + f", so the {len(labels)} recheck hunk(s) are part of it, not all of it")
+    elif unnamed:
+        detail = (f"full review of {commit[:12]}: this sign-off did not name "
+                  f"{len(unnamed)} of {len(labels)} recheck hunk(s) ({', '.join(unnamed)})")
+    else:
+        detail = (f"recheck of {len(labels)} hunk(s) at {commit[:12]} after a conflicted "
+                  f"rebase from {was[:12]}: "
+                  + (", ".join(labels) if labels else "none differed from what git replays")
+                  + f". The sign-off at {was[:12]} covers the rest")
+    return {"name": RECHECK_PREDICATE, "passed": True, "detail": detail}
+
+
 def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None = None,
              api_key=None, commit: str | None = None,
              waive: dict | None = None, external_ci: dict | None = None) -> Item:
@@ -5279,6 +5372,12 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
                             else "description states no acceptance clauses; nothing to check")},
             ],
         }])
+        # GRPH-2843. A sign-off on a head a conflicted rebase produced says what it covered:
+        # the rechecked hunks, or the whole head when it does not name them. `fresh` still
+        # holds only what this call brought, which is what "the reviewer named it" means.
+        rechecked = _recheck_predicate(item, commit, items_svc.normalize_evidence(evidence or []))
+        if rechecked is not None:
+            attestation[0]["predicates"].append(rechecked)
         if open_deps:
             attestation[0]["predicates"].append({
                 "name": "dependencies_done",
@@ -6233,9 +6332,10 @@ def active_reservations(db: Session, project_id: str | None = None, *,
             expires = expires.replace(tzinfo=timezone.utc)
         if expires is None or expires > now:
             out.append(r)
-    if project_id:
-        item_ids = {i.id for i in db.scalars(
-            select(Item).where(Item.project_id == project_id)).all()}
+    if project_id and out:
+        # Ids only, and only the held ones (GRPH-2970): this built every item of the project.
+        item_ids = set(db.scalars(select(Item.id).where(
+            Item.project_id == project_id, Item.id.in_({r.item_id for r in out}))))
         out = [r for r in out if r.item_id in item_ids]
     return out
 
@@ -7951,6 +8051,54 @@ def review_queue(db: Session, project_id: str | None = None) -> list[dict]:
     return out
 
 
+def review_siblings(db: Session, project_id: str | None = None) -> dict:
+    """What builds beside a review, and which reviews wait on a conflicted rebase (GRPH-2844).
+
+    `building`: items being built on a file an item in review also declares, one row per
+    pair, with the files (P143 "Telemetry"). Since GRPH-2841 a review stops no such build, so
+    the pair is work that will be rebased when the review merges. Paths compare by the rule
+    the partition uses (`areas_collide`), without the project's shared files.
+    `undeclared`: items in either state with no touchpoint. Whether they share a file is not
+    known, so they are named: an empty `building` beside them is not "nothing overlaps".
+    `rechecks`: items in review whose last conflicted rebase no sign-off has answered yet
+    (`recheck_brief`), with the hunks. `recheck_only` False means no sign-off attests the
+    head the rebase started from, so that review is a full one.
+    """
+    from app.services import rule_toggles
+
+    stmt = select(Item).where(Item.status.in_(("in_progress", "review")))
+    if project_id:
+        stmt = stmt.where(Item.project_id == project_id)
+    rows = list(db.scalars(stmt.order_by(Item.sort_order, Item.number)).all())
+    shared = {p: rule_toggles.shared_file_patterns(db, p) for p in {r.project_id for r in rows}}
+    reviews = [r for r in rows if r.status == "review"]
+    building = []
+    for it in rows:
+        if it.status != "in_progress":
+            continue
+        for other in reviews:
+            if other.project_id != it.project_id or (
+                    it.repo and other.repo and it.repo != other.repo):
+                continue
+            files = areas_collide(list(it.touchpoints or []), list(other.touchpoints or []),
+                                  shared=shared[it.project_id])
+            if files:
+                building.append({"id": it.id, "key": it.key, "title": it.title,
+                                 "builder": it.claimed_by or None,
+                                 "review_id": other.id, "review_key": other.key,
+                                 "files": sorted(set(files))})
+    rechecks = []
+    for it in reviews:
+        brief = recheck_brief(it)
+        if brief is None:
+            continue
+        rechecks.append({"id": it.id, "key": it.key, "title": it.title,
+                         "commit": brief["commit"], "recheck_only": brief["recheck_only"],
+                         "hunks": [items_svc.hunk_label(h) for h in brief["hunks"]]})
+    return {"building": building, "rechecks": rechecks,
+            "undeclared": [it.key for it in rows if not it.touchpoints]}
+
+
 def cluster_board(db: Session, project_id: str | None = None) -> list[dict]:
     """Clusters with who holds them and — for a held-back one — WHY.
 
@@ -8592,7 +8740,7 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
             )}
         return {"kind": "note", "detail": (
             f"{items_svc.CUT_FROM_MARKER}{sha} (`{branch}`) — the base, which "
-            "carries none of this item's work"
+            f"{items_svc.CUT_EMPTY}"
         )}
     if kind == "pr_opened":
         link = (url or "").strip()
@@ -8892,7 +9040,7 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
                        reason: str | None = None, agent_id: str | None = None,
                        seats: Sequence[str] | None = None, rule_id: str | None = None,
                        outcome: str | None = None,
-                       diff: dict | None = None) -> dict:
+                       diff: dict | None = None, pieces: list | None = None) -> dict:
     """Record one supervisor fact on an item this credential's wave cut.
 
     `kind="seats"` writes nothing: it is the start-up check (`check_seats`, GRPH-1648),
@@ -8931,6 +9079,14 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
     if kind == "lease":
         return _record_lease(
             db, item, branch=cleaned, agent_id=agent_id, commit=commit)
+    if kind == "pieces":
+        # GRPH-2840. Attempts at a block's pieces, kept on the pieces and not as a receipt.
+        from app.services import pieces as pieces_svc
+        try:
+            told = pieces_svc.report(db, item, pieces or [])
+        except pieces_svc.PieceError as exc:
+            raise ObservationError(422, str(exc)) from exc
+        return {"item_id": item.key, "kind": kind, "recorded": True, **told}
     if kind in OBSERVATION_KINDS and not cleaned:
         raise ObservationError(422, "an observation names the branch")
     receipt = _observation_receipt(
