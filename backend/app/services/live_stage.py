@@ -144,8 +144,11 @@ def project_stage_counts(db: Session, project_id: str) -> dict:
     """The Dashboard's Stage Strip for one project: agents working at each stage now.
 
     Composes the Live board's own roster (online agents only) rather than a second
-    definition of who is working.
+    definition of who is working. Like every Live read it is the state as of that read and
+    carries the time it was taken (`served_at`, the board's own); the strip and the Live
+    rooms may differ by one poll and neither is corrected to match the other.
     """
     from app.services import live as live_svc
     payload = live_svc.board(db, project_id)
-    return {"project_id": project_id, "stages": payload["stages"]}
+    return {"served_at": payload["served_at"], "project_id": project_id,
+            "stages": payload["stages"]}

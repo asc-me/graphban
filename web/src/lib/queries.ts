@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type OwnerCloseBody } from "./api";
+import { api, type OriginAppInstallBody, type OwnerCloseBody } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
@@ -1578,6 +1578,16 @@ export function usePullInstallations() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: () => api.installationsPull(),
+    onSuccess: (page) => qc.setQueryData(keys.installations, page),
+  });
+}
+
+/** Install the Origin App with an uploaded key (GRPH-2867). The caller resets the mutation
+ *  once it settles, so the key does not stay behind in the mutation's variables. */
+export function useInstallOriginApp() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: OriginAppInstallBody) => api.installOriginApp(body),
     onSuccess: (page) => qc.setQueryData(keys.installations, page),
   });
 }

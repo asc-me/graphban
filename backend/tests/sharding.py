@@ -285,15 +285,18 @@ def partition(files: list[str], n: int, weights: dict[str, float]) -> list[list[
 
 
 def select(items, value: str | None):
-    """(kept, deselected) for the collected `items`, by their file."""
+    """Split by file, preserving every collected ID and its order within each side."""
     spec = parse(value)
     if spec is None:
         return list(items), []
     k, n = spec
-    files = [it.nodeid.split("::", 1)[0] for it in items]
-    mine = set(partition(files, n, load_weights())[k - 1])
-    kept = [it for it, f in zip(items, files) if f in mine]
-    dropped = [it for it, f in zip(items, files) if f not in mine]
+    # Group only for the weight calculation. Each item (including every parameter
+    # and both database and pure tests) must still be dispatched exactly once.
+    collected = [(it.nodeid.split("::", 1)[0], it) for it in items]
+    mine = set(partition([path for path, _ in collected], n, load_weights())[k - 1])
+    kept, dropped = [], []
+    for path, item in collected:
+        (kept if path in mine else dropped).append(item)
     return kept, dropped
 
 
