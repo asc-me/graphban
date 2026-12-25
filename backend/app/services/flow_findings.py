@@ -17,6 +17,10 @@ measured, so a long backlog does not hide a loss. A CI finding's share is of CI 
 overlaps review and is never part of the stage total (`flow_ci`). The setup finding's share
 is of building time, over the items whose setup was measured.
 
+FEW ITEMS HOLD THE FINDINGS BACK (GRPH-2983). `summary()` is the period as the page draws
+it: the total, the stage bar and the item table with the item count always, and the findings
+only from `MIN_ITEMS` measured items on; below that a line says why they are held back.
+
 NOT MEASURED IS NOT A FINDING. A rule whose inputs are absent (no CI run read, no setup
 split reported) yields nothing; it is never evaluated against zeros.
 """
@@ -379,3 +383,69 @@ def for_period(db: Session, project_id: str, start: datetime, end: datetime, *,
                now: datetime | None = None) -> list[dict]:
     """The findings for one project over `[start, end)`."""
     return findings(facts_for(db, project_id, start, end, now=now))
+
+
+# ---- the period view: total, stage bar, item table, and the findings or why they wait -----
+
+#: Findings are shown only from this many measured items on. A simple cutoff, not a
+#: statistical test: below it the page still shows the total, the stage bar and the table.
+MIN_ITEMS = 10
+
+#: The stages of the bar, in order: every stage from handout on (`ready` is the backlog,
+#: left out as it is from a finding's share).
+BAR_STAGES = tuple(s for s in fs.STAGES if s != fs.READY)
+
+
+def _held_reason(count: int) -> str:
+    noun = "item was" if count == 1 else "items were"
+    return (f"Findings are held back: only {count} {noun} measured in this period, and "
+            f"findings are shown from {MIN_ITEMS} on. {MIN_ITEMS} is a simple cutoff, "
+            "not a statistical test.")
+
+
+def measured_items(facts: FlowFacts) -> tuple[ItemFacts, ...]:
+    """The items with time from handout on in the period; an item only in `ready` is not one."""
+    return tuple(it for it in facts.items
+                 if any(h > 0 for s, h in it.stage_hours.items() if s != fs.READY))
+
+
+def summary(facts: FlowFacts) -> dict:
+    """The period as the Flow page draws it.
+
+    Always: `item_count`, the `total` hours from handout on, the `stage_bar` (its parts add
+    up to the total) and the `items` table. With at least `MIN_ITEMS` measured items,
+    `findings` is the ranked list and `findings_held` is None; below it `findings` is None
+    and `findings_held` says why — never an empty list, which would read as "no losses".
+    """
+    measured = measured_items(facts)
+    count = len(measured)
+    bar_hours = {s: sum(it.stage_hours.get(s, 0.0) for it in measured) for s in BAR_STAGES}
+    total = sum(bar_hours.values())
+    table = sorted(
+        ({"item": it.key,
+          "hours": _r(sum(it.stage_hours.get(s, 0.0) for s in BAR_STAGES), 2),
+          "stages": {s: _r(it.stage_hours[s], 2) for s in BAR_STAGES
+                     if it.stage_hours.get(s, 0.0) > 0}}
+         for it in measured),
+        key=lambda row: (-row["hours"], row["item"]))
+    held = count < MIN_ITEMS
+    return {
+        "item_count": count,
+        "total": {"hours": _r(total, 2)},
+        "stage_bar": {
+            "total_hours": _r(total, 2),
+            "stages": [{"stage": s, "hours": _r(h, 2),
+                        "share": _r(h / total, 3) if total else None}
+                       for s, h in bar_hours.items()],
+        },
+        "items": table,
+        "findings": None if held else findings(facts),
+        "findings_held": {"reason": _held_reason(count), "min_items": MIN_ITEMS,
+                          "item_count": count} if held else None,
+    }
+
+
+def summary_for_period(db: Session, project_id: str, start: datetime, end: datetime, *,
+                       now: datetime | None = None) -> dict:
+    """`summary` for one project over `[start, end)`."""
+    return summary(facts_for(db, project_id, start, end, now=now))
