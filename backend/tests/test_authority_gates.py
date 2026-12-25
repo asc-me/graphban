@@ -157,6 +157,9 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
         # GRPH-P117 (GRPH-2314). QUALITY: a read of the project's own savings rollup, the
         # figures `GET /api/harness/savings` already serves to the same key.
         "tier_savings",
+        # GRPH-2986. QUALITY: a read of the project's own Flow page, the figures
+        # `GET /api/flow` already serves to the same reader.
+        "get_flow",
         # PRD-P63 S2a (GRPH-1262). A read. Setting a toggle is deliberately NOT here: D10
         # keeps that a person's REST request, so no agent can switch off a rule reviewing it.
         "get_rule_toggles",
