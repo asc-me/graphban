@@ -170,7 +170,9 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
     Rule("outside_review.request_refused", "review",
          "An outside review request names a real pull request",
          "request_review refuses an address that is not a GitHub pull request, a request with "
-         "no acceptance points, and a repository the box cannot read, naming which (GRPH-3048).",
+         "no acceptance points (showing the shape to send), a repository the box cannot read, "
+         "a repository that is not the project's own and a pull request from a fork, naming "
+         "which (GRPH-3048, GRPH-3049).",
          "enforced", _src("app/services/outside_review.py", "request_review"), "code",
          risk="standard"),
     Rule("spec.remote_is_read_only", "plan", "Another deployment's spec is read-only",

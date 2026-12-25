@@ -292,15 +292,17 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "request_review",
-        "description": "Ask for an independent review of a GitHub PR: files one item in review; returns it.",
+        "description": "Ask for an independent review of a GitHub PR: one item per PR.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "pr": {"type": "string"},
                 "acceptance": {"type": "array", "items": {"type": "string"}},
+                "summary": {"type": "string"},
                 "title": {"type": "string"},
             },
-            "required": ["pr", "acceptance"],
+            # `acceptance` is refused by the handler, not here: its refusal shows the shape.
+            "required": ["pr"],
         },
         "outputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
     },
@@ -4045,11 +4047,11 @@ def tool_request_review(call: ToolCall) -> Any:
 
     db, args, key, pid = call.db, call.args, call.key, call.pid
     projects_svc.refuse_if_archived(db, pid, "request_review")
-    item = outside_review.request_review(
-        db, project_id=pid, pr=args["pr"], acceptance=args.get("acceptance") or [],
-        title=args.get("title"),
+    item, outcome = outside_review.request_review(
+        db, project_id=pid, pr=args["pr"], acceptance=args.get("acceptance"),
+        title=args.get("title"), summary=args.get("summary"),
         submitted_by=fleet_svc.caller_identity(args.get("agent_id"), key))
-    return _item_dict(item)
+    return {**_item_dict(item), **outcome}
 
 
 def tool_create_item(call: ToolCall) -> Any:
