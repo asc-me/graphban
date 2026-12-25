@@ -2055,6 +2055,38 @@ def test_graphban_red_ci_applies_the_standing_decisions(tmp_path):
     assert any(n.endswith("skills/graphban-red-ci/SKILL.md") for n in names), names[:20]
 
 
+def _skill_body(slug):
+    return " ".join(setup_mod.skill_source(slug).read_text(encoding="utf-8").split())
+
+
+def test_red_ci_covers_a_stale_committed_file_and_a_slow_host():
+    """The two causes behind 18 of 23 red runs measured on 2026-12-24 had no class."""
+    body = _skill_body("graphban-red-ci")
+    assert "**Stale committed file.**" in body and "Never edit a generated file by hand." in body
+    assert "A budget or ratchet count that went up is not stale" in body
+    assert "**Slow host.**" in body and "no test failed" in body
+    assert "If the tests had stopped advancing, it is a hang" in body
+
+
+def test_builders_run_committed_file_checks_and_reviewers_read_test_changes():
+    for slug in ("graphban-work", "graphban-prove"):
+        assert "committed-file checks" in _skill_body(slug), slug
+    assert "the new test must fail without the fix" in _skill_body("graphban-prove")
+    review = _skill_body("graphban-review")
+    assert "deletes, skips or loosens an existing test" in review
+    assert "run the new test against the base" in review
+
+
+def test_ci_audit_measures_before_it_recommends(tmp_path):
+    body = _skill_body("graphban-ci-audit")
+    assert "It does not change the workflow, the runners or the tests." in body
+    assert "Check one raw log before you report a zero." in body
+    assert "Never recommend dropping the full run on the base branch" in body
+    assert "graphban-ci-audit" in setup_mod.shipped_slugs()
+    names = _built_wheel_names(tmp_path)
+    assert any(n.endswith("skills/graphban-ci-audit/SKILL.md") for n in names), names[:20]
+
+
 def test_graphban_work_names_the_lease_the_graph_and_prove():
     """The work skill must warn that a silent long command drops the lease, send
     changed paths to describe_code, call a receipt a test line, and hand
