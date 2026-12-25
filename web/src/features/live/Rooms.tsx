@@ -43,31 +43,48 @@ const ALERT_WORD: Record<AlertRow["kind"], string> = {
 };
 
 /** The alerts of every room in the filter, hidden rooms included: hiding a room hides its
- *  stages, never what needs a person. */
+ *  stages, never what needs a person. A project outside the filter has no row here; its
+ *  alerts that need a person are counted in a badge instead (GRPH-2940). The shell's bell
+ *  is not this list: it shows every project's alerts whatever the filter. */
 export function RoomAlerts({ rooms, alerts }: { rooms: LiveRoom[]; alerts: AlertRow[] }) {
   const names = new Map(rooms.map((r) => [r.project_id, r.name]));
   const mine = alerts.filter((a) => names.has(a.project));
-  if (mine.length === 0) return null;
+  const outside = alerts.filter((a) => !names.has(a.project) && a.kind === "response_needed").length;
+  if (mine.length === 0 && outside === 0) return null;
   return (
     <section aria-label="Alerts" className="rounded-[11px] border border-line-2 bg-surface-2 p-3.5">
-      <h2 className="text-[13px] font-semibold">Alerts</h2>
-      <ul className="mt-1.5 space-y-1">
-        {mine.map((a) => (
-          <li
-            key={a.id}
-            data-testid="live-alert"
-            data-project={a.project}
-            data-kind={a.kind}
-            className="text-[11.5px]"
+      <div className="flex items-center gap-2">
+        <h2 className="text-[13px] font-semibold">Alerts</h2>
+        {outside > 0 && (
+          <span
+            data-testid="alerts-outside-filter"
+            className="rounded-md border border-st-blocked/40 px-1.5 py-0.5 text-small text-st-blocked"
           >
-            <span className={a.kind === "response_needed" ? "text-st-blocked" : "text-muted"}>
-              {ALERT_WORD[a.kind] ?? a.kind}
-            </span>{" "}
-            <span className="text-faint">{names.get(a.project)}</span>{" "}
-            <span className="text-fg-2">{a.title || a.question}</span>
-          </li>
-        ))}
-      </ul>
+            {outside} {outside === 1 ? "needs" : "need"} a person outside the filter
+          </span>
+        )}
+      </div>
+      {mine.length === 0 ? (
+        <p className="mt-1.5 text-[11.5px] text-faint">None in the filter.</p>
+      ) : (
+        <ul className="mt-1.5 space-y-1">
+          {mine.map((a) => (
+            <li
+              key={a.id}
+              data-testid="live-alert"
+              data-project={a.project}
+              data-kind={a.kind}
+              className="text-[11.5px]"
+            >
+              <span className={a.kind === "response_needed" ? "text-st-blocked" : "text-muted"}>
+                {ALERT_WORD[a.kind] ?? a.kind}
+              </span>{" "}
+              <span className="text-faint">{names.get(a.project)}</span>{" "}
+              <span className="text-fg-2">{a.title || a.question}</span>
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }
