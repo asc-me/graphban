@@ -19,7 +19,8 @@ import { PlannerDesk } from "./PlannerDesk";
 import { PlannerStrip } from "./PlannerStrip";
 import { PresenceStrip } from "./PresenceStrip";
 import { RoleCounts } from "./RoleCounts";
-import { RoomAlerts, Rooms } from "./Rooms";
+import { Rooms } from "./Rooms";
+import { SidePanel } from "./SidePanel";
 import { TicketLanes } from "./TicketLanes";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
 import { formatCount } from "@/lib/format";
@@ -175,6 +176,12 @@ export function LiveView() {
   const streamEnabled = !paused && !!focusId;
   const { data: focusFeed } = useLiveFeed(activeId, focusId ?? "", intervalMs, streamEnabled);
   const { data: projectFeed } = useLiveProjectFeed(activeId, intervalMs, !paused && !focusId && !!board);
+  // The side panel's stream follows the filter (GRPH-2941): one project and linked reads that
+  // project's feed; "All projects" reads the active project's.
+  const streamProject = allMode ? activeId : filterId;
+  const { data: roomsFeed } = useLiveProjectFeed(streamProject || undefined, intervalMs, !paused && view !== "agents");
+  const [ticket, setTicket] = React.useState<string | null>(null);
+  const filterLabel = allMode ? null : `${projects.find((p) => p.id === filterId)?.name ?? filterId} and linked`;
 
   const feed = focusId ? focusFeed : projectFeed;
   const lanes = React.useMemo(
@@ -217,6 +224,7 @@ export function LiveView() {
                 onChange={(v) => {
                   setFilter(v);
                   setHidden(new Set());
+                  setTicket(null);
                 }}
               />
             )}
@@ -310,22 +318,38 @@ export function LiveView() {
                   {lastRead ? new Date(lastRead).toLocaleTimeString() : "unknown"}
                 </div>
               )}
-              <RoomAlerts rooms={rooms} alerts={alerts} />
-              <PlannerStrip rooms={rooms.filter((r) => !hidden.has(r.project_id))} />
-              <Rooms
-                rooms={rooms}
-                view={view}
-                stale={staleRooms}
-                hidden={hidden}
-                onHide={(id) => setHidden((h) => new Set(h).add(id))}
-                onShow={(id) =>
-                  setHidden((h) => {
-                    const n = new Set(h);
-                    n.delete(id);
-                    return n;
-                  })
-                }
-              />
+              <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_340px]">
+                <div className="min-w-0 space-y-4">
+                  <PlannerStrip rooms={rooms.filter((r) => !hidden.has(r.project_id))} />
+                  <Rooms
+                    rooms={rooms}
+                    view={view}
+                    stale={staleRooms}
+                    hidden={hidden}
+                    onHide={(id) => setHidden((h) => new Set(h).add(id))}
+                    onShow={(id) =>
+                      setHidden((h) => {
+                        const n = new Set(h);
+                        n.delete(id);
+                        return n;
+                      })
+                    }
+                    onTicket={setTicket}
+                  />
+                </div>
+                <SidePanel
+                  rooms={rooms}
+                  alerts={alerts}
+                  feed={roomsFeed}
+                  servedAt={roomsFeed?.served_at ?? ""}
+                  trackerTo={trackerTo}
+                  filterLabel={filterLabel}
+                  projectId={allMode ? undefined : filterId}
+                  ticket={ticket}
+                  onTicket={setTicket}
+                  onClearTicket={() => setTicket(null)}
+                />
+              </div>
             </div>
           )
         ) : isLoading && !board ? (

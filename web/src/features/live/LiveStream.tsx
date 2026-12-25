@@ -14,18 +14,30 @@ import {
 
 const ITEM_ID = /^[A-Z][A-Z0-9]*-\d+$/;
 
+/** Whether a stream row is one of this ticket's events: its target names the ticket id as a
+ *  whole word, so CORE-1 is not CORE-12 (GRPH-2941). */
+export function rowMentionsTicket(row: LiveFeedRow, ticket: string): boolean {
+  const escaped = ticket.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[^A-Za-z0-9-])${escaped}(?![0-9])`).test(row.target ?? "");
+}
+
 export function LiveStreamPanel({
   feed,
   servedAt,
   trackerTo,
   focusId,
   focusLabel,
+  ticket = null,
+  onClearTicket,
 }: {
   feed: LiveFeed | undefined;
   servedAt: string;
   trackerTo: string;
   focusId: string | null;
   focusLabel: string | null;
+  /** A ticket id the stream is filtered to: only that ticket's events show (GRPH-2941). */
+  ticket?: string | null;
+  onClearTicket?: () => void;
 }) {
   const [filter, setFilter] = React.useState<StreamFilter>("all");
 
@@ -41,7 +53,9 @@ export function LiveStreamPanel({
     );
   }
 
-  const shown = feed.rows.filter((r) => matchesStreamFilter(r, filter));
+  const shown = feed.rows.filter(
+    (r) => matchesStreamFilter(r, filter) && (!ticket || rowMentionsTicket(r, ticket)),
+  );
   const runs = collapseRuns(shown);
   const clock = feed.served_at || servedAt;
 
@@ -50,6 +64,18 @@ export function LiveStreamPanel({
       {focusId && focusLabel && (
         <div className="mb-2 text-[11.5px] text-fg-2">
           Stream filtered to <span className="font-mono">{focusLabel}</span>
+        </div>
+      )}
+      {ticket && (
+        <div data-testid="stream-ticket-filter" className="mb-2 flex items-center gap-2 text-[11.5px] text-fg-2">
+          <span>
+            Stream filtered to <span className="font-mono">{ticket}</span>
+          </span>
+          {onClearTicket && (
+            <button type="button" onClick={onClearTicket} className="text-muted underline hover:text-fg-2">
+              Clear
+            </button>
+          )}
         </div>
       )}
       <div className="mb-2 flex flex-wrap items-center gap-1" role="group" aria-label="stream filter">
@@ -69,7 +95,9 @@ export function LiveStreamPanel({
         ))}
       </div>
       {runs.length === 0 ? (
-        <div className="text-[12px] text-muted">No {filter} in this stream.</div>
+        <div className="text-[12px] text-muted">
+          {ticket ? `No ${filter === "all" ? "" : `${filter} `}events for ${ticket} in this stream.` : `No ${filter} in this stream.`}
+        </div>
       ) : (
         <ul className="max-h-64 space-y-0.5 overflow-y-auto border-l border-line-2 pl-2.5" aria-label="stream">
           {runs.map((run) => (
