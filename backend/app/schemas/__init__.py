@@ -867,12 +867,18 @@ class ItemOut(ORMModel):
     #: when null so a list row that is not a backport stays the pinned set, and a
     #: missing field cannot be read as on stable.
     backport: dict | None = _key("backport_public", default=None)
+    #: Who holds it, `{agent, vendor, model}` (GRPH-2942, from `Item.holder`), so a row can
+    #: draw the holder's Agent Face. Omitted when nobody holds it, so an unclaimed list row
+    #: stays the pinned set; a vendor or model never declared reads `undeclared`.
+    holder: dict | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_filing(self, handler):
         data = handler(self)
         if data.get("filed_from") is None:
             data.pop("filed_from", None)
+        if data.get("holder") is None:
+            data.pop("holder", None)
         if data.get("backport") is None:
             data.pop("backport", None)
         return data
@@ -1725,6 +1731,16 @@ class PrdOut(ORMModel):
     # GRPH-2406, GRPH-2726: who set the opt-in last — null, `person`, `project_setting` or
     # `org_setting`.
     watcher_opt_in_source: str | None = None
+    #: Set only when the PRD was filed through a project link (GRPH-2914): the filing
+    #: project, agent (null when the call had none) and key. Omitted when null, as on an item.
+    filed_from: dict | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_filing(self, handler):
+        data = handler(self)
+        if data.get("filed_from") is None:
+            data.pop("filed_from", None)
+        return data
 
 
 class WatcherOptInIn(BaseModel):

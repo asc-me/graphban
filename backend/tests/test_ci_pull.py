@@ -335,7 +335,7 @@ def test_no_token_makes_no_request_and_says_so(db, client, monkeypatch):
     db.refresh(item)
     assert _suite(item) == []
     error = client.get("/health").json()["ci_pull"]["last_error"]
-    assert error == "the box could not read GitHub checks: no token is set"
+    assert error == ci_pull.NO_TOKEN
     with pytest.raises(items_svc.MissingAttestation) as exc:
         items_svc.update_item(db, item.id, status="done")
     assert error in str(exc.value)
@@ -1003,7 +1003,7 @@ def test_a_headless_pr_with_no_token_is_told_the_token_is_missing(db, client, mo
     db.refresh(item)
     assert _suite(item) == []
     error = client.get("/health").json()["ci_pull"]["last_error"]
-    assert error == "the box could not read GitHub checks: no token is set"
+    assert error == ci_pull.NO_TOKEN
     with pytest.raises(items_svc.MissingAttestation) as exc:
         items_svc.update_item(db, item.id, status="done")
     assert error in str(exc.value)
@@ -1114,46 +1114,514 @@ def test_the_pull_route_and_its_token_scope_are_documented():
     assert "does not fall through" in config
 
 
-# ---- an Origin repository (GRPH-2873) ------------------------------------------------
+# ---- Origin (GRPH-2872) ----------------------------------------------------------------
 
-@pytest.fixture()
-def origin_project(db):
-    """The project's `repo_url` changed to `cursor.com/…`, put back afterwards."""
+def _set_repo(db, project_id, url):
     from app.models import Project
     from app.services import projects as projects_svc
-    project = db.get(Project, "core")
-    before = list(project.repos or [])
-    projects_svc.set_repo_url(project, "https://cursor.com/codebase/graphban.git")
-    db.commit()
-    yield project
-    projects_svc.set_repos(project, before)
+    project = db.get(Project, project_id)
+    projects_svc.set_repo_url(project, url)
     db.commit()
 
 
-@pytest.mark.parametrize("token", ["test-token", ""])
-def test_changing_repo_url_to_cursor_com_makes_no_github_call(db, monkeypatch, origin_project,
-                                                              token):
-    monkeypatch.setattr(settings, "github_token", token, raising=False)
-    head = _sha("origin-head")
-    item = _item(db, head=head)
+def test_an_origin_repository_never_calls_github_even_with_a_mirror_link(db, monkeypatch):
+    from app.services import projects as projects_svc
+    _set_repo(db, "core", "https://cursor.com/codebase/graphban")
+    assert projects_svc.is_origin_repo("cursor.com/codebase/graphban")
+    item = _item(db, head=_sha("origin"))
+    _headless(db)
     calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
     ci_pull.run_once(db, now=0)
     assert calls == []
     db.refresh(item)
     assert _suite(item) == []
-    with pytest.raises(items_svc.MissingAttestation) as exc:
-        items_svc.update_item(db, item.id, status="done")
-    assert ci_pull.ORIGIN_NO_INSTALLATION in str(exc.value)
 
 
-def test_an_origin_pr_with_no_head_is_not_looked_up_on_github(db, monkeypatch, origin_project):
-    item = _item(db, head=_sha("x"))
-    item.head_commit = ""
+def test_a_mirrored_github_repository_stays_on_the_github_connector(db, monkeypatch):
+    from app.services import projects as projects_svc
+    _set_repo(db, "core", "git@github.com:asc-me/graphban.git")
+    assert not projects_svc.is_origin_repo("github.com/asc-me/graphban")
+    assert projects_svc.repo_host("https://GitHub.com/a/b.git") == "github.com"
+    item = _item(db, head=_sha("mirror"))
+    calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 1 and "asc-me/graphban" in calls[0]["url"]
+    db.refresh(item)
+    assert _suite(item)[0][1][0]["passed"] is True
+
+
+# ---- Cursor Origin (GRPH-2871) ---------------------------------------------------------
+
+ORIGIN_REPO = "cursor.com/codebase/acme/app"
+ORIGIN_PR = "https://cursor.com/codebase/acme/app/pull/7"
+
+
+def _origin_item(db, *, head, github_url=ORIGIN_PR, repo=None):
+    item = _item(db, head=head, github_url=github_url)
+    if repo is not None:
+        item.repo = repo
+        db.commit()
+        db.refresh(item)
+    return item
+
+
+def _install_origin(db, repo=ORIGIN_REPO, project_id="core", ins_id="ins_origin"):
+    from app.models import Installation, InstallationGrant
+    inst = Installation(id=ins_id, shelf="forge", connector="origin", holder="org")
+    db.add(inst)
+    db.flush()
+    db.add(InstallationGrant(installation_id=ins_id, project_id=project_id, repo_url=repo))
     db.commit()
-    assert ci_pull._head(item) == ""
-    calls = _github(monkeypatch, lambda url, headers: _Resp(200, {"head": {"sha": _sha("y")}}))
+    return inst
+
+
+def _mint(monkeypatch, result=None):
+    from app.services import installation_sync
+    calls = []
+
+    def fake(db, *, installation_id, repo, transport=None):
+        calls.append((installation_id, repo))
+        return result or installation_sync.TokenResult(
+            status="ok", token="oit_test", expires_at="2026-12-24T00:15:00Z", forge="origin")
+
+    monkeypatch.setattr(installation_sync, "installation_token", fake)
+    return calls
+
+
+def test_origin_head_reads_origin_check_runs_and_never_github(db, monkeypatch):
+    head = _sha("origin-green")
+    item = _origin_item(db, head=head)
+    _install_origin(db)
+    mints = _mint(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert mints == [("ins_origin", ORIGIN_REPO)]
+    assert [c["url"] for c in calls] == [
+        f"https://api.cursor.com/v1/origin/repos/acme/app/commits/{head}/check-runs"]
+    assert calls[0]["headers"]["Authorization"] == "Bearer oit_test"
+    db.refresh(item)
+    [(receipt, preds)] = _suite(item)
+    assert receipt["adapter"] == "origin-checks"
+    assert preds[0]["passed"] is True
+    assert preds[0]["detail"] == "all 1 Origin check-runs completed and none failed"
+
+
+def test_a_github_pr_on_a_cursor_repo_is_not_attested_by_github_actions(db, monkeypatch):
+    """The person moved `repo_url` to Origin: GitHub's green run does not attest the head."""
+    head = _sha("moved-to-origin")
+    item = _origin_item(db, head=head, github_url=PR, repo=ORIGIN_REPO)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("test"))))
+    mints = _mint(monkeypatch)
+    ci_pull.run_once(db, now=0)
+    assert calls == [] and mints == []
+    db.refresh(item)
+    assert _suite(item) == []
+    clause = ci_pull.refusal_clause([head], db)
+    assert "hosted on Cursor Origin" in clause and ORIGIN_REPO in clause
+    with pytest.raises(items_svc.MissingAttestation):
+        items_svc.update_item(db, item.id, status="done")
+
+
+def test_project_repo_url_on_cursor_routes_its_items_to_origin(db, monkeypatch):
+    from app.models import Project
+    project = db.get(Project, "core")
+    before = project.repo_url
+    project.repo_url = ORIGIN_REPO
+    db.commit()
+    try:
+        head = _sha("project-origin")
+        item = _item(db, head=head, github_url=PR)
+        calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("test"))))
+        ci_pull.run_once(db, now=0)
+        assert calls == []
+        db.refresh(item)
+        assert _suite(item) == []
+    finally:
+        project.repo_url = before
+        db.commit()
+
+
+def test_origin_without_a_token_writes_nothing_and_names_why(db, monkeypatch):
+    from app.services import installation_sync
+    head = _sha("origin-notoken")
+    item = _origin_item(db, head=head)
+    _install_origin(db)
+    _mint(monkeypatch, installation_sync.TokenResult(status="unknown",
+                                                    reason="the console is not linked"))
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
     ci_pull.run_once(db, now=0)
     assert calls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "the console is not linked" in ci_pull.refusal_clause([head], db)
+
+
+def test_origin_rate_limit_holds_further_calls_until_the_reset(db, monkeypatch):
+    head = _sha("origin-limited")
+    item = _origin_item(db, head=head)
+    _install_origin(db)
+    _mint(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(429, {}, {"retry-after": "600"}))
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 1
+    assert "origin_rate_limited until" in ci_pull.refusal_clause([head], db)
+    ci_pull.run_once(db, now=120)  # past the poll floor, inside the reset
+    assert len(calls) == 1
+    ci_pull.run_once(db, now=700)
+    assert len(calls) == 2
+    db.refresh(item)
+    assert _suite(item) == []
+
+
+def test_origin_red_check_is_a_failed_suite(db, monkeypatch):
+    head = _sha("origin-red")
+    item = _origin_item(db, head=head)
+    _install_origin(db)
+    _mint(monkeypatch)
+    _github(monkeypatch, lambda url, headers: _Resp(
+        200, {"check_runs": [_check("lint", conclusion="failure")]}))
+    ci_pull.run_once(db, now=0)
+    db.refresh(item)
+    [(receipt, preds)] = _suite(item)
+    assert receipt["adapter"] == "origin-checks"
+    assert preds[0]["passed"] is False and "lint (failure)" in preds[0]["detail"]
+
+
+# ---- the Origin token across an expiry (GRPH-2870) -------------------------------------
+
+def _origin_clock(monkeypatch):
+    """A wall clock the test moves, and a holder that mints a 15-minute `oit_` token per ask."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services import installation_sync
+    wall = {"now": datetime(2026, 12, 24, 14, 0, tzinfo=timezone.utc)}
+    minted: list[str] = []
+
+    def mint(db, *, installation_id, repo, transport=None):
+        minted.append(f"oit_mint_{len(minted) + 1}")
+        expires = wall["now"] + timedelta(minutes=15)
+        return installation_sync.TokenResult(
+            status="ok", token=minted[-1], forge="origin",
+            expires_at=expires.isoformat().replace("+00:00", "Z"))
+
+    def advance(minutes):
+        wall["now"] += timedelta(minutes=minutes)
+
+    monkeypatch.setattr(installation_sync, "utcnow", lambda: wall["now"])
+    monkeypatch.setattr(installation_sync, "installation_token", mint)
+    return minted, advance
+
+
+def test_a_drain_that_outlives_its_origin_token_mints_again_and_keeps_reading_checks(
+        db, monkeypatch):
+    """Acceptance: a drain whose Origin token expires mid-run mints a new token on its next
+    Origin call and does not abort. The CI pull is that drain's Origin caller: three heads
+    over twenty minutes, one token for the first two, a second mint for the third."""
+    _install_origin(db)
+    minted, advance = _origin_clock(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    bearer = lambda: [c["headers"]["Authorization"] for c in calls]  # noqa: E731
+
+    first = _origin_item(db, head=_sha("origin-drain-1"))
+    ci_pull.run_once(db, now=0)
+    assert minted == ["oit_mint_1"] and bearer() == ["Bearer oit_mint_1"]
+
+    # Ten minutes in, inside the token's life: the next Origin call reuses it. No mint.
+    advance(10)
+    second = _origin_item(db, head=_sha("origin-drain-2"))
+    ci_pull.run_once(db, now=600)
+    assert minted == ["oit_mint_1"]
+    assert bearer() == ["Bearer oit_mint_1", "Bearer oit_mint_1"]
+
+    # Twenty minutes in, past `expires_at`: the next Origin call mints and the read goes on.
+    advance(10)
+    third = _origin_item(db, head=_sha("origin-drain-3"))
+    ci_pull.run_once(db, now=1200)
+    assert minted == ["oit_mint_1", "oit_mint_2"]
+    assert bearer()[-1] == "Bearer oit_mint_2" and len(calls) == 3
+
+    for item in (first, second, third):
+        db.refresh(item)
+        [(receipt, preds)] = _suite(item)
+        assert receipt["adapter"] == "origin-checks" and preds[0]["passed"] is True
+    assert ci_pull.refusal_clause([third.head_commit], db) == ""
+
+
+def test_a_failed_mint_after_the_origin_token_expired_writes_nothing_for_that_head(
+        db, monkeypatch):
+    """Past expiry with a holder that cannot be reached: no expired token is sent to Origin,
+    the head gets no verdict, and the heads read before it keep theirs."""
+    from app.services import installation_sync
+    _install_origin(db)
+    minted, advance = _origin_clock(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    first = _origin_item(db, head=_sha("origin-expired-1"))
+    ci_pull.run_once(db, now=0)
+
+    advance(20)
+    monkeypatch.setattr(
+        installation_sync, "installation_token",
+        lambda db, *, installation_id, repo, transport=None: installation_sync.TokenResult(
+            status="unknown", reason="the console is not linked"))
+    late = _origin_item(db, head=_sha("origin-expired-2"))
+    ci_pull.run_once(db, now=1200)
+
+    assert len(calls) == 1  # nothing was sent with the expired token
+    db.refresh(first)
+    db.refresh(late)
+    assert len(_suite(first)) == 1 and _suite(late) == []
+    assert "the console is not linked" in ci_pull.refusal_clause([late.head_commit], db)
+
+
+def test_a_cached_origin_token_origin_refuses_is_dropped_so_the_next_poll_mints(
+        db, monkeypatch):
+    _install_origin(db)
+    minted, advance = _origin_clock(monkeypatch)
+    answers = [_Resp(200, _body(_check("ci"))), _Resp(401, {}), _Resp(200, _body(_check("ci")))]
+    calls = _github(monkeypatch, lambda url, headers: answers[len(calls) - 1])
+    _origin_item(db, head=_sha("origin-401-1"))
+    ci_pull.run_once(db, now=0)
+
+    advance(2)  # the cache calls the token live; Origin answers 401 to it
+    item = _origin_item(db, head=_sha("origin-401-2"))
+    ci_pull.run_once(db, now=120)
+    db.refresh(item)
+    assert minted == ["oit_mint_1"] and _suite(item) == []
+    assert "Origin answered 401" in ci_pull.refusal_clause([item.head_commit], db)
+
+    advance(2)
+    ci_pull.run_once(db, now=240)
+    db.refresh(item)
+    assert minted == ["oit_mint_1", "oit_mint_2"]
+    assert calls[-1]["headers"]["Authorization"] == "Bearer oit_mint_2"
+    assert _suite(item)[0][1][0]["passed"] is True
+
+
+# ---- the GitHub holder (GRPH-2857) ------------------------------------------------------
+#
+# A repository-scoped token from whoever holds the GitHub key: this box's App mints, an
+# org-held installation is pulled. Once a holder exists, a missing token is a sentence and no
+# call — never `GITHUB_TOKEN`, never the unauthenticated budget.
+
+GH_REPO = "github.com/asc-me/graphban"
+
+
+def _install_github(db, *, holder="org", repo=GH_REPO, project_id="core", ins_id="ins_github"):
+    from app.models import Installation, InstallationGrant
+    from app.services.registration import deployment_id
+    inst = Installation(id=ins_id, shelf="forge", connector="github", holder=holder,
+                        holder_deployment_id=deployment_id(db) if holder == "box" else None)
+    db.add(inst)
+    db.flush()
+    db.add(InstallationGrant(installation_id=ins_id, project_id=project_id, repo_url=repo))
+    db.commit()
+    return inst
+
+
+def _pull_token(monkeypatch, result=None):
+    from app.services import installation_sync
+    calls = []
+
+    def fake(db, *, installation_id, repo, transport=None):
+        calls.append((installation_id, repo))
+        return result or installation_sync.TokenResult(
+            status="ok", token="ghs_org", expires_at="2099-01-01T00:00:00Z", forge="github")
+
+    monkeypatch.setattr(installation_sync, "installation_token", fake)
+    return calls
+
+
+def _connect_app(db, monkeypatch):
+    """This box holds the App's key. Signing is faked: the JWT is not what is under test."""
+    from app.models import GitHubApp
+    from app.services import github_app
+    db.add(GitHubApp(id=github_app.SINGLETON_ID, app_id="42", slug="gb", owner="asc-me",
+                     private_key="sealed-key"))
+    db.commit()
+    monkeypatch.setattr(github_app, "app_jwt", lambda row: "app-jwt")
+    posts = []
+
+    def post(url, headers=None, json=None, timeout=None):
+        posts.append({"url": url, "headers": headers or {}, "json": json})
+        return _Resp(201, {"token": f"ghs_box_{len(posts)}", "expires_at": "2099-01-01T00:00:00Z"})
+
+    monkeypatch.setattr(ci_pull.httpx, "post", post)
+    return posts
+
+
+def _app_responder(checks):
+    def responder(url, headers):
+        if url.endswith("/repos/asc-me/graphban/installation"):
+            assert headers["Authorization"] == "Bearer app-jwt"
+            return _Resp(200, {"id": 777})
+        return checks(url, headers)
+    return responder
+
+
+def test_an_org_held_installation_is_pulled_and_its_token_reads_the_checks(db, monkeypatch):
+    """Removing the token call fails this: the box-wide `GITHUB_TOKEN` would be sent."""
+    head = _sha("holder-org-green")
+    item = _item(db, head=head)
+    _install_github(db)
+    pulls = _pull_token(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert pulls == [("ins_github", GH_REPO)]
+    assert [c["headers"]["Authorization"] for c in calls] == ["Bearer ghs_org"]
+    db.refresh(item)
+    [(receipt, preds)] = _suite(item)
+    assert receipt["adapter"] == "github-checks"
+    assert preds[0]["passed"] is True
+
+
+def test_with_the_token_removed_from_the_holder_nothing_is_written_and_the_holder_is_named(
+        db, client, monkeypatch):
+    """Acceptance: `ci_pull` with the token removed from the holder writes no `suite_green`
+    and names the missing holder. `GITHUB_TOKEN` is set and is not the fallback."""
+    from app.services import installation_sync
+    item = _item(db, head=_sha("holder-org-gone"))
+    _install_github(db)
+    _pull_token(monkeypatch, installation_sync.TokenResult(
+        status="refused", reason="org_secret_missing", org_secret_gone=True))
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert calls == []  # no GitHub call at all, authenticated or not
+    db.refresh(item)
+    assert _suite(item) == []
+    error = client.get("/health").json()["ci_pull"]["last_error"]
+    assert "no token from the holder (the org)" in error
+    assert "org_secret_missing" in error
+    with pytest.raises(items_svc.MissingAttestation) as exc:
+        items_svc.update_item(db, item.id, status="done")
+    assert "the holder (the org)" in str(exc.value)
+
+
+def test_a_box_that_holds_the_app_mints_a_repository_scoped_token_and_reuses_it(
+        db, monkeypatch):
+    posts = _connect_app(db, monkeypatch)
+    first = _item(db, head=_sha("holder-box-1"))
+    calls = _github(monkeypatch, _app_responder(
+        lambda url, headers: _Resp(200, _body(_check("ci")))))
+    ci_pull.run_once(db, now=0)
+    assert len(posts) == 1
+    assert posts[0]["url"] == "https://api.github.com/app/installations/777/access_tokens"
+    assert posts[0]["json"]["repositories"] == ["graphban"]
+    assert set(posts[0]["json"]["permissions"].values()) == {"read"}
+    checks = [c for c in calls if "/check-runs" in c["url"]]
+    assert [c["headers"]["Authorization"] for c in checks] == ["Bearer ghs_box_1"]
+    db.refresh(first)
+    assert _suite(first)[0][1][0]["passed"] is True
+
+    # A second head inside the token's hour: no second mint.
+    second = _item(db, head=_sha("holder-box-2"))
+    ci_pull.run_once(db, now=120)
+    assert len(posts) == 1
+    db.refresh(second)
+    assert _suite(second)[0][1][0]["passed"] is True
+
+
+def test_a_401_on_a_minted_token_drops_it_and_the_next_pass_mints(db, monkeypatch):
+    posts = _connect_app(db, monkeypatch)
+    item = _item(db, head=_sha("holder-box-401"))
+    answers = iter([_Resp(401, {}), _Resp(200, _body(_check("ci")))])
+    _github(monkeypatch, _app_responder(lambda url, headers: next(answers)))
+    ci_pull.run_once(db, now=0)
+    assert len(posts) == 1 and _suite(item) == []
+    ci_pull.run_once(db, now=120)
+    assert len(posts) == 2
+    db.refresh(item)
+    assert _suite(item)[0][1][0]["passed"] is True
+
+
+def test_the_box_seat_without_its_key_names_this_box_and_makes_no_call(db, monkeypatch):
+    item = _item(db, head=_sha("holder-box-keyless"))
+    _install_github(db, holder="box")
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert calls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "the holder for asc-me/graphban is this box, and it holds no GitHub App key" in (
+        ci_pull.last_error() or "")
+
+
+def test_the_app_not_installed_on_the_repository_is_named_and_no_token_is_spent(
+        db, monkeypatch):
+    posts = _connect_app(db, monkeypatch)
+    item = _item(db, head=_sha("holder-box-absent"))
+    calls = _github(monkeypatch, lambda url, headers: _Resp(404, {}))
+    ci_pull.run_once(db, now=0)
+    assert posts == []
+    assert [c["url"] for c in calls] == [
+        "https://api.github.com/repos/asc-me/graphban/installation"]
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "is not installed on asc-me/graphban" in (ci_pull.last_error() or "")
+
+
+def test_a_repository_no_installation_grants_is_not_read_with_github_token(db, monkeypatch):
+    item = _item(db, head=_sha("holder-ungranted"))
+    _install_github(db, repo="github.com/someone/else")
+    pulls = _pull_token(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert calls == [] and pulls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "no GitHub installation is granted on asc-me/graphban" in (ci_pull.last_error() or "")
+
+
+@pytest.mark.parametrize("headers,body", [
+    ({"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1"}, {}),
+    ({}, {"message": "You have exceeded a secondary rate limit."}),
+])
+def test_every_kind_of_rate_limited_403_stays_off_the_actions_route(db, monkeypatch, headers,
+                                                                    body):
+    """A primary limit whose reset already passed, and a secondary limit that sends no
+    header, are budgets too: neither is a route this token cannot read."""
+    item = _item(db, head=_sha(f"limited-{sorted(headers)}"))
+    _install_github(db)
+    _pull_token(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers_: _Resp(403, body, headers=headers))
+    ci_pull.run_once(db, now=0)
+    assert all("/actions/" not in c["url"] for c in calls)
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "rate limited" in (ci_pull.last_error() or "")
+
+
+def test_a_holder_rate_limit_makes_no_github_call(db, monkeypatch):
+    from app.services import installation_sync
+    item = _item(db, head=_sha("holder-backoff"))
+    _install_github(db)
+    _pull_token(monkeypatch, installation_sync.TokenResult(
+        status="refused", reason="rate_limited", reset_at="2099-01-01T00:00:00Z"))
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert calls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "rate_limited" in (ci_pull.last_error() or "")
+
+
+# ---- an Origin repository, beyond GRPH-2871/2872 (GRPH-2873) ---------------------------
+
+@pytest.mark.parametrize("token", ["test-token", ""])
+def test_changing_repo_url_to_cursor_com_makes_no_github_call_with_or_without_a_token(
+        db, monkeypatch, token):
+    monkeypatch.setattr(settings, "github_token", token, raising=False)
+    _set_repo(db, "core", "https://cursor.com/codebase/graphban.git")
+    head = _sha("origin-head")
+    item = _item(db, head=head)
+    _headless(db)
+    calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
+    ci_pull.run_once(db, now=0)
+    assert calls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "hosted on Cursor Origin" in ci_pull.refusal_clause([head], db)
+    with pytest.raises(items_svc.MissingAttestation):
+        items_svc.update_item(db, item.id, status="done")
 
 
 def test_an_item_naming_an_origin_repo_is_skipped_while_its_neighbour_is_polled(db, monkeypatch):

@@ -18,11 +18,12 @@ only fail.
 """
 from __future__ import annotations
 
+import dataclasses
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app import errors
@@ -31,7 +32,7 @@ from app.db import get_db
 from app.models import User
 from app.security.deps import get_current_user
 from app.services import events as events_svc
-from app.services import github_app, installation_sync, logexport
+from app.services import github_app, installation_sync, logexport, origin_app
 from app.services import projects as projects_svc
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -335,6 +336,13 @@ class InstallationIn(BaseModel):
     installation_id: str | None = None
 
 
+#: What a save says when it would leave a box-held Origin installation with no App key.
+ORIGIN_NEEDS_TEST_MINT = (
+    "a box-held Origin installation is saved with its Origin App key, after one test token "
+    "mint succeeds. Send the app id, the Origin installation id and the private key to "
+    "POST /api/settings/installations/origin-app; nothing was saved here.")
+
+
 @router.post("/installations")
 def save_installation(body: InstallationIn, db: Session = Depends(get_db),
                       user: User = Depends(_operator)):
@@ -342,7 +350,14 @@ def save_installation(body: InstallationIn, db: Session = Depends(get_db),
 
     A connector this box does not know is refused with 422 and the refusal names it; nothing
     is written. A cached catalog row whose connector this box does not know is read-only:
-    saving over it is refused with 409, naming the connector."""
+    saving over it is refused with 409, naming the connector. A box-held `origin`
+    installation whose App key this box does not hold is refused with 422: that installation
+    is saved by the Origin App install, after its test mint (GRPH-2866)."""
+    if (body.connector.strip() == "origin" and body.holder == "box"
+            and not (body.installation_id
+                     and origin_app.holds_key(db, body.installation_id))):
+        raise errors.Refused(422, ORIGIN_NEEDS_TEST_MINT,
+                             rule_id="installation.origin_test_mint")
     try:
         inst = projects_svc.save_installation(
             db, connector=body.connector, shelf=body.shelf, account_label=body.account_label,
@@ -360,3 +375,185 @@ def save_installation(body: InstallationIn, db: Session = Depends(get_db),
                            meta={"connector": inst.connector, "shelf": inst.shelf})
     db.commit()
     return installation_sync.catalog_view(db)
+
+
+# ---- publishing an installation (GRPH-2852 / GRPH-P136 "Publishing and pulling") -----------
+
+def _result(obj) -> dict:
+    return dataclasses.asdict(obj)
+
+
+class PublishIn(BaseModel):
+    """`over_current`: after a `stale_base_hash`, publish this box's change over the console's
+    version. Without it a refused publish is never pushed again."""
+
+    over_current: bool = False
+
+
+@router.post("/installations/{installation_id}/publish")
+def publish_installation(installation_id: str, body: PublishIn | None = None,
+                         db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Publish one installation to the org's catalog. The body sent carries no secret.
+
+    Always 200 with `result` and the installations view: a conflict, a refusal and no answer
+    are results a person reads, and each leaves both versions as they were."""
+    out = installation_sync.publish_installation(
+        db, installation_id=installation_id, over_current=bool(body and body.over_current))
+    events_svc.record_user(db, user, action="installation_published",
+                           target_type="installation", target_id=out.id or installation_id,
+                           meta={"status": out.status, "reason": out.reason,
+                                 "current_hash": out.current_hash})
+    db.commit()
+    return {"result": _result(out), **installation_sync.catalog_view(db)}
+
+
+@router.post("/installations/{installation_id}/discard-local-change")
+def discard_installation_change(installation_id: str, db: Session = Depends(get_db),
+                                user: User = Depends(_operator)):
+    """Give up this box's refused change. The next pull is a snapshot and takes the console's
+    row; until it lands the row still shows this box's change.
+
+    Always 200 with `result` and the installations view. `result.status` is `discarded`, or
+    `no_conflict` when the console had refused no publish of this row and nothing changed."""
+    if not installation_sync.discard_local_change(db, installation_id=installation_id):
+        return {"result": {"status": "no_conflict"}, **installation_sync.catalog_view(db)}
+    events_svc.record_user(db, user, action="installation_change_discarded",
+                           target_type="installation", target_id=installation_id, meta={})
+    db.commit()
+    return {"result": {"status": "discarded"}, **installation_sync.catalog_view(db)}
+
+
+class CredentialIn(BaseModel):
+    """The secret this box holds, sent once to the org. Never stored or echoed by this box."""
+
+    secret: str = Field(repr=False)
+    local_copy: bool = False
+
+
+@router.post("/installations/{installation_id}/credential")
+def transfer_installation_credential(installation_id: str, body: CredentialIn,
+                                     db: Session = Depends(get_db),
+                                     user: User = Depends(_operator)):
+    """Transfer the key to the org, or rotate the org-held one. The answer never carries the
+    secret: `result.fingerprint` names it, and `result.drop_local_copy` says whether the copy
+    sent should now be deleted from this box."""
+    out = installation_sync.transfer_credential(
+        db, installation_id=installation_id, secret=body.secret, local_copy=body.local_copy)
+    events_svc.record_user(db, user, action="installation_credential_sent",
+                           target_type="installation", target_id=installation_id,
+                           meta={"status": out.status, "reason": out.reason,
+                                 "rotation": out.rotation, "fingerprint": out.fingerprint})
+    db.commit()
+    return {"result": _result(out), **installation_sync.catalog_view(db)}
+
+
+@router.delete("/installations/{installation_id}/publish")
+def unpublish_installation(installation_id: str, db: Session = Depends(get_db),
+                           user: User = Depends(_operator)):
+    """Remove the row from the org's catalog and delete the org-held secret. A key this box
+    still holds is kept."""
+    out = installation_sync.unpublish_installation(db, installation_id=installation_id)
+    events_svc.record_user(db, user, action="installation_unpublished",
+                           target_type="installation", target_id=installation_id,
+                           meta={"status": out.status, "reason": out.reason})
+    db.commit()
+    return {"result": _result(out), **installation_sync.catalog_view(db)}
+
+
+class OriginAppKeyIn(BaseModel):
+    """The Origin App installed in the customer's namespace (GRPH-2864): its app id, Origin's
+    id for the installation, and its Ed25519 private key. Never returned.
+
+    Every field defaults to empty so a missing one is refused by the install itself, naming
+    what is missing (GRPH-2867). A required field would be refused by request validation,
+    whose 422 echoes the whole request body back — the uploaded key with it."""
+
+    app_id: str = ""
+    origin_installation_id: str = ""
+    private_key: str = ""
+
+
+class OriginAppInstallIn(OriginAppKeyIn):
+    """A new box-held Origin installation and its App key in one call (GRPH-2866)."""
+
+    account_label: str = ""
+    permissions: list[str] = []
+    grants: list[dict] = []
+
+
+#: What an upload that did not parse is told after the reason: the check came before Origin.
+ORIGIN_NOT_ASKED = "Origin was not asked, and nothing was saved."
+
+
+def _install_origin_app(db: Session, user: User, body: OriginAppKeyIn, *,
+                        installation_id: str | None = None, **new_installation):
+    """Mint one test token with the uploaded key, then save; return the installations view.
+
+    The upload is parsed before Origin is called (GRPH-2868): one that does not parse as an
+    Ed25519 private key is refused with 422, the refusal says the key is malformed, and no
+    request to Origin is made. Once the key parses, a failed test mint shows Origin's own
+    error text. A test mint Origin never judged (a timeout, a 5xx) is worded apart from that
+    rejection: it says Origin could not be reached and to try again (GRPH-2869). Every
+    refusal rolls back, so a refused install leaves no installation and no key."""
+    try:
+        row = origin_app.install(db, app_id=body.app_id,
+                                 origin_installation_id=body.origin_installation_id,
+                                 secret=body.private_key, installation_id=installation_id,
+                                 **new_installation)
+    except origin_app.OriginTestMintFailed as exc:
+        db.rollback()
+        meta = {"code": exc.code, "origin_error": exc.origin_error}
+        if exc.reset_at is not None:
+            meta["reset_at"] = exc.reset_at.isoformat()
+        if exc.code == origin_app.UNREACHABLE:
+            detail = (f"{exc.detail} Nothing was saved, and Origin did not reject the app id "
+                      f"or the key.")
+        else:
+            detail = f"The test token mint failed, so nothing was saved. {exc.detail}"
+        raise errors.Refused(422, detail, rule_id="installation.origin_test_mint",
+                             meta=meta) from None
+    except origin_app.OriginAppError as exc:
+        db.rollback()
+        if exc.code == origin_app.INSTALLATION_REQUIRED:
+            raise errors.Refused(422, f"{exc.detail} {ORIGIN_NOT_ASKED}",
+                                 rule_id="installation.origin_installation_required") from None
+        if exc.code == origin_app.KEY_MALFORMED:
+            # Malformed input, not a policy refusal: a plain 422 that says the key is malformed.
+            raise HTTPException(422, f"{exc.detail} {ORIGIN_NOT_ASKED}") from None
+        raise HTTPException(404 if exc.code == "not_installed" else 422, exc.detail) from None
+    except ValueError as exc:  # grants a local save refuses
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    events_svc.record_user(db, user, action="origin_app_key_stored", target_type="installation",
+                           target_id=row.installation_id,
+                           meta={"app_id": row.app_id, "fingerprint": row.key_fingerprint,
+                                 "test_mint": "ok",
+                                 "new_installation": installation_id is None})
+    db.commit()
+    return installation_sync.catalog_view(db)
+
+
+@router.post("/installations/origin-app")
+def install_new_origin_app(body: OriginAppInstallIn, db: Session = Depends(get_db),
+                           user: User = Depends(_operator)):
+    """Install the Origin App on this box, the holder: one test token is minted with the
+    uploaded key, and only then are the installation and its key saved. A test mint that
+    fails is refused with 422 naming Origin's error, and no installation is saved. An upload
+    that does not parse as an Ed25519 private key is refused with 422 as malformed before
+    Origin is asked — a user API key or a team admin key included. Returns the installations
+    view; the key and the test token are never returned."""
+    return _install_origin_app(db, user, body, account_label=body.account_label,
+                               permissions=body.permissions, grants=body.grants)
+
+
+@router.post("/installations/{installation_id}/origin-app")
+def install_origin_app(installation_id: str, body: OriginAppKeyIn,
+                       db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Store the Origin App's private key on this box, the holder, and return the installations
+    view. One test token is minted with the uploaded key first: a test mint that fails is
+    refused with 422 naming Origin's error and the key is not stored. A key file that does not
+    parse as an Ed25519 private key is refused with 422 saying the key is malformed, and
+    Origin is not asked. A user API key or a team admin key is refused with 422
+    (`origin_installation_required`): those do not act as the installation, and the refusal
+    says so. Nothing is written on a refusal."""
+    return _install_origin_app(db, user, body, installation_id=installation_id)

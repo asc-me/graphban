@@ -1,6 +1,7 @@
 """Item (tracker) service — shared by REST routers and the MCP server."""
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -10,7 +11,7 @@ from contextlib import contextmanager
 from datetime import timedelta, timezone
 
 from sqlalchemy import delete, func, inspect as sa_inspect, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer, selectinload
 
 from app.config import settings
 from app.errors import Refused
@@ -18,6 +19,7 @@ from app.models import (
     BACKPORT_STATES, BACKPORT_TAG, LINK_WITHDRAWN_TAG, Agent, Enrolment, Item,
     Link, Prd, Project, utcnow,
 )
+from app.services import flow_stages as flow_stages_svc
 from app.services import keys
 from app.services import routing as routing_svc
 
@@ -594,14 +596,45 @@ def _prd_held_by_another_project(db: Session, ref: str, project_id: str) -> str 
     )
 
 
-def list_items(db: Session, project_id: str | None = None, status: str | None = None) -> list[Item]:
+def list_items(db: Session, project_id: str | None = None, status: str | None = None,
+               *, open_only: bool = False) -> list[Item]:
+    """`open_only` leaves done items out in the query. A caller that keeps only open work paid
+    for every finished item's body and evidence first (GRPH-2970)."""
     stmt = select(Item)
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
     if status:
         stmt = stmt.where(Item.status == status)
+    if open_only:
+        stmt = stmt.where(Item.status != "done")
     stmt = stmt.order_by(Item.sort_order.asc(), Item.created_at.desc())
     return list(db.scalars(stmt).all())
+
+
+def load_whole(db: Session, items: list[Item]) -> None:
+    """Fill the bodies `items` were read without, in one statement per chunk rather than one
+    per row and body. A select fills what is unloaded on an instance the session holds."""
+    bodies = {"evidence", "description", "bounce_reason"}
+    ids = [i.id for i in items if bodies & sa_inspect(i).unloaded]
+    for start in range(0, len(ids), _VERSION_CHUNK):
+        db.scalars(select(Item).where(Item.id.in_(ids[start:start + _VERSION_CHUNK]))).all()
+
+
+def list_items_done_light(db: Session, project_id: str | None = None) -> list[Item]:
+    """`list_items`, same rows and order, without the bodies of the done ones (GRPH-2970).
+
+    For a reader that needs a done item's status, links or touchpoints but not its text. Nearly
+    every item of a long-lived project is done, and their evidence was most of what such a read
+    cost. Open items are loaded whole first, and the second select then returns those same
+    instances. A body that is read on a done item after all is fetched when it is read."""
+    whole = list_items(db, project_id=project_id, open_only=True)
+    stmt = select(Item).options(
+        defer(Item.evidence), defer(Item.description), defer(Item.bounce_reason))
+    if project_id:
+        stmt = stmt.where(Item.project_id == project_id)
+    items = list(db.scalars(stmt.order_by(Item.sort_order.asc(), Item.created_at.desc())))
+    del whole  # held until here: the identity map keeps its objects weakly
+    return items
 
 
 @contextmanager
@@ -628,12 +661,63 @@ def batched_row_lookups(db: Session, items: list[Item]):
 
     prd_ids = {i.prd_id for i in items if i.prd_id}
     held = list(db.scalars(select(Prd).where(Prd.id.in_(prd_ids)))) if prd_ids else []
-    db.info.setdefault("gb_complete_ids", {})[Prd] = prd_ids
+    # By id, so a lookup does not walk every object the session holds: on a page of thousands
+    # of rows that walk, once per row, cost more than the statements it saved (GRPH-2972).
+    rows: dict[str, list[Prd]] = {prd_id: [] for prd_id in prd_ids}
+    for prd in held:
+        rows[prd.id].append(prd)
+    db.info.setdefault("gb_complete_ids", {})[Prd] = rows
     try:
-        with waits_svc.batched(db, items):
+        with waits_svc.batched(db, items), flow_stages_svc.batched_review_since(db, items), \
+                batched_holders(db, items):
             yield held
     finally:
         db.info.get("gb_complete_ids", {}).pop(Prd, None)
+
+
+_HOLDERS_KEY = "gb_item_holders"
+
+
+@contextmanager
+def batched_holders(db: Session, items: list[Item]):
+    """Every holder's Agent row for a page of items, in ONE statement (GRPH-2942).
+
+    `holder_identity` reads this map while it is set, so a list of claimed rows does not
+    look an agent up per row. Nested use keeps the outer map.
+    """
+    if _HOLDERS_KEY in db.info:
+        yield
+        return
+    ids = {i.claimed_by for i in items if i.claimed_by}
+    agents = {a.id: a for a in db.scalars(select(Agent).where(Agent.id.in_(ids)))} if ids else {}
+    db.info[_HOLDERS_KEY] = agents
+    try:
+        yield
+    finally:
+        db.info.pop(_HOLDERS_KEY, None)
+
+
+def holder_identity(db: Session | None, item: Item) -> dict | None:
+    """Who holds the item, with the vendor and model they declared (GRPH-2942, PRD-144).
+
+    `{agent, vendor, model}`, or None when nobody holds it. The holder is `claimed_by`,
+    the builder's lease, which stays the builder's through review. A vendor or model the
+    agent never declared is `undeclared` — the same word the Live roster uses — so a face
+    is still drawn for a claimed row, never a guess at a family.
+    """
+    holder = item.claimed_by
+    if not holder:
+        return None
+    from app.services.live_stage import agent_identity  # local: live_stage imports this module
+
+    cache = db.info.get(_HOLDERS_KEY) if db is not None else None
+    if cache is not None and holder in cache:
+        row = cache[holder]
+    elif cache is not None:
+        row = None
+    else:
+        row = db.get(Agent, holder) if db is not None else None
+    return {"agent": holder, **agent_identity(row)}
 
 
 def get_item(db: Session, item_id: str) -> Item | None:
@@ -924,7 +1008,46 @@ def create_item(
     return item
 
 
-_EVIDENCE_KINDS = {"test", "url", "screenshot", "health", "note", "sabotage", "attestation", "lesson"}
+_EVIDENCE_KINDS = {"test", "url", "screenshot", "health", "note", "sabotage", "attestation", "lesson",
+                   "recheck"}
+
+#: The `recheck` receipt (GRPH-2843, P143 "Re-review of conflicted hunks"). After a rebase
+#: that conflicted, the drain records which hunks the resolution changed: the head they are
+#: read against and a list of `{path, start_line, end_line}` on that head. The entry is the
+#: contract between the drain, the reviewer's brief and the sign-off.
+RECHECK_KIND = "recheck"
+_RECHECK_FIELDS = ("commit", "hunks")
+
+
+def _normalize_hunks(raw) -> list[dict] | None:
+    """A `recheck` receipt's hunks as `[{path, start_line, end_line}]`, or None when malformed.
+
+    An EMPTY list is a valid answer: the resolved head is exactly what git replays, so
+    nothing is left to recheck. A missing list, or one entry that is not a path with two
+    line numbers, is not that answer and makes the whole receipt a note. Line 0 names a
+    file with no line to point at (removed, or binary).
+    """
+    if not isinstance(raw, list):
+        return None
+    out: list[dict] = []
+    for h in raw:
+        if not isinstance(h, dict):
+            return None
+        path = str(h.get("path") or "").strip()
+        start, end = h.get("start_line"), h.get("end_line")
+        if not path or any(not isinstance(n, int) or isinstance(n, bool) for n in (start, end)):
+            return None
+        if start < 0 or end < start:
+            return None
+        row = {"path": path, "start_line": start, "end_line": end}
+        if row not in out:
+            out.append(row)
+    return out
+
+
+def hunk_label(hunk: dict) -> str:
+    """How a recheck hunk is named in prose and in a sign-off: `path:start-end`."""
+    return f"{hunk.get('path')}:{hunk.get('start_line')}-{hunk.get('end_line')}"
 
 # What a `sabotage` receipt must carry to be one (GRPH-321). Without these it is a `note`
 # wearing a stronger name, and a gate that counted it would be satisfied by prose.
@@ -1019,8 +1142,9 @@ def normalize_evidence(raw) -> list[dict]:
     accepts unstructured input is the free-text field with a new name, and anything gating
     on it would be checking a label rather than a fact. `sabotage` needs claim / mutation /
     tests_failed (GRPH-321); `attestation` needs adapter / commit / predicates; `lesson`
-    needs `shard_id` of a published shard this item's project can already search. Missing
-    structure demotes to `note`, never drops.
+    needs `shard_id` of a published shard this item's project can already search; `recheck`
+    needs the head commit and the hunk list (GRPH-2843). Missing structure demotes to
+    `note`, never drops.
 
     Graphban owns the RECEIPT, not the run. It cannot verify the mutation happened; what it
     can do is make the claim falsifiable and queryable, which is the same trade PRD-12 already
@@ -1191,6 +1315,30 @@ def normalize_evidence_report(raw) -> tuple[list[dict], list[dict]]:
             commit = str(e.get("commit") or "").strip()
             if commit:
                 row["commit"] = commit
+        elif kind == RECHECK_KIND:
+            # GRPH-2843. The head the line ranges are read against, and the ranges. Both are
+            # the structure; without them this is prose about a rebase, kept as a note.
+            commit = str(e.get("commit") or "").strip().lower()
+            hunks = _normalize_hunks(e.get("hunks"))
+            if _COMMIT.match(commit) and hunks is not None:
+                row.update({"commit": commit, "hunks": hunks})
+                # The head the rebase started from. Optional: what the server can say about
+                # an earlier sign-off depends on it, and absent is "not recorded".
+                was = str(e.get("from_commit") or "").strip().lower()
+                if _COMMIT.match(was):
+                    row["from_commit"] = was
+                if not detail:
+                    row["detail"] = (
+                        f"recheck at {commit[:12]}: "
+                        + (", ".join(hunk_label(h) for h in hunks) if hunks
+                           else "no hunk differs from what git replays"))
+            else:
+                row["kind"] = "note"
+                if not row["detail"]:
+                    said = [f"{k}={e.get(k)!r}" for k in _RECHECK_FIELDS
+                            if e.get(k) is not None]
+                    row["detail"] = ("incomplete recheck receipt (" + ", ".join(said) + ")"
+                                     if said else "")
         elif kind == "lesson":
             # shard_id is the structure. Visibility of the shard is checked in update_item
             # after persist (needs the item's project); missing id demotes here so a
@@ -1389,7 +1537,8 @@ def union_touchpoints(existing, incoming) -> list[str]:
     return out
 
 
-def append_evidence(existing, incoming) -> list[dict]:
+def append_evidence(existing, incoming, *, review_wait: dict | None = None,
+                    review_invalidated: bool = False) -> list[dict]:
     """Add receipts to an item's record without removing any already there (GRPH-494).
 
     **The record only grows.** `update_item(evidence=[...])` used to assign the incoming list
@@ -1423,7 +1572,21 @@ def append_evidence(existing, incoming) -> list[dict]:
     so two genuinely different receipts of the same kind both survive.
     """
     out = list(existing or [])
-    for row in normalize_evidence(incoming):
+    rows = normalize_evidence(incoming)
+    if review_wait is not None or review_invalidated:
+        # Only the server's review transitions supply these keyword arguments. Normalize the
+        # note first so no client payload can supply a pass, an invalidation or its position.
+        if (len(rows) != 1 or rows[0]["kind"] != "note"
+                or review_wait is not None and review_invalidated):
+            raise ValueError("a review transition needs one note and one decision")
+        # A fresh pass after a bounce can have identical evidence on the very same head.
+        # Its place in the locked, append-only record distinguishes it from the previous pass.
+        rows[0]["review_sequence"] = len(out)
+        if review_wait is not None:
+            rows[0]["review_wait"] = review_wait
+        else:
+            rows[0]["review_invalidated"] = True
+    for row in rows:
         if row not in out:
             out.append(row)
     return out
@@ -1504,6 +1667,24 @@ def attestation_receipts(evidence) -> list[dict]:
             and not _is_run_marker(e)]
 
 
+def open_recheck(evidence) -> dict | None:
+    """The `recheck` receipt a review still has to answer, or None (GRPH-2843).
+
+    The latest one on the item, unless a `fleet.sign_off` attestation was stored after it:
+    that verdict answered it, and a later conflict writes its own entry. Evidence only
+    grows and is kept in order, so "after" is position in the list.
+    """
+    found: dict | None = None
+    for e in evidence or []:
+        if not isinstance(e, dict):
+            continue
+        if e.get("kind") == RECHECK_KIND and isinstance(e.get("hunks"), list):
+            found = e
+        elif e.get("kind") == "attestation" and e.get("adapter") == SIGN_OFF_ADAPTER:
+            found = None
+    return found
+
+
 def _ci_run_records(evidence) -> list[dict]:
     """Attestations INCLUDING run-start markers, in evidence order (for `ci_run_in_progress`)."""
     return [e for e in (evidence or [])
@@ -1539,6 +1720,9 @@ _COMMIT = re.compile(r"^[0-9a-f]{7,40}$", re.IGNORECASE)
 #: The supervisor posts the facts; it does not compose this sentence, because its client
 #: may not call `update_item`.
 CUT_FROM_MARKER = "gbfleet: branch cut from "
+
+#: The end of a cut-from note for a branch whose head IS the base. `cut_without_work` reads it.
+CUT_EMPTY = "carries none of this item's work"
 
 _SHA = re.compile(r"\b([0-9a-f]{7,40})\b")
 
@@ -1612,6 +1796,55 @@ def recorded_heads(evidence) -> list[str]:
         if m:
             out.append(m.group(1))
     return out
+
+
+#: The three supervisor notes that name a branch AND the commit an attempt left on it.
+_BRANCH_HEAD_NOTES = (
+    re.compile(r"^gbfleet: committed (?P<sha>[0-9a-f]{7,40}) on `(?P<branch>[^`\s]+)`"),
+    re.compile(r"^gbfleet: build outcome: (?:committed|stranded)\b[^`]*`(?P<branch>[^`\s]+)`"
+               r"(?: `(?P<sha>[0-9a-f]{7,40})`)?"),
+    re.compile(r"^gbfleet: branch moved to `(?P<branch>[^`\s]+)`(?P<sha>)"),
+)
+
+
+def branch_heads(evidence) -> list[tuple[int, str, str]]:
+    """`(row index, branch, sha)` of each head an attempt left, oldest first (GRPH-2959).
+
+    The fleet's `warm.heads_in` reads the same notes for the spawn; keep the two in step.
+    """
+    out: list[tuple[int, str, str]] = []
+    for i, e in enumerate(evidence or []):
+        if not isinstance(e, dict) or e.get("kind") != "note":
+            continue
+        detail = str(e.get("detail") or "").strip()
+        for pattern in _BRANCH_HEAD_NOTES:
+            m = pattern.match(detail)
+            if not m:
+                continue
+            sha = (recorded_heads([e]) or [m.group("sha")])[0]
+            if sha:
+                out.append((i, m.group("branch"), sha))
+            break
+    return out
+
+
+def cut_without_work(evidence, branch: str) -> bool:
+    """Whether `branch` was cut from the base and nothing since says it got a commit.
+
+    Reads the newest cut-from note for `branch` (GRPH-2959). False when there is none, when
+    it says the branch already held commits, or when any later row names the branch: that
+    row may be its commit, its PR or its CI run, and only silence is read as empty.
+    """
+    rows = [e for e in (evidence or []) if isinstance(e, dict)]
+    named = re.compile(rf"(?<![\w/-]){re.escape(branch)}(?![\w/-])")
+    for i in range(len(rows) - 1, -1, -1):
+        detail = str(rows[i].get("detail") or "")
+        said = bool(named.search(detail))
+        if CUT_FROM_MARKER in detail and said:
+            return CUT_EMPTY in detail
+        if said or named.search(str(rows[i].get("url") or "")) or rows[i].get("branch") == branch:
+            return False
+    return False
 
 
 def committed_commits(evidence) -> list[str]:
@@ -2618,7 +2851,7 @@ def _refuse_if_branch_has_no_pr(db, item, incoming_evidence, commit=None) -> Non
 
 
 def refuse_if_pr_cooling_down(db, item, incoming_evidence=None, *,
-                              commit: str | None = None) -> list[dict]:
+                              commit: str | None = None, review_wait: dict | None = None) -> list[dict]:
     """Raise PRCooldown when `done` is asked for too soon after a PR link (GRPH-567).
 
     One function, two writers. `update_item` is tested; `fleet.sign_off` is the other
@@ -2661,7 +2894,9 @@ def refuse_if_pr_cooling_down(db, item, incoming_evidence=None, *,
     # human closing something they already merged (GRPH-1030).
     if any(is_owner_close_merge(a) for a in valid_attestations(merged)):
         return []
-    commits = pr_commits(merged, commit, item.head_commit)
+    # A new independent pass at an exact head cannot borrow the earlier PR's merge
+    # receipt, a stale head column or a different PR's range.
+    commits = [review_wait["head"]] if review_wait else pr_commits(merged, commit, item.head_commit)
     if any(CI_PREDICATE in attested_predicates(merged, commit=c) for c in commits):
         return []
     # GRPH-1619: the PR is in another repo whose CI does not report here; a reviewer's cited
@@ -2707,7 +2942,7 @@ def refuse_if_pr_cooling_down(db, item, incoming_evidence=None, *,
     failed_at_head = [a for a in runs
                       if any(same_commit(str(a.get("commit") or ""), c) for c in commits)
                       and CI_PREDICATE not in attested_predicates([a])]
-    if not failed_at_head:
+    if not failed_at_head and not review_wait:
         # GRPH-1411: no answer of its own at the commit, so ask the runs on OTHER items whose
         # PR range covered it. Only after the item's own red check: a red run at its own
         # commit is the item's answer and a green run elsewhere does not overrule it. Among
@@ -2741,6 +2976,21 @@ def refuse_if_pr_cooling_down(db, item, incoming_evidence=None, *,
             + f" — {failed}. This is a BOUNCE, not a wait: CI has answered and the answer is "
             f"no, so bounce the item with this failure as the reason. Waiting will not change "
             f"it; the PR needs a fix and a CI run that attests {CI_PREDICATE} at its head")
+    # The checks above either answered or refused a real failure. Only silence reaches here.
+    # record_refusal COMMITS, so persist this server-generated review and release the lease
+    # together with that refusal. Nested evidence is not itself completion evidence. Incoming
+    # notes cannot manufacture this field: normalize_evidence takes only known fields.
+    if review_wait:
+        if item.pr_linked_at is None:
+            item.pr_linked_at = linked
+        detail = (f"Independent pass by {review_wait['reviewer']} on {review_wait['head']} "
+                  f"for {review_wait['pr']} awaits {CI_PREDICATE}. Review lease released. "
+                  "An eligible reviewer must sign off again after CI passes.")
+        item.evidence = append_evidence(item.evidence, [{"kind": "note", "detail": detail}],
+                                        review_wait=review_wait)
+        item.review_claimed_by = item.review_claimed_at = None
+        record_refusal(db, item, predicate="pr_cooldown", detail=f"{detail} {run}")
+        raise PRCooldown(f"{item.key} stays in review. {detail} {run}")
     if waited >= cooldown:
         # GRPH-1416: past the cooldown, but CI announced a run at the head and has not
         # answered. That is a wait, not the "needs an attestation or an owner" dead end below.
@@ -3309,6 +3559,16 @@ def withdraw_filed_item(db: Session, item: Item) -> bool:
     return True
 
 
+def lock_review_row(db: Session, item: Item) -> None:
+    """Refresh after acquiring the same row lock for CI delivery, leasing and sign-off."""
+    if item in db.dirty:
+        db.flush([item])
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores SELECT FOR UPDATE. Take its writer lock before reading the decision.
+        db.execute(update(Item).where(Item.id == item.id).values(review_takes=Item.review_takes))
+    db.refresh(item, with_for_update=True)
+
+
 def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None = None,
                 *, closed_by_owner: bool = False, actor_role: str | None = None,
                 **fields) -> Item | None:
@@ -3321,6 +3581,8 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     item = db.get(Item, keys.resolve_item(db, item_id) or item_id)
     if item is None:
         return None
+    if item.status == "review" and ("evidence" in fields or "head_commit" in fields):
+        lock_review_row(db, item)
     if "status" in fields and fields["status"] is not None:
         if fields["status"] not in STATUSES:
             raise ValueError(f"invalid status: {fields['status']}")
@@ -3995,7 +4257,11 @@ def search_items(
     line_id: str | None = None,
     scopes_union: tuple[list[str], list[str]] | None = None,
     statuses: tuple[str, ...] | None = None,
+    light: bool = False,
 ) -> list[Item]:
+    # `light` leaves out the bodies the match does not read; the caller hands the rows it will
+    # render to `load_whole` (GRPH-2972). Evidence is never matched on and is most of a row.
+    #
     # Status/project/PRD/line are simple column filters (SQL); the free-text query and
     # tag matching run in Python so `query` can match a tag too and stay dialect-agnostic
     # (tags is a JSON column). `prd_id` and `line_id` are stored ids (the handler resolved
@@ -4026,9 +4292,12 @@ def search_items(
         stmt = stmt.where(Item.line_id == line_id)
     elif prd_id:
         stmt = stmt.where(Item.prd_id == prd_id)
+    q = query.lower().strip()
+    if light:
+        stmt = stmt.options(defer(Item.evidence), defer(Item.bounce_reason),
+                            *([] if q else [defer(Item.description)]))
     rows = list(db.scalars(stmt.order_by(Item.sort_order.asc())).all())
 
-    q = query.lower().strip()
     want_tags = {t.lower() for t in (tags or [])}
 
     def matches(it: Item) -> bool:
@@ -4214,6 +4483,11 @@ def item_dict(item: Item) -> dict:
         "built_by": item.built_by,
         "reviewed_by": item.reviewed_by,
     }
+    holder = item.holder
+    if holder:
+        # GRPH-2942. The holder's vendor and model, so a row can draw the holder's face.
+        # Present only while somebody holds it, like `branch`. Reply-only.
+        out["holder"] = holder
     if (item.branch or "").strip():
         # PRESENT ONLY WHEN SET (GRPH-1031), the same rule bounce_reason follows: an
         # empty branch on every row would spend the list payload saying "nobody has
@@ -4235,10 +4509,22 @@ def item_dict(item: Item) -> dict:
     if item.status == "review":
         # GRPH-1830. Present only when set: the row waits on a person, and a supervisor must
         # start no reviewer for it. Reply-only, like `review_claim_lapse`.
-        from app.services.fleet import review_needs_person
+        from app.services.fleet import review_needs_person, review_wait
         why = review_needs_person(item)
         if why:
             out["review_needs_person"] = why
+        waiting = review_wait(item, public=True)
+        if waiting:
+            out["review_wait"] = waiting
+        # GRPH-2955. When this stay in review began, a unix timestamp like `claimed_at`,
+        # from the stage record. `claimed_at` is not that time: a heartbeat moves it and
+        # handing the build lease back empties it. Present only when the record has it; a
+        # row without the key has an UNKNOWN age, not a young one. Reply-only.
+        from sqlalchemy.orm import object_session
+        db = object_session(item)
+        since = flow_stages_svc.review_since(db, item) if db is not None else None
+        if since is not None:
+            out["review_since"] = int(since.timestamp())
     if item.decision:
         # The agent's question and options, and the answer once given (GRPH-1137). Present
         # only on a decision wait; `notify` bookkeeping stays server-side. Reply-only.
@@ -4355,9 +4641,32 @@ def _canonical(value):
     return str(value)
 
 
+@functools.lru_cache(maxsize=None)
+def _column_keys(model, skip: frozenset[str]) -> tuple[str, ...]:
+    return tuple(attr.key for attr in sa_inspect(model).column_attrs if attr.key not in skip)
+
+
 def _columns(row, skip: frozenset[str] = frozenset()) -> list:
-    return [getattr(row, attr.key) for attr in sa_inspect(type(row)).column_attrs
-            if attr.key not in skip]
+    return [getattr(row, key) for key in _column_keys(type(row), skip)]
+
+
+def _far_ends(db: Session, items: list[Item], ids: set[str]) -> dict[str, Item]:
+    """The items among `ids`, taking the ones in `items` as they are (GRPH-2972).
+
+    The rest are read without their bodies. `_versions_of` reads one body of a far end, the
+    evidence of another project's item (has its work landed), so those are filled together."""
+    held = {i.id: i for i in items if i.id in ids}
+    missing = list(ids - held.keys())
+    for start in range(0, len(missing), _VERSION_CHUNK):
+        for far in db.scalars(select(Item).options(
+                selectinload(Item.project), defer(Item.evidence), defer(Item.description),
+                defer(Item.bounce_reason),
+        ).where(Item.id.in_(missing[start:start + _VERSION_CHUNK]))):
+            held[far.id] = far
+    projects = {i.project_id for i in items}
+    load_whole(db, [far for far in held.values()
+                    if len(projects) > 1 or far.project_id not in projects])
+    return held
 
 
 def item_versions(db: Session, items: list[Item],
@@ -4430,8 +4739,11 @@ def _versions_of(db: Session, items: list[Item], readable: list[str] | None,
         select(Link).where(or_(Link.a.in_(ids), Link.b.in_(ids))).order_by(Link.id)))
     # Every endpoint in one read with its project, as `get_item_details` renders them
     # (GRPH-2796): a lookup per far item would make the cost follow the links.
-    ends = loaded["ends"] if "ends" in loaded else links_svc.Endpoints(
-        db, {end for link in links for end in (link.a, link.b)}, readable)
+    if "ends" in loaded:
+        ends = loaded["ends"]
+    else:
+        end_ids = {end for link in links for end in (link.a, link.b)}
+        ends = links_svc.Endpoints(db, end_ids, readable, items=_far_ends(db, items, end_ids))
     reaches: dict[str, list[str]] = {}
 
     def far_state(mine: Item, link: Link) -> list:
@@ -4570,6 +4882,11 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
         "linked_shards": [{"id": sh.id, "text": sh.text, "source": sh.source} for sh in shards],
         "linked_requests": [{"id": r.key, "title": r.title, "type": r.type} for r in reqs],
     })
+    from app.services import pieces as pieces_svc
+    pieces = pieces_svc.for_item(db, item)
+    if pieces is not None:
+        # GRPH-2840. Only on a block: its child items, each done, running or waiting.
+        out["pieces"] = pieces
     return out
 
 
@@ -5268,9 +5585,25 @@ def _branch_only_paths(db: Session, dependent: Item, blocker: Item) -> tuple[lis
         return [], False
     if not shared or not dependent.branch or blocker.branch:
         return [], True
-    known = set(db.scalars(select(CodeNode.path).where(
-        CodeNode.project_id.in_(projects), CodeNode.path.in_(shared))))
-    return [p for p in shared if p not in known], True
+    # A touchpoint names a file, a directory (`dir/`) or a symbol (`file::name`), and the code
+    # map holds files and symbols (GRPH-2973). A directory is on the base when anything under
+    # it is; a symbol when its file is. An exact `IN` read reported every directory missing.
+    return [p for p in shared if not _described_on_base(db, projects, p)], True
+
+
+def _described_on_base(db: Session, projects: set[str], touchpoint: str) -> bool:
+    """Whether the code map of the base describes `touchpoint`, or anything it contains."""
+    from app.models import CodeNode
+
+    base = touchpoint.split("::", 1)[0].rstrip("/")
+    if not base:
+        return False
+    return db.scalar(select(CodeNode.id).where(
+        CodeNode.project_id.in_(projects),
+        or_(CodeNode.path == touchpoint, CodeNode.path == base,
+            CodeNode.path.startswith(base + "/", autoescape=True),
+            CodeNode.path.startswith(base + "::", autoescape=True)),
+    ).limit(1)) is not None
 
 
 def _cannot_start_reasons(db: Session, dependent: Item, blocker: Item) -> tuple[list[str], list[str]]:
@@ -5821,6 +6154,11 @@ def _try_claim(db: Session, cand: Item, agent_id: str) -> Item | None:
         fleet_svc.restore_on_work(db, agent_id)
         db.expire_all()
         item = db.get(Item, cand.id)
+        # GRPH-2976. The claim above is a raw UPDATE, the one item write that never flushes the
+        # row, so the stage recorder's flush hook cannot see it. Recorded here at the claim's
+        # own time instead.
+        flow_stages_svc.record(db, item, at=now)
+        db.commit()
         stamp_baseline_at_start(db, item)
         # PRD-35 D7: every claim path ends here, so this is the one place a delegation is
         # linked (a declared child) or superseded (anyone else).

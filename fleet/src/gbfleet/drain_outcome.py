@@ -7,9 +7,13 @@ and, for a stall, why each open item is not moving.
 from __future__ import annotations
 
 import json
+import math
 import re
+import statistics
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -914,7 +918,8 @@ def stage_of(row: dict, *, merged: bool = False, merging: bool = False) -> str:
     return PARKED
 
 
-def note_stages(record: dict | None, seen: dict[str, str], now: float,
+def note_stages(record: dict | None, seen: dict[str, str], now: float, *,
+                verification: dict | None = None,
                 ) -> tuple[dict, dict[str, dict[str, float]], list[dict]]:
     """Charge the time since each item was last seen to the stage it was in then.
 
@@ -961,6 +966,18 @@ def note_stages(record: dict | None, seen: dict[str, str], now: float,
     last = completed[-1] if completed else old.get("last_completed")
     if last:
         new["last_completed"] = last
+    if verification is not None:
+        # The caller moves this snapshot to the rotating log before persisting
+        # stage totals. Keep only join keys, never a full receipt or review text.
+        rows = verification["rows"]
+        new["verification"] = {
+            "at": now, "project_id": verification["project_id"],
+            "ready": verification["ready"], "unread": verification["unread"],
+            "items": {item: _verification_item(row) for item, row in rows.items()},
+        }
+        if verification.get("merged"):
+            # Merged since the last pass: no row was read, the merger's verdict names the PR.
+            new["verification"]["merged"] = dict(verification["merged"])
     return new, this_pass, completed
 
 
@@ -989,3 +1006,520 @@ def stage_totals_line(last: dict | None) -> str:
     if last.get("merged") is False:
         tail += "; done, not merged by this drain"
     return f"{last.get('item')}: {', '.join(parts)} ({tail})"
+
+
+# ---- GRPH-2844: per merge, what became of the siblings that share its files ----------------
+#
+# P143 "Telemetry". `until_review.rebase_siblings` answers one sibling at a time, and a
+# conflict is resolved later, by a child, often in another run of the drain. This is the
+# arithmetic that adds those up per merged item. It reads and writes nothing.
+#
+# A record is `{"merges": {merged item: {"commit", "read", "siblings": {item: {"outcome",
+# "old"}}, "resolved": {item: head}, "logged": the counts last logged}}}`.
+
+#: Outcomes of a sibling whose replay ran (`until_review.REBASE_*`). `handed_off` is a
+#: conflict an earlier run already gave to a child: the same conflict, seen again.
+_REPLAYED = {"clean": "clean", "conflict": "conflicted", "handed_off": "conflicted"}
+#: Merges kept in the record once nothing about them is still open.
+REBASE_MERGES_KEPT = 200
+
+
+def note_rebases(record: dict | None, merged: str, commit: str, results: list,
+                 *, read: bool) -> dict:
+    """The record with one pass over the siblings of `merged` added.
+
+    `results` are that pass's `SiblingRebase` rows. `read` is whether every sibling was
+    looked at: without it a count of 0 is "not looked", which `rebase_counts` says. A
+    sibling that replayed keeps that answer over a later `live` or `moved`.
+    """
+    new = {"merges": dict((record or {}).get("merges") or {})}
+    entry = dict(new["merges"].get(merged) or {})
+    siblings = dict(entry.get("siblings") or {})
+    for got in results or []:
+        had = (siblings.get(got.item) or {}).get("outcome")
+        if had in _REPLAYED and got.outcome not in _REPLAYED:
+            continue
+        siblings[got.item] = {"outcome": got.outcome, "old": got.old}
+    entry.update(commit=commit or entry.get("commit") or "", siblings=siblings,
+                 read=bool(read or entry.get("read")),
+                 resolved=dict(entry.get("resolved") or {}))
+    new["merges"][merged] = entry
+    return new
+
+
+def open_conflicts(record: dict | None) -> list[tuple[str, str, dict]]:
+    """`(merged, sibling, entry)` for each conflicted sibling no child has resolved yet."""
+    return [(merged, item, entry)
+            for merged, entry in ((record or {}).get("merges") or {}).items()
+            for item, sib in (entry.get("siblings") or {}).items()
+            if _REPLAYED.get(sib.get("outcome")) == "conflicted"
+            and item not in (entry.get("resolved") or {})]
+
+
+def note_resolved(record: dict | None, merged: str, item: str, head: str) -> dict:
+    """The record with the conflict of `item` against `merged` resolved at `head`."""
+    new = {"merges": dict((record or {}).get("merges") or {})}
+    entry = dict(new["merges"].get(merged) or {})
+    entry["resolved"] = {**(entry.get("resolved") or {}), item: head}
+    new["merges"][merged] = entry
+    return new
+
+
+def rebase_counts(entry: dict) -> dict:
+    """The counts of one merge: `rebased` (siblings replayed onto the trunk) is `clean` plus
+    `conflicted`; `resolved` is how many of the conflicted ones a child has resolved so far;
+    `not_rebased` is siblings left on purpose or that failed.
+
+    `complete` is False when some sibling was not looked at. The four counts are then None if
+    nothing at all was seen: 0 would say that no sibling needed anything.
+    """
+    siblings = entry.get("siblings") or {}
+    kinds = [_REPLAYED.get(sib.get("outcome")) for sib in siblings.values()]
+    clean, conflicted = kinds.count("clean"), kinds.count("conflicted")
+    complete = bool(entry.get("read"))
+    known = complete or bool(siblings)
+    return {"rebased": clean + conflicted if known else None,
+            "clean": clean if known else None,
+            "conflicted": conflicted if known else None,
+            "resolved": len(entry.get("resolved") or {}) if known else None,
+            "not_rebased": {i: str(sib.get("outcome") or "") for i, sib in sorted(siblings.items())
+                            if sib.get("outcome") not in _REPLAYED},
+            "complete": complete}
+
+
+def rebase_counts_line(merged: str, counts: dict) -> str:
+    """The drain log's sentence for one merge."""
+    if counts["rebased"] is None:
+        return (f"{merged} merged: its siblings could not be read, so how many were rebased "
+                "is not known")
+    line = (f"{merged} merged: {counts['rebased']} sibling(s) rebased, {counts['clean']} clean, "
+            f"{counts['conflicted']} conflicted, {counts['resolved']} resolved by a child")
+    left = counts["not_rebased"]
+    if left:
+        line += "; not rebased: " + ", ".join(f"{i} ({why})" for i, why in left.items())
+    if not counts["complete"]:
+        line += "; not every sibling could be read, so these are the ones that were"
+    return line
+
+
+def unlogged_rebases(record: dict | None) -> tuple[dict, list[tuple[str, dict]]]:
+    """`(record, [(merged, counts)])`: the merges whose counts changed since they were last
+    logged, marked as logged in the record returned."""
+    new = {"merges": dict((record or {}).get("merges") or {})}
+    out: list[tuple[str, dict]] = []
+    for merged, entry in new["merges"].items():
+        counts = rebase_counts(entry)
+        if entry.get("logged") != counts:
+            new["merges"][merged] = {**entry, "logged": counts}
+            out.append((merged, counts))
+    return new, out
+
+
+def trim_rebases(record: dict | None) -> dict:
+    """The record without its oldest settled merges. One with an open conflict is kept: the
+    child that resolves it may come back days later."""
+    merges = dict((record or {}).get("merges") or {})
+    waiting = {merged for merged, _item, _entry in open_conflicts(record)}
+    settled = [m for m in merges if m not in waiting]
+    for merged in settled[:max(0, len(settled) - REBASE_MERGES_KEPT)]:
+        del merges[merged]
+    return {"merges": merges}
+
+
+# GRPH-2950. The cycle observes. Rebuilding a window, particularly reading GitHub
+# job graphs, belongs outside the drain. Nothing in this report is a CI verdict.
+def _verification_item(row: dict) -> dict:
+    """Match the exact reviewed head to a run, without depending on receipt prose."""
+    evidence = _attestations(row)
+    head = row.get("head_commit") or (evidence[-1]["commit"] if evidence else None)
+    refs = set()
+    signed = False
+    for ev in evidence:
+        if ev["commit"] != head:
+            continue
+        if ev.get("adapter") == "fleet.sign_off":
+            signed = True
+        if ev.get("adapter") == "github-actions" and any(
+                p.get("passed") is True for p in _suite_rows(ev)):
+            match = re.search(r"/([^/]+/[^/]+)/actions/runs/(\d+)/attempts/(\d+)$",
+                              str(ev.get("run_ref") or ""))
+            if match:
+                refs.add(match.groups())
+    reviewer = row.get("review_claimed_by") or (row.get("reviewed_by") if signed else None)
+    accepted = bool(signed and row.get("status") == "done" and row.get("built_by")
+                    and row.get("reviewed_by") and row["built_by"] != row["reviewed_by"])
+    return {"head": head, "reviewer": reviewer, "accepted": accepted,
+            "runs": [list(ref) for ref in sorted(refs)]}
+
+
+def _epoch(value) -> float | None:
+    """GitHub uses UTC ISO dates, fleet uses Unix seconds. Never guess a local zone."""
+    if type(value) in (float, int) and math.isfinite(value):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            instant = datetime.fromisoformat(value)
+            if instant.tzinfo is not None:
+                return instant.timestamp()
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def _measure_attempt(run: dict, start: float, end: float,
+                     charged: dict | None = None) -> dict:
+    """One Actions attempt. Clip capacity at both boundaries. Elapsed time follows
+    the latest prerequisite at each join, independent of how much fan-out it had.
+    A missing dependency prevents claiming a critical path but needn't discard
+    known occupied minutes of a different job.
+
+    "Re-run failed jobs" lists every job it did NOT run again under the new attempt: a
+    new job id, the new `run_attempt` and a new `created_at`, with the runner, start and
+    end of the execution that already happened. Such a row is `carried`. `charged` maps
+    each execution of the window to the attempt that charged it, so a runner's minutes
+    are charged once per run however many attempts list them, also when only the later
+    attempt was exported. A carried job did not queue or run in this attempt: on its
+    path it is a prerequisite already met. Callers pass attempts oldest first.
+    """
+    attempt = str(run["run_attempt"])
+    retry = attempt.isdigit() and int(attempt) > 1
+    charged = {} if charged is None else charged
+    jobs = {}
+    errors = set()
+    for job in run.get("jobs") or []:
+        key = str(job.get("id") or "")
+        if not key or key in jobs and jobs[key] != job:
+            errors.add("job identity")
+            jobs[key] = None
+        else:
+            jobs[key] = job
+    if not jobs or run.get("error") or run.get("job_count", len(jobs)) != len(jobs):
+        errors.add(str(run.get("error") or "missing jobs"))
+
+    occupied = Counter()
+    times = {}
+    dependencies = {}
+    carried = set()
+    skipped = {k for k, j in jobs.items() if j and j.get("conclusion") == "skipped"}
+    for key, job in jobs.items():
+        if not job or key in skipped:
+            continue
+        if str(job.get("run_attempt", attempt)) != attempt:
+            errors.add("mixed attempts")
+            continue
+        created, began, done = map(_epoch, (job.get("created_at"), job.get("started_at"),
+                                            job.get("completed_at")))
+        if began is None or done is None or done < began:
+            errors.add("incomplete timing")
+            continue
+        # A job with no name is told apart by its id only, so it is never another
+        # attempt's execution: two rows are one execution when the same job of the same
+        # run was on the same runner over the same seconds.
+        execution = (run.get("repository"), str(run.get("id")),
+                     job.get("name") or ("job", key), job.get("runner_name"), began, done)
+        first = charged.setdefault(execution, attempt)
+        if first != attempt or retry and created is not None and began < created >= done:
+            carried.add(key)
+        if first == attempt:
+            pool = job.get("pool")
+            labels = [str(s).lower() for s in job.get("labels") or []]
+            if not pool:
+                if "graphban-ci" in labels:
+                    pool = "linux"
+                elif "graphban-ledger" in labels:
+                    pool = "ledger"
+                elif any(label.startswith("windows") for label in labels):
+                    pool = "windows"
+            if pool not in {"linux", "ledger", "windows"}:
+                pool = "unknown"
+                errors.add("unknown pool")
+            occupied[pool] += max(0, min(end, done) - max(start, began))
+        if key in carried:
+            continue
+        if created is None or created > began or created < run["created_at"]:
+            errors.add("inconsistent timing")
+            continue
+        if not isinstance(job.get("needs"), list):
+            errors.add("missing dependencies")
+            continue
+        times[key] = created, began, done
+        dependencies[key] = set(map(str, job["needs"])) - skipped
+    dependencies = {key: needs - carried for key, needs in dependencies.items()}
+
+    # Jobs can be created before their dependencies finish. Time blocked on a
+    # prerequisite is already on its path and must not be counted as queue twice.
+    paths = {}
+    try:
+        for key in TopologicalSorter(dependencies).static_order():
+            if key not in times:
+                errors.add("missing prerequisite")
+                break
+            created, began, done = times[key]
+            predecessor = max(dependencies[key], key=lambda k: (times[k][2], k), default=None)
+            ready = max(created, times[predecessor][2]) if predecessor else created
+            if ready > began:
+                errors.add("inconsistent dependencies")
+                break
+            queue, work = paths.get(predecessor, (0, 0))
+            paths[key] = queue + began - ready, work + done - began
+    except CycleError:
+        errors.add("dependency cycle")
+    terminal = str(run.get("terminal_job") or max(times, key=lambda k: (times[k][2], k),
+                                                  default=""))
+    if terminal not in paths and not errors:
+        errors.add("missing terminal")
+    return {"occupied": occupied, "jobs": max(len(jobs), run.get("job_count") or 0),
+            "timed": len(times), "skipped": len(skipped), "carried": len(carried),
+            "errors": sorted(errors),
+            "path": paths[terminal] if not errors else None}
+
+
+def _verification_window(window, prs, runs, cycles):
+    start = _epoch(window["start"])
+    if start is None:
+        raise ValueError("window start must be a UTC instant")
+    end = start + 86400
+
+    def inside(t):
+        return t is not None and start <= t < end
+
+    merged, opened, pending = [], 0, 0
+    issues = Counter()
+    for pr in prs:
+        created, closed, landed = map(_epoch, (pr.get("created_at"), pr.get("closed_at"),
+                                               pr.get("merged_at")))
+        if (created is None or pr.get("merged_at") and landed is None
+                or pr.get("closed_at") and closed is None
+                or landed is not None and landed < created):
+            issues["PR timing"] += 1
+            continue
+        opened += inside(created)
+        if inside(landed):
+            merged.append(pr)
+        if created < end and (closed is None or closed >= end) and (landed is None or landed >= end):
+            pending += 1
+
+    ready, reviews, accepted = {}, defaultdict(set), defaultdict(set)
+    landed = defaultdict(set)
+    for event in cycles:
+        at = _epoch(event.get("at"))
+        if at is None:
+            continue
+        # A merge is seen by the pass after it, which can be past this window's end. The
+        # PR it names is what places it in a window, so the time of the pass does not.
+        for item, url in (event.get("merged") or {}).items():
+            match = re.search(r"/([^/]+/[^/]+)/pull/(\d+)$", str(url))
+            if match:
+                landed[match[1], match[2]].add(item)
+        if at >= end:
+            continue
+        if inside(at):
+            if event.get("unread"):
+                issues["unread"] += event["unread"]
+            if event.get("ready") is not None:
+                ready.setdefault(at, set()).update(event["ready"])
+        for item, obs in event.get("items", {}).items():
+            head = obs.get("head")
+            if not head:
+                continue
+            if inside(at) and obs.get("reviewer"):
+                reviews[item, head].add(obs["reviewer"])
+            # Yesterday's acceptance can belong to today's merge.
+            if obs.get("accepted"):
+                for ref in obs["runs"]:
+                    run = runs.get(tuple(ref))
+                    if (run and run.get("event") == "pull_request"
+                            and run.get("head_sha") == head and run.get("conclusion") == "success"):
+                        accepted[ref[0], head].add(item)
+    # The drain's merger takes only a `done` item whose sign-off names the commit, and the
+    # server refuses a builder's own sign-off. Its merge still counts only beside a
+    # passing pull-request run on the head that landed, like an acceptance read from a row.
+    green = {(run["repository"], run.get("head_sha")) for run in runs.values()
+             if run.get("event") == "pull_request" and run.get("conclusion") == "success"}
+    items = set()
+    for pr in merged:
+        at_head = pr["repository"], pr.get("head_sha")
+        matches = set(accepted.get(at_head, ()))
+        if at_head in green:
+            matches |= landed.get((pr["repository"], str(pr.get("number"))), set())
+        if not matches:
+            issues["unmatched merge"] += 1
+        items.update(matches)
+
+    costs = Counter(linux=0, ledger=0, windows=0)
+    attempts, starts, failures = Counter(), Counter(), Counter()
+    queue, execution = [], []
+    started = set()
+    cost_known = window.get("complete") is True
+    jobs = timed = skipped = carried = 0
+    charged: dict = {}
+    # Oldest attempt first ("10" sorts before "2" as text): the attempt that ran a job is
+    # the one that is charged for it and that has it on its path.
+    for (repo, rid, attempt), run in sorted(runs.items(), key=lambda kv: (
+            kv[0][0], kv[0][1], int(kv[0][2]) if kv[0][2].isdigit() else math.inf, kv[0][2])):
+        created = run["created_at"]
+        if created is None:
+            cost_known = False
+            issues["missing run creation"] += 1
+            continue
+        # Actions retains the workflow creation time across retries. Count the
+        # workflow once even when an export has only the latest attempt.
+        if inside(created) and (repo, rid) not in started:
+            started.add((repo, rid))
+            starts[run["event"]] += 1
+        if created >= end or (created < start and (_epoch(run.get("updated_at")) or end) < start):
+            continue
+        measured = _measure_attempt(run, start, end, charged)
+        costs.update(measured["occupied"])
+        if (not inside(created) and not measured["errors"]
+                and not sum(measured["occupied"].values())):
+            continue
+        jobs += measured["jobs"]
+        timed += measured["timed"]
+        skipped += measured["skipped"]
+        carried += measured["carried"]
+        issues.update(measured["errors"])
+        if measured["errors"]:
+            cost_known = False
+        if not inside(created):
+            continue
+        event = run["event"]
+        attempts[event] += 1
+        if attempt != "1" and (not attempt.isdigit() or
+                               (repo, rid, str(int(attempt) - 1)) not in runs):
+            issues["missing attempt"] += 1
+            cost_known = False
+        if event == "push" and run.get("conclusion") == "failure":
+            failures[run.get("cause") or "unclassified"] += 1
+        if measured["path"] is not None:
+            q, work = measured["path"]
+            queue.append(q)
+            execution.append(work)
+
+    queue.sort()
+    minutes = {pool: cost / 60 for pool, cost in costs.items()}
+    controls = {k: window.get(k) for k in ("runner_capacity", "change_mix")}
+    controls["ready_backlog"] = statistics.median(map(len, ready.values())) if ready else None
+    per_merge = sum(minutes.values()) / len(merged) if merged and cost_known else None
+    if window.get("complete") is not True:
+        issues["partial capture"] += 1
+    if not queue:
+        issues["no measured attempts"] += 1
+    if failures["unclassified"]:
+        issues["unknown cause"] += failures["unclassified"]
+    return {
+        "start": start, "end": end, "merges": len(merged), "merges_per_hour": len(merged) / 24,
+        "opened": opened, "open_at_end": pending if window.get("complete") or pending else None,
+        "starts": dict(starts), "attempts": dict(attempts),
+        "accepted_items": len(items) if items else None,
+        "repeat_reviews": sum(len(ids) - 1 for ids in reviews.values()) if reviews else None,
+        "trunk_failures": dict(failures),
+        **{k: window.get(k) for k in ("conflict_resolutions", "reverts", "escaped_defects")},
+        "queue_seconds": {"total": sum(queue) if queue else None,
+                          "p50": statistics.median(queue) if queue else None,
+                          "p90": queue[math.ceil(len(queue) * .9) - 1] if queue else None},
+        "execution_seconds": sum(execution) if execution else None,
+        "runner_minutes": minutes if timed or any(minutes.values()) else None,
+        "runner_minutes_per_merge": per_merge,
+        "coverage": {"jobs": jobs, "timed": timed, "skipped": skipped, "carried": carried,
+                     "attempts": attempts.total(), "measured": len(queue),
+                     "ready_samples": len(ready), "incomplete": dict(issues)},
+        "controls": controls,
+    }
+
+
+def verification_report(capture: dict, events=()) -> dict:
+    """Compare project-local, half-open 24-hour windows. Offline usage::
+
+        python -m gbfleet.drain_outcome capture.json [gbfleet.log ...]
+
+    JSON capture: project_id, p143_at, windows, prs, runs and optional events.
+    Timestamps are UTC ISO strings or epoch seconds. Each window has start,
+    runner_capacity (by pool), change_mix (relative strata), conflict_resolutions,
+    reverts, escaped_defects and complete=true only for a complete export. Omit
+    unobserved controls or quality counts. Supply the same repository (owner/name)
+    on each PR (number, head_sha, created_at, merged_at, closed_at) and Actions
+    run attempt (id, run_attempt, created_at of workflow, updated_at, head_sha,
+    event, conclusion, optional trunk failure cause and terminal_job). Include
+    overlapping runs. Jobs are Actions jobs augmented with needs (job IDs, []
+    for roots) and pool (linux/ledger/windows) when labels don't identify it.
+    Use job_count for paginated results or error for unavailable/rate-limited
+    attempts. A job that "re-run failed jobs" carried into a later attempt (new
+    id and created_at, the runner, start and end of the run it already had) is
+    charged once per run and is a met prerequisite of that attempt: give it
+    name and runner_name as Actions does, and let needs name the job rows of
+    the same attempt. events are verification_cycle records from fleet logs.
+    An item is accepted when a pass read it done and independently signed off
+    on the head a passing pull-request run names, or when the drain's own
+    merger merged its PR between two passes (the event's merged map: no row is
+    read for it, so its last reviewer is not observed). Repeat
+    reviews count additional distinct reviewers observed per item and head.
+    Coverage errors mean the observed totals are partial. In particular no
+    cost per merge is inferred from a sample or an incomplete timing export.
+    """
+    project = capture["project_id"]
+    if not project:
+        raise ValueError("project_id is required")
+
+    def scoped(rows):
+        return (row for row in rows if row.get("project_id", project) == project)
+
+    prs = {(pr["repository"], pr["number"]): pr for pr in scoped(capture["prs"])}
+    runs = {}
+    for row in scoped(capture["runs"]):
+        key = (row["repository"], str(row["id"]), str(row["run_attempt"]))
+        run = {**row, "created_at": _epoch(row.get("created_at"))}
+        if key in runs:
+            prior = runs[key]
+            run["jobs"] = [*(prior.get("jobs") or []), *(run.get("jobs") or [])]
+            if prior.get("error"):
+                run["error"] = prior["error"]
+            if any(prior.get(k) != run.get(k) for k in (
+                    "head_sha", "event", "created_at", "conclusion", "terminal_job")):
+                run["error"] = "inconsistent attempt"
+        runs[key] = run
+    cycles = [e for e in [*capture.get("events", []), *events]
+              if e.get("event") == "verification_cycle" and e.get("project_id") == project]
+    windows = [_verification_window(w, prs.values(), runs, cycles) for w in capture["windows"]]
+    reasons = set()
+    rollout = _epoch(capture.get("p143_at"))
+    previous = None
+    for report in sorted(windows, key=lambda r: r["start"]):
+        if rollout is None or report["start"] < rollout:
+            reasons.add("rollout unknown or window includes pre-P143 work")
+        if previous and previous["end"] > report["start"]:
+            reasons.add("overlapping windows")
+        if report["coverage"]["incomplete"]:
+            reasons.add("incomplete observations")
+        if any(report[k] is None for k in ("conflict_resolutions", "reverts", "escaped_defects",
+                                           "accepted_items", "repeat_reviews")):
+            reasons.add("missing quality or acceptance data")
+        for key, value in report["controls"].items():
+            if not value:
+                reasons.add(f"missing or empty {key}")
+            elif previous and previous["controls"][key] != value:
+                reasons.add(f"different {key}")
+        previous = report
+    if len(windows) < 2:
+        reasons.add("need multiple windows")
+    return {"project_id": project, "windows": windows, "reasons": sorted(reasons),
+            "comparison": "inconclusive" if reasons else "comparable"}
+
+
+def _main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description=verification_report.__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("capture", type=Path)
+    parser.add_argument("logs", type=Path, nargs="*")
+    args = parser.parse_args()
+    capture = json.loads(args.capture.read_text(encoding="utf-8"))
+    events = (json.loads(line) for path in args.logs
+              for line in path.read_text(encoding="utf-8").splitlines()
+              if '"verification_cycle"' in line)
+    print(json.dumps(verification_report(capture, events), indent=2))
+
+
+if __name__ == "__main__":
+    _main()

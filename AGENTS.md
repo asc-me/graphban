@@ -15,8 +15,8 @@ Every change, regardless of task class, runs the commands below. **How much of t
 yourself follows the project's test-scope mode — the one your delegation brief states.** Follow
 that mode; do not default to the full suites:
 
-- **`agent_targeted`:** run the tests you wrote or changed, the touched module's existing tests
-  and the sabotage check, then push and hand off. The PR's CI runs the full suites and is the
+- **`agent_targeted`:** run the tests you wrote or changed, the touched module's existing tests,
+  the committed-file checks below and the sabotage check, then push and hand off. The PR's CI runs the full suites and is the
   receipt. Reviewers read CI's `suite_green` for the head, rerun the targeted tests and do their
   own sabotage, without rerunning full suites.
 - **`agent_and_pr`:** run the full suites below locally, and CI runs them again on the PR.
@@ -34,6 +34,11 @@ error, a hang, a whole job that died). If your brief states no mode, use `agent_
 # A bare `uv pip install -e ".[dev]"` floats on pyproject's ranges — measured fastapi 0.165.0
 # where the lock, CI and every deployment pin 0.139.2. See docs/development.md, GRPH-1932.)
 ./.venv/bin/python -m pytest -q          # SQLite; the full run takes 20-40 min under load. pytest is NOT on the host PATH.
+
+# Committed-file checks (from backend/; seconds). Generated files, doc coverage, recorded counts.
+# In EVERY mode, before every push: a stale one costs a whole CI run.
+./.venv/bin/python -m pytest -q -n 4 tests/test_playbooks.py tests/test_subagent_fleet.py \
+  tests/test_docs_completeness.py tests/test_docs_sync.py tests/test_tool_tiers.py tests/test_refusals.py
 
 # Backend against real Postgres+pgvector (what production runs — CI runs both):
 docker run -d --name gb-pg -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres \
@@ -95,6 +100,14 @@ kind, add it here so it is never asked twice.
   cache or `setup-*` post step, an image pull: rerun the job once and add the evidence to
   the open item for that infra fault, or file one. If the same job fails the same way
   twice, file the item and say so.
+- **A stale committed file is regenerated, not debated.** The failing test names the command
+  (`scripts/gen_playbooks.py`, `scripts/gen_subagents.py`) or the doc line that is missing. Run
+  it and commit the result with the change that caused it. A ratchet or budget count that went
+  up is different: fix what raised it, or record the new number with its reason on the item.
+- **A job stopped by its time limit while tests were still passing is a slow host.** Rerun it
+  once and record the host, duration and percent done on the open item for that host, or file
+  one. Do not raise the limit. A run whose tests stopped advancing is a hang, which is a
+  regression.
 - **Follow-ups are filed, not proposed.** An out-of-scope defect you found while working
   is a new item with what you saw, not a question to the user.
 - **A defect has three exits, and a fix needs a scope.** Fix it on the item you hold (only
@@ -117,7 +130,7 @@ needs a person's own terminal (`sudo`, an interactive login).
   functions in `backend/app/services/`. Never duplicate domain logic in a router
   or tool handler.
 - **Schema is owned by Alembic** on Postgres (`backend/alembic/versions/`,
-  currently 0001–0306). SQLite/tests use `create_all`. Never edit an applied
+  currently 0001–0314). SQLite/tests use `create_all`. Never edit an applied
   migration; add a new one.
 - **AI providers only via `backend/app/providers/`** (`Embedder`/`ChatModel`/
   `Extractor` protocols, selected by `EMBED_PROVIDER`/`CHAT_PROVIDER`). Offline

@@ -11,12 +11,16 @@ from datetime import datetime, timezone
 from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import Agent, ApiKey, Item, Project, User
+from app import tagging
+from app.models import Agent, ApiKey, Item, Line, Prd, Project, User
 from app.services import agent_calls as calls_svc
 from app.services import delegation as delegation_svc
 from app.services import fleet as fleet_svc
 from app.services import handles
+from app.services import hold_reasons as hold_svc
 from app.services import items as items_svc
+from app.services import live_stage as stage_svc
+from app.services import waits as waits_svc
 
 # D9: hard cap on agents in the payload. Census (`user_counts`) is still the
 # full set. No number in the PRD; match presence's board size, not a page.
@@ -51,6 +55,51 @@ def _holding_pr(item: Item | None) -> dict:
     if url:
         return {"state": "recorded", "url": url}
     return {"state": "unrecorded"}
+
+
+def _rendered_keys(db: Session, model, kind: str, ids: set[str], project_id: str) -> dict[str, str]:
+    """`{stored id: rendered key}` for PRDs or lines, in ONE statement whatever `ids` holds.
+
+    A key renders from its project's CURRENT tag (PRD-13), so the tag is joined in rather
+    than read per row. A stored PRD id can be shared by two projects (GRPH-2537): the row
+    in the board's own project wins, a lone row elsewhere is used, and two rows elsewhere
+    are an ambiguity left as the stored id.
+    """
+    if not ids:
+        return {}
+    found: dict[str, list[tuple[str, str]]] = {}
+    for stored, number, owner, tag in db.execute(
+            select(model.id, model.number, model.project_id, Project.tag)
+            .join(Project, Project.id == model.project_id).where(model.id.in_(ids))):
+        found.setdefault(stored, []).append((owner, tagging.render(tag, kind, number)))
+    out: dict[str, str] = {}
+    for stored, rows in found.items():
+        own = [key for owner, key in rows if owner == project_id]
+        if own:
+            out[stored] = own[0]
+        elif len(rows) == 1:
+            out[stored] = rows[0][1]
+    return out
+
+
+def _holding_order(item: Item | None, prd_keys: dict[str, str], line_keys: dict[str, str],
+                   questions: dict[str, str | None]) -> dict:
+    """Tracker order, grouping and question state for one held ticket (GRPH-2937).
+
+    Null when not stored. The keys and states are looked up in maps the board built once for
+    all its items: `Item.prd_key` / `line_key` / `question_state` each query per row, and the
+    board is read per room on every poll. A reference with no row degrades to the stored id,
+    as `_key_of` does.
+    """
+    if item is None:
+        return {"sort_order": None, "number": None, "kind": None, "prd": None, "line": None,
+                "question_state": None}
+    return {"sort_order": item.sort_order or 0, "number": item.number, "kind": item.kind or None,
+            "prd": prd_keys.get(item.prd_id, item.prd_id) if item.prd_id else None,
+            "line": line_keys.get(item.line_id, item.line_id) if item.line_id else None,
+            # `checking` | `response_needed` | None, as `waits.question_state` decides it:
+            # `blocked` alone does not say whether a person is needed.
+            "question_state": questions.get(item.id)}
 
 
 def _files_for(agent_id: str, areas: dict) -> list[dict]:
@@ -269,6 +318,16 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
     if stored_ids:
         for it in db.scalars(select(Item).where(Item.id.in_(stored_ids))).all():
             items[it.id] = it
+    # GRPH-P144: stage, bounces and escalation for every held ticket, in one batch.
+    staged = stage_svc.for_items(db, list(items.values()))
+    no_stage = {"stage": None, "blocked": False, "bounces": 0, "escalated": False}
+    # GRPH-2937: PRD keys, line keys and question states for the same set, each batched, so
+    # the read costs the same statements however many PRDs are held.
+    prd_keys = _rendered_keys(db, Prd, "prd", {i.prd_id for i in items.values() if i.prd_id},
+                              project_id)
+    line_keys = _rendered_keys(db, Line, "line", {i.line_id for i in items.values() if i.line_id},
+                               project_id)
+    questions = waits_svc.question_states(db, list(items.values()))
 
     # PRD-34 D6/D19: two statements for the whole board, never one per agent. The board
     # composes; it does not query the feed table itself (PRD-33 A12 extended, A16).
@@ -295,6 +354,10 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
             "phase": h.get("phase"),
             "phase_basis": h.get("phase_basis"),
             "pr": _holding_pr(items.get(h.get("stored_id"))),
+            **staged.get(h.get("stored_id") or "", no_stage),
+            # GRPH-2937: the room's queues sort in tracker order and group by PRD, with a
+            # maintenance line for work that has none.
+            **_holding_order(items.get(h.get("stored_id")), prd_keys, line_keys, questions),
         } for h in holdings_in]
         state = a.get("state") or "offline"
         # Quarantine is a verdict, not presence: it passes through the roster whatever the
@@ -323,6 +386,7 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
             "key": a.get("key"),
             "label": a.get("label") or "",
             "role": a.get("active_role"),
+            **stage_svc.agent_identity(row),
             "state": state,
             "quarantined": quarantined,
             "last_seen_at": a.get("last_seen_at"),
@@ -344,6 +408,11 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         })
 
     online_agents = sum(1 for a in annotated if _is_online(a["state"]))
+    # "Working at a stage now": an online agent holding a ticket at that stage. Every online
+    # agent is loaded (the scoped roster drops only offline ones), so this count is exact.
+    stages = stage_svc.stage_counts({
+        a["id"]: {h["stage"] for h in a["holdings"] if h.get("stage")}
+        for a in annotated if _is_online(a["state"])})
     by_role_all = _by_role(annotated)
 
     groups: dict = {}
@@ -464,4 +533,60 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         "retention_days": calls_svc.retention_days(),
         "users": users_out,
         "user_counts": user_counts,
+        "stages": stages,
+        # GRPH-2935. Each drain's last held set: why ready tickets were held back.
+        "held": hold_svc.for_project(db, project_id),
     }
+
+
+def linked_set(db: Session, project_id: str) -> dict[str, str]:
+    """The Live filter's "one project and linked": project id -> direction.
+
+    One project plus every project `project_links.list_touching()` returns for it, in
+    either direction (GRPH-P144 Live data read). Links of links are NOT followed: A→B and
+    B→C put B in A's set and never C — a project reached only that way has no room and no
+    placeholder. A removed link is a fact about the past, not a link, so it adds nothing.
+    `direction` is `self` for the home project, `out` when it links to the other, `in`
+    when the other links to it, `both` when each links to the other.
+    """
+    from app.services import project_links as links_svc
+
+    out: dict[str, str] = {project_id: "self"}
+    for link in links_svc.list_touching(db, project_id):
+        if link["removed_at"] is not None:
+            continue
+        other = link["to_project_id"] if link["direction"] == "out" else link["from_project_id"]
+        if other == project_id:
+            continue
+        seen = out.get(other)
+        out[other] = link["direction"] if seen in (None, link["direction"]) else "both"
+    return out
+
+
+def rooms(db: Session, project_id: str, *, readable: set[str] | frozenset[str],
+          viewer_id: str | None = None, board_fn=None) -> dict:
+    """One read for the Live rooms: the board of every project in `linked_set`.
+
+    `readable` is the caller's readable project ids; a linked project outside it is
+    dropped whole — no room, no name, no count — so the read never says a project the
+    caller cannot see exists. The home project is the router's to check. Each room
+    carries the same `board()` payload the single-project read returns, and the read
+    carries the time it was taken.
+    """
+    compose = board_fn if board_fn is not None else board
+    served_at = datetime.now(timezone.utc).isoformat()
+    members = {pid: d for pid, d in linked_set(db, project_id).items()
+               if pid == project_id or pid in readable}
+    names = dict(db.execute(
+        select(Project.id, Project.name).where(Project.id.in_(list(members)))).all())
+    order = [project_id] + sorted((p for p in members if p != project_id and p in names),
+                                  key=lambda p: ((names.get(p) or "").lower(), p))
+    out = []
+    for pid in order:
+        out.append({
+            "project_id": pid,
+            "name": names.get(pid) or pid,
+            "direction": members[pid],
+            "board": compose(db, pid, viewer_id=viewer_id),
+        })
+    return {"served_at": served_at, "project_id": project_id, "rooms": out}

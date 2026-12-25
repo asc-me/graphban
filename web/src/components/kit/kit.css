@@ -1,0 +1,40 @@
+/* Kit components (PRD-144). Only the needs-you mark of Ticket Status moves. The information
+   is in the ring, not the animation: under reduced motion the ring stays, still, at the
+   pulse's mean opacity. Every class here that animates is stopped in the media block below. */
+@keyframes kitPulse {
+  0%, 100% { opacity: 0.85; transform: scale(1); }
+  50% { opacity: 0.3; transform: scale(1.35); }
+}
+
+.kit-ring {
+  position: absolute;
+  inset: -3px;
+  border: 1.5px solid currentColor;
+  border-radius: 999px;
+  opacity: 0.575;
+  pointer-events: none;
+}
+
+.kit-pulse {
+  animation: kitPulse 2.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kit-pulse { animation: none; opacity: 0.575; transform: none; }
+}
+
+/* A bar grows once, from its start edge, over the overlay duration (PRD-144). The bar's
+   length is the information, so reduced motion draws it at full length at once. */
+@keyframes kitGrow {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+
+.kit-grow {
+  transform-origin: left center;
+  animation: kitGrow var(--duration-overlay) var(--ease-out) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kit-grow { animation: none; transform: none; }
+}

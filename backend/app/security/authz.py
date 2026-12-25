@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.errors import Refused
-from app.models import Agent, ApiKey, Item, Membership, OrgMembership, Project
+from app.models import Agent, ApiKey, Item, Membership, OrgMembership, Prd, Project
 
 
 WRITE_MEMBERSHIP_RULE = "project_links.write_membership"
@@ -147,13 +147,18 @@ def key_writable_ids(db: Session, key: ApiKey) -> list[str]:
 LINK_REACH_RULE = "project_links.reach"
 
 #: Reads a key scoped to A may make in B when a live link A→B exists. Nothing else
-#: except the edit window on an item A filed (`linked_item_write`): claim, review,
-#: sign-off, a status change and a PRD edit stay on B's own key.
+#: except filing, and the edit window on an item or a PRD A filed (`linked_item_write`,
+#: `linked_prd_write`): claim, review, sign-off, a status change, a grill, a decompose
+#: and an edit of any other PRD stay on B's own key.
 LINKED_READ_TOOLS = frozenset({
     "get_item_details", "search_items", "get_backlog", "related_work",
     "get_prd", "prd_coverage", "prd_acceptance",
     "get_document", "search_docs",
 })
+
+#: What files something on the other project. Refused with the gone sentence once the
+#: link is removed, and hinted when a link is missing.
+LINKED_FILING_TOOLS = frozenset({"create_item", "create_prd"})
 
 #: Arguments that name the call, not a change to the item.
 _LINK_CALL_ARGS = frozenset({"id", "agent_id", "idempotency_key", "project_id"})
@@ -202,13 +207,16 @@ def _link_notes_only(evidence) -> bool:
     )
 
 
-#: The hint a call back across a link carries (GRPH-2806). A link A→B lets B file a
-#: fix on A; nothing else of A's is reached from B.
+#: The hint a call back across a link carries (GRPH-2806, GRPH-2914). A link A→B lets B
+#: file a fix or a draft PRD on A; nothing else of A's is reached from B.
 REVERSE_FIX_HINT = (
-    f"{LINK_REACH_RULE}: a project link lets either side file a fix (kind=fix) on "
-    "the other. The linked side may read back and add a note to a fix it filed, and "
-    "edit or withdraw it until the linking project claims it; it does not read the linking "
-    "project's other items, PRDs or specs, and does not file a feature or a chore there"
+    f"{LINK_REACH_RULE}: a project link lets either side file a fix (kind=fix) or a "
+    "draft PRD (create_prd) on the other. The linked side may read back and add a note to "
+    "a fix it filed, and edit or withdraw it until the linking project claims it. It may "
+    "read back a PRD it filed, and edit or withdraw it until the linking project grills, "
+    "approves or decomposes it, which only that project does. It does not read the linking "
+    "project's other items, PRDs or specs, and does not file a feature or a chore there: "
+    "work bigger than a fix is a PRD"
 )
 
 
@@ -229,14 +237,16 @@ def _through_reverse(db: Session, back, home: str, target: str, tool: str,
 
     The linked side files a fix back (`file`), reads an item it filed
     (`read_filed` — `_scoped_item` checks the item), and edits, withdraws or
-    notes that item (`edit` — `linked_item_write` checks the field). A removed
+    notes that item (`edit` — `linked_item_write` checks the field). A draft PRD
+    files back the same way (GRPH-2914): `get_prd` is `read_filed` and `update_prd`
+    is `edit`, and `linked_prd_write` checks the row and the field. A removed
     link refuses a filing and a read with the gone sentence. Anything else on a
     live link is refused naming the rule.
     """
     from app.services import project_links as project_links_svc
 
     if back.removed_at is not None:
-        if tool in LINKED_READ_TOOLS or tool == "create_item":
+        if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
             raise Refused(
                 403, project_links_svc.filing_block(db, target, home) or "",
                 rule_id=LINK_REACH_RULE,
@@ -252,9 +262,11 @@ def _through_reverse(db: Session, back, home: str, target: str, tool: str,
                 hint=REVERSE_FIX_HINT,
             )
         return "file"
-    if tool == "get_item_details":
+    if tool == "create_prd":
+        return "file"
+    if tool in ("get_item_details", "get_prd"):
         return "read_filed"
-    if tool == "update_item":
+    if tool in ("update_item", "update_prd"):
         return "edit"
     raise Refused(
         403,
@@ -274,11 +286,12 @@ def through_link(db: Session, key: ApiKey, tool: str,
     link and a project the key was never aimed at stay one sentence.
 
     A removed row, for a read or a filing, raises the gone sentence (`filing_block`).
-    ``update_item`` on a live link returns ``edit``; `linked_item_write` then
-    decides the field. With no live row this way but a link target→home, the
-    reverse reach decides (`_through_reverse`, GRPH-2806): a fix (`kind`) files
-    back, and only the item home filed is read or edited. Any other tool on a live link raises naming the link and
-    the tool. Direct only: a link A→B does not reach what B links to. Membership
+    ``update_item`` and ``update_prd`` on a live link return ``edit``;
+    `linked_item_write` and `linked_prd_write` then decide the row and the field.
+    With no live row this way but a link target→home, the reverse reach decides
+    (`_through_reverse`, GRPH-2806): a fix (`kind`) or a draft PRD files back, and
+    only what home filed is read or edited. Any other tool on a live link raises
+    naming the link and the tool. Direct only: a link A→B does not reach what B links to. Membership
     of the target was checked when the link was created and is not checked again.
     """
     home = key.project_id
@@ -295,7 +308,7 @@ def through_link(db: Session, key: ApiKey, tool: str,
     if row is None:
         return None
     if row.removed_at is not None:
-        if tool in LINKED_READ_TOOLS or tool == "create_item":
+        if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
             raise Refused(
                 403, project_links_svc.filing_block(db, home, target) or "",
                 rule_id=LINK_REACH_RULE,
@@ -304,11 +317,12 @@ def through_link(db: Session, key: ApiKey, tool: str,
     if tool in LINKED_READ_TOOLS:
         refuse_if_narrowed(db, row, "read")
         return "read"
-    if tool == "create_item":
+    if tool in LINKED_FILING_TOOLS:
         refuse_if_narrowed(db, row, "file")
         return "file"
-    if tool == "update_item":
-        # The specific act (edit, withdraw, note) is checked in `linked_item_write`.
+    if tool in ("update_item", "update_prd"):
+        # The specific act (edit, withdraw, note) is checked in `linked_item_write`
+        # and `linked_prd_write`.
         # Refusing "edit" here would also refuse a note the rule still allows.
         return "edit"
     _refuse_link(
@@ -318,7 +332,9 @@ def through_link(db: Session, key: ApiKey, tool: str,
         "the linked project claims an item this project filed — editing its "
         "description, acceptance and touchpoints, withdrawing it, or adding a note. "
         "A fix can be filed in either direction: the linked project may file a "
-        "fix back on the linking project",
+        "fix back on the linking project. A draft PRD can be filed in either direction "
+        "too (create_prd): the side that filed it edits or withdraws it until the "
+        "receiving project grills, approves or decomposes it, which only that project does",
     )
 
 
@@ -329,7 +345,7 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
 
     ``None`` — today's refusal, unchanged — unless all of these hold: the key has a
     home project, the target is another project, `tool` is one a link allows (a
-    linked read, ``create_item``, or a dependency ``link_items``), no link row
+    linked read, a filing, or a dependency ``link_items``), no link row
     exists, and the key's OWNER already has write membership on the target. That
     last condition is the point: `through_link` keeps a missing link and a project
     the key was never aimed at as one sentence so a refusal does not reveal which
@@ -356,15 +372,15 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
         if back is not None and back.removed_at is None:
             return (
                 f"{LINK_REACH_RULE}: the project link from {target} to {home} lets "
-                f"{home} file a fix on {target} and read back, edit or note only the "
-                f"items {home} filed there; {tool} on any other {target} item needs a "
+                f"{home} file a fix or a draft PRD on {target} and read back or edit only "
+                f"what {home} filed there; {tool} on anything else of {target} needs a "
                 f"link from {home} to {target}, which a planner on {home} creates with "
                 f"create_project_link(to_project_id={target!r})"
             )
     if tool == "link_items":
         if (link_type or "dependency") != "dependency":
             return None
-    elif tool not in LINKED_READ_TOOLS and tool != "create_item":
+    elif tool not in LINKED_READ_TOOLS and tool not in LINKED_FILING_TOOLS:
         return None
     if target not in writable_project_ids(db, key.user_id):
         return None
@@ -468,6 +484,46 @@ def linked_item_write(db: Session, key: ApiKey, item: Item, args: dict) -> str:
     if act == "edit":
         return "text"
     return "note"
+
+
+def linked_prd_write(db: Session, key: ApiKey, prd: Prd, args: dict) -> str:
+    """What this `update_prd` may do to a PRD reached through a live link (GRPH-2914).
+
+    ``text`` — title and body, on a PRD this project filed that the receiving project has
+    not taken up (`prds.taken_up`). ``withdraw`` — taking it back in that same window.
+    Never a status: the receiving project grills, approves and decomposes it. The whole
+    call is refused, so a body sent beside a status is not applied.
+    """
+    from app.services import prds as prd_svc
+    from app.services import project_links as project_links_svc
+
+    home = key.project_id or ""
+    target = prd.project_id
+    if prd.filed_from_project_id != home:
+        _refuse_link(
+            home, target, "update_prd",
+            f"{LINK_REACH_RULE}: a link does not allow editing a PRD this project did not file",
+        )
+    sent = _link_args_sent(args) - {"prd_id", "base_hash"}
+    if sent - {"title", "body", "section", "withdraw"}:
+        _refuse_link(
+            home, target, "update_prd",
+            f"{LINK_REACH_RULE}: the filing project may edit the title and body of a PRD it "
+            "filed, or withdraw it. It never sets status: the receiving project grills, "
+            "approves and decomposes it",
+        )
+    if prd_svc.taken_up(db, prd):
+        _refuse_link(
+            home, target, "update_prd",
+            f"{LINK_REACH_RULE}: once the receiving project grills, approves or decomposes a "
+            "PRD, or it is withdrawn, the filing project can only read it. Further intent is a "
+            "new PRD",
+        )
+    act = "withdraw" if "withdraw" in sent else "edit"
+    row = project_links_svc.find(db, home, target)
+    if row is not None and row.removed_at is None:
+        refuse_if_narrowed(db, row, act)
+    return "withdraw" if act == "withdraw" else "text"
 
 
 def key_sync_ids(db: Session, key: ApiKey) -> list[str]:

@@ -260,3 +260,26 @@ class DrainCycle(Base):
     finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     drain: Mapped[Drain] = relationship(back_populates="cycles")
+
+
+class DrainHeldSet(Base):
+    """The ready tickets a drain last said it held back, and why (GRPH-2935, P144).
+
+    One row per (project, drain key): the drain's name for a multi-scope drain, else the
+    PRD id its notice names. Each drain notice replaces the row whole. `held` NULL means
+    the last notice carried no held field (an older gbfleet): "not reported", which is not
+    the same as `[]`, a drain that said it held nothing. Each entry is
+    `{item, kind, detail}`.
+    """
+
+    __tablename__ = "drain_held_sets"
+    __table_args__ = (UniqueConstraint("project_id", "drain_key", name="uq_drain_held_key"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"),
+                                            index=True)
+    drain_key: Mapped[str] = mapped_column(String)
+    prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    drain: Mapped[str] = mapped_column(String, default="")
+    held: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

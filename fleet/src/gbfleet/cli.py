@@ -29,6 +29,7 @@ from . import service as service_mod
 from . import surface as surface_mod
 from . import teardown as teardown_mod
 from .lock import RepoLocked, describe_holder
+from .outage import RestartWait
 from .seat import Seat, codes_from_text, parse_seat_line
 from dataclasses import replace
 
@@ -121,12 +122,44 @@ def _env_window() -> float | None:
         return None
     return value if value and value > 0 else None
 
+
+#: `until --max-children standing`: no total, only the guard on fruitless children (GRPH-2993).
+STANDING = "standing"
+
+
+def _max_children(raw: str) -> "int | str":
+    """`--max-children` for `until`: a number, or `standing`."""
+    if raw.strip().lower() == STANDING:
+        return STANDING
+    try:
+        return int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{raw!r} is neither a number nor `{STANDING}`") from None
+
+
+def until_limits(args) -> Limits:
+    """The `Limits` an `until` argv asks for."""
+    standing = args.max_children == STANDING
+    return Limits(
+        max_workers=args.max_workers,
+        max_children=Limits.max_children if standing else args.max_children,
+        standing=standing,
+        child_wall_clock=args.child_wall_clock,
+        quiet_after=args.quiet_after,
+        registration_window=args.registration_window,
+        subagents=args.subagents,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gbfleet",
         description=_DESCRIPTION,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    # The version alone, last on the line: an installed `gban` reads the final word as the
+    # version. The source commit is on the drain's start line and in `doctor` (GRPH-2916).
     parser.add_argument("--version", action="version", version=f"gbfleet {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
@@ -598,7 +631,14 @@ def build_parser() -> argparse.ArgumentParser:
              "at register_agent and reports spawn_start, registered, limit_hit and spawn_failed "
              "for it. Off a capacity-routing plan the wave runs as it does without the flag",
     )
-    until.add_argument("--max-children", type=int, default=8)
+    until.add_argument(
+        "--max-children", type=_max_children, default=Limits.max_children,
+        metavar="N|standing",
+        help="how many items this run may spawn children for, in total (default: 8). "
+             "`standing` sets no total: the run goes on while there is ready work and stops "
+             "spawning only after 8 exited children in a row delivered nothing, or 8 for one "
+             "item. A standing watcher (--on prd-approved) passes `standing` to the drain it "
+             "starts unless its own argv names a number")
     until.add_argument("--child-wall-clock", type=float, default=3600.0)
     until.add_argument("--registration-window", type=float, default=_env_window(),
         help="seconds a child gets to register before it is killed as never_registered (default: the adapter's own window, 240s for claude, else 90s; env GBFLEET_REGISTRATION_WINDOW)")
@@ -1273,6 +1313,13 @@ def _spend_gate(directory, gate):
     return check
 
 
+def _restart_wait(client: Graphban) -> RestartWait:
+    """A watcher's wait for a restarting server (GRPH-3024): its log is stdout. Flushed, since
+    the line has to be readable while the wait it announces is going on."""
+    return RestartWait(lambda: client.server_info(),
+                       lambda _event, detail: print(f"watcher: {detail}", flush=True))
+
+
 def _watch(args, api_key: str) -> int:
     """A standing watcher (GRPH-P115 D1): cycle until no drain it started is still running.
 
@@ -1394,7 +1441,8 @@ def _watch(args, api_key: str) -> int:
             report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
                                                            every=every),
             unopted=bool(getattr(args, "include_unopted", False)),
-            record=record if args.on == watcher_mod.PRD_APPROVED else None)
+            record=record if args.on == watcher_mod.PRD_APPROVED else None,
+            outage=_restart_wait(client))
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository,
             ObservationRefused) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
@@ -1474,7 +1522,7 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
             start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code),
-            paused=paused, announce=announce, **merge_hooks)
+            paused=paused, announce=announce, outage=_restart_wait(client), **merge_hooks)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
@@ -1889,14 +1937,7 @@ def _until(args) -> int:
             adapter=args.adapter,
             seats=pool,
             wave_name=args.wave,
-            limits=Limits(
-                max_workers=args.max_workers,
-                max_children=args.max_children,
-                child_wall_clock=args.child_wall_clock,
-                quiet_after=args.quiet_after,
-                registration_window=args.registration_window,
-                subagents=args.subagents,
-            ),
+            limits=until_limits(args),
             workspace=Path(args.workspace) if args.workspace else None,
             debug=args.debug,
             request=args.request,
@@ -2753,14 +2794,22 @@ def _check_touchpoints(args) -> int:
         if client is not None:
             client.close()
 
+    # GRPH-2958: a file declared only by `file::symbol` is judged by the symbols changed in it,
+    # as the supervisor's gate judges it. Read only when such a declaration is there.
+    symbols = (tp_mod.checkout_symbols(args.path)
+               if any("::" in d for d in args.declared or []) else None)
     missing = tp_mod.gate_missing(
         measured, args.declared, ignore=lambda path, paths=allowed: is_generated(path, paths),
+        symbols=symbols,
     )
     foreign, theirs = tp_mod.foreign_in_checkout(args.path, args.item or "")
     said = gate_report(missing, item_id=args.item, foreign=foreign, theirs=theirs)
     text = said or "touchpoint gate: every changed file is covered by a declared touchpoint"
     if why:
         text = f"{text}\n{RULE_UNREAD} ({why})"
+    # GRPH-2916. The same words a supervisor's hold uses, so the two can be compared.
+    base = tp_mod.checkout_base(args.path)
+    text += f"\nmeasured from {base[:12]}" if base else "\nmeasured from HEAD: no trunk ref"
     print(text)
     return 1 if said else 0
 

@@ -53,7 +53,8 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import CiPullNote, Item, utcnow
+from app.models import CiPullNote, Installation, InstallationGrant, Item, Project, utcnow
+from app.services import flow_ci
 from app.services import items as items_svc
 
 logger = logging.getLogger("graphban.ci_pull")
@@ -69,6 +70,16 @@ _GH_PR = re.compile(
     re.IGNORECASE,
 )
 _SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
+#: GRPH-2871. A pull request on Cursor Origin: `cursor.com/codebase/{owner}/{repo}/pull/{n}`.
+_ORIGIN_PR = re.compile(
+    r"https?://(?:www\.)?cursor\.com/(?:codebase/)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pulls?/(\d+)",
+    re.IGNORECASE,
+)
+#: The host a normalized `repo_url` names when the repository lives on Cursor Origin.
+ORIGIN_HOST = "cursor.com"
+#: Drains and this loop call Origin here for pull requests, commits and checks (GRPH-P136).
+ORIGIN_API = "https://api.cursor.com/v1/origin"
+ORIGIN_ADAPTER = "origin-checks"
 #: Conclusions that are a finished red run. `startup_failure` is GitHub's name for
 #: a job that died before it could report `failure`; leaving it out would record
 #: that job as a pass.
@@ -91,11 +102,6 @@ _UNREADABLE = "the box could not read the stored CI pull observation"
 #: `refusal_clause` reads them for an item that has no head of its own to match.
 PULL_KEY_PREFIX = "pull/"
 HEAD_NOT_FOUND = "the box could not find the pull request's head commit"
-#: GRPH-2873 (P136 Origin). An item whose repository is `cursor.com/…` named Origin as its
-#: source of truth. The box does not ask GitHub about it — not with a token, not without
-#: one — and with no Origin installation that is the stated reason, before any call.
-ORIGIN_NO_INSTALLATION = ("the box does not read GitHub checks for an Origin repository "
-                          "(cursor.com), and no Origin installation is in use")
 
 
 def last_error() -> str | None:
@@ -181,6 +187,9 @@ def _carried_pull_keys(item, evidence=None) -> set[str]:
         match = _GH_PR.search(url)
         if match:
             keys.add(_pull_key(match.group(1), match.group(2), match.group(3)))
+        match = _ORIGIN_PR.search(url)
+        if match:
+            keys.add(_origin_pull_key(match.group(1), match.group(2), match.group(3)))
     return keys
 
 
@@ -190,6 +199,8 @@ def reset_state() -> None:
     with _lock:
         _backoff_until = 0.0
         _next_poll.clear()
+        _origin_backoff.clear()
+        _app_tokens.clear()
     from app.db import SessionLocal
 
     db = SessionLocal()
@@ -216,6 +227,17 @@ def run_once(db: Session, *, now: float | None = None) -> None:
                             recover=True)
         except Exception:  # noqa: BLE001 — the pass already failed; storing it must not raise
             logger.warning("ci pull could not store the error", exc_info=True)
+    # GRPH-2871. Origin heads are their own pass: no GitHub token, backoff or fault
+    # holds them, and nothing in it asks GitHub.
+    try:
+        _poll_origin(db, clock)
+    except Exception as exc:  # noqa: BLE001 — silence here is the failure
+        logger.warning("origin ci pull pass failed", exc_info=True)
+        try:
+            _set_last_error(db, f"the box could not read Origin checks: {type(exc).__name__}",
+                            recover=True)
+        except Exception:  # noqa: BLE001 — the pass already failed; storing it must not raise
+            logger.warning("ci pull could not store the error", exc_info=True)
 
 
 def _poll_gap() -> float:
@@ -231,28 +253,21 @@ def _poll_gap() -> float:
 def _poll(db: Session, clock: float) -> None:
     if clock < _read_backoff():
         return
-    candidates, headless, origin = _candidates(db)
-    if origin:
-        # Named before the token is even read: an Origin item never reaches GitHub, so
-        # whether a token is set says nothing about it.
-        _blame_all(db, [row for row in origin if len(row) == 4], ORIGIN_NO_INSTALLATION)
-        _blame_pulls(db, [row for row in origin if len(row) == 5], ORIGIN_NO_INSTALLATION)
-    token = (settings.github_token or "").strip()
-    if not token:
-        # Unauthenticated REST is 60 calls/hour shared with the update check.
-        # Falling through to it would spend that budget and, on a private repo,
-        # look the same as a green silence. No token is a stated reason.
-        if candidates or headless:
-            sentence = "the box could not read GitHub checks: no token is set"
-            _blame_all(db, candidates, sentence)
-            _blame_pulls(db, headless, sentence)
-            _set_last_error(db, sentence)
-        else:
-            _set_last_error(db, "")
-        return
+    candidates, headless = _candidates(db)
     if not candidates and not headless:
         _set_last_error(db, "")
         return
+    # GRPH-2857. One token per repository, from whoever holds the GitHub key: this box's App
+    # mints, an org-held installation is pulled. Resolved at most once per pass per repository.
+    holders: dict[tuple[str, str, str], _Holder] = {}
+
+    def holder_for(item, owner: str, repo: str) -> _Holder:
+        k = (str(item.project_id or ""), owner.lower(), repo.lower())
+        if k not in holders:
+            holders[k] = _github_token(db, k[0], owner, repo)
+            if holders[k].backoff:
+                _set_backoff(clock + holders[k].backoff)
+        return holders[k]
 
     problems: list[str] = []
     looked = False
@@ -276,8 +291,19 @@ def _poll(db: Session, clock: float) -> None:
             continue
         looked = True
         _mark_polled(key, clock)
+        holder = holder_for(item, owner, repo)
+        if holder.problem:
+            # No token, no call: the unauthenticated budget is never the fallback.
+            _blame_pulls(db, rows, holder.problem)
+            problems.append(holder.problem)
+            if holder.backoff:
+                waiting = [row for later in pull_order[index + 1:] for row in by_pull[later]]
+                _blame_pulls(db, waiting, holder.problem)
+                _set_last_error(db, problems[0])
+                return
+            continue
         sha, fault = _lookup_head(owner, repo, number, (item.branch or "").strip(), url,
-                                  token)
+                                  holder.token)
         if sha:
             # The reason it once had is stale, and a head already answered stays
             # answered whatever it took to find it.
@@ -287,13 +313,16 @@ def _poll(db: Session, clock: float) -> None:
                     found.append((row[0], sha, owner, repo))
             continue
         problem = fault.problem
+        if fault.status == 401:
+            _forget_holder_token(db, holder)
         if fault.backoff:
             _set_backoff(clock + fault.backoff)
         _blame_pulls(db, rows, problem)
         problems.append(problem)
-        if fault.stop or fault.backoff:
-            # A rejected token or a spent budget answers the same for every PR
-            # still waiting: they get the sentence, and none of them the call.
+        if fault.backoff or (fault.stop and holder.key == _LEGACY):
+            # A spent budget, or the one box-wide token rejected, answers the same for every
+            # PR still waiting: they get the sentence, and none of them the call. A holder's
+            # 401 is that repository's token, so other repositories are still asked.
             waiting = [row for later in pull_order[index + 1:] for row in by_pull[later]]
             _blame_pulls(db, waiting, problem)
             _set_last_error(db, problems[0])
@@ -311,43 +340,272 @@ def _poll(db: Session, clock: float) -> None:
             repos[key] = (owner, repo, exact.lower())
         groups[key].append((item, exact))
 
+    stopped: set[str] = set()
     for key in order:
         if not _due(key, clock):
             continue
         looked = True
         owner, repo, sha = repos[key]
-        fetched = _fetch(owner, repo, sha, token)
+        holder = holder_for(groups[key][0][0], owner, repo)
+        if holder.key in stopped:
+            continue
+        if holder.problem:
+            _mark_polled(key, clock)
+            _blame_groups(db, {key: groups[key]}, holder.problem)
+            problems.append(holder.problem)
+            if holder.backoff:
+                break
+            continue
+        fetched = _fetch(owner, repo, sha, holder.token)
         _mark_polled(key, clock)
         if fetched.backoff:
             _set_backoff(clock + fetched.backoff)
         if fetched.problem:
-            # A 401 is the token, so every head still waiting gets the same
-            # sentence. Heads already attested in this pass are left alone.
+            # A 401 is the token, so every head still waiting on that token gets the
+            # same sentence. Heads already attested in this pass are left alone.
             if fetched.stop:
+                _forget_holder_token(db, holder)
+                stopped.add(holder.key)
                 seen = False
                 targets = {}
                 for later in order:
                     if later == key:
                         seen = True
-                    if seen:
+                    if seen and holder_for(groups[later][0][0], *repos[later][:2]).key \
+                            == holder.key:
                         targets[later] = groups[later]
             else:
                 targets = {key: groups[key]}
             _blame_groups(db, targets, fetched.problem)
             problems.append(fetched.problem)
-            if fetched.stop or fetched.backoff:
+            if fetched.backoff:
                 break
             continue
         verdict = judge(fetched.runs or [], noun=fetched.noun, one=fetched.one,
                         run_ref=fetched.run_ref)
         if verdict.kind in ("pass", "fail"):
             for item, exact in groups[key]:
+                _store_timings(db, item, exact, fetched.runs)
                 _write(db, item, exact, verdict)
             _clear_observation(db, key)
         else:
             _blame_groups(db, {key: groups[key]}, verdict.sentence)
     if looked:
         _set_last_error(db, problems[0] if problems else "")
+
+
+# ---- the GitHub holder (GRPH-2857, GRPH-P136 "GitHub") -------------------------------------
+#
+# The box mints, or pulls, a repository-scoped token valid at most one hour, and every GitHub
+# call this loop makes for that repository carries it — check-runs, the Actions fallback on a
+# non-rate-limit 403, and the head lookup. Who holds the key decides where the token comes from:
+#
+# - a `github` installation granted on the project's repository and held by this box, or this
+#   box's connected App when no installation names another holder: this box mints;
+# - a granted installation held by the org (or another box): the token is pulled from the
+#   console (`installation_sync.forge_token`, cached until `expires_at`);
+# - a box with no GitHub holder at all keeps the box-wide `GITHUB_TOKEN` it ran on before.
+#
+# Once any GitHub holder exists, a missing or refused token is a stated reason and no call is
+# made: neither `GITHUB_TOKEN` nor the unauthenticated budget is a fallback.
+
+PREFIX = "the box could not read GitHub checks"
+NO_TOKEN = f"{PREFIX}: no token is set and no GitHub holder is installed"
+GITHUB_HOST = "github.com"
+_LEGACY = "legacy"
+#: GitHub's ceiling for an installation token. The box keeps none longer, whatever it is told.
+_APP_TOKEN_TTL = 3600.0
+#: A token this close to its expiry is not handed to a call that may outlive it.
+_APP_TOKEN_MARGIN = 60.0
+#: Read is all this loop does: checks, the Actions fallback, and the pull for a head.
+_TOKEN_PERMISSIONS = {"checks": "read", "actions": "read", "pull_requests": "read",
+                      "metadata": "read"}
+#: Box-minted tokens by `owner/repo`: `(token, wall-clock expiry)`. This process only.
+_app_tokens: dict[str, tuple[str, float]] = {}
+
+
+class _Holder:
+    """Where one repository's token came from, or why there is none."""
+
+    def __init__(self, *, token: str = "", problem: str = "", key: str = "",
+                 backoff: float = 0.0, installation_id: str = "", repo_url: str = "",
+                 app_cache: str = ""):
+        self.token = token
+        self.problem = problem
+        #: Heads sharing a key share a token, so a 401 on one is the answer for all of them.
+        self.key = key
+        self.backoff = backoff
+        self.installation_id = installation_id
+        self.repo_url = repo_url
+        self.app_cache = app_cache
+
+    def __repr__(self) -> str:  # the token is never in a repr or a log line
+        return f"_Holder(key={self.key!r}, problem={self.problem!r})"
+
+
+def _github_token(db: Session, project_id: str, owner: str, repo: str) -> _Holder:
+    """The token for `owner/repo` on this project, or the sentence naming why there is none."""
+    from app.services import github_app
+
+    repo_url = f"{GITHUB_HOST}/{owner}/{repo}".lower()
+    granted = _github_grants(db, project_id, repo_url)
+    row = github_app.get_row(db)
+    here = github_app.connected(row)
+    seat = None
+    if granted:
+        from app.services.registration import deployment_id
+        me = deployment_id(db)
+        seat = next((i for i in granted
+                     if i.holder == "box" and i.holder_deployment_id == me), None)
+    others = [i for i in granted if i is not seat]
+    if seat is not None or (here and not others):
+        if not here:
+            return _Holder(problem=(f"{PREFIX}: the holder for {owner}/{repo} is this box, "
+                                    f"and it holds no GitHub App key"))
+        return _mint_here(row, owner, repo)
+    if others:
+        return _pull_from_holder(db, others[0], owner, repo, repo_url)
+    if db.scalar(select(Installation.id).where(Installation.connector == "github").limit(1)):
+        return _Holder(problem=(f"{PREFIX}: no GitHub installation is granted on {owner}/{repo} "
+                                f"for this project, so there is no holder to ask for a token"))
+    token = (settings.github_token or "").strip()
+    if not token:
+        # Unauthenticated REST is 60 calls/hour shared with the update check.
+        # Falling through to it would spend that budget and, on a private repo,
+        # look the same as a green silence. No token is a stated reason.
+        return _Holder(problem=NO_TOKEN)
+    return _Holder(token=token, key=_LEGACY)
+
+
+def _github_grants(db: Session, project_id: str, repo_url: str) -> list:
+    """The `github` installations granted on this project's `repo_url`, oldest first."""
+    rows = db.execute(
+        select(Installation, InstallationGrant)
+        .join(InstallationGrant, InstallationGrant.installation_id == Installation.id)
+        .where(Installation.connector == "github", InstallationGrant.project_id == project_id)
+        .order_by(Installation.created_at, Installation.id)).all()
+    out = []
+    for inst, grant in rows:
+        if (grant.repo_url or "").strip().lower() == repo_url and inst not in out:
+            out.append(inst)
+    return out
+
+
+def _holder_name(inst: Installation) -> str:
+    if inst.holder == "org":
+        return "the org"
+    return f"deployment {inst.holder_deployment_id or 'unnamed'}"
+
+
+def _pull_from_holder(db: Session, inst: Installation, owner: str, repo: str,
+                      repo_url: str) -> _Holder:
+    from app.services import installation_sync
+
+    minted = installation_sync.forge_token(db, installation_id=inst.id, repo=repo_url)
+    if minted.status == "ok" and minted.token:
+        return _Holder(token=minted.token, key=f"ins:{inst.id}:{repo_url}",
+                       installation_id=inst.id, repo_url=repo_url)
+    why = minted.reason or minted.status
+    if minted.detail:
+        why = f"{why}: {minted.detail}"
+    problem = (f"{PREFIX}: no token from the holder ({_holder_name(inst)}) for "
+               f"{owner}/{repo} ({why})")
+    if minted.reason == "rate_limited":
+        # The holder is inside a forge backoff: no GitHub call for this identity before it.
+        return _Holder(problem=problem, backoff=60.0)
+    return _Holder(problem=problem)
+
+
+def _mint_here(row, owner: str, repo: str) -> _Holder:
+    """This box holds the App's key: one repository-scoped installation token, at most an hour."""
+    from app.services import github_app
+
+    cache = f"{owner}/{repo}".lower()
+    key = f"app:{cache}"
+    wall = time.time()
+    with _lock:
+        held = _app_tokens.get(cache)
+    if held is not None and held[1] - _APP_TOKEN_MARGIN > wall:
+        return _Holder(token=held[0], key=key, app_cache=cache)
+    who = "the holder (this box's GitHub App)"
+    try:
+        jwt_token = github_app.app_jwt(row)
+    except github_app.GitHubAppError as exc:
+        return _Holder(problem=f"{PREFIX}: {who} cannot sign for {owner}/{repo}: {exc}")
+    answer = github_app.ask_installation(jwt_token, owner, repo)
+    if answer["state"] == "not_installed":
+        return _Holder(problem=f"{PREFIX}: {who} is not installed on {owner}/{repo}")
+    if answer["state"] != "reachable":
+        detail = str(answer.get("detail") or "")
+        return _Holder(problem=(f"{PREFIX}: could not ask GitHub whether {who} reaches "
+                                f"{owner}/{repo}: {detail}"),
+                       backoff=60.0 if "rate limited" in detail else 0.0)
+    url = f"{github_app.API}/app/installations/{answer['installation_id']}/access_tokens"
+    try:
+        resp = httpx.post(url, headers={"Authorization": f"Bearer {jwt_token}",
+                                        "Accept": "application/vnd.github+json",
+                                        "User-Agent": "graphban-api"},
+                          json={"repositories": [repo], "permissions": dict(_TOKEN_PERMISSIONS)},
+                          timeout=_FETCH_TIMEOUT)
+    except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
+        return _Holder(problem=f"{PREFIX}: {who} could not mint a token: {type(exc).__name__}")
+    status = int(getattr(resp, "status_code", 0) or 0)
+    headers = _header_map(resp)
+    if _rate_limited(status, headers, resp):
+        return _Holder(problem=f"{PREFIX}: {who} could not mint a token: rate limited",
+                       backoff=_backoff_seconds(headers) or 60.0)
+    if status not in (200, 201):
+        return _Holder(problem=f"{PREFIX}: GitHub refused {who}'s token mint ({status})")
+    try:
+        body = resp.json()
+    except (ValueError, TypeError):
+        body = None
+    token = str(body.get("token") or "") if isinstance(body, dict) else ""
+    if not token:
+        return _Holder(problem=f"{PREFIX}: GitHub's token mint for {who} carried no token")
+    expires = wall + _APP_TOKEN_TTL
+    raw = str(body.get("expires_at") or "")
+    if raw:
+        try:
+            from datetime import datetime, timezone
+            stated = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if stated.tzinfo is None:
+                stated = stated.replace(tzinfo=timezone.utc)
+            expires = min(expires, stated.timestamp())
+        except ValueError:
+            pass
+    with _lock:
+        _app_tokens[cache] = (token, expires)
+    return _Holder(token=token, key=key, app_cache=cache)
+
+
+def _forget_holder_token(db: Session, holder: _Holder) -> None:
+    """GitHub answered 401 to a token the cache still calls live: the next pass mints."""
+    if holder.app_cache:
+        with _lock:
+            _app_tokens.pop(holder.app_cache, None)
+    elif holder.installation_id:
+        from app.services import installation_sync
+        installation_sync.forget_token(db, installation_id=holder.installation_id,
+                                       repo=holder.repo_url)
+
+
+def _rate_limited(status: int, headers: dict, resp=None) -> bool:
+    """A 429, or a 403 that is GitHub's rate limit — primary (a spent `X-RateLimit-Remaining`,
+    whatever its reset says), secondary (`Retry-After`), or a body that says so. Such a 403
+    is a budget, not a route this token cannot read, so it never falls through to Actions."""
+    if status == 429:
+        return True
+    if status != 403:
+        return False
+    if _backoff_seconds(headers) or str(headers.get("x-ratelimit-remaining") or "") == "0":
+        return True
+    try:
+        body = resp.json() if resp is not None else None
+    except (ValueError, TypeError):
+        body = None
+    message = str(body.get("message") or "") if isinstance(body, dict) else ""
+    return "rate limit" in message.lower()
 
 
 class _Fetched:
@@ -430,11 +688,10 @@ def _fetch_check_runs(owner: str, repo: str, sha: str, token: str) -> _Fetched:
         if status == 404:
             return _Fetched(problem="the box could not read GitHub checks: GitHub answered 404")
         if status in (403, 429):
-            wait = _backoff_seconds(headers)
-            if status == 429 or wait:
+            if _rate_limited(status, headers, resp):
                 return _Fetched(
                     problem="the box could not read GitHub checks: rate limited",
-                    backoff=wait or 60.0)
+                    backoff=_backoff_seconds(headers) or 60.0)
             return _Fetched(
                 problem=f"the box could not read GitHub checks: GitHub answered {status}",
                 forbidden=status == 403)
@@ -498,11 +755,10 @@ def _send(url: str, token: str):
         return None, _Fetched(problem="the box could not read GitHub checks: GitHub answered 404",
                               status=404)
     if status in (403, 429):
-        wait = _backoff_seconds(headers)
-        if status == 429 or wait:
+        if _rate_limited(status, headers, resp):
             return None, _Fetched(
                 problem="the box could not read GitHub checks: rate limited",
-                backoff=wait or 60.0, status=status)
+                backoff=_backoff_seconds(headers) or 60.0, status=status)
     return None, _Fetched(
         problem=f"the box could not read GitHub checks: GitHub answered {status}",
         forbidden=status == 403, status=status)
@@ -738,8 +994,7 @@ def _name(run, default: str = "check") -> str:
     return str(run.get("name") or default)
 
 
-def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tuple],
-                                      list[tuple]]:
+def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tuple]]:
     """Review items with a linked GitHub PR and no passing `suite_green` yet,
     split by whether the server knows the head.
 
@@ -751,32 +1006,43 @@ def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tup
     which `_lookup_head` asks GitHub about first (GRPH-1925). Dropping those was
     the defect: a PR that would never be polled looked exactly like one waiting
     for CI.
-
-    The third list holds the rows, in either shape, of items whose repository is
-    Origin (`cursor.com/…`, GRPH-2873): none of them is asked about on GitHub.
     """
-    from app.services import projects as projects_svc
-
     rows = db.scalars(select(Item).where(Item.status == "review")).all()
     known: list[tuple[Item, str, str, str]] = []
     unknown: list[tuple] = []
-    origin: list[tuple] = []
+    origin = _origin_projects(db, {item.project_id for item in rows})
+    projects: dict[str, str] = {}
     for item in rows:
+        if item.project_id in origin:
+            # GRPH-2872. A project whose repo_url is on Origin named Origin as the source
+            # of truth. GitHub is not asked about it, even when a mirror's PR link is on
+            # the item: that link is not the repository the person chose.
+            continue
         url = _pull_url(item)
         match = _GH_PR.search(url or "")
         if match is None:
             continue
-        on_origin = projects_svc.is_origin_repo(items_svc.item_repo(db, item))
+        if origin_repo(db, item, projects):
+            # GRPH-2871. The repository is on Cursor Origin: a green GitHub
+            # Actions conclusion does not attest its head, so GitHub is not asked.
+            continue
         sha = _head(item)
         if not sha:
-            row = (item, match.group(1), match.group(2), match.group(3), url)
-            (origin if on_origin else unknown).append(row)
+            unknown.append((item, match.group(1), match.group(2), match.group(3), url))
             continue
         if _answered(item, sha):
             continue
-        row = (item, sha, match.group(1), match.group(2))
-        (origin if on_origin else known).append(row)
-    return known, unknown, origin
+        known.append((item, sha, match.group(1), match.group(2)))
+    return known, unknown
+
+
+def _origin_projects(db: Session, ids: set) -> set:
+    """The ids among `ids` whose project's `repo_url` is on Origin (GRPH-2872)."""
+    from app.services import projects as projects_svc
+    if not ids:
+        return set()
+    rows = db.execute(select(Project.id, Project.repo_url).where(Project.id.in_(ids))).all()
+    return {pid for pid, url in rows if projects_svc.is_origin_repo(url)}
 
 
 def _pull_key(owner: str, repo: str, number: str) -> str:
@@ -840,7 +1106,8 @@ def _answered(item, sha: str) -> bool:
     return _suite_flag(item, sha) is True
 
 
-def _write(db: Session, item: Item, sha: str, verdict: _Verdict) -> None:
+def _write(db: Session, item: Item, sha: str, verdict: _Verdict, *,
+           adapter: str = ADAPTER) -> None:
     passed = verdict.kind == "pass"
     newest = _suite_flag(item, sha)
     # A pass is final. The same verdict again — a head that is still red — is
@@ -852,7 +1119,7 @@ def _write(db: Session, item: Item, sha: str, verdict: _Verdict) -> None:
     # the process that enforces the gate is allowed to record what it read.
     items_svc.update_item(db, item.id, evidence=[{
         "kind": "attestation",
-        "adapter": ADAPTER,
+        "adapter": adapter,
         "commit": sha,
         "run_ref": verdict.run_ref,
         "predicates": [{
@@ -861,6 +1128,19 @@ def _write(db: Session, item: Item, sha: str, verdict: _Verdict) -> None:
             "detail": verdict.detail,
         }],
     }])
+
+
+def _store_timings(db: Session, item: Item, sha: str, runs) -> None:
+    """Keep the finished run's job times (GRPH-2979) from the read this loop already made.
+
+    Never in the way of the gate: a timing that cannot be stored is dropped, and the
+    `suite_green` write that follows still happens.
+    """
+    try:
+        flow_ci.store(db, item, sha, runs or [])
+    except Exception:  # noqa: BLE001 - a timing must never cost a verdict
+        db.rollback()
+        logger.warning("ci_pull: could not store CI timings for %s", item.id, exc_info=True)
 
 
 def _headers(token: str) -> dict:
@@ -967,3 +1247,222 @@ def _due(key: str, clock: float) -> bool:
 def _mark_polled(key: str, clock: float) -> None:
     with _lock:
         _next_poll[key] = clock + _poll_gap()
+
+
+# ---- Cursor Origin (GRPH-2871, GRPH-P136 "Origin") -------------------------------------------
+#
+# A repository whose `repo_url` is `cursor.com/…` is hosted on Cursor Origin. Its checks are
+# read from Origin's API with a token the installation holder mints; GitHub is never asked,
+# so a green GitHub Actions run cannot attest such a head. With no Origin installation
+# granted on the repository the pass says so and makes no call at all.
+
+#: Per-installation Origin backoff, on the same monotonic clock as the poll floor. While an
+#: installation is inside it no Origin call is made for it (GRPH-P136: `origin_rate_limited`).
+_origin_backoff: dict[str, float] = {}
+ORIGIN_NOT_INSTALLED = (
+    "the box could not read checks: {repo} is hosted on Cursor Origin and no Origin "
+    "installation is granted on it, so GitHub is not asked and nothing attests its head")
+
+
+def _origin_pull_key(owner: str, repo: str, number: str) -> str:
+    return f"{PULL_KEY_PREFIX}{ORIGIN_HOST}/{owner.lower()}/{repo.lower()}#{number}"
+
+
+def _is_origin(repo: str | None) -> bool:
+    return (repo or "").lower().startswith(f"{ORIGIN_HOST}/")
+
+
+def origin_repo(db: Session, item, projects: dict[str, str] | None = None) -> str:
+    """`cursor.com/…` when `item`'s repository is hosted on Cursor Origin, else "".
+
+    The pull request URL decides first (an Origin PR is Origin). Otherwise the item's own
+    `repo`, or — when it names none — the project's `repo_url`: a person who set that to
+    `cursor.com/…` named Origin as the source of truth, whatever host the PR link names.
+    """
+    match = _ORIGIN_PR.search(_any_pull_url(item))
+    if match:
+        return f"{ORIGIN_HOST}/codebase/{match.group(1)}/{match.group(2)}".lower()
+    own = (getattr(item, "repo", None) or "").strip().lower()
+    if own:
+        return own if _is_origin(own) else ""
+    cache = projects if projects is not None else {}
+    pid = item.project_id
+    if pid not in cache:
+        project = db.get(Project, pid)
+        cache[pid] = ((project.repo_url if project is not None else "") or "").strip().lower()
+    return cache[pid] if _is_origin(cache[pid]) else ""
+
+
+def _any_pull_url(item) -> str:
+    recorded = items_svc.recorded_pr_url(item)
+    if recorded:
+        return recorded
+    for entry in item.evidence or []:
+        if isinstance(entry, dict) and items_svc.is_pr_url(str(entry.get("url") or "")):
+            return str(entry.get("url") or "")
+    return ""
+
+
+def _origin_owner_name(repo: str) -> tuple[str, str]:
+    parts = [p for p in repo.split("/") if p]
+    return (parts[-2], parts[-1]) if len(parts) >= 3 else ("", "")
+
+
+def _origin_candidates(db: Session):
+    """Review items on an Origin repository with a linked pull request and no passing
+    `suite_green` at their head: `(item, head, repo)`, and `(item, repo, pull_key)` for
+    the ones whose head was never recorded."""
+    rows = db.scalars(select(Item).where(Item.status == "review")).all()
+    known, headless = [], []
+    projects: dict[str, str] = {}
+    for item in rows:
+        url = _any_pull_url(item)
+        if not url:
+            continue
+        repo = origin_repo(db, item, projects)
+        if not repo:
+            continue
+        sha = _head(item)
+        if not sha:
+            match = _ORIGIN_PR.search(url) or _GH_PR.search(url)
+            if match:
+                key = (_origin_pull_key if _ORIGIN_PR.search(url) else _pull_key)(
+                    match.group(1), match.group(2), match.group(3))
+                headless.append((item, repo, key))
+            continue
+        if _answered(item, sha):
+            continue
+        known.append((item, sha, repo))
+    return known, headless
+
+
+def _origin_installation(db: Session, project_id: str, repo: str):
+    """The Origin installation granted on this project's `repo`, or None."""
+    rows = db.execute(
+        select(Installation, InstallationGrant)
+        .join(InstallationGrant, InstallationGrant.installation_id == Installation.id)
+        .where(Installation.connector == "origin",
+               InstallationGrant.project_id == project_id)
+        .order_by(Installation.id)).all()
+    for inst, grant in rows:
+        if (grant.repo_url or "").strip().lower() == repo:
+            return inst
+    return None
+
+
+def _poll_origin(db: Session, clock: float) -> None:
+    known, headless = _origin_candidates(db)
+    if not known and not headless:
+        return
+    problems: list[str] = []
+    for item, repo, key in headless:
+        sentence = (f"the box could not read Origin checks: no head commit is recorded for "
+                    f"the pull request on {repo}")
+        _upsert(db, key, sentence)
+        problems.append(sentence)
+    db.commit()
+
+    groups: dict[str, list[tuple[Item, str]]] = {}
+    meta: dict[str, tuple[str, str, str]] = {}
+    for item, exact, repo in known:
+        key = f"{repo}@{exact.lower()}"
+        if key not in groups:
+            groups[key] = []
+            meta[key] = (repo, exact.lower(), item.project_id)
+        groups[key].append((item, exact))
+
+    for key, members in groups.items():
+        if not _due(key, clock):
+            continue
+        repo, sha, project_id = meta[key]
+        inst = _origin_installation(db, project_id, repo)
+        if inst is None:
+            # Not marked polled: an installation granted a minute from now is read at once.
+            sentence = ORIGIN_NOT_INSTALLED.format(repo=repo)
+            _blame_groups(db, {key: members}, sentence)
+            problems.append(sentence)
+            continue
+        with _lock:
+            until = _origin_backoff.get(inst.id, 0.0)
+        if clock < until:
+            continue
+        _mark_polled(key, clock)
+        from app.services import installation_sync
+        # On demand (GRPH-2870): the cached token while it is live, a mint once it is missing
+        # or past `expires_at`. A poll that outlives one 15-minute token mints on its next call.
+        minted = installation_sync.forge_token(db, installation_id=inst.id, repo=repo)
+        if minted.reason == "rate_limited":
+            # The holder is inside a forge backoff: no Origin call for this identity before it.
+            with _lock:
+                _origin_backoff[inst.id] = max(_origin_backoff.get(inst.id, 0.0), clock + 60.0)
+            sentence = (f"the box could not read Origin checks: origin_rate_limited until "
+                        f"{minted.reset_at or 'an unstated reset'}")
+            _blame_groups(db, {key: members}, sentence)
+            problems.append(sentence)
+            continue
+        if minted.status != "ok" or not minted.token:
+            why = minted.reason or minted.status
+            if minted.detail:
+                why = f"{why}: {minted.detail}"
+            sentence = f"the box could not read Origin checks: no token for {repo} ({why})"
+            _blame_groups(db, {key: members}, sentence)
+            problems.append(sentence)
+            continue
+        owner, name = _origin_owner_name(repo)
+        fetched = _fetch_origin(owner, name, sha, minted.token)
+        if fetched.status == 401:
+            # Origin no longer takes this token though the cache calls it live: the next
+            # poll mints instead of handing the dead one out until it expires.
+            installation_sync.forget_token(db, installation_id=inst.id, repo=repo)
+        if fetched.backoff:
+            with _lock:
+                _origin_backoff[inst.id] = max(_origin_backoff.get(inst.id, 0.0),
+                                               clock + fetched.backoff)
+        if fetched.problem:
+            _blame_groups(db, {key: members}, fetched.problem)
+            problems.append(fetched.problem)
+            continue
+        verdict = judge(fetched.runs or [], noun="Origin check-runs", one="check")
+        if verdict.kind in ("pass", "fail"):
+            for item, exact in members:
+                _store_timings(db, item, exact, fetched.runs)
+                _write(db, item, exact, verdict, adapter=ORIGIN_ADAPTER)
+            _clear_observation(db, key)
+        else:
+            sentence = verdict.sentence.replace("GitHub checks", "Origin checks")
+            _blame_groups(db, {key: members}, sentence)
+    if problems:
+        row = db.get(CiPullNote, LAST_ERROR_KEY)
+        if row is None or not row.body:
+            _set_last_error(db, problems[0])
+
+
+def _fetch_origin(owner: str, name: str, sha: str, token: str) -> _Fetched:
+    """One head's check runs from Origin. Never GitHub, whatever the token."""
+    url = (f"{ORIGIN_API}/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+           f"/commits/{sha}/check-runs")
+    try:
+        resp = httpx.get(url, headers={"Accept": "application/json",
+                                       "User-Agent": "graphban-api",
+                                       "Authorization": f"Bearer {token}"},
+                         timeout=_FETCH_TIMEOUT)
+    except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
+        return _Fetched(problem=f"the box could not read Origin checks: {type(exc).__name__}")
+    headers = _header_map(resp)
+    status = int(getattr(resp, "status_code", 0) or 0)
+    if status == 429 or (status == 403 and _backoff_seconds(headers)):
+        wait = _backoff_seconds(headers) or 60.0
+        reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + wait))
+        return _Fetched(problem=f"the box could not read Origin checks: origin_rate_limited "
+                                f"until {reset}", backoff=wait)
+    if status != 200:
+        return _Fetched(problem=f"the box could not read Origin checks: Origin answered {status}",
+                        status=status)
+    try:
+        body = resp.json()
+    except (ValueError, TypeError):
+        return _Fetched(problem="the box could not read Origin checks: bad response")
+    runs = body.get("check_runs") if isinstance(body, dict) else body
+    if not isinstance(runs, list):
+        return _Fetched(problem="the box could not read Origin checks: bad response")
+    return _Fetched(runs=runs, noun="Origin check-runs")

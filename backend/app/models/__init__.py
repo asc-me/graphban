@@ -1063,6 +1063,16 @@ class Item(Base):
     project: Mapped[Project] = relationship()
 
     @property
+    def holder(self) -> dict | None:
+        """`{agent, vendor, model}` for whoever holds this item, or None (GRPH-2942).
+        `items.holder_identity` decides; a detached item looks nothing up."""
+        if not self.claimed_by:
+            return None
+        from app.services import items
+
+        return items.holder_identity(object_session(self), self)
+
+    @property
     def question_state(self) -> str | None:
         """`checking` | `response_needed` | None (GRPH-P75 D1); `waits.question_state` decides.
         None when detached: serialization must not raise over a field absent on most rows."""
@@ -1130,6 +1140,74 @@ def _stamp_done_at(item: Item, value, oldvalue, _initiator) -> None:
             item.done_at = utcnow()
     else:
         item.done_at = None
+
+
+class FlowStage(Base):
+    """One stage an item passed through, from entering it to leaving it (GRPH-2976, P146).
+
+    Written by ONE recorder (`services/flow_stages.record`), reached from a session flush hook
+    so every service that changes an item's status or claim lands here without a call of its
+    own. An item has at most one open row (`ended_at` NULL) at a time, so its stage times add
+    up to its total. `derived` rows were rebuilt from the event log by the backfill, not
+    observed live.
+    """
+
+    __tablename__ = "flow_stages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # CASCADE: a stage row is a fact about its item and nothing else. Items and projects are
+    # deleted by raw statements in several places (request-triage undo, decoy teardown,
+    # project delete), and a row left behind would refuse every one of them.
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"),
+                                            index=True)
+    item_id: Mapped[str] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"),
+                                         index=True)
+    #: Values: `services/flow_stages.py:STAGES`.
+    stage: Mapped[str] = mapped_column(String)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    derived: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # Never read. Declared so the unit of work inserts the project and the item before a row
+    # the flush hook adds in the SAME flush (an item created and recorded at once): a bare
+    # foreign key does not order inserts, and the row would land first and fail its key.
+    _item: Mapped[Item] = relationship(Item)
+    _project: Mapped[Project] = relationship(Project)
+
+
+class FlowCiJob(Base):
+    """One finished CI job on an item's pull request, with its times (GRPH-2979, P146).
+
+    Written by `services/flow_ci.store` from the CI read `ci_pull` already makes when a head
+    reaches a verdict, so no poll is added per item. `queued_at` is when the job asked for a
+    runner (the Actions route carries it; a check-run does not), `started_at` when a runner
+    took it and `completed_at` when it finished. A missing time is stored as NULL and the
+    job's run reads as not measured, never as zero. CI overlaps review, so these rows are
+    never part of the stage record's total.
+    """
+
+    __tablename__ = "flow_ci_jobs"
+    __table_args__ = (UniqueConstraint("item_id", "head_commit", "job_key",
+                                       name="uq_flow_ci_jobs_item_commit_job"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # CASCADE for the same reason as `flow_stages`: a timing is a fact about its item only.
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"),
+                                            index=True)
+    item_id: Mapped[str] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"),
+                                         index=True)
+    head_commit: Mapped[str] = mapped_column(String)
+    #: The run the job belongs to: the workflow run id and attempt on the Actions route, the
+    #: check suite id on the check-runs route, else the commit. Jobs of one run share it.
+    run_key: Mapped[str] = mapped_column(String)
+    #: The job's own id from the forge, so a second read of the same head stores nothing new.
+    job_key: Mapped[str] = mapped_column(String)
+    name: Mapped[str] = mapped_column(String, default="")
+    conclusion: Mapped[str] = mapped_column(String, default="")
+    queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                          nullable=True, index=True)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class ArtifactRecommendation(Base):
@@ -1777,6 +1855,12 @@ class Prd(Base):
     # owner must not move with it. NULL for PRDs created before the column or with no user.
     created_by: Mapped[str | None] = mapped_column(String, nullable=True)
     promoted_sections: Mapped[list] = mapped_column(JSON, default=list)
+    # Provenance of a PRD filed through a project link (GRPH-2914), the facts an item
+    # carries under the same names. NULL project = not filed through a link; NULL agent =
+    # the call had none.
+    filed_from_project_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # Opt-in to a standing watcher (GRPH-P115 D2): a PRD-approved watcher starts only PRDs
     # that carry this. Per PRD, set by a person who owns the PRD or administers the project.
     watcher_opt_in: Mapped[bool] = mapped_column(
@@ -1862,6 +1946,22 @@ class Prd(Base):
     @property
     def linked_keys(self) -> list[str]:
         return [_key_of(self, i, "item") for i in (self.linked or [])]
+
+    @property
+    def filed_from(self) -> dict | None:
+        """Provenance of a PRD filed through a project link, or None when it was not.
+
+        `withdrawn` is present only when the filing project took the PRD back."""
+        if not self.filed_from_project_id:
+            return None
+        out = {
+            "project_id": self.filed_from_project_id,
+            "agent_id": self.filed_by_agent_id,
+            "key_id": self.filed_by_key_id,
+        }
+        if (self.close_record or {}).get("mode") == "withdrawn":
+            out["withdrawn"] = True
+        return out
 
     @property
     def closed_at(self) -> datetime | None:
@@ -3646,6 +3746,45 @@ class Delegation(Base):
     )
 
 
+class BlockPiece(Base):
+    """One piece of a block, as the block's child item (GRPH-2840, P141 "Ledger and telemetry").
+
+    Addressed `<block item>/<piece>`, the name its `Block-Piece` commit line already uses. It
+    is a row of its own and not an `items` row on purpose: a piece is never claimed, reviewed,
+    merged or counted as PRD work by itself, and every reader of `items` (claim, backlog,
+    coverage, a drain's open items) would otherwise have to know to leave it out.
+
+    The block record in the block's description says what the pieces ARE. This row holds what
+    happened to one. `services/pieces.py` is the only writer.
+    """
+
+    __tablename__ = "block_pieces"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    item_id: Mapped[str] = mapped_column(ForeignKey("items.id"), index=True)
+    piece: Mapped[str] = mapped_column(String(64))
+    position: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    job: Mapped[str] = mapped_column(Text, default="", server_default="")
+    touchpoints: Mapped[list] = mapped_column(JSON, default=list)
+    #: waiting | running | done.
+    state: Mapped[str] = mapped_column(String(16), default="waiting", server_default="waiting")
+    #: The latest attempt's. NULL is "no attempt recorded", not a default tier.
+    tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    vendor: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: Every attempt, oldest first; `services/pieces.py` documents the shape.
+    attempts: Mapped[list] = mapped_column(JSON, default=list)
+    #: `signed_off`, written when the block's review signs off. NULL while the block is open.
+    outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 onupdate=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (UniqueConstraint("item_id", "piece", name="uq_block_piece"),)
+
+
 class AttemptTelemetry(Base):
     """One finished delegation, as the thing that teaches (PRD-38 D1).
 
@@ -3678,6 +3817,15 @@ class AttemptTelemetry(Base):
     enrolment_id: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
     project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id"), nullable=True, index=True)
     item_id: Mapped[str | None] = mapped_column(ForeignKey("items.id"), nullable=True, index=True)
+    #: GRPH-2840. The piece this attempt built, when it built one piece of a block; `item_id`
+    #: is then the block. No delegation: a subagent has no seat.
+    piece_id: Mapped[str | None] = mapped_column(ForeignKey("block_pieces.id"), nullable=True,
+                                                 index=True)
+    #: GRPH-2840. What the attempt was an attempt AT: NULL is a plain item, `piece` one piece
+    #: of a block, `block` the block parent's own delegation, `unattributed` a piece attempt
+    #: whose ending says nothing about the model that ran it. The last two are kept for their
+    #: tokens and are in no measured cell: `harness.in_a_cell`.
+    grain: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     # ---- the runner (declared by the child, GRPH-732) ----
     vendor: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -5635,6 +5783,13 @@ class Installation(Base):
     token_stop: Mapped[str | None] = mapped_column(String, nullable=True)
     token_stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
                                                               nullable=True)
+    #: `stale_base_hash` or `unknown_parent`: the console refused this box's last publish of
+    #: the row (GRPH-2852). While set, the box keeps its local change and a pull does not
+    #: overwrite it; nothing pushes it again by itself. A person clears it.
+    publish_conflict: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: The console's `current_hash` from a `stale_base_hash`, or the `base_hash` of the
+    #: console's row a later pull carried while the conflict stood.
+    publish_current_hash: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
                                                  onupdate=utcnow)
@@ -5685,6 +5840,55 @@ class InstallationGrant(Base):
     __table_args__ = (
         UniqueConstraint("installation_id", "project_id", "repo_url",
                          name="uq_installation_grant"),
+    )
+
+
+class OriginAppKey(Base):
+    """The Origin App's Ed25519 private key, held by this box for one installation (GRPH-2864).
+
+    The Origin connector is an Origin App installed in the customer's namespace: the box signs
+    a short-lived app JWT with this key and exchanges it for an `oit_` installation token. The
+    key goes through `security.secrets.encrypt` and no API returns it — only `key_fingerprint`
+    (mirrored onto `installations.key_fingerprint`). `origin_installation_id` is Origin's id
+    for the app's installation in the namespace, the path the exchange is made on. A user API
+    key or a team admin key is never stored here: those do not act as the installation.
+    """
+
+    __tablename__ = "origin_app_keys"
+
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.id", ondelete="CASCADE"), primary_key=True)
+    app_id: Mapped[str] = mapped_column(String)
+    origin_installation_id: Mapped[str] = mapped_column(String)
+    private_key: Mapped[str] = mapped_column(Text)
+    key_fingerprint: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 onupdate=utcnow)
+
+
+class InstallationToken(Base):
+    """The box's cached short-lived token for one installation and repository (GRPH-2870).
+
+    On demand, never on a timer: a forge call mints when this row is missing or `expires_at`
+    has passed, and every other call reuses it. A caller that already holds a token keeps it;
+    nothing here rotates a token out from under a call in progress. `token` is encrypted with
+    `app.security.secrets`. `repo` is `host/owner/name`.
+    """
+
+    __tablename__ = "installation_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.id", ondelete="CASCADE"), index=True)
+    repo: Mapped[str] = mapped_column(String)
+    token: Mapped[str] = mapped_column(Text)
+    forge: Mapped[str | None] = mapped_column(String, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    minted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("installation_id", "repo", name="uq_installation_token"),
     )
 
 
@@ -5872,4 +6076,12 @@ for _child in (GrillTurn, GrillDimension, Verdict, PrdVersion, PrdRequestLink):
 
 # The drain record (GRPH-2394) lives in its own module; re-exported here so `create_all` and
 # every `from app.models import ...` see it like any other table.
-from app.models.drain import Drain, DrainCycle, DrainHost, DrainLease, DrainScope, DrainToken  # noqa: E402,F401
+from app.models.drain import (  # noqa: E402,F401
+    Drain,
+    DrainCycle,
+    DrainHeldSet,
+    DrainHost,
+    DrainLease,
+    DrainScope,
+    DrainToken,
+)

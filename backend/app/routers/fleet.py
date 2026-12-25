@@ -53,6 +53,9 @@ def fleet_overview(project_id: str | None = None, db: Session = Depends(get_db),
     return {
         **status,
         "review_queue": fleet_svc.review_queue(db, project_id),
+        # GRPH-2844: builds that share a file with a review, and reviews waiting on the hunks
+        # of a conflicted rebase. Always present; empty lists mean it looked and found none.
+        "review_siblings": fleet_svc.review_siblings(db, project_id),
         "clusters": fleet_svc.cluster_board(db, project_id),
         # Seats ride with the roster because they are read together: "three agents online,
         # one seat still unused" is one question, and two calls would let the page render a
@@ -1084,6 +1087,9 @@ class ObservationIn(BaseModel):
     outcome: str | None = None
     #: GRPH-2611. The pushed diff. Absent — not empty — means it could not be read.
     diff: ReservationDiff | None = None
+    #: `kind="pieces"` (GRPH-2840): attempts at a block's pieces, as `services/pieces.py`
+    #: documents them. Idempotent by attempt id.
+    pieces: list[dict] | None = None
 
 
 @router.post("/observations")
@@ -1104,6 +1110,7 @@ def post_observation(body: ObservationIn, db: Session = Depends(get_db),
             agent_id=body.agent_id, seats=body.seats,
             rule_id=body.rule_id, outcome=body.outcome,
             diff=body.diff.model_dump() if body.diff is not None else None,
+            pieces=body.pieces,
         )
     except fleet_svc.ObservationError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
@@ -1116,6 +1123,14 @@ class DrainOpenItem(BaseModel):
     reason: str = ""
 
 
+class DrainHeldItem(BaseModel):
+    """A ready ticket the drain held back (GRPH-2935): the reason kind and one sentence."""
+
+    item: str
+    kind: str = ""
+    detail: str = ""
+
+
 class DrainNoticeIn(BaseModel):
     """A PRD drain's outcome, posted by `until` (GRPH-1913, P99 S3)."""
 
@@ -1125,6 +1140,9 @@ class DrainNoticeIn(BaseModel):
     project_id: str | None = None
     #: For `stalled`: the open items and what holds each.
     open_items: list[DrainOpenItem] = []
+    #: GRPH-2935. The ready tickets the drain held back this cycle. Absent (an older
+    #: gbfleet) is "not reported", which the server keeps apart from `[]`.
+    held: list[DrainHeldItem] | None = None
     #: GRPH-2399. The multi-scope drain this PRD is a scope of, when a `--drain` run posts.
     drain: str | None = None
     #: For `cap` (GRPH-2289): the watcher's wave tag, the condition it posts once per, and
@@ -1175,7 +1193,9 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
         raise HTTPException(404, "no such PRD")
     out = alerts_svc.post_drain_notice(db, prd.project_id, prd, body.outcome,
                                        [o.model_dump() for o in body.open_items],
-                                       drain=(body.drain or "").strip()[:200])
+                                       drain=(body.drain or "").strip()[:200],
+                                       held=(None if body.held is None
+                                             else [h.model_dump() for h in body.held]))
     # After the commit; best-effort, so a push failure never fails the notice.
     try:
         push_svc.send_for_alerts(db, out["push"])

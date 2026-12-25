@@ -1,7 +1,7 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type OwnerCloseBody } from "./api";
+import { api, type OriginAppInstallBody, type OwnerCloseBody } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
@@ -1582,6 +1582,16 @@ export function usePullInstallations() {
   });
 }
 
+/** Install the Origin App with an uploaded key (GRPH-2867). The caller resets the mutation
+ *  once it settles, so the key does not stay behind in the mutation's variables. */
+export function useInstallOriginApp() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: OriginAppInstallBody) => api.installOriginApp(body),
+    onSuccess: (page) => qc.setQueryData(keys.installations, page),
+  });
+}
+
 export function useGitHubAppManifest() {
   const qc = useQueryClient();
   return useMutation({
@@ -2176,6 +2186,16 @@ export function useHarnessReplay(projectId: string | undefined, proposal: Routin
   });
 }
 
+/** A block's pieces (GRPH-2840). A drain moves them while the panel is open, so it re-reads. */
+export function useItemPieces(itemId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["item-pieces", itemId] as const,
+    queryFn: () => api.itemPieces(itemId),
+    enabled,
+    refetchInterval: 15_000,
+  });
+}
+
 export function useHarnessRouting(itemId?: string) {
   return useQuery({
     queryKey: ["harness-routing", itemId ?? ""] as const,
@@ -2432,7 +2452,7 @@ function readFleet(projectId?: string): FleetRead {
   return slot.queued;
 }
 
-export function useFleet(projectId?: string) {
+export function useFleet(projectId?: string, paused = false) {
   // Polled: presence is derived from last contact, so the roster only changes when time
   // passes. Without a refetch an agent that died stays green until somebody navigates away.
   return useQuery({
@@ -2442,7 +2462,8 @@ export function useFleet(projectId?: string) {
     // so an ungated call renders another project's fleet for a frame before the real
     // one arrives. Harmless-looking, and exactly the class of thing D1 deleted.
     enabled: !!projectId,
-    refetchInterval: 15000,
+    // `paused` (GRPH-2937): Live's Pause stops this observer's poll.
+    refetchInterval: paused ? false : 15000,
   });
 }
 
@@ -2500,7 +2521,7 @@ export function useClearFleetTierMap(projectId: string) {
  * Observe Live board (PRD-33 D7). Polls at the interval the SERVER reports — same
  * contract as presence. Asking faster than agents heartbeat is fake freshness.
  */
-export function useLive(projectId?: string, user?: string | null) {
+export function useLive(projectId?: string, user?: string | null, paused = false) {
   const [intervalMs, setIntervalMs] = React.useState(50_000);
   return useQuery({
     queryKey: ["live", projectId, user ?? ""],
@@ -2511,7 +2532,51 @@ export function useLive(projectId?: string, user?: string | null) {
       }
       return res;
     },
-    refetchInterval: intervalMs,
+    // `paused` (GRPH-2937): Live's Pause stops this observer's poll. The sidebar's own
+    // observer of the same key is not Live's to stop.
+    refetchInterval: paused ? false : intervalMs,
+    enabled: !!projectId,
+  });
+}
+
+/** The Live rooms (GRPH-P144): one project and its linked projects, each with its board.
+ *  Polls at the interval the server reports, like the single board. */
+export function useLiveRooms(projectId?: string, paused = false) {
+  const [intervalMs, setIntervalMs] = React.useState(50_000);
+  return useQuery({
+    queryKey: ["live-rooms", projectId],
+    queryFn: async () => {
+      const res = await api.liveRooms(projectId!);
+      const secs = res.rooms[0]?.board.heartbeat_interval_seconds ?? 0;
+      if (secs > 0) setIntervalMs(secs * 1000);
+      return res;
+    },
+    // GRPH-2937: Pause stops polling; it does not only freeze what is drawn.
+    refetchInterval: paused ? false : intervalMs,
+    enabled: !!projectId,
+  });
+}
+
+/** Live "All projects" (GRPH-2937): each readable project's own room, one rooms read per
+ *  project, keeping only the `self` room so a linked project is not drawn twice. */
+export function useLiveRoomsAll(projectIds: string[], enabled: boolean, paused = false) {
+  return useQueries({
+    queries: projectIds.map((id) => ({
+      queryKey: ["live-rooms", id],
+      queryFn: () => api.liveRooms(id),
+      refetchInterval: paused ? (false as const) : 50_000,
+      enabled,
+    })),
+  });
+}
+
+/** The Stage Strip for one project (GRPH-P144): agents working at each stage now. Polled at
+ *  heartbeat cadence like the board it is read from. */
+export function useLiveStages(projectId?: string) {
+  return useQuery({
+    queryKey: ["live-stages", projectId],
+    queryFn: () => api.liveStages(projectId!),
+    refetchInterval: 50_000,
     enabled: !!projectId,
   });
 }
@@ -2580,13 +2645,15 @@ export function useApiKeys() {
 }
 
 /** The bell's feed. Polled so a hand-off shows up without a reload; a failure stays an error. */
-export function useMyAlerts() {
+export function useMyAlerts(paused = false) {
   return useQuery({
     queryKey: ["my-alerts"],
     queryFn: () => api.myAlerts(),
-    refetchInterval: 30_000,
+    // `paused` (GRPH-2937): Live's Pause stops this observer's poll; the bell's own observer
+    // of the same key keeps its interval.
+    refetchInterval: paused ? false : 30_000,
     // A backgrounded tab pauses the interval; refetch on return (this query only, GRPH-1654).
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: !paused,
   });
 }
 

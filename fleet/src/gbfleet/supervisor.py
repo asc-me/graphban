@@ -39,6 +39,7 @@ from .heartbeat import note_refused
 from . import worktree as wt_mod
 from . import adapters
 from . import block as block_mod
+from . import piece_report
 from . import pieces as pieces_mod
 from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
@@ -84,6 +85,10 @@ class Limits:
 
     max_workers: int = DEFAULT_MAX_WORKERS
     max_children: int = 8
+    #: GRPH-2993. A drain a standing watcher started: `max_children` is not a total, and
+    #: the run stops spawning only on children that deliver nothing (`_cap_children`).
+    #: `until` only; `up` has a fixed list of seats and no use for it.
+    standing: bool = False
     #: Bytes charged per child by the memory gate (GRPH-842). The one limit here that is
     #: about the MACHINE rather than the wave, and it belongs beside the others for the
     #: reason the docstring gives: unlike spend, memory is something this process can
@@ -343,6 +348,9 @@ class Wave:
     #: branch -> the commit its `touched` was last measured from (GRPH-2888), so a hold can
     #: say it. Absent means the measurement did not record one.
     measured_from: dict[str, str] = field(default_factory=dict)
+    #: branch -> the worktree record `touched` was last measured on, so the gate can read the
+    #: symbols a `file::symbol` declaration is judged by (GRPH-2958).
+    measured_tree: dict[str, Worktree] = field(default_factory=dict)
     #: id -> declared touchpoints, as they stood when work was handed out. NOT the operand
     #: `_note_touchpoints` compares against: that is the item as it stands at reap (GRPH-1025).
     #: This is the fallback for when the item cannot be read then.
@@ -683,6 +691,8 @@ def _remember_holdings(children: Sequence[Child], partition: Partition) -> None:
         # Current, not remembered: a reviewer that finished its row has claimed nothing now.
         child.review_items = list(partition.reviewing.get(child.agent_id) or [])
         items = [i for i in (partition.held.get(child.agent_id) or []) if i]
+        if items or child.review_items:
+            child.ever_claimed = True
         if items:
             child.held_items = list(items)
             # GRPH-1079: remembered, not replaced. The next reading drops an item the child
@@ -1142,7 +1152,12 @@ def up(
                 child_cap_open = limits.max_children - len(children) > 0
                 if still_running and child_cap_open:
                     return False
-                _park(wave, pending, _no_slot_reason(limits, children))
+                reason = _no_slot_reason(limits, children)
+                if not child_cap_open:
+                    # GRPH-2993: said when it happens, not after the last child exits.
+                    observe.emit("spawning_stopped", reason="cap", detail=reason,
+                                 live=sum(1 for c in children if c.running))
+                _park(wave, pending, reason)
                 return False
             batch = pending[:slots]
             del pending[:slots]
@@ -2974,6 +2989,7 @@ def watch_tick(
     has exited, nothing here posts, and the server clock requeues within one TTL.
     """
     keep_leases(wave, children, client)
+    piece_report.keep(wave, children, client)
     roster = _roster(client, wave.partition)
     note_requeued_offline(wave, roster)
     _remember_holdings(children, wave.partition)
@@ -3076,6 +3092,7 @@ def _release_held_items(wave: Wave, child: Child, client: Graphban | None,
             continue
         try:
             client.call("release_item", id=item_id, agent_id=agent_id)
+            child.gave_back = [*(getattr(child, "gave_back", None) or []), item_id]
         except ToolFailed as exc:
             # The read above can be unavailable (no `get_item_details` on this client) or
             # stale by a heartbeat. The server's own refusal says the same thing it would
@@ -3312,6 +3329,7 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
     for child in children:
         if child.running or child.reaped:
             continue
+        piece_report.final(wave, child, client)
         child.reaped = True
         # GRPH-2795. Its last calls moved its items after any list this pass read.
         item_cache.distrust(client)
@@ -3581,7 +3599,27 @@ def _measure(wave: Wave, tree: Worktree) -> list[str]:
     wave.measured_from.pop(tree.branch, None)
     measured = tp_mod.measure(tree)
     wave.measured_from[tree.branch] = tp_mod.own_base(tree)
+    wave.measured_tree[tree.branch] = tree
     return measured
+
+
+def _gate_symbols(wave: Wave, branch: str, declared: list[str]) -> list[str] | None:
+    """`diff_symbols` for `branch` when a declaration names a symbol, else None (GRPH-2958).
+
+    A failed read is None and noted: the file-level comparison then stands, as before."""
+    if not any("::" in (d or "") for d in declared):
+        return None
+    tree = wave.measured_tree.get(branch)
+    if tree is None:
+        return None
+    try:
+        symbols = tp_mod.diff_symbols(tree)
+    except Exception as exc:  # noqa: BLE001 — an unread diff falls back to the file
+        _note_once(wave, f"{branch}: changed symbols not read for the gate ({exc})")
+        return None
+    if symbols is None:
+        _note_once(wave, f"{branch}: changed symbols not read for the gate")
+    return symbols
 
 
 def _from_base(wave: Wave, branch: str) -> str:
@@ -3738,7 +3776,7 @@ def _undeclared_on(wave: Wave, client: Graphban | None, child, branch: str,
     child's own branch against every item that can be on it; `_gate_batch_mates` asks it
     for a later batch item's own branch against that item alone (GRPH-2562).
     """
-    missing = tp_mod.undeclared(measured, declared)
+    missing = tp_mod.undeclared(measured, declared, _gate_symbols(wave, branch, declared))
     configured, observing, _unread = _generated_rule(client)
     # GRPH-1778: an observing loosening applies the pre-rule list, and says what the
     # configured one would have let through. `_unread` is for check-touchpoints, which
@@ -7804,6 +7842,7 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             # Already salvaged on exit. Reaping again would find no worktree and report a
             # failure for work that is safely on its branch.
             continue
+        piece_report.final(wave, child, client)
         child.reaped = True
         item_cache.distrust(client)  # GRPH-2795: as in `_reap_exited`
         tree = Worktree(

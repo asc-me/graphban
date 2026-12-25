@@ -488,7 +488,15 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0306"]
+    assert script.get_heads() == ["0314"]
+    assert script.get_revision("0314").down_revision == "0313"  # GRPH-2979, flow_ci_jobs
+    assert script.get_revision("0313").down_revision == "0312"  # GRPH-2935, drain held sets
+    assert script.get_revision("0312").down_revision == "0311"  # GRPH-2852, publish conflict
+    assert script.get_revision("0311").down_revision == "0310"  # GRPH-2870, installation tokens
+    assert script.get_revision("0310").down_revision == "0309"  # GRPH-2976, flow_stages
+    assert script.get_revision("0309").down_revision == "0308"  # GRPH-2840, block pieces
+    assert script.get_revision("0308").down_revision == "0307"  # GRPH-2864, origin_app_keys
+    assert script.get_revision("0307").down_revision == "0306"  # GRPH-2914, prds.filed_from
     assert script.get_revision("0306").down_revision == "0305"  # GRPH-2846, installations catalog
     assert script.get_revision("0305").down_revision == "0304"  # GRPH-2845, installations
     assert script.get_revision("0304").down_revision == "0303"  # GRPH-2786, failure class

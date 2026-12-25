@@ -675,27 +675,26 @@ def normalize_repo_url(raw: str | None) -> str | None:
     return f"{m.group(1) or m.group(2)}/{path}".lower()
 
 
-#: GRPH-2873 (P136 Origin). A `repo_url` on this host names Origin as the source of truth.
-#: Whether such a repository is also mirrored on GitHub is not decided here: the person keeps
-#: `repo_url` on the host that is the source of truth, and the box does not call GitHub or
-#: `gh` for it. fleet/src/gbfleet/propose.py:ORIGIN_HOST is the same rule on the drain side.
+#: GRPH-2872 (P136 Origin). The host a `repo_url` names is the source of truth the person
+#: chose. `cursor.com/…` is Origin; `github.com/…` is GitHub, even for a repository Origin
+#: mirrors from GitHub. The box never works out a mirror on its own.
 ORIGIN_HOST = "cursor.com"
+GITHUB_HOST = "github.com"
 
 
-def is_origin_repo(repo_url: str | None) -> bool:
-    """Whether `repo_url` is an Origin repository (`cursor.com/…`, any spelling of a remote).
-
-    Blank or unparseable is False: "cannot tell" is not Origin, so nothing that worked before
-    stops on a malformed value it never parsed.
-    """
+def repo_host(repo_url: str | None) -> str:
+    """The host of a `repo_url`, lowercased; "" when there is none or it is not a remote."""
     try:
         norm = normalize_repo_url(repo_url)
     except ValueError:
-        return False
-    if not norm:
-        return False
-    host = norm.split("/", 1)[0]
-    return host == ORIGIN_HOST or host.endswith("." + ORIGIN_HOST)
+        return ""
+    return norm.split("/", 1)[0] if norm else ""
+
+
+def is_origin_repo(repo_url: str | None) -> bool:
+    """True when `repo_url` names Origin. Such a repository is never read through GitHub
+    or `gh`: the box does not call GitHub for it, whatever a pull-request link says."""
+    return repo_host(repo_url) == ORIGIN_HOST
 
 
 def set_repos(project: Project, raw: list[str] | None) -> list[str]:
@@ -901,6 +900,8 @@ _KEPT_PROJECT_REFS = {
     ("items", "filed_from_project_id"):
         "provenance of an item filed through a link: the linking project can be deleted "
         "and the filed item keeps where it came from (GRPH-2577)",
+    ("prds", "filed_from_project_id"):
+        "provenance of a PRD filed through a link, kept for the same reason (GRPH-2914)",
 }
 
 # JSON columns keyed by project id: _purge_unlinked removes the key and the row stays (it is a
@@ -1174,10 +1175,22 @@ def cache_catalog_row(db: Session, row: dict, *,
                       local_projects: dict[str, str] | None = None) -> Installation:
     """Store (or replace) one pulled catalog row. Never refused for an unknown connector or
     shelf. A row that arrives at another `base_hash` than the one a token pull was stopped at
-    lifts the stop: the console's row changed, so the next token pull asks again. Flushes; the
-    caller commits."""
+    lifts the stop: the console's row changed, so the next token pull asks again.
+
+    A row whose last publish the console refused (`publish_conflict`) keeps this box's change:
+    the pulled version is not written over it, only its `base_hash` is noted as the console's
+    current one (GRPH-2852). Flushes; the caller commits."""
     fields, grants = installation_fields_from_catalog(row, local_projects=local_projects)
     inst = db.get(Installation, fields["id"])
+    if inst is not None and inst.publish_conflict:
+        seen = inst.publish_current_hash or inst.base_hash or ""
+        if inst.token_stop and fields["base_hash"] and fields["base_hash"] != seen:
+            # The console's row moved while this box's change was refused: a person consented
+            # again, so the stop lifts though the pulled version is not written over the change.
+            inst.token_stop, inst.token_stopped_at = None, None
+        inst.publish_current_hash = fields["base_hash"] or inst.publish_current_hash
+        db.flush()
+        return inst
     if inst is None:
         inst = Installation(id=fields["id"])
         db.add(inst)
@@ -1237,6 +1250,11 @@ def installation_view(inst: Installation) -> dict:
         "token_stop": {"reason": inst.token_stop, "detail": ORG_SECRET_GONE,
                        "at": iso_utc(inst.token_stopped_at)}
         if inst.token_stop else None,
+        # None: the console has not refused a publish of this row. Else why, and the
+        # console's version; both sides are kept until a person decides (GRPH-2852).
+        "publish_conflict": {"reason": inst.publish_conflict,
+                             "current_hash": inst.publish_current_hash}
+        if inst.publish_conflict else None,
     }
 
 

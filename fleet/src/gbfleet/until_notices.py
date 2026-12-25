@@ -365,7 +365,12 @@ def notify_outcome(planner: Graphban, wave: Wave, reason: str, prd: str, *,
             delegate_refused=list(wave.delegate_refused),
             touchpoints_missing=list(wave.touchpoints_missing))
         open_items = [{"item": i, "reason": why} for i, why in sorted(found.reasons.items())]
-        got = planner.post_drain_notice(prd=prd, outcome=found.state, open_items=open_items)
+        # GRPH-2935. The ready tickets this cycle held back, and why. Absent for a stand-in
+        # wave that keeps no ledger: the server then reads "not reported", not "none".
+        ledger = ledger_mod.of(wave)
+        extra = {"held": ledger.held()} if ledger is not None else {}
+        got = planner.post_drain_notice(prd=prd, outcome=found.state, open_items=open_items,
+                                        **extra)
     except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
         observe.emit("drain_notice_failed", detail=str(exc))
         return None
@@ -998,19 +1003,27 @@ def time_stages(planner: Graphban, wave: Wave, path: Path, progress: dict, *,
     tracked = record.get("items") if isinstance(record.get("items"), dict) else {}
     verdicts = getattr(wave, "merged", None) or {}
     seen: dict[str, str] = {}
+    rows: dict[str, dict] = {}
+    landed: dict[str, str] = {}
+    unread = 0
     for item in _pass_items(wave, progress, record):
         got = verdicts.get(item)
         if getattr(got, "ok", False):
-            # Merged this pass. The row could add nothing, so it is not read.
+            # Merged this pass. The row could add nothing, so it is not read. An item
+            # signed off and merged between two passes was never read `done`, so the
+            # verdict the merger already holds is its acceptance: the PR it merged.
             seen[item] = outcome_mod.COMPLETE
+            landed[item] = str(getattr(got, "url", "") or "")
             continue
         try:
             row = _details(planner, item)
         except Exception as exc:  # noqa: BLE001 - a measurement never ends the run
             observe.emit("stage_timings_unread", item=item, detail=str(exc))
-            continue
+            row = None
         if row is None:
+            unread += 1
             continue
+        rows[item] = row
         waits = merging is not None and (
             item in merging
             or (_merge_candidate(row) and not getattr(got, "final", False)))
@@ -1018,7 +1031,29 @@ def time_stages(planner: Graphban, wave: Wave, path: Path, progress: dict, *,
             row, merged=bool(propose_mod.merge_receipt(row)), merging=waits)
         if stage in outcome_mod.STAGES or item in tracked:
             seen[item] = stage
-    new, this_pass, completed = outcome_mod.note_stages(record, seen, clock())
+    # No extra item or forge reads. The cycle already narrowed ready candidates to
+    # this PRD, line or drain. A joined host sees only the scopes it seats.
+    cycle = ledger_mod.of(wave)
+    project = getattr(planner, "project_id", "")
+    verification = None
+    if project and cycle is not None:
+        scopes = set(cycle.ready) if cycle.only is None else set(cycle.only)
+        groups = [ids for key, ids in cycle.ready.items() if key in scopes]
+        missing = cycle.unread_rows()
+        verification = {
+            "project_id": project, "unread": unread + len(missing),
+            "ready": sorted(set().union(*groups)) if groups and not missing else None,
+            "rows": {i: row for i, row in rows.items()
+                     if row.get("project_id") == project and (
+                         not scopes or row.get("prd_id") in scopes or row.get("line_id") in scopes)},
+            # No row to scope by: the merger takes this run's scopes and what holds them.
+            "merged": {i: url for i, url in landed.items() if url},
+        }
+    new, this_pass, completed = outcome_mod.note_stages(
+        record, seen, clock(), verification=verification)
+    if "verification" in new:
+        # An idle cycle must keep the no-write shortcut below.
+        observe.emit("verification_cycle", **new.pop("verification"))
     if new != record:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)

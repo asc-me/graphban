@@ -19,6 +19,7 @@ from sqlalchemy import event, select
 
 from app.models import Agent, ApiKey, Item
 from app.services import fleet as fleet_svc
+from app.services import live_stage as stage_svc
 
 SNAPSHOT = Path(__file__).parent / "snapshots" / "grph1253.json"
 OLD = 2000
@@ -189,6 +190,29 @@ def _norm(obj, names):
     return names.get(obj, obj) if isinstance(obj, str) else obj
 
 
+_P144_AGENT = ("vendor", "model")
+_P144_HOLDING = ("stage", "blocked", "bounces", "escalated",
+                 # GRPH-2937: tracker order and grouping; test_live.py covers them.
+                 "sort_order", "number", "kind", "prd", "line", "question_state")
+
+
+def _strip_p144(board):
+    """GRPH-P144 added stage fields after this snapshot. Checked present, then removed:
+    test_live_stage.py covers their values."""
+    assert [s["stage"] for s in board.pop("stages")] == list(stage_svc.STAGES)
+    # GRPH-2935: each drain's held set; test_hold_reasons.py covers its values.
+    assert isinstance(board.pop("held"), list)
+    for u in board["users"]:
+        for a in u["agents"]:
+            for k in _P144_AGENT:
+                assert a.pop(k)
+            for h in a["holdings"]:
+                for k in _P144_HOLDING:
+                    assert k in h
+                    h.pop(k)
+    return board
+
+
 def _payloads(client, auth, db, proj):
     names = {proj: "PROJECT"}
     for i in db.scalars(select(Item).where(Item.project_id == proj)).all():
@@ -209,10 +233,12 @@ def _payloads(client, auth, db, proj):
     # GRPH-2675 added the ids the offline sweep released on this call. Always present;
     # these holders are online, so nothing is released (test_fleet_presence.py covers a release).
     assert fleet.pop("requeued") == []
+    # GRPH-2844: added after this snapshot, and covered in test_review_siblings.py.
+    assert set(fleet.pop("review_siblings")) == {"building", "rechecks", "undeclared"}
     fleet = {k: v for k, v in fleet.items() if k not in drop}
     return _norm({
         "fleet": fleet,
-        "live": get("/api/live"),
+        "live": _strip_p144(get("/api/live")),
         "collapsed_p1": get("/api/fleet/agents/collapsed", offset=0, limit=100),
         "collapsed_orphaned_p2": get("/api/fleet/agents/collapsed", offset=100, limit=100,
                                      kind="orphaned"),
@@ -279,7 +305,8 @@ _BOARDS = {"all": {}, "viewer_u_b": {"viewer_id": "u_b"}, "filter_u_a": {"user_f
 def _boards(db, proj, **extra):
     from app.services import live as live_svc
 
-    return {name: _norm(live_svc.board(db, proj, cap=10, **kw, **extra), {proj: "PROJECT"})
+    return {name: _norm(_strip_p144(live_svc.board(db, proj, cap=10, **kw, **extra)),
+                        {proj: "PROJECT"})
             for name, kw in _BOARDS.items()}
 
 

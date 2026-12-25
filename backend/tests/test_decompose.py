@@ -11,6 +11,7 @@ import threading
 import time
 
 from app.db import SessionLocal
+from app.providers import llm_meter
 from app.services import code_graph
 from app.services import decompose as decompose_svc
 from app.services import items as items_svc
@@ -60,9 +61,13 @@ def _seed_graph(project_id: str, files: int = 1500, symbols: int = 4) -> int:
                      for k in range(symbols))
         if i:
             edges.append({"src": path, "dst": nodes[0]["path"], "type": "imports"})
+    # The seed is input, not the call under test: its 7,500 embeds still run (search reads
+    # their vectors), but without one `llm_call_spans` row and commit each, which was most
+    # of the seed's time and nothing here reads (GRPH-2968).
     db = SessionLocal()
     try:
-        code_graph.describe_code(db, project_id=project_id, nodes=nodes, edges=edges)
+        with llm_meter.spans_unpersisted():
+            code_graph.describe_code(db, project_id=project_id, nodes=nodes, edges=edges)
         db.commit()
     finally:
         db.close()
@@ -147,7 +152,10 @@ def _slow_decompose(monkeypatch, gate: threading.Event, calls: list):
         return real(db, prd, create=create, **kwargs)
 
     monkeypatch.setattr(prd_svc, "decompose", slow)
-    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.2)
+    # The gate, not this wait, is what keeps a job pending: every POST before `gate.set()`
+    # answers pending whatever the wait is, so a shorter one only stops each of them
+    # sitting out 0.2 s (GRPH-2968).
+    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.05)
 
 
 def test_a_decompose_past_the_inline_wait_answers_pending_and_resumes(
@@ -278,8 +286,22 @@ def _await_job(job_id: str, what: str, status: str = "done"):
     """
     from datetime import datetime, timezone
 
+    locked_since = None
     while True:
-        row = _job_row(job_id)
+        try:
+            row = _job_row(job_id)
+        except Exception as exc:
+            # The outcome writer holds the SQLite file: that is the write being waited
+            # on, not an answer (GRPH-2949). Read again; a lock held past STALE_SECONDS
+            # is not a shard hiccup and is raised.
+            if not decompose_svc._sqlite_locked(exc):
+                raise
+            locked_since = locked_since or time.monotonic()
+            if time.monotonic() - locked_since > decompose_svc.STALE_SECONDS:
+                raise
+            time.sleep(0.05)
+            continue
+        locked_since = None
         if row is None:
             raise AssertionError(f"{what} job {job_id} is gone; wanted {status}")
         got = row.status
@@ -421,7 +443,7 @@ def test_a_failure_on_another_worker_is_reported_not_swallowed(client, auth, mon
         raise ValueError("splits names a heading the section does not have")
 
     monkeypatch.setattr(prd_svc, "decompose", broken)
-    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.2)
+    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0.05)
     url = f"/api/prds/{prd['id']}/decompose"
 
     job = client.post(url, headers=auth).json()["job"]
@@ -458,10 +480,13 @@ def test_a_create_sent_while_a_dry_run_is_pending_is_its_own_job(client, auth, m
     created = client.post(create_url, headers=auth).json()
     assert created["pending"] is True and created["create"] is True
     assert created["job"] != dry["job"]
-    # `calls.append` runs on the worker. The POST returns when INLINE_SECONDS
-    # elapses, which on a loaded shard is before that thread has entered
-    # (GRPH-2568). Wait for the entry; it is the work.
-    assert _until(lambda: calls == [False, True])
+    # The rows, which each POST commits before it returns, so there is nothing to wait
+    # for. Not `calls`: each job enters `decompose` on its own thread, and nothing makes
+    # the dry run's enter first. With the create's in first, a wait for
+    # `[False, True]` never came true (GRPH-2949).
+    for reply, creates in ((dry, False), (created, True)):
+        row = _job_row(reply["job"])
+        assert row.creates is creates and row.live_key is not None
 
     # Either outcome write can lock SQLite against a read of either row
     # (GRPH-2962). Capture both events before opening the gate. A worker
@@ -488,7 +513,8 @@ def test_a_create_sent_while_a_dry_run_is_pending_is_its_own_job(client, auth, m
     dry_done = client.post(dry_url, headers=auth).json()
     assert dry_done.get("pending") is not True, dry_done
     assert dry_done["job"] == dry["job"] and not dry_done.get("created")
-    assert calls == [False, True]
+    # One run each, in whichever order the two threads got there.
+    assert sorted(calls) == [False, True]
     items = client.get("/api/items?project_id=core", headers=auth).json()
     assert len([i for i in items if i.get("prd_id") == prd["id"]]) == 2
 

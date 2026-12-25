@@ -1,4 +1,6 @@
 import { BoxNotice } from "@/features/home/BoxHealth";
+import { LiveCard } from "@/features/projecthome/LiveCard";
+import { TicketStatus, type TicketStatusState } from "@/components/kit/TicketStatus";
 import { LinkedProjectsCard } from "@/features/home/LinkedProjectsCard";
 import { ConnectedReposCard } from "@/features/settings/ConnectedReposCard";
 import { StartupPromptsWidget, graduated, useGettingStartedRequested } from "@/features/onboarding/StartupPrompts";
@@ -37,7 +39,7 @@ import {
   useWaitingOnYou,
 } from "@/lib/queries";
 import { consoleHref, orgPath, projectPath, tagFromPath } from "@/lib/routes";
-import type { CountsInclude, DashboardData, GalaxyEdge, ProjectSetup, RequestType, ShellCounts, WaitingOnYou } from "@/lib/types";
+import type { CountsInclude, Status, DashboardData, GalaxyEdge, ProjectSetup, RequestType, ShellCounts, WaitingOnYou } from "@/lib/types";
 import { formatCount } from "@/lib/format";
 import { HOME_COLUMN } from "@/lib/layout";
 import { cn } from "@/lib/cn";
@@ -240,6 +242,10 @@ export function ProjectHome() {
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1.4fr_1fr]">
             <div className="space-y-6">
+              <LiveCard
+                projectId={projectId}
+                needsYouAt={(waitQ.data?.review_unsigned ?? 0) > 0 ? "review" : null}
+              />
               <Section title="Items" subtitle="Where the stream stands.">
                 <CountOr
                   value={num(dashOk, dash?.items_total)}
@@ -480,6 +486,16 @@ function EmptyLine({ text, action, to }: { text: string; action: string; to: str
   );
 }
 
+/** Tracker status -> Ticket Status state (PRD-144, Dashboard). The kit draws the mark and the word. */
+export const TRACKER_TO_TICKET_STATUS: Record<Status, TicketStatusState> = {
+  backlog: "queued",
+  next: "next",
+  in_progress: "working",
+  review: "in_review",
+  done: "done",
+  blocked: "blocked_needs_you",
+};
+
 function ActivityList({
   items,
   href,
@@ -497,11 +513,6 @@ function ActivityList({
           to={href}
           className="flex items-center gap-2.5 px-1 py-2 transition-colors first:pt-0 last:pb-0 hover:bg-surface-2"
         >
-          <span
-            aria-hidden
-            className="h-1.5 w-1.5 flex-none rounded-full"
-            style={{ background: STATUS_META[it.status].color }}
-          />
           {/* GRPH-2145: a key never breaks mid-key ("GRPH-" / "2135"); the column fits GRPH-A00000. */}
           <span data-testid="activity-key" className="min-w-[78px] flex-none whitespace-nowrap font-mono text-[10px] text-faint">
             {it.id}
@@ -510,7 +521,8 @@ function ActivityList({
               unattributed row says so — it does not invent somebody. */}
           <span data-testid="activity-actor" className={`flex-none whitespace-nowrap text-small ${it.actor ? "text-fg-2" : "italic text-faint"}`}>{it.actor || "unattributed"}</span>
           {/* The event: the verb names the status the item moved to — the dot alone said nothing. */}
-          <span className="flex-none whitespace-nowrap text-small text-muted">moved to {STATUS_META[it.status].label}</span>
+          <span className="flex-none whitespace-nowrap text-small text-muted">moved to</span>
+          <TicketStatus state={TRACKER_TO_TICKET_STATUS[it.status]} className="flex-none" />
           <span className="min-w-0 flex-1 truncate text-body text-fg-2">{it.title}</span>
           <span data-testid="activity-when" className="flex-none whitespace-nowrap font-mono text-[10px] text-faint-2">
             {relTime(it.updated_at) ?? it.date}
@@ -521,8 +533,7 @@ function ActivityList({
     <ul data-testid="activity-legend" aria-label="Dot colour legend" className="mt-3 flex flex-wrap gap-x-3 gap-y-1 border-t border-line-2 pt-2 text-small text-muted">
       {used.map((s) => (
         <li key={s} className="flex items-center gap-1.5">
-          <span aria-hidden className="h-1.5 w-1.5 rounded-full" style={{ background: STATUS_META[s].color }} />
-          {STATUS_META[s].label}
+          <TicketStatus state={TRACKER_TO_TICKET_STATUS[s]} />
         </li>
       ))}
     </ul>
@@ -561,7 +572,8 @@ function StatusBar({ data }: { data: DashboardData }) {
           return (
             <div
               key={s}
-              className="h-full rounded-[3px]"
+              data-mark={s === "blocked" ? "square" : "round"}
+              className={s === "blocked" ? "h-full rounded-none" : "h-full rounded-[3px]"}
               style={{ background: STATUS_META[s].color, width: `${(count / total) * 100}%`, minWidth: 8 }}
               title={`${STATUS_META[s].label}: ${count}`}
             />
@@ -571,7 +583,11 @@ function StatusBar({ data }: { data: DashboardData }) {
       <div className="mt-3 flex flex-wrap gap-x-5 gap-y-1.5">
         {STATUS_ORDER.map((s) => (
           <div key={s} className="flex items-center gap-1.5 text-[12px]">
-            <span className="h-2 w-2 rounded-[2px]" style={{ background: STATUS_META[s].color }} />
+            <span
+              data-testid={`status-mark-${s}`}
+              className={s === "blocked" ? "h-2 w-2 rounded-none" : "h-2 w-2 rounded-full"}
+              style={{ background: STATUS_META[s].color }}
+            />
             <span className="text-muted">{STATUS_META[s].label}</span>
             <span className="font-mono text-small text-fg-2">{data.items_by_status[s] ?? 0}</span>
           </div>

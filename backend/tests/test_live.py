@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import pytest
 
 from app.mcp_server import TOOLS
-from app.models import Agent, ApiKey, Item, Project, User
+from app.models import Agent, ApiKey, Item, Line, Prd, Project, User
 from app.services import fleet
 from app.services import live as live_svc
 
@@ -315,3 +315,239 @@ def test_quarantined_agent_is_never_online_even_inside_the_presence_ttl(db, proj
     flat = {a["id"]: a for u in got["users"] for a in u["agents"]}
     assert flat["q1"]["state"] == "offline" and flat["q1"]["quarantined"] is True
     assert _badge_live(db, proj, agents) == got["online_agents"]
+
+
+# ---- GRPH-2932: the multi-project read (Live rooms) --------------------------------
+
+def _rooms_fixture(db, *, member_of=("lrB", "lrC")):
+    """core (seeded, readable by the login) plus lrB, lrC, lrD. The login reads `member_of`."""
+    from sqlalchemy import select
+
+    from app.models import Membership
+
+    alex = db.scalars(select(User).where(User.email == "alex@ascme-labs.com")).one()
+    for pid, name in (("lrB", "Bravo"), ("lrC", "Charlie"), ("lrD", "Delta")):
+        db.add(Project(id=pid, name=name, tag=pid.upper()))
+    db.flush()
+    for pid in member_of:
+        db.add(Membership(user_id=alex.id, project_id=pid, role="member", access="read"))
+    db.commit()
+    return alex
+
+
+def _link(db, a, b, removed=False):
+    from app.models import ProjectLink
+    db.add(ProjectLink(id=f"pjl_{a}_{b}", from_project_id=a, to_project_id=b,
+                       removed_at=datetime.now(timezone.utc) if removed else None))
+    db.commit()
+
+
+def _room_ids(client, auth, pid="core"):
+    r = client.get(f"/api/live/rooms?project_id={pid}", headers=auth)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_rooms_follow_an_inbound_link(client, auth, db):
+    """Only B links to A: the read for A still returns B."""
+    _rooms_fixture(db)
+    _link(db, "lrB", "core")
+    body = _room_ids(client, auth)
+    assert [(r["project_id"], r["direction"]) for r in body["rooms"]] == [
+        ("core", "self"), ("lrB", "in")]
+
+
+def test_rooms_follow_an_outbound_link(client, auth, db):
+    """Only A links to B: the read for A returns B, with the full board in the room."""
+    _rooms_fixture(db)
+    _link(db, "core", "lrB")
+    body = _room_ids(client, auth)
+    assert [(r["project_id"], r["direction"]) for r in body["rooms"]] == [
+        ("core", "self"), ("lrB", "out")]
+    room = body["rooms"][1]
+    assert room["name"] == "Bravo"
+    assert "users" in room["board"] and "stages" in room["board"]
+    assert body["served_at"]
+
+
+def test_rooms_both_directions_is_one_room(client, auth, db):
+    _rooms_fixture(db)
+    _link(db, "core", "lrB")
+    _link(db, "lrB", "core")
+    body = _room_ids(client, auth)
+    assert [(r["project_id"], r["direction"]) for r in body["rooms"]] == [
+        ("core", "self"), ("lrB", "both")]
+
+
+def test_rooms_do_not_follow_a_link_of_a_link(client, auth, db):
+    """A→B and B→C: C is left out entirely — no room, no placeholder."""
+    _rooms_fixture(db)
+    _link(db, "core", "lrB")
+    _link(db, "lrB", "lrC")
+    body = _room_ids(client, auth)
+    assert [r["project_id"] for r in body["rooms"]] == ["core", "lrB"]
+    assert "lrC" not in str(body)
+
+
+def test_rooms_do_not_follow_a_link_of_a_link_in_any_direction(client, auth, db):
+    """B←A with C→B and B→C, and D→C: whichever way the second hop points, the read for A
+    never reaches C (readable by the caller) or D, and the read for B does reach C."""
+    from app.services import live as live_svc
+
+    _rooms_fixture(db, member_of=("lrB", "lrC", "lrD"))
+    _link(db, "lrB", "core")
+    _link(db, "lrC", "lrB")
+    _link(db, "lrB", "lrC")
+    _link(db, "lrD", "lrC")
+    body = _room_ids(client, auth)
+    assert [r["project_id"] for r in body["rooms"]] == ["core", "lrB"]
+    assert "lrC" not in str(body) and "lrD" not in str(body)
+    assert live_svc.linked_set(db, "core") == {"core": "self", "lrB": "in"}
+    assert live_svc.linked_set(db, "lrB") == {"lrB": "self", "core": "out", "lrC": "both"}
+
+
+def test_rooms_drop_a_linked_project_the_caller_cannot_read(client, auth, db):
+    """Linked both ways, but the caller is no member of D: D has no room and is not named."""
+    _rooms_fixture(db)
+    _link(db, "core", "lrB")
+    _link(db, "core", "lrD")
+    _link(db, "lrD", "core")
+    body = _room_ids(client, auth)
+    assert [r["project_id"] for r in body["rooms"]] == ["core", "lrB"]
+    assert "lrD" not in str(body) and "Delta" not in str(body)
+
+
+def test_rooms_ignore_a_removed_link(client, auth, db):
+    _rooms_fixture(db)
+    _link(db, "core", "lrB", removed=True)
+    body = _room_ids(client, auth)
+    assert [r["project_id"] for r in body["rooms"]] == ["core"]
+
+
+def test_rooms_refuse_an_unreadable_home(client, auth, db):
+    _rooms_fixture(db)
+    r = client.get("/api/live/rooms?project_id=lrD", headers=auth)
+    assert r.status_code == 404
+
+
+def test_rooms_are_jwt_only(client, auth):
+    assert client.get("/api/live/rooms?project_id=core").status_code in (401, 403)
+    key = client.post("/api/api-keys", json={"name": "k", "project_id": "core"},
+                      headers=auth).json()["plaintext"]
+    r = client.get("/api/live/rooms?project_id=core", headers={"X-API-Key": key})
+    assert r.status_code in (401, 403)
+
+
+def test_holding_carries_tracker_order_and_prd(db, proj):
+    """GRPH-2937: a room's queues sort by sort_order then number and group by PRD; a held
+    ticket carries both, and a ticket the board cannot find carries null, not a guess."""
+    db.add(Item(id="it_ord", project_id=proj, number=7, title="t", status="in_progress",
+                kind="fix", sort_order=3))
+    db.commit()
+    holdings = [
+        {"id": "LV-7", "stored_id": "it_ord", "title": "t", "status": "in_progress",
+         "phase": "building", "phase_basis": "x"},
+        {"id": "LV-99", "stored_id": "missing", "title": "gone", "status": "in_progress",
+         "phase": "building", "phase_basis": "x"},
+    ]
+    got = live_svc.board(
+        db, proj,
+        list_agents=lambda *a, **k: [_agent_dict(holdings=holdings)],
+        held_areas=lambda *a, **k: {"held": [], "off_map": []},
+    )
+    found, gone = got["users"][0]["agents"][0]["holdings"]
+    assert (found["sort_order"], found["number"], found["kind"]) == (3, 7, "fix")
+    assert found["prd"] is None and found["line"] is None
+    assert found["question_state"] is None
+    assert gone["sort_order"] is None and gone["number"] is None
+    assert gone["question_state"] is None
+
+
+def _holdings_of(items):
+    return [{"id": f"LV-{it.number}", "stored_id": it.id, "title": it.title,
+             "status": it.status, "phase": "building", "phase_basis": "x"} for it in items]
+
+
+def _held(db, proj, items):
+    """The board with one agent holding `items`, on an injected roster."""
+    return _board_holding(db, proj, _holdings_of(items))
+
+
+def _board_holding(db, proj, holdings):
+    return live_svc.board(
+        db, proj,
+        list_agents=lambda *a, **k: [_agent_dict(holdings=holdings)],
+        held_areas=lambda *a, **k: {"held": [], "off_map": []},
+    )
+
+
+def test_holding_renders_prd_and_line_keys_from_the_current_tag(db, proj):
+    """GRPH-2937: `prd` and `line` are rendered keys, not stored ids; a reference with no row
+    degrades to the stored id."""
+    db.add(Prd(id="prd_x", project_id=proj, number=4, title="P"))
+    db.add(Line(id="line_x", project_id=proj, number=1))
+    items = [
+        Item(id="it_p", project_id=proj, number=1, title="a", status="in_progress", prd_id="prd_x"),
+        Item(id="it_l", project_id=proj, number=2, title="b", status="in_progress", line_id="line_x"),
+        Item(id="it_d", project_id=proj, number=3, title="c", status="in_progress", prd_id="gone"),
+    ]
+    db.add_all(items)
+    db.commit()
+    with_prd, with_line, dangling = _held(db, proj, items)["users"][0]["agents"][0]["holdings"]
+    assert (with_prd["prd"], with_prd["line"]) == ("LV-P4", None)
+    assert (with_line["prd"], with_line["line"]) == (None, "LV-L1")
+    assert dangling["prd"] == "gone"
+
+
+def test_holding_question_state_tells_needs_a_person_from_handled_from_plain_blocked(db, proj):
+    """GRPH-2937 rework: `blocked` is true for any recorded blocker, so it cannot say a person
+    is needed. `question_state` can: response_needed, checking, or None for a plain block."""
+    asked = Item(id="it_ask", project_id=proj, number=1, title="ask", status="blocked",
+                 tags=["wait:decision"], decision={"question": "q", "needs_person_at": "2026-12-25"})
+    checking = Item(id="it_chk", project_id=proj, number=2, title="chk", status="blocked",
+                    tags=["wait:decision"], decision={"question": "q"})
+    plain = Item(id="it_dep", project_id=proj, number=3, title="dep", status="in_progress",
+                 blocker="waiting on LV-9")
+    db.add_all([asked, checking, plain])
+    db.commit()
+    rows = _held(db, proj, [asked, checking, plain])["users"][0]["agents"][0]["holdings"]
+    assert [r["question_state"] for r in rows] == ["response_needed", "checking", None]
+    assert [r["blocked"] for r in rows] == [True, True, True]
+
+
+def _statements(db, fn):
+    from sqlalchemy import event
+
+    seen = []
+    engine = db.get_bind()
+    hook = lambda conn, cur, stmt, *a: seen.append(stmt)  # noqa: E731
+    event.listen(engine, "before_cursor_execute", hook)
+    try:
+        fn()
+    finally:
+        event.remove(engine, "before_cursor_execute", hook)
+    return len(seen)
+
+
+def test_board_statements_do_not_grow_with_held_prds(db, proj):
+    """GRPH-2937 rework: the board is read per room on every poll, so a held ticket's PRD key
+    must not cost a statement of its own. Asserted as "does not grow" — the absolute count
+    differs by engine — between 2 held PRDs and 12."""
+    def seed(n, offset):
+        items = []
+        for i in range(offset, offset + n):
+            db.add(Prd(id=f"prd_{i}", project_id=proj, number=i, title="P"))
+            items.append(Item(id=f"it_{i}", project_id=proj, number=i, title="t",
+                              status="blocked" if i % 2 else "in_progress", prd_id=f"prd_{i}"))
+        db.add_all(items)
+        db.commit()
+        return items
+
+    few, many = _holdings_of(seed(2, 100)), _holdings_of(seed(12, 200))
+
+    def count(holdings):
+        db.expunge_all()  # nothing in the identity map: every row the board needs is a read
+        return _statements(db, lambda: _board_holding(db, proj, holdings))
+
+    count(few)  # warm whatever the first read of a session costs once
+    assert count(many) == count(few)

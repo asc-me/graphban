@@ -701,7 +701,7 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
           test_engines: list[str] | None = None,
           checklist_matched: list[str] | None = None, found_bug: str | None = None,
           answered: list[dict] | None = None, guidance: list[dict] | None = None,
-          contract: dict | None = None) -> str:
+          contract: dict | None = None, recheck: dict | None = None) -> str:
     """Prose for a spawn prompt, derived from the fields and nothing else (D16). Deliberately
     excludes the lane and tier suggestions so a pasted brief cannot become the default."""
     lines = [f"Item {item.key}: {item.title}"]
@@ -731,11 +731,7 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
     # planner note was ignored.
     bounced_on = (item.branch or "").strip()
     if (item.bounce_reason or "").strip() and bounced_on:
-        lines.append(
-            f"Standing: `{bounced_on}` is this item's own prior work after a bounce. "
-            "Resume from that head (merged with the base). Do not refuse to merge it "
-            "and do not rebuild from the base."
-        )
+        lines.append(_standing(item, bounced_on))
     for a in answered or []:
         if a.get("unanswered"):
             lines.append(f"Open question: {a['wait']} ({a['question']}) was closed with no "
@@ -764,10 +760,41 @@ def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[
             lines.append("Contract:\n" + body)
         else:
             lines.append("Contract: " + (contract.get("reason") or "the link carries no contract"))
+    if recheck is not None:
+        # GRPH-2843. An item in review after a conflicted rebase: which hunks the
+        # resolution changed, on which head, and the receipt's text with the diff.
+        lines.append(recheck["text"])
+        if recheck.get("detail"):
+            lines.append(recheck["detail"])
     lines.append(FIX_EXITS_LINE)
     if len(attempts) > 1:
         lines.append(f"Attempts so far: {len(attempts)}")
     return "\n".join(lines)
+
+
+def _standing(item: Item, branch: str) -> str:
+    """Where a bounced item's own prior work is (GRPH-1031, GRPH-2959).
+
+    The item's `branch` is the last one a child registered. A rework cut from the base
+    registers an empty one, and calling that the prior work sent the child to build on
+    nothing. When the supervisor's own notes say the branch is empty, the branch and the
+    commit an earlier attempt left are named instead.
+    """
+    from app.services import items as items_svc
+
+    earlier = [(b, sha) for _i, b, sha in items_svc.branch_heads(item.evidence) if b != branch]
+    if not earlier or not items_svc.cut_without_work(item.evidence, branch):
+        return (f"Standing: `{branch}` is this item's own prior work after a bounce. "
+                "Resume from that head (merged with the base). Do not refuse to merge it "
+                "and do not rebuild from the base.")
+    if "start over" in (item.bounce_reason or "").lower():
+        return (f"Standing: `{branch}` was cut fresh from the base because the bounce says "
+                "to start over. It carries none of the earlier attempt.")
+    name, sha = earlier[-1]
+    return (f"Standing: `{branch}` was cut from the base and holds none of this item's work. "
+            f"The item's own prior work after a bounce is `{name}` at {sha}. Merge that "
+            "commit into your branch first. Do not refuse to merge it and do not rebuild "
+            "from the base.")
 
 
 _SOURCE_QUOTE_MAX = 120
@@ -882,12 +909,16 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
     if item.filed_from_project_id:
         from app.services import project_links as project_links_svc
         contract = project_links_svc.contract_for_filed_item(db, item)
+    # GRPH-2843. Only an item in review has one: the brief a reviewer reads carries the
+    # hunks a conflicted rebase changed. None is "no open recheck", looked for and absent.
+    recheck = _fleet().recheck_brief(item)
     lane = lane_for(touchpoints, path_classes)
     out = {
         "item": item.key,
         "title": item.title,
         "summary": summary,
         "answered_decisions": answered,
+        "recheck": recheck,
         # P91 D8: adopted advisory text for this item's stage. Not enforced.
         "guidance": guidance,
         "touchpoints": touchpoints,
@@ -915,7 +946,8 @@ def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:
                       checklist=checklist, lessons=lessons, previous=previous,
                       attempts=attempts, test_scope=test_scope_text,
                       test_engines=test_engines, checklist_matched=checklist_matched, found_bug=found_bug,
-                      answered=answered, guidance=guidance, contract=contract),
+                      answered=answered, guidance=guidance, contract=contract,
+                      recheck=recheck),
         "test_scope": test_scope,
         "found_bug": found_bug,
         # PRD-41 D5 / D15: the set the resolver will score, inside the measured_for_lane cap.
@@ -1173,6 +1205,29 @@ def _memoised(key: tuple, db: Session, project_id: str | None, compute) -> list:
     return value
 
 
+def _is_block_attempt(item: Item | None, tel) -> bool:
+    """Whether a delegation was of a whole block (GRPH-2840). Its pieces are what is
+    measured: `harness.in_a_cell`. The description answers for a row with no telemetry."""
+    from app.services import blocks
+
+    if tel is not None and tel.grain is not None:
+        return tel.grain == harness_svc.GRAIN_BLOCK
+    return item is not None and blocks.is_block(item.description or "")
+
+
+def _piece_attempts(db: Session, project_id: str | None, cutoff: datetime) -> list:
+    """Finished attempts at one piece of a block, inside the window. They have no delegation,
+    because a subagent has no seat, so the delegation read above never sees them."""
+    from app.models import AttemptTelemetry
+
+    stmt = select(AttemptTelemetry).where(
+        AttemptTelemetry.grain == harness_svc.GRAIN_PIECE,
+        AttemptTelemetry.derived_at.is_not(None))
+    if project_id:
+        stmt = stmt.where(AttemptTelemetry.project_id == project_id)
+    return [t for t in db.scalars(stmt) if _aware(t.derived_at) >= cutoff]
+
+
 def measured(db: Session, project_id: str | None, *, window_days: int | None = None) -> list[dict]:
     """What finished attempts say, keyed on vendor × model × binary_version × capability.
 
@@ -1242,6 +1297,8 @@ def _measured_uncached(db: Session, project_id: str | None, *,
         tel = telemetry.get(row.id)
         if tel is not None and tel.sampled == "probe":
             continue
+        if _is_block_attempt(item, tel):
+            continue
         cap_list = list(tel.capabilities or []) if tel is not None else capabilities_of(item)
         if not cap_list:
             cap_list = [harness_svc.FAMILY_OTHER]
@@ -1264,6 +1321,14 @@ def _measured_uncached(db: Session, project_id: str | None, *,
                          tokens_in=tin, tokens_out=tout)
             if version:
                 cell["binary_version"] = version
+    for tel in _piece_attempts(db, project_id, cutoff):
+        for cap in tel.capabilities or [harness_svc.FAMILY_OTHER]:
+            _add_attempt(
+                cells.setdefault((tel.vendor or UNDECLARED, tel.model or "", "", cap),
+                                 _empty_cell()),
+                signed_off=tel.outcome == "signed_off", band=tel.size_band or "M",
+                duration=tel.claim_to_finish_s, tokens_in=tel.tokens_in,
+                tokens_out=tel.tokens_out)
     out = [_cell_out(v, m, c, "project", cell)
            for (v, m, _ver, c), cell in sorted(cells.items())]
 
@@ -1357,9 +1422,10 @@ def finished_by_model(db: Session, project_id: str | None, *,
 
     The same rows `measured()` reads for its project layer: outcome set, inside the window,
     probe attempts excluded, vendor taken from the agent's declared capabilities and model
-    from the delegation. `measured()` emits a cell per capability, so summing its cells
-    counts a delegation once per capability it carries; this counts it once. A pair with no
-    finished delegation is ABSENT, never a zero.
+    from the delegation, plus one run per finished attempt at a piece of a block (a
+    block's own delegation is left out, as there). `measured()` emits a cell per
+    capability, so summing its cells counts a delegation once per capability it carries;
+    this counts it once. A pair with no finished delegation is ABSENT, never a zero.
     """
     from app.models import AttemptTelemetry
 
@@ -1368,17 +1434,20 @@ def finished_by_model(db: Session, project_id: str | None, *,
     if project_id:
         stmt = stmt.where(Delegation.project_id == project_id)
     rows = [r for r in db.scalars(stmt).all() if (_aware(r.finished_at) or cutoff) >= cutoff]
-    if not rows:
+    pieces = _piece_attempts(db, project_id, cutoff)
+    if not rows and not pieces:
         return {}
-    probes = set(db.scalars(select(AttemptTelemetry.delegation_id).where(
+    # Probes, and whole blocks: a block is measured on its pieces (GRPH-2840).
+    skipped = set(db.scalars(select(AttemptTelemetry.delegation_id).where(
         AttemptTelemetry.delegation_id.in_([r.id for r in rows]),
-        AttemptTelemetry.sampled == "probe")).all())
+        or_(AttemptTelemetry.sampled == "probe",
+            AttemptTelemetry.grain == harness_svc.GRAIN_BLOCK))).all())
     agent_ids = {r.agent_id for r in rows if r.agent_id}
     agents = ({a.id: a for a in db.scalars(select(Agent).where(Agent.id.in_(agent_ids))).all()}
               if agent_ids else {})
     out: dict[tuple[str, str], dict] = {}
     for row in rows:
-        if row.id in probes:
+        if row.id in skipped:
             continue
         agent = agents.get(row.agent_id)
         declared = (agent.capabilities or {}) if agent is not None else {}
@@ -1387,6 +1456,11 @@ def finished_by_model(db: Session, project_id: str | None, *,
         agg = out.setdefault((vendor, model), {"runs": 0, "signed_off": 0})
         agg["runs"] += 1
         agg["signed_off"] += 1 if row.outcome == "signed_off" else 0
+    for tel in pieces:
+        agg = out.setdefault((tel.vendor or UNDECLARED, tel.model or ""),
+                             {"runs": 0, "signed_off": 0})
+        agg["runs"] += 1
+        agg["signed_off"] += 1 if tel.outcome == "signed_off" else 0
     return out
 
 
@@ -1938,6 +2012,13 @@ def on_claim(db: Session, item: Item, claimant_id: str) -> None:
                 changed = True
         if changed:
             db.commit()
+        # GRPH-2840. A block's pieces are on the ledger from the moment somebody holds it.
+        from app.services import blocks
+        from app.services import pieces as pieces_svc
+
+        if blocks.is_block(item.description or ""):
+            pieces_svc.ensure(db, item)
+            db.commit()
     except Exception:  # noqa: BLE001 — never fail the claim
         logger.exception("delegation: on_claim failed for %s", item.id)
         db.rollback()
@@ -1988,6 +2069,12 @@ def on_outcome(db: Session, item: Item, outcome: str, *,
             harness_svc.purge_unfinished(db, item.project_id)
     except Exception:  # noqa: BLE001 — never fail the transition
         logger.exception("delegation: on_outcome(%s) failed for %s", outcome, item.id)
+    # GRPH-2840. The one call every ending passes through: a block's pieces end with it.
+    from app.services import pieces as pieces_svc
+
+    sent_back = bounce_reason if bounce_reason is not None else item.bounce_reason
+    pieces_svc.on_block_outcome(db, item, outcome,
+                                reason=(sent_back or "") if outcome == "bounced" else "")
 
 
 # ---- the board (D11, D19) ------------------------------------------------------------------

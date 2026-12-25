@@ -1017,6 +1017,12 @@ export interface FiledFrom {
   withdrawn?: boolean;
 }
 
+export interface ItemHolder {
+  agent: string;
+  vendor: string;
+  model: string;
+}
+
 export interface Item {
   id: string;
   project_id: string;
@@ -1036,6 +1042,9 @@ export interface Item {
   has_attestation?: boolean;
   assignee: string;
   claimed_by: string | null;
+  /** Who holds it and what they declared (GRPH-2942). Absent when nobody holds it; a vendor
+   *  or model never declared reads `undeclared`. Drawn as the row's Agent Face. */
+  holder?: ItemHolder;
   /** Who signed it off independently (GRPH-2312); null/absent until then. A CI attestation is not a sign-off. */
   reviewed_by?: string | null;
   prd_id: string | null;
@@ -3041,6 +3050,18 @@ export interface FleetDrain {
   github_rate_limits?: FleetGithubRateLimits | null;
 }
 
+export interface FleetReviewSiblings {
+  /** One row per pair: `key` is being built on `files`, which `review_key`, in review, also names. */
+  building: { id: string; key: string; title: string; builder: string | null;
+              review_id: string; review_key: string; files: string[] }[];
+  /** Items in review whose conflicted rebase no sign-off has answered. `recheck_only` false:
+   *  the head before the rebase was never signed off, so the whole item is reviewed. */
+  rechecks: { id: string; key: string; title: string; commit: string;
+              recheck_only: boolean; hunks: string[] }[];
+  /** Items building or in review that name no file, so their overlap is not known. */
+  undeclared: string[];
+}
+
 export interface FleetOverview {
   agents: FleetAgent[];
   /** Offline agents holding nothing, folded into an exact count (GRPH-1229). */
@@ -3083,6 +3104,9 @@ export interface FleetOverview {
      *  on a person (or on an agent who declares the tool), not on the next child. */
     needs_human?: boolean;
   }[];
+  /** Builds beside a review, and reviews waiting on a conflicted rebase (GRPH-2844). Absent
+   *  from a server that predates it — not "none". */
+  review_siblings?: FleetReviewSiblings;
   clusters: {
     items: string[]; areas: string[]; predicted: boolean;
     held_by: string | null; blocked_on: string | null;
@@ -3473,6 +3497,69 @@ export interface LiveBoard {
   retention_days: number;
   users: LiveUser[];
   user_counts: { user_id: string | null; label: string; online: number; total: number }[];
+  /** GRPH-P144: every stage in order with the agents working at it now. Release is always 0.
+   *  Absent on a server that predates it. */
+  stages?: LiveStageCount[];
+  /** GRPH-2935: each drain's latest held set, newest post first. Absent on an older server. */
+  held?: LiveHeldSet[];
+}
+
+/** One held-back ticket: why the drain did not hand it out (GRPH-2935). */
+export interface LiveHeldItem {
+  item: string;
+  kind: string;
+  detail: string;
+}
+
+/** A drain's last held set. `reported: false` (items null) is a notice that carried no held
+ *  field — "not reported", never "held nothing". */
+export interface LiveHeldSet {
+  drain: string | null;
+  prd_id: string | null;
+  reported: boolean;
+  items: LiveHeldItem[] | null;
+  posted_at: string | null;
+}
+
+/** The seven stages, in order, as `backend/app/services/live_stage.py:STAGES` names them.
+ *  The server derives a ticket's stage; the frontend only reads it. */
+export const LIVE_STAGES = ["spec", "plan", "build", "review", "merge", "release", "learn"] as const;
+export type LiveStage = (typeof LIVE_STAGES)[number];
+
+export interface LiveStageCount {
+  stage: LiveStage;
+  agents: number;
+}
+
+/** GET /live/stages — the Dashboard's Stage Strip for one project. Like every Live read it is
+ *  the state as of `served_at`, the time the read was taken; it may trail the rooms by a poll. */
+export interface LiveStages {
+  served_at: string;
+  project_id: string;
+  /** Who is on now (GRPH-2936). Not the sum of `stages`: one agent can work at two stages,
+   *  or at none. Absent from a server that predates it — unknown, never 0. */
+  online_agents?: number;
+  stages: LiveStageCount[];
+}
+
+/** How a room's project relates to the filter's project: itself, it links out, it is linked in, or both. */
+export type LiveRoomDirection = "self" | "out" | "in" | "both";
+
+/** One room on GET /live/rooms: a project in the filter set and its full Live board. */
+export interface LiveRoom {
+  project_id: string;
+  name: string;
+  direction: LiveRoomDirection;
+  board: LiveBoard;
+}
+
+/** GET /live/rooms (GRPH-P144): one project and every project linked to it, one link deep.
+ *  A linked project the caller cannot read, or one reached only through a link of a link, has
+ *  no room at all. The home project's room is always first. */
+export interface LiveRooms {
+  served_at: string;
+  project_id: string;
+  rooms: LiveRoom[];
 }
 
 export interface LiveUser {
@@ -3532,6 +3619,10 @@ export interface LiveAgent {
   key: string;
   label: string;
   role: string | null;
+  /** From `Agent.capabilities`; the word `"undeclared"` when the agent declared none.
+   *  Absent on a server that predates GRPH-P144. */
+  vendor?: string;
+  model?: string;
   state: string;
   /** Quarantine verdict, shown apart from presence: a quarantined agent is always `offline`. */
   quarantined?: boolean;
@@ -3554,9 +3645,30 @@ export interface LiveAgent {
     id: string;
     title: string;
     status: string;
+    /** Which claim this row is: the build lease or a review claim (GRPH-1001). A ticket
+     *  in review appears on its builder's row as `build` and its reviewer's as `review`.
+     *  Absent on a server that predates it; read as `build`. */
+    hold?: "build" | "review";
     phase: string;
     phase_basis: string;
     pr: { state: "recorded" | "unrecorded"; url?: string };
+    /** GRPH-P144, server-derived. `null` is a done ticket past Merge with nothing later
+     *  recorded — never Release. Absent on a server that predates it. */
+    stage?: LiveStage | null;
+    blocked?: boolean;
+    bounces?: number;
+    escalated?: boolean;
+    /** GRPH-2937: tracker order (`sort_order`, then `number`) and grouping. Null when the
+     *  ticket is not stored; absent on a server that predates it. */
+    sort_order?: number | null;
+    number?: number | null;
+    kind?: string | null;
+    prd?: string | null;
+    line?: string | null;
+    /** `waits.question_state` for the ticket: a person is needed, an agent is checking
+     *  context, or null — a plain block (a dependency, a gate) that claims neither.
+     *  `blocked` alone is true for any recorded blocker and cannot tell these apart. */
+    question_state?: "checking" | "response_needed" | null;
   }[];
 }
 
@@ -5142,4 +5254,34 @@ export interface ImpactReport {
   fixed_without_you: ImpactFixed;
   delivery: ImpactDelivery;
   human_attention: ImpactAttention;
+}
+
+/** One piece of a block (GRPH-2840). A null is "not reported", never zero. */
+export interface ItemPiece {
+  id: string;
+  key: string;
+  job: string;
+  touchpoints: string[];
+  state: "done" | "running" | "waiting";
+  tier: string | null;
+  vendor: string | null;
+  model: string | null;
+  /** Who made the latest attempt; null when there is none. */
+  by: "subagent" | "parent" | null;
+  attempts: number;
+  tokens_in: number | null;
+  tokens_out: number | null;
+  /** How many attempts the token sums cover. */
+  tokens_reported: number;
+  commits: string[];
+  /** Why it last came back to the block parent, while it is still there. */
+  returned: string | null;
+  outcome: string | null;
+}
+
+export interface ItemPieces {
+  item: string;
+  /** Null when the item is not a block; empty when its block record cannot be read. */
+  pieces: ItemPiece[] | null;
+  counts: Record<ItemPiece["state"], number> | null;
 }
