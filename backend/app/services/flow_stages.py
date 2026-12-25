@@ -16,7 +16,9 @@ same way `live_stage.derive_stage` derives the board's stage. Rewriting an item 
 stage it is already in writes nothing, so a repeated update is not a second row.
 
 `backfill()` rebuilds rows from the event log for history written before the recorder
-existed. Those rows are marked `derived`, and a second run writes nothing new.
+existed. Those rows are marked `derived`, and a second run writes nothing new. The app runs
+it once per box at boot (`backfill_once`), and until that has finished `coverage` reports the
+time before the first live row as not measured.
 
 RETENTION (GRPH-2978). A closed row is kept `flow_stage_retention_days` (180) after it ends,
 then `purge_expired()` deletes it and writes the horizon it purged to into the event log. A
@@ -339,7 +341,8 @@ _STATUS_STAGE = {"in_progress": BUILDING, "review": WAITING_FOR_REVIEW, "blocked
                  "next": READY}
 
 
-def _event_stage(ev: Event) -> str | None:
+def _event_stage(ev) -> str | None:
+    """`ev` is an `Event` or a row carrying its `action` and `meta`."""
     if ev.action in _ACTION_STAGE:
         return _ACTION_STAGE[ev.action]
     status = (ev.meta or {}).get("status") if isinstance(ev.meta, dict) else None
@@ -359,21 +362,41 @@ def backfill(db: Session, *, project_id: str | None = None) -> int:
     nothing. History stops where the live record starts — the first live row's start — so the
     two never overlap. An item the log says nothing about gets nothing, not an invented
     stage.
-    """
-    from app.services import fleet as fleet_svc
 
-    stmt = select(Item)
+    Reads and commits a chunk of items at a time. `events.target_id` has no index, so a read
+    per item would scan the whole log once per item, at boot. A run that dies part way keeps
+    the chunks it finished, and the next run skips them.
+    """
+    stmt = select(Item.id).order_by(Item.id)
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
     horizon = retention_horizon(db)
+    ids = list(db.scalars(stmt).all())
     written = 0
-    for item in db.scalars(stmt).all():
-        rows = rows_for(db, item.id)
+    for at in range(0, len(ids), _CHUNK):
+        written += _backfill_chunk(db, ids[at:at + _CHUNK], horizon)
+        db.commit()
+    return written
+
+
+def _backfill_chunk(db: Session, ids: list[str], horizon: datetime | None) -> int:
+    from app.services import fleet as fleet_svc
+
+    rows_by: dict[str, list[FlowStage]] = {i: [] for i in ids}
+    for row in db.scalars(select(FlowStage).where(FlowStage.item_id.in_(ids))
+                          .order_by(FlowStage.started_at, FlowStage.id)):
+        rows_by[row.item_id].append(row)
+    events_by: dict[str, list] = {i: [] for i in ids}
+    for ev in db.execute(select(Event.target_id, Event.ts, Event.action, Event.meta)
+                         .where(Event.target_id.in_(ids)).order_by(Event.ts, Event.id)):
+        events_by[ev.target_id].append(ev)
+    written = 0
+    for item in db.scalars(select(Item).where(Item.id.in_(ids))).all():
+        rows = rows_by[item.id]
         if any(r.derived for r in rows):
             continue
         cutoff = _aware(rows[0].started_at) if rows else None
-        evs = db.scalars(select(Event).where(Event.target_id == item.id)
-                         .order_by(Event.ts, Event.id)).all()
+        evs = events_by[item.id]
         steps: list[tuple[datetime, str | None]] = []
         built = False
         for ev in evs:
@@ -414,6 +437,29 @@ def backfill(db: Session, *, project_id: str | None = None) -> int:
         for r in new_rows:
             db.add(r)
         written += len(new_rows)
+    return written
+
+
+#: The audit action that says this box's history has been backfilled, start to finish.
+BACKFILLED = "flow_stages_backfilled"
+
+
+def backfill_complete(db: Session) -> bool:
+    return db.scalar(select(Event.id).where(Event.action == BACKFILLED).limit(1)) is not None
+
+
+def backfill_once(db: Session) -> int | None:
+    """Backfill the whole box the first time, and record that it finished. Commits.
+
+    Returns the rows written, or None when an earlier run already finished. The marker is
+    written only after every item was read, so a run that fails is tried again at the next
+    boot and `coverage` keeps saying the older period is not measured until one succeeds.
+    """
+    if backfill_complete(db):
+        return None
+    written = backfill(db)
+    db.add(Event(actor_type="system", actor_label="flow_stages", surface="system",
+                 action=BACKFILLED, target_type="flow_stages", meta={"written": written}))
     db.commit()
     return written
 
@@ -488,8 +534,9 @@ def coverage(db: Session, project_id: str, start: datetime, end: datetime | None
     `measured_from` is the later of the retention horizon and the start of what the record
     could ever know: the first event the log holds for the project or its first stage row,
     whichever is earlier. A period starting before it is not measured, and `reason` says why
-    (`retention`: its rows were deleted; `log`: the log no longer covers it). A reader shows
-    such a period as not measured, never as zero hours.
+    (`retention`: its rows were deleted; `log`: the log no longer covers it; `backfill`: the
+    log may cover it, but `backfill_once` has not finished, so only time from the first live
+    row on is measured). A reader shows such a period as not measured, never as zero hours.
     """
     first_event = db.scalar(select(func.min(Event.ts)).where(Event.project_id == project_id))
     first_row = db.scalar(select(func.min(FlowStage.started_at))
@@ -501,7 +548,14 @@ def coverage(db: Session, project_id: str, start: datetime, end: datetime | None
     measured_from, reason = log_from, "log"
     if horizon is not None and log_from is not None and horizon > log_from:
         measured_from, reason = horizon, "retention"
-    measured = log_from is not None and start >= measured_from
+    if log_from is not None and not backfill_complete(db):
+        # The log's start is only the record's start once the log has been read. A derived
+        # row does not count here: an unfinished run has written some items' and not others'.
+        live_from = _aware(db.scalar(select(func.min(FlowStage.started_at)).where(
+            FlowStage.project_id == project_id, FlowStage.derived.is_(False))))
+        if live_from is None or live_from > measured_from:
+            measured_from, reason = live_from, "backfill"
+    measured = measured_from is not None and start >= measured_from
     return {"measured": measured,
             "measured_from": measured_from.isoformat() if measured_from else None,
             "reason": None if measured else reason,
