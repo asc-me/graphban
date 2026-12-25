@@ -279,6 +279,92 @@ def documents_to_store(db: Session, project_id: str) -> list[tuple]:
     return out
 
 
+STORE_CHANGED = "changed in the store, not imported"
+
+
+def render_document(doc) -> str:
+    """An export-only document as a stored file: front matter naming its id, kind and version,
+    then the body. Nothing in this block is ever read back into the ledger."""
+    from app.services import documents as doc_svc
+
+    return ("---\n"
+            f"graphban_id: {doc.id}\n"
+            f"kind: {doc.kind}\n"
+            f"version: {doc.version}\n"
+            "---\n") + doc_svc.body_text(doc)
+
+
+def _ours(db: Session, project_id: str, doc, text: str) -> bool:
+    """Whether `text` is a file this box wrote for `doc`'s document: it hashes to the rendering
+    of the row its front matter names, or of an earlier version of the same document. A file
+    written before front matter (GRPH-3021) matches the bare body of one of those rows."""
+    from sqlalchemy import select
+
+    from app.models import Document
+    from app.services import documents as doc_svc
+
+    have = content_hash(text.encode("utf-8"))
+    rows = list(db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == doc.kind,
+        Document.set_id == doc.set_id, Document.screen == doc.screen)))
+    if doc.kind == doc_svc.REFERENCE:
+        rows = [r for r in rows if r.title == doc.title]
+    named = parse_front_matter_id(text)
+    if named:
+        rows = [r for r in rows if r.id == named]
+    for r in rows:
+        if have == content_hash(render_document(r).encode("utf-8")):
+            return True
+        if not named and have == content_hash(doc_svc.body_text(r).encode("utf-8")):
+            return True
+    return False
+
+
+def document_plan(db: Session, project_id: str, store: SpecStore) -> list[dict]:
+    """One entry per export-only document: `{doc, path, data, state, file_hash, error}`.
+
+    `state` is `absent` (nothing at the path), `in_sync` (the file is this row's rendering),
+    `behind` (the file is one this box wrote for an older row: safe to overwrite), or
+    `changed` (the file no longer hashes to any ledger row: a person edited it in the store).
+    A changed file is never imported, and is not overwritten unless a person exports it again.
+    A file the store cannot read is `changed` too, with the reason: it is not written over.
+    """
+    out = []
+    for doc, path in documents_to_store(db, project_id):
+        data = render_document(doc).encode("utf-8")
+        entry = {"doc": doc, "path": path, "data": data, "state": "absent",
+                 "file_hash": None, "error": ""}
+        try:
+            got = store.get(path)
+        except Unreadable as e:
+            entry.update(state="changed", error=str(e))
+            out.append(entry)
+            continue
+        if got is not None:
+            entry["file_hash"] = content_hash(got)
+            try:
+                text = got.decode("utf-8")
+            except UnicodeDecodeError as e:
+                entry.update(state="changed", error=_read_error(e))
+                out.append(entry)
+                continue
+            if entry["file_hash"] == content_hash(data):
+                entry["state"] = "in_sync"
+            elif _ours(db, project_id, doc, text):
+                entry["state"] = "behind"
+            else:
+                entry["state"] = "changed"
+        out.append(entry)
+    return out
+
+
+def store_changed_entry(e: dict) -> dict:
+    doc = e["doc"]
+    return {"path": e["path"], "id": doc.id, "kind": doc.kind, "title": doc.title,
+            "version": doc.version, "ledger_hash": content_hash(e["data"]),
+            "file_hash": e["file_hash"], "error": e["error"], "state": STORE_CHANGED}
+
+
 class _PutFailed(Exception):
     pass
 
@@ -292,7 +378,7 @@ def render_manifest(entries: list[dict]) -> bytes:
 
 
 def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None,
-         backend: SpecStore | None = None) -> dict:
+         backend: SpecStore | None = None, export: set[str] | frozenset = frozenset()) -> dict:
     """One sync run against `backend` (the configured adapter, rooted at the project; a local
     folder at `root_dir` when none is passed).
 
@@ -301,6 +387,10 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
     stops, keeps what it wrote, writes no manifest, changes no ledger row, and is reported
     `export_status: failed` with `written` (GRPH-3017). The manifest is rendered from the
     ledger and written whole, last; an existing one is never read.
+
+    Everything outside `PRDs/` is export-only (GRPH-3022). A file there that no longer hashes
+    to a ledger row is reported in `store_changed` and left as it is: it is not imported, and
+    it is written over only when its path is in `export` (a person chose to export again).
     """
     if backend is None:
         if root_dir is None:
@@ -308,7 +398,7 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
         backend = LocalFolderBackend(root_dir)
     report = {"exported": [], "imported": [], "updated_db": [], "updated_file": [], "conflicts": [], "in_sync": 0,
               "conflict_details": [], "export_status": "ok", "read_failures": [], "written": 0,
-              "error": ""}
+              "error": "", "store_changed": []}
 
     prds = prd_svc.list_prds(db, project_id=project_id)
     states = {s.prd_id: s for s in db.query(SyncState).filter(SyncState.prd_id.in_([p.id for p in prds])).all()}
@@ -411,11 +501,15 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
 
         # 4. The other document kinds, export-only (GRPH-3021): the governing preamble, the
         #    newest version of each reference document, and each contract this project owns.
-        from app.services import documents as doc_svc
-
+        #    A file a person edited in the store is reported, not imported and not written
+        #    over, until a person exports that path again (GRPH-3022).
         exported_docs = []
-        for doc, path in documents_to_store(db, project_id):
-            put(path, doc_svc.body_text(doc).encode("utf-8"))
+        for e in document_plan(db, project_id, backend):
+            doc, path = e["doc"], e["path"]
+            if e["state"] == "changed" and path not in export:
+                report["store_changed"].append(store_changed_entry(e))
+            else:
+                put(path, e["data"])
             exported_docs.append({"id": doc.id, "kind": doc.kind, "title": doc.title,
                                   "version": doc.version, "content_hash": doc.content_hash,
                                   "path": path})

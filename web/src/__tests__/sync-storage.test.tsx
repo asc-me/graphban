@@ -208,7 +208,7 @@ describe("Sync storage panel on Specs (GRPH-1320)", () => {
     expect(await screen.findByTestId("row-sync-P-1")).toHaveTextContent("conflict");
     await userEvent.click(within(panel()).getByRole("button", { name: "Run sync" }));
     await waitFor(() => expect(screen.getByTestId("row-sync-P-1")).toHaveTextContent("in sync"));
-    expect(runSyncStorage).toHaveBeenCalledWith("core");
+    expect(runSyncStorage).toHaveBeenCalledWith("core", undefined); // a plain run exports nothing over a store edit
     expect(screen.getByTestId("last-run")).toHaveTextContent("export failed; the ledger was left as it was");
   });
 
@@ -218,6 +218,25 @@ describe("Sync storage panel on Specs (GRPH-1320)", () => {
     await userEvent.click(within(panel()).getByRole("button", { name: "Open sync report" }));
     expect(await screen.findByTestId("conflict-page")).toHaveTextContent("/prds/conflict/P-1");
     expect((lastState as { report: { conflicts: string[] } }).report.conflicts).toEqual(["P-1"]);
+  });
+
+  it("lists a file changed in the store as not imported, and exports it again only on a choice (GRPH-3022)", async () => {
+    const changed = {
+      path: "references/Audit.md", id: "DOC-1", kind: "reference", title: "Audit", version: 1,
+      ledger_hash: "aaa", file_hash: "bbb", error: "", state: "changed in the store, not imported" as const,
+    };
+    syncStorage.mockImplementation(async () => status({ report: { ...conflictReport, store_changed: [changed] } }));
+    runSyncStorage.mockImplementation(async () =>
+      status({ report: { ...conflictReport, store_changed: [] }, run: { ...conflictReport, store_changed: [] } }),
+    );
+    renderList();
+    const list = await screen.findByTestId("store-changed");
+    expect(list).toHaveTextContent("references/Audit.md");
+    expect(list).toHaveTextContent("changed in the store, not imported");
+    expect(runSyncStorage).not.toHaveBeenCalled();
+    await userEvent.click(within(list).getByRole("button", { name: "Export again" }));
+    await waitFor(() => expect(runSyncStorage).toHaveBeenCalledWith("core", ["references/Audit.md"]));
+    await waitFor(() => expect(screen.queryByTestId("store-changed")).not.toBeInTheDocument());
   });
 
   it("names the local adapter and no endpoint or bucket (GRPH-3018)", async () => {
