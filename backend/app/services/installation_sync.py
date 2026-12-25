@@ -313,7 +313,7 @@ def _mint_origin_here(db: Session, inst: Installation, repo_name: str,
                         if e.reset_at else None)
             return TokenResult(status="refused", reason="rate_limited", detail=e.detail,
                                reset_at=reset_at, forge="origin", holder="box")
-        unknown = e.code in ("origin_unreachable", "origin_error")
+        unknown = e.code in (origin_app.UNREACHABLE, "origin_error")
         return TokenResult(status="unknown" if unknown else "refused",
                            reason=e.code, detail=e.detail, forge="origin", holder="box")
     return TokenResult(status="ok", token=minted.token,

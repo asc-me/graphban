@@ -362,11 +362,15 @@ export function InstallationsSection() {
 }
 
 /**
- * Install the Origin App on this box (GRPH-P136 "Origin", parts 4 and 5). The person uploads the
+ * Install the Origin App on this box (GRPH-P136 "Origin", parts 4, 5 and 7). The person uploads the
  * App's private key with its app id; the box mints one test token before it saves anything.
  * After a failed test mint the form keeps the app id and never the key: the key field is
  * emptied, the mutation is reset so its variables do not hold the key either, and the person
  * uploads the key again on the next attempt. Each attempt is judged alone.
+ *
+ * After any failure the form keeps the app id (part 7). The failure shown is the box's own
+ * sentence: a timeout or a 5xx reads "Origin could not be reached (…). Try again.", and a
+ * rejection reads "The test token mint failed…" with Origin's error text quoted.
  */
 export function OriginAppInstallForm() {
   const install = useInstallOriginApp();
