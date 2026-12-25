@@ -3488,6 +3488,45 @@ export interface LiveBoard {
   retention_days: number;
   users: LiveUser[];
   user_counts: { user_id: string | null; label: string; online: number; total: number }[];
+  /** GRPH-P144: every stage in order with the agents working at it now. Release is always 0.
+   *  Absent on a server that predates it. */
+  stages?: LiveStageCount[];
+}
+
+/** The seven stages, in order, as `backend/app/services/live_stage.py:STAGES` names them.
+ *  The server derives a ticket's stage; the frontend only reads it. */
+export const LIVE_STAGES = ["spec", "plan", "build", "review", "merge", "release", "learn"] as const;
+export type LiveStage = (typeof LIVE_STAGES)[number];
+
+export interface LiveStageCount {
+  stage: LiveStage;
+  agents: number;
+}
+
+/** GET /live/stages — the Dashboard's Stage Strip for one project. */
+export interface LiveStages {
+  project_id: string;
+  stages: LiveStageCount[];
+}
+
+/** How a room's project relates to the filter's project: itself, it links out, it is linked in, or both. */
+export type LiveRoomDirection = "self" | "out" | "in" | "both";
+
+/** One room on GET /live/rooms: a project in the filter set and its full Live board. */
+export interface LiveRoom {
+  project_id: string;
+  name: string;
+  direction: LiveRoomDirection;
+  board: LiveBoard;
+}
+
+/** GET /live/rooms (GRPH-P144): one project and every project linked to it, one link deep.
+ *  A linked project the caller cannot read, or one reached only through a link of a link, has
+ *  no room at all. The home project's room is always first. */
+export interface LiveRooms {
+  served_at: string;
+  project_id: string;
+  rooms: LiveRoom[];
 }
 
 export interface LiveUser {
@@ -3547,6 +3586,10 @@ export interface LiveAgent {
   key: string;
   label: string;
   role: string | null;
+  /** From `Agent.capabilities`; the word `"undeclared"` when the agent declared none.
+   *  Absent on a server that predates GRPH-P144. */
+  vendor?: string;
+  model?: string;
   state: string;
   /** Quarantine verdict, shown apart from presence: a quarantined agent is always `offline`. */
   quarantined?: boolean;
@@ -3572,6 +3615,12 @@ export interface LiveAgent {
     phase: string;
     phase_basis: string;
     pr: { state: "recorded" | "unrecorded"; url?: string };
+    /** GRPH-P144, server-derived. `null` is a done ticket past Merge with nothing later
+     *  recorded — never Release. Absent on a server that predates it. */
+    stage?: LiveStage | null;
+    blocked?: boolean;
+    bounces?: number;
+    escalated?: boolean;
   }[];
 }
 

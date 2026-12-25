@@ -2516,6 +2516,34 @@ export function useLive(projectId?: string, user?: string | null) {
   });
 }
 
+/** The Live rooms (GRPH-P144): one project and its linked projects, each with its board.
+ *  Polls at the interval the server reports, like the single board. */
+export function useLiveRooms(projectId?: string) {
+  const [intervalMs, setIntervalMs] = React.useState(50_000);
+  return useQuery({
+    queryKey: ["live-rooms", projectId],
+    queryFn: async () => {
+      const res = await api.liveRooms(projectId!);
+      const secs = res.rooms[0]?.board.heartbeat_interval_seconds ?? 0;
+      if (secs > 0) setIntervalMs(secs * 1000);
+      return res;
+    },
+    refetchInterval: intervalMs,
+    enabled: !!projectId,
+  });
+}
+
+/** The Stage Strip for one project (GRPH-P144): agents working at each stage now. Polled at
+ *  heartbeat cadence like the board it is read from. */
+export function useLiveStages(projectId?: string) {
+  return useQuery({
+    queryKey: ["live-stages", projectId],
+    queryFn: () => api.liveStages(projectId!),
+    refetchInterval: 50_000,
+    enabled: !!projectId,
+  });
+}
+
 /** The Runs report (GRPH-2215). Polled slowly: a run changes at drain cadence, not per call. */
 export function useRuns(projectId: string | undefined, filter: RunsFilter = {}) {
   return useQuery({
