@@ -3,6 +3,7 @@
   "skills": [
     "graphban-answer",
     "graphban-ci-audit",
+    "graphban-ci-speed",
     "graphban-delegation",
     "graphban-grill",
     "graphban-orient",
@@ -13,6 +14,7 @@
     "graphban-rules-import",
     "graphban-scan",
     "graphban-ship",
+    "graphban-slowdowns",
     "graphban-unstick",
     "graphban-wave",
     "graphban-work",

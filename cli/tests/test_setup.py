@@ -868,6 +868,7 @@ def test_setup_installs_every_shipped_skill(tmp_path, wired):
     assert "graphban-grill" in slugs
     assert "graphban-wave" in slugs
     assert "graphban-answer" in slugs
+    assert "graphban-slowdowns" in slugs and "graphban-ci-speed" in slugs  # GRPH-2988
     for slug in slugs:
         body = setup_mod.skill_source(slug).read_text()
         for rel in setup_mod.SKILL_DEST_DIRS:
@@ -2134,6 +2135,7 @@ def test_the_image_manifest_lists_the_shipped_skills():
     manifest = json.loads((root / "backend/scripts/gban_skills.json").read_text())
     shipped = {p.name for p in (root / "cli/src/gban/skills").iterdir() if p.is_dir()}
     assert set(manifest["skills"]) == shipped
+    assert {"graphban-slowdowns", "graphban-ci-speed"} <= set(manifest["skills"])  # GRPH-2988
 
 
 def test_unscoped_configured_key_is_replaced_by_a_project_scoped_mint(tmp_path, wired):

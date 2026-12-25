@@ -90,6 +90,8 @@ def render(page: dict, prog: str = "gban") -> str:
                              + (f" and {len(items) - 10} more" if len(items) > 10 else ""))
             if f.get("try"):
                 lines.append(f"         try: {f['try']}")
+            if f.get("skill"):
+                lines.append(f"         skill: {f['skill']}")
     slowest = page.get("slowest") or []
     if slowest:
         lines.append("     slowest:")
