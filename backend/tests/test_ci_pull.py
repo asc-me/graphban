@@ -335,7 +335,7 @@ def test_no_token_makes_no_request_and_says_so(db, client, monkeypatch):
     db.refresh(item)
     assert _suite(item) == []
     error = client.get("/health").json()["ci_pull"]["last_error"]
-    assert error == "the box could not read GitHub checks: no token is set"
+    assert error == ci_pull.NO_TOKEN
     with pytest.raises(items_svc.MissingAttestation) as exc:
         items_svc.update_item(db, item.id, status="done")
     assert error in str(exc.value)
@@ -1003,7 +1003,7 @@ def test_a_headless_pr_with_no_token_is_told_the_token_is_missing(db, client, mo
     db.refresh(item)
     assert _suite(item) == []
     error = client.get("/health").json()["ci_pull"]["last_error"]
-    assert error == "the box could not read GitHub checks: no token is set"
+    assert error == ci_pull.NO_TOKEN
     with pytest.raises(items_svc.MissingAttestation) as exc:
         items_svc.update_item(db, item.id, status="done")
     assert error in str(exc.value)
@@ -1395,3 +1395,210 @@ def test_a_cached_origin_token_origin_refuses_is_dropped_so_the_next_poll_mints(
     assert minted == ["oit_mint_1", "oit_mint_2"]
     assert calls[-1]["headers"]["Authorization"] == "Bearer oit_mint_2"
     assert _suite(item)[0][1][0]["passed"] is True
+
+
+# ---- the GitHub holder (GRPH-2857) ------------------------------------------------------
+#
+# A repository-scoped token from whoever holds the GitHub key: this box's App mints, an
+# org-held installation is pulled. Once a holder exists, a missing token is a sentence and no
+# call — never `GITHUB_TOKEN`, never the unauthenticated budget.
+
+GH_REPO = "github.com/asc-me/graphban"
+
+
+def _install_github(db, *, holder="org", repo=GH_REPO, project_id="core", ins_id="ins_github"):
+    from app.models import Installation, InstallationGrant
+    from app.services.registration import deployment_id
+    inst = Installation(id=ins_id, shelf="forge", connector="github", holder=holder,
+                        holder_deployment_id=deployment_id(db) if holder == "box" else None)
+    db.add(inst)
+    db.flush()
+    db.add(InstallationGrant(installation_id=ins_id, project_id=project_id, repo_url=repo))
+    db.commit()
+    return inst
+
+
+def _pull_token(monkeypatch, result=None):
+    from app.services import installation_sync
+    calls = []
+
+    def fake(db, *, installation_id, repo, transport=None):
+        calls.append((installation_id, repo))
+        return result or installation_sync.TokenResult(
+            status="ok", token="ghs_org", expires_at="2099-01-01T00:00:00Z", forge="github")
+
+    monkeypatch.setattr(installation_sync, "installation_token", fake)
+    return calls
+
+
+def _connect_app(db, monkeypatch):
+    """This box holds the App's key. Signing is faked: the JWT is not what is under test."""
+    from app.models import GitHubApp
+    from app.services import github_app
+    db.add(GitHubApp(id=github_app.SINGLETON_ID, app_id="42", slug="gb", owner="asc-me",
+                     private_key="sealed-key"))
+    db.commit()
+    monkeypatch.setattr(github_app, "app_jwt", lambda row: "app-jwt")
+    posts = []
+
+    def post(url, headers=None, json=None, timeout=None):
+        posts.append({"url": url, "headers": headers or {}, "json": json})
+        return _Resp(201, {"token": f"ghs_box_{len(posts)}", "expires_at": "2099-01-01T00:00:00Z"})
+
+    monkeypatch.setattr(ci_pull.httpx, "post", post)
+    return posts
+
+
+def _app_responder(checks):
+    def responder(url, headers):
+        if url.endswith("/repos/asc-me/graphban/installation"):
+            assert headers["Authorization"] == "Bearer app-jwt"
+            return _Resp(200, {"id": 777})
+        return checks(url, headers)
+    return responder
+
+
+def test_an_org_held_installation_is_pulled_and_its_token_reads_the_checks(db, monkeypatch):
+    """Removing the token call fails this: the box-wide `GITHUB_TOKEN` would be sent."""
+    head = _sha("holder-org-green")
+    item = _item(db, head=head)
+    _install_github(db)
+    pulls = _pull_token(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert pulls == [("ins_github", GH_REPO)]
+    assert [c["headers"]["Authorization"] for c in calls] == ["Bearer ghs_org"]
+    db.refresh(item)
+    [(receipt, preds)] = _suite(item)
+    assert receipt["adapter"] == "github-checks"
+    assert preds[0]["passed"] is True
+
+
+def test_with_the_token_removed_from_the_holder_nothing_is_written_and_the_holder_is_named(
+        db, client, monkeypatch):
+    """Acceptance: `ci_pull` with the token removed from the holder writes no `suite_green`
+    and names the missing holder. `GITHUB_TOKEN` is set and is not the fallback."""
+    from app.services import installation_sync
+    item = _item(db, head=_sha("holder-org-gone"))
+    _install_github(db)
+    _pull_token(monkeypatch, installation_sync.TokenResult(
+        status="refused", reason="org_secret_missing", org_secret_gone=True))
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert calls == []  # no GitHub call at all, authenticated or not
+    db.refresh(item)
+    assert _suite(item) == []
+    error = client.get("/health").json()["ci_pull"]["last_error"]
+    assert "no token from the holder (the org)" in error
+    assert "org_secret_missing" in error
+    with pytest.raises(items_svc.MissingAttestation) as exc:
+        items_svc.update_item(db, item.id, status="done")
+    assert "the holder (the org)" in str(exc.value)
+
+
+def test_a_box_that_holds_the_app_mints_a_repository_scoped_token_and_reuses_it(
+        db, monkeypatch):
+    posts = _connect_app(db, monkeypatch)
+    first = _item(db, head=_sha("holder-box-1"))
+    calls = _github(monkeypatch, _app_responder(
+        lambda url, headers: _Resp(200, _body(_check("ci")))))
+    ci_pull.run_once(db, now=0)
+    assert len(posts) == 1
+    assert posts[0]["url"] == "https://api.github.com/app/installations/777/access_tokens"
+    assert posts[0]["json"]["repositories"] == ["graphban"]
+    assert set(posts[0]["json"]["permissions"].values()) == {"read"}
+    checks = [c for c in calls if "/check-runs" in c["url"]]
+    assert [c["headers"]["Authorization"] for c in checks] == ["Bearer ghs_box_1"]
+    db.refresh(first)
+    assert _suite(first)[0][1][0]["passed"] is True
+
+    # A second head inside the token's hour: no second mint.
+    second = _item(db, head=_sha("holder-box-2"))
+    ci_pull.run_once(db, now=120)
+    assert len(posts) == 1
+    db.refresh(second)
+    assert _suite(second)[0][1][0]["passed"] is True
+
+
+def test_a_401_on_a_minted_token_drops_it_and_the_next_pass_mints(db, monkeypatch):
+    posts = _connect_app(db, monkeypatch)
+    item = _item(db, head=_sha("holder-box-401"))
+    answers = iter([_Resp(401, {}), _Resp(200, _body(_check("ci")))])
+    _github(monkeypatch, _app_responder(lambda url, headers: next(answers)))
+    ci_pull.run_once(db, now=0)
+    assert len(posts) == 1 and _suite(item) == []
+    ci_pull.run_once(db, now=120)
+    assert len(posts) == 2
+    db.refresh(item)
+    assert _suite(item)[0][1][0]["passed"] is True
+
+
+def test_the_box_seat_without_its_key_names_this_box_and_makes_no_call(db, monkeypatch):
+    item = _item(db, head=_sha("holder-box-keyless"))
+    _install_github(db, holder="box")
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert calls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "the holder for asc-me/graphban is this box, and it holds no GitHub App key" in (
+        ci_pull.last_error() or "")
+
+
+def test_the_app_not_installed_on_the_repository_is_named_and_no_token_is_spent(
+        db, monkeypatch):
+    posts = _connect_app(db, monkeypatch)
+    item = _item(db, head=_sha("holder-box-absent"))
+    calls = _github(monkeypatch, lambda url, headers: _Resp(404, {}))
+    ci_pull.run_once(db, now=0)
+    assert posts == []
+    assert [c["url"] for c in calls] == [
+        "https://api.github.com/repos/asc-me/graphban/installation"]
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "is not installed on asc-me/graphban" in (ci_pull.last_error() or "")
+
+
+def test_a_repository_no_installation_grants_is_not_read_with_github_token(db, monkeypatch):
+    item = _item(db, head=_sha("holder-ungranted"))
+    _install_github(db, repo="github.com/someone/else")
+    pulls = _pull_token(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert calls == [] and pulls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "no GitHub installation is granted on asc-me/graphban" in (ci_pull.last_error() or "")
+
+
+@pytest.mark.parametrize("headers,body", [
+    ({"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1"}, {}),
+    ({}, {"message": "You have exceeded a secondary rate limit."}),
+])
+def test_every_kind_of_rate_limited_403_stays_off_the_actions_route(db, monkeypatch, headers,
+                                                                    body):
+    """A primary limit whose reset already passed, and a secondary limit that sends no
+    header, are budgets too: neither is a route this token cannot read."""
+    item = _item(db, head=_sha(f"limited-{sorted(headers)}"))
+    _install_github(db)
+    _pull_token(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers_: _Resp(403, body, headers=headers))
+    ci_pull.run_once(db, now=0)
+    assert all("/actions/" not in c["url"] for c in calls)
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "rate limited" in (ci_pull.last_error() or "")
+
+
+def test_a_holder_rate_limit_makes_no_github_call(db, monkeypatch):
+    from app.services import installation_sync
+    item = _item(db, head=_sha("holder-backoff"))
+    _install_github(db)
+    _pull_token(monkeypatch, installation_sync.TokenResult(
+        status="refused", reason="rate_limited", reset_at="2099-01-01T00:00:00Z"))
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert calls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "rate_limited" in (ci_pull.last_error() or "")
