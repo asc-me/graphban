@@ -5472,9 +5472,25 @@ def _branch_only_paths(db: Session, dependent: Item, blocker: Item) -> tuple[lis
         return [], False
     if not shared or not dependent.branch or blocker.branch:
         return [], True
-    known = set(db.scalars(select(CodeNode.path).where(
-        CodeNode.project_id.in_(projects), CodeNode.path.in_(shared))))
-    return [p for p in shared if p not in known], True
+    # A touchpoint names a file, a directory (`dir/`) or a symbol (`file::name`), and the code
+    # map holds files and symbols (GRPH-2973). A directory is on the base when anything under
+    # it is; a symbol when its file is. An exact `IN` read reported every directory missing.
+    return [p for p in shared if not _described_on_base(db, projects, p)], True
+
+
+def _described_on_base(db: Session, projects: set[str], touchpoint: str) -> bool:
+    """Whether the code map of the base describes `touchpoint`, or anything it contains."""
+    from app.models import CodeNode
+
+    base = touchpoint.split("::", 1)[0].rstrip("/")
+    if not base:
+        return False
+    return db.scalar(select(CodeNode.id).where(
+        CodeNode.project_id.in_(projects),
+        or_(CodeNode.path == touchpoint, CodeNode.path == base,
+            CodeNode.path.startswith(base + "/", autoescape=True),
+            CodeNode.path.startswith(base + "::", autoescape=True)),
+    ).limit(1)) is not None
 
 
 def _cannot_start_reasons(db: Session, dependent: Item, blocker: Item) -> tuple[list[str], list[str]]:
