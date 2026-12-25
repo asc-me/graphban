@@ -306,9 +306,13 @@ export function agentIdentity(caps: Record<string, unknown> | null | undefined):
 
 /** A Hand-off party for an agent id, drawn from the roster; an agent the roster does not carry
  *  is still named, with an undeclared face. */
-export function handOffParty(id: string, label: string | null | undefined, roster: FleetAgent[]): HandOffParty {
-  const a = roster.find((x) => x.id === id || x.key === id);
-  return { ...agentIdentity(a?.capabilities), name: label || a?.key || id };
+export function handOffParty(
+  id: string | null | undefined, label: string | null | undefined, roster: FleetAgent[],
+): HandOffParty {
+  // No recorded builder is still a party: undeclared, and unnamed unless a label says who.
+  const a = id ? roster.find((x) => x.id === id || x.key === id) : undefined;
+  const name = label || a?.key || id || undefined;
+  return { ...agentIdentity(a?.capabilities), ...(name ? { name } : {}) };
 }
 
 function AgentRow({ a, onDismiss, onRetask, roles = [], dismissed }: {
@@ -1337,13 +1341,13 @@ export function FleetView() {
                   <span className="font-mono text-small text-faint">{r.key}</span>
                   <span className="min-w-0 flex-1 truncate text-[13px] text-fg-2">{r.title}</span>
                   {/* GRPH-2942: the kit Hand-off — builder's face, arrow, reviewer's face, or
-                      "no one yet" while nobody holds the review. */}
-                  {r.built_by && (
-                    <HandOff
-                      builder={handOffParty(r.built_by, r.built_by_label, agents)}
-                      reviewer={r.reviewed_by ? handOffParty(r.reviewed_by, null, agents) : null}
-                    />
-                  )}
+                      "no one yet" while nobody holds the review.
+                      Every row, including one with no recorded builder: that builder is drawn
+                      undeclared rather than the Hand-off being dropped. */}
+                  <HandOff
+                    builder={handOffParty(r.built_by, r.built_by_label, agents)}
+                    reviewer={r.reviewed_by ? handOffParty(r.reviewed_by, null, agents) : null}
+                  />
                   {/* The ban rendered as a NEGATIVE on the item, not as a list of who is
                       eligible. The refusal belongs to the item, and saying it this way makes
                       the invariant legible at a glance. */}

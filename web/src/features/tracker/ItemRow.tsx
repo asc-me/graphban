@@ -56,10 +56,14 @@ function ghRef(url: string): string {
 }
 
 /**
- * The kit Ticket Status for a tracker row (GRPH-2942). The six statuses map one to one, except
- * blocked: with somebody holding it, they are on it; with nobody, it waits on a person.
+ * The kit Ticket Status for a tracker row (GRPH-2942), or null when the kit has no honest word.
+ *
+ * Five statuses map one to one. Blocked is decided by the server's `question_state`
+ * (GRPH-P75 D1), never by who holds the row: `response_needed` waits on a person,
+ * `checking` is being handled. A blocked row with neither — a dependency, merge or deploy
+ * wait — claims neither, so it returns null and the row says plain "blocked" (PlainBlocked).
  */
-export function rowTicketState(item: Pick<Item, "status" | "claimed_by">): TicketStatusState {
+export function rowTicketState(item: Pick<Item, "status" | "question_state">): TicketStatusState | null {
   switch (item.status) {
     case "in_progress":
       return "working";
@@ -72,8 +76,27 @@ export function rowTicketState(item: Pick<Item, "status" | "claimed_by">): Ticke
     case "done":
       return "done";
     case "blocked":
-      return item.claimed_by ? "blocked_unstick" : "blocked_needs_you";
+      if (item.question_state === "response_needed") return "blocked_needs_you";
+      if (item.question_state === "checking") return "blocked_unstick";
+      return null;
   }
+}
+
+/**
+ * A blocked row that waits on neither a person nor an agent's check. The kit's Ticket Status
+ * (PRD-144) has only "blocked (unstick on it)" and "blocked (needs you)", and this row is
+ * neither, so it gets the tracker's own word with a still square mark: stopped, never pulsing.
+ */
+function PlainBlocked() {
+  return (
+    <span
+      data-testid="row-blocked-plain"
+      className="inline-flex flex-none items-center gap-1.5 whitespace-nowrap text-xs text-st-blocked"
+    >
+      <span aria-hidden="true" className="h-2 w-2 rounded-[1px] bg-current" />
+      <span>blocked</span>
+    </span>
+  );
 }
 
 /** What clicking the ring does: the next stage of the flow; Blocked rejoins at In Progress. */
@@ -186,7 +209,14 @@ export function ItemRow({
       <span className="w-16 flex-none font-mono text-small text-faint">{item.id}</span>
 
       <span className="flex min-w-0 flex-1 items-center gap-2.5">
-        <TicketStatus state={rowTicketState(item)} className="flex-none whitespace-nowrap" />
+        {(() => {
+          const state = rowTicketState(item);
+          return state ? (
+            <TicketStatus state={state} className="flex-none whitespace-nowrap" />
+          ) : (
+            <PlainBlocked />
+          );
+        })()}
         <span className="min-w-0 truncate text-[13.5px] text-fg-2">{item.title}</span>
         {item.filed_from && (
           <span

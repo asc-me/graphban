@@ -1807,6 +1807,34 @@ describe("kit on the Fleet page (GRPH-2942)", () => {
     expect(within(handOff).getByTestId("hand-off-builder").getAttribute("data-vendor")).toBe("OpenAI");
   });
 
+  it("a review-queue row with no recorded builder still renders a Hand-off to no one yet", async () => {
+    // `built_by` is nullable. The row keeps its Hand-off: an undeclared builder, and no reviewer.
+    fleet.data = { ...BASE, review_queue: [{
+      id: "i1", key: "GB-12", title: "Add the guard", branch: "feat/x",
+      built_by: null, built_by_label: null, reviewed_by: null,
+      held_for_seconds: null, holder_state: null, review_takes: 0, lapsed_holder: null,
+    }] };
+    renderView();
+    await openWork(userEvent.setup());
+    const handOff = screen.getByTestId("hand-off");
+    expect(within(handOff).getByTestId("hand-off-builder").getAttribute("data-vendor")).toBe("undeclared");
+    expect(within(handOff).getByTestId("hand-off-no-reviewer")).toHaveTextContent("no one yet");
+    expect(within(handOff).queryByTestId("hand-off-same-vendor")).toBeNull();
+  });
+
+  it("every review-queue row gets a Hand-off, with or without a builder", async () => {
+    const row = { title: "t", branch: "b", reviewed_by: null, held_for_seconds: null,
+                  holder_state: null, review_takes: 0, lapsed_holder: null };
+    fleet.data = { ...BASE, review_queue: [
+      { ...row, id: "i1", key: "GB-1", built_by: "GB-A1", built_by_label: "opus @ box" },
+      { ...row, id: "i2", key: "GB-2", built_by: null, built_by_label: null },
+    ] };
+    renderView();
+    await openWork(userEvent.setup());
+    expect(screen.getAllByTestId("hand-off")).toHaveLength(2);
+    expect(screen.getAllByTestId("hand-off-no-reviewer")).toHaveLength(2);
+  });
+
   it("a review-queue row with a reviewer draws both faces", async () => {
     fleet.data = { ...BASE, agents: [
       { ...AGENT, capabilities: { vendor: "openai", model: "gpt-5" } },

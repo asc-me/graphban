@@ -147,11 +147,40 @@ describe("ItemRow Agent Face and Ticket Status (GRPH-2942)", () => {
     expect(status.textContent).toContain("in review");
   });
 
-  it("maps blocked by whether anyone holds it", () => {
-    const { unmount } = renderRow(item({ status: "blocked", claimed_by: null }));
-    expect(screen.getByTestId("ticket-status").getAttribute("data-state")).toBe("blocked_needs_you");
-    unmount();
-    renderRow(item({ status: "blocked", claimed_by: "GRPH-A1" }));
-    expect(screen.getByTestId("ticket-status").getAttribute("data-state")).toBe("blocked_unstick");
+  it("a blocked row handed to a person reads blocked (needs you)", () => {
+    // Held or not makes no difference: the server's question_state decides.
+    renderRow(item({ status: "blocked", claimed_by: "GRPH-A1", question_state: "response_needed" }));
+    const status = screen.getByTestId("ticket-status");
+    expect(status.getAttribute("data-state")).toBe("blocked_needs_you");
+    expect(status.textContent).toContain("blocked (needs you)");
+  });
+
+  it("a blocked row still being checked reads blocked (unstick on it), not needs you", () => {
+    renderRow(item({ status: "blocked", claimed_by: null, question_state: "checking" }));
+    const status = screen.getByTestId("ticket-status");
+    expect(status.getAttribute("data-state")).toBe("blocked_unstick");
+    expect(screen.queryByTestId("ticket-status-ring")).toBeNull();
+  });
+
+  it.each([
+    ["unclaimed", null],
+    ["claimed", "GRPH-A1"],
+  ])("a plain blocked row (%s, no question) claims neither and says blocked", (_name, holder) => {
+    renderRow(item({ status: "blocked", claimed_by: holder, question_state: null }));
+    // Neither kit blocked state: a dependency or merge wait must not tell a person to act.
+    expect(screen.queryByTestId("ticket-status")).toBeNull();
+    expect(screen.queryByTestId("ticket-status-ring")).toBeNull();
+    const plain = screen.getByTestId("row-blocked-plain");
+    expect(plain.textContent).toBe("blocked");
+    expect(plain.querySelector(".kit-pulse")).toBeNull();
+  });
+
+  it("every status but a plain block renders exactly one kit Ticket Status", () => {
+    for (const status of ["backlog", "next", "in_progress", "review", "done"] as const) {
+      const { unmount } = renderRow(item({ status }));
+      expect(screen.getAllByTestId("ticket-status"), status).toHaveLength(1);
+      expect(screen.queryByTestId("row-blocked-plain"), status).toBeNull();
+      unmount();
+    }
   });
 });
