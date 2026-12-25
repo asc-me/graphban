@@ -7,6 +7,7 @@ not a stub of it. Numbers in the test names are the PRD's acceptance criteria.
 """
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import stat
@@ -198,6 +199,98 @@ def test_components_and_tools_match_the_server_constants():
         assert set(tools) <= set(scan_ci.RUNNERS)
 
 
+# ---- proposed fleet-only comparison (GRPH-2952) ----------------------------------------
+
+_WRITER = "fleet/src/gbfleet/new_writer.py"
+_BLOCKERS = "backend/tests/test_fleet_blocker_contract.py"
+
+
+def _add_readers(repo):
+    return _commit(repo, {f"backend/tests/test_{name}.py": "def test_reader(): pass\n"
+                          for readers in scan_ci.FLEET_READERS.values() for name in readers})
+
+
+def test_fleet_plan_selects_the_real_blocker_contract_and_imports():
+    plan = scan_ci.fleet_plan(REPO, [_WRITER, "fleet/tests/test_new_writer.py"])
+    assert plan["mode"] == "shadow", plan
+    assert plan["tests"] == [
+        _BLOCKERS, "backend/tests/test_fleet_observations.py",
+        "backend/tests/test_glob_collides_by_match.py", "backend/tests/test_mcp_contract_snapshot.py",
+        "backend/tests/test_reservation_shrink.py",
+    ]
+    assert plan["cost"] == "unmeasured"
+    assert _WRITER in plan["reasons"][0] and "fleet_blocker_contract" in plan["reasons"][0]
+    assert "fleet suite" in plan["reasons"][1]
+
+
+@pytest.mark.parametrize(("path", "readers"), [
+    ("src/gbfleet/until.py", {"runs", "runs_lifecycle", "fleet_blocker_contract"}),
+    ("src/gbfleet/block.py", {"blocks", "fleet_blocker_contract"}),
+    ("src/gbfleet/watcher.py", {"deploy_docs"}),
+    ("src/gbfleet/adapters/claude.py", {"mcp_contract_snapshot", "fleet_observations"}),
+    ("src/gbfleet/bench/run.py", {"mcp_contract_snapshot"}),
+    ("src/gbagent/coord.py", {"agent_calls", "mcp_contract_snapshot"}),
+    ("src/gbfleet/matrix.toml", {"fleet_matrix"}),
+    ("src/gbfleet/server_compat.py", {"graphban_release", "fleet_blocker_contract"}),
+    ("pyproject.toml", {"mcp_contract_snapshot", "release_cut", "ci_shape", "graphban_release"}),
+    ("uv.lock", {"ci_shape", "graphban_release"}),
+])
+def test_fleet_plan_maps_direct_and_generated_inputs(repo, path, readers):
+    _add_readers(repo)
+    plan = scan_ci.fleet_plan(repo, ["fleet/" + path])
+    assert plan["mode"] == "shadow", plan
+    assert {f"backend/tests/test_{name}.py" for name in readers} <= set(plan["tests"])
+    assert path in plan["reasons"][0]
+
+
+@pytest.mark.parametrize("unknown", [
+    "fleet/src/gbfleet/unknown.dat", "fleet/src/gbfleet/unmapped/sub.py",
+    "fleet/scripts/other.py", "README.md", "backend/tests/test_x.py", "scripts/scan_ci.py",
+    ".github/workflows/ci.yml", "other/x.py",
+])
+def test_one_unknown_or_nonfleet_path_discards_the_partial_selection(repo, unknown):
+    _add_readers(repo)
+    plan = scan_ci.fleet_plan(repo, [_WRITER, unknown])
+    assert plan["mode"] == "full" and plan["tests"] == [] and plan["cost"] == "unmeasured"
+    assert unknown in plan["reasons"][0]
+
+
+def test_missing_and_unmapped_backend_readers_keep_full_ci(repo):
+    _add_readers(repo)
+    other = "backend/tests/test_unknown.py"
+    _write(repo, {other: "from gbfleet.client import Graphban\n"})
+    plan = scan_ci.fleet_plan(repo, [_WRITER])
+    assert plan["mode"] == "full" and other in plan["reasons"][0]
+    _write(repo, {other: None, _BLOCKERS: None})
+    plan = scan_ci.fleet_plan(repo, [_WRITER])
+    assert plan["mode"] == "full" and _BLOCKERS in plan["reasons"][0]
+
+
+def test_fleet_plan_cli_uses_the_diff_and_never_scans_or_attests(repo, fakes, capsys, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("a shadow plan must not evaluate scans or write a receipt")
+
+    monkeypatch.setattr(scan_ci, "evaluate", unexpected)
+    monkeypatch.setattr(attest_ci, "receipt", unexpected)
+
+    def run(base, head):
+        assert scan_ci.main(["--fleet-plan", "--repo", str(repo), "--base", base, "--head", head]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    base = _add_readers(repo)
+    assert run(base, base)["mode"] == "full"
+    head = _pr(repo, {_WRITER: "update_item(blocker='waiting')\n"})
+    plan = run(base, head)
+    assert plan["mode"] == "shadow" and _BLOCKERS in plan["tests"]
+    assert run(base, base)["mode"] == "full"  # checkout no longer at base
+    assert run("absent", head)["mode"] == "full"
+    # The new side is covered, the old one isn't.
+    moved = _pr(repo, {"fleet/src/f.py": None, "fleet/src/gbfleet/moved.py": "f = 1\n"})
+    fallback = run(head, moved)
+    assert fallback["mode"] == "full" and "fleet/src/f.py" in fallback["reasons"][0]
+    assert not fakes.exists()
+
+
 # ---- AC 3 / 4: the three failures, and exit codes are not verdicts -----------------------
 
 def test_clean_tools_at_the_head_pass(repo, fakes):
@@ -363,7 +456,8 @@ def test_tests_only_touches_backend(repo, fakes):
                                   "docs/guide.md", "AGENTS.md",
                                   ".cursor/hooks/gb_session_start.py",
                                   ".cursor/hooks.json",
-                                  ".grok/hooks/graphban-claim-manifest.json"])
+                                  ".grok/hooks/graphban-claim-manifest.json",
+                                  "ruff.toml"])
 def test_paths_filter_mappings_touch_backend_and_say_why(repo, fakes, path):
     head = _pr(repo, {path: "changed\n"})
     v = _eval(repo, head)

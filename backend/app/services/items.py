@@ -1,6 +1,7 @@
 """Item (tracker) service — shared by REST routers and the MCP server."""
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -10,7 +11,7 @@ from contextlib import contextmanager
 from datetime import timedelta, timezone
 
 from sqlalchemy import delete, func, inspect as sa_inspect, or_, select, update
-from sqlalchemy.orm import Session, defer
+from sqlalchemy.orm import Session, defer, selectinload
 
 from app.config import settings
 from app.errors import Refused
@@ -18,6 +19,7 @@ from app.models import (
     BACKPORT_STATES, BACKPORT_TAG, LINK_WITHDRAWN_TAG, Agent, Enrolment, Item,
     Link, Prd, Project, utcnow,
 )
+from app.services import flow_stages as flow_stages_svc
 from app.services import keys
 from app.services import routing as routing_svc
 
@@ -609,6 +611,15 @@ def list_items(db: Session, project_id: str | None = None, status: str | None = 
     return list(db.scalars(stmt).all())
 
 
+def load_whole(db: Session, items: list[Item]) -> None:
+    """Fill the bodies `items` were read without, in one statement per chunk rather than one
+    per row and body. A select fills what is unloaded on an instance the session holds."""
+    bodies = {"evidence", "description", "bounce_reason"}
+    ids = [i.id for i in items if bodies & sa_inspect(i).unloaded]
+    for start in range(0, len(ids), _VERSION_CHUNK):
+        db.scalars(select(Item).where(Item.id.in_(ids[start:start + _VERSION_CHUNK]))).all()
+
+
 def list_items_done_light(db: Session, project_id: str | None = None) -> list[Item]:
     """`list_items`, same rows and order, without the bodies of the done ones (GRPH-2970).
 
@@ -650,7 +661,12 @@ def batched_row_lookups(db: Session, items: list[Item]):
 
     prd_ids = {i.prd_id for i in items if i.prd_id}
     held = list(db.scalars(select(Prd).where(Prd.id.in_(prd_ids)))) if prd_ids else []
-    db.info.setdefault("gb_complete_ids", {})[Prd] = prd_ids
+    # By id, so a lookup does not walk every object the session holds: on a page of thousands
+    # of rows that walk, once per row, cost more than the statements it saved (GRPH-2972).
+    rows: dict[str, list[Prd]] = {prd_id: [] for prd_id in prd_ids}
+    for prd in held:
+        rows[prd.id].append(prd)
+    db.info.setdefault("gb_complete_ids", {})[Prd] = rows
     try:
         with waits_svc.batched(db, items):
             yield held
@@ -4151,7 +4167,11 @@ def search_items(
     line_id: str | None = None,
     scopes_union: tuple[list[str], list[str]] | None = None,
     statuses: tuple[str, ...] | None = None,
+    light: bool = False,
 ) -> list[Item]:
+    # `light` leaves out the bodies the match does not read; the caller hands the rows it will
+    # render to `load_whole` (GRPH-2972). Evidence is never matched on and is most of a row.
+    #
     # Status/project/PRD/line are simple column filters (SQL); the free-text query and
     # tag matching run in Python so `query` can match a tag too and stay dialect-agnostic
     # (tags is a JSON column). `prd_id` and `line_id` are stored ids (the handler resolved
@@ -4182,9 +4202,12 @@ def search_items(
         stmt = stmt.where(Item.line_id == line_id)
     elif prd_id:
         stmt = stmt.where(Item.prd_id == prd_id)
+    q = query.lower().strip()
+    if light:
+        stmt = stmt.options(defer(Item.evidence), defer(Item.bounce_reason),
+                            *([] if q else [defer(Item.description)]))
     rows = list(db.scalars(stmt.order_by(Item.sort_order.asc())).all())
 
-    q = query.lower().strip()
     want_tags = {t.lower() for t in (tags or [])}
 
     def matches(it: Item) -> bool:
@@ -4511,9 +4534,32 @@ def _canonical(value):
     return str(value)
 
 
+@functools.lru_cache(maxsize=None)
+def _column_keys(model, skip: frozenset[str]) -> tuple[str, ...]:
+    return tuple(attr.key for attr in sa_inspect(model).column_attrs if attr.key not in skip)
+
+
 def _columns(row, skip: frozenset[str] = frozenset()) -> list:
-    return [getattr(row, attr.key) for attr in sa_inspect(type(row)).column_attrs
-            if attr.key not in skip]
+    return [getattr(row, key) for key in _column_keys(type(row), skip)]
+
+
+def _far_ends(db: Session, items: list[Item], ids: set[str]) -> dict[str, Item]:
+    """The items among `ids`, taking the ones in `items` as they are (GRPH-2972).
+
+    The rest are read without their bodies. `_versions_of` reads one body of a far end, the
+    evidence of another project's item (has its work landed), so those are filled together."""
+    held = {i.id: i for i in items if i.id in ids}
+    missing = list(ids - held.keys())
+    for start in range(0, len(missing), _VERSION_CHUNK):
+        for far in db.scalars(select(Item).options(
+                selectinload(Item.project), defer(Item.evidence), defer(Item.description),
+                defer(Item.bounce_reason),
+        ).where(Item.id.in_(missing[start:start + _VERSION_CHUNK]))):
+            held[far.id] = far
+    projects = {i.project_id for i in items}
+    load_whole(db, [far for far in held.values()
+                    if len(projects) > 1 or far.project_id not in projects])
+    return held
 
 
 def item_versions(db: Session, items: list[Item],
@@ -4586,8 +4632,11 @@ def _versions_of(db: Session, items: list[Item], readable: list[str] | None,
         select(Link).where(or_(Link.a.in_(ids), Link.b.in_(ids))).order_by(Link.id)))
     # Every endpoint in one read with its project, as `get_item_details` renders them
     # (GRPH-2796): a lookup per far item would make the cost follow the links.
-    ends = loaded["ends"] if "ends" in loaded else links_svc.Endpoints(
-        db, {end for link in links for end in (link.a, link.b)}, readable)
+    if "ends" in loaded:
+        ends = loaded["ends"]
+    else:
+        end_ids = {end for link in links for end in (link.a, link.b)}
+        ends = links_svc.Endpoints(db, end_ids, readable, items=_far_ends(db, items, end_ids))
     reaches: dict[str, list[str]] = {}
 
     def far_state(mine: Item, link: Link) -> list:
@@ -4726,6 +4775,11 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
         "linked_shards": [{"id": sh.id, "text": sh.text, "source": sh.source} for sh in shards],
         "linked_requests": [{"id": r.key, "title": r.title, "type": r.type} for r in reqs],
     })
+    from app.services import pieces as pieces_svc
+    pieces = pieces_svc.for_item(db, item)
+    if pieces is not None:
+        # GRPH-2840. Only on a block: its child items, each done, running or waiting.
+        out["pieces"] = pieces
     return out
 
 
@@ -5424,9 +5478,25 @@ def _branch_only_paths(db: Session, dependent: Item, blocker: Item) -> tuple[lis
         return [], False
     if not shared or not dependent.branch or blocker.branch:
         return [], True
-    known = set(db.scalars(select(CodeNode.path).where(
-        CodeNode.project_id.in_(projects), CodeNode.path.in_(shared))))
-    return [p for p in shared if p not in known], True
+    # A touchpoint names a file, a directory (`dir/`) or a symbol (`file::name`), and the code
+    # map holds files and symbols (GRPH-2973). A directory is on the base when anything under
+    # it is; a symbol when its file is. An exact `IN` read reported every directory missing.
+    return [p for p in shared if not _described_on_base(db, projects, p)], True
+
+
+def _described_on_base(db: Session, projects: set[str], touchpoint: str) -> bool:
+    """Whether the code map of the base describes `touchpoint`, or anything it contains."""
+    from app.models import CodeNode
+
+    base = touchpoint.split("::", 1)[0].rstrip("/")
+    if not base:
+        return False
+    return db.scalar(select(CodeNode.id).where(
+        CodeNode.project_id.in_(projects),
+        or_(CodeNode.path == touchpoint, CodeNode.path == base,
+            CodeNode.path.startswith(base + "/", autoescape=True),
+            CodeNode.path.startswith(base + "::", autoescape=True)),
+    ).limit(1)) is not None
 
 
 def _cannot_start_reasons(db: Session, dependent: Item, blocker: Item) -> tuple[list[str], list[str]]:
@@ -5977,6 +6047,11 @@ def _try_claim(db: Session, cand: Item, agent_id: str) -> Item | None:
         fleet_svc.restore_on_work(db, agent_id)
         db.expire_all()
         item = db.get(Item, cand.id)
+        # GRPH-2976. The claim above is a raw UPDATE, the one item write that never flushes the
+        # row, so the stage recorder's flush hook cannot see it. Recorded here at the claim's
+        # own time instead.
+        flow_stages_svc.record(db, item, at=now)
+        db.commit()
         stamp_baseline_at_start(db, item)
         # PRD-35 D7: every claim path ends here, so this is the one place a delegation is
         # linked (a declared child) or superseded (anyone else).

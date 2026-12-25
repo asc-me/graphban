@@ -4,16 +4,16 @@ One row per installation and repository: the encrypted short-lived token and its
 forge call mints when the row is missing or past `expires_at`; there is no refresh timer.
 Nothing exists to backfill — a box with no row mints on its next call.
 
-Revision ID: 0308
-Revises: 0307
+Revision ID: 0311
+Revises: 0310
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0308"
-down_revision: Union[str, None] = "0307"
+revision: str = "0311"
+down_revision: Union[str, None] = "0310"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

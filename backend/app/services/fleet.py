@@ -20,7 +20,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
-from app.models import Agent, AreaReservation, Enrolment, Item, Project
+from app.models import Agent, ApiKey, AreaReservation, Enrolment, Item, Project
 from app.services import harness as harness_svc
 from app.services import items as items_svc
 from app.services import keys as keys_svc
@@ -7902,6 +7902,54 @@ def review_queue(db: Session, project_id: str | None = None) -> list[dict]:
     return out
 
 
+def review_siblings(db: Session, project_id: str | None = None) -> dict:
+    """What builds beside a review, and which reviews wait on a conflicted rebase (GRPH-2844).
+
+    `building`: items being built on a file an item in review also declares, one row per
+    pair, with the files (P143 "Telemetry"). Since GRPH-2841 a review stops no such build, so
+    the pair is work that will be rebased when the review merges. Paths compare by the rule
+    the partition uses (`areas_collide`), without the project's shared files.
+    `undeclared`: items in either state with no touchpoint. Whether they share a file is not
+    known, so they are named: an empty `building` beside them is not "nothing overlaps".
+    `rechecks`: items in review whose last conflicted rebase no sign-off has answered yet
+    (`recheck_brief`), with the hunks. `recheck_only` False means no sign-off attests the
+    head the rebase started from, so that review is a full one.
+    """
+    from app.services import rule_toggles
+
+    stmt = select(Item).where(Item.status.in_(("in_progress", "review")))
+    if project_id:
+        stmt = stmt.where(Item.project_id == project_id)
+    rows = list(db.scalars(stmt.order_by(Item.sort_order, Item.number)).all())
+    shared = {p: rule_toggles.shared_file_patterns(db, p) for p in {r.project_id for r in rows}}
+    reviews = [r for r in rows if r.status == "review"]
+    building = []
+    for it in rows:
+        if it.status != "in_progress":
+            continue
+        for other in reviews:
+            if other.project_id != it.project_id or (
+                    it.repo and other.repo and it.repo != other.repo):
+                continue
+            files = areas_collide(list(it.touchpoints or []), list(other.touchpoints or []),
+                                  shared=shared[it.project_id])
+            if files:
+                building.append({"id": it.id, "key": it.key, "title": it.title,
+                                 "builder": it.claimed_by or None,
+                                 "review_id": other.id, "review_key": other.key,
+                                 "files": sorted(set(files))})
+    rechecks = []
+    for it in reviews:
+        brief = recheck_brief(it)
+        if brief is None:
+            continue
+        rechecks.append({"id": it.id, "key": it.key, "title": it.title,
+                         "commit": brief["commit"], "recheck_only": brief["recheck_only"],
+                         "hunks": [items_svc.hunk_label(h) for h in brief["hunks"]]})
+    return {"building": building, "rechecks": rechecks,
+            "undeclared": [it.key for it in rows if not it.touchpoints]}
+
+
 def cluster_board(db: Session, project_id: str | None = None) -> list[dict]:
     """Clusters with who holds them and — for a held-back one — WHY.
 
@@ -8843,7 +8891,7 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
                        reason: str | None = None, agent_id: str | None = None,
                        seats: Sequence[str] | None = None, rule_id: str | None = None,
                        outcome: str | None = None,
-                       diff: dict | None = None) -> dict:
+                       diff: dict | None = None, pieces: list | None = None) -> dict:
     """Record one supervisor fact on an item this credential's wave cut.
 
     `kind="seats"` writes nothing: it is the start-up check (`check_seats`, GRPH-1648),
@@ -8882,6 +8930,14 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
     if kind == "lease":
         return _record_lease(
             db, item, branch=cleaned, agent_id=agent_id, commit=commit)
+    if kind == "pieces":
+        # GRPH-2840. Attempts at a block's pieces, kept on the pieces and not as a receipt.
+        from app.services import pieces as pieces_svc
+        try:
+            told = pieces_svc.report(db, item, pieces or [])
+        except pieces_svc.PieceError as exc:
+            raise ObservationError(422, str(exc)) from exc
+        return {"item_id": item.key, "kind": kind, "recorded": True, **told}
     if kind in OBSERVATION_KINDS and not cleaned:
         raise ObservationError(422, "an observation names the branch")
     receipt = _observation_receipt(

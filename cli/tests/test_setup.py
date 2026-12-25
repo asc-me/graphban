@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tomllib
 from pathlib import Path
@@ -2053,6 +2054,67 @@ def test_graphban_red_ci_applies_the_standing_decisions(tmp_path):
         assert (repo / dest / "graphban-red-ci" / "SKILL.md").is_file(), dest
     names = _built_wheel_names(tmp_path)
     assert any(n.endswith("skills/graphban-red-ci/SKILL.md") for n in names), names[:20]
+
+
+def _skill_body(slug):
+    return " ".join(setup_mod.skill_source(slug).read_text(encoding="utf-8").split())
+
+
+def test_red_ci_covers_a_stale_committed_file_and_a_slow_host():
+    """The two causes behind 18 of 23 red runs measured on 2026-12-24 had no class."""
+    body = _skill_body("graphban-red-ci")
+    assert "**Stale committed file.**" in body and "Never edit a generated file by hand." in body
+    assert ("Action: run that command, or write the missing doc line, and commit it with the "
+            "change that caused it.") in body
+    assert "A budget or ratchet count that went up is not stale" in body
+    assert "**Slow host.**" in body and "no test failed" in body
+    # The Infra class also says "rerun the job once", so pin what only this class records.
+    assert ("Action: rerun the job once, and record the host, the duration and the percent done "
+            "on the open item for that host, or file one.") in body
+    assert "If the tests had stopped advancing, it is a hang" in body
+
+
+def test_builders_run_committed_file_checks_and_reviewers_read_test_changes():
+    for slug in ("graphban-work", "graphban-prove"):
+        assert "committed-file checks" in _skill_body(slug), slug
+    assert "the new test must fail without the fix" in _skill_body("graphban-prove")
+    review = _skill_body("graphban-review")
+    assert "Read the test changes before the code." in review
+    assert "deletes, skips or loosens an existing test" in review
+    assert "run the new test against the base" in review
+
+
+def test_agents_md_gives_the_committed_file_command_the_skills_point_at():
+    """work and prove send a builder to AGENTS.md for this command, so losing it there is silent."""
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "AGENTS.md").read_text(encoding="utf-8")
+    flat = " ".join(text.split())
+    targeted = flat.split("- **`agent_targeted`:**", 1)[1].split("- **`agent_and_pr`:**", 1)[0]
+    assert "the committed-file checks below" in targeted
+
+    block = text.split("# Committed-file checks", 1)
+    assert len(block) == 2, "AGENTS.md no longer gives the committed-file command"
+    command = block[1].split("\n\n", 1)[0]
+    assert "every push" in command
+    assert "./.venv/bin/python -m pytest" in command
+    named = re.findall(r"tests/test_\w+\.py", command)
+    assert {"tests/test_playbooks.py", "tests/test_docs_completeness.py"} <= set(named), named
+    missing = [n for n in named if not (root / "backend" / n).is_file()]
+    assert not missing, f"AGENTS.md names test files that do not exist: {missing}"
+
+    assert "**A stale committed file is regenerated, not debated.**" in flat
+    assert ("**A job stopped by its time limit while tests were still passing is a slow host.**"
+            in flat)
+
+
+def test_ci_audit_measures_before_it_recommends(tmp_path):
+    body = _skill_body("graphban-ci-audit")
+    assert "It does not change the workflow, the runners or the tests." in body
+    assert "Check one raw log before you report a zero." in body
+    assert "Never recommend dropping the full run on the base branch" in body
+    assert "graphban-ci-audit" in setup_mod.shipped_slugs()
+    names = _built_wheel_names(tmp_path)
+    assert any(n.endswith("skills/graphban-ci-audit/SKILL.md") for n in names), names[:20]
 
 
 def test_graphban_work_names_the_lease_the_graph_and_prove():

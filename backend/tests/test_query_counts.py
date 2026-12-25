@@ -40,8 +40,9 @@ AGE = timedelta(days=10)
 def _t0() -> datetime:
     return dsvc._now() - AGE
 
-MEASURED_MAX = 8
-FINISHED_BY_MODEL_MAX = 3
+# One of each is the read of piece attempts, which have no delegation (GRPH-2840).
+MEASURED_MAX = 9
+FINISHED_BY_MODEL_MAX = 4
 #: 23 since GRPH-2427: `deadlocks` reads the review items' dependency pairs in one statement.
 FLEET_STATUS_MAX = 23
 FLEET_STATUS_REAL_MAX = 28
@@ -529,6 +530,8 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
         # GRPH-2675: ids the offline sweep released on this call. The settle call above
         # already released the silent holders, so this read is empty.
         assert got[part].pop("requeued") == []
+    # GRPH-2844: added after this snapshot, and covered in test_review_siblings.py.
+    assert set(got["route"].pop("review_siblings")) == {"building", "rechecks", "undeclared"}
     # GRPH-2280 added `availability` to each tier map cell after this snapshot; it is read from
     # the harness inventory, not the batched paths, and is covered in test_harness_models.py.
     for cell in got["route"]["matrix"]["cells"]:

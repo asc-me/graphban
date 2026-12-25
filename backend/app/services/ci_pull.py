@@ -53,7 +53,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import CiPullNote, Item, Project, utcnow
+from app.models import CiPullNote, Installation, InstallationGrant, Item, Project, utcnow
 from app.services import items as items_svc
 
 logger = logging.getLogger("graphban.ci_pull")
@@ -69,6 +69,16 @@ _GH_PR = re.compile(
     re.IGNORECASE,
 )
 _SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
+#: GRPH-2871. A pull request on Cursor Origin: `cursor.com/codebase/{owner}/{repo}/pull/{n}`.
+_ORIGIN_PR = re.compile(
+    r"https?://(?:www\.)?cursor\.com/(?:codebase/)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pulls?/(\d+)",
+    re.IGNORECASE,
+)
+#: The host a normalized `repo_url` names when the repository lives on Cursor Origin.
+ORIGIN_HOST = "cursor.com"
+#: Drains and this loop call Origin here for pull requests, commits and checks (GRPH-P136).
+ORIGIN_API = "https://api.cursor.com/v1/origin"
+ORIGIN_ADAPTER = "origin-checks"
 #: Conclusions that are a finished red run. `startup_failure` is GitHub's name for
 #: a job that died before it could report `failure`; leaving it out would record
 #: that job as a pass.
@@ -176,6 +186,9 @@ def _carried_pull_keys(item, evidence=None) -> set[str]:
         match = _GH_PR.search(url)
         if match:
             keys.add(_pull_key(match.group(1), match.group(2), match.group(3)))
+        match = _ORIGIN_PR.search(url)
+        if match:
+            keys.add(_origin_pull_key(match.group(1), match.group(2), match.group(3)))
     return keys
 
 
@@ -185,6 +198,7 @@ def reset_state() -> None:
     with _lock:
         _backoff_until = 0.0
         _next_poll.clear()
+        _origin_backoff.clear()
     from app.db import SessionLocal
 
     db = SessionLocal()
@@ -208,6 +222,17 @@ def run_once(db: Session, *, now: float | None = None) -> None:
         logger.warning("ci pull pass failed", exc_info=True)
         try:
             _set_last_error(db, f"the box could not read GitHub checks: {type(exc).__name__}",
+                            recover=True)
+        except Exception:  # noqa: BLE001 — the pass already failed; storing it must not raise
+            logger.warning("ci pull could not store the error", exc_info=True)
+    # GRPH-2871. Origin heads are their own pass: no GitHub token, backoff or fault
+    # holds them, and nothing in it asks GitHub.
+    try:
+        _poll_origin(db, clock)
+    except Exception as exc:  # noqa: BLE001 — silence here is the failure
+        logger.warning("origin ci pull pass failed", exc_info=True)
+        try:
+            _set_last_error(db, f"the box could not read Origin checks: {type(exc).__name__}",
                             recover=True)
         except Exception:  # noqa: BLE001 — the pass already failed; storing it must not raise
             logger.warning("ci pull could not store the error", exc_info=True)
@@ -745,6 +770,7 @@ def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tup
     known: list[tuple[Item, str, str, str]] = []
     unknown: list[tuple] = []
     origin = _origin_projects(db, {item.project_id for item in rows})
+    projects: dict[str, str] = {}
     for item in rows:
         if item.project_id in origin:
             # GRPH-2872. A project whose repo_url is on Origin named Origin as the source
@@ -754,6 +780,10 @@ def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tup
         url = _pull_url(item)
         match = _GH_PR.search(url or "")
         if match is None:
+            continue
+        if origin_repo(db, item, projects):
+            # GRPH-2871. The repository is on Cursor Origin: a green GitHub
+            # Actions conclusion does not attest its head, so GitHub is not asked.
             continue
         sha = _head(item)
         if not sha:
@@ -835,7 +865,8 @@ def _answered(item, sha: str) -> bool:
     return _suite_flag(item, sha) is True
 
 
-def _write(db: Session, item: Item, sha: str, verdict: _Verdict) -> None:
+def _write(db: Session, item: Item, sha: str, verdict: _Verdict, *,
+           adapter: str = ADAPTER) -> None:
     passed = verdict.kind == "pass"
     newest = _suite_flag(item, sha)
     # A pass is final. The same verdict again — a head that is still red — is
@@ -847,7 +878,7 @@ def _write(db: Session, item: Item, sha: str, verdict: _Verdict) -> None:
     # the process that enforces the gate is allowed to record what it read.
     items_svc.update_item(db, item.id, evidence=[{
         "kind": "attestation",
-        "adapter": ADAPTER,
+        "adapter": adapter,
         "commit": sha,
         "run_ref": verdict.run_ref,
         "predicates": [{
@@ -962,3 +993,214 @@ def _due(key: str, clock: float) -> bool:
 def _mark_polled(key: str, clock: float) -> None:
     with _lock:
         _next_poll[key] = clock + _poll_gap()
+
+
+# ---- Cursor Origin (GRPH-2871, GRPH-P136 "Origin") -------------------------------------------
+#
+# A repository whose `repo_url` is `cursor.com/…` is hosted on Cursor Origin. Its checks are
+# read from Origin's API with a token the installation holder mints; GitHub is never asked,
+# so a green GitHub Actions run cannot attest such a head. With no Origin installation
+# granted on the repository the pass says so and makes no call at all.
+
+#: Per-installation Origin backoff, on the same monotonic clock as the poll floor. While an
+#: installation is inside it no Origin call is made for it (GRPH-P136: `origin_rate_limited`).
+_origin_backoff: dict[str, float] = {}
+ORIGIN_NOT_INSTALLED = (
+    "the box could not read checks: {repo} is hosted on Cursor Origin and no Origin "
+    "installation is granted on it, so GitHub is not asked and nothing attests its head")
+
+
+def _origin_pull_key(owner: str, repo: str, number: str) -> str:
+    return f"{PULL_KEY_PREFIX}{ORIGIN_HOST}/{owner.lower()}/{repo.lower()}#{number}"
+
+
+def _is_origin(repo: str | None) -> bool:
+    return (repo or "").lower().startswith(f"{ORIGIN_HOST}/")
+
+
+def origin_repo(db: Session, item, projects: dict[str, str] | None = None) -> str:
+    """`cursor.com/…` when `item`'s repository is hosted on Cursor Origin, else "".
+
+    The pull request URL decides first (an Origin PR is Origin). Otherwise the item's own
+    `repo`, or — when it names none — the project's `repo_url`: a person who set that to
+    `cursor.com/…` named Origin as the source of truth, whatever host the PR link names.
+    """
+    match = _ORIGIN_PR.search(_any_pull_url(item))
+    if match:
+        return f"{ORIGIN_HOST}/codebase/{match.group(1)}/{match.group(2)}".lower()
+    own = (getattr(item, "repo", None) or "").strip().lower()
+    if own:
+        return own if _is_origin(own) else ""
+    cache = projects if projects is not None else {}
+    pid = item.project_id
+    if pid not in cache:
+        project = db.get(Project, pid)
+        cache[pid] = ((project.repo_url if project is not None else "") or "").strip().lower()
+    return cache[pid] if _is_origin(cache[pid]) else ""
+
+
+def _any_pull_url(item) -> str:
+    recorded = items_svc.recorded_pr_url(item)
+    if recorded:
+        return recorded
+    for entry in item.evidence or []:
+        if isinstance(entry, dict) and items_svc.is_pr_url(str(entry.get("url") or "")):
+            return str(entry.get("url") or "")
+    return ""
+
+
+def _origin_owner_name(repo: str) -> tuple[str, str]:
+    parts = [p for p in repo.split("/") if p]
+    return (parts[-2], parts[-1]) if len(parts) >= 3 else ("", "")
+
+
+def _origin_candidates(db: Session):
+    """Review items on an Origin repository with a linked pull request and no passing
+    `suite_green` at their head: `(item, head, repo)`, and `(item, repo, pull_key)` for
+    the ones whose head was never recorded."""
+    rows = db.scalars(select(Item).where(Item.status == "review")).all()
+    known, headless = [], []
+    projects: dict[str, str] = {}
+    for item in rows:
+        url = _any_pull_url(item)
+        if not url:
+            continue
+        repo = origin_repo(db, item, projects)
+        if not repo:
+            continue
+        sha = _head(item)
+        if not sha:
+            match = _ORIGIN_PR.search(url) or _GH_PR.search(url)
+            if match:
+                key = (_origin_pull_key if _ORIGIN_PR.search(url) else _pull_key)(
+                    match.group(1), match.group(2), match.group(3))
+                headless.append((item, repo, key))
+            continue
+        if _answered(item, sha):
+            continue
+        known.append((item, sha, repo))
+    return known, headless
+
+
+def _origin_installation(db: Session, project_id: str, repo: str):
+    """The Origin installation granted on this project's `repo`, or None."""
+    rows = db.execute(
+        select(Installation, InstallationGrant)
+        .join(InstallationGrant, InstallationGrant.installation_id == Installation.id)
+        .where(Installation.connector == "origin",
+               InstallationGrant.project_id == project_id)
+        .order_by(Installation.id)).all()
+    for inst, grant in rows:
+        if (grant.repo_url or "").strip().lower() == repo:
+            return inst
+    return None
+
+
+def _poll_origin(db: Session, clock: float) -> None:
+    known, headless = _origin_candidates(db)
+    if not known and not headless:
+        return
+    problems: list[str] = []
+    for item, repo, key in headless:
+        sentence = (f"the box could not read Origin checks: no head commit is recorded for "
+                    f"the pull request on {repo}")
+        _upsert(db, key, sentence)
+        problems.append(sentence)
+    db.commit()
+
+    groups: dict[str, list[tuple[Item, str]]] = {}
+    meta: dict[str, tuple[str, str, str]] = {}
+    for item, exact, repo in known:
+        key = f"{repo}@{exact.lower()}"
+        if key not in groups:
+            groups[key] = []
+            meta[key] = (repo, exact.lower(), item.project_id)
+        groups[key].append((item, exact))
+
+    for key, members in groups.items():
+        if not _due(key, clock):
+            continue
+        repo, sha, project_id = meta[key]
+        inst = _origin_installation(db, project_id, repo)
+        if inst is None:
+            # Not marked polled: an installation granted a minute from now is read at once.
+            sentence = ORIGIN_NOT_INSTALLED.format(repo=repo)
+            _blame_groups(db, {key: members}, sentence)
+            problems.append(sentence)
+            continue
+        with _lock:
+            until = _origin_backoff.get(inst.id, 0.0)
+        if clock < until:
+            continue
+        _mark_polled(key, clock)
+        from app.services import installation_sync
+        minted = installation_sync.installation_token(db, installation_id=inst.id, repo=repo)
+        if minted.reason == "rate_limited":
+            # The holder is inside a forge backoff: no Origin call for this identity before it.
+            with _lock:
+                _origin_backoff[inst.id] = max(_origin_backoff.get(inst.id, 0.0), clock + 60.0)
+            sentence = (f"the box could not read Origin checks: origin_rate_limited until "
+                        f"{minted.reset_at or 'an unstated reset'}")
+            _blame_groups(db, {key: members}, sentence)
+            problems.append(sentence)
+            continue
+        if minted.status != "ok" or not minted.token:
+            why = minted.reason or minted.status
+            if minted.detail:
+                why = f"{why}: {minted.detail}"
+            sentence = f"the box could not read Origin checks: no token for {repo} ({why})"
+            _blame_groups(db, {key: members}, sentence)
+            problems.append(sentence)
+            continue
+        owner, name = _origin_owner_name(repo)
+        fetched = _fetch_origin(owner, name, sha, minted.token)
+        if fetched.backoff:
+            with _lock:
+                _origin_backoff[inst.id] = max(_origin_backoff.get(inst.id, 0.0),
+                                               clock + fetched.backoff)
+        if fetched.problem:
+            _blame_groups(db, {key: members}, fetched.problem)
+            problems.append(fetched.problem)
+            continue
+        verdict = judge(fetched.runs or [], noun="Origin check-runs", one="check")
+        if verdict.kind in ("pass", "fail"):
+            for item, exact in members:
+                _write(db, item, exact, verdict, adapter=ORIGIN_ADAPTER)
+            _clear_observation(db, key)
+        else:
+            sentence = verdict.sentence.replace("GitHub checks", "Origin checks")
+            _blame_groups(db, {key: members}, sentence)
+    if problems:
+        row = db.get(CiPullNote, LAST_ERROR_KEY)
+        if row is None or not row.body:
+            _set_last_error(db, problems[0])
+
+
+def _fetch_origin(owner: str, name: str, sha: str, token: str) -> _Fetched:
+    """One head's check runs from Origin. Never GitHub, whatever the token."""
+    url = (f"{ORIGIN_API}/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+           f"/commits/{sha}/check-runs")
+    try:
+        resp = httpx.get(url, headers={"Accept": "application/json",
+                                       "User-Agent": "graphban-api",
+                                       "Authorization": f"Bearer {token}"},
+                         timeout=_FETCH_TIMEOUT)
+    except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
+        return _Fetched(problem=f"the box could not read Origin checks: {type(exc).__name__}")
+    headers = _header_map(resp)
+    status = int(getattr(resp, "status_code", 0) or 0)
+    if status == 429 or (status == 403 and _backoff_seconds(headers)):
+        wait = _backoff_seconds(headers) or 60.0
+        reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + wait))
+        return _Fetched(problem=f"the box could not read Origin checks: origin_rate_limited "
+                                f"until {reset}", backoff=wait)
+    if status != 200:
+        return _Fetched(problem=f"the box could not read Origin checks: Origin answered {status}")
+    try:
+        body = resp.json()
+    except (ValueError, TypeError):
+        return _Fetched(problem="the box could not read Origin checks: bad response")
+    runs = body.get("check_runs") if isinstance(body, dict) else body
+    if not isinstance(runs, list):
+        return _Fetched(problem="the box could not read Origin checks: bad response")
+    return _Fetched(runs=runs, noun="Origin check-runs")

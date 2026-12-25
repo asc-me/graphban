@@ -105,7 +105,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc15` | **exactly `0.18.78rc15`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc16` | **exactly `0.18.78rc16`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -1265,6 +1265,16 @@ as a comment on the branch's open PR, and the server puts it in the reviewer's b
 that moves again gets a new entry for its own head. When the hunks cannot be computed (the
 pre-rebase commit is not in the drain's clone), the item carries a note that says so and
 the review is a full one. Nothing here holds a review or changes what `sign_off` requires.
+
+The drain log has one `merge_rebases` line per merge (GRPH-2844): `rebased` siblings (`clean`
+plus `conflicted`) and how many of the conflicted ones a child has `resolved`. It is logged
+again when a count changes, so a conflict resolved in a later run updates the merge it came
+from; the counts persist beside the drain's other records as `merge-rebases.<scope>.json`.
+`not_rebased` names siblings left to a live child, moved by someone else, or failed. When the
+siblings were not all read, `complete` is false, and the counts are null if none was. A
+conflict on the merging item's own PR (the Merger's bounce) is not a sibling and is not
+counted. The Fleet page's Work tab lists items building on files an item in review also
+declares, and items in review waiting on a conflicted rebase.
 
 ## Migrations renumbered at merge (GRPH-2608)
 

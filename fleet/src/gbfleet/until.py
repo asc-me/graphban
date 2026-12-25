@@ -30,7 +30,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 from . import __version__
 from . import adopt as adopt_mod
 from . import cycle_ledger as ledger_mod
@@ -48,6 +48,9 @@ from .client import (
     ALLOWED_TOOLS, Graphban, KeyDead, NotPermitted, OBSERVATION_PROBE, ObservationRefused,
     ServerUnreachable, ToolFailed, current_key, share_reads,
 )
+
+if TYPE_CHECKING:
+    from . import doctor as doctor_mod
 from .lock import hold
 from .state import repo_key, repo_root, state_root
 from .seat import Seat
@@ -114,7 +117,7 @@ from .until_review import (
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
     _return_unfinished_blocks,
     forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
-    record_rechecks, RecheckState,
+    record_rechecks, RecheckState, MergeRebases, merge_rebases_path,
     settle_owed,
 )
 from .until_merge import (
@@ -910,6 +913,8 @@ def run(
                 drain=view,
                 progress=progress,
                 state=state,
+                rebase_log=merge_rebases_path(repo, state,
+                                              scope=drain or line or prd or ""),
                 trunk_watch=trunk_watch,
               )
               loop_minted = got.minted
@@ -953,6 +958,12 @@ def run(
                 # still running. Design chosen: wait here, keep reaping, and exit only after
                 # the last live child is reaped and its branch published (not a hand-off to
                 # a successor through the children file).
+                # GRPH-2993: said before the wait, which can last a whole build. Until this
+                # line the only sign was free seats beside ready work.
+                live_n = sum(1 for c in children if c.running)
+                observe.emit("spawning_stopped", reason=exc.reason, live=live_n, detail=(
+                    f"{exc}; no more children are started"
+                    + (f", waiting for {live_n} live child(ren) to finish" if live_n else "")))
                 waited = _drain_live(wave, children, persist, planner, supervisor,
                                      limits, poll, sleep, debug, chosen_base.ref,
                                      prd=prd, line=line, drain=view)
@@ -1500,6 +1511,7 @@ def _loop(
     drain: "DrainView | None" = None,
     progress: dict | None = None,
     state: Path | None = None,
+    rebase_log: Path | None = None,
     trunk_watch: "source_commit.TrunkWatch | None" = None,
 ) -> Report:
     from .mcp import _runner_up, read_preferences
@@ -1866,6 +1878,8 @@ def _loop(
     rebased = RebaseState()
     #: GRPH-2843. The recheck entries this run already wrote for a resolved rebase.
     rechecks = RecheckState()
+    #: GRPH-2844. Per merge: siblings rebased, clean, conflicted and resolved, in the log.
+    merge_counts = MergeRebases(rebase_log)
     #: GRPH-2633. The last rate-limit notice text this run landed (None: never posted).
     rate_notice: str | None = None
     # GRPH-950: holds are blockers on the server, so they outlive the wave that wrote them.
@@ -1950,6 +1964,18 @@ def _loop(
             )
         except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
             observe.emit("withdraw_failed", item=seed, detail=str(exc))
+
+    def _cap_or_withdraw(seed: str, want: str) -> None:
+        """`_cap_children` for an item this pass already delegated (GRPH-2993).
+
+        At the cap no child starts, so the delegation is closed on the way out. Left open it
+        refuses the next run's delegation of the same item until it expires.
+        """
+        try:
+            _cap_children(wave, limits, item=seed)
+        except CapError:
+            _withdraw_spawn(seed, want or "cheap")
+            raise
 
     def failover(seat, seed, want, factory, chosen):
         """GRPH-1247, GRPH-1372. Spawn; on a vendor limit, take the next record or vendor.
@@ -2370,6 +2396,7 @@ def _loop(
             # removed: a review never waits on this.
             record_rechecks(planner, repo, base, rows, remote=remote, agent_id=agent_id,
                             state=rechecks)
+            merge_counts.resolved(repo, rows, wave.merged, remote=remote)
             # GRPH-1830. A blocker on a review row, or NOT YET twice on an unchanged head: the
             # server withholds it from `claim_review`, so a reviewer spawned for it can only
             # exit holding nothing. It waits on a person and starts no review child.
@@ -2531,11 +2558,12 @@ def _loop(
             # rebased onto the new trunk before its next CI run. One with a live child is
             # left to that child; a conflict goes to a child with the hunks.
             # `base` is the wave's ref as resolved, `origin/<branch>`, and is passed as is.
-            rebase_siblings(
+            siblings = rebase_siblings(
                 planner, repo, base, wave.merged, live=live, remote=remote,
                 owns=(drain.owns if drain is not None
                       else (lambda r: _in_wave_scope(r, prd, line))),
                 agent_id=agent_id, state=rebased)
+            merge_counts.landed(wave.merged, siblings, rebased)
             # The base moved. A hold whose dependency is done is offered again — the
             # check re-runs against the freshly fetched ref and either lets it through
             # or holds it on whatever is still missing. A dependency that is not done
@@ -2878,7 +2906,7 @@ def _loop(
                 if chosen[0]:
                     seat = replace(seat, declare=matrix_mod.declaration(
                         chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
-                _cap_children(wave, limits, item=seed)
+                _cap_or_withdraw(seed, want)
                 spawned_for.setdefault(seed, "")
                 if failover(seat, seed, want, factory, chosen) in ("failed", "unstaffed"):
                     continue
@@ -2949,7 +2977,7 @@ def _loop(
                 if chosen[0]:
                     seat = replace(seat, declare=matrix_mod.declaration(
                         chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
-                _cap_children(wave, limits, item=seed)
+                _cap_or_withdraw(seed, want)
                 spawned_for.setdefault(seed, "")
                 if failover(seat, seed, want, factory, chosen) in ("failed", "unstaffed"):
                     continue
