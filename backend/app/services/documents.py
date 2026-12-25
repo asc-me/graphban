@@ -535,7 +535,9 @@ def get_document(db: Session, project_id: str, doc_id: str) -> dict:
     doc = db.get(Document, doc_id)
     if doc is None or doc.project_id != project_id:
         raise errors.NotFound(f"document not found: {doc_id}")
-    return to_dict(doc) | {"alignment": spec_alignment.for_document(db, doc)}
+    # GRPH-3008: `cited_by` / `cited_by_state` from the stored citations.
+    return (to_dict(doc) | {"alignment": spec_alignment.for_document(db, doc)}
+            | citations_svc.cited_by_document(db, doc))
 
 
 def _doc_status(doc: Document, chunk: DocumentChunk, approved: bool) -> str:

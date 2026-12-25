@@ -4900,6 +4900,9 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
     if pieces is not None:
         # GRPH-2840. Only on a block: its child items, each done, running or waiting.
         out["pieces"] = pieces
+    from app.services import citations as citations_svc
+    # GRPH-3008: what cites this item, from the stored table; null while it is not built.
+    out.update(citations_svc.cited_by_item(db, item))
     return out
 
 

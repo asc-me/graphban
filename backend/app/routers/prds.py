@@ -23,6 +23,7 @@ from app.schemas import (
     PrdRequestLinkIn,
     CloseIn,
     PromoteIn,
+    PrdDetailOut,
     PrdOut,
     PrdSummary,
     PrdUpdate,
@@ -542,12 +543,23 @@ def dismiss_prd_renumber(prd_id: str, notice_id: int, db: Session = Depends(get_
     return {"dismissed": True}
 
 
-@router.get("/{prd_id}", response_model=PrdOut)
+@router.get("/{prd_id}", response_model=PrdDetailOut)
 def get_prd(prd_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return _require_readable_prd(db, user, prd_id)
+    prd = _require_readable_prd(db, user, prd_id)
+    # GRPH-3008: what cites this PRD; null with `not_built` while the table is not built.
+    return _detail(db, prd)
 
 
-@router.patch("/{prd_id}", response_model=PrdOut)
+def _detail(db: Session, prd) -> PrdDetailOut:
+    """The PRD with `cited_by`, and `broken_citations` when a save in this request set it."""
+    from app.services import citations as citations_svc
+
+    for name, value in citations_svc.cited_by_prd(db, prd).items():
+        setattr(prd, name, value)  # plain attributes, read by from_attributes
+    return PrdDetailOut.model_validate(prd)
+
+
+@router.patch("/{prd_id}", response_model=PrdDetailOut)
 def update_prd(prd_id: str, body: PrdUpdate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     _require_writable_prd(db, user, prd_id)
     try:
@@ -571,7 +583,8 @@ def update_prd(prd_id: str, body: PrdUpdate, db: Session = Depends(get_db), user
         raise HTTPException(422, str(e))
     if prd is None:
         raise HTTPException(404, "prd not found")
-    return prd
+    # GRPH-3008: a save that removed or renamed a cited heading says so; it is still stored.
+    return _detail(db, prd)
 
 
 @router.get("/{prd_id}/versions", response_model=list[PrdVersionOut])

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app import errors
 from app.hashing import content_hash
 from app.models import DesignAcceptance, DesignSet, Document
+from app.services import citations as citations_svc
 from app.services import design_sets as design_svc
 from app.services import documents as documents_svc
 from app.services import prds as prd_svc
@@ -150,6 +151,8 @@ def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
         **_body(_reference_text(doc), doc.content_hash, doc.blob_status),
         "history": [{"id": r.id, "version": r.version, "content_hash": r.content_hash,
                      "created_by": r.created_by, "current": r.id == newest} for r in rows],
+        # GRPH-3008: the same `cited_by` list `get_document` returns; null while not built.
+        **citations_svc.cited_by_document(db, doc),
     }
 
 

@@ -1743,6 +1743,42 @@ class PrdOut(ORMModel):
         return data
 
 
+class CitedByEntry(BaseModel):
+    source_kind: str
+    source_id: str
+    title: str = ""
+    token: str
+
+
+class BrokenCitation(BaseModel):
+    source_kind: str
+    source_id: str
+    token: str
+
+
+class PrdDetailOut(PrdOut):
+    """`GET` and `PATCH /prds/{id}` (GRPH-3008). `cited_by` is null with `cited_by_state:
+    "not_built"` while the citation table is not built; `[]` means nothing cites it.
+    `broken_citations` is on a save's reply only: citations of other sources into a heading
+    the save removed or renamed (null while the table is not built). Omitted on a read."""
+
+    cited_by: list[CitedByEntry] | None = None
+    cited_by_state: str | None = None
+    broken_citations: list[BrokenCitation] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_filing(self, handler):
+        data = handler(self)
+        if data.get("filed_from") is None:
+            data.pop("filed_from", None)
+        if "broken_citations" not in self.model_fields_set:
+            data.pop("broken_citations", None)
+        if self.cited_by_state is None:
+            data.pop("cited_by", None)
+            data.pop("cited_by_state", None)
+        return data
+
+
 class WatcherOptInIn(BaseModel):
     opt_in: bool
     merge: bool | None = None

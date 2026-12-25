@@ -121,6 +121,56 @@ def test_an_unplaceable_symbol_is_listed_and_no_path_is_guessed(client, auth):
     assert not any("sweep_tokens" in t for t in block["touchpoints"])
 
 
+# ── GRPH-3056: a block with an unplaced piece keeps the section's named paths ──────────
+_SWEEP_TEST = "backend/tests/test_sweep_tokens.py"
+
+
+def _filed_block(client, auth, clauses: list[str]) -> tuple[dict, dict, dict]:
+    """`(proposal, dry run, filed block item)` for one section whose prose names two more files."""
+    from tests.prd_approve import approve_id
+
+    body = ("# Tokens\n\n## Rotation\n"
+            f"The sweep lives beside `{_CLI}`; `{_SWEEP_TEST}` is a new file.\n\n"
+            "### Acceptance\n" + "".join(f"- {c}\n" for c in clauses) + "\n")
+    prd = client.post("/api/prds", json={"title": "Drain tokens", "body": body},
+                      headers=auth).json()
+    _graph(client, auth, prd["id"])
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    approve_id(prd["id"])
+    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    from app.db import SessionLocal
+    from app.models import Item
+
+    db = SessionLocal()
+    rows = [db.get(Item, iid) for iid in made["created"]]
+    [block_item] = [{"title": i.title, "touchpoints": list(i.touchpoints)}
+                    for i in rows if "— block" in i.title]
+    db.close()
+    return _proposal(dry, "Rotation"), dry, block_item
+
+
+def test_a_block_with_an_unplaced_piece_carries_the_sections_named_paths(client, auth):
+    proposal, dry, item = _filed_block(client, auth, [
+        "`rotate_key` revokes outstanding tokens",
+        "`sweep_tokens` deletes the expired ones",
+    ])
+    [block] = dry["blocks"]
+    assert any(p["unplaced"] for p in block["pieces"])
+    # The graph did not place these; the section named them.
+    assert _SWEEP_TEST in proposal["touchpoints"] and _SWEEP_TEST not in block["touchpoints"]
+    assert _CLI in proposal["touchpoints"]
+    assert set(proposal["touchpoints"]) <= set(item["touchpoints"])
+    assert set(block["touchpoints"]) <= set(item["touchpoints"])
+
+
+def test_a_block_with_every_piece_placed_keeps_only_its_own_touchpoints(client, auth):
+    proposal, dry, item = _filed_block(client, auth, _CLAUSES)
+    [block] = dry["blocks"]
+    assert not any(p["unplaced"] for p in block["pieces"])
+    assert _SWEEP_TEST in proposal["touchpoints"]
+    assert item["touchpoints"] == block["touchpoints"]
+
+
 # ---- GRPH-3057: a split section's new file reaches every piece, and orders them ---------
 #
 # "Asking for a review" split into two pieces. Its opening paragraph named two new files;

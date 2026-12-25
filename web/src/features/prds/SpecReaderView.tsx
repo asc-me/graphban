@@ -14,6 +14,7 @@ import {
   type SpecReferenceDocument,
   type SpecScreen,
 } from "@/lib/api";
+import type { CitedBy, CitedByState } from "@/lib/types";
 import { cn } from "@/lib/cn";
 import { Markdown } from "@/lib/markdown";
 import {
@@ -332,7 +333,10 @@ export function ReferenceReaderView() {
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {tab === "preview" ? (
-          <ReferenceBody doc={doc} />
+          <div className="space-y-6">
+            <ReferenceBody doc={doc} />
+            <CitedByList citedBy={doc.cited_by} state={doc.cited_by_state} />
+          </div>
         ) : (
           <div className="space-y-1.5" data-testid="reference-history">
             {[...doc.history].reverse().map((h) => (
@@ -657,6 +661,60 @@ export function PrdReferenceDocuments({ projectId, prdId }: { projectId: string;
               <span className="min-w-0 flex-1 truncate text-accent">{d.title}</span>
             </Link>
           ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const CITE_KIND: Record<CitedBy["source_kind"], string> = {
+  prd: "PRD", item: "Item", preamble: "Preamble", reference: "Reference", contract: "Contract",
+};
+
+function citedByHref(c: CitedBy): string | null {
+  if (c.source_kind === "prd") return `/prds/${encodeURIComponent(c.source_id)}`;
+  if (c.source_kind === "reference") return `/prds/documents/${encodeURIComponent(c.source_id)}`;
+  if (c.source_kind === "preamble") return "/prds/preamble";
+  return null;
+}
+
+/** What cites this document (GRPH-3008), from the stored citation table. The PRD editor and
+ *  the reference reader show the same list. A null list is "not built yet", never "nothing
+ *  cites it"; an older server that sends no field shows nothing at all. */
+export function CitedByList({ citedBy, state }: { citedBy: CitedBy[] | null | undefined; state: CitedByState | undefined }) {
+  if (state === undefined) return null;
+  const rows = citedBy ?? [];
+  return (
+    <div data-testid="cited-by">
+      <div className="mb-2 font-mono text-[10px] uppercase tracking-wide text-faint">
+        Cited by · {state === "built" ? rows.length : "…"}
+      </div>
+      {state !== "built" || citedBy == null ? (
+        <p className="text-body text-muted" data-testid="cited-by-not-built">
+          The citation index is being built. What cites this is not known yet.
+        </p>
+      ) : rows.length === 0 ? (
+        <p className="text-body text-muted" data-testid="cited-by-empty">Nothing cites this.</p>
+      ) : (
+        <div className="space-y-1">
+          {rows.map((c) => {
+            const href = citedByHref(c);
+            const label = (
+              <>
+                <span className="w-[72px] flex-none font-mono text-[10px] text-faint">{CITE_KIND[c.source_kind]}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  <span className={href ? "text-accent" : "text-fg-2"}>{c.title || c.source_id}</span>
+                  <span className="ml-2 font-mono text-[10px] text-muted">{c.token}</span>
+                </span>
+              </>
+            );
+            const key = `${c.source_kind}:${c.source_id}:${c.token}`;
+            return href ? (
+              <Link key={key} to={href} data-testid="cited-by-row" className="flex items-center gap-2 text-small hover:underline">{label}</Link>
+            ) : (
+              <div key={key} data-testid="cited-by-row" className="flex items-center gap-2 text-small">{label}</div>
+            );
+          })}
         </div>
       )}
     </div>

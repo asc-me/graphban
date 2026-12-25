@@ -1176,10 +1176,12 @@ def _refuse_outside_scopes(db: Session, drain: Drain, *, host: str, agent_id: st
 
 
 def _known_commits(db: Session, item_id: str) -> list[str]:
-    """The commits gbfleet recorded on the item that owns a lapsed lease's branch (GRPH-2990).
+    """The heads gbfleet recorded on the item that owns a lapsed lease's branch (GRPH-2990).
 
-    A `gbfleet: committed` note is written by the supervisor that reaped the item's own
-    child, so a branch tip among these is the item's own known work — the lease lapsed while
+    Every note that names a head counts, not only `gbfleet: committed` (GRPH-3059): a build
+    outcome, a trunk merge and a rebase name one too, and an item's first commit may be on
+    the build outcome alone. The base a branch was cut from is not a head. The supervisor
+    writes them all about the item's own branch, so a branch tip among these is the item's own known work — the lease lapsed while
     its child kept building — not somebody else's push. The caller takes such a cluster over
     from that tip instead of holding it for a person; a tip the ledger does not know holds."""
     from app.services import items as items_svc
@@ -1188,7 +1190,9 @@ def _known_commits(db: Session, item_id: str) -> list[str]:
     if item is None:
         return []
     seen: list[str] = []
-    for sha in items_svc.committed_commits(item.evidence):
+    for sha in (*items_svc.committed_commits(item.evidence),
+                *items_svc.recorded_heads(item.evidence),
+                *(sha for _i, _branch, sha in items_svc.branch_heads(item.evidence))):
         if sha not in seen:
             seen.append(sha)
     return seen

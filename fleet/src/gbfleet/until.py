@@ -1907,6 +1907,7 @@ def _loop(
         planner, drain=drain.ref, agent_id=agent_id,
         host=str(registration_capabilities(None).get("host") or ""),
         tip=heartbeat_mod.remote_tip(repo), landed=heartbeat_mod.merged_landed(repo),
+        behind=heartbeat_mod.remote_behind(repo), place=heartbeat_mod.continue_at(repo),
         state_dir=CONFIG_DIR,
         scopes=sorted(drain.seat_only) if drain.seat_only else None)
         # A stand-in client with no REST surface (the in-process test fakes) has nothing to

@@ -1394,11 +1394,19 @@ _QUIET_KERNEL = "2026-12-23T17:46:03+0000 ms-s1-ubt kernel: eth0: link becomes r
 _NO_ACCESS = "Hint: You are currently not seeing messages from other users and the system.\n"
 
 
-def _run_oom_step(job: str, tmp_path: Path, *, out: str = "", err: str = "", code: int = 0) -> str:
+_DROP_IN = "MemoryMax=3221225472\nOOMPolicy=continue\n"
+_NO_DROP_IN = "MemoryMax=infinity\nOOMPolicy=stop\n"
+_RUNNER_CGROUP = "0::/system.slice/actions.runner.asc-me-graphban.ms-s1-ubt-ci-10.service\n"
+
+
+def _run_oom_step(job: str, tmp_path: Path, *, out: str = "", err: str = "", code: int = 0,
+                  cgroup: str = _RUNNER_CGROUP, unit: str = _DROP_IN) -> str:
     """Run `job`'s own window and OOM steps, with a journalctl that answers as given.
 
     The stub refuses any call but the kernel log since the window the first step recorded,
     so a step that asks for another window, or for the whole journal, is caught here.
+    `cgroup` is the job's /proc/self/cgroup, and the systemctl stub answers `unit` only for
+    the runner unit named there (GRPH-3064).
     """
     steps = _workflow()["jobs"][job]["steps"]
     window = next(s for s in steps if s.get("id") == "oom_window")
@@ -1408,8 +1416,17 @@ def _run_oom_step(job: str, tmp_path: Path, *, out: str = "", err: str = "", cod
     (tmp_path / "out").write_text(out)
     (tmp_path / "err").write_text(err)
     output = tmp_path / "github_output"
+    (tmp_path / "cgroup").write_text(cgroup)
+    (tmp_path / "unit").write_text(unit)
+    systemctl = bin_dir / "systemctl"
+    systemctl.write_text(
+        "#!/usr/bin/env bash\n"
+        'case " $* " in *" show actions.runner.asc-me-graphban.ms-s1-ubt-ci-10.service "*) ;;'
+        ' *) echo "asked: $*" >&2; exit 64;; esac\n'
+        f'cat "{tmp_path}/unit"\n')
+    systemctl.chmod(0o755)
     env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-           "GITHUB_OUTPUT": str(output)}
+           "GITHUB_OUTPUT": str(output), "HOST_OOM_CGROUP_FILE": str(tmp_path / "cgroup")}
 
     def run(script: str) -> subprocess.CompletedProcess:
         return subprocess.run(["bash", "-e", "-c", script], cwd=REPO / "backend", env=env,
@@ -1453,6 +1470,35 @@ def test_a_host_oom_during_a_red_job_is_printed_in_its_log(job, tmp_path):
     assert "::warning title=Host out of memory::" in said, said
     assert "MemAvailable:" in said, said
     assert "eth0" not in said, said
+
+
+def test_an_oom_on_a_runner_without_its_drop_in_names_the_missing_limits(tmp_path):
+    """GRPH-3064: run 51829059283's gw3 died in a global OOM on ms-s1-ubt-ci-10, whose unit
+    had MemoryMax=infinity and OOMPolicy=stop; the log should say the runner, not the code,
+    was out of bounds.
+
+    Sabotage: drop `runner_unit_limits` from the OOM branch, or the infinity/continue test.
+    """
+    said = _run_oom_step("backend-postgres", tmp_path, out=_OOM_LINES, unit=_NO_DROP_IN)
+    assert ("Runner unit actions.runner.asc-me-graphban.ms-s1-ubt-ci-10.service: "
+            "MemoryMax=infinity OOMPolicy=stop") in said, said
+    assert "::warning title=Runner has no memory drop-in::" in said, said
+    assert "docs/ci-runners.md" in said, said
+
+
+def test_an_oom_on_a_runner_with_its_drop_in_prints_the_limits_without_a_warning(tmp_path):
+    said = _run_oom_step("backend-postgres", tmp_path, out=_OOM_LINES, unit=_DROP_IN)
+    assert "MemoryMax=3221225472 OOMPolicy=continue" in said, said
+    assert "Runner has no memory drop-in" not in said, said
+
+
+@pytest.mark.parametrize("cgroup, unit, says", [
+    ("0::/\n", _DROP_IN, "not found in this job's cgroup"),
+    (_RUNNER_CGROUP, "", "its limits could not be read"),
+])
+def test_a_runner_unit_that_cannot_be_read_is_said_so(cgroup, unit, says, tmp_path):
+    said = _run_oom_step("backend-postgres", tmp_path, out=_OOM_LINES, cgroup=cgroup, unit=unit)
+    assert says in said and "Runner has no memory drop-in" not in said, said
 
 
 @pytest.mark.parametrize("out", [_QUIET_KERNEL, "-- No entries --\n"])
