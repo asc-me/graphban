@@ -287,14 +287,18 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "the linking project may edit its description, acceptance and touchpoints, withdraw "
          "it, or add a note. Once that project claims it, or the item leaves backlog and next, "
          "only a note. It never sets status, and an item it did not file stays refused. A "
-         "claim, review, sign-off or PRD edit is refused, naming the link and the tool. A "
+         "claim, review, sign-off or edit of a PRD it did not file is refused, naming the "
+         "link and the tool. A "
          "removed link refuses a read or a filing with the gone sentence; an update after "
          "removal stays the scope sentence. An adopted link rule on the linking project "
          "narrows that reach and never widens it; an act outside the adopted allow list "
          "is refused naming that rule. A fix can be filed in either direction: the linked "
          "project may file a fix on the linking project, read it back and add a note, edit "
-         "or withdraw it until that project claims it, and reach nothing else of it "
-         "(GRPH-2577, GRPH-2578, GRPH-2580, GRPH-2806).",
+         "or withdraw it until that project claims it, and reach nothing else of it. A draft "
+         "PRD can be filed in either direction with create_prd: the filing project may read "
+         "it back, and edit or withdraw it until the receiving project grills, approves or "
+         "decomposes it, which the filing project never does "
+         "(GRPH-2577, GRPH-2578, GRPH-2580, GRPH-2806, GRPH-2914).",
          "enforced", _src("app/security/authz.py", "through_link"), "code",
          risk="standard"),
     Rule("setup.posture_needs_instance_admin", "build", "The instance posture needs an instance admin",

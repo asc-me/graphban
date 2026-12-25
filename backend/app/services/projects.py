@@ -878,6 +878,8 @@ _KEPT_PROJECT_REFS = {
     ("items", "filed_from_project_id"):
         "provenance of an item filed through a link: the linking project can be deleted "
         "and the filed item keeps where it came from (GRPH-2577)",
+    ("prds", "filed_from_project_id"):
+        "provenance of a PRD filed through a link, kept for the same reason (GRPH-2914)",
 }
 
 # JSON columns keyed by project id: _purge_unlinked removes the key and the row stays (it is a
@@ -1221,3 +1223,32 @@ def list_installations(db: Session) -> list[Installation]:
     """Every installation on this box, by shelf then connector."""
     return list(db.scalars(select(Installation).order_by(
         Installation.shelf, Installation.connector, Installation.id)))
+
+
+def project_installations(db: Session, project_id: str, *,
+                          connector: str | None = None) -> list[Installation]:
+    """The installations granted onto `project_id`, optionally of one connector.
+
+    This is the only answer to "is this project connected to GitHub": an installation with a
+    grant onto the project. The per-project `github_connected` / `github_account` /
+    `github_repo` strings on `PlatformConfig` are not read — a project that only has those has
+    no installation (GRPH-P136 "The installation")."""
+    # A subquery, not a join + DISTINCT: Postgres has no equality on the JSON columns.
+    granted = select(InstallationGrant.installation_id).where(
+        InstallationGrant.project_id == project_id)
+    stmt = (select(Installation).where(Installation.id.in_(granted))
+            .order_by(Installation.shelf, Installation.connector, Installation.id))
+    if connector is not None:
+        stmt = stmt.where(Installation.connector == connector)
+    return list(db.scalars(stmt))
+
+
+def project_repo_slug(db: Session, project_id: str, connector: str = "github") -> str | None:
+    """`owner/name` of the first repository a `connector` installation grants onto the
+    project, or None when no installation of it is granted there."""
+    for inst in project_installations(db, project_id, connector=connector):
+        for g in inst.grants:
+            if g.project_id == project_id and g.repo_url:
+                parts = g.repo_url.split("/", 1)
+                return parts[1] if len(parts) == 2 else g.repo_url
+    return None
