@@ -266,6 +266,10 @@ export interface InstallationView {
   /** `linear_link`: the existing Linear OAuth link shown on the tracker shelf (GRPH-2879).
    *  Derived on read — never saved, published or transferred from this page. */
   derived?: string;
+  /** A `linear` row whose token another deployment holds (GRPH-2882): read-only here, names
+   *  that deployment, and `actions` is empty — this deployment makes no Linear call for it. */
+  held_elsewhere?: { reason: string; deployment_id: string; detail: string } | null;
+  actions?: string[];
 }
 /** `catalog.state` is `unknown` until a pull succeeds and after one fails; the cached rows are
  *  still listed then, so an empty shelf under `unknown` is not "nothing installed". */
