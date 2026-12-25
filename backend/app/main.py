@@ -980,15 +980,45 @@ from app.services import ci_pull as ci_pull_svc  # noqa: E402 — GRPH-1822
 from app.services import upstream as upstream_svc  # noqa: E402 — GRPH-1982
 
 
+def _collation_health(s) -> dict:
+    """Whether the operating system still sorts text the way this database's indexes were
+    built (GRPH-3082). A Postgres image update can move glibc under an existing volume;
+    Postgres then warns in each session and rebuilds nothing.
+
+    Reads only. The repair takes a backup and locks every index, so it is a person's step:
+    docs/deploy.md, "Collation version mismatch". `state`:
+      match / mismatch  both versions are known and compared
+      not_applicable    SQLite, or a Postgres locale that carries no version (C, POSIX)
+      unknown           one version is missing or the read failed. Not a clean result.
+    The versions are named only on a mismatch: this endpoint is unauthenticated."""
+    try:
+        if s.get_bind().dialect.name != "postgresql":
+            return {"state": "not_applicable"}
+        recorded, actual = s.execute(text(
+            "SELECT datcollversion, pg_database_collation_actual_version(oid) "
+            "FROM pg_database WHERE datname = current_database()")).one()
+    except Exception:  # noqa: BLE001 — health must never raise; Postgres < 15 has no such column
+        return {"state": "unknown"}
+    if recorded is None and actual is None:
+        return {"state": "not_applicable"}
+    if recorded is None or actual is None:
+        return {"state": "unknown"}
+    if recorded == actual:
+        return {"state": "match"}
+    return {"state": "mismatch", "database_version": recorded, "system_version": actual}
+
+
 @app.get("/health")
 def health():
     """Liveness + release identity. Always HTTP 200 while the process is up (so the
     container healthcheck tracks the API, not the DB); `db` reports readiness, and
     `version`+`git_sha` tell you exactly what revision is running (see docs/deploy.md)."""
     db_ok = True
+    collation = {"state": "unknown"}
     try:
         with SessionLocal() as s:
             s.execute(text("SELECT 1"))
+            collation = _collation_health(s)
     except Exception:  # noqa: BLE001 — health must never raise
         db_ok = False
     # Local import, looked up at call time: `gban doctor` reads the channel here
@@ -1001,6 +1031,9 @@ def health():
         "version": __version__,
         "git_sha": settings.resolved_git_sha,
         "db": "ok" if db_ok else "down",
+        # GRPH-3082. `status` stays "ok" on a mismatch: the box serves, and a caller that
+        # waits for "ok" after an update must not hang on a repair only a person can run.
+        "db_collation": collation,
         # Embedding readiness (AL-248). The startup check already warns on a stub embedder
         # in hosted mode — but stdout is not a surface anyone watches, and the hosted
         # instance ran for days on stub embeddings with that warning scrolling past in the
