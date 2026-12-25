@@ -712,9 +712,10 @@ def test_unlinking_drops_org_tokens_and_keys_but_keeps_a_held_or_local_copy_key(
     db.commit()
     db.expire_all()
 
-    assert out == {"tokens_dropped": 3, "rows_dropped": 1, "keys_kept": 1}
+    assert out == {"tokens_dropped": 2, "rows_dropped": 1, "keys_kept": 1}
     assert db.get(Installation, org_only) is None
     assert db.get(Installation, copied).holder == "box"
     assert db.get(Installation, box_held).holder == "box"
-    assert db.scalars(select(InstallationToken)).first() is None
+    # Only the token this box minted for its own row stays; the org minted the other two.
+    assert [t.installation_id for t in db.scalars(select(InstallationToken))] == [box_held]
     assert console.rows.get(org_only) is not None  # the org's record stays

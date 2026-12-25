@@ -16,7 +16,17 @@ import httpx
 import pytest
 
 from app.db import SessionLocal, engine
-from app.models import CodeSyncState, Project, SyncLink, SyncProject, utcnow
+from app.models import (
+    CodeSyncState,
+    Installation,
+    InstallationToken,
+    Project,
+    SyncLink,
+    SyncProject,
+    utcnow,
+)
+from app.security import secrets as secret_store
+from app.services import projects as projects_svc
 
 KEY = "gb_sync_ab12cdef0123456789secretsecret"
 KEY_ID = "gb_sync_ab12"
@@ -383,6 +393,38 @@ def test_unlink_deletes_the_token_and_the_mappings(client, auth, console):
     assert row["token_enc"] == "" and row["legacy_key"] == ""
     assert _mapped() == set()
 
+
+
+def test_unlink_drops_org_held_rows_and_their_tokens_and_keeps_a_held_or_kept_key(
+        client, auth, console):
+    """PRD GRPH-P136 part 9: unlinking leaves the org's record where it is; this box drops
+    org-minted tokens and keeps a key only when it is the holder or `local_copy` is set.
+    Sabotage: drop the release call from `unlink_instance` and every assert below fails."""
+    _key_link(client, auth)
+    with SessionLocal() as db:
+        ids = {}
+        for name, holder, copy in (("org", "org", False), ("copy", "org", True),
+                                   ("mine", "box", False)):
+            inst = projects_svc.save_installation(
+                db, connector="github", shelf="forge", account_label=name, holder=holder,
+                holder_deployment_id=None if holder == "org" else "dep_this",
+                key_fingerprint="fp" if holder == "org" else None, local_copy=copy)
+            inst.base_hash = f"h_{name}"
+            db.flush()
+            ids[name] = inst.id
+            db.add(InstallationToken(installation_id=inst.id, repo="github.com/acme/app",
+                                     token=secret_store.encrypt("tok"),
+                                     expires_at=utcnow() + timedelta(minutes=5)))
+        db.commit()
+
+    assert client.delete("/api/sync/link", headers=auth).status_code == 200
+
+    with SessionLocal() as db:
+        assert db.get(Installation, ids["org"]) is None
+        copied = db.get(Installation, ids["copy"])
+        assert copied.holder == "box" and not copied.local_copy
+        assert db.get(Installation, ids["mine"]).holder == "box"
+        assert [t.installation_id for t in db.query(InstallationToken).all()] == [ids["mine"]]
 
 def _cloud_ids() -> dict[str, str]:
     with SessionLocal() as db:
