@@ -220,6 +220,35 @@ describe("Sync storage panel on Specs (GRPH-1320)", () => {
     expect((lastState as { report: { conflicts: string[] } }).report.conflicts).toEqual(["P-1"]);
   });
 
+  it("names the local adapter and no endpoint or bucket (GRPH-3018)", async () => {
+    syncStorage.mockImplementation(async () => status({ store: { adapter: "local" } }));
+    renderList();
+    const fact = await screen.findByTestId("fact-store");
+    expect(fact).toHaveTextContent("local folders");
+    expect(fact).not.toHaveTextContent("endpoint");
+    expect(fact).not.toHaveTextContent("bucket");
+  });
+
+  it("names s3 with its endpoint and bucket (GRPH-3018)", async () => {
+    syncStorage.mockImplementation(async () =>
+      status({ store: { adapter: "s3", endpoint: "https://s3.example.test:9000", bucket: "specs-bucket" } }),
+    );
+    renderList();
+    const fact = await screen.findByTestId("fact-store");
+    expect(fact).toHaveTextContent("S3-compatible store");
+    expect(within(fact).getByText("endpoint").nextElementSibling).toHaveTextContent("https://s3.example.test:9000");
+    expect(within(fact).getByText("bucket").nextElementSibling).toHaveTextContent("specs-bucket");
+    expect(fact).toHaveTextContent("the blob directory below is not used");
+    expect(fact).not.toHaveTextContent("local folders");
+  });
+
+  it("a payload that does not name the store is not reported, not local (GRPH-3018)", async () => {
+    renderList();
+    const fact = await screen.findByTestId("fact-store");
+    expect(fact).toHaveTextContent("not reported by this box");
+    expect(fact).not.toHaveTextContent("local folders");
+  });
+
   it("a missing destination is not reported, not unconfigured", async () => {
     syncStorage.mockImplementation(async () => {
       const body = status();
