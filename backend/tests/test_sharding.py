@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ _FILES = sorted(f"tests/{p.name}" for p in Path(__file__).parent.glob("test_*.py
 
 @pytest.mark.parametrize("n", [1, 2, 3, 4, 5])
 @pytest.mark.pure
-def test_every_file_lands_in_exactly_one_shard(n):
+def test_every_file_lands_in_exactly_one_shard(n, database_refusals):
     shards = sharding.partition(_FILES, n, sharding.load_weights())
     flat = [f for s in shards for f in s]
     assert sorted(flat) == _FILES and len(flat) == len(set(flat))
@@ -38,10 +39,14 @@ def test_every_file_lands_in_exactly_one_shard(n):
     with pytest.raises(pytest.fail.Exception, match="Database access in a pure test"):
         with engine.connect():
             pass
+    # Refused at the pool, before any driver is asked: that is what stops a connection
+    # the previous test left checked in. Sabotage: drop the `Pool.connect` patch in
+    # `_database_refused` and the driver refuses instead, so this names the wrong seam.
+    assert database_refusals.take() == ["Pool.connect"]
 
 
 @pytest.mark.pure
-def test_raw_drivers_also_refuse_database_access():
+def test_raw_drivers_also_refuse_database_access(database_refusals):
     import sqlite3
 
     import psycopg
@@ -49,6 +54,56 @@ def test_raw_drivers_also_refuse_database_access():
     for connect in (sqlite3.connect, sqlite3.dbapi2.connect, psycopg.connect):
         with pytest.raises(pytest.fail.Exception, match="Database access in a pure test"):
             connect(":memory:")
+    assert database_refusals.take() == ["sqlite3.connect", "sqlite3.dbapi2.connect", "psycopg.connect"]
+
+
+@pytest.mark.pure
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize("caught", [False, True])
+def test_a_refusal_off_the_test_thread_still_fails_the_pure_test(refuse_database, caught):
+    """The refusal raises in the thread that made the call, so a session opened in a worker
+    thread left the mislabelled test green: with only a warning when the thread died of it,
+    with nothing at all when the thread caught it (`decompose._work` catches BaseException).
+    The guard's exit is what fails the test. Sabotage: drop the `left` check at the end of
+    `_database_refused` and both cases DID NOT RAISE."""
+    from app.db import SessionLocal
+    from app.models import Project
+
+    def go():
+        try:
+            with SessionLocal() as db:
+                db.add(Project(id="thr", name="n", tag="T"))
+                db.commit()
+        except BaseException:
+            if not caught:
+                raise
+
+    with pytest.raises(pytest.fail.Exception, match="did not fail the test") as failed:
+        with refuse_database():
+            thread = threading.Thread(target=go, name="off-thread")
+            thread.start()
+            thread.join()
+    assert "Pool.connect in off-thread" in str(failed.value)
+
+
+def test_a_connection_already_in_the_pool_is_refused(refuse_database):
+    """Unmarked on purpose: it commits a row, which leaves its connection checked in, and
+    only then arms the guard — the state a pure test inherits from the test before it.
+    Checking that connection out calls no driver, so the driver patches never see it.
+    Sabotage: drop the `Pool.connect` patch in `_database_refused` and the read below
+    succeeds and returns the leaked row."""
+    from app.db import SessionLocal, engine
+    from app.models import Project
+
+    with SessionLocal() as db:
+        db.add(Project(id="k", name="leaked", tag="K"))
+        db.commit()
+    assert engine.pool.checkedin() >= 1
+    with refuse_database() as refusals:
+        with pytest.raises(pytest.fail.Exception, match="Database access in a pure test"):
+            with SessionLocal() as db:
+                db.get(Project, "k")
+        assert refusals.take() == ["Pool.connect"]
 
 
 @pytest.mark.parametrize("name", ["first", "second"])

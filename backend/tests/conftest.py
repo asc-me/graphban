@@ -20,6 +20,7 @@ seen the prototype dataset (the lifespan seeds). A test that does not has always
 an empty database. The copy also subsumes schema repair: a test that downgrades and
 fails used to leave the schema behind; the next test replaces the whole database.
 """
+import contextlib
 import os
 
 # Must be set before app modules import settings. setdefault so CI can point the
@@ -589,6 +590,75 @@ def _schema():
     _drop_worker_database()
 
 
+_PURE_REFUSED = "Database access in a pure test"
+
+
+class _Refusals:
+    """The database calls one armed guard refused, each as `(seam, thread name)`."""
+
+    def __init__(self):
+        self._seen: list[tuple[str, str]] = []
+
+    def add(self, seam: str) -> None:
+        import threading
+
+        self._seen.append((seam, threading.current_thread().name))
+
+    def take(self) -> list[str]:
+        """The seams refused since the last call, in order, and forget them.
+
+        A test that provokes a refusal on purpose takes it; one left at the end of the
+        test fails it."""
+        seen, self._seen = self._seen, []
+        return [seam for seam, _ in seen]
+
+    def left(self) -> list[str]:
+        return [f"{seam} in {thread}" for seam, thread in self._seen]
+
+
+@contextlib.contextmanager
+def _database_refused():
+    """Refuse every database connection until exit, then fail for a refusal nobody took.
+
+    Blocks the pool and direct calls to either driver. `Pool.connect` is the one that
+    matters for a connection ALREADY in the pool: checking it out never calls a driver,
+    so without it a pure test reads the rows the test before it committed.
+
+    The refusal raises `pytest.fail` where the call was made. That fails the test only
+    when the caller is the test's own thread and nothing in between catches it: a worker
+    thread ends with a warning, and `decompose._work` catches BaseException, so the
+    mislabelled test stayed green (GRPH-2951 bounce). Each refusal is therefore recorded
+    too and the exit fails for any still there, as `noresolver.take()` does with
+    `_no_name_resolution` for a swallowed lookup.
+    """
+    import sqlite3
+
+    import psycopg
+    from sqlalchemy.pool import Pool
+
+    refusals = _Refusals()
+
+    def refuse(seam):
+        def refused(*args, **kwargs):
+            refusals.add(seam)
+            pytest.fail(f"{_PURE_REFUSED} ({seam}). Remove @pytest.mark.pure to restore a snapshot.")
+
+        return refused
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Pool, "connect", refuse("Pool.connect"))
+        patch.setattr(sqlite3, "connect", refuse("sqlite3.connect"))
+        patch.setattr(sqlite3.dbapi2, "connect", refuse("sqlite3.dbapi2.connect"))
+        patch.setattr(psycopg, "connect", refuse("psycopg.connect"))
+        yield refusals
+    left = refusals.left()
+    if left:
+        pytest.fail(
+            f"{_PURE_REFUSED}: {left} was refused and the refusal did not fail the test. "
+            "It was made off the test's thread, or something caught it. "
+            "Remove @pytest.mark.pure to restore a snapshot.", pytrace=False)
+
+
 @pytest.fixture(autouse=True)
 def _clean_database(_schema, request):
     """Every test with database access starts against a known database.
@@ -616,30 +686,33 @@ def _clean_database(_schema, request):
     from tests.dbnames import template_name
 
     # GRPH-2951: only explicitly audited tests can skip the copy. Fixture names
-    # alone cannot tell us whether a test opens a session in its body. Block the
-    # pool (including reused connections) and direct calls to either driver for
-    # the whole test, including dependent fixtures and their teardown.
+    # alone cannot tell us whether a test opens a session in its body, so database
+    # access is refused for the whole test, including dependent fixtures and their
+    # teardown, and a refusal the test did not take fails it here.
     if request.node.get_closest_marker("pure"):
-        import sqlite3
-
-        import psycopg
-        from sqlalchemy.pool import Pool
-
-        def refuse(*args, **kwargs):
-            pytest.fail("Database access in a pure test. Remove @pytest.mark.pure to restore a snapshot.")
-
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(Pool, "connect", refuse)
-            patch.setattr(sqlite3, "connect", refuse)
-            patch.setattr(sqlite3.dbapi2, "connect", refuse)
-            patch.setattr(psycopg, "connect", refuse)
-            yield
+        with _database_refused() as refusals:
+            yield refusals
         return
 
     live = engine.url.database
     seeded = "client" in request.fixturenames
     _copy_database(template_name(live, _TMPL_SEEDED if seeded else _TMPL_EMPTY), live)
-    yield
+    yield None
+
+
+@pytest.fixture()
+def database_refusals(_clean_database):
+    """What the running pure test's guard refused. A test that provokes a refusal on
+    purpose calls `.take()`; any other refusal fails the test when it ends."""
+    assert _clean_database is not None, "database_refusals is for a @pytest.mark.pure test"
+    return _clean_database
+
+
+@pytest.fixture()
+def refuse_database():
+    """The pure guard as a context manager, for a test that has to reach the database
+    first (to leave a connection in the pool) or has to see the guard's exit fail."""
+    return _database_refused
 
 
 @pytest.fixture()
