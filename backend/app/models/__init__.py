@@ -1777,6 +1777,12 @@ class Prd(Base):
     # owner must not move with it. NULL for PRDs created before the column or with no user.
     created_by: Mapped[str | None] = mapped_column(String, nullable=True)
     promoted_sections: Mapped[list] = mapped_column(JSON, default=list)
+    # Provenance of a PRD filed through a project link (GRPH-2914), the facts an item
+    # carries under the same names. NULL project = not filed through a link; NULL agent =
+    # the call had none.
+    filed_from_project_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_by_agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    filed_by_key_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # Opt-in to a standing watcher (GRPH-P115 D2): a PRD-approved watcher starts only PRDs
     # that carry this. Per PRD, set by a person who owns the PRD or administers the project.
     watcher_opt_in: Mapped[bool] = mapped_column(
@@ -1862,6 +1868,22 @@ class Prd(Base):
     @property
     def linked_keys(self) -> list[str]:
         return [_key_of(self, i, "item") for i in (self.linked or [])]
+
+    @property
+    def filed_from(self) -> dict | None:
+        """Provenance of a PRD filed through a project link, or None when it was not.
+
+        `withdrawn` is present only when the filing project took the PRD back."""
+        if not self.filed_from_project_id:
+            return None
+        out = {
+            "project_id": self.filed_from_project_id,
+            "agent_id": self.filed_by_agent_id,
+            "key_id": self.filed_by_key_id,
+        }
+        if (self.close_record or {}).get("mode") == "withdrawn":
+            out["withdrawn"] = True
+        return out
 
     @property
     def closed_at(self) -> datetime | None:
@@ -3646,6 +3668,45 @@ class Delegation(Base):
     )
 
 
+class BlockPiece(Base):
+    """One piece of a block, as the block's child item (GRPH-2840, P141 "Ledger and telemetry").
+
+    Addressed `<block item>/<piece>`, the name its `Block-Piece` commit line already uses. It
+    is a row of its own and not an `items` row on purpose: a piece is never claimed, reviewed,
+    merged or counted as PRD work by itself, and every reader of `items` (claim, backlog,
+    coverage, a drain's open items) would otherwise have to know to leave it out.
+
+    The block record in the block's description says what the pieces ARE. This row holds what
+    happened to one. `services/pieces.py` is the only writer.
+    """
+
+    __tablename__ = "block_pieces"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    item_id: Mapped[str] = mapped_column(ForeignKey("items.id"), index=True)
+    piece: Mapped[str] = mapped_column(String(64))
+    position: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    job: Mapped[str] = mapped_column(Text, default="", server_default="")
+    touchpoints: Mapped[list] = mapped_column(JSON, default=list)
+    #: waiting | running | done.
+    state: Mapped[str] = mapped_column(String(16), default="waiting", server_default="waiting")
+    #: The latest attempt's. NULL is "no attempt recorded", not a default tier.
+    tier: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    vendor: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: Every attempt, oldest first; `services/pieces.py` documents the shape.
+    attempts: Mapped[list] = mapped_column(JSON, default=list)
+    #: `signed_off`, written when the block's review signs off. NULL while the block is open.
+    outcome: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 onupdate=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (UniqueConstraint("item_id", "piece", name="uq_block_piece"),)
+
+
 class AttemptTelemetry(Base):
     """One finished delegation, as the thing that teaches (PRD-38 D1).
 
@@ -3678,6 +3739,15 @@ class AttemptTelemetry(Base):
     enrolment_id: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
     project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id"), nullable=True, index=True)
     item_id: Mapped[str | None] = mapped_column(ForeignKey("items.id"), nullable=True, index=True)
+    #: GRPH-2840. The piece this attempt built, when it built one piece of a block; `item_id`
+    #: is then the block. No delegation: a subagent has no seat.
+    piece_id: Mapped[str | None] = mapped_column(ForeignKey("block_pieces.id"), nullable=True,
+                                                 index=True)
+    #: GRPH-2840. What the attempt was an attempt AT: NULL is a plain item, `piece` one piece
+    #: of a block, `block` the block parent's own delegation, `unattributed` a piece attempt
+    #: whose ending says nothing about the model that ran it. The last two are kept for their
+    #: tokens and are in no measured cell: `harness.in_a_cell`.
+    grain: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     # ---- the runner (declared by the child, GRPH-732) ----
     vendor: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -5686,6 +5756,30 @@ class InstallationGrant(Base):
         UniqueConstraint("installation_id", "project_id", "repo_url",
                          name="uq_installation_grant"),
     )
+
+
+class OriginAppKey(Base):
+    """The Origin App's Ed25519 private key, held by this box for one installation (GRPH-2864).
+
+    The Origin connector is an Origin App installed in the customer's namespace: the box signs
+    a short-lived app JWT with this key and exchanges it for an `oit_` installation token. The
+    key goes through `security.secrets.encrypt` and no API returns it — only `key_fingerprint`
+    (mirrored onto `installations.key_fingerprint`). `origin_installation_id` is Origin's id
+    for the app's installation in the namespace, the path the exchange is made on. A user API
+    key or a team admin key is never stored here: those do not act as the installation.
+    """
+
+    __tablename__ = "origin_app_keys"
+
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.id", ondelete="CASCADE"), primary_key=True)
+    app_id: Mapped[str] = mapped_column(String)
+    origin_installation_id: Mapped[str] = mapped_column(String)
+    private_key: Mapped[str] = mapped_column(Text)
+    key_fingerprint: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 onupdate=utcnow)
 
 
 class PrdLinkRead(Base):

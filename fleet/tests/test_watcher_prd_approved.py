@@ -248,10 +248,10 @@ def test_child_argv_swaps_on_for_the_shared_drain():
     assert watcher.child_argv(argv, REC) == [
         "--repo", "/r", "--server", "http://s", "--adapter", "claude",
         "--merge", "--follow-watcher-merge",
-        "--drain", REC, "--wave", "watch-prd-approved-shared"]
+        "--max-children", "standing", "--drain", REC, "--wave", "watch-prd-approved-shared"]
     assert watcher.child_argv(["--on=prd-approved", "--repo", "/r", "--wave=mine"], REC) == [
         "--repo", "/r", "--merge", "--follow-watcher-merge",
-        "--drain", REC, "--wave", "watch-prd-approved-shared"]
+        "--max-children", "standing", "--drain", REC, "--wave", "watch-prd-approved-shared"]
 
 
 def test_the_record_name_is_the_wave_tag_without_the_dash():
@@ -270,6 +270,7 @@ def test_spawn_drain_records_a_live_pid(tmp_path, monkeypatch):
     watcher.spawn_drain(["--on", "prd-approved", "--repo", "/r"], tmp_path, REC)
     assert seen["cmd"][1:] == ["until", "--repo", "/r",
                                "--merge", "--follow-watcher-merge",
+                               "--max-children", "standing",
                                "--drain", REC, "--wave", "watch-prd-approved-shared"]
     assert watcher.drain_running(tmp_path, REC)
 
@@ -466,7 +467,7 @@ def test_child_argv_drops_abbreviated_on_cap_and_wave():
     argv = ["--on", "prd-approved", "--ca", "5", "--wav", "mine", "--repo", "/r"]
     assert watcher.child_argv(argv, REC) == [
         "--repo", "/r", "--merge", "--follow-watcher-merge",
-        "--drain", REC, "--wave", "watch-prd-approved-shared"]
+        "--max-children", "standing", "--drain", REC, "--wave", "watch-prd-approved-shared"]
 
 
 @pytest.mark.parametrize("argv,needle", [
@@ -680,6 +681,7 @@ def test_main_drains_two_approved_prds_on_one_record_each_reported_under_its_own
                                          "http://graphban.invalid", "--project", "agentledger",
                                          "--adapter", "claude",
                                          "--merge", "--follow-watcher-merge",
+                                         "--max-children", "standing",
                                          "--drain", REC,
                                          "--wave", "watch-prd-approved-shared"]]
     assert spawned[0][1] == "until"

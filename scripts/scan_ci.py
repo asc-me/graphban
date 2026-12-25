@@ -98,6 +98,8 @@ MAPPED: tuple[tuple[str, str], ...] = (
     # The hook wiring test_cursor_hooks reads: Cursor's event map and Grok's matcher groups.
     (".cursor/hooks.json", "backend/"),
     (".grok/hooks/**", "backend/"),
+    # GRPH-2967: the lint config CI's `changes` job runs ruff with; test_ci_shape reads it.
+    ("ruff.toml", "backend/"),
 )
 
 #: Files that touch nothing. Anything else outside the prefixes is never-run "no component

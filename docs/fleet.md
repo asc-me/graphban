@@ -288,6 +288,17 @@ Every ready `next` item a cycle leaves undelegated has one `ready_item_left` eve
 cycle ends, and a row in the summary's `left` (`[{item, reason}]`). The reason is the hold or
 the refusal, `no slot`, or `unread`.
 
+`--max-children` is how many items one `until` run may spawn children for in total, 8 by
+default. The drain a standing watcher (`--on prd-approved`) starts gets `--max-children
+standing` instead, which sets no total (GRPH-2993): the run fills free seats while there is
+ready work. It ends `cap` only when the last 8 children that exited delivered nothing (they
+claimed nothing, or still held every item they had when they were reaped), or when 8 children
+have exited for one item that is ready again. A number in the watcher's own argv is passed on
+and applies as a total. A drain you run or install yourself with `--drain`, `--prd` or
+`--line` keeps the default; pass `--max-children standing` to lift it. When a run stops
+spawning for a cap it emits one `spawning_stopped` event (`reason`, `detail`, `live`) before
+it waits for the children still running.
+
 `--drain` is refused beside `--prd`, `--line` or `--seats`, by `until` and by `service
 install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope with `--prd` or
 `--line`.

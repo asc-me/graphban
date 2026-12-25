@@ -78,6 +78,18 @@ jobs:
             --run-url "$RUN_URL" \
             --title "$PR_TITLE" \
             --body "$PR_BODY"
+      # GRPH-2967: undefined names, syntax errors and misplaced statements in every Python
+      # tree, on every run whatever changed. A STEP of this job, not a job of its own: every
+      # suite already waits for `changes`, so a red lint skips them all and the `CI` gate
+      # reports this job's failure; a separate job would queue for another runner to do
+      # under a second of work. The rules are in ruff.toml; the version is pinned here so a
+      # ruff release cannot turn main red. `concise` prints `file:line:col: code message`.
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
+      - name: Lint Python for undefined names (ruff)
+        run: uvx ruff@0.17.8 check --output-format concise backend fleet cli scripts
       - name: Is this only a release stamp?
         id: stamp
         env:
@@ -127,6 +139,9 @@ jobs:
               # and runs the server's real rule on them. A fleet-only PR that adds a writer
               # skipped it and turned main red on the next backend PR.
               - 'fleet/src/gbfleet/*.py'
+              # GRPH-2967: test_ci_shape holds ruff.toml's rule selection, so a PR that
+              # touches only the lint config must run it; scripts/scan_ci.py maps it too.
+              - 'ruff.toml'
             frontend:
               - 'web/**'
               - '.github/workflows/ci.yml'
@@ -215,11 +230,16 @@ jobs:
         working-directory: backend
     env:
       GRAPHBAN_TEST_SHARD: ${{ matrix.shard }}/3
-      # One worker per core would be 16 here, on a host shared with other jobs. Four matches
-      # the hosted runners this suite was tuned on (see backend-postgres).
+      # One worker per core would be 16 here (32 on ms-s1-ubt), on a host shared with other
+      # jobs. Four matches the hosted runners this suite was tuned on (see backend-postgres),
+      # and it is the worker count the per-runner memory budget in docs/ci-runners.md was
+      # sized for (GRPH-2961): test_ci_shape.py fails if the two disagree.
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
+      # GRPH-2921: where the last step's look at the host's kernel log starts from.
+      - id: oom_window
+        run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
       # GRPH-2956: every self-hosted runner on a host runs as one user, and pytest puts its
       # basetemp under the temp directory. On 2026-12-24 that was one RAM-backed /tmp for up
       # to 19 busy runners: parallel jobs filled it (ENOSPC, runs 51646584578, 51646615870)
@@ -291,6 +311,13 @@ jobs:
           path: ${{ runner.temp }}/schema-probe
           if-no-files-found: error
           retention-days: 1
+      # GRPH-2921: the runners share hosts, and a neighbour's job can exhaust the memory. On
+      # run 51635571681 the kernel was OOM-killing another runner's pytest workers while five
+      # tests failed here, and nothing in this log said so. Prints the kernel's OOM lines
+      # since `oom_window`, and nothing when there were none (see scripts/host_oom.sh).
+      - name: Host OOM kills during this job
+        if: failure() && steps.oom_window.outcome == 'success'
+        run: scripts/host_oom.sh "${{ steps.oom_window.outputs.since }}"
 
   # The every-tool ratchet (GRPH-495) needs the WHOLE suite's calls, which is why SQLite used
   # to stay unsharded. Its rule is a union — each declared key emitted by some call somewhere
@@ -375,10 +402,14 @@ jobs:
       GRAPHBAN_TEST_SHARD: ${{ matrix.shard }}/3
       # `-n auto` would start one worker per core (16 here). Several jobs share a host, and
       # 16 workers each cloning a database exhausts Postgres's lock table ("out of shared
-      # memory"). Four is what the 4-core hosted runners gave this suite.
+      # memory"). Four is what the 4-core hosted runners gave this suite, and what the
+      # per-runner memory budget in docs/ci-runners.md assumes (GRPH-2961).
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
+      # The host OOM window, as in backend-sqlite (GRPH-2921).
+      - id: oom_window
+        run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
@@ -428,6 +459,10 @@ jobs:
           # The service's host port is assigned per job (see `ports` above), and the `job`
           # context is only readable at step level.
           DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:${{ job.services.db.ports['5432'] }}/graphban_test
+      # The host's OOM kills during this job, as in backend-sqlite (GRPH-2921).
+      - name: Host OOM kills during this job
+        if: failure() && steps.oom_window.outcome == 'success'
+        run: scripts/host_oom.sh "${{ steps.oom_window.outputs.since }}"
 
   backend-packaging:
     # The install backend/Dockerfile runs: `pip install --no-cache-dir .` —

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import get_db
-from app.models import ApiKey, User
+from app.models import ApiKey, Project, User
 from app.schemas import (
     GdriveConnectIn,
     GithubIssueIn,

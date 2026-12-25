@@ -89,7 +89,7 @@ class VerifyConfig:
     source: str
 
 
-def _argv_of(command) -> list[str]:
+def _argv_of(command, where: str = "[tests].command") -> list[str]:
     """Accept a string or a list. `shlex` splits, it does not interpret.
 
     Deliberately not a shell: there is no shell in this agent (D4), so a `command` containing
@@ -102,11 +102,11 @@ def _argv_of(command) -> list[str]:
         argv = shlex.split(command)
     else:
         raise ConfigRefused(
-            f"{CONFIG_NAME}: [tests].command must be a string or a list, got "
+            f"{CONFIG_NAME}: {where} must be a string or a list, got "
             f"{type(command).__name__}"
         )
     if not argv:
-        raise ConfigRefused(f"{CONFIG_NAME}: [tests].command is empty")
+        raise ConfigRefused(f"{CONFIG_NAME}: {where} is empty")
     return argv
 
 
@@ -129,6 +129,38 @@ def _executable(argv0: str, cwd: Path) -> None:
             "lives in the repository, write it as a path — this project's own loop is "
             "`./.venv/bin/python -m pytest -q` and pytest is not on the host PATH."
         )
+
+
+def setup_entry(entry) -> tuple[list[str], dict | None]:
+    """One `[setup]` entry as (argv, table). `table` is None for a plain string or list.
+
+    The one reader of an entry's shape (GRPH-2974): `prepare` runs it and `gbfleet doctor`
+    checks its executable, and both must see the same command — a table entry the doctor
+    could not read would skip the PATH check it exists for.
+    """
+    if isinstance(entry, dict):
+        # `{run = "...", cwd = "web"}`: a directory relative to the worktree.
+        # Corepack picks the package manager version from the directory it starts in.
+        if "run" not in entry:
+            raise SetupFailed(f"{CONFIG_NAME}: [setup] entry {entry!r} has no `run`")
+        return _argv_of(entry["run"], "[setup] entry `run`"), entry
+    return _argv_of(entry, "[setup] entry"), None
+
+
+def _setup_dir(base: Path, entry: dict) -> Path:
+    """The working directory a `[setup]` entry names; refuses one outside the worktree."""
+    name = entry.get("cwd", "")
+    cmd = entry["run"]
+    if not isinstance(name, str) or not name:
+        raise SetupFailed(f"{CONFIG_NAME}: [setup] entry {cmd!r}: cwd must be a non-empty string")
+    if Path(name).is_absolute():
+        raise SetupFailed(f"{CONFIG_NAME}: [setup] entry {cmd!r}: cwd {name!r} is absolute")
+    target = (base / name).resolve()
+    if not target.is_relative_to(base.resolve()):
+        raise SetupFailed(f"{CONFIG_NAME}: [setup] entry {cmd!r}: cwd {name!r} leaves the worktree")
+    if not target.is_dir():
+        raise SetupFailed(f"{CONFIG_NAME}: [setup] entry {cmd!r}: cwd {name!r} does not exist")
+    return target
 
 
 def prepare(root: Path | str) -> list[str]:
@@ -164,10 +196,11 @@ def prepare(root: Path | str) -> list[str]:
 
     ran: list[str] = []
     for entry in raw:
-        argv = _argv_of(entry)
+        argv, table = setup_entry(entry)
+        run_dir = base if table is None else _setup_dir(base, table)
         try:
             proc = subprocess.run(
-                argv, cwd=str(base), capture_output=True, text=True, timeout=SETUP_TIMEOUT,
+                argv, cwd=str(run_dir), capture_output=True, text=True, timeout=SETUP_TIMEOUT,
             )
         except FileNotFoundError:
             raise SetupFailed(
@@ -182,7 +215,8 @@ def prepare(root: Path | str) -> list[str]:
         if proc.returncode != 0:
             tail = ((proc.stderr or proc.stdout or "").strip().splitlines() or [""])[-5:]
             raise SetupFailed(
-                f"{CONFIG_NAME}: [setup] command {' '.join(argv)!r} exited {proc.returncode}. "
+                f"{CONFIG_NAME}: [setup] command {' '.join(argv)!r} exited {proc.returncode} "
+                f"in {run_dir}. "
                 "Refusing to spawn an agent into a tree that did not build.\n"
                 + "\n".join(tail)
             )
