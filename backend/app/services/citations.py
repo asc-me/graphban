@@ -277,3 +277,204 @@ def rebuild(db: Session) -> dict:
     set_state(db, BUILT)
     db.commit()
     return {"sources": sources, "rows": rows, "cited_by_state": BUILT}
+
+
+# ---------------------------------------------------------------------------------------
+# Reads from the stored citations (GRPH-3008, P142 "Stored citations" part 2).
+#
+# `cited_by` on `get_prd`, `get_document` and `get_item_details`: one
+# `{source_kind, source_id, title, token}` per stored citation that targets the thing read.
+# Null with `cited_by_state: "not_built"` while the table is not built, never `[]`: an
+# empty list means the table was read and nothing cites it. `broken_citations` on a PRD
+# save: the citations of other sources into a heading that save removed or renamed.
+# ---------------------------------------------------------------------------------------
+
+
+def _candidates(db: Session, kind: str, entity_id: str, number: int | None) -> list | None:
+    """Stored rows whose target could name this entity, or None while the table is not built.
+
+    ONE statement, the table's state included (an outer join from the state row): the stored
+    id, the number (a PRD's), any key ending in its number (current or former tag), or a
+    legacy key. A loose filter; the caller checks each distinct ref exactly with the
+    resolver's lookup. One statement because `get_item_details` runs under a statement bound.
+    """
+    from sqlalchemy import and_, func, or_, select
+
+    from app.models import Citation, CitationIndexState, LegacyEntityKey
+
+    ref = func.upper(Citation.target_ref)
+    letter = "P" if kind == "prd" else ""
+    match = [ref == entity_id.upper(), ref.in_(select(func.upper(LegacyEntityKey.old_key)).where(
+        LegacyEntityKey.entity_type == kind, LegacyEntityKey.entity_id == entity_id))]
+    if number:
+        match.append(ref.like(f"%-{letter}{number}"))
+        if kind == "prd":
+            match.append(ref == str(number))
+    res = db.execute(
+        select(CitationIndexState.state, Citation).select_from(CitationIndexState)
+        .outerjoin(Citation, and_(Citation.target_kind == kind, or_(*match)))
+        .where(CitationIndexState.id == STATE_ID)
+        .order_by(Citation.source_kind, Citation.source_id, Citation.id)).all()
+    if not res or res[0][0] != BUILT:
+        return None
+    return [c for _state, c in res if c is not None]
+
+
+def _source(db: Session, row, cache: dict) -> tuple[str, str] | None:
+    """`(source_id as shown, title)` for a row's source, or None when it is gone."""
+    from app.models import Document, Item, Prd
+
+    k = (row.project_id, row.source_kind, row.source_id)
+    if k not in cache:
+        if row.source_kind == "prd":
+            prd = db.get(Prd, (row.project_id, row.source_id))
+            cache[k] = (prd.key, prd.title or "") if prd is not None else None
+        elif row.source_kind == "item":
+            item = db.get(Item, row.source_id)
+            cache[k] = (item.key, item.title or "") if item is not None else None
+        else:
+            doc = db.get(Document, row.source_id)
+            cache[k] = (doc.id, doc.title or doc.kind) if doc is not None else None
+    return cache[k]
+
+
+def _listing(db: Session, rows, *, skip: tuple[str, str] | None = None) -> list[dict]:
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    cache: dict = {}
+    for row in rows:
+        if skip is not None and (row.source_kind, row.source_id) == skip:
+            continue
+        src = _source(db, row, cache)
+        if src is None:
+            continue
+        entry = (row.source_kind, src[0], row.token)
+        if entry in seen:
+            continue
+        seen.add(entry)
+        out.append({"source_kind": row.source_kind, "source_id": src[0], "title": src[1],
+                    "token": row.token})
+    return out
+
+
+def _wrap(db: Session, compute) -> dict:
+    if cited_by_state(db) != BUILT:
+        return {"cited_by": None, "cited_by_state": NOT_BUILT}
+    return {"cited_by": compute(), "cited_by_state": BUILT}
+
+
+def _rows_citing_prd(db: Session, prd) -> list | None:
+    """Stored rows whose token names this PRD, by the same lookup the resolver uses. None
+    while the table is not built."""
+    from app.services import keys
+    from app.services import prds as prd_svc
+
+    rows = _candidates(db, "prd", prd.id, prd.number)
+    if rows is None:
+        return None
+    hits, memo = [], {}
+    for row in rows:
+        k = (row.project_id, row.target_ref)
+        if k not in memo:
+            target = prd_svc._key_project(db, row.target_ref, "prd") or row.project_id
+            found = None
+            if target == row.project_id or prd_svc._live_link(db, row.project_id, target):
+                found = keys.prd_for_ref(db, row.target_ref, [target])
+            memo[k] = found is not None and (found.project_id, found.id) == (
+                prd.project_id, prd.id)
+        if memo[k]:
+            hits.append(row)
+    return hits
+
+
+def cited_by_prd(db: Session, prd) -> dict:
+    """`cited_by` and `cited_by_state` for a PRD: whole-PRD and section citations alike."""
+    rows = _rows_citing_prd(db, prd)
+    if rows is None:
+        return {"cited_by": None, "cited_by_state": NOT_BUILT}
+    return {"cited_by": _listing(db, rows, skip=("prd", prd.id)), "cited_by_state": BUILT}
+
+
+def cited_by_item(db: Session, item) -> dict:
+    from app.services import items as items_svc
+    from app.services import prds as prd_svc
+
+    rows = _candidates(db, "item", item.id, item.number)
+    if rows is None:
+        return {"cited_by": None, "cited_by_state": NOT_BUILT}
+    hits, memo = [], {}
+    for row in rows:
+        k = (row.project_id, row.target_ref)
+        if k not in memo:
+            found = items_svc.get_item(db, row.target_ref)
+            memo[k] = found is not None and found.id == item.id and (
+                found.project_id == row.project_id
+                or prd_svc._live_link(db, row.project_id, found.project_id))
+        if memo[k]:
+            hits.append(row)
+    return {"cited_by": _listing(db, hits, skip=("item", item.id)), "cited_by_state": BUILT}
+
+
+def cited_by_document(db: Session, doc) -> dict:
+    """A document is cited by `@doc:<id>` from its own project; any version of the same
+    document counts, since a reader of one version is reading that document."""
+    from sqlalchemy import select
+
+    from app.models import Citation, Document
+
+    def compute():
+        ids = set(db.scalars(select(Document.id).where(
+            Document.project_id == doc.project_id, Document.kind == doc.kind,
+            Document.set_id == doc.set_id, Document.screen == doc.screen))) | {doc.id}
+        rows = list(db.scalars(select(Citation).where(
+            Citation.target_kind == "doc", Citation.project_id == doc.project_id,
+            Citation.target_ref.in_(sorted(ids))).order_by(
+            Citation.source_kind, Citation.source_id, Citation.id)))
+        return _listing(db, rows, skip=(doc.kind, doc.id))
+
+    return _wrap(db, compute)
+
+
+def broken_by_prd_save(db: Session, prd, old_body: str | None, new_body: str | None):
+    """The other sources' citations into a heading of this PRD that the save removed or
+    renamed: resolved against the old body, not against the new. Null while the table is
+    not built. Refreshes the stored status of every section citation into this PRD.
+    Never refuses the save: a failure is logged and reads as not built."""
+    from sqlalchemy import update
+
+    from app.models import Citation, utcnow
+    from app.services import prds as prd_svc
+
+    if (old_body or "") == (new_body or ""):
+        return []
+    if cited_by_state(db) != BUILT:
+        return None
+    try:
+        with db.begin_nested():
+            def keyed(body):
+                counts: dict[str, int] = {}
+                for title in prd_svc.parse_sections(body or ""):
+                    key = prd_svc._section_key(title)
+                    counts[key] = counts.get(key, 0) + 1
+                return counts
+
+            before, after = keyed(old_body), keyed(new_body)
+            broken, now = [], utcnow()
+            for row in _rows_citing_prd(db, prd) or []:
+                if not row.target_section:
+                    continue
+                want = prd_svc._section_key(row.target_section)
+                n = after.get(want, 0)
+                # A statement, not attribute writes: nothing here writes an item's status.
+                db.execute(update(Citation).where(Citation.id == row.id).values(
+                    status="resolved" if n == 1 else "unresolved",
+                    reason="" if n == 1 else (
+                        "ambiguous section" if n > 1 else "renamed section"),
+                    checked_at=now))
+                if before.get(want, 0) == 1 and n != 1:
+                    broken.append(row)
+            return [{k: v for k, v in e.items() if k != "title"}
+                    for e in _listing(db, broken, skip=("prd", prd.id))]
+    except Exception:  # noqa: BLE001 — a derived read never refuses the save
+        log.exception("broken citations not computed for prd %s", prd.id)
+        return None

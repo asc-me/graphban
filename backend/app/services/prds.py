@@ -337,6 +337,7 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
     # object every keystroke, or echoes an unchanged body back, must not read as an edit —
     # otherwise "the body has absorbed the grill" becomes true by autosave.
     body_changed = fields.get("body") is not None and fields["body"] != prd.body
+    old_body = prd.body
     if body_changed:
         prd.body_updated_at = utcnow()
     for key in ("title", "status", "body"):
@@ -349,8 +350,15 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
         # table is built (a save during a rebuild is never blocked); never refuses the save.
         citations_svc.record(db, project_id=prd.project_id, source_kind="prd",
                              source_id=prd.id, body=prd.body)
+        # GRPH-3008: other sources' citations into a heading this save removed or renamed.
+        # Reported on the reply, never a refusal; null while the table is not built.
+        broken = citations_svc.broken_by_prd_save(db, prd, old_body, prd.body)
+    else:
+        broken = []
     db.commit()
     db.refresh(prd)
+    # A plain attribute, not a column: the reply to this save reads it (REST and MCP).
+    prd.broken_citations = broken
     return prd
 
 

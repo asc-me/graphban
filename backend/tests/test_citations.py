@@ -265,3 +265,122 @@ def test_the_migration_backfills_prds_reference_documents_and_item_descriptions(
         assert mod.backfill(conn) == written
     db.expire_all()
     assert len(_rows(db, "prd", prd.id)) == 3
+
+
+# ---------------------------------------------------------------------------------------
+# GRPH-3008 — the three reads: `cited_by`, `broken_citations` on a save.
+# ---------------------------------------------------------------------------------------
+
+
+def _built(db):
+    citations_svc.set_state(db, citations_svc.BUILT)
+    db.commit()
+
+
+def test_get_prd_returns_a_section_citation_in_cited_by_and_an_uncited_prd_reads_empty(
+        db, client, auth, mcp_key):
+    _built(db)
+    target = prds_svc.create_prd(db, title="Target", project_id="core", body="## Goals\n\nx\n")
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\nSee @prd:{target.key}#Goals.\n")
+    lonely = prds_svc.create_prd(db, title="Lonely", project_id="core", body="## Goals\n\nx\n")
+    want = [{"source_kind": "prd", "source_id": source.key, "title": "Source",
+             "token": f"@prd:{target.key}#Goals"}]
+
+    rest = client.get(f"/api/prds/{target.key}", headers=auth).json()
+    assert rest["cited_by_state"] == "built" and rest["cited_by"] == want
+    assert "broken_citations" not in rest
+    mcp = _call(client, mcp_key, "get_prd", prd_id=target.key)
+    assert mcp["cited_by_state"] == "built" and mcp["cited_by"] == want
+
+    empty = client.get(f"/api/prds/{lonely.key}", headers=auth).json()
+    assert empty["cited_by"] == [] and empty["cited_by_state"] == "built"
+    assert _call(client, mcp_key, "get_prd", prd_id=lonely.key)["cited_by"] == []
+
+
+def test_before_the_table_is_built_cited_by_is_null_and_a_rebuild_returns_the_list(
+        db, client, auth, mcp_key):
+    """An unbuilt table is not an empty one: the sabotage that answers `[]` while not built
+    fails the null checks here."""
+    target = prds_svc.create_prd(db, title="Target", project_id="core", body="## Goals\n\nx\n")
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\nWhole @prd:{target.key} cited.\n")
+    citations_svc.set_state(db, citations_svc.NOT_BUILT, "backfill failed")
+    db.commit()
+
+    rest = client.get(f"/api/prds/{target.key}", headers=auth).json()
+    assert rest["cited_by"] is None and rest["cited_by_state"] == "not_built"
+    mcp = _call(client, mcp_key, "get_prd", prd_id=target.key)
+    assert "cited_by" in mcp and mcp["cited_by"] is None
+    assert mcp["cited_by_state"] == "not_built"
+
+    citations_svc.rebuild(db)
+    want = [{"source_kind": "prd", "source_id": source.key, "title": "Source",
+             "token": f"@prd:{target.key}"}]
+    rest = client.get(f"/api/prds/{target.key}", headers=auth).json()
+    assert rest["cited_by_state"] == "built" and rest["cited_by"] == want
+    assert _call(client, mcp_key, "get_prd", prd_id=target.key)["cited_by"] == want
+
+
+def test_renaming_a_cited_heading_returns_broken_citations_and_the_save_is_stored(
+        db, client, auth, mcp_key):
+    _built(db)
+    target = prds_svc.create_prd(db, title="Target", project_id="core",
+                                 body="## Goals\n\nx\n\n## Scope\n\ny\n")
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\n- @prd:{target.key}#Goals\n"
+                                      f"- @prd:{target.key}#Scope\n")
+    renamed = "## Aims\n\nx\n\n## Scope\n\ny\n"
+    res = client.patch(f"/api/prds/{target.key}", json={"body": renamed}, headers=auth)
+    assert res.status_code == 200, res.text
+    out = res.json()
+    assert out["broken_citations"] == [
+        {"source_kind": "prd", "source_id": source.key, "token": f"@prd:{target.key}#Goals"}]
+    assert out["body"] == renamed
+    db.expire_all()
+    assert prds_svc.get_prd(db, target.id).body == renamed
+    stored = {r.token: (r.status, r.reason) for r in _rows(db, "prd", source.id)}
+    assert stored[f"@prd:{target.key}#Goals"] == ("unresolved", "renamed section")
+    assert stored[f"@prd:{target.key}#Scope"] == ("resolved", "")
+
+    # Over MCP, removing the other cited heading: same reply field, body stored.
+    out = _call(client, mcp_key, "update_prd", prd_id=target.key,
+                body="## Aims\n\nx\n", base_hash=prds_svc.body_hash(renamed))
+    assert out["broken_citations"] == [
+        {"source_kind": "prd", "source_id": source.key, "token": f"@prd:{target.key}#Scope"}]
+    assert _call(client, mcp_key, "get_prd", prd_id=target.key)["body"] == "## Aims\n\nx\n"
+
+    # A save that touches no cited heading breaks nothing.
+    out = _call(client, mcp_key, "update_prd", prd_id=target.key, section="Aims",
+                body="changed words\n")
+    assert out["broken_citations"] == []
+
+
+def test_get_document_and_get_item_details_return_cited_by(db, client, mcp_key):
+    _built(db)
+    item = items_svc.create_item(db, project_id="core", title="cited item")
+    ref = documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                                     title="Review", body="nothing\n", created_by="key:t")
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\n@item:{item.key} and @doc:{ref['id']}\n")
+    doc = _call(client, mcp_key, "get_document", id=ref["id"])
+    assert doc["cited_by_state"] == "built"
+    assert doc["cited_by"] == [{"source_kind": "prd", "source_id": source.key,
+                                "title": "Source", "token": f"@doc:{ref['id']}"}]
+    details = _call(client, mcp_key, "get_item_details", id=item.key)
+    assert details["cited_by"] == [{"source_kind": "prd", "source_id": source.key,
+                                    "title": "Source", "token": f"@item:{item.key}"}]
+    lonely = items_svc.create_item(db, project_id="core", title="uncited")
+    assert _call(client, mcp_key, "get_item_details", id=lonely.key)["cited_by"] == []
+
+
+def test_the_reference_reader_shows_the_same_cited_by_list(db, client, auth):
+    _built(db)
+    ref = documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                                     title="Review", body="nothing\n", created_by="key:t")
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\nSee @doc:{ref['id']}\n")
+    res = client.get(f"/api/specs/documents/{ref['id']}?project_id=core", headers=auth)
+    assert res.status_code == 200, res.text
+    assert res.json()["cited_by"] == [{"source_kind": "prd", "source_id": source.key,
+                                       "title": "Source", "token": f"@doc:{ref['id']}"}]
