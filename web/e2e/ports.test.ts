@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -70,5 +70,32 @@ describe("portFrom", () => {
     expect(viteCommand("e2e/x.ts", 7)).toBe(
       "node node_modules/vite/bin/vite.js --config e2e/x.ts --host 127.0.0.1 --port 7 --strictPort",
     );
+  });
+});
+
+/**
+ * GRPH-3033: a layout page loaded over Chrome's own network goes blank for good when the
+ * host gains a network interface mid-load. `harness-test.ts` is what keeps it off that path.
+ */
+describe("layout harness files", () => {
+  const files = readdirSync(resolve(WEB, "e2e")).filter(
+    (f) => f.endsWith(".play.ts") && f !== "canvas-bench.play.ts",
+  );
+
+  it("take `test` from harness-test, not from playwright", () => {
+    expect(files.length).toBeGreaterThan(0);
+    for (const file of files) {
+      const source = readFileSync(resolve(WEB, "e2e", file), "utf-8");
+      expect(source, file).toContain('import { test } from "./harness-test";');
+      expect(source, file).not.toMatch(/import \{[^}]*\btest\b[^}]*\} from "@playwright\/test"/);
+    }
+  });
+
+  it("each e2e server has its own dependency cache", () => {
+    // Read, not imported: esbuild refuses to load under jsdom.
+    const cacheDir = (config: string) =>
+      /^ {2}cacheDir: .*"\.\.\/(node_modules\/[^"]+)"/m.exec(readFileSync(resolve(WEB, "e2e", config), "utf-8"))?.[1];
+    expect(cacheDir("layout.vite.config.ts")).toBe("node_modules/.vite-e2e/layout");
+    expect(cacheDir("vite.config.ts")).toBe("node_modules/.vite-e2e/bench");
   });
 });
