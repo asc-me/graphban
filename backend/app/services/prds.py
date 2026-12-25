@@ -11000,6 +11000,21 @@ def _top_bullets(text: str) -> list[str]:
     return out if len(out) >= 2 else []
 
 
+def split_per_bullet(text: str) -> bool:
+    """`section_pieces` cuts this section into its plain bullets (GRPH-3060).
+
+    False when the section has a sub-heading or bold piece, though its text may be a
+    bulleted list as well: `- **Lease expiry.** …` pieces have names of their own, and a
+    clause led by one is that piece's (GRPH-2317). There a backticked word is any status
+    or constant, not the command the bullet is about.
+    """
+    if split_pieces(section_groups(text))[1]:
+        return False
+    paras = _paragraphs(text)
+    return (len(paras) == 1 and bool(_top_bullets(paras[0]))
+            and len(paragraph_pieces(text)) >= 2)
+
+
 def _command_names(bullet: str) -> set[str]:
     """The commands a bullet is about: the backticked names before its first colon, or
     all of them when it leads with none. A flag (`--verbose`) is no command."""
@@ -14343,7 +14358,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     level, real, inline_rows)
             by_command: dict[str, list[str]] = {}
             shared: list[str] = []
-            if _top_bullets("\n\n".join(_paragraphs(split_body))):
+            if split_per_bullet(split_body):
                 by_command, shared, level = place_by_command(level, real)
             placed = place_level_clauses(level, real, preamble)
             unplaced = [*shared, *placed.pop("", [])]

@@ -69,3 +69,38 @@ def test_a_numbered_list_stays_one_piece():
 def test_a_bulleted_section_that_is_not_oversized_is_one_item(client, auth, monkeypatch):
     p = _commands(client, auth, monkeypatch, _LIST, _CLAUSES[:2])
     assert not p["oversized"] and p["sub_items"] == []
+
+
+def test_bold_bullets_keep_the_clauses_their_leads_name(client, auth, monkeypatch):
+    """The section is a list too, but its pieces are the bold ones: a backticked status
+    both bullets mention is not a command that takes a clause off the piece leading it."""
+    body = (
+        "- **Lease expiry.** An expired lease records who held it and frees `next`.\n"
+        "- **Queue page.** The page lists items whose status is `next`, oldest first.\n"
+        "- **Export.** The export writes one row per item."
+    )
+    clauses = [
+        "Lease expiry: an expired lease returns the item to `next`",
+        "Queue page: an item in `next` is listed once",
+        "Export: one row is written per item",
+    ]
+    p = _commands(client, auth, monkeypatch, body, clauses)
+    assert {s["heading"]: s["acceptance"] for s in p["sub_items"]} == {
+        "Lease expiry": clauses[:1], "Queue page": clauses[1:2], "Export": clauses[2:]}
+
+
+def test_one_bold_bullet_mentioning_a_status_does_not_take_anothers_clause(
+        client, auth, monkeypatch):
+    body = (
+        "- **Lease expiry.** An expired lease records who held it.\n"
+        "- **Queue page.** The page lists items whose status is `next`, oldest first.\n"
+        "- **Export.** The export writes one row per item."
+    )
+    clauses = [
+        "Lease expiry: an expired lease returns the item to `next`",
+        "Queue page: the oldest item is listed first",
+        "Export: one row is written per item",
+    ]
+    p = _commands(client, auth, monkeypatch, body, clauses)
+    assert {s["heading"]: s["acceptance"] for s in p["sub_items"]} == {
+        "Lease expiry": clauses[:1], "Queue page": clauses[1:2], "Export": clauses[2:]}
