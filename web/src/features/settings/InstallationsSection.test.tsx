@@ -95,6 +95,31 @@ describe("InstallationsSection — Linear on the tracker shelf (GRPH-2879)", () 
   });
 });
 
+describe("InstallationsSection — Linear held by another deployment (GRPH-2882)", () => {
+  it("renders the row read-only, names the holding deployment, and offers no action", async () => {
+    renderWith({
+      catalog: { state: "known", reason: null, revision: 3, pulled_at: null, failed_at: null },
+      shelves: {
+        forge: [],
+        tracker: [row({
+          id: "ins_lin", shelf: "tracker", connector: "linear", account_label: "Acme",
+          holder: "box", holders: ["box"], holder_deployment_id: "dep_other", read_only: true,
+          base_hash: "h_lin", actions: [],
+          held_elsewhere: { reason: "linear_held_elsewhere", deployment_id: "dep_other", detail: "x" },
+        })],
+        destination: [],
+      },
+      other: [],
+    });
+    const lin = await screen.findByTestId("installation-ins_lin");
+    expect(lin.getAttribute("data-read-only")).toBe("true");
+    const note = screen.getByTestId("installation-ins_lin-held-elsewhere");
+    expect(note.textContent).toContain("dep_other");
+    expect(note.textContent).toContain("no Linear call");
+    expect(lin.querySelectorAll("button")).toHaveLength(0);
+  });
+});
+
 describe("OriginAppInstallForm (GRPH-2867)", () => {
   const empty: InstallationsPage = {
     catalog: { state: "known", reason: null, revision: 1, pulled_at: null, failed_at: null },

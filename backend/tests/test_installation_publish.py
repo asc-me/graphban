@@ -837,3 +837,78 @@ def test_unlinking_linear_takes_an_unpublished_seat_and_keeps_a_published_row(
     db.expire_all()
     row = db.get(Installation, out.id)
     assert row is not None and row.key_fingerprint is None  # the catalog retires it
+
+
+# ---- a deployment that does not hold the Linear token (GRPH-2882, P136 part 7) --------------
+
+
+@pytest.fixture()
+def linear_held_elsewhere(db, linked, monkeypatch):
+    """This box pulled the `linear` catalog row another deployment published, and holds no
+    Linear link of its own. Any call to Linear fails the test."""
+    from app.services import linear
+
+    def _no_linear(*args, **kwargs):
+        raise AssertionError("a deployment that does not hold the token must not call Linear")
+
+    monkeypatch.setattr(linear.LinearClient, "graphql", _no_linear)
+    db.add(Installation(id="ins_lin", connector="linear", shelf="tracker", account_label="Acme",
+                        permissions=list(linear.TRACKER_PERMISSIONS), holder="box",
+                        holder_deployment_id="dep_other", key_fingerprint="sha256:00ff00ff00ff00ff",
+                        base_hash="h_lin"))
+    db.commit()
+    return linear
+
+
+def test_the_linear_row_held_elsewhere_names_the_holder_and_offers_no_action(
+        client, auth, db, console, linear_held_elsewhere, monkeypatch):
+    console.install(monkeypatch)
+    page = client.get(BASE, headers=auth)
+    assert page.status_code == 200
+    rows = page.json()["shelves"]["tracker"]
+    assert [r["id"] for r in rows] == ["ins_lin"]
+    row = rows[0]
+    assert row["read_only"] is True
+    assert row["actions"] == []
+    assert row["held_elsewhere"]["reason"] == "linear_held_elsewhere"
+    assert row["held_elsewhere"]["deployment_id"] == "dep_other"
+    assert "dep_other" in row["held_elsewhere"]["detail"]
+    assert console.requests == []
+
+
+def test_every_action_on_a_linear_row_held_elsewhere_is_refused_with_no_call(
+        client, auth, db, console, linear_held_elsewhere, monkeypatch):
+    console.install(monkeypatch)
+    for out in (client.post(f"{BASE}/ins_lin/publish", headers=auth),
+                client.post(f"{BASE}/linear/publish", headers=auth),
+                client.delete(f"{BASE}/ins_lin/publish", headers=auth)):
+        assert out.status_code == 200, out.text
+        result = out.json()["result"]
+        assert (result["status"], result["reason"]) == ("refused", "linear_held_elsewhere")
+        assert "dep_other" in result["detail"]
+    tok = sync.installation_token(db, installation_id="ins_lin", repo="linear.app/ws/team",
+                                  transport=console.transport())
+    assert (tok.status, tok.reason) == ("refused", "linear_held_elsewhere")
+    tok = sync.forge_token(db, installation_id="ins_lin", repo="linear.app/ws/team",
+                           transport=console.transport())
+    assert (tok.status, tok.reason) == ("refused", "linear_held_elsewhere")
+    assert console.requests == []
+    row = db.get(Installation, "ins_lin")
+    db.refresh(row)
+    assert (row.holder_deployment_id, row.base_hash) == ("dep_other", "h_lin")
+
+
+def test_a_deployment_without_the_token_makes_no_linear_call(db, linear_held_elsewhere):
+    linear = linear_held_elsewhere
+    with pytest.raises(linear.LinearError, match="dep_other"):
+        linear.get_client(db)
+
+
+def test_the_linear_row_this_box_holds_is_not_read_only(db, console, linear_linked):
+    linear_linked.seat_installation(db)
+    db.commit()
+    view = sync.catalog_view(db)["shelves"]["tracker"]
+    assert len(view) == 1
+    assert view[0]["read_only"] is False
+    assert "held_elsewhere" not in view[0]
+    assert linear_linked.holding_deployment(db, _linear_row(db)) is None

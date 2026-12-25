@@ -349,7 +349,13 @@ export function InstallationsSection() {
             <span className="text-muted"> · {r.shelf}</span>
             {r.account_label && <span className="text-muted"> · {r.account_label}</span>}
             <span className="text-faint"> · held by {r.holders.join(" and ")}</span>
-            {r.read_only && (
+            {r.read_only && r.held_elsewhere ? (
+              <div className="mt-0.5 text-faint" data-testid={`installation-${r.id}-held-elsewhere`}>
+                Read-only: the Linear token is held by deployment{" "}
+                <span className="font-mono">{r.held_elsewhere.deployment_id}</span>. This deployment
+                offers no action on this row and makes no Linear call.
+              </div>
+            ) : r.read_only && (
               <div className="mt-0.5 text-faint">Read-only: {r.unsupported_label}.</div>
             )}
             {r.token_stop && <div className="mt-0.5 text-danger">{r.token_stop.detail}</div>}

@@ -260,6 +260,16 @@ def pull_catalog(db: Session, *, transport: httpx.BaseTransport | None = None) -
     return catalog_view(db)
 
 
+def _linear_held_elsewhere(db: Session, inst: Installation) -> tuple[str, str] | None:
+    """A `linear` row whose token another deployment holds offers no action here: the refusal
+    code and sentence, before any request. None for every other row (GRPH-2882)."""
+    from app.services import linear
+    holder = linear.holding_deployment(db, inst)
+    if holder is None:
+        return None
+    return linear.HELD_ELSEWHERE, linear.held_elsewhere_detail(holder)
+
+
 def catalog_view(db: Session) -> dict:
     """The installations as the Settings page reads them, by shelf, with what the box knows.
 
@@ -275,8 +285,10 @@ def catalog_view(db: Session) -> dict:
         known, reason = not state.failure, state.failure or None
     shelves: dict[str, list[dict]] = {shelf: [] for shelf in projects.SHELVES}
     other: list[dict] = []
+    from app.services import linear
     for inst in projects.list_installations(db):
-        view = projects.installation_view(inst)
+        # A `linear` row whose token another deployment holds is read-only here (GRPH-2882).
+        view = linear.read_only_view(db, inst, projects.installation_view(inst))
         if inst.connector == "gitlab":
             # The service account's token as the page shows it: expiry and fingerprint, never
             # the token (GRPH-2859). None when this box holds no token for the row.
@@ -285,7 +297,6 @@ def catalog_view(db: Session) -> dict:
     # The existing Linear OAuth link is the tracker shelf's `linear` row (GRPH-2879), unless a
     # stored `linear` row already stands there. Derived on read; nothing calls Linear.
     if not any(v["connector"] == "linear" for v in shelves["tracker"]):
-        from app.services import linear
         derived = linear.tracker_installation(db)
         if derived is not None:
             shelves["tracker"].append(derived)
@@ -388,6 +399,9 @@ def installation_token(db: Session, *, installation_id: str, repo: str,
     if inst is None:
         return TokenResult(status="refused", reason="not_installed",
                            detail=f"this box has no installation {installation_id!r}")
+    elsewhere = _linear_held_elsewhere(db, inst)
+    if elsewhere is not None:
+        return TokenResult(status="refused", reason=elsewhere[0], detail=elsewhere[1])
     if inst.connector not in projects.KNOWN_CONNECTORS:
         return TokenResult(status="refused", reason="unsupported_connector",
                            detail=f"this version does not support the connector "
@@ -572,6 +586,9 @@ def publish_installation(db: Session, *, installation_id: str, over_current: boo
     if inst is None:
         return PublishResult(status="refused", reason="not_installed",
                              detail=f"this box has no installation {installation_id!r}")
+    elsewhere = _linear_held_elsewhere(db, inst)
+    if elsewhere is not None:
+        return PublishResult(status="refused", reason=elsewhere[0], detail=elsewhere[1])
     if inst.connector not in projects.KNOWN_CONNECTORS:
         return PublishResult(status="refused", reason="unsupported_connector",
                              detail=f"{inst.connector!r} is {projects.UNSUPPORTED_LABEL}")
@@ -748,6 +765,9 @@ def unpublish_installation(db: Session, *, installation_id: str,
     if inst is None:
         return UnpublishResult(status="refused", reason="not_installed",
                                detail=f"this box has no installation {installation_id!r}")
+    elsewhere = _linear_held_elsewhere(db, inst)
+    if elsewhere is not None:
+        return UnpublishResult(status="refused", reason=elsewhere[0], detail=elsewhere[1])
     if inst.base_hash is None:
         return UnpublishResult(status="refused", reason="not_published",
                                detail="the console holds no version of this installation")
@@ -835,7 +855,8 @@ def forge_token(db: Session, *, installation_id: str, repo: str, now: datetime |
     except ValueError:
         repo_name = ""
     refused_first = (inst is None or inst.connector not in projects.KNOWN_CONNECTORS
-                     or inst.token_stop or not repo_name)
+                     or inst.token_stop or not repo_name
+                     or _linear_held_elsewhere(db, inst) is not None)
     if not refused_first and ((inst.connector == "origin" and origin_app.holds_key(db, inst.id))
                               or (inst.connector == "gitlab"
                                   and gitlab.holds_token(db, inst.id))):
