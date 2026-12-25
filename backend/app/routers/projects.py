@@ -626,8 +626,6 @@ def get_link_contract(
         raise HTTPException(404, str(e)) from e
     except Validation as e:
         raise HTTPException(422, str(e)) from e
-    except Refused as e:
-        raise HTTPException(403, str(e)) from e
 
 
 @links_router.put("/{link_id}/contract")
@@ -645,7 +643,8 @@ def put_link_contract(
     elif authz.can_write(db, user.id, link.from_project_id):
         home, other = link.from_project_id, link.to_project_id
     else:
-        raise HTTPException(403, "read-only access to this link's projects")
+        authz.require_writable(db, user.id, link.to_project_id, "link")
+        raise HTTPException(404, "link not found")
     try:
         result = project_links_svc.put_contract(
             db, home_project_id=home, counterparty_project_id=other,
@@ -655,8 +654,6 @@ def put_link_contract(
         raise HTTPException(404, str(e)) from e
     except (Validation, ValueError) as e:
         raise HTTPException(422, str(e)) from e
-    except Refused as e:
-        raise HTTPException(403, str(e)) from e
     if result.get("audit"):
         events_svc.record_user(
             db, user, action=result["audit_action"], target_type="project_link",
