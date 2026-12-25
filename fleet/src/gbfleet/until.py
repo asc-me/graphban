@@ -1874,6 +1874,8 @@ def _loop(
     # Items the GRPH-798 check HELD, with the finished dependencies they wait on. A merge
     # changes the answer, so these are lifted out of `delegated` when one lands.
     held: dict[str, list[str]] = {}
+    #: GRPH-2994. The (rows, reason) the last `review_passed_over` event named.
+    passed_over_said: tuple | None = None
     #: GRPH-2842. The sibling rebases this run already made, and the ones to try again.
     rebased = RebaseState()
     #: GRPH-2843. The recheck entries this run already wrote for a resolved rebase.
@@ -2719,7 +2721,8 @@ def _loop(
                     observe.emit("s_tier_fallback", item=seed, detail=s_notice)
             if (seed is None and (cooled or flags.get("refused") or stopped
                                   or flags.get("outside_repo")
-                                  or flags.get("touchpoints_missing"))
+                                  or flags.get("touchpoints_missing")
+                                  or flags.get("lease_refused"))
                     and not flags.get("pinned_until")
                     and _unreviewed_rows(rows, live, reviewing_seen)
                     and not _review_busy(live, review_spawned)):
@@ -2747,6 +2750,11 @@ def _loop(
                 # GRPH-2701. A path that names no file in this repo is the same shape:
                 # the item stays ready, the cluster stays free, and nothing else names
                 # the skip. `touchpoints_missing` is how the loop hears it.
+                #
+                # GRPH-2994. A cluster whose lease this host was not granted (another host
+                # holds it, or a lapsed one is held for a person) is the same shape: the
+                # item stays ready and `_wanted_workers` keeps counting it, but this host
+                # can seat nothing there. `lease_refused` is how the loop hears it.
                 need = 0
             elif seed is None and cooled and not flags.get("pinned_until"):
                 # Every remaining candidate already failed this pass. A live child
@@ -3129,6 +3137,14 @@ def _loop(
                 review_fails += 1
             continue
 
+        # GRPH-2994. An unheld review row this pass did not start a reviewer for is said, with
+        # why. Before this, nothing named the row passed over, and the exit's
+        # `review-unsigned` read as if a reviewer had tried.
+        if unheld_review:
+            passed_over_said = _say_review_passed_over(
+                unheld_review, need=need, review_busy=review_busy, gate=review_gate,
+                said=passed_over_said)
+
         if busy:
             if unheld_review and live:
                 for wait_line in _review_waits_on_live(
@@ -3291,6 +3307,34 @@ def _unreviewed_rows(rows: list[dict], live: list, seen: dict[str, set[str]]) ->
     mine = _reviewed_by_live_child(live, seen)
     return [r for r in rows if not review_held(r)
             and str(r.get("id") or "") not in mine and str(r.get("key") or "") not in mine]
+
+
+def _say_review_passed_over(rows: list[dict], *, need: int, review_busy: bool,
+                            gate: str | None, said: tuple | None) -> tuple | None:
+    """Emit `review_passed_over` for unheld review rows a pass started no reviewer for.
+
+    Said once per change of (rows, reason), so a drain that polls fast does not repeat it:
+    `said` is the key the last call returned, and the return is the key to pass next time.
+    """
+    ids = sorted({str(r.get("id") or r.get("key") or "") for r in rows} - {""})
+    if not ids:
+        return said
+    if need > 0:
+        why = (f"{need} build seat(s) still wanted this pass; the review branch runs only "
+               "when no build can be delegated")
+    elif review_busy:
+        why = "a review child this run started has not claimed yet"
+    elif gate:
+        why = str(gate)
+    else:
+        why = "no reviewer was started"
+    key = (tuple(ids), why)
+    if said == key:
+        return said
+    for item in ids:
+        observe.emit("review_passed_over", item=item,
+                     detail=f"{item}: in review, unheld; no reviewer started: {why}")
+    return key
 
 
 def _note_delegation(wave: Wave, flags: dict) -> None:
