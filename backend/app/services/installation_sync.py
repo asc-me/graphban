@@ -33,13 +33,13 @@ from dataclasses import dataclass, field
 from urllib.parse import quote
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import inspect as sa_inspect, select
 from sqlalchemy.orm import Session
 
+from app.db import Base
 from app.models import (
     Installation,
     InstallationCatalog,
-    InstallationGrant,
     Project,
     SyncLink,
     SyncProject,
@@ -463,10 +463,24 @@ def row_hash(body: dict) -> str:
     return "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _children_of_installation() -> list:
+    """Every column, on any table, with a foreign key to `installations.id`: the grants, the
+    Origin App key, and whatever is added later. Read off the metadata, not kept as a list."""
+    target = Installation.__table__.c.id
+    return [col for table in Base.metadata.sorted_tables for col in table.columns
+            if any(fk.column is target for fk in col.foreign_keys)]
+
+
 def _rekey(db: Session, inst: Installation, new_id: str) -> Installation:
     """The console named the row on its first publish: the row takes that id. A primary key
-    that grants point at is not updated in place; the row is copied under the new id."""
-    if new_id == inst.id:
+    that other rows point at is not updated in place. The row is copied under the new id,
+    every row that hangs off the old id is moved to the copy, and then the old row goes.
+
+    The order matters: those foreign keys are `ON DELETE CASCADE`, so deleting the old row
+    first would delete what points at it — the Origin App private key among them (GRPH-2852).
+    """
+    old_id = inst.id
+    if new_id == old_id:
         return inst
     if db.get(Installation, new_id) is not None:
         raise ValueError(f"the console answered id {new_id!r}, which this box already has")
@@ -475,12 +489,29 @@ def _rekey(db: Session, inst: Installation, new_id: str) -> Installation:
             "shelf", "connector", "account_label", "permissions", "key_fingerprint", "holder",
             "holder_deployment_id", "local_copy", "base_hash", "token_stop",
             "token_stopped_at", "publish_conflict", "publish_current_hash", "created_at")})
-    copy.grants = [InstallationGrant(project_id=g.project_id, repo_url=g.repo_url,
-                                     reach=g.reach) for g in inst.grants]
-    db.delete(inst)
-    db.flush()
     db.add(copy)
     db.flush()
+    children = _children_of_installation()
+    # What the session already holds of those rows is stale after the move. A row keyed by
+    # the installation id is another identity now, so it leaves the session; the rest reload.
+    for obj in list(db.identity_map.values()):
+        mapper = sa_inspect(obj).mapper
+        for col in children:
+            if mapper.local_table is not col.table:
+                continue
+            if getattr(obj, mapper.get_property_by_column(col).key) != old_id:
+                continue
+            if col.primary_key:
+                db.expunge(obj)
+            else:
+                db.expire(obj)
+            break
+    for col in children:
+        db.execute(col.table.update().where(col == old_id).values({col: new_id}))
+    db.expire(inst)  # its grants are the copy's now: the delete below takes none with it
+    db.delete(inst)
+    db.flush()
+    db.expire(copy)
     return copy
 
 

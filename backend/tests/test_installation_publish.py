@@ -16,11 +16,14 @@ import json
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from app.db import SessionLocal
-from app.models import Installation, Project, SyncLink, SyncProject
+from app.models import Installation, InstallationGrant, OriginAppKey, Project, SyncLink, SyncProject
 from app.security import secrets
 from app.services import installation_sync as sync
+from app.services import origin_app
 from app.services import projects as svc
 
 CONSOLE = "https://console.example"
@@ -231,6 +234,67 @@ def test_a_first_publish_sends_no_id_no_parent_and_takes_the_consoles_id(db, con
     row = db.get(Installation, "cin_1")
     assert row.base_hash == sent["base_hash"] and len(row.grants) == 2
     assert row.grants[0].project_id == "local-app"  # still this box's project
+
+
+def _origin_with_key(db) -> tuple[str, str]:
+    """A box-held Origin installation with its App key stored, never published."""
+    inst = svc.save_installation(
+        db, connector="origin", shelf="forge", account_label="acme",
+        holder_deployment_id="dep_this",
+        grants=[{"project_id": "local-app", "repo_url": "cursor.com/codebase/acme/app"}])
+    pem = ed25519.Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()).decode()
+    origin_app.store_key(db, installation_id=inst.id, app_id="app_1",
+                         origin_installation_id="oin_1", secret=pem)
+    db.commit()
+    return inst.id, pem
+
+
+@pytest.mark.parametrize("fresh_session", [False, True])
+def test_a_first_publish_keeps_the_origin_app_key_under_the_consoles_id(
+        db, console, linked, fresh_session):
+    """The console's id replaces the box's on a first publish. The Origin App key hangs off
+    the installation with ON DELETE CASCADE, so it has to move with the row, not die with
+    the old one. Both with the key row already in the session and with it only on disk."""
+    local_id, pem = _origin_with_key(db)
+    assert origin_app.holds_key(db, local_id)
+    before = db.get(OriginAppKey, local_id)
+    fingerprint, stored = before.key_fingerprint, before.private_key
+    if fresh_session:
+        db.expunge_all()
+
+    out = _publish(db, console, local_id)
+
+    assert out.status == "published" and out.id == "cin_1"
+    assert origin_app.holds_key(db, "cin_1"), "the key was lost on the first publish"
+    assert not origin_app.holds_key(db, local_id)
+    key = db.get(OriginAppKey, "cin_1")
+    assert (key.app_id, key.origin_installation_id) == ("app_1", "oin_1")
+    assert key.private_key == stored and secrets.decrypt(stored) == pem
+    assert key.key_fingerprint == fingerprint
+    assert db.get(Installation, "cin_1").key_fingerprint == fingerprint
+    assert db.query(OriginAppKey).count() == 1
+    with SessionLocal() as other:  # committed, not only this session's view
+        assert origin_app.holds_key(other, "cin_1")
+
+
+def test_a_first_publish_moves_the_grants_and_leaves_none_behind(db, console, linked):
+    local_id = _local(db)
+    grant_ids = [g.id for g in db.get(Installation, local_id).grants]
+
+    assert _publish(db, console, local_id).id == "cin_1"
+
+    rows = db.query(InstallationGrant).order_by(InstallationGrant.id).all()
+    assert [g.id for g in rows] == grant_ids
+    assert {g.installation_id for g in rows} == {"cin_1"}
+
+
+def test_every_table_that_points_at_an_installation_is_carried_across_a_rekey():
+    """The rekey reads its children off the metadata. This names them, so a new table that
+    hangs off `installations.id` shows up here and is looked at."""
+    assert sorted(f"{c.table.name}.{c.name}" for c in sync._children_of_installation()) == [
+        "installation_grants.installation_id", "origin_app_keys.installation_id"]
 
 
 def test_a_published_row_contains_no_secret_after_a_transfer_either(db, console, linked):
