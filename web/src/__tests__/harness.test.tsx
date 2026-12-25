@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { HarnessView } from "@/features/harness/HarnessView";
 import { baselineText, suiteLabel } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
+import { faceColor } from "@/lib/modelFamily";
 import * as queries from "@/lib/queries";
 import type { HarnessCell, HarnessReport } from "@/lib/types";
 
@@ -1007,6 +1008,21 @@ describe("Harness grid", () => {
       await screen.findByTestId("harness-grid");
       await user.click(screen.getByTestId("harness-hide-below-floor"));
       expect(screen.getByTestId("harness-hide-below-floor-note")).toHaveTextContent(/too few attempts, not none/);
+    });
+
+    it("draws one Agent Face per harness and model row, its family from the shared module (GRPH-2943)", async () => {
+      harness.mockResolvedValueOnce(gridReport());
+      show();
+      await screen.findByTestId("harness-grid");
+      const rows = screen.getAllByTestId("harness-grid-row");
+      for (const row of rows) {
+        const faces = within(row).getAllByTestId("agent-face");
+        expect(faces).toHaveLength(1);
+        expect(faces[0]).toHaveAttribute("data-family", "Anthropic");
+        expect(within(row).getByTestId("agent-face-shape")).toHaveAttribute("fill", faceColor("claude", "opus"));
+      }
+      // Rate bars grow once, over the overlay duration (`kit.css` .kit-grow).
+      expect(document.querySelectorAll('[data-testid="harness-grid"] .kit-grow').length).toBeGreaterThan(0);
     });
 
     it("renders one row per model and one column per catalog leaf, out of the nested leaves", async () => {

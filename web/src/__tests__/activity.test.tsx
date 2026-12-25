@@ -25,6 +25,7 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ActivityView } from "@/features/activity/ActivityView";
+import { agentModel, EventRow } from "@/features/activity/EventRow";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { settingsPath } from "@/lib/routes";
 import type {
@@ -514,5 +515,37 @@ describe("?event= for an event outside the loaded rows (GRPH-1199)", () => {
     vi.mocked(api.events).mockImplementation(async () => served);
     await show("/activity?event=12345");
     expect(await screen.findByTestId("event-missing")).toHaveTextContent("12345");
+  });
+});
+
+describe("Agent Face on a ledger row (PRD-144, GRPH-2943)", () => {
+  const rowOf = (e: Event) =>
+    render(<EventRow event={e} refusals={REFUSALS} focused={false} onOpen={() => {}} />).container;
+
+  it("draws the agent's face where an agent acted, beside a person's name", () => {
+    const c = rowOf(event({ principal: "alex", agent: "loop-agent" }));
+    const faces = within(c).getAllByTestId("agent-face");
+    expect(faces).toHaveLength(1);
+    expect(faces[0]!.getAttribute("aria-label")).toMatch(/^loop-agent, /);
+  });
+
+  it("draws the face for an agent key acting on its own", () => {
+    const c = rowOf(event({ actor_type: "apikey", actor_label: "loop-agent" }));
+    expect(within(c).getAllByTestId("agent-face")).toHaveLength(1);
+  });
+
+  it("reads the family from the event's model when it carried one, and an assistant's provider", () => {
+    const withModel = rowOf(event({ agent: "w1", meta: { vendor: "claude", model: "claude-opus-4" } }));
+    expect(within(withModel).getByTestId("agent-face")).toHaveAttribute("data-family", "Anthropic");
+    const assistant = rowOf(event({ actor_type: "user", principal: "alex", agent: "assistant:openai" }));
+    expect(within(assistant).getByTestId("agent-face")).toHaveAttribute("data-family", "OpenAI");
+    expect(agentModel(event({ meta: null }), "loop-agent")).toEqual({ vendor: "", model: "" });
+  });
+
+  it("renders no face for an event with no agent", () => {
+    const person = rowOf(event({ actor_type: "user", actor_label: "ascme", agent: undefined, principal: undefined }));
+    expect(within(person).queryByTestId("agent-face")).not.toBeInTheDocument();
+    const system = rowOf(event({ actor_type: "system", actor_label: "drain", agent: "" }));
+    expect(within(system).queryByTestId("agent-face")).not.toBeInTheDocument();
   });
 });
