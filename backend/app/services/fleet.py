@@ -4770,6 +4770,22 @@ def _red_at(arrived: list, head: str) -> tuple[dict, list[str]] | None:
     return None
 
 
+#: What `scripts/attest_ci.py` writes in a failed receipt when it names the failing tests, says
+#: why it could not, or says a job was killed and so has none (GRPH-3088).
+CI_RED_CAUSE_MARKS = ("first failing tests: ", "no failing test named: ", "timed out: ")
+
+
+def _red_cause(why: list[str]) -> str:
+    """The failure details CI wrote, plus a plain statement when they name no failing test and
+    give no reason. A job name alone reads as complete and is not (GRPH-3088)."""
+    if not why:
+        return "CI named no failing job and no failing test, and did not say why"
+    text = "; ".join(why)
+    if any(mark in text for mark in CI_RED_CAUSE_MARKS):
+        return text
+    return f"{text}; CI's receipt names no failing test and does not say why"
+
+
 def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str | None,
                        lease_seconds: int = DEFAULT_LEASE_SECONDS) -> bool:
     """Bounce a row parked `not_yet_unchanged` when CI answers red on the held head (GRPH-2025).
@@ -4803,7 +4819,7 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
         return False
     att, why = red
     run = str(att.get("run_ref") or "") or "no run url recorded"
-    jobs = "; ".join(why) if why else "CI named no failing job"
+    jobs = _red_cause(why)
     hold = WITHHELD_REVIEW_WAIT if saved.get("head") == held_head else WITHHELD_NOT_YET
     reason = (f"{CI_RED_BOUNCE_PREFIX} {items_svc.CI_PREDICATE} failed at {held_head[:12]}, "
               f"the head reviewers held for CI ({hold}) — failing: {jobs}; "

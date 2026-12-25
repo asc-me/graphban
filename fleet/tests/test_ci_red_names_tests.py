@@ -10,6 +10,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from gbfleet import propose, until
 from gbfleet.until import _block_ci_red, ci_red_blocker, failed_test_summary
 
@@ -202,6 +204,32 @@ def test_reopen_note_written_once_per_head(monkeypatch):
     assert until.name_red_tests(ledger, Path("."), "GRPH-9")
     assert until.name_red_tests(ledger, Path("."), "GRPH-9") is None
     assert len(ledger.writes) == 1
+
+
+# GRPH-3088: the server bounces a head reviewers held for CI from CI's receipt alone.
+RED_HOLD = (f"gbfleet CI red: suite_green failed at {HEAD[:12]}, the head reviewers held for CI "
+            "(review_wait) — failing: CI failed on gb/x — failing jobs: backend-sqlite; "
+            "run: https://g/runs/9")
+
+
+def test_a_red_hold_bounce_gets_the_failing_tests_once(monkeypatch):
+    _forge(monkeypatch, LOG)
+    ledger = _reopened(bounce_reason=RED_HOLD)
+    note = until.name_red_tests(ledger, Path("."), "GRPH-9")
+    assert note and HEAD[:12] in note.splitlines()[0] and "tests/x.py::t1" in note
+    assert until.name_red_tests(ledger, Path("."), "GRPH-9") is None
+    assert len(ledger.writes) == 1
+
+
+@pytest.mark.parametrize("reason", [
+    RED_HOLD.replace("; run:", "; first failing tests: tests/x.py::t1; run:"),
+    f"gbfleet CI red: CI red at {HEAD[:12]} — failing check: fleet",
+], ids=["receipt_named_them", "the_drains_own_bounce"])
+def test_a_red_bounce_that_already_has_its_tests_is_not_read_again(monkeypatch, reason):
+    calls = _forge(monkeypatch, LOG)
+    ledger = _reopened(bounce_reason=reason)
+    assert until.name_red_tests(ledger, Path("."), "GRPH-9") is None
+    assert not ledger.writes and not calls
 
 
 def test_ordinary_bounce_is_left_alone(monkeypatch):

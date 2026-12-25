@@ -576,7 +576,9 @@ the `ci` gate job) attests every item a green run's PR names, and needs no secon
 Without them it skips loudly rather than failing the build, and items must be signed off
 by hand.
 A **failed** run is recorded too (GRPH-1410): a `suite_green` attestation with `passed: false`
-naming the failing jobs and first failing tests. `sign_off`/`done` then refuses with "CI failed
+naming the failing jobs and first failing tests. A red job with no test to name says why instead
+(`no failing test named: …`): its log could not be read, or it was read and has no pytest `FAILED`
+line, with the failed step and the runner's error. `sign_off`/`done` then refuses with "CI failed
 at <sha>: …" and says to **bounce** with that failure as the reason, whereas "no CI run has
 reported suite_green" still means CI has not answered yet and is a wait. Fleet keys minted for the **worker** or
 **all-in-one** role carry `gate` for that reason; a planner key does not, because
