@@ -1,6 +1,6 @@
 """The box's HTTPS surface (GRPH-1634, P83 D2): the settings-page read, the CA download, the
-operator name list, and the `ask` endpoint Caddy's on-demand TLS calls. No route returns a
-private key."""
+operator name list, the MCP sign-in address (GRPH-3068), and the `ask` endpoint Caddy's
+on-demand TLS calls. No route returns a private key."""
 from __future__ import annotations
 
 import ipaddress
@@ -14,7 +14,7 @@ from app.config import settings
 from app.db import get_db
 from app.models import User
 from app.security.deps import get_current_user
-from app.services import tls_byo, tls_ca, tls_names
+from app.services import mcp_signin, tls_byo, tls_ca, tls_names
 
 router = APIRouter(prefix="/https", tags=["https"])
 
@@ -42,6 +42,10 @@ class LetsEncryptIn(BaseModel):
 
 class RedirectIn(BaseModel):
     enabled: bool
+
+
+class SigninIn(BaseModel):
+    address: str = ""  # empty: back to the HTTPS address the box reports
 
 
 def _refused(e: tls_byo.CertificateRefused) -> HTTPException:
@@ -85,9 +89,24 @@ def set_redirect(body: RedirectIn, db: Session = Depends(get_db), user: User = D
     return tls_ca.status(db)
 
 
+def _status(db: Session) -> dict:
+    return {**tls_ca.status(db), "signin": mcp_signin.state(db)}
+
+
 @router.get("")
 def https_status(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return tls_ca.status(db)
+    return _status(db)
+
+
+@router.put("/signin")
+def set_signin_address(body: SigninIn, db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """The one address MCP clients sign in at (GRPH-3068, P148 Discovery). Every address in
+    the OAuth metadata is built from it."""
+    try:
+        mcp_signin.set_address(db, body.address, user.id)
+    except mcp_signin.AddressRefused as e:
+        raise HTTPException(422, str(e))
+    return _status(db)
 
 
 @router.get("/ca.crt")

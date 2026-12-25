@@ -2764,6 +2764,15 @@ export function useHttpsNames() {
   };
 }
 
+/** The MCP sign-in address (GRPH-3068). An empty value goes back to the reported HTTPS address. */
+export function useHttpsSignin() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (address: string) => api.httpsSignin(address),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.https }),
+  });
+}
+
 /** Tier 2/3: upload, Let's Encrypt, stop using, and the redirect switch. Each returns the new status. */
 export function useHttpsCertificate() {
   const qc = useQueryClient();
