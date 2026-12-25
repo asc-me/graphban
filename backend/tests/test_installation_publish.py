@@ -556,8 +556,35 @@ def test_the_routes_publish_transfer_and_unpublish_without_echoing_the_secret(
     gone = client.delete(f"{BASE}/{ins_id}/publish", headers=auth)
     assert gone.status_code == 200 and gone.json()["result"]["status"] == "deleted"
 
-    assert client.post(f"{BASE}/{ins_id}/discard-local-change",
-                       headers=auth).status_code == 409
+    none = client.post(f"{BASE}/{ins_id}/discard-local-change", headers=auth)
+    assert none.status_code == 200 and none.json()["result"] == {"status": "no_conflict"}
+
+
+def test_the_discard_route_clears_the_conflict_and_the_next_pull_takes_the_consoles_row(
+        client, auth, db, console, linked, monkeypatch):
+    console.install(monkeypatch)
+    ins_id = _published(db, console)
+    assert client.post(f"{BASE}/pull", headers=auth).json()["catalog"]["revision"] == 1
+    console.edit(ins_id, account="acme-console")
+    db.get(Installation, ins_id).account_label = "acme-box"
+    db.commit()
+
+    refused = client.post(f"{BASE}/{ins_id}/publish", headers=auth).json()
+    assert refused["result"]["status"] == "conflict"
+    assert refused["result"]["current_hash"] == console.rows[ins_id]["base_hash"]
+    row = refused["shelves"]["forge"][0]
+    assert row["account_label"] == "acme-box"
+    assert row["publish_conflict"]["reason"] == "stale_base_hash"
+    assert client.post(f"{BASE}/pull", headers=auth).json()["shelves"]["forge"][0][
+        "account_label"] == "acme-box"
+
+    gone = client.post(f"{BASE}/{ins_id}/discard-local-change", headers=auth)
+    assert gone.status_code == 200 and gone.json()["result"] == {"status": "discarded"}
+    assert gone.json()["shelves"]["forge"][0]["publish_conflict"] is None
+
+    after = client.post(f"{BASE}/pull", headers=auth).json()
+    assert console.gets()[-1] == {}
+    assert after["shelves"]["forge"][0]["account_label"] == "acme-console"
 
 
 @pytest.mark.parametrize("method,suffix", [("POST", "/publish"), ("POST", "/credential"),

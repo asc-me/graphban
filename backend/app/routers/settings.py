@@ -396,13 +396,17 @@ def publish_installation(installation_id: str, body: PublishIn | None = None,
 @router.post("/installations/{installation_id}/discard-local-change")
 def discard_installation_change(installation_id: str, db: Session = Depends(get_db),
                                 user: User = Depends(_operator)):
-    """Give up this box's refused change, so the next pull takes the console's row."""
+    """Give up this box's refused change. The next pull is a snapshot and takes the console's
+    row; until it lands the row still shows this box's change.
+
+    Always 200 with `result` and the installations view. `result.status` is `discarded`, or
+    `no_conflict` when the console had refused no publish of this row and nothing changed."""
     if not installation_sync.discard_local_change(db, installation_id=installation_id):
-        raise HTTPException(409, "this installation has no refused publish to discard")
+        return {"result": {"status": "no_conflict"}, **installation_sync.catalog_view(db)}
     events_svc.record_user(db, user, action="installation_change_discarded",
                            target_type="installation", target_id=installation_id, meta={})
     db.commit()
-    return installation_sync.catalog_view(db)
+    return {"result": {"status": "discarded"}, **installation_sync.catalog_view(db)}
 
 
 class CredentialIn(BaseModel):
