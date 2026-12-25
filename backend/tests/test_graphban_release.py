@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import textwrap
 
 import pytest
@@ -122,17 +123,27 @@ def _git(repo: pathlib.Path, *args: str) -> str:
                           text=True).stdout.strip()
 
 
-def make_repo(tmp_path: pathlib.Path, rules: dict | str | None = None) -> pathlib.Path:
-    src = tmp_path / "src"
+#: One built repo per distinct rules file, copied into each test's `tmp_path` (GRPH-2968).
+#: Building one is nine git subprocesses; 47 tests ask for one of four.
+_REPO_TEMPLATES: dict[str | None, pathlib.Path] = {}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _repo_templates():
+    yield
+    _REPO_TEMPLATES.clear()
+
+
+def _build_repo(root: pathlib.Path, rules: str | None) -> pathlib.Path:
+    src = root / "src"
     files = dict(TREE)
     if rules is not None:
-        files[rel.RULES_FILE.as_posix()] = (rules if isinstance(rules, str)
-                                            else json.dumps(rules))
+        files[rel.RULES_FILE.as_posix()] = rules
     for path, text in files.items():
         p = src / path
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
-    origin = tmp_path / "origin.git"
+    origin = root / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
     _git(src.parent, "init", "-q", "-b", "main", str(src))
     _git(src, "config", "user.email", "rel@test")
@@ -142,6 +153,24 @@ def make_repo(tmp_path: pathlib.Path, rules: dict | str | None = None) -> pathli
     _git(src, "commit", "-q", "-m", f"Stamp product version {VER}")
     _git(src, "remote", "add", "origin", str(origin))
     _git(src, "push", "-q", "-u", "origin", "main")
+    return src
+
+
+def make_repo(tmp_path: pathlib.Path, rules: dict | str | None = None) -> pathlib.Path:
+    """`src` (one commit on main, pushed) and its bare `origin.git` under `tmp_path`.
+
+    Copied from a per-module template for the same rules file, then pointed at its own
+    origin: the same tree, commit and remote a fresh build gives, without its git calls."""
+    text = None if rules is None else (rules if isinstance(rules, str) else json.dumps(rules))
+    built = _REPO_TEMPLATES.get(text)
+    if built is None or not built.exists():
+        # Built under the first asking test's tmp_path, which pytest keeps past the test.
+        built = _REPO_TEMPLATES[text] = _build_repo(
+            pathlib.Path(tempfile.mkdtemp(dir=tmp_path.parent)), text).parent
+    src, origin = tmp_path / "src", tmp_path / "origin.git"
+    shutil.copytree(built / "src", src, symlinks=True)
+    shutil.copytree(built / "origin.git", origin, symlinks=True)
+    _git(src, "remote", "set-url", "origin", str(origin))
     return src
 
 

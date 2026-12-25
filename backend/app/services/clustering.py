@@ -10,7 +10,7 @@ import fnmatch
 import re
 
 from sqlalchemy import delete, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.models import Item, Link
 from app.services import items as items_svc
@@ -343,28 +343,64 @@ class ItemPool(list):
     links: dict[str, dict[str, set[str]]]
 
 
-def load_pool(db: Session, project_id: str | None) -> ItemPool:
-    pool = ItemPool(items_svc.list_items(db, project_id=project_id))
+def load_pool(db: Session, project_id: str | None,
+              linked_to: list[str] | None = None) -> ItemPool:
+    """The project's items and the links between them. `linked_to` narrows it to the items linked
+    to those ids (GRPH-2970): all an item with no touchpoints can relate to, since it shares
+    none."""
+    if linked_to is None:
+        pool = ItemPool(items_svc.list_items_done_light(db, project_id))
+        ids = [i.id for i in pool]
+    else:
+        pool, ids = ItemPool(), list(linked_to)
     pool.links = {}
-    ids = [i.id for i in pool]
     if ids:
         for lk in db.scalars(select(Link).where(or_(Link.a.in_(ids), Link.b.in_(ids)))).all():
             pool.links.setdefault(lk.a, {}).setdefault(lk.b, set()).add(lk.type)
             pool.links.setdefault(lk.b, {}).setdefault(lk.a, set()).add(lk.type)
+    if linked_to is not None and pool.links:
+        stmt = select(Item).options(
+            defer(Item.evidence), defer(Item.description), defer(Item.bounce_reason),
+        ).where(Item.id.in_(list(pool.links)))
+        if project_id:
+            stmt = stmt.where(Item.project_id == project_id)
+        pool.extend(db.scalars(stmt.order_by(Item.sort_order.asc(), Item.created_at.desc())))
     return pool
 
 
+# The columns a candidate row is never matched on and a small `related_work` row never
+# renders (GRPH-2964). A hub file's neighbourhood is hundreds of rows, and their evidence
+# alone measured 9.6 of 10.9 million characters; reading it only to drop it cost seconds.
+_HEAVY = (Item.evidence, Item.description, Item.bounce_reason)
+
+
+def _candidates_light(db: Session, project_id: str | None) -> list[Item]:
+    """`list_items`, same rows and order, with the heavy columns deferred. A row that is
+    rendered in full later (a dependency) loads them on first access."""
+    stmt = select(Item).options(*(defer(c) for c in _HEAVY))
+    if project_id:
+        stmt = stmt.where(Item.project_id == project_id)
+    stmt = stmt.order_by(Item.sort_order.asc(), Item.created_at.desc())
+    return list(db.scalars(stmt).all())
+
+
 def related_items(db: Session, item: Item, project_id: str | None,
-                  pool: list[Item] | None = None) -> list[dict]:
+                  pool: list[Item] | None = None, *, light: bool = False) -> list[dict]:
     """Items related to `item` by shared touchpoints and/or existing links, best-first.
 
     Returns [{item, score, shared, link_types}]. Touchpoint overlap weighs most; a dependency
-    link adds a strong base, any other link a small one.
+    link adds a strong base, any other link a small one. `light` (no pool only) reads the
+    candidates without their evidence, description or bounce reason.
     """
     a_tps = item.touchpoints or []
     links = pool.links.get(item.id, {}) if isinstance(pool, ItemPool) else _links_for(db, item.id)
     out = []
-    candidates = pool if pool is not None else items_svc.list_items(db, project_id=project_id)
+    if pool is not None:
+        candidates = pool
+    elif light:
+        candidates = _candidates_light(db, project_id)
+    else:
+        candidates = items_svc.list_items(db, project_id=project_id)
     for other in candidates:
         if other.id == item.id:
             continue

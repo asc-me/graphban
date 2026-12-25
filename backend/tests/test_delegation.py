@@ -203,6 +203,47 @@ def test_a_bounced_brief_says_the_prior_branch_is_own_work(client, key, db):
     assert "do not rebuild from the base" in text
 
 
+def test_a_bounced_brief_names_the_earlier_branch_when_the_new_one_is_empty(client, key, db):
+    """GRPH-2959. The receipts are the ones the supervisor route composes, in the order a
+    rework that was cut from the base leaves them. Sabotage: have `_standing` skip
+    `cut_without_work` and the empty branch is called the item's own prior work."""
+    from app.services import fleet as fleet_svc
+
+    head, base = "0e7c71bb2b2e722155aa9a67f5af4bebdb3127fc", "9" * 40
+    facts = dict(url=None, reason=None)
+
+    def note(kind, branch, **kw):
+        return fleet_svc._observation_receipt(
+            kind, branch=branch, **{"base": None, "commit": None, **facts, **kw})
+
+    item_key = _item(client, key)
+    stored = _stored(db, item_key)
+    stored.branch, stored.bounce_reason = "gb/line-16", "CI red"
+    stored.evidence = [
+        note("cut_from", "gb/line-14", base=base),
+        note("build_outcome", "gb/line-14", commit=head, outcome="committed"),
+        note("cut_from", "gb/line-16", base=base),
+    ]
+    db.commit()
+    text = _details(client, key, item_key)["brief"]["text"]
+    assert "`gb/line-16` was cut from the base and holds none of this item's work" in text
+    assert f"own prior work after a bounce is `gb/line-14` at {head}" in text
+    assert "`gb/line-16` is this item's own prior work" not in text
+
+    # The new branch gets a commit: it is the prior work from then on.
+    stored.evidence = [*stored.evidence,
+                       note("build_outcome", "gb/line-16", commit="a" * 40, outcome="committed")]
+    db.commit()
+    text = _details(client, key, item_key)["brief"]["text"]
+    assert "`gb/line-16` is this item's own prior work" in text
+
+    # A bounce that asked for the fresh cut is not sent back to what it dropped.
+    stored.evidence, stored.bounce_reason = stored.evidence[:3], "start over"
+    db.commit()
+    text = _details(client, key, item_key)["brief"]["text"]
+    assert "to start over" in text and "gb/line-14" not in text
+
+
 def test_the_brief_caps_summary_and_lessons(client, key):
     """27 / D17."""
     long_first = "x" * 700 + "\n\nsecond paragraph must not appear"

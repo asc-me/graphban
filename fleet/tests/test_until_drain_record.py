@@ -1110,6 +1110,101 @@ def test_a_prd_run_on_a_server_with_no_drain_record_asks_for_none():
     assert "keeps none yet" in note and "as before" in note
 
 
+class FleetLedger(Ledger):
+    """A ledger whose credential already runs a fleet (GRPH-2960): `add_to_drain` is refused
+    to an unidentified caller, as `backend/app/services/fleet.py` does, and to an identified
+    caller whose registered role is not a planner. `register_agent` answers with `role`."""
+
+    def __init__(self, *a, role: str | None = "planner", **kw):
+        super().__init__(*a, **kw)
+        self.role = role  # None: a server that will not register this caller
+        self.registered: dict[str, str] = {}
+
+    def call(self, tool, /, **kw):
+        if tool == "register_agent":
+            self.calls.append((tool, kw))
+            if self.role is None:
+                raise ToolFailed("register_agent", "not_found", "unknown tool register_agent")
+            agent_id = f"GRPH-A{len(self.registered) + 1}"
+            self.registered[agent_id] = self.role
+            return {"agent_id": agent_id, "active_role": self.role}
+        if tool == "add_to_drain":
+            caller = kw.get("agent_id")
+            if not caller:
+                self.calls.append((tool, kw))
+                raise ToolFailed(
+                    "add_to_drain", "forbidden",
+                    "add_to_drain needs to know which agent is calling: this credential is "
+                    "running a fleet, so an unidentified caller cannot be assumed to be a "
+                    "planner; pass agent_id")
+            if self.registered.get(caller) != "planner":
+                self.calls.append((tool, kw))
+                raise ToolFailed("add_to_drain", "role",
+                                 f"add_to_drain is planner work; {caller} is registered as "
+                                 f"{self.registered.get(caller)!r}")
+        return super().call(tool, **kw)
+
+
+def test_a_prd_run_on_a_credential_running_a_fleet_records_its_drain_as_a_planner():
+    """GRPH-2960. `gban fleet until --prd P --max-workers 0` on a shared credential that
+    already runs a fleet: the startup record write names its registered planner, so the
+    record is made rather than falling back to an unrecorded run.
+
+    Sabotage: drop `agent_id` from the `add_to_drain` call in `ensure_scope_record`; the
+    server refuses the unidentified caller and the note is the fallback sentence.
+    """
+    ledger = FleetLedger(name="")
+    note = until.ensure_scope_record(ledger, prd="P7", name="drain-p7")
+    assert note == "P7 recorded as drain 'drain-p7'", note
+    assert ledger.holder("P7") == "drain-p7"
+    [reg] = ledger.tools("register_agent")
+    assert reg["role_hint"] == "planner"
+    [add] = ledger.tools("add_to_drain")
+    assert add == {"drain": "drain-p7", "scope": "P7", "agent_id": "GRPH-A1"}
+    # The scope never widens, and the record write seats nothing: a review-only
+    # (`--max-workers 0`) run is not handed a worker by its record.
+    assert {t for t, _ in ledger.calls} <= {"fleet_status", "get_prd", "register_agent",
+                                            "add_to_drain"}
+    assert [k for k, v in ledger.drains.items() if v] == ["drain-p7"]
+    assert [s["scope"] for s in ledger.drains["drain-p7"]] == ["P7"]
+
+
+def test_a_reused_record_on_a_fleet_credential_registers_nobody():
+    """A record that already holds the scope is read, not written: no roster row per start."""
+    ledger = FleetLedger([_scope("P7")], name="drain-p7")
+    note = until.ensure_scope_record(ledger, prd="P7", name="drain-p7")
+    assert note == "P7 is recorded as drain 'drain-p7'"
+    assert ledger.tools("register_agent") == [] and ledger.tools("add_to_drain") == []
+
+    joined = FleetLedger([_scope("P7")], name="main")
+    assert until.ensure_scope_record(joined, prd="P7", name="drain-p7") == "joined main"
+    assert joined.tools("register_agent") == [] and joined.tools("add_to_drain") == []
+
+
+def test_the_role_gate_still_refuses_a_key_that_may_not_plan_and_says_why():
+    """The identity is passed, never the role: a caller the server registers as a worker is
+    still refused, and the run keeps its one scope with the server's own reason."""
+    ledger = FleetLedger(name="", role="worker")
+    note = until.ensure_scope_record(ledger, prd="P7", name="drain-p7")
+    assert "planner work" in note and "registered as 'worker'" in note and "as before" in note
+    assert ledger.holder("P7") is None
+
+
+def test_a_server_that_will_not_register_still_asks_and_reports_the_refusal():
+    """An earlier server (no `register_agent` for this key): the write is still asked without
+    an id. A key running no fleet records it; a fleet credential's refusal is the note."""
+    quiet = Ledger(name="")
+    quiet_note = until.ensure_scope_record(quiet, prd="P7", name="drain-p7")
+    assert quiet.tools("add_to_drain") == [{"drain": "drain-p7", "scope": "P7"}]
+    assert quiet_note == "P7 recorded as drain 'drain-p7'"
+
+    ledger = FleetLedger(name="", role=None)
+    note = until.ensure_scope_record(ledger, prd="P7", name="drain-p7")
+    assert ledger.tools("add_to_drain") == [{"drain": "drain-p7", "scope": "P7"}]
+    assert "unidentified caller" in note and "as before" in note
+    assert ledger.holder("P7") is None
+
+
 # ---- migrating a single-PRD service into a shared drain ----------------------------------------
 
 def test_migrating_a_prd_service_into_a_shared_drain_against_the_one_drain_rule():

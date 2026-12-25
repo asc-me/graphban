@@ -148,7 +148,7 @@ def serialisation_preview(db: Session, project_id: str | None, prefixes: list[st
     from app.services import fleet as fleet_svc
 
     hards = fleet_svc._hard_paths(prefixes)
-    pool = [it for it in items_svc.list_items(db, project_id=project_id) if it.status != "done"]
+    pool = items_svc.list_items(db, project_id=project_id, open_only=True)
     by_id = {it.id: it for it in pool}
     index = _symbol_index(db, project_id, pool)
     areas = {it.id: touch_areas(db, it, project_id, pool, index=index)[0] for it in pool}
@@ -172,12 +172,12 @@ def _areas_for(db: Session, items: list[Item],
                project_id: str | None) -> tuple[dict[str, list[str]], dict[str, bool]]:
     """(areas, predicted) per item id — the partition's input, computed once.
 
-    The project's item list is loaded once, only if some item needs a prediction, and passed
-    down so `related_items` does not re-list it per item."""
+    What the items needing a prediction are linked to is loaded once and passed down, so
+    `related_items` does not list the project per item."""
     areas: dict[str, list[str]] = {}
     predicted: dict[str, bool] = {}
-    pool = (clustering.load_pool(db, project_id)
-            if any(not it.touchpoints for it in items) else None)
+    bare = [it.id for it in items if not it.touchpoints]
+    pool = clustering.load_pool(db, project_id, linked_to=bare) if bare else None
     index = _symbol_index(db, project_id, items)
     for it in items:
         a, src = touch_areas(db, it, project_id, pool, index=index)
@@ -418,7 +418,9 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     """
     from app.services import prioritization as prio
 
-    pool = items_svc.list_items(db, project_id=project_id, status=status)
+    # GRPH-2970: neither rule below ever keeps a done item, so the query leaves them out.
+    pool = items_svc.list_items(db, project_id=project_id, status=status,
+                                open_only=status is None)
     if status is None:
         # GRPH-886: include items in `review`. Reservations are released on the way to review,
         # so what an item there still holds is `_occupy_review_globs`' answer: the paths git
@@ -447,7 +449,7 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     # item is a promise the divvy cannot keep — the seed may be pinned or refused, and the
     # rest of the glob becomes the seed, skip-ahead the DAG. Withholding blocked items from
     # the pool means the partition only contains work that can actually be delegated.
-    ctx = prio.context(db, project_id)
+    ctx = prio.context(db, project_id, open_only=True)
     pool = [it for it in pool if it.status in ("in_progress", "review") or prio.ready(ctx, it)]
     areas, predicted = _areas_for(db, pool, project_id)
     from app.services import fleet as fleet_svc
@@ -918,7 +920,7 @@ def open_clusters(db: Session, project_id: str | None) -> list[dict]:
     be a different member set and expire the decision it just made. Decisions are therefore
     judged against this wider partition, and only an item joining, leaving or finishing changes
     the set."""
-    pool = [it for it in items_svc.list_items(db, project_id=project_id) if it.status != "done"]
+    pool = items_svc.list_items(db, project_id=project_id, open_only=True)
     from app.services import fleet as fleet_svc
     areas, predicted = _areas_for(db, pool, project_id)
     return _partition([it.id for it in pool], areas, predicted,
