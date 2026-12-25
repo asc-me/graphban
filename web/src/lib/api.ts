@@ -1157,6 +1157,21 @@ export const api = {
     const q = new URLSearchParams({ project_id: projectId, from: day(from), to: day(to) });
     return request<import("@/lib/types").ImpactReport>(`/harness/impact?${q.toString()}`);
   },
+  /** GRPH-2984: the Flow page for the last `days` days, with its filters and comparison. */
+  flowPage: (projectId: string, query: import("@/lib/types").FlowPageQuery) => {
+    const end = new Date();
+    const start = new Date(end.getTime() - query.days * 86_400_000);
+    const q = new URLSearchParams({ project_id: projectId, start: start.toISOString(), end: end.toISOString() });
+    for (const k of ["prd", "line", "kind", "compare", "at", "label"] as const) {
+      const v = query[k];
+      if (v) q.set(k, v);
+    }
+    return request<import("@/lib/types").FlowPage>(`/flow?${q.toString()}`);
+  },
+  /** GRPH-2984: one item's timeline, as the slowest-items table opens it. */
+  flowItem: (projectId: string, itemKey: string) =>
+    request<import("@/lib/types").FlowItemTimeline>(
+      `/flow/items/${encodeURIComponent(itemKey)}?${new URLSearchParams({ project_id: projectId }).toString()}`),
   /** GRPH-P108: the open bench request, else the latest, else null. */
   benchRequest: (projectId: string) =>
     request<{ request: import("@/lib/types").BenchRequest | null }>(

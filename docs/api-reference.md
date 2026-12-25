@@ -505,6 +505,16 @@ works.
 Only keys carrying a `fleet_wave` tag are swept by **End wave**. A hand-minted credential is
 somebody's long-lived key, and revoking it would be a surprise that button never promised.
 
+## Flow (GRPH-P146)
+
+Read-only, from `services/flow.py`; a caller who cannot read the project gets 404 and no
+timings.
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/flow` | JWT (project reader) | The Flow page for one period (`flow.page`). `?project_id=` required; optional `start` and `end` (ISO date or time; default the 7 days to now, at most 366), `prd` and `line` (key or stored id), `kind` (`feature`, `fix`, `chore`), and `compare` (`previous`, `date`, `release`) with `at` (the moment the "before" side ends; required for `date` and `release`, never after `start`) and `label` (a release's name, carried back). Returns `headline` (`items_merged`, `median_hours` and `p90_hours` from ready to merged, `no_bounce_share`; null, never 0, when nothing merged), `item_count`, `total`, `stage_bar` (its parts add up to `total_hours`), `ci` (overlaps review, `in_total: false`, never part of the bar), `findings` or `findings_held` (fewer than 10 measured items), `slowest` (the 10 slowest items), `merged`, `coverage`, `filters`, `available_filters`, and `comparison` (null, or `mode`, `label`, `at`, `baseline` and `values`: per value its `current`, `baseline` and `difference`, null when either side is null; `item_count` is one of the values). 422 on a malformed period, filter or comparison |
+| GET | `/api/flow/items/{item_ref}` | JWT (project reader) | One item's timeline as the slowest-items table opens it (`flow.item_view`): its `stage_bar` (stages, `ready_to_merged_hours`, `handout_to_merged_hours`) and its `ci` panel with every run, labelled as overlapping review. `?project_id=` required; 404 for an item outside the project |
+
 ## Runs (GRPH-2215)
 
 | Method | Path | Auth | Notes |

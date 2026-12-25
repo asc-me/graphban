@@ -82,7 +82,7 @@ describe("GRPH-1142 grouping", () => {
     expect(SECTIONS.map((s) => [s.label, s.pages.map((p) => p.label)])).toEqual([
       ["Plan", ["Triage", "Tracker", "Requests", "Specs", "Roadmap"]],
       ["Build", ["Links", "Code graph", "Stack", "Rules", "MCP Tools", "Fleet", "Outposts"]],
-      ["Observe", ["Memory", "Lessons", "Activity", "Live", "Runs", "Harness", "Impact"]],
+      ["Observe", ["Memory", "Lessons", "Activity", "Live", "Runs", "Harness", "Impact", "Flow"]],
     ]);
     const harness = SECTIONS[2].pages.find((p) => p.view === "harness");
     expect(harness?.desc).toBe("Which agent can review which change");
@@ -215,8 +215,8 @@ describe("GRPH-1142 rail flyout", () => {
     const icon = rail().getByRole("button", { name: "Observe" });
     await user.click(icon);
     const fly = await screen.findByRole("dialog", { name: "Observe" });
-    expect(within(fly).getAllByRole("link").map((l) => l.textContent?.match(/^(Memory|Lessons|Activity|Live|Runs|Harness|Impact)/)?.[1]))
-      .toEqual(["Memory", "Lessons", "Activity", "Live", "Runs", "Harness", "Impact"]);
+    expect(within(fly).getAllByRole("link").map((l) => l.textContent?.match(/^(Memory|Lessons|Activity|Live|Runs|Harness|Impact|Flow)/)?.[1]))
+      .toEqual(["Memory", "Lessons", "Activity", "Live", "Runs", "Harness", "Impact", "Flow"]);
     expect(within(fly).getByRole("link", { name: /Live/ })).toHaveTextContent("Who is on the project right now");
     expect(screen.getByTestId("here")).toHaveTextContent("/tracker");
   });
