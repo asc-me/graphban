@@ -47,7 +47,7 @@ def upgrade() -> None:
         sa.Column("installation_id", sa.String(),
                   sa.ForeignKey("installations.id", ondelete="CASCADE"), nullable=False),
         sa.Column("base_url", sa.String(), nullable=False),
-        sa.Column("project_path", sa.String(), nullable=False),
+        sa.Column("repo_path", sa.String(), nullable=False),
         sa.Column("gitlab_token_id", sa.String(), nullable=False),
         sa.Column("minted_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("revoke_at", sa.DateTime(timezone=True), nullable=False),

@@ -5881,10 +5881,12 @@ class GitLabMintedToken(Base):
     live until the next midnight UTC. The holder hands it out for less than an hour and
     revokes it at GitLab when that passes (`DELETE /projects/:id/access_tokens/:token_id`);
     this row is what the revocation is made from. It holds GitLab's id for the token, never
-    the token. `revoke_at` is the `expires_at` the caller was given; `gitlab_expires_at` is
-    when GitLab stops the token on its own. A row is deleted once GitLab answered the
-    revocation, or once `gitlab_expires_at` has passed. A revocation that failed stays, with
-    `attempts`, `last_error` and the `retry_at` before which it is not tried again.
+    the token. `repo_path` is the GitLab path of the repository the token is on
+    (`group/…/name`), not a Graphban project. `revoke_at` is the `expires_at` the caller
+    was given; `gitlab_expires_at` is when GitLab stops the token on its own. A row is
+    deleted once GitLab answered the revocation, or once `gitlab_expires_at` has passed. A
+    revocation that failed stays, with `attempts`, `last_error` and the `retry_at` before
+    which it is not tried again.
     """
 
     __tablename__ = "gitlab_minted_tokens"
@@ -5893,7 +5895,7 @@ class GitLabMintedToken(Base):
     installation_id: Mapped[str] = mapped_column(
         ForeignKey("installations.id", ondelete="CASCADE"), index=True)
     base_url: Mapped[str] = mapped_column(String)
-    project_path: Mapped[str] = mapped_column(String)
+    repo_path: Mapped[str] = mapped_column(String)
     gitlab_token_id: Mapped[str] = mapped_column(String)
     minted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     revoke_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

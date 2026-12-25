@@ -296,7 +296,7 @@ def test_a_minted_token_expires_within_one_hour_when_gitlab_would_allow_longer()
     assert asked["access_level"] == 30
     # What the revocation is made from was committed by the mint: GitLab's id, not the token.
     (row,) = _ledger(iid)
-    assert (row.gitlab_token_id, row.project_path) == ("501", "acme/app")
+    assert (row.gitlab_token_id, row.repo_path) == ("501", "acme/app")
     assert _utc(row.revoke_at) == minted.expires_at
     assert MINTED not in json.dumps([str(getattr(row, c.name)) for c in row.__table__.columns])
 

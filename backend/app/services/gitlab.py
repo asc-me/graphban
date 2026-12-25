@@ -482,7 +482,7 @@ def mint(db: Session, *, installation_id: str, repo_url: str,
     if expires_at <= now:
         raise GitLabError("gitlab_error", "GitLab answered with a token that has already expired")
     db.add(GitLabMintedToken(installation_id=installation_id, base_url=base_url,
-                             project_path=path, gitlab_token_id=token_id, minted_at=now,
+                             repo_path=path, gitlab_token_id=token_id, minted_at=now,
                              revoke_at=expires_at, gitlab_expires_at=gitlab_expiry))
     try:
         db.commit()
@@ -577,7 +577,7 @@ def revoke_due(db: Session, *, installation_id: str | None = None,
                 except GitLabError as e:
                     why = e.code
                 else:
-                    gone, why = _revoke(minted.base_url, minted.project_path,
+                    gone, why = _revoke(minted.base_url, minted.repo_path,
                                         minted.gitlab_token_id, sa_token, transport)
             outcome = "revoked" if gone else "failed"
         if outcome == "failed":
@@ -589,7 +589,7 @@ def revoke_due(db: Session, *, installation_id: str | None = None,
                 waiting.add(iid)
             log.warning("gitlab: revoking minted token %s on %s for %s failed (%s), attempt "
                         "%d; it is live at GitLab until %s", minted.gitlab_token_id,
-                        minted.project_path, iid, why, attempts,
+                        minted.repo_path, iid, why, attempts,
                         _iso(minted.gitlab_expires_at) or "GitLab's own expiry")
         else:
             db.execute(delete(GitLabMintedToken).where(GitLabMintedToken.id == row_id))
