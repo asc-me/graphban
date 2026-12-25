@@ -99,6 +99,8 @@ ORIGIN_HOST = "cursor.com"
 #: Drains and this loop call Origin here for pull requests, commits and checks (GRPH-P136).
 ORIGIN_API = "https://api.cursor.com/v1/origin"
 ORIGIN_ADAPTER = "origin-checks"
+#: GRPH-2862. The adapter a `suite_green` read from GitLab pipelines is written under.
+GITLAB_ADAPTER = "gitlab"
 #: Conclusions that are a finished red run. `startup_failure` is GitHub's name for
 #: a job that died before it could report `failure`; leaving it out would record
 #: that job as a pass.
@@ -233,6 +235,7 @@ def reset_state() -> None:
         _backoff_until = 0.0
         _next_poll.clear()
         _origin_backoff.clear()
+        _gitlab_backoff.clear()
         _app_tokens.clear()
         _rate_recorded.clear()
         _timing_settled.clear()
@@ -278,6 +281,17 @@ def run_once(db: Session, *, now: float | None = None) -> None:
         try:
             _set_last_error(db, f"the box could not read Origin checks: {type(exc).__name__}",
                             recover=True)
+        except Exception:  # noqa: BLE001 — the pass already failed; storing it must not raise
+            logger.warning("ci pull could not store the error", exc_info=True)
+    # GRPH-2862. GitLab heads are their own pass too: pipelines read with the holder's
+    # token, never GitHub and never `gh`.
+    try:
+        _poll_gitlab(db, clock)
+    except Exception as exc:  # noqa: BLE001 — silence here is the failure
+        logger.warning("gitlab ci pull pass failed", exc_info=True)
+        try:
+            _set_last_error(db, f"the box could not read GitLab pipelines: "
+                                f"{type(exc).__name__}", recover=True)
         except Exception:  # noqa: BLE001 — the pass already failed; storing it must not raise
             logger.warning("ci pull could not store the error", exc_info=True)
 
@@ -1580,6 +1594,9 @@ def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tup
     unknown: list[tuple] = []
     origin = _origin_projects(db, {item.project_id for item in rows})
     projects: dict[str, str] = {}
+    lab_projects: dict[str, str] = {}
+    from app.services import gitlab as gitlab_svc
+    lab_hosts = gitlab_svc.gitlab_hosts(db) if rows else set()
     for item in rows:
         if item.project_id in origin:
             # GRPH-2872. A project whose repo_url is on Origin named Origin as the source
@@ -1593,6 +1610,10 @@ def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tup
         if origin_repo(db, item, projects):
             # GRPH-2871. The repository is on Cursor Origin: a green GitHub
             # Actions conclusion does not attest its head, so GitHub is not asked.
+            continue
+        if gitlab_repo(db, item, lab_projects, lab_hosts):
+            # GRPH-2862. The repository is on GitLab: its pipelines attest its head
+            # (`_poll_gitlab`), never a GitHub run on a mirror's pull request.
             continue
         sha = _head(item)
         if not sha:
@@ -2073,3 +2094,138 @@ def _fetch_origin(owner: str, name: str, sha: str, token: str) -> _Fetched:
     if not isinstance(runs, list):
         return _Fetched(problem="the box could not read Origin checks: bad response")
     return _Fetched(runs=runs, noun="Origin check-runs")
+
+
+# ---- GitLab (GRPH-2862, GRPH-P136 "GitLab") -------------------------------------------------
+#
+# A repository on `gitlab.com`, or on any other GitLab host a person named on an installation,
+# has its pipelines read from GitLab for the head commit, with the token the installation's
+# holder gives (`installation_sync.forge_token`: this box mints when it holds the service
+# account's token, the org mints otherwise). The verdict is the same `suite_green`
+# attestation, under the `gitlab` adapter. A missing token writes nothing and names the holder.
+
+#: Per-installation GitLab backoff, on the poll clock. No GitLab call for it while inside.
+_gitlab_backoff: dict[str, float] = {}
+GITLAB_NOT_INSTALLED = (
+    "the box could not read GitLab pipelines: {repo} is on GitLab and no GitLab installation "
+    "is granted on it, so there is no holder to ask for a token and nothing attests its head")
+
+
+def gitlab_repo(db: Session, item, projects: dict[str, str] | None = None,
+                hosts: set[str] | None = None) -> str:
+    """The normalized `host/group/…/project` when `item`'s repository is on GitLab, else "".
+
+    The item's own `repo`, or its project's `repo_url` when it names none."""
+    from app.services import gitlab
+    from app.services import projects as projects_svc
+
+    raw = (getattr(item, "repo", None) or "").strip()
+    if not raw:
+        cache = projects if projects is not None else {}
+        if item.project_id not in cache:
+            project = db.get(Project, item.project_id)
+            cache[item.project_id] = (project.repo_url if project is not None else "") or ""
+        raw = cache[item.project_id]
+    try:
+        repo = projects_svc.normalize_repo_url(raw) or ""
+    except ValueError:
+        return ""
+    if hosts is None:
+        hosts = gitlab.gitlab_hosts(db)
+    host, _, path = repo.partition("/")
+    return repo if repo and "/" in path and host in hosts else ""
+
+
+def _gitlab_candidates(db: Session) -> list[tuple[Item, str, str]]:
+    """Review items on a GitLab repository with a recorded head and no passing `suite_green`
+    there: `(item, head, repo)`."""
+    from app.services import gitlab
+
+    rows = db.scalars(select(Item).where(Item.status == "review")).all()
+    out: list[tuple[Item, str, str]] = []
+    projects: dict[str, str] = {}
+    hosts = gitlab.gitlab_hosts(db) if rows else set()
+    for item in rows:
+        repo = gitlab_repo(db, item, projects, hosts)
+        if not repo:
+            continue
+        sha = _head(item)
+        if not sha or _answered(item, sha):
+            continue
+        out.append((item, sha, repo))
+    return out
+
+
+def _poll_gitlab(db: Session, clock: float, *,
+                 transport: httpx.BaseTransport | None = None) -> None:
+    from app.services import gitlab, installation_sync
+
+    known = _gitlab_candidates(db)
+    if not known:
+        return
+    groups: dict[str, list[tuple[Item, str]]] = {}
+    meta: dict[str, tuple[str, str, str]] = {}
+    for item, exact, repo in known:
+        key = f"{repo}@{exact.lower()}"
+        if key not in groups:
+            groups[key] = []
+            meta[key] = (repo, exact.lower(), item.project_id)
+        groups[key].append((item, exact))
+
+    problems: list[str] = []
+    for key, members in groups.items():
+        if not _due(key, clock):
+            continue
+        repo, sha, project_id = meta[key]
+        inst = gitlab.installation_for(db, project_id, repo)
+        if inst is None:
+            sentence = GITLAB_NOT_INSTALLED.format(repo=repo)
+            _blame_groups(db, {key: members}, sentence)
+            problems.append(sentence)
+            continue
+        with _lock:
+            until = _gitlab_backoff.get(inst.id, 0.0)
+        if clock < until:
+            continue
+        _mark_polled(key, clock)
+        minted = installation_sync.forge_token(db, installation_id=inst.id, repo=repo)
+        if minted.status != "ok" or not minted.token:
+            # No token: nothing is read and nothing is written. The holder is named, and no
+            # other credential (a stored copy, `gh`, GitHub) is tried in its place.
+            if minted.reason in ("rate_limited", gitlab.RATE_LIMITED):
+                with _lock:
+                    _gitlab_backoff[inst.id] = max(_gitlab_backoff.get(inst.id, 0.0),
+                                                   clock + 60.0)
+            why = minted.reason or minted.status
+            if minted.detail:
+                why = f"{why}: {minted.detail}"
+            sentence = (f"the box could not read GitLab pipelines: no token from the holder "
+                        f"({gitlab.holder_words(db, inst)}) for {repo} ({why})")
+            _blame_groups(db, {key: members}, sentence)
+            problems.append(sentence)
+            continue
+        read = gitlab.read_pipeline(repo, sha, minted.token, transport=transport)
+        if read.status == 401:
+            installation_sync.forget_token(db, installation_id=inst.id, repo=repo)
+        if read.backoff:
+            with _lock:
+                _gitlab_backoff[inst.id] = max(_gitlab_backoff.get(inst.id, 0.0),
+                                               clock + read.backoff)
+        if read.jobs is None:
+            _blame_groups(db, {key: members}, read.problem)
+            problems.append(read.problem)
+            continue
+        verdict = judge(read.jobs, noun="GitLab pipeline jobs", one="job",
+                        run_ref=read.run_ref)
+        if verdict.kind in ("pass", "fail"):
+            for item, exact in members:
+                _store_timings(db, item, exact, read.jobs)
+                _write(db, item, exact, verdict, adapter=GITLAB_ADAPTER)
+            _clear_observation(db, key)
+        else:
+            sentence = verdict.sentence.replace("GitHub checks", "GitLab pipelines")
+            _blame_groups(db, {key: members}, sentence)
+    if problems:
+        row = db.get(CiPullNote, LAST_ERROR_KEY)
+        if row is None or not row.body:
+            _set_last_error(db, problems[0])

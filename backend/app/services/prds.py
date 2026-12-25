@@ -337,7 +337,9 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
     # object every keystroke, or echoes an unchanged body back, must not read as an edit —
     # otherwise "the body has absorbed the grill" becomes true by autosave.
     body_changed = fields.get("body") is not None and fields["body"] != prd.body
-    old_body = prd.body
+    # GRPH-3009: section citations are checked against the baseline once there is one, so
+    # a draft edit to an approved PRD breaks nothing; only a rebaseline can.
+    old_body = citable_body(db, prd)
     if body_changed:
         prd.body_updated_at = utcnow()
     for key in ("title", "status", "body"):
@@ -352,7 +354,8 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
                              source_id=prd.id, body=prd.body)
         # GRPH-3008: other sources' citations into a heading this save removed or renamed.
         # Reported on the reply, never a refusal; null while the table is not built.
-        broken = citations_svc.broken_by_prd_save(db, prd, old_body, prd.body)
+        broken = citations_svc.broken_by_prd_save(db, prd, old_body,
+                                                  citable_body(db, prd))
     else:
         broken = []
     db.commit()
@@ -4173,6 +4176,13 @@ def freeze_baseline(db: Session, prd: Prd) -> PrdVersion:
     )
     db.add(row)
     prd.pending_rebaseline = None
+    db.flush()
+    if existing is not None:
+        from app.services import citations as citations_svc
+
+        # GRPH-3009: the new baseline is what section citations into this PRD now resolve
+        # against; refresh their stored status. Never refuses the approval.
+        citations_svc.broken_by_prd_save(db, prd, existing.body, row.body)
     db.commit()
     db.refresh(row)
     # Every classification was made against the intent this just superseded (GRPH-249).
@@ -10963,7 +10973,94 @@ def paragraph_pieces(text: str) -> list[tuple[str, str]]:
     """
     if any(_INLINE_ACCEPTANCE.match(line) for line in (text or "").splitlines()):
         return []
-    return [(_paragraph_label(i, p), p) for i, p in enumerate(_paragraphs(text), 1)]
+    paras = _paragraphs(text)
+    if len(paras) == 1:
+        paras = _top_bullets(paras[0]) or paras
+    return [(_paragraph_label(i, p), p) for i, p in enumerate(paras, 1)]
+
+
+#: A bullet's marker, at the start of its line: "- ", "* ", "+ ". Not a number.
+_BULLET = re.compile(r"^[-*+]\s+")
+
+
+def _top_bullets(text: str) -> list[str]:
+    """The top-level bullets of a text that is nothing but a list, or `[]` (GRPH-3060).
+
+    GRPH-P151 "Commands" is five bullets, one per command, with no paragraph above them:
+    `_paragraphs` keeps a list together, so the whole section read as one paragraph and
+    was offered whole with 8 clauses. With no paragraph to introduce it, each top-level
+    bullet is a piece. Nested and wrapped lines stay with their bullet. A list under an
+    introducing paragraph does not start with a marker, so it stays one piece with it.
+    Fewer than two bullets is `[]`. A numbered list is not split: its points are the
+    ordered rules of one flow (GRPH-P143 "Spawning through a review hold").
+    """
+    lines = (text or "").splitlines()
+    if not lines or not _BULLET.match(lines[0]):
+        return []
+    bullets: list[list[str]] = []
+    in_fence = False
+    for line in lines:
+        if not in_fence and _BULLET.match(line):
+            bullets.append([])
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+        if not (_TOUCHES_LINE.match(line.strip()) and not in_fence):
+            bullets[-1].append(line)
+    out = ["\n".join(b).strip() for b in bullets]
+    return out if len(out) >= 2 else []
+
+
+def split_per_bullet(text: str) -> bool:
+    """`section_pieces` cuts this section into its plain bullets (GRPH-3060).
+
+    False when the section has a sub-heading or bold piece, though its text may be a
+    bulleted list as well: `- **Lease expiry.** …` pieces have names of their own, and a
+    clause led by one is that piece's (GRPH-2317). There a backticked word is any status
+    or constant, not the command the bullet is about.
+    """
+    if split_pieces(section_groups(text))[1]:
+        return False
+    paras = _paragraphs(text)
+    return (len(paras) == 1 and bool(_top_bullets(paras[0]))
+            and len(paragraph_pieces(text)) >= 2)
+
+
+def _command_names(bullet: str) -> set[str]:
+    """The commands a bullet is about: the backticked names before its first colon, or
+    all of them when it leads with none. A flag (`--verbose`) is no command."""
+    lead = bullet.split(":", 1)[0]
+    for text in (lead, bullet):
+        names = {m.group(1).strip() for m in _BACKTICK_SPAN.finditer(text)}
+        names = {n for n in names if n and not n.startswith("-")}
+        if names:
+            return names
+    return set()
+
+
+def place_by_command(clauses: list[str], pieces: list[tuple[str, str]],
+                     ) -> tuple[dict[str, list[str]], list[str], list[str]]:
+    """`(per piece, unplaced, unnamed)` for the clauses of a list split (GRPH-3060).
+
+    A clause naming a command goes to the one bullet naming it: `gban doctor` is the
+    `doctor` bullet's. A clause naming commands of two bullets is no one piece's, so it
+    is unplaced. `unnamed` clauses name no bullet's command and are placed as any
+    section-level clause is.
+    """
+    names = {heading: _command_names(body) for heading, body in pieces}
+    placed: dict[str, list[str]] = {}
+    unplaced: list[str] = []
+    unnamed: list[str] = []
+    for clause in clauses:
+        spans = [f" {' '.join(m.group(1).split())} " for m in _BACKTICK_SPAN.finditer(clause)]
+        owners = [heading for heading, mine in names.items()
+                  if any(f" {name} " in span for name in mine for span in spans)]
+        if len(owners) == 1:
+            placed.setdefault(owners[0], []).append(clause)
+        elif owners:
+            unplaced.append(clause)
+        else:
+            unnamed.append(clause)
+    return placed, unplaced, unnamed
 
 
 def _paragraphs(text: str) -> list[str]:
@@ -14269,8 +14366,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             if inline_rows:
                 level, level_split, _dupes, split_lost = route_level_by_inline(
                     level, real, inline_rows)
+            by_command: dict[str, list[str]] = {}
+            shared: list[str] = []
+            if split_per_bullet(split_body):
+                by_command, shared, level = place_by_command(level, real)
             placed = place_level_clauses(level, real, preamble)
-            unplaced = placed.pop("", [])
+            unplaced = [*shared, *placed.pop("", [])]
+            for heading, mine in by_command.items():
+                placed[heading] = [*mine, *placed.get(heading, [])]
             drafts: list[dict] = []
             for heading, gbody in real:
                 piece = "\n\n".join(part for part in (preamble, gbody) if part)
@@ -15222,12 +15325,24 @@ def _resolve_prd(db: Session, project_id: str, prd_id: str, heading: str) -> tup
     if not heading:
         return "resolved", ""
     want = _section_key(heading)
-    hits = [title for title in parse_sections(prd.body or "") if _section_key(title) == want]
+    hits = [title for title in parse_sections(citable_body(db, prd))
+            if _section_key(title) == want]
     if not hits:
         return "unresolved", "renamed section"
     if len(hits) > 1:
         return "unresolved", "ambiguous section"
     return "resolved", ""
+
+
+def citable_body(db: Session, prd: Prd) -> str:
+    """The body a section citation into this PRD is checked against (GRPH-3009).
+
+    An approved PRD is cited by its baseline, not its live draft: a heading added to the
+    draft after approval is not yet agreed intent, and a heading the draft dropped still
+    is until a rebaseline freezes the change. A PRD never approved is cited by its body.
+    """
+    base = baseline_of(db, prd.id, project_id=prd.project_id)
+    return (base.body if base is not None else prd.body) or ""
 
 
 def _stack_names(record) -> set[str]:
