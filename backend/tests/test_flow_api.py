@@ -224,3 +224,27 @@ def test_percentile_is_nearest_rank():
     assert flow_svc.percentile([5.0], 0.9) == 5.0
     assert flow_svc.percentile([float(i) for i in range(1, 11)], 0.9) == 9.0
     assert flow_svc.percentile([float(i) for i in range(1, 12)], 0.9) == 10.0
+
+
+def test_an_unreadable_pr_is_left_out_of_merge_wait_and_counted_on_the_page(client, auth, db):
+    """GRPH-3035: a merge wait whose PR the box could not read is not hours of waiting."""
+    from app.models import CiPullNote
+    a, b, c = _seed(db)
+    stuck = _merged(db, "flow api stuck", [(fs.BUILDING, _h(0), _h(1))])
+    db.add(FlowStage(project_id="core", item_id=stuck.id, stage=fs.WAITING_TO_MERGE,
+                     started_at=_h(1), ended_at=None))
+    db.add(CiPullNote(key=fs.merge_note_key(stuck.id),
+                      body="the box could not read the pull request on GitHub: GitHub answered 404"))
+    db.commit()
+    body = client.get("/api/flow", params=Q, headers=auth).json()
+    w2m = next(s for s in body["stage_bar"]["stages"] if s["stage"] == fs.WAITING_TO_MERGE)
+    assert w2m["hours"] == 2.0   # c's two hours only
+    assert body["merge_wait_left_out"]["count"] == 1
+    assert body["merge_wait_left_out"]["items"] == [stuck.key]
+    assert body["merge_wait_left_out"]["reasons"][0]["reason"].endswith("GitHub answered 404")
+    assert body["headline"]["items_merged"] == 3
+
+
+def test_nothing_left_out_reads_none(client, auth, db):
+    _seed(db)
+    assert client.get("/api/flow", params=Q, headers=auth).json()["merge_wait_left_out"] is None

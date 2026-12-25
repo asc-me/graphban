@@ -346,3 +346,27 @@ def test_over_half_lacking_the_split_holds_the_setup_finding_and_gives_the_count
     assert stages[fs.BUILDING] == 100.0
     assert ff.SETUP in _rules(five)
     assert ff.summary(five)["setup_notice"] is None
+
+
+# ---- GRPH-3035: merge waits nobody could read --------------------------------------------
+
+def test_the_left_out_merge_waits_are_counted_with_their_reasons():
+    facts = FlowFacts(items=(_it("A-1", building=5),), merge_unread=(
+        ("A-2", "no token"), ("A-3", "GitHub answered 404"), ("A-4", "GitHub answered 404")))
+    left = ff.summary(facts)["merge_wait_left_out"]
+    assert left["count"] == 3
+    assert left["reasons"] == [{"reason": "GitHub answered 404", "count": 2},
+                               {"reason": "no token", "count": 1}]
+    assert left["items"] == ["A-2", "A-3", "A-4"]
+    assert left["sentence"].startswith("3 items are left out of Waiting to merge")
+    assert ff.summary(FlowFacts(items=(_it("A-1", building=5),)))["merge_wait_left_out"] is None
+
+
+def test_an_unreadable_merge_wait_adds_no_hours_to_the_finding():
+    # 30 h of merge wait out of 100 would be a finding; left out, it is not there to be one.
+    facts = FlowFacts(items=tuple(_it(f"A-{n}", building=10) for n in range(10)),
+                      merge_unread=(("A-99", "no token"),))
+    summary = ff.summary(facts)
+    assert all(f["rule"] != ff.MERGE_WAIT for f in summary["findings"])
+    w2m = next(s for s in summary["stage_bar"]["stages"] if s["stage"] == fs.WAITING_TO_MERGE)
+    assert w2m["hours"] == 0

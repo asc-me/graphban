@@ -21,6 +21,11 @@ FEW ITEMS HOLD THE FINDINGS BACK (GRPH-2983). `summary()` is the period as the p
 it: the total, the stage bar and the item table with the item count always, and the findings
 only from `MIN_ITEMS` measured items on; below that a line says why they are held back.
 
+A MERGE WAIT NOBODY COULD READ IS LEFT OUT (GRPH-3035). An item whose pull request GitHub
+would not show (no token, 403, 404, not a GitHub PR) may have merged long ago, so its open
+`waiting_to_merge` row is not hours anybody waited. `facts_for` drops those hours, and
+`summary` says how many items it left out and why (`merge_wait_left_out`).
+
 NOT MEASURED IS NOT A FINDING. A rule whose inputs are absent (no CI run read, no setup
 split reported) yields nothing; it is never evaluated against zeros.
 """
@@ -128,6 +133,8 @@ class FlowFacts:
     #: Distinct reviewers who claimed, signed off or bounced in the period; None when the
     #: log holds none of those, which is not a count of zero reviewers.
     reviewers_live: int | None = None
+    #: (item key, reason) for each item whose merge wait was left out: its PR was unreadable.
+    merge_unread: tuple[tuple[str, str], ...] = ()
 
 
 # ---- the rules ----------------------------------------------------------------------------
@@ -376,6 +383,15 @@ def facts_for(db: Session, project_id: str, start: datetime, end: datetime, *,
     ids = set(hours) | {item_id for item_id, _ in ci}
     items = _item_rows(db, ids)
 
+    unread = fs.unread_merges(db, [i for i, per in hours.items() if fs.WAITING_TO_MERGE in per])
+    left_out = []
+    for item_id, reason in unread.items():
+        hours[item_id].pop(fs.WAITING_TO_MERGE, None)
+        if not hours[item_id]:
+            del hours[item_id]
+        if item_id in items:
+            left_out.append((items[item_id].key, reason))
+
     reasons: dict[str, list[str]] = {}
     if hours:
         for item_id, reason in db.execute(
@@ -417,7 +433,8 @@ def facts_for(db: Session, project_id: str, start: datetime, end: datetime, *,
         .where(Event.project_id == project_id,
                Event.action.in_(("claim_review", "sign_off", "bounce")),
                Event.ts >= start, Event.ts < end, Event.actor_id != ""))
-    return FlowFacts(items=tuple(out), ci_runs=runs, reviewers_live=reviewers or None)
+    return FlowFacts(items=tuple(out), ci_runs=runs, reviewers_live=reviewers or None,
+                     merge_unread=tuple(sorted(left_out)))
 
 
 def _ci_runs(db: Session, project_id: str, start: datetime,
@@ -480,6 +497,27 @@ def measured_items(facts: FlowFacts) -> tuple[ItemFacts, ...]:
                  if any(h > 0 for s, h in it.stage_hours.items() if s != fs.READY))
 
 
+#: How many of the left-out items are named; `count` is all of them.
+LEFT_OUT_LISTED = 20
+
+
+def merge_wait_left_out(facts: FlowFacts) -> dict | None:
+    """How many items' merge wait was left out, and why; None when none was."""
+    if not facts.merge_unread:
+        return None
+    count = len(facts.merge_unread)
+    reasons = Counter(reason for _key, reason in facts.merge_unread)
+    noun = "item is" if count == 1 else "items are"
+    return {
+        "count": count,
+        "reasons": [{"reason": r, "count": n}
+                    for r, n in sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))],
+        "items": [key for key, _reason in facts.merge_unread][:LEFT_OUT_LISTED],
+        "sentence": (f"{count} {noun} left out of Waiting to merge: the box could not read "
+                     "whether their pull request merged."),
+    }
+
+
 def summary(facts: FlowFacts) -> dict:
     """The period as the Flow page draws it.
 
@@ -512,6 +550,7 @@ def summary(facts: FlowFacts) -> dict:
         "items": table,
         "findings": None if held else findings(facts),
         "setup_notice": setup_notice(facts),
+        "merge_wait_left_out": merge_wait_left_out(facts),
         "findings_held": {"reason": _held_reason(count), "min_items": MIN_ITEMS,
                           "item_count": count} if held else None,
     }
