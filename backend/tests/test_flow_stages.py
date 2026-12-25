@@ -497,6 +497,10 @@ def test_rows_past_retention_are_deleted_and_their_period_is_not_measured(
     _closed_row(db, it, fs.REVIEWING, recent, recent + timedelta(hours=1))
     # Started before the cutoff but ended after it: still covers measured time, kept.
     _closed_row(db, it, fs.BLOCKED, now - timedelta(days=181), now - timedelta(days=179))
+    # The event log reaches back past the purged row. Without this the purged row is the
+    # project's earliest, the log's own start hides the purge horizon, and the checks below
+    # pass whether or not the horizon is read.
+    _event(db, it, "create_item", now - timedelta(days=300))
     db.commit()
     assert fs.coverage(db, it.project_id, old, old + timedelta(days=1), now=now)["measured"] \
         is False  # past the setting's cutoff, even before the purge runs
@@ -514,8 +518,12 @@ def test_rows_past_retention_are_deleted_and_their_period_is_not_measured(
     assert here["measured"] is True and here["reason"] is None
 
     # Raising the setting afterwards does not bring the purged period back as measured.
+    # The setting's own cutoff (365 days) is now before `old` and so is the log's start, so
+    # only the horizon the purge recorded can say this.
     monkeypatch.setattr(fs.settings, "flow_stage_retention_days", 365)
-    assert fs.coverage(db, it.project_id, old, now=now)["measured"] is False
+    raised = fs.coverage(db, it.project_id, old, now=now)
+    assert raised["measured"] is False and raised["reason"] == "retention"
+    assert raised["measured_from"] == (now - timedelta(days=180)).isoformat()
     assert db.scalars(select(Event).where(Event.action == fs.PURGED)).first() is not None
 
 
