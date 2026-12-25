@@ -265,6 +265,20 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "refusal names the kind offered, and nothing is written.",
          "enforced", _src("app/routers/settings.py", "store_gitlab_token"), "code",
          scope="org", risk="standard"),
+    Rule("installation.gitlab_consent_complete", "build",
+         "The GitLab consent names the group, the projects and the token",
+         "The box-held GitLab consent form refuses a submit with the top-level group, the "
+         "projects or the service-account token missing, names the missing field, and does "
+         "not ask GitLab. There is no token-format check: GitLab's answer is the validation.",
+         "enforced", _src("app/routers/settings.py", "gitlab_consent"), "code",
+         scope="org", risk="standard"),
+    Rule("installation.gitlab_consent_membership", "build",
+         "The GitLab consent saves nothing for a project the account is not a member of",
+         "Before the box-held GitLab consent saves, GitLab is asked whether the service account "
+         "is a member of each named project. A project GitLab says it is not a member of is "
+         "refused, naming that project, and nothing is saved.",
+         "enforced", _src("app/routers/settings.py", "gitlab_consent"), "code",
+         scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",
