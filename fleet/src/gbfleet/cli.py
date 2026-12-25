@@ -1538,15 +1538,24 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
             client.call("update_item", id=item, agent_id=mint.register(), evidence=[
                 {"kind": "note", "detail": f"outside review not started: {why}"}])
 
+        # The key the container reaches Graphban with: one that can do no more than its one
+        # review-only seat. GRPH-3087 adds it to the server (`POST /api/fleet/keys`, bound to
+        # the enrolment); until this gbfleet can mint it there is none, and the gate refuses
+        # every outside item BEFORE a seat is minted — the watcher's own key (`api_key`, which
+        # can mint seats) is never the fallback.
+        seat_key = None
+
         def start_outside(row: dict, code: str):
             wave = f"{watcher_mod.wave_tag(watcher_mod.REVIEW_READY)}{row['id']}"
             return watcher_mod.spawn_outside_reviewer(
                 row, code, repo=Path(args.repo), directory=Path(directory),
-                server=args.server, model=model,
+                server=args.server, model=model, seat_key=seat_key, watcher_key=api_key,
                 revoke=lambda: client.call("retire_wave", agent_id=mint.register(), wave=wave),
                 refused=lambda why: note(str(row["id"]), why))
 
-        outside = {"allow_outside": True, "outside_gate": watcher_mod.outside_gate,
+        outside = {"allow_outside": True,
+                   "outside_gate": lambda row: watcher_mod.outside_gate(
+                       row, has_seat_key=seat_key is not None),
                    "start_outside": start_outside, "note": note}
 
     try:

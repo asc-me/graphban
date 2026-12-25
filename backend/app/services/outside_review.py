@@ -241,13 +241,21 @@ def request_review(
     from app.services import rule_toggles
 
     if not rule_toggles.outside_review_on(db, project_id):
+        rule = rule_toggles.OUTSIDE_REVIEW_RULE
+        who = (f"a signed-in owner or admin of project {project_id} can turn on the rule "
+               f"`{rule}` under Settings → Rules (an org admin can turn it on for every "
+               "project); an API key or an agent cannot")
+        if rule not in rule_toggles.LIBRARY:
+            # Settings → Rules lists only what the loaded pack carries, so sending somebody
+            # there for a rule that is not in it is a dead end. Say which step comes first.
+            who = (f"this box's rule pack does not carry the rule `{rule}` yet, so it is not "
+                   "listed under Settings → Rules and nobody can turn it on here: an operator "
+                   "first installs a rule pack that carries it (docs/rules.md); after that, "
+                   + who)
         raise errors.Refused(
             403, f"outside review is off for project {project_id}: a pull request built "
                  "somewhere else is not reviewed here until a person turns it on",
-            rule_id="outside_review.request_refused",
-            hint=(f"a signed-in owner or admin of project {project_id} can turn on the rule "
-                  f"`{rule_toggles.OUTSIDE_REVIEW_RULE}` under Settings → Rules (an org admin "
-                  "can turn it on for every project); an API key or an agent cannot"))
+            rule_id="outside_review.request_refused", hint=who)
     sites = rule_toggles.outside_review_package_sites(db, project_id)
     owner, repo, number = parse_pr(pr)
     points = [str(a).strip() for a in (acceptance or []) if str(a).strip()] \

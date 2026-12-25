@@ -18,6 +18,8 @@ from gbfleet import watcher
 SERVER = "https://graphban.example.com"
 SECRET = "sk-ant-oat01-ACCESS-VALUE"
 REFRESH = "sk-ant-ort01-REFRESH-VALUE"
+SEAT_KEY = "gb_sk_seat_ONLY-THIS-REVIEW"
+WATCHER_KEY = "gb_sk_watcher_CAN-MINT-SEATS"
 
 
 class _View:
@@ -102,6 +104,22 @@ def test_a_token_that_expires_before_the_time_limit_starts_nothing_and_says_why(
     assert notes and "expires in" in notes[0] and "time limit" in notes[0]
 
 
+def test_without_a_seat_limited_key_no_seat_is_minted_and_the_item_says_why_once(tmp_path):
+    # The container would exit at `gbfleet up`'s key check; it is refused before the mint, so
+    # the next cycle does not mint a seat and build a network again either.
+    notes, began = [], []
+    gate = lambda row: watcher.outside_gate(row, has_seat_key=False,
+                                            runtime=lambda: "", token=lambda: None)
+    for _ in range(3):
+        got, _s, _o, minted, _logs = _cycle(
+            [_outside()], tmp_path, allow_outside=True, outside_gate=gate,
+            start_outside=lambda row, code: began.append(row["id"]),
+            note=lambda item, why: notes.append((item, why)))
+        assert got == [] and minted == [] and began == []
+    assert notes == [("GRPH-9", watcher.NO_SEAT_KEY)]
+    assert "GRPH-3087" in watcher.NO_SEAT_KEY and "never handed" in watcher.NO_SEAT_KEY
+
+
 # ---- preflight ------------------------------------------------------------------------------
 
 def _ran(stdout="", code=0):
@@ -148,7 +166,7 @@ def test_the_reviewer_runs_without_root_home_login_or_docker_socket(tmp_path):
     argv = _reviewer(tmp_path)
     home = tmp_path / "home"
     home.mkdir()
-    oc.refuse_exposure(argv, home=home, env={oc.TOKEN_ENV: SECRET})
+    oc.refuse_exposure(argv, home=home, env={oc.TOKEN_ENV: SECRET, oc.KEY_ENV: SEAT_KEY})
     assert argv[argv.index("--user") + 1] == "1000:1000"
     for flag in ("--read-only", "--cap-drop", "no-new-privileges", "--pids-limit"):
         assert flag in argv
@@ -183,6 +201,92 @@ def test_the_token_is_passed_by_name_and_never_on_argv(tmp_path):
         oc.refuse_exposure(["docker", "run", "--user", "1:1", "-e", f"{oc.TOKEN_ENV}={SECRET}"],
                            home=tmp_path)
     assert "refreshToken" not in " ".join(argv) and REFRESH not in " ".join(argv)
+
+
+def test_the_graphban_key_is_passed_by_name_and_is_never_the_watchers(tmp_path):
+    argv = _reviewer(tmp_path)
+    assert [argv[j + 1] for j, a in enumerate(argv) if a == "-e"
+            and argv[j + 1].startswith(oc.KEY_ENV)] == [oc.KEY_ENV]
+    home = tmp_path / "home"
+    home.mkdir()
+    env = oc.docker_client_env({oc.KEY_ENV: WATCHER_KEY, "GH_TOKEN": "x", "DOCKER_HOST": "d"},
+                               token=SECRET, seat_key=SEAT_KEY)
+    assert env[oc.KEY_ENV] == SEAT_KEY and WATCHER_KEY not in env.values()
+    oc.refuse_exposure(argv, home=home, env=env, watcher_key=WATCHER_KEY)
+    # The watcher's own key inherited by name: refused.
+    with pytest.raises(oc.OutsideRefused, match="watcher's own"):
+        oc.refuse_exposure(argv, home=home, env={**env, oc.KEY_ENV: WATCHER_KEY},
+                           watcher_key=WATCHER_KEY)
+    # No key at all: the container could only exit at `gbfleet up`.
+    with pytest.raises(oc.OutsideRefused, match="exit at once"):
+        oc.refuse_exposure(argv, home=home, env={**env, oc.KEY_ENV: ""},
+                           watcher_key=WATCHER_KEY)
+    # A key's value on argv, the seat's or the watcher's: refused.
+    with pytest.raises(oc.OutsideRefused, match="by name"):
+        oc.refuse_exposure(["docker", "run", "--user", "1:1", "-e", f"{oc.KEY_ENV}={SEAT_KEY}"],
+                           home=home, env=env)
+    with pytest.raises(oc.OutsideRefused, match="on argv"):
+        oc.refuse_exposure(["docker", "run", "--user", "1:1", "--label", WATCHER_KEY],
+                           home=home, env=env, watcher_key=WATCHER_KEY)
+
+
+def _container_env(argv, client_env):
+    """What the container's process sees: only what `-e` names, by value or from the client."""
+    out = {}
+    for j, a in enumerate(argv):
+        if a == "-e":
+            key, eq, val = argv[j + 1].partition("=")
+            if eq:
+                out[key] = val
+            elif key in client_env:
+                out[key] = client_env[key]
+    return out
+
+
+def _container_command(argv):
+    return argv[argv.index(oc.DEFAULT_IMAGE) + 1:]
+
+
+class _PastTheKeyCheck(Exception):
+    pass
+
+
+def test_the_reviewers_command_gets_past_gbfleet_ups_key_check(tmp_path, monkeypatch, capsys):
+    """The first build's container exited 2 at once: `gbfleet up: $GBFLEET_API_KEY is not set`.
+    The real `gbfleet up` is run here with the container's own command and environment."""
+    from gbfleet import cli
+
+    argv = _reviewer(tmp_path)
+    command = _container_command(argv)
+    assert command[:2] == ["gbfleet", "up"]
+    client_env = oc.docker_client_env({oc.KEY_ENV: WATCHER_KEY}, token=SECRET, seat_key=SEAT_KEY)
+    seen = {}
+
+    def read_seats(source, server, api_key):
+        seen["key"], seen["seats"] = api_key, source
+        raise _PastTheKeyCheck
+
+    monkeypatch.setattr(cli, "make_adapter_factory", lambda *a, **k: object())
+    monkeypatch.setattr(cli, "read_seats", read_seats)
+    monkeypatch.setattr(cli, "_shared_servers", lambda args: {})  # /work exists in the container
+
+    def run_in_container(env):
+        for name in list(__import__("os").environ):
+            if name.startswith(("GBFLEET_", "CLAUDE_CODE_")):
+                monkeypatch.delenv(name)
+        for key, val in env.items():
+            monkeypatch.setenv(key, val)
+        return cli.main(command[1:])
+
+    with pytest.raises(_PastTheKeyCheck):
+        run_in_container(_container_env(argv, client_env))
+    assert seen == {"key": SEAT_KEY, "seats": "/run/gbfleet/seat"}
+    # Without the key by name the same command stops where the first build's did.
+    stripped = [a for j, a in enumerate(argv)
+                if not (a == oc.KEY_ENV and argv[j - 1] == "-e")
+                and not (a == "-e" and argv[j + 1] == oc.KEY_ENV)]
+    assert run_in_container(_container_env(stripped, client_env)) == 2
+    assert f"${oc.KEY_ENV} is not set" in capsys.readouterr().err
 
 
 def test_the_network_is_internal_with_the_host_isolated():
@@ -255,6 +359,7 @@ def _job(tmp_path, revoked, **kw):
         "accessToken": SECRET, "refreshToken": REFRESH, "expiresAt": 4_102_444_800_000}}))
     (tmp_path / "work").mkdir(exist_ok=True)
     (tmp_path / "seat").write_text("SEAT\n")
+    kw.setdefault("seat_key", SEAT_KEY)
     return oc.OutsideReview(item="GRPH-9", checkout=tmp_path / "work",
                             seat_file=tmp_path / "seat", server=SERVER,
                             package_sites=["pypi.org"], revoke=lambda: revoked.append(1),
@@ -264,6 +369,8 @@ def _job(tmp_path, revoked, **kw):
 def test_the_container_is_removed_and_the_seat_revoked_when_the_review_ends(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("GH_TOKEN", "host-login")
+    monkeypatch.setenv(oc.KEY_ENV, WATCHER_KEY)
+    monkeypatch.setenv("DOCKER_HOST", "unix:///run/user/1000/docker.sock")
     revoked: list[int] = []
     docker = _Docker()
     code = oc.run_outside_review(_job(tmp_path, revoked), run=docker,
@@ -274,7 +381,20 @@ def test_the_container_is_removed_and_the_seat_revoked_when_the_review_ends(tmp_
                         and c[0][1] == "run")
     env = run_reviewer[1]["env"]
     assert env[oc.TOKEN_ENV] == SECRET and "GH_TOKEN" not in env
+    assert env[oc.KEY_ENV] == SEAT_KEY
     assert SECRET not in " ".join(run_reviewer[0]) and REFRESH not in json.dumps(env)
+    assert SEAT_KEY not in " ".join(run_reviewer[0])
+    # ONE environment for every docker call: the network, the proxy, the reviewer and the
+    # cleanup all reach the daemon DOCKER_HOST names, and none carries the watcher's key.
+    assert len(docker.calls) >= 8
+    for call_argv, kw in docker.calls:
+        assert kw["env"] is env, call_argv
+        assert kw["env"]["DOCKER_HOST"] == "unix:///run/user/1000/docker.sock"
+        assert WATCHER_KEY not in kw["env"].values()
+        assert WATCHER_KEY not in " ".join(call_argv)
+    # ...and DOCKER_HOST is never named for the container.
+    for call_argv, _kw in docker.calls:
+        assert not any(a.startswith("DOCKER_HOST") for a in call_argv)
     tail = argvs[-3:]
     assert tail == [["/usr/bin/docker", "rm", "-f", "gbfleet-outside-grph-9-reviewer"],
                     ["/usr/bin/docker", "rm", "-f", "gbfleet-outside-grph-9-proxy"],
@@ -293,6 +413,28 @@ def test_a_failed_start_still_removes_what_was_made_and_revokes_the_seat(tmp_pat
     assert ["/usr/bin/docker", "rm", "-f", "gbfleet-outside-grph-9-proxy"] in argvs
     assert ["/usr/bin/docker", "network", "rm", "gbfleet-outside-grph-9"] in argvs
     assert not any("gbfleet-outside-grph-9-reviewer" in a and a[1] == "run" for a in argvs)
+
+
+def test_a_review_with_no_seat_limited_key_starts_no_container_and_revokes(tmp_path, monkeypatch):
+    monkeypatch.setenv(oc.KEY_ENV, WATCHER_KEY)
+    revoked: list[int] = []
+    docker = _Docker()
+    with pytest.raises(oc.OutsideRefused, match="no Graphban key limited to its review seat"):
+        oc.run_outside_review(_job(tmp_path, revoked, seat_key=""), run=docker,
+                              which=lambda n: f"/usr/bin/{n}", log=lambda s: None)
+    assert docker.calls == [] and revoked == [1]
+
+
+def test_the_watchers_own_key_as_the_seat_key_is_refused_before_any_container(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv(oc.KEY_ENV, WATCHER_KEY)
+    revoked: list[int] = []
+    docker = _Docker()
+    with pytest.raises(oc.OutsideRefused, match="watcher's own"):
+        oc.run_outside_review(_job(tmp_path, revoked, seat_key=WATCHER_KEY), run=docker,
+                              which=lambda n: f"/usr/bin/{n}", log=lambda s: None)
+    assert [c[0][1] for c in docker.calls] == ["version"] and revoked == [1]
 
 
 def test_no_runtime_starts_no_container_and_still_revokes(tmp_path):
@@ -315,23 +457,172 @@ def test_an_expiring_token_refuses_before_any_container(tmp_path, monkeypatch):
     assert [c[0][1] for c in docker.calls] == ["version"] and revoked == [1]
 
 
+def _wait(child):
+    for _ in range(500):
+        if child.poll() is not None:
+            return child.poll()
+        __import__("time").sleep(0.01)
+    raise AssertionError("the outside review never ended")
+
+
 def test_a_refused_outside_review_writes_the_reason_and_revokes(tmp_path):
     reasons: list[str] = []
     revoked: list[int] = []
+    seen: dict = {}
 
-    def refuse(*a, **k):
+    def refuse(job, **k):
+        seen["mode"] = oct(job.seat_file.stat().st_mode & 0o777)
+        seen["key"] = job.seat_key
         raise oc.OutsideRefused("no container runtime on this machine")
 
     child = watcher.spawn_outside_reviewer(
         _outside(), "SEAT", repo=tmp_path, directory=tmp_path / "w", server=SERVER, model="",
         revoke=lambda: revoked.append(1), refused=reasons.append, log=lambda s: None,
+        seat_key=lambda row, code: SEAT_KEY, watcher_key=WATCHER_KEY,
         prepare=lambda *a: tmp_path, runner=refuse)
-    for _ in range(200):
-        if child.poll() is not None:
-            break
-        __import__("time").sleep(0.01)
-    assert child.poll() == 3 and reasons == ["no container runtime on this machine"]
-    assert revoked == [1]
+    assert _wait(child) == 3 and reasons == ["no container runtime on this machine"]
+    assert revoked == [1] and seen == {"mode": "0o600", "key": SEAT_KEY}
+    # Nothing of the review is left: no pid mark, no seat file, no checkout.
     assert not (tmp_path / "w" / "review-GRPH-9.pid").exists()
-    seat = tmp_path / "w" / "review-GRPH-9.seats"
-    assert oct(seat.stat().st_mode & 0o777) == "0o600"
+    assert not (tmp_path / "w" / "review-GRPH-9.seats").exists()
+    assert not (tmp_path / "w" / "outside-GRPH-9").exists()
+
+
+def test_with_no_seat_key_minter_the_review_is_refused_and_the_seat_revoked(tmp_path):
+    reasons: list[str] = []
+    revoked: list[int] = []
+    ran: list[int] = []
+    child = watcher.spawn_outside_reviewer(
+        _outside(), "SEAT", repo=tmp_path, directory=tmp_path / "w", server=SERVER, model="",
+        revoke=lambda: revoked.append(1), refused=reasons.append, log=lambda s: None,
+        watcher_key=WATCHER_KEY, prepare=lambda *a: ran.append(1),
+        runner=lambda job, **k: ran.append(2))
+    assert _wait(child) == 3 and reasons == [watcher.NO_SEAT_KEY]
+    assert revoked == [1] and ran == []
+
+
+def test_a_container_that_exits_non_zero_leaves_the_reason_on_the_item(tmp_path):
+    reasons: list[str] = []
+    child = watcher.spawn_outside_reviewer(
+        _outside(), "SEAT", repo=tmp_path, directory=tmp_path / "w", server=SERVER, model="",
+        revoke=lambda: None, refused=reasons.append, log=lambda s: None,
+        seat_key=lambda row, code: SEAT_KEY, prepare=lambda *a: tmp_path,
+        runner=lambda job, **k: 2)
+    assert _wait(child) == 2
+    assert len(reasons) == 1 and "the reviewer's container exited 2" in reasons[0]
+
+
+# ---- the checkout: the real git steps against a hub that holds refs/pull/<n>/head ----------
+
+def _git(cwd, *args):
+    env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+           "PATH": __import__("os").environ["PATH"], "HOME": str(cwd)}
+    got = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
+    assert got.returncode == 0, (args, got.stderr)
+    return got.stdout.strip()
+
+
+@pytest.fixture()
+def hub(tmp_path, monkeypatch):
+    """A bare hub as GitHub serves a pull request: `main`, and `refs/pull/7/head` (and the
+    test merge `refs/pull/7/merge`) for a branch that is on no `refs/heads`. `repo` is the
+    watcher's clone of it, made before the pull request existed."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "t")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "t@example.com")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "t")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "t@example.com")
+    bare = tmp_path / "hub.git"
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    subprocess.run(["git", "init", "--quiet", "--bare", "-b", "main", str(bare)], check=True)
+    _git(seed, "init", "--quiet", "-b", "main")
+    (seed / "app.py").write_text("print('base')\n")
+    _git(seed, "add", "-A")
+    _git(seed, "commit", "--quiet", "-m", "base")
+    base = _git(seed, "rev-parse", "HEAD")
+    _git(seed, "push", "--quiet", str(bare), "main")
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "clone", "--quiet", str(bare), str(repo)], check=True)
+    # The pull request arrives afterwards, from a branch the hub keeps only under refs/pull.
+    _git(seed, "checkout", "--quiet", "-b", "feature")
+    (seed / "app.py").write_text("print('from the pull request')\n")
+    _git(seed, "commit", "--quiet", "-am", "the change")
+    head = _git(seed, "rev-parse", "HEAD")
+    _git(seed, "push", "--quiet", str(bare), "feature:refs/pull/7/head")
+    _git(seed, "checkout", "--quiet", "main")
+    _git(seed, "merge", "--quiet", "--no-ff", "-m", "test merge", "feature")
+    _git(seed, "push", "--quiet", str(bare), "HEAD:refs/pull/7/merge")
+    return {"bare": bare, "repo": repo, "seed": seed, "head": head, "base": base}
+
+
+def test_the_checkout_is_the_pull_requests_head_fetched_from_the_real_remote(hub, tmp_path):
+    repo = hub["repo"]
+    # The watcher's clone holds no refs/pull/*: fetching it from the clone is what failed.
+    assert "refs/pull" not in _git(repo, "for-each-ref")
+    dest = watcher.prepare_outside_checkout(repo, tmp_path / "w" / "work", 7,
+                                            log=lambda s: None)
+    assert _git(dest, "rev-parse", "HEAD") == hub["head"]
+    assert _git(dest, "rev-parse", "--abbrev-ref", "HEAD") == watcher.OUTSIDE_BRANCH
+    assert (dest / "app.py").read_text() == "print('from the pull request')\n"
+    # The base the pull request is measured against, so the reviewer can diff.
+    assert _git(dest, "rev-parse", watcher.OUTSIDE_BASE_BRANCH) == hub["base"]
+    assert _git(dest, "diff", "--name-only", f"{watcher.OUTSIDE_BASE_BRANCH}...HEAD") == "app.py"
+    # No remote, no way back to the hub or the watcher's clone, and nothing else in it.
+    assert _git(dest, "remote") == ""
+    config = (dest / ".git" / "config").read_text()
+    assert "url" not in config and str(hub["bare"]) not in config and str(repo) not in config
+    refs = _git(dest, "for-each-ref", "--format=%(refname)").splitlines()
+    assert sorted(refs) == ["refs/heads/outside-review", "refs/heads/outside-review-base"]
+    # The watcher's clone is left as it was: the private ref it held the head under is gone.
+    assert "refs/gbfleet" not in _git(repo, "for-each-ref")
+
+
+def test_a_pull_request_with_no_test_merge_is_checked_out_without_a_base(hub, tmp_path):
+    _git(hub["bare"], "update-ref", "-d", "refs/pull/7/merge")
+    logs: list[str] = []
+    dest = watcher.prepare_outside_checkout(hub["repo"], tmp_path / "w" / "work", 7,
+                                            log=logs.append)
+    assert _git(dest, "rev-parse", "HEAD") == hub["head"]
+    assert _git(dest, "for-each-ref", "--format=%(refname)") == "refs/heads/outside-review"
+    assert any("no test merge" in line for line in logs)
+
+
+def test_a_pull_request_the_remote_does_not_have_is_refused_by_name(hub, tmp_path):
+    with pytest.raises(oc.OutsideRefused, match="could not prepare the checkout") as exc:
+        watcher.prepare_outside_checkout(hub["repo"], tmp_path / "w" / "work", 8,
+                                         log=lambda s: None)
+    assert "pull/8/head" in str(exc.value)
+    assert "refs/gbfleet" not in _git(hub["repo"], "for-each-ref")
+
+
+def test_a_clone_with_no_remote_is_refused(hub, tmp_path):
+    _git(hub["repo"], "remote", "remove", "origin")
+    with pytest.raises(oc.OutsideRefused, match="has no remote"):
+        watcher.prepare_outside_checkout(hub["repo"], tmp_path / "w" / "work", 7,
+                                         log=lambda s: None)
+
+
+def test_the_whole_spawn_path_reaches_the_container_with_a_real_checkout(hub, tmp_path):
+    """`prepare` is NOT stubbed: the runner is handed a job whose checkout is the pull
+    request's head, made by the real git steps, and whose key is the seat's."""
+    seen: dict = {}
+
+    def container(job, **k):
+        seen["head"] = _git(job.checkout, "rev-parse", "HEAD")
+        seen["key"], seen["sites"] = job.seat_key, job.package_sites
+        return 0
+
+    reasons: list[str] = []
+    revoked: list[int] = []
+    child = watcher.spawn_outside_reviewer(
+        _outside(), "SEAT", repo=hub["repo"], directory=tmp_path / "w", server=SERVER,
+        model="", revoke=lambda: revoked.append(1), refused=reasons.append,
+        log=lambda s: None, seat_key=lambda row, code: SEAT_KEY, watcher_key=WATCHER_KEY,
+        runner=container)
+    assert _wait(child) == 0 and reasons == []
+    assert seen == {"head": hub["head"], "key": SEAT_KEY, "sites": ["pypi.org"]}
+    assert not (tmp_path / "w" / "outside-GRPH-9").exists()

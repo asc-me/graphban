@@ -83,6 +83,22 @@ def test_with_outside_review_off_a_request_is_refused_naming_who_can_turn_it_on(
     assert client.get("/api/items?project_id=alpha", headers=auth).json() == []
 
 
+def test_a_pack_without_the_rule_says_the_pack_does_not_carry_it(
+        client, auth, alpha_off, outside_rule, monkeypatch):
+    from app.services import rule_toggles as T
+
+    # With the rule in the pack the refusal sends a person to Settings → Rules, and does not
+    # talk about the pack.
+    text = _refusal(client, alpha_off, "request_review", {"pr": PR, "acceptance": ["tests pass"]})
+    assert "rule pack does not carry" not in text
+    monkeypatch.setattr(T, "LIBRARY", {k: v for k, v in T.LIBRARY.items() if k != outside_rule})
+    monkeypatch.setattr(T, "sync_library", lambda db: None)  # keep this worker's library as set
+    text = _refusal(client, alpha_off, "request_review", {"pr": PR, "acceptance": ["tests pass"]})
+    assert "outside review is off for project alpha" in text
+    assert f"rule pack does not carry the rule `{outside_rule}` yet" in text
+    assert "not listed under Settings" in text and "installs a rule pack" in text
+
+
 def test_a_pack_without_the_rule_reads_outside_review_as_off(client, monkeypatch):
     from app.db import SessionLocal
     from app.services import rule_toggles as T

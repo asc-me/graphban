@@ -3,9 +3,10 @@
 A pull request handed in with `request_review` was built somewhere else, so its tests are code
 nobody here has read. A git worktree is not enough isolation for that (owner decision,
 2026-12-25): the whole reviewer runs in a container that holds only the checkout, its
-review-only seat and a model access token. It has no home folder, no GitHub login and no Docker
-socket. If the code is hostile, the most it can take is that seat and that token, and both can
-be revoked: the seat is revoked when the review ends, and the token lasts hours.
+review-only seat (the enrolment code and a Graphban key limited to that seat) and a model access
+token. It has no home folder, no GitHub login and no Docker socket. If the code is hostile, the
+most it can take is that seat and that token, and both can be revoked: the seat is revoked when
+the review ends, and the token lasts hours.
 
 The network (measured before the build on Docker 29.1.3):
 
@@ -20,10 +21,17 @@ The network (measured before the build on Docker 29.1.3):
   `review.outside_review`. A listed name that resolves to a local address is refused too, except
   Graphban's own, which may live on the builder's network.
 
-The credential: only the access token reaches the container, as `CLAUDE_CODE_OAUTH_TOKEN`, passed
-by NAME (`-e NAME`, value in the docker client's environment) so it is never on argv. The refresh
-token stays on the host: a copy that refreshes could sign out the other drains there. A token
-that expires before the review's time limit refuses the review, and the item says why.
+The credentials, both passed by NAME (`-e NAME`, value in the docker client's environment) so
+neither is ever on argv:
+
+- the model access token, as `CLAUDE_CODE_OAUTH_TOKEN`. The refresh token stays on the host: a
+  copy that refreshes could sign out the other drains there. A token that expires before the
+  review's time limit refuses the review, and the item says why.
+- the Graphban key, as `GBFLEET_API_KEY`: `gbfleet up` refuses to start without one, and the
+  seat file holds the enrolment code only. It is a key that can do no more than this one
+  review-only seat (`OutsideReview.seat_key`, GRPH-3087), never the watcher's own, which can mint
+  seats. A review with no such key is refused before any container is made, and a command
+  that would carry the watcher's key is refused by `refuse_exposure`.
 
 Everything here but `run_outside_review` and `serve_proxy` is a pure function, so the rules are
 tested without a container runtime. This module imports only the standard library at the top:
@@ -59,8 +67,11 @@ TOKEN_MARGIN_SEC = 300
 #: container is handed one access token, and this is the one provider it belongs to.
 MODEL_TARGETS = ("api.anthropic.com:443",)
 OUTSIDE_ADAPTERS = ("claude",)
-#: The one credential variable, passed by name.
+#: The model credential's variable, passed by name.
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"  # nosec B105 - a variable name, not its value
+#: The Graphban key's variable (`gbfleet.cli.API_KEY_ENV`), passed by name. Inside the container
+#: it holds the key limited to the review seat; on the host it holds the watcher's own.
+KEY_ENV = "GBFLEET_API_KEY"  # nosec B105 - a variable name, not its value
 #: The image the reviewer runs in: `gbfleet` and its Python, nothing of the host's. Built by the
 #: operator (docs/fleet-adapters.md); the `claude` binary is mounted read-only into it.
 DEFAULT_IMAGE = "gbfleet-outside-reviewer:latest"
@@ -73,9 +84,14 @@ _LOCAL_NAMES = ("localhost", "127.0.0.1", "::1", "0.0.0.0")  # nosec B104 - name
 #: Host paths (relative to the home folder) no container mount may reach: logins and keys.
 _SECRET_DIRS = (".ssh", ".config/gh", ".claude", ".docker", ".aws", ".gnupg", ".config/gcloud",
                 ".kube", ".netrc", ".git-credentials")
-#: Variables that carry a host login. None is ever passed to the container.
+#: Variables that carry a host login or reach the host's Docker. None is ever passed to the
+#: container with `-e`.
 _LOGIN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "ANTHROPIC_API_KEY",
               "GRAPHBAN_API_KEY", "SSH_AUTH_SOCK", "DOCKER_HOST")
+#: Of those, what the docker CLIENT on the host still needs to find its daemon (a rootless or
+#: remote Docker is named by DOCKER_HOST, and an `ssh://` one signs in with SSH_AUTH_SOCK). They
+#: stay in the client's environment for every docker call and are never named by `-e`.
+_CLIENT_ENV = ("DOCKER_HOST", "SSH_AUTH_SOCK")
 
 
 class OutsideRefused(Exception):
@@ -295,8 +311,9 @@ def reviewer_user(uid: int | None = None, gid: int | None = None) -> str:
 def reviewer_argv(docker: str, *, name: str, net: str, proxy: str, checkout: Path,
                   seat_file: Path, claude_bin: Path, server: str, item: str, user: str,
                   model: str = "", image: str = DEFAULT_IMAGE) -> list[str]:
-    """`docker run` for the reviewer. The token is passed by name; nothing of the home folder,
-    no login and no Docker socket is mounted (`refuse_exposure` checks the result)."""
+    """`docker run` for the reviewer. The model token and the Graphban key are passed by name;
+    nothing of the home folder, no login and no Docker socket is mounted (`refuse_exposure`
+    checks the result)."""
     proxy_url = f"http://{proxy}:{PROXY_PORT}"
     cmd = ["gbfleet", "up", "--repo", "/work", "--server", container_server_url(server),
            "--adapter", "claude", "--seats-file", "/run/gbfleet/seat",
@@ -308,18 +325,37 @@ def reviewer_argv(docker: str, *, name: str, net: str, proxy: str, checkout: Pat
             "-e", "HOME=/home/reviewer",
             "-e", f"HTTPS_PROXY={proxy_url}", "-e", f"HTTP_PROXY={proxy_url}",
             "-e", f"https_proxy={proxy_url}", "-e", f"http_proxy={proxy_url}",
-            "-e", "NO_PROXY=", "-e", TOKEN_ENV,
+            "-e", "NO_PROXY=", "-e", TOKEN_ENV, "-e", KEY_ENV,
             "-v", f"{checkout}:/work:rw",
             "-v", f"{seat_file}:/run/gbfleet/seat:ro",
             "-v", f"{claude_bin}:/usr/local/bin/claude:ro",
             "-w", "/work", image, *cmd]
 
 
-def refuse_exposure(argv: list[str], *, home: Path, env: dict[str, str] | None = None) -> None:
+def docker_client_env(source: dict[str, str], *, token: str, seat_key: str) -> dict[str, str]:
+    """The ONE environment every docker call of a review runs under.
+
+    `source` (the watcher's own) minus the host's logins, so a `-e NAME` slipped into a
+    command finds no value to carry — but with what the docker client needs to reach its
+    daemon kept (`_CLIENT_ENV`), so the network, the proxy and the reviewer are all made on
+    the same daemon. The two by-name credentials are set to the CONTAINER's values: the
+    watcher's own `GBFLEET_API_KEY` is replaced by the seat's key, never inherited."""
+    env = {k: v for k, v in source.items() if k not in _LOGIN_ENV or k in _CLIENT_ENV}
+    env[TOKEN_ENV] = token
+    env[KEY_ENV] = seat_key
+    return env
+
+
+def refuse_exposure(argv: list[str], *, home: Path, env: dict[str, str] | None = None,
+                    watcher_key: str = "") -> None:
     """Raise when `argv` would hand the container the home folder, a login, the Docker socket,
-    root, or a credential's value on the command line."""
+    root, a credential's value on the command line, or the watcher's own Graphban key.
+
+    `env` is the docker client's environment the command runs under: a credential passed by
+    name takes its value from there, so the key it would carry is checked there too."""
     home = home.resolve()
     secrets = [home / d for d in _SECRET_DIRS]
+    named: set[str] = set()
     for flag, value in zip(argv, argv[1:]):
         if flag in ("-v", "--volume", "--mount"):
             src = Path(value.split(":", 1)[0].replace("source=", "").split(",")[0]).resolve()
@@ -334,20 +370,35 @@ def refuse_exposure(argv: list[str], *, home: Path, env: dict[str, str] | None =
             key, eq, val = value.partition("=")
             if key in _LOGIN_ENV:
                 raise OutsideRefused(f"the container would be handed {key}, a host login")
-            if key == TOKEN_ENV and eq:
-                raise OutsideRefused(f"{TOKEN_ENV}'s value would be on argv; pass it by name")
+            if key in (TOKEN_ENV, KEY_ENV) and eq:
+                raise OutsideRefused(f"{key}'s value would be on argv; pass it by name")
+            if not eq:
+                named.add(key)
+        if flag == "--env-file":
+            raise OutsideRefused("the container would be handed an --env-file")
         if flag == "--user" and value.split(":")[0] in ("0", "root"):
             raise OutsideRefused("the container would run as root")
         if flag == "--privileged" or value == "--privileged":
             raise OutsideRefused("the container would run privileged")
     if "--user" not in argv:
         raise OutsideRefused("the container has no --user, so it would run as root")
-    if env:
+    if env is not None:
         joined = " ".join(argv)
-        for key in (TOKEN_ENV, "refreshToken"):
+        for key in (TOKEN_ENV, KEY_ENV):
             val = env.get(key)
             if val and val in joined:
                 raise OutsideRefused(f"{key}'s value is on argv")
+        if KEY_ENV in named:
+            key_value = env.get(KEY_ENV) or ""
+            if not key_value:
+                raise OutsideRefused(
+                    f"the container is given no {KEY_ENV}: `gbfleet up` would exit at once")
+            if watcher_key and key_value == watcher_key:
+                raise OutsideRefused(
+                    f"the container would be handed the watcher's own {KEY_ENV}, which can "
+                    "mint seats; it gets a key limited to its review seat or none")
+    if watcher_key and watcher_key in " ".join(argv):
+        raise OutsideRefused(f"the watcher's own {KEY_ENV} is on argv")
 
 
 # ---- one review ----------------------------------------------------------------------------
@@ -367,6 +418,11 @@ class OutsideReview:
     limit: int = REVIEW_TIME_LIMIT_SEC
     claude_bin: Path | None = None
     credentials: Path | None = None
+    #: The Graphban key the container holds: one that can do no more than this review-only
+    #: seat (GRPH-3087). Empty refuses the review before any container.
+    seat_key: str = ""
+    #: The watcher's own key, so a command that would carry it is refused. Never passed on.
+    watcher_key: str = ""
     revoked: bool = False
 
     def revoke_seat(self) -> None:
@@ -388,8 +444,22 @@ def run_outside_review(job: OutsideReview, *,
     proxy = f"{net}-proxy"
     reviewer = f"{net}-reviewer"
     made: list[list[str]] = []  # cleanup argv, run in reverse
+    #: Every docker call below runs under this one environment, so the network, the proxy,
+    #: the reviewer and the cleanup all talk to the same daemon (DOCKER_HOST stays in it).
+    client_env: dict[str, str] = {k: v for k, v in os.environ.items()
+                                  if k not in _LOGIN_ENV or k in _CLIENT_ENV}
+    client_env.pop(KEY_ENV, None)  # the watcher's own key: not even in the client's env
+
+    def drun(argv, **kw):
+        return run(argv, env=client_env, **kw)
+
     try:
-        if (why := runtime_problem(which=which, run=run)):
+        if not job.seat_key:
+            raise OutsideRefused(
+                f"the reviewer's container was given no Graphban key limited to its review "
+                f"seat; `gbfleet up` needs ${KEY_ENV} and the watcher's own is never handed "
+                "over, so no review started")
+        if (why := runtime_problem(which=which, run=drun)):
             raise OutsideRefused(why)
         token = load_access_token(job.credentials)
         if (why := token_problem(token, limit=job.limit, now=now())):
@@ -407,22 +477,22 @@ def run_outside_review(job: OutsideReview, *,
                                checkout=job.checkout, seat_file=job.seat_file,
                                claude_bin=Path(claude).resolve(), server=job.server,
                                item=job.item, user=user, model=job.model, image=job.image)
-        child_env = {k: v for k, v in os.environ.items() if k not in _LOGIN_ENV}
-        child_env[TOKEN_ENV] = token.value
-        refuse_exposure(r_argv, home=home, env=child_env)
-        refuse_exposure(p_argv, home=home)
+        watcher_key = job.watcher_key or os.environ.get(KEY_ENV, "")
+        client_env.update(docker_client_env(os.environ, token=token.value,
+                                            seat_key=job.seat_key))
+        refuse_exposure(r_argv, home=home, env=client_env, watcher_key=watcher_key)
+        refuse_exposure(p_argv, home=home, env=client_env, watcher_key=watcher_key)
 
-        _must(run, network_create_argv(docker, net), "create the reviewer's network")
+        _must(drun, network_create_argv(docker, net), "create the reviewer's network")
         made.append([docker, "network", "rm", net])
-        _must(run, p_argv, "start the proxy")
+        _must(drun, p_argv, "start the proxy")
         made.append([docker, "rm", "-f", proxy])
-        _must(run, [docker, "network", "connect", "bridge", proxy], "connect the proxy out")
+        _must(drun, [docker, "network", "connect", "bridge", proxy], "connect the proxy out")
         made.append([docker, "rm", "-f", reviewer])
         log(f"outside review {job.item}: reviewer container {reviewer} started; it may reach "
             + ", ".join(allowed))
         try:
-            got = run(r_argv, env=child_env, timeout=job.limit,
-                      stdin=subprocess.DEVNULL)
+            got = drun(r_argv, timeout=job.limit, stdin=subprocess.DEVNULL)
             return int(got.returncode)
         except subprocess.TimeoutExpired:
             log(f"outside review {job.item}: the {job.limit // 60} min time limit passed; "
@@ -431,7 +501,7 @@ def run_outside_review(job: OutsideReview, *,
     finally:
         for argv in reversed(made):
             try:
-                run(argv, capture_output=True, text=True, timeout=60)
+                drun(argv, capture_output=True, text=True, timeout=60)
             except (OSError, subprocess.SubprocessError) as exc:
                 log(f"outside review {job.item}: `{' '.join(argv[1:])}` failed: {exc}")
         try:

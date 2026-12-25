@@ -2215,12 +2215,27 @@ def note_outside_refusal(directory: Path, item: str, why: str,
 OUTSIDE_TOOLS: frozenset[str] = frozenset({"update_item", "retire_wave"})
 
 
+#: Why no outside reviewer starts while this watcher has no way to mint the container's key.
+NO_SEAT_KEY = (
+    "the reviewer's container needs a Graphban key that can do no more than its one "
+    "review-only seat, and this watcher cannot mint one yet (GRPH-3087 adds it); the "
+    "watcher's own key can mint seats and is never handed to the container, so no outside "
+    "reviewer started")
+
+
 def outside_gate(row: dict, *, runtime: Callable[[], str] | None = None,
                  token: Callable[[], object] | None = None,
-                 limit: int | None = None) -> str:
-    """Why no outside reviewer can start on this machine now, or ""."""
+                 limit: int | None = None, has_seat_key: bool = True) -> str:
+    """Why no outside reviewer can start on this machine now, or "".
+
+    Asked BEFORE a seat is minted, so a reason here costs no seat, no network and no proxy:
+    a container that could only exit at `gbfleet up`'s key check is never built, and the
+    cycle after it does not build it again. `has_seat_key` is whether the watcher can mint
+    the key the container reaches Graphban with (`spawn_outside_reviewer`'s `seat_key`)."""
     from . import outside_container as oc
 
+    if not has_seat_key:
+        return NO_SEAT_KEY
     why = (runtime or oc.runtime_problem)()
     if why:
         return why
@@ -2231,40 +2246,105 @@ def outside_gate(row: dict, *, runtime: Callable[[], str] | None = None,
     return oc.token_problem(tok, limit=limit or oc.REVIEW_TIME_LIMIT_SEC)
 
 
+#: Where the pull request's head is held in the watcher's clone between the two fetches. A
+#: private namespace: no branch, no tag, nothing a drain reads; deleted when the checkout is made.
+_OUTSIDE_REF = "refs/gbfleet/outside/pr-{n}"
+OUTSIDE_BRANCH = "outside-review"
+OUTSIDE_BASE_BRANCH = "outside-review-base"
+
+
 def prepare_outside_checkout(repo: Path, dest: Path, pr_number: int,
-                             run: Callable[..., subprocess.CompletedProcess] = subprocess.run
-                             ) -> Path:
-    """A fresh clone of `repo` at the pull request's head, with no remote left in it: the
-    container gets this checkout and nothing that could fetch or push with a host login."""
+                             run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+                             log: Callable[[str], None] = print) -> Path:
+    """A fresh repository at the pull request's head with NO remote in it: the container gets
+    this checkout and nothing that could fetch or push with a host login.
+
+    The head is `refs/pull/<n>/head` on the repository's REAL remote — the watcher clone's own
+    `origin` — fetched on the host with the host's git credentials (`worktree.git_env`) into a
+    private ref of the watcher's clone. A local clone never holds `refs/pull/*`, which is why
+    the first build's `fetch origin pull/<n>/head` inside a clone of the clone always failed.
+    `dest` is then `git init` plus one fetch of that ref from the clone's path, so it holds the
+    pull request's history and no remote, no credential helper and no other branch.
+
+    Where GitHub has a test merge (`refs/pull/<n>/merge`), its first parent — the base the pull
+    request is measured against — is kept as `outside-review-base`, so the reviewer can diff.
+    A pull request with conflicts has no test merge; the checkout is then the head alone.
+    """
     import shutil as _sh
 
     from .outside_container import OutsideRefused
+    from .worktree import git_env, remote_for
+
+    repo = Path(repo).resolve()
+    remote = remote_for(repo)
+    if not remote:
+        raise OutsideRefused(f"could not prepare the checkout: {repo} has no remote to fetch "
+                             f"pull request #{pr_number} from")
+    held = _OUTSIDE_REF.format(n=pr_number)
+    merge = held + "-merge"
+
+    def git(*args: str, cwd: Path, network: bool = False, must: bool = True) -> bool:
+        argv = ["git", "-C", str(cwd), *args]
+        try:
+            got = run(argv, capture_output=True, text=True, timeout=600,
+                      env=git_env(repo) if network else None)
+        except (OSError, subprocess.SubprocessError) as exc:
+            if must:
+                raise OutsideRefused(f"could not prepare the checkout: `git {' '.join(args[:2])}`"
+                                     f" did not run ({type(exc).__name__})") from None
+            return False
+        if got.returncode != 0 and must:
+            raise OutsideRefused(
+                f"could not prepare the checkout: `git {' '.join(args[:2])}` exited "
+                f"{got.returncode}: {(got.stderr or '').strip()[:200]}")
+        return got.returncode == 0
 
     if dest.exists():
         _sh.rmtree(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    steps = [["git", "clone", "--quiet", "--no-local", str(repo), str(dest)],
-             ["git", "-C", str(dest), "fetch", "--quiet", "origin",
-              f"pull/{pr_number}/head:outside-review"],
-             ["git", "-C", str(dest), "checkout", "--quiet", "outside-review"],
-             ["git", "-C", str(dest), "remote", "remove", "origin"]]
-    for argv in steps:
-        got = run(argv, capture_output=True, text=True, timeout=600)
-        if got.returncode != 0:
-            raise OutsideRefused(f"could not prepare the checkout: `{' '.join(argv[3:6])}` "
-                                 f"exited {got.returncode}: {(got.stderr or '').strip()[:200]}")
+    dest.mkdir(parents=True)
+    try:
+        git("fetch", "--quiet", "--no-tags", remote,
+            f"+refs/pull/{pr_number}/head:{held}", cwd=repo, network=True)
+        has_merge = git("fetch", "--quiet", "--no-tags", remote,
+                        f"+refs/pull/{pr_number}/merge:{merge}", cwd=repo, network=True,
+                        must=False)
+        git("init", "--quiet", cwd=dest)
+        git("fetch", "--quiet", "--no-tags", str(repo),
+            f"{held}:refs/heads/{OUTSIDE_BRANCH}", cwd=dest)
+        if has_merge and git("fetch", "--quiet", "--no-tags", str(repo),
+                             f"{merge}:refs/gbfleet/merge", cwd=dest, must=False):
+            if not git("branch", "--quiet", OUTSIDE_BASE_BRANCH, "refs/gbfleet/merge^1",
+                       cwd=dest, must=False):
+                has_merge = False
+            git("update-ref", "-d", "refs/gbfleet/merge", cwd=dest, must=False)
+        if not has_merge:
+            log(f"watcher: pull request #{pr_number} has no test merge on the remote, so the "
+                f"outside checkout holds its head without a `{OUTSIDE_BASE_BRANCH}` branch")
+        git("checkout", "--quiet", OUTSIDE_BRANCH, cwd=dest)
+    finally:
+        for ref in (held, merge):
+            git("update-ref", "-d", ref, cwd=repo, must=False)
     return dest
 
 
 def spawn_outside_reviewer(row: dict, code: str, *, repo: Path, directory: Path, server: str,
                            model: str, revoke: Callable[[], None],
-                           refused: Callable[[str], None], log: Callable[[str], None] = print,
+                           refused: Callable[[str], None],
+                           seat_key: Callable[[dict, str], str] | None = None,
+                           watcher_key: str = "",
+                           log: Callable[[str], None] = print,
                            prepare: Callable[..., Path] = prepare_outside_checkout,
                            runner=None):
     """Start one outside review in a container (`outside_container`); returns a child whose
     `poll()` `watch_reviews` reads. The seat file is 0600 and mounted read-only; the seat is
-    revoked when the review ends, refused or not."""
+    revoked when the review ends, refused or not, and the checkout is deleted.
+
+    `seat_key(row, code)` mints the Graphban key the container holds: one that can do no more
+    than this review-only seat. With none, or one that returns nothing, the review is refused
+    before any container. `watcher_key` is this watcher's own key, named so the container's
+    command is refused if it would ever carry it (`outside_container.refuse_exposure`)."""
     import os
+    import shutil as _sh
 
     from . import outside_container as oc
 
@@ -2278,24 +2358,39 @@ def spawn_outside_reviewer(row: dict, code: str, *, repo: Path, directory: Path,
     pr = row.get("pr") if isinstance(row.get("pr"), dict) else {}
     url = str(pr.get("url") or row.get("github_url") or "")
     m = re.search(r"/pull/(\d+)", url)
+    work = directory / f"outside-{item}"
 
     def job_runner(job, log=log):
+        began = time.monotonic()
         try:
             if not m:
                 raise oc.OutsideRefused(f"{item} names no pull request to check out")
-            prepare(repo, directory / f"outside-{item}" / "work", int(m.group(1)))
-            return (runner or oc.run_outside_review)(job, log=log)
+            job.seat_key = str(seat_key(row, code) or "") if seat_key is not None else ""
+            if not job.seat_key:
+                raise oc.OutsideRefused(NO_SEAT_KEY)
+            prepare(repo, work / "work", int(m.group(1)))
+            exit_code = (runner or oc.run_outside_review)(job, log=log)
+            if exit_code != 0:
+                # The item says why it is still in review: no verdict came from this run.
+                refused("the reviewer's container "
+                        + (f"was stopped at its {job.limit // 60} min time limit"
+                           if exit_code == 124 else f"exited {exit_code}")
+                        + f" after {time.monotonic() - began:.0f}s")
+            return exit_code
         except oc.OutsideRefused:
             job.revoke_seat()  # refused before the container: the seat goes all the same
             raise
         finally:
-            # This process's pid marks the review as running; it ends with the review.
+            # This process's pid marks the review as running; it ends with the review, and
+            # so do the checkout and the seat file: both were for this one container.
             (directory / f"review-{item}.pid").unlink(missing_ok=True)
+            seats.unlink(missing_ok=True)
+            _sh.rmtree(work, ignore_errors=True)
 
     job = oc.OutsideReview(
-        item=item, checkout=directory / f"outside-{item}" / "work", seat_file=seats,
+        item=item, checkout=work / "work", seat_file=seats,
         server=server, package_sites=[str(x) for x in (pr.get("package_sites") or [])],
-        revoke=revoke, model=model)
+        revoke=revoke, model=model, watcher_key=watcher_key)
     return oc.ReviewThread(job, refused=refused, log=log, runner=job_runner)
 
 

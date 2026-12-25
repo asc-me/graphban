@@ -235,7 +235,9 @@ Stage Review, enforced in `outside_review.request_review`; primitive `outside_re
 it reads off, the opposite of the review gates, because what it allows is code nobody here wrote
 run on this deployment's machines. While it is off, `request_review` is refused naming who can
 turn it on — a signed-in owner or admin of the project (or an org admin, for every project); an
-API key or an agent cannot (`rules.person_adopts`). `package_sites` are the package hosts the
+API key or an agent cannot (`rules.person_adopts`). On a box whose pack does not carry the rule,
+the refusal says that instead: the rule is not listed under Settings → Rules until an operator
+installs a pack that carries it. `package_sites` are the package hosts the
 outside reviewer's container may reach besides the model provider and Graphban; the item
 `request_review` files carries them in `pr.package_sites`, and the watcher reads them from there
 (docs/fleet-adapters.md, "Outside review runs in a container"). Risk mark: high.

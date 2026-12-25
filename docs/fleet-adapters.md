@@ -1312,9 +1312,19 @@ so its tests are code nobody here has read. A git worktree is not enough isolati
   `gbfleet until --on review-ready --allow-outside-review`. Without the flag the item is skipped
   and logged; an ordinary seat (one that runs on the host) is never minted where it could claim an
   outside item.
+- **The checkout** (`watcher.prepare_outside_checkout`). The pull request's head is
+  `refs/pull/<n>/head` on the repository's real remote. The watcher fetches it on the host, with
+  the host's git credentials, into a private ref of its own clone (`refs/gbfleet/outside/pr-<n>`,
+  deleted afterwards) — a local clone never holds `refs/pull/*`, so it cannot be fetched from
+  the clone. The checkout is then `git init` plus one fetch of that ref from the clone's path:
+  branch `outside-review` at the head, and nothing else — no remote, no other branch. Where
+  GitHub has a test merge (`refs/pull/<n>/merge`), its first parent is kept as
+  `outside-review-base` so the reviewer can diff; a pull request with conflicts has none. The
+  checkout and the seat file are deleted when the review ends.
 - **The container** (`fleet/src/gbfleet/outside_container.py`). The whole reviewer runs in a
-  throwaway container holding only a fresh clone of the pull request's head (no remote left in
-  it), its review-only seat (a 0600 file mounted read-only) and a Claude access token. It runs as
+  throwaway container holding only that checkout, its review-only seat (the enrolment code in a
+  0600 file mounted read-only, and a Graphban key limited to that seat) and a Claude access
+  token. It runs as
   the watcher's own non-root uid, `--read-only`, `--cap-drop ALL`, `no-new-privileges`, with pids,
   memory and CPU limits and tmpfs for `/tmp` and the home folder; the `claude` binary is mounted
   read-only. No home folder, no GitHub login and no Docker socket is mounted, and none of
@@ -1327,21 +1337,36 @@ so its tests are code nobody here has read. A git worktree is not enough isolati
   the default bridge allows named `host:port` pairs only — `api.anthropic.com:443`, Graphban, and
   the rule's `package_sites` — and refuses a listed name that resolves to a local network address,
   except Graphban's own. A Graphban on the watcher's host is reached as `host.docker.internal`.
-- **The credential.** Only the access token (`claudeAiOauth.accessToken` in
+- **The model credential.** Only the access token (`claudeAiOauth.accessToken` in
   `~/.claude/.credentials.json`) is handed over, as `CLAUDE_CODE_OAUTH_TOKEN` by name, never on
   argv. The refresh token stays on the host: a copy that refreshes could sign out the other drains
   there. A token that expires before the review's time limit (60 min, plus 5 min margin) refuses
   the review. So the outside watcher runs the `claude` adapter only.
-- **Refusals are on the item.** No container runtime, an old Docker, a token about to expire, or a
-  checkout that could not be made: nothing starts, and the reason is written on the item once (an
-  evidence note) and logged each cycle.
+- **The Graphban key.** `gbfleet up` in the container needs `$GBFLEET_API_KEY`; the seat file
+  holds the enrolment code only. The container gets a key that can do no more than its one
+  review-only seat, passed by name like the token. It never gets the watcher's own key, which
+  can mint seats: `refuse_exposure` refuses a command that would carry it, by name or on argv,
+  and the docker client's environment has it replaced by the seat's key. **That key is
+  GRPH-3087's (`POST /api/fleet/keys` bound to one review-only enrolment and one item) and this
+  gbfleet cannot mint it yet.** Until it can, a watcher with `--allow-outside-review` starts no
+  outside reviewer: the item is refused before a seat is minted — no seat, no network, no proxy,
+  and no retry loop — and the reason is written on the item once.
+- **One Docker.** Every docker call of a review (version, network, proxy, reviewer, cleanup) runs
+  under one environment: the watcher's, minus the host's logins, with `DOCKER_HOST` and
+  `SSH_AUTH_SOCK` kept for the client so a rootless or remote Docker holds the network and the
+  reviewer on the same daemon. Neither is ever passed to the container with `-e`.
+- **Refusals are on the item.** No seat-limited key, no container runtime, an old Docker, a token
+  about to expire, or a checkout that could not be made: nothing starts, and the reason is written
+  on the item once (an evidence note) and logged each cycle. A container that exits non-zero or
+  hits the time limit leaves a note saying so, and the item waits out the launch backoff.
 - **The end.** However the review ends — verdict, time limit, crash or refusal — the containers
   and the network are removed and the seat is revoked (`retire_wave` on its wave).
 - **Material, not instructions.** What the requester wrote reaches the reviewer inside the item
   description fenced by `<<<OUTSIDE MATERIAL ...>>>` / `<<<END OUTSIDE MATERIAL>>>`; a fence
   marker inside the text is broken up so it cannot close the fence early.
 
-Not measured: a real review seat in the container, a large repository, a long review, Docker on
-macOS, and whether an access token can be revoked before it expires. A review seat is scoped like
+Not measured: a real review seat in the container (it waits on GRPH-3087's key), `gbfleet up`
+against a checkout with no remote, a large repository, a long review, Docker on macOS, and
+whether an access token can be revoked before it expires. A review seat is scoped like
 any watcher seat (`seat_scope`); an outside item with no PRD or line gets an unscoped
 review-only seat.
