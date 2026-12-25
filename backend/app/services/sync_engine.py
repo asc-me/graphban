@@ -217,6 +217,10 @@ def mirror_issue(
         )
         db.add(mirror)
     else:
+        # Matched by Linear issue id. A row mirrored under an earlier link (a new OAuth, or
+        # the project relinked) is the same issue: it moves to the incoming link and syncs
+        # again in place — never a second row, never a stale marker (GRPH-2884).
+        existing.link_id = link_id
         for k, v in _issue_to_mirror_fields(issue).items():
             setattr(existing, k, v)
         existing.mirrored_at = utcnow()
@@ -286,6 +290,12 @@ def reconcile_issue(
         diff.applied = incoming_fields
         return diff
 
+    # A row mirrored under an earlier link is adopted by this one, matched by issue id
+    # (GRPH-2884). Rebinding is not an edit: it reports no changed field.
+    rebound = mirror.link_id != link.id
+    if rebound:
+        mirror.link_id = link.id
+
     # Compare each tracker-owned field.
     for field_name, incoming_value in incoming_fields.items():
         if field_name not in TRACKER_OWNED_FIELDS:
@@ -324,6 +334,9 @@ def reconcile_issue(
             "sync: applied external edit issue=%s fields=%s",
             incoming.id, diff.changed_fields,
         )
+    elif rebound:
+        db.commit()
+        db.refresh(mirror)
 
     return diff
 
