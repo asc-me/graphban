@@ -318,6 +318,103 @@ def test_a_delta_that_moved_and_shows_nothing_is_not_applied_and_snapshots(db, c
     assert _ids(view) == ["ins_a", "ins_b"] and view["catalog"]["revision"] == 2
 
 
+# ---- the grill's pull answers, end to end (GRPH-2853) -----------------------------------------
+
+def _fail_the_second_get(console, failure) -> None:
+    """The first GET is answered as the console would; the snapshot asked right after it is
+    lost in transit."""
+    real, seen = console.handle, []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            seen.append(request)
+            if len(seen) == 2:
+                console.requests.append({"method": "GET", "path": request.url.path,
+                                         "params": dict(request.url.params), "headers": {},
+                                         "body": None})
+                raise failure
+        return real(request)
+
+    console.handle = handle
+
+
+def test_an_unknown_revision_whose_snapshot_is_lost_keeps_the_cache_and_snapshots_next(
+        db, console, linked):
+    """`unknown_revision` discards `since`, but a snapshot that never arrives is a failed
+    pull, not an empty catalog: the shelf keeps what it had and says `unknown`."""
+    console.put("ins_a")
+    _pull(db, console)
+    console.put("ins_b")
+    console.delete("ins_a")
+    console.forgotten_before = 3
+    _fail_the_second_get(console, httpx.ReadTimeout("slow"))
+
+    view = _pull(db, console)
+
+    assert [g["params"] for g in console.gets()[-2:]] == [{"since": "1"}, {}]
+    assert view["catalog"]["state"] == "unknown"
+    assert view["catalog"]["revision"] is None
+    assert _ids(view) == ["ins_a"]  # the last cache, not an empty shelf
+
+    console.handle = Console.handle.__get__(console)
+    view = _pull(db, console)
+
+    # The next pull sends no `since`: the snapshot is the current catalog, nothing is replayed.
+    assert console.gets()[-1]["params"] == {}
+    assert view["catalog"]["state"] == "known" and view["catalog"]["revision"] == 3
+    assert _ids(view) == ["ins_b"]
+
+
+def test_an_unknown_revision_whose_snapshot_is_empty_is_an_empty_shelf(db, console, linked):
+    console.put("ins_a")
+    _pull(db, console)
+    console.delete("ins_a")
+    console.forgotten_before = 2
+
+    view = _pull(db, console)
+
+    assert [g["params"] for g in console.gets()[-2:]] == [{"since": "1"}, {}]
+    assert view["catalog"]["state"] == "known" and view["catalog"]["revision"] == 2
+    assert view["shelves"]["forge"] == []
+    assert db.query(Installation).count() == 0
+
+
+def test_a_moved_empty_delta_whose_snapshot_fails_applies_nothing_and_snapshots_next(
+        db, console, linked):
+    """A `since` older than the revision with both lists empty is not applied. If the
+    snapshot it asks for then fails, nothing at all is applied and the next pull snapshots."""
+    console.put("ins_a")
+    _pull(db, console)
+    console.put("ins_b")
+    real = console.handle
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and "since" in request.url.params:
+            console.requests.append({"method": "GET", "path": request.url.path,
+                                     "params": dict(request.url.params), "headers": {},
+                                     "body": None})
+            return httpx.Response(200, json={"revision": 2, "mode": "delta",
+                                             "installations": [], "removed": []})
+        return real(request)
+
+    console.handle = handle
+    console.answer = None
+    _fail_the_second_get(console, httpx.ConnectError("down"))
+
+    view = _pull(db, console)
+
+    assert [g["params"] for g in console.gets()[-2:]] == [{"since": "1"}, {}]
+    assert view["catalog"]["state"] == "unknown"
+    assert view["catalog"]["revision"] is None
+    assert _ids(view) == ["ins_a"]
+
+    console.handle = real
+    view = _pull(db, console)
+
+    assert console.gets()[-1]["params"] == {}
+    assert view["catalog"]["state"] == "known" and _ids(view) == ["ins_a", "ins_b"]
+
+
 @pytest.mark.parametrize("removed", [
     pytest.param(..., id="absent"),
     pytest.param(None, id="null"),
