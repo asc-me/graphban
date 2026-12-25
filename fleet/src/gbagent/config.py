@@ -131,6 +131,22 @@ def _executable(argv0: str, cwd: Path) -> None:
         )
 
 
+def _setup_dir(base: Path, entry: dict) -> Path:
+    """The working directory a `[setup]` entry names; refuses one outside the worktree."""
+    name = entry.get("cwd", "")
+    cmd = entry["run"]
+    if not isinstance(name, str) or not name:
+        raise SetupFailed(f"{CONFIG_NAME}: [setup] entry {cmd!r}: cwd must be a non-empty string")
+    if Path(name).is_absolute():
+        raise SetupFailed(f"{CONFIG_NAME}: [setup] entry {cmd!r}: cwd {name!r} is absolute")
+    target = (base / name).resolve()
+    if not target.is_relative_to(base.resolve()):
+        raise SetupFailed(f"{CONFIG_NAME}: [setup] entry {cmd!r}: cwd {name!r} leaves the worktree")
+    if not target.is_dir():
+        raise SetupFailed(f"{CONFIG_NAME}: [setup] entry {cmd!r}: cwd {name!r} does not exist")
+    return target
+
+
 def prepare(root: Path | str) -> list[str]:
     """Run `[setup].commands` in a fresh worktree. Returns what it ran; [] when nothing is
     declared.
@@ -164,10 +180,18 @@ def prepare(root: Path | str) -> list[str]:
 
     ran: list[str] = []
     for entry in raw:
+        run_dir = base
+        if isinstance(entry, dict):
+            # `{run = "...", cwd = "web"}`: a directory relative to the worktree (GRPH-2974).
+            # Corepack picks the package manager version from the directory it starts in.
+            if "run" not in entry:
+                raise SetupFailed(f"{CONFIG_NAME}: [setup] entry {entry!r} has no `run`")
+            run_dir = _setup_dir(base, entry)
+            entry = entry["run"]
         argv = _argv_of(entry)
         try:
             proc = subprocess.run(
-                argv, cwd=str(base), capture_output=True, text=True, timeout=SETUP_TIMEOUT,
+                argv, cwd=str(run_dir), capture_output=True, text=True, timeout=SETUP_TIMEOUT,
             )
         except FileNotFoundError:
             raise SetupFailed(
@@ -182,7 +206,8 @@ def prepare(root: Path | str) -> list[str]:
         if proc.returncode != 0:
             tail = ((proc.stderr or proc.stdout or "").strip().splitlines() or [""])[-5:]
             raise SetupFailed(
-                f"{CONFIG_NAME}: [setup] command {' '.join(argv)!r} exited {proc.returncode}. "
+                f"{CONFIG_NAME}: [setup] command {' '.join(argv)!r} exited {proc.returncode} "
+                f"in {run_dir}. "
                 "Refusing to spawn an agent into a tree that did not build.\n"
                 + "\n".join(tail)
             )
