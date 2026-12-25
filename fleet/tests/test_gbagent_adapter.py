@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from importlib.metadata import entry_points
 from pathlib import Path
 
 import pytest
@@ -29,7 +30,7 @@ from gbfleet.adapters import (
 )
 from gbfleet.seat import Seat
 from gbfleet.worktree import SEAT_FILES, create
-from conftest import telemetry_ack, console_script, make_stub_binary  # noqa: E402
+from conftest import telemetry_ack, console_script, make_stub_binary, run_to_exit  # noqa: E402
 
 GBAGENT = ADAPTERS["gbagent"]
 BINARY = console_script("gbagent")
@@ -206,11 +207,10 @@ def test_gbagent_does_not_call_an_os_imposed_stop_a_crash():
 # ---- the binary the adapter resolves ------------------------------------------------------
 
 
-def test_the_console_script_reports_the_version_the_pin_expects():
-    result = subprocess.run([str(BINARY), "--version"], capture_output=True, text=True,
-                            timeout=30)
+def test_the_console_script_reports_the_version_the_pin_expects(tmp_path):
+    result = run_to_exit([str(BINARY), "--version"], tmp_path)
 
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 0, result.stderr[-2000:]
     assert result.stdout.strip() == f"gbagent {gbfleet.__version__}"
 
 
@@ -222,11 +222,16 @@ def test_models_cannot_be_asked_when_no_endpoint_is_configured(monkeypatch):
     assert GBAGENT.known_models(BINARY) is None
 
 
-def test_a_bare_invocation_says_what_is_wrong(tmp_path):
-    result = subprocess.run([str(BINARY)], capture_output=True, text=True, timeout=30)
+def test_a_bare_invocation_says_what_is_wrong(monkeypatch, capsys):
+    """In process, through the installed entry point: what it says does not depend on how
+    fast a process starts (GRPH-3066). `--version` above runs the real script."""
+    (entry,) = entry_points(group="console_scripts", name="gbagent")
+    monkeypatch.setattr(sys, "argv", ["gbagent"])
+    with pytest.raises(SystemExit) as stopped:
+        entry.load()()
 
-    assert result.returncode != 0
-    assert "no command given" in result.stderr
+    assert stopped.value.code == 2
+    assert "no command given" in capsys.readouterr().err
 
 
 def test_with_no_item_the_model_is_told_to_claim_one(tmp_path):
