@@ -459,6 +459,18 @@ def _question_sweep_pass() -> None:
         logger.warning("prd link stale sweep failed", exc_info=True)
     finally:
         db.close()
+    # GRPH-2859: a GitLab project token this box handed out is revoked at GitLab when its
+    # window ends — GitLab's own expiry is a date, so nothing else ends it inside the hour.
+    # Same leader-only timer, own session; a failure is logged and the next pass tries again.
+    from app.services import gitlab as gitlab_svc
+
+    db = _loop_session("gitlab_token_revoke")
+    try:
+        gitlab_svc.revoke_due(db)
+    except Exception:  # noqa: BLE001
+        logger.warning("gitlab minted-token revoke sweep failed", exc_info=True)
+    finally:
+        db.close()
 
 
 async def _question_sweep_loop() -> None:

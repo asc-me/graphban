@@ -14,8 +14,8 @@ save or rebuild checks them. A failed backfill leaves the table empty and the st
 
 Idempotent: `backfill` replaces each source's rows.
 
-Revision ID: 0317
-Revises: 0316
+Revision ID: 0318
+Revises: 0317
 """
 import logging
 from datetime import datetime, timezone
@@ -24,8 +24,8 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0317"
-down_revision: Union[str, None] = "0316"
+revision: str = "0318"
+down_revision: Union[str, None] = "0317"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
@@ -124,14 +124,14 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
     )
     bind = op.get_bind()
-    set_state(bind, "not_built", "migration 0317 backfill")
+    set_state(bind, "not_built", "migration 0318 backfill")
     try:
         with bind.begin_nested():
             written = backfill(bind)
             set_state(bind, "built")
-        log.info("0317: %d citation row(s) written from stored bodies", written)
+        log.info("0318: %d citation row(s) written from stored bodies", written)
     except Exception:  # noqa: BLE001 — a derived table never stops the box starting
-        log.exception("0317: citation backfill failed; the table is not built")
+        log.exception("0318: citation backfill failed; the table is not built")
 
 
 def downgrade() -> None:

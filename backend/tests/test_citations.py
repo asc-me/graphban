@@ -227,8 +227,8 @@ def test_no_state_row_reads_not_built_and_a_rebuild_reads_built(db):
 
 
 def _migration():
-    path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0317_citations.py"
-    spec = importlib.util.spec_from_file_location("migration_0317", path)
+    path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0318_citations.py"
+    spec = importlib.util.spec_from_file_location("migration_0318", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

@@ -49,7 +49,7 @@ from app.models import (
     utcnow,
 )
 from app.security import secrets as secret_store
-from app.services import origin_app, projects
+from app.services import gitlab, origin_app, projects
 from app.services.code_sync import NotLinked, _console_auth
 from app.services.project_sync_client import CONTRACT, RELEASE_BEFORE_REQUEST, TIMEOUT
 
@@ -289,6 +289,10 @@ def catalog_view(db: Session) -> dict:
     for inst in projects.list_installations(db):
         # A `linear` row whose token another deployment holds is read-only here (GRPH-2882).
         view = linear.read_only_view(db, inst, projects.installation_view(inst))
+        if inst.connector == "gitlab":
+            # The service account's token as the page shows it: expiry and fingerprint, never
+            # the token (GRPH-2859). None when this box holds no token for the row.
+            view["gitlab"] = gitlab.account_view(db, inst.id)
         shelves.get(view["shelf"], other).append(view)
     # The existing Linear OAuth link is the tracker shelf's `linear` row (GRPH-2879), unless a
     # stored `linear` row this box holds already stands there. Derived on read; nothing calls
@@ -359,6 +363,29 @@ def _mint_origin_here(db: Session, inst: Installation, repo_name: str,
                        forge="origin", holder="box")
 
 
+def _mint_gitlab_here(db: Session, inst: Installation, repo_name: str,
+                      transport: httpx.BaseTransport | None) -> TokenResult:
+    """This box holds the GitLab service account's token: it mints a project access token
+    with it, and the console is not asked (GRPH-2859). The token is handed out for 55 minutes
+    and `gitlab.mint` records it so it is revoked at GitLab inside the hour."""
+    if repo_name not in {g.repo_url for g in inst.grants}:
+        return TokenResult(status="refused", reason="repo_not_granted",
+                           detail=f"{repo_name} is not granted to installation {inst.id!r}")
+    try:
+        minted = gitlab.mint(db, installation_id=inst.id, repo_url=repo_name,
+                             transport=transport)
+    except gitlab.GitLabError as e:
+        if e.code == gitlab.RATE_LIMITED:
+            return TokenResult(status="refused", reason="rate_limited", detail=e.detail,
+                               forge="gitlab", holder="box")
+        unknown = e.code in (gitlab.UNREACHABLE, "gitlab_error")
+        return TokenResult(status="unknown" if unknown else "refused",
+                           reason=e.code, detail=e.detail, forge="gitlab", holder="box")
+    return TokenResult(status="ok", token=minted.token,
+                       expires_at=minted.expires_at.isoformat().replace("+00:00", "Z"),
+                       forge="gitlab", holder="box")
+
+
 def installation_token(db: Session, *, installation_id: str, repo: str,
                        transport: httpx.BaseTransport | None = None) -> TokenResult:
     """Ask the org to mint a short-lived token for `repo` (`host/owner/name`).
@@ -369,7 +396,9 @@ def installation_token(db: Session, *, installation_id: str, repo: str,
     here; every other refusal is returned as the console named it and changes nothing.
 
     An Origin installation whose App key this box holds is minted here (`origin_app.mint`):
-    an `oit_` token, never the key, and no console call (GRPH-2864).
+    an `oit_` token, never the key, and no console call (GRPH-2864). A GitLab installation
+    whose service-account token this box holds is minted here too (`gitlab.mint`): a project
+    access token handed out for 55 minutes and revoked at GitLab inside the hour (GRPH-2859).
     """
     inst = db.get(Installation, installation_id)
     if inst is None:
@@ -394,6 +423,8 @@ def installation_token(db: Session, *, installation_id: str, repo: str,
                            detail="a token is for one repository, host/owner/name")
     if inst.connector == "origin" and origin_app.holds_key(db, inst.id):
         return _mint_origin_here(db, inst, repo_name, transport)
+    if inst.connector == "gitlab" and gitlab.holds_token(db, inst.id):
+        return _mint_gitlab_here(db, inst, repo_name, transport)
     resp, why = _send(db, "POST", f"{PATH}/{quote(inst.id, safe='')}/token",
                       json_body={"repo": repo_name}, transport=transport)
     if resp is None:
@@ -831,7 +862,9 @@ def forge_token(db: Session, *, installation_id: str, repo: str, now: datetime |
     refused_first = (inst is None or inst.connector not in projects.KNOWN_CONNECTORS
                      or inst.token_stop or not repo_name
                      or _linear_held_elsewhere(db, inst) is not None)
-    if not refused_first and inst.connector == "origin" and origin_app.holds_key(db, inst.id):
+    if not refused_first and ((inst.connector == "origin" and origin_app.holds_key(db, inst.id))
+                              or (inst.connector == "gitlab"
+                                  and gitlab.holds_token(db, inst.id))):
         # The box is the holder: its own grant rule is a refusal before any request too.
         refused_first = repo_name not in {g.repo_url for g in inst.grants}
     if refused_first:

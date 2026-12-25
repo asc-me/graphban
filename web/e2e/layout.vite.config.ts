@@ -12,6 +12,10 @@ import { defineConfig } from "vite";
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   root: fileURLToPath(new URL("..", import.meta.url)),
+  // Its own dependency cache (GRPH-3033). The default is the `node_modules/.vite` beside
+  // package.json, which `pnpm dev` and both e2e servers would share: each start deletes the
+  // other's `deps`, and a server whose `deps` is gone answers 504 until it restarts.
+  cacheDir: fileURLToPath(new URL("../node_modules/.vite-e2e/layout", import.meta.url)),
   resolve: {
     alias: { "@": fileURLToPath(new URL("../src", import.meta.url)) },
   },
