@@ -390,6 +390,12 @@ class Child:
     #: Items this child has CLAIMED FOR REVIEW, as the roster last read them (GRPH-1413).
     #: Not in `held_items`: a reviewer's claim is not a lease to salvage or release.
     review_items: list = field(default_factory=list)
+    #: The roster has read this child holding a build or a review claim at least once
+    #: (GRPH-2993). `review_items` is the current reading and is empty again after a
+    #: sign-off, so it cannot say that a finished reviewer did claim.
+    ever_claimed: bool = False
+    #: Items this child still held when it was reaped, released for somebody else to build.
+    gave_back: list = field(default_factory=list)
     #: Every item the roster has EVER read this child holding, in first-seen order (GRPH-1079).
     #: `held_items` is only the latest reading, so a bound child that hands its item to
     #: review and claims another has dropped the first one from it — and the first one is
@@ -858,6 +864,8 @@ def await_registration(
             child.held_items = held
             child.ever_held += [i for i in held if i not in child.ever_held]
         child.review_items = [h.get("id") for h in review_holdings(agent) if h.get("id")]
+        if held or child.review_items:
+            child.ever_claimed = True
         return agent
 
     while True:
