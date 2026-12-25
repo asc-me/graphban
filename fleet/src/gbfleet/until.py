@@ -46,7 +46,7 @@ from . import waits as wait_mod
 from . import watchdog as watchdog_mod
 from .client import (
     ALLOWED_TOOLS, Graphban, KeyDead, NotPermitted, OBSERVATION_PROBE, ObservationRefused,
-    ServerUnreachable, ToolFailed, current_key, share_reads,
+    ServerUnreachable, ToolFailed, current_key, is_restarting, share_reads,
 )
 
 if TYPE_CHECKING:
@@ -68,6 +68,7 @@ from .headroom import Headroom
 from . import headroom as headroom_mod
 from . import scheduler as sched
 from . import source_commit
+from .outage import RestartWait
 from . import server_compat
 from . import watcher as watcher_mod
 from .supervisor import (
@@ -575,6 +576,10 @@ def run(
     # still fires when a child is live. `poll` is the interval the loop actually sleeps.
     silence = watchdog_mod.SilenceWatch(poll=poll)
     silence.start()
+    # GRPH-3024. A server that is restarting is waited for, not exited on.
+    outage = RestartWait(
+        lambda: planner.server_info(), lambda event, detail: observe.emit(event, detail=detail),
+        clock=clock, sleep=sleep, alive=observe.touch_loop)
 
     try:
         if budget:
@@ -622,6 +627,10 @@ def run(
         # one, never an older box. Inside the try, so the refusal is the same
         # `{"ok": false, "reason": "config"}` (exit 2) every other startup refusal is, and it
         # names both versions. A box whose version cannot be read is said as that and run.
+        if cycle_wait is not None or service_drain() is not None:
+            # An installed service only. A person's one-off `until` against a wrong --server
+            # still fails at once rather than waiting ten minutes on a name that is a typo.
+            outage.wait_at_start()
         box = server_compat.check(planner)
         if box.refused:
             raise ConfigError(box.detail)
@@ -659,6 +668,11 @@ def run(
             # `--drain` stays `server_error`; a join exits `server_unreachable` (or
             # `config` when the record is gone, which `refresh` raises).
             view.refresh(planner)
+            while view.error and view.restarting and outage.wait(
+                    ServerUnreachable(view.error, restarting=True)):
+                view.refresh(planner)
+            if not view.error:
+                outage.recovered()
             if view.error:
                 reason = "server_unreachable" if view.joined else "server_error"
                 raise CapError(reason,
@@ -883,6 +897,32 @@ def run(
                 ledger.report_left()
 
             def _looped() -> Report:
+              # GRPH-3024. The loop raises on a server it cannot read only when no child is
+              # live, so there is nothing here to reap while this waits. Entering it again
+              # is what `hold_cycles` does between cycles: every fact is read afresh.
+              nonlocal loop_minted
+              while True:
+                try:
+                  got = _pass()
+                except (ServerUnreachable, CapError) as exc:
+                  loop_minted = progress.get("minted", loop_minted)
+                  cause = exc if isinstance(exc, ServerUnreachable) else exc.__cause__
+                  if not is_restarting(cause):
+                    raise
+                  if any(c.running for c in children):
+                    # A call nothing in the loop guards, or a mint. The live child is the
+                    # loop's to watch, so it goes straight back rather than waiting here.
+                    sleep(poll)
+                    continue
+                  if outage.wait(cause):
+                    # The wait is not the loop stalling.
+                    watchdog_mod.current.progress("server back")
+                    continue
+                  raise CapError("server_unreachable", str(exc)) from exc
+                outage.recovered()
+                return got
+
+            def _pass() -> Report:
               nonlocal loop_minted
               got = _loop(
                 wave, children, occupied, persist,
@@ -916,6 +956,7 @@ def run(
                 rebase_log=merge_rebases_path(repo, state,
                                               scope=drain or line or prd or ""),
                 trunk_watch=trunk_watch,
+                outage=outage,
               )
               loop_minted = got.minted
               return got
@@ -1513,6 +1554,7 @@ def _loop(
     state: Path | None = None,
     rebase_log: Path | None = None,
     trunk_watch: "source_commit.TrunkWatch | None" = None,
+    outage: RestartWait | None = None,
 ) -> Report:
     from .mcp import _runner_up, read_preferences
     profile, policy, pref_note, measured, cap_measured, tier_map = read_preferences(supervisor)
@@ -2215,8 +2257,14 @@ def _loop(
         sentence = outcome_mod.hold_sentence(hold)
         wave.model_holds[_candidate] = sentence
         return sentence
+    #: GRPH-3024: the last pass read the server all the way to its worker count.
+    answered = False
     prune_state: dict = {}
     while True:
+        if answered and outage is not None:
+            outage.recovered()
+        answered = False
+        progress["minted"] = minted
         # GRPH-2791. One tick reads the roster once and each item once, whoever asks; what
         # the last tick read is forgotten here.
         reads.begin()
@@ -2368,7 +2416,8 @@ def _loop(
                 continue
             raise CapError(
                 "server_unreachable",
-                f"the drain record {drain.ref!r} could not be read: {drain.error}")
+                f"the drain record {drain.ref!r} could not be read: {drain.error}",
+            ) from ServerUnreachable(drain.error, restarting=drain.restarting)
         if drain is not None:
             # GRPH-2399. A finished scope leaves while the run goes on for the others.
             _scope_pass()
@@ -2619,7 +2668,7 @@ def _loop(
                 raise CapError(
                     "roster_unreadable",
                     f"fleet_status unreadable in wanted_workers: {exc}",
-                )
+                ) from exc
             if not live and isinstance(exc, ServerUnreachable):
                 # collision_clusters runs before fleet_status. Its timeout is the
                 # same lie as the roster one: spawned is still 0, so this is not
@@ -2629,11 +2678,12 @@ def _loop(
                 raise CapError(
                     "server_unreachable",
                     f"{tool} unreachable in wanted_workers: {exc}",
-                )
+                ) from exc
             if isinstance(exc, ToolFailed):
                 raise
             sleep(poll)
             continue
+        answered = True
 
         if need <= 0:
             # Nothing to delegate, on a divvy that answered: what the last delegation pass
