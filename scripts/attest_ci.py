@@ -520,6 +520,10 @@ def receipt(*, commit: str, branch: str, run_url: str = "", matched: str = "",
     pass too — every feature PR with a findings-bearing dependency would lose `suite_green`.
     Separate receipts keep each predicate answering only for what its own run checked.
     """
+    # An exported Actions URL may already identify an attempt. Keep one canonical
+    # join key for the drain's cost replay, including when the job is re-run.
+    if run_attempt:
+        run_url = re.sub(r"(/actions/runs/\d+)/attempts/\d+/?$", r"\1", run_url)
     return {
         "kind": "attestation",
         "adapter": "github-actions",
