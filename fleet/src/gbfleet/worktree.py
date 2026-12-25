@@ -3878,6 +3878,10 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     # is not "not logged in": the credential is fine; the allowance is what waits.
     if github_rate.gate(repo) is not None:
         return None
+    if github_token.gh_refusal():
+        # GRPH-2874. The holder gave no token and the person's login is not its stand-in:
+        # unread, not "not logged in" — `gh auth login` is not the remedy.
+        return None
     host = github_budget.host_of(repo)
     if github_budget.cached_auth(host) is True:
         return True
@@ -3946,6 +3950,10 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
             return False
     except (OSError, subprocess.SubprocessError):
         return None
+    if github_token.gh_refusal():
+        # GRPH-2874. No token from the holder: this host cannot read PRs as it, and does
+        # not read them as the person.
+        return False
     try:
         done = subprocess.run(
             ["gh", "api", "repos/{owner}/{repo}/pulls?per_page=1"],
