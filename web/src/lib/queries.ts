@@ -935,7 +935,7 @@ export function useSetPublishing() {
 export function useRunSyncStorage(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => api.runSyncStorage(projectId),
+    mutationFn: (exportPaths?: string[]) => api.runSyncStorage(projectId, exportPaths),
     onSuccess: (data) => {
       qc.setQueryData(["sync-storage", projectId], data);
       // A run can import a draft or pull a file edit into a draft body, and it moves sync state.

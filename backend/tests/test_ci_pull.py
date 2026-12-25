@@ -550,9 +550,11 @@ def test_a_truncated_list_is_not_a_green_suite(db, monkeypatch):
 # ---- who gets polled -----------------------------------------------------------------
 
 def test_backlog_already_answered_and_gitlab_are_not_fetched(db, monkeypatch):
+    """An answered head is not read for a verdict. Since GRPH-3036 it gets one timing-only
+    read (after the verdict reads), which writes nothing on the item."""
     _item(db, status="backlog", head=_sha("backlog"))
     answered = _sha("answered")
-    _item(db, head=answered, evidence=[{
+    answered_item = _item(db, head=answered, evidence=[{
         "kind": "attestation", "adapter": "github-actions", "commit": answered,
         "predicates": [{"name": "suite_green", "passed": True, "detail": "ok"}],
     }])
@@ -560,9 +562,13 @@ def test_backlog_already_answered_and_gitlab_are_not_fetched(db, monkeypatch):
           github_url="https://gitlab.com/acme/widget/-/merge_requests/4")
     wanted = _item(db, head=_sha("wanted"))
     calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
+    before = list(answered_item.evidence)
     ci_pull.run_once(db, now=0)
-    assert len(calls) == 1
+    assert len(calls) == 2
     assert wanted.head_commit in calls[0]["url"]
+    assert answered in calls[1]["url"]
+    db.refresh(answered_item)
+    assert answered_item.evidence == before
 
 
 def test_a_pull_request_url_in_evidence_is_enough(db, monkeypatch):
@@ -2162,3 +2168,30 @@ def test_a_drain_merge_is_recorded_as_today_with_no_second_row(db, monkeypatch):
     rows = fs.rows_for(db, item.id)
     assert len(rows) == 1 and rows[0].ended_at is not None
     assert fs.forge_outcome(db.get(type(item), item.id).evidence) is None
+
+
+def test_one_pass_stores_the_timings_and_closes_the_merge_wait_of_one_item(db, monkeypatch):
+    """A done item can be owed both reads: its CI timings (GRPH-3036) and its PR's merge."""
+    from app.services import flow_ci
+    from app.services import flow_stages as fs
+
+    head = _sha("both-reads")
+    item = _waiting(db, evidence=[{
+        "kind": "attestation", "adapter": "github-actions", "commit": head,
+        "predicates": [{"name": "suite_green", "passed": True, "detail": "ok"}]}])
+    item.head_commit = head
+    item.done_at = utcnow()
+    db.commit()
+    merged_at = (utcnow() - timedelta(days=1)).replace(microsecond=0)
+    check = dict(_check("test"), id=1, started_at="2026-12-24T10:00:00Z",
+                 completed_at="2026-12-24T10:04:00Z")
+    pulls = _pulls({"3035": _Resp(200, _merged_body(merged_at))})
+    _github(monkeypatch, lambda url, headers: (
+        pulls(url, headers) if "/pulls/" in url else _ok(url, headers, [check])))
+    ci_pull.run_once(db, now=1000.0)
+
+    db.expire_all()
+    [run] = flow_ci.item_runs(db, item.id)
+    assert run["elapsed_seconds"] == 240
+    [row] = fs.rows_for(db, item.id)
+    assert fs._aware(row.ended_at) == merged_at

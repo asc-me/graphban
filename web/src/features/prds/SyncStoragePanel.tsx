@@ -50,8 +50,8 @@ export function SyncStoragePanel({ projectId, data, isLoading, isError, onRetry 
     navigate(`/prds/conflict/${prdId}`, { state });
   }
 
-  async function runSync() {
-    const out = await run.mutateAsync();
+  async function runSync(exportPaths?: string[]) {
+    const out = await run.mutateAsync(exportPaths);
     setRanReport(out.run ?? null);
   }
 
@@ -70,7 +70,7 @@ export function SyncStoragePanel({ projectId, data, isLoading, isError, onRetry 
           >
             Open sync report
           </Button>
-          <Button size="sm" onClick={runSync} disabled={run.isPending || !data}>
+          <Button size="sm" onClick={() => runSync()} disabled={run.isPending || !data}>
             {run.isPending ? "Syncing…" : "Run sync"}
           </Button>
         </div>
@@ -149,6 +149,36 @@ export function SyncStoragePanel({ projectId, data, isLoading, isError, onRetry 
                     <span className="font-mono text-meta">{f.path}</span>
                     {f.prd_id && <span className="text-faint"> · {f.prd_id}</span>}
                     <span className="text-danger"> · {f.error}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {report && report.store_changed && report.store_changed.length > 0 && (
+            <div className="mt-3" data-testid="store-changed">
+              <p className="text-small font-medium text-fg-2">Changed in the store, not imported</p>
+              <p className="text-meta text-faint">
+                Only PRDs/ is read back. These files no longer match the ledger, so sync leaves them as they are
+                until you export them again, which writes the ledger&apos;s copy over the store&apos;s.
+              </p>
+              <ul className="mt-1 space-y-0.5 text-small">
+                {report.store_changed.map((c) => (
+                  <li key={c.path}>
+                    <span className="font-mono text-meta">{c.path}</span>
+                    <span className="text-faint">
+                      {" "}
+                      · {c.kind} · {c.state}
+                    </span>
+                    {c.error && <span className="text-danger"> · {c.error}</span>}{" "}
+                    <button
+                      type="button"
+                      className="underline"
+                      disabled={run.isPending}
+                      onClick={() => runSync([c.path])}
+                    >
+                      Export again
+                    </button>
                   </li>
                 ))}
               </ul>

@@ -60,17 +60,16 @@ import logging
 import re
 import threading
 import time
+from datetime import datetime, timedelta
 from urllib.parse import quote
 
 import httpx
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from datetime import datetime
-
-from app.models import (CiPullNote, FlowStage, Installation, InstallationGrant, Item, Project,
-                        utcnow)
+from app.models import (CiPullNote, FlowCiJob, FlowStage, Installation, InstallationGrant, Item,
+                        Project, utcnow)
 from app.services import flow_ci
 from app.services import flow_stages as fs
 from app.services import items as items_svc
@@ -120,6 +119,18 @@ _UNREADABLE = "the box could not read the stored CI pull observation"
 #: `refusal_clause` reads them for an item that has no head of its own to match.
 PULL_KEY_PREFIX = "pull/"
 HEAD_NOT_FOUND = "the box could not find the pull request's head commit"
+#: GRPH-3036. A head whose `suite_green` the project's own workflow posted through the CI gate
+#: is answered before this loop looks, so the verdict read never happens and neither does the
+#: timing store riding on it. Such heads get a timing-only read: at most this many per pass,
+#: once per head, never writing an attestation.
+TIMING_PER_PASS = 10
+#: How long after `done` an answered head is still owed its timing read.
+TIMING_DONE_WINDOW = timedelta(days=2)
+#: Poll keys of the timing read, apart from the verdict read's `owner/repo@sha`.
+TIMING_KEY_PREFIX = "timing:"
+#: Timing keys read to a finished run that left nothing to store (no jobs at all). This
+#: process only: they are not asked again until a restart.
+_timing_settled: set[str] = set()
 
 
 def last_error() -> str | None:
@@ -185,6 +196,8 @@ def refusal_clause(commits: list[str], db: Session | None = None, *,
         return "; ".join(dict.fromkeys(
             row.body for row in rows if row.key in pulls and row.body))
     for row in rows:
+        if row.key.startswith(flow_ci.READ_ERROR_PREFIX):
+            continue  # a project's timing-read sentence, never a head's (GRPH-3036)
         sha = row.key.rsplit("@", 1)[-1]
         if any(items_svc.same_commit(sha, c) for c in wanted):
             return row.body
@@ -220,6 +233,7 @@ def reset_state() -> None:
         _origin_backoff.clear()
         _app_tokens.clear()
         _rate_recorded.clear()
+        _timing_settled.clear()
     from app.db import SessionLocal
 
     db = SessionLocal()
@@ -280,9 +294,6 @@ def _poll(db: Session, clock: float) -> None:
     if clock < _read_backoff():
         return
     candidates, headless = _candidates(db)
-    if not candidates and not headless:
-        _set_last_error(db, "")
-        return
     # GRPH-2857. One token per repository, from whoever holds the GitHub key: this box's App
     # mints, an org-held installation is pulled. Resolved at most once per pass per repository.
     holders: dict[tuple[str, str, str], _Holder] = {}
@@ -296,6 +307,11 @@ def _poll(db: Session, clock: float) -> None:
                 _record_rate_limit(db, f"app:{k[1]}/{k[2]}", holders[k].rate,
                                    holders[k].backoff)
         return holders[k]
+
+    if not candidates and not headless:
+        _set_last_error(db, "")
+        _poll_timings(db, clock, holder_for, set())
+        return
 
     problems: list[str] = []
     looked = False
@@ -383,6 +399,7 @@ def _poll(db: Session, clock: float) -> None:
         if holder.problem:
             _mark_polled(key, clock)
             _blame_groups(db, {key: groups[key]}, holder.problem)
+            _note_read(db, [item for item, _ in groups[key]], holder.problem)
             problems.append(holder.problem)
             if holder.backoff:
                 break
@@ -421,10 +438,13 @@ def _poll(db: Session, clock: float) -> None:
             else:
                 targets = {key: groups[key]}
             _blame_groups(db, targets, fetched.problem)
+            _note_read(db, [item for later in targets.values() for item, _ in later],
+                       fetched.problem)
             problems.append(fetched.problem)
             if fetched.backoff:
                 break
             continue
+        _note_read(db, [item for item, _ in groups[key]], "")
         if verdict.kind in ("pass", "fail"):
             for item, exact in groups[key]:
                 _store_timings(db, item, exact, fetched.runs)
@@ -434,6 +454,122 @@ def _poll(db: Session, clock: float) -> None:
             _blame_groups(db, {key: groups[key]}, verdict.sentence)
     if looked:
         _set_last_error(db, problems[0] if problems else "")
+    _poll_timings(db, clock, holder_for, stopped)
+
+
+def _note_read(db: Session, items, text: str) -> None:
+    """What the Flow page says about each project's CI read (GRPH-3036): the sentence, or ""
+    once a read succeeded. Never in the way of the gate."""
+    try:
+        for project_id in dict.fromkeys(str(i.project_id or "") for i in items):
+            flow_ci.note_read_error(db, project_id, text)
+    except Exception:  # noqa: BLE001 - a Flow sentence must never cost a verdict
+        db.rollback()
+        logger.warning("ci_pull: could not note the CI read outcome", exc_info=True)
+
+
+def _timing_candidates(db: Session) -> list[tuple[Item, str, str, str]]:
+    """Heads already answered by a passing `suite_green` whose CI timings were never stored
+    (GRPH-3036): `(item, head, owner, repo)`, newest first.
+
+    Review items, and items done within `TIMING_DONE_WINDOW` — a workflow that posts its own
+    verdict lets the item be signed off before this loop ever looks. GitHub only, the same
+    filters as `_candidates`.
+    """
+    cutoff = utcnow() - TIMING_DONE_WINDOW
+    rows = db.scalars(select(Item).where(or_(
+        Item.status == "review", and_(Item.status == "done", Item.done_at >= cutoff)))
+        .order_by(Item.updated_at.desc())).all()
+    if not rows:
+        return []
+    origin = _origin_projects(db, {item.project_id for item in rows})
+    projects: dict[str, str] = {}
+    out: list[tuple[Item, str, str, str]] = []
+    for item in rows:
+        if item.project_id in origin:
+            continue
+        match = _GH_PR.search(_pull_url(item) or "")
+        if match is None:
+            continue
+        sha = _head(item)
+        if not sha or not _answered(item, sha):
+            continue
+        if origin_repo(db, item, projects):
+            continue
+        out.append((item, sha, match.group(1), match.group(2)))
+    if not out:
+        return []
+    have = set(db.execute(select(FlowCiJob.item_id, FlowCiJob.head_commit).where(
+        FlowCiJob.item_id.in_({item.id for item, *_ in out}))).all())
+    return [row for row in out if (row[0].id, row[1]) not in have]
+
+
+def _poll_timings(db: Session, clock: float, holder_for, stopped: set) -> None:
+    """Read the CI timings of answered heads (GRPH-3036). Timing only.
+
+    At most `TIMING_PER_PASS` reads a pass, each head on the poll gap. A finished run is
+    stored once; a head still running is read again after the gap and stored when it is
+    done. Nothing here writes an attestation or touches an item's status or evidence, and
+    nothing here writes the done gate's sentences: a read that cannot be made is noted only
+    for the Flow page, naming the missing permission or token.
+    """
+    if clock < _read_backoff():
+        return
+    try:
+        candidates = _timing_candidates(db)
+    except Exception:  # noqa: BLE001 - the verdict pass already ran; this must not undo it
+        db.rollback()
+        logger.warning("ci_pull: could not list heads owed a timing read", exc_info=True)
+        return
+    groups: dict[str, list[tuple[Item, str]]] = {}
+    repos: dict[str, tuple[str, str, str]] = {}
+    for item, exact, owner, repo in candidates:
+        key = f"{TIMING_KEY_PREFIX}{owner.lower()}/{repo.lower()}@{exact.lower()}"
+        if key not in groups:
+            groups[key] = []
+            repos[key] = (owner, repo, exact.lower())
+        groups[key].append((item, exact))
+    reads = 0
+    for key, members in groups.items():
+        if reads >= TIMING_PER_PASS:
+            break
+        with _lock:
+            settled = key in _timing_settled
+        if settled or not _due(key, clock):
+            continue
+        owner, repo, sha = repos[key]
+        items = [item for item, _ in members]
+        holder = holder_for(items[0], owner, repo)
+        if holder.key in stopped:
+            continue
+        _mark_polled(key, clock)
+        if holder.problem:
+            _note_read(db, items, holder.problem)
+            if holder.backoff:
+                return
+            continue
+        reads += 1
+        fetched = _fetch(owner, repo, sha, holder.token)
+        if fetched.backoff:
+            _set_backoff(clock + fetched.backoff)
+            _record_rate_limit(db, holder.key or _LEGACY, fetched.rate, fetched.backoff)
+        if fetched.problem:
+            _note_read(db, items, fetched.problem)
+            if fetched.stop:
+                _forget_holder_token(db, holder)
+                stopped.add(holder.key)
+            if fetched.backoff:
+                return
+            continue
+        _note_read(db, items, "")
+        verdict = judge(fetched.runs or [], noun=fetched.noun, one=fetched.one)
+        if verdict.kind == "wait":
+            continue  # a job is still running: stored once it finishes
+        for item, exact in members:
+            _store_timings(db, item, exact, fetched.runs)
+        if not any(flow_ci.stored(db, item.id, exact) for item, exact in members):
+            with _lock:
+                _timing_settled.add(key)
 
 
 # ---- merges made outside the drain (GRPH-3035) ---------------------------------------------

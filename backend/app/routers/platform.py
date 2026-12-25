@@ -3,7 +3,7 @@ import os
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -840,13 +840,23 @@ def put_sync_storage(body: SyncStorageIn, project_id: str = "core", db: Session 
     return _with_destination(db, user, sync_storage_svc.status(db, project_id))
 
 
+class SyncRunIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Export-only paths a person chose to export again over a file changed in the store.
+    export: list[str] = Field(default_factory=list, max_length=256)
+
+
 @router.post("/sync-storage/run")
-def run_sync_storage(project_id: str = "core", db: Session = Depends(get_db),
-                     user: User = Depends(get_current_user)):
-    """Run sync, then return the refreshed facts and row states plus the run's report."""
+def run_sync_storage(body: SyncRunIn | None = None, project_id: str = "core",
+                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Run sync, then return the refreshed facts and row states plus the run's report.
+
+    `export` names export-only files to write over even though they were changed in the store;
+    without it such a file is reported `changed in the store, not imported` and left alone."""
     authz.require_writable(db, user.id, project_id)
     _require_self_hosted_box()
-    return _with_destination(db, user, sync_storage_svc.run(db, project_id))
+    export = (body.export if body else [])
+    return _with_destination(db, user, sync_storage_svc.run(db, project_id, export=export))
 
 
 PUBLISHING_RULE = "sync.publishing_needs_box_admin"

@@ -974,6 +974,12 @@ def create_item(
     if idempotency_key:
         from app.services.idempotency import remember as remember_idem
         remember_idem(db, idempotency_key, "create_item", item.id, commit=False)
+    if item.description:
+        from app.services import citations as citations_svc
+        db.flush()
+        # GRPH-3007: in the same transaction; a failure here never refuses the item.
+        citations_svc.record(db, project_id=item.project_id, source_kind="item",
+                             source_id=item.id, body=item.description)
     if commit:
         db.commit()
         db.refresh(item)
@@ -3853,12 +3859,19 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
     if fields.get("repo") is not None:
         # GRPH-2690. Blank clears it: the item builds in its project's first repository again.
         item.repo = normalize_item_repo(fields["repo"])
+    description_changed = (fields.get("description") is not None
+                           and fields["description"] != (item.description or ""))
     for key in ("title", "description", "status", "tags", "effort", "blocker", "pr", "date",
                 "head_commit",
                 "github_url", "assignee", "prd_id", "prd_section", "fidelity", "kind",
                 "severity"):
         if key in fields and fields[key] is not None:
             setattr(item, key, fields[key])
+    if fields.get("description") is not None and description_changed:
+        from app.services import citations as citations_svc
+        # GRPH-3007: the description's citations replace the old ones; never refuses.
+        citations_svc.record(db, project_id=item.project_id, source_kind="item",
+                             source_id=item.id, body=item.description)
     if "tags" in fields and fields["tags"] is not None:
         # Removing the mark clears the progress. Adding it starts at `marked`
         # and does not knock a later state back to marked when the tag is re-saved.

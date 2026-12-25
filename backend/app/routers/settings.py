@@ -633,12 +633,18 @@ def store_gitlab_token(installation_id: str, body: GitLabTokenIn,
     """Store the GitLab service account's token on this box, the holder of a box-held `gitlab`
     installation. GitLab is asked which account it is and when the token expires, and each
     granted project's membership is checked with GitLab (`reachable` / `unreachable`). A
-    token GitLab refuses is 422 and nothing is written. Returns the installations view; the
+    token GitLab refuses is 422 and nothing is written. A group access token, a project
+    access token or a person's PAT is 422 too (rule
+    `installation.gitlab_service_account_only`), naming the kind offered. Returns the installations view; the
     token is never returned — the view carries its fingerprint and expiry."""
     try:
         row = gitlab.store_token(db, installation_id=installation_id, group=body.group,
                                  token=body.token, base_url=body.base_url)
     except gitlab.GitLabError as exc:
+        if exc.code == gitlab.NOT_SERVICE_ACCOUNT:
+            db.rollback()
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_service_account_only") from None
         raise _gitlab_refusal(db, exc) from None
     events_svc.record_user(db, user, action="gitlab_token_stored", target_type="installation",
                            target_id=installation_id,
@@ -663,6 +669,10 @@ def rotate_gitlab_token(installation_id: str, body: GitLabRotateIn,
             db.rollback()
             raise errors.Refused(409, exc.detail,
                                  rule_id="installation.gitlab_rotation_needs_fingerprint") from None
+        if exc.code == gitlab.NOT_SERVICE_ACCOUNT:
+            db.rollback()
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_service_account_only") from None
         raise _gitlab_refusal(db, exc) from None
     events_svc.record_user(db, user, action="gitlab_token_rotated", target_type="installation",
                            target_id=installation_id,

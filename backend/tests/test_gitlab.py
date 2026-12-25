@@ -71,8 +71,8 @@ class GitLab:
         if token not in self.tokens:
             return httpx.Response(401, json={"message": "401 Unauthorized"})
         if path == "/user":
-            return httpx.Response(200, json=self.users.get(token, {"id": 77,
-                                                                   "username": "svc_graphban"}))
+            return httpx.Response(200, json=self.users.get(
+                token, {"id": 77, "username": "svc_graphban", "bot": True}))
         if path == "/personal_access_tokens/self":
             return httpx.Response(200, json={"id": 1, "expires_at": self.token_expiry})
         if path == "/personal_access_tokens/self/rotate":
@@ -179,6 +179,52 @@ def test_an_org_held_installation_takes_no_token_on_this_box(client, auth, monke
     assert r.status_code == 422 and fake.calls == []
 
 
+# ---- only a service account's token (GRPH-2860) --------------------------------------------
+
+@pytest.mark.parametrize("user, named", [
+    ({"id": 91, "username": "group_123_bot_4ffca233d8298ea1", "bot": True},
+     "a group access token"),
+    ({"id": 92, "username": "alex", "bot": False}, "personal access token (PAT)"),
+    ({"id": 93, "username": "project_9_bot_ab12", "bot": True}, "a project access token"),
+])
+def test_a_group_access_token_or_a_pat_is_refused_naming_the_kind_and_stores_nothing(
+        client, auth, monkeypatch, user, named):
+    iid = _gitlab_install()
+    fake = GitLab(users={SA_TOKEN: user}).install(monkeypatch)
+    r = client.post(ROUTE.format(iid), headers=auth, json={"group": "acme", "token": SA_TOKEN})
+    assert r.status_code == 422, r.text
+    assert named in r.json()["detail"] and user["username"] in r.json()["detail"]
+    assert r.json()["rule_id"] == "installation.gitlab_service_account_only"
+    assert SA_TOKEN not in r.text
+    # Refused on GitLab's account answer: no membership check, no token lookup.
+    assert [p for _, p, _ in fake.calls] == ["/user"]
+    with SessionLocal() as db:
+        assert db.get(GitLabServiceAccount, iid) is None
+        assert db.get(Installation, iid).key_fingerprint is None
+
+
+def test_a_service_account_with_a_chosen_username_is_accepted():
+    assert gitlab.token_kind({"username": "graphban-ci", "bot": True}) == gitlab.SERVICE_ACCOUNT
+    assert gitlab.token_kind({"username": "service_account_group_345_60", "bot": True}) == \
+        gitlab.SERVICE_ACCOUNT
+    # An answer that does not say whether the account is a bot decides nothing.
+    assert gitlab.token_kind({"username": "svc"}) == gitlab.UNKNOWN_KIND
+
+
+def test_a_pasted_rotation_to_a_pat_is_refused_and_changes_nothing():
+    iid = _gitlab_install()
+    fake = GitLab(users={ROTATED: {"id": 77, "username": "svc_graphban", "bot": False}})
+    _stored(iid, fake)
+    with SessionLocal() as db:
+        fp = db.get(GitLabServiceAccount, iid).token_fingerprint
+        with pytest.raises(gitlab.GitLabError) as e:
+            gitlab.rotate(db, installation_id=iid, current_fingerprint=fp, token=ROTATED,
+                          transport=fake.transport)
+        assert e.value.code == gitlab.NOT_SERVICE_ACCOUNT and "PAT" in e.value.detail
+        db.rollback()
+        assert db.get(GitLabServiceAccount, iid).token_fingerprint == fp
+
+
 # ---- membership is GitLab's answer ---------------------------------------------------------
 
 def test_a_granted_project_the_account_is_not_a_member_of_is_unreachable_from_gitlab():
@@ -242,13 +288,13 @@ def test_rotation_with_the_current_fingerprint_rotates_at_gitlab_and_stores_the_
 
 def test_a_pasted_replacement_must_be_the_same_service_account():
     iid = _gitlab_install()
-    fake = GitLab(users={ROTATED: {"id": 5, "username": "alice"}})
+    fake = GitLab(users={ROTATED: {"id": 5, "username": "alice_svc", "bot": True}})
     _stored(iid, fake)
     with SessionLocal() as db, pytest.raises(gitlab.GitLabError) as e:
         gitlab.rotate(db, installation_id=iid,
                       current_fingerprint=gitlab.token_fingerprint(SA_TOKEN), token=ROTATED,
                       transport=fake.transport)
-    assert e.value.code == "gitlab_other_account" and "alice" in e.value.detail
+    assert e.value.code == "gitlab_other_account" and "alice_svc" in e.value.detail
 
 
 # ---- the token the holder hands out --------------------------------------------------------

@@ -1296,11 +1296,14 @@ def test_sync_writes_preamble_references_owned_contracts_and_the_manifest(client
     db.close()
     assert rep["export_status"] == "ok"
 
-    assert mem.objects["preamble.md"].decode().strip() == "The preamble."
+    def body(path):
+        return drive_sync.strip_front_matter(mem.objects[path].decode()).strip()
+
+    assert body("preamble.md") == "The preamble."
     ref_paths = [p for p in mem.objects if p.startswith("references/")]
     assert ref_paths == ["references/Audit Q4  sync.md"]
-    assert mem.objects[ref_paths[0]].decode().strip() == "second take"  # the newest version
-    assert mem.objects["contracts/pjl_owned.md"].decode().strip() == "What sync promises other."
+    assert body(ref_paths[0]) == "second take"  # the newest version
+    assert body("contracts/pjl_owned.md") == "What sync promises other."
     # A contract this project does not own is not written to its folder.
     assert "contracts/pjl_theirs.md" not in mem.objects
     assert [p for p in mem.objects if p.startswith("contracts/")] == ["contracts/pjl_owned.md"]
@@ -1344,3 +1347,155 @@ def test_a_contract_on_a_removed_link_is_not_written(client, auth):
     db.close()
     assert not any(p.startswith("contracts/") for p in mem.objects)
     assert json.loads(mem.objects["manifest.json"])["documents"] == []
+
+
+# ---- GRPH-3022: everything but PRDs/ is export-only ----
+
+def _ref(title, body):
+    db = SessionLocal()
+    out = docs_svc.put_reference(db, project_id="sync", title=title, body=body,
+                                 created_by="user:u")
+    db.close()
+    return out
+
+
+def _ref_row(doc_id):
+    from app.models import Document
+
+    db = SessionLocal()
+    row = db.get(Document, doc_id)
+    out = (row.version, row.content_hash, docs_svc.body_text(row))
+    db.close()
+    return out
+
+
+def _versions(title):
+    from app.models import Document
+
+    db = SessionLocal()
+    n = db.query(Document).filter(Document.project_id == "sync",
+                                  Document.title == title).count()
+    db.close()
+    return n
+
+
+def _run(client, auth, export=None):
+    kw = {"json": {"export": export}} if export is not None else {}
+    r = client.post(f"{URL}/run?project_id=sync", headers=auth, **kw)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_each_exported_file_names_its_id_kind_and_version(client, auth):
+    _project(client, auth)
+    ref = _ref("Notes", "the notes\n")
+    db = SessionLocal()
+    pre = docs_svc.put_document(db, project_id="sync", kind="preamble", body="P.\n",
+                                prd_id=None, created_by="user:u")
+    db.close()
+    mem = MemoryStore()
+    db = SessionLocal()
+    drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    for path, doc, kind in (("references/Notes.md", ref, "reference"),
+                            ("preamble.md", pre, "preamble")):
+        text = mem.objects[path].decode()
+        assert text.startswith("---\n")
+        fm = text.split("---\n")[1]
+        assert f"graphban_id: {doc['id']}" in fm
+        assert f"kind: {kind}" in fm
+        assert f"version: {doc['version']}" in fm
+
+
+def test_a_reference_edited_in_the_store_is_reported_not_imported_and_not_overwritten(
+        client, auth, tmp_path):
+    _project(client, auth)
+    _configure(client, auth, tmp_path)
+    ref = _ref("Audit", "what we found\n")
+    out = _run(client, auth)
+    assert out["run"]["export_status"] == "ok"
+    assert out["run"]["store_changed"] == []
+    f = tmp_path / "sync" / "references" / "Audit.md"
+    assert "what we found" in f.read_text()
+    before = _ref_row(ref["id"])
+
+    edited = f.read_text().replace("what we found", "a person's edit in the store")
+    f.write_text(edited)
+
+    # The read-only preview already says so.
+    preview = client.get(f"{URL}?project_id=sync", headers=auth).json()
+    assert [c["path"] for c in preview["report"]["store_changed"]] == ["references/Audit.md"]
+
+    out = _run(client, auth)
+    # 1. The ledger row is unchanged, and no new version was made from the file.
+    assert _ref_row(ref["id"]) == before
+    assert _versions("Audit") == 1
+    # 2. The file is unchanged.
+    assert f.read_text() == edited
+    # 3. The run reports it as changed in the store, not imported.
+    changed = out["run"]["store_changed"]
+    assert len(changed) == 1
+    assert changed[0]["path"] == "references/Audit.md"
+    assert changed[0]["id"] == ref["id"] and changed[0]["kind"] == "reference"
+    assert changed[0]["state"] == "changed in the store, not imported"
+    assert out["report"]["store_changed"][0]["path"] == "references/Audit.md"
+
+    # A later run without a choice still leaves it alone.
+    _run(client, auth)
+    assert f.read_text() == edited
+
+    # A person chooses to export again: the ledger's copy goes back over the file.
+    out = _run(client, auth, export=["references/Audit.md"])
+    assert out["run"]["store_changed"] == []
+    assert "what we found" in f.read_text() and "a person's edit" not in f.read_text()
+    assert _ref_row(ref["id"]) == before
+
+
+def test_an_untouched_file_follows_a_new_version_of_its_document(client, auth):
+    _project(client, auth)
+    _ref("Audit", "first take\n")
+    mem = MemoryStore()
+    db = SessionLocal()
+    drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    second = _ref("Audit", "second take\n")
+    db = SessionLocal()
+    rep = drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    assert rep["store_changed"] == []
+    text = mem.objects["references/Audit.md"].decode()
+    assert "second take" in text and f"graphban_id: {second['id']}" in text
+
+
+def test_a_file_written_before_front_matter_is_still_ours(client, auth):
+    # GRPH-3021 wrote the bare body: such a file is not a person's edit.
+    _project(client, auth)
+    _ref("Audit", "the body\n")
+    mem = MemoryStore()
+    db = SessionLocal()
+    drive_sync.sync(db, "sync", backend=mem)
+    from app.models import Document
+    row = db.query(Document).filter(Document.title == "Audit").one()
+    mem.objects["references/Audit.md"] = docs_svc.body_text(row).encode()
+    rep = drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    assert rep["store_changed"] == []
+    assert mem.objects["references/Audit.md"].decode().startswith("---\n")
+
+
+def test_a_store_with_an_earlier_prds_folder_keeps_working(client, auth, tmp_path):
+    # An earlier version kept only PRDs/ (no manifest, no other kinds): no step by the owner.
+    _project(client, auth)
+    _configure(client, auth, tmp_path)
+    prds = tmp_path / "sync" / "PRDs"
+    prds.mkdir(parents=True)
+    (prds / "Older.md").write_text("# Older\n\nfrom an earlier version\n")
+    _ref("Notes", "n\n")
+    out = _run(client, auth)
+    assert out["run"]["export_status"] == "ok"
+    assert len(out["run"]["imported"]) == 1
+    assert out["run"]["store_changed"] == []
+    assert (tmp_path / "sync" / "references" / "Notes.md").exists()
+    assert (tmp_path / "sync" / "manifest.json").exists()
+    out = _run(client, auth)
+    assert out["run"]["imported"] == [] and out["run"]["store_changed"] == []
