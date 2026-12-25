@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import LinearIntegration, utcnow
+from app.models import LinearIntegration, SyncLink, TrackerLink, utcnow
 from app.security import secrets as sec
 
 logger = logging.getLogger("graphban.linear")
@@ -276,7 +276,10 @@ def link_integration(
         integ.webhook_secret_enc = sec.encrypt(webhook_secret)
     integ.updated_at = utcnow()
     db.flush()
-    seat_installation(db, integ)
+    if org_id is None and seated_installation(db) is not None:
+        # A row already published keeps naming the token this box holds. Linking alone
+        # seats nothing: the page shows the link as a derived row until a person publishes.
+        seat_installation(db, integ)
     db.commit()
     db.refresh(integ)
     return integ
@@ -300,6 +303,7 @@ def integration_status(db: Session, *, org_id: str | None = None) -> dict:
     if integ is None:
         return {
             "linked": False,
+            "token_fingerprint": None,
             "workspace_id": "",
             "workspace_name": "",
             "token_set": False,  # nosec B105 — a flag, not a credential
@@ -310,6 +314,7 @@ def integration_status(db: Session, *, org_id: str | None = None) -> dict:
         }
     return {
         "linked": True,
+        "token_fingerprint": token_fingerprint(integ),
         "workspace_id": integ.workspace_id,
         "workspace_name": integ.workspace_name,
         "token_set": integ.token_set,
@@ -320,12 +325,79 @@ def integration_status(db: Session, *, org_id: str | None = None) -> dict:
     }
 
 
+def token_fingerprint(integ: LinearIntegration) -> str | None:
+    """`sha256:<16 hex>` over the stored access token — enough for a person to tell two links
+    apart, never enough to act as the token. None when the token is empty or cannot be read.
+    No route returns the token itself (GRPH-2879)."""
+    token = sec.decrypt(integ.access_token_enc) if integ.access_token_enc else ""
+    if not token:
+        return None
+    return "sha256:" + hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+#: What the tracker-shelf row lists as granted: the constrained write-back set. The derived row
+#: and the seated one carry the same list, so publishing does not change what the page shows.
+TRACKER_PERMISSIONS = ("issues:read", "status:write", "comments:write", "assignee:write")
+
+#: The id the tracker-shelf row carries. It is derived from the Linear link, never stored.
+TRACKER_INSTALLATION_PREFIX = "linear:"
+
+
+def _box_id(db: Session) -> str | None:
+    """This box's id as `registration.deployment_id` reads it, without minting one: a GET of
+    the installations writes nothing."""
+    link = db.get(SyncLink, "instance")
+    return (link.instance_id or link.deployment_id or None) if link else None
+
+
+def tracker_installation(db: Session, *, org_id: str | None = None) -> dict | None:
+    """The existing Linear OAuth link as a `linear` installation on the `tracker` shelf
+    (GRPH-P136 "Linear on the record", part 3). None when nothing is linked.
+
+    Built from what is already here: no new consent, no call to Linear, no row written, and
+    the token stays on this box — the holder is the box that completed OAuth. Grants name the
+    Linear team and the Graphban project that already receives issues from it (`tracker_links`).
+    `key_fingerprint` is the token fingerprint `/api/linear/status` shows. The row is
+    `derived`: it is not saved, published or transferred from the installations page.
+    """
+    integ = get_integration(db, org_id=org_id)
+    if integ is None or not integ.token_set:
+        return None
+    stmt = select(TrackerLink).where(TrackerLink.tracker_kind == "linear")
+    if integ.org_id:
+        stmt = stmt.where(TrackerLink.org_id == integ.org_id)
+    links = db.scalars(stmt.order_by(TrackerLink.tracker_team_name, TrackerLink.id)).all()
+    return {
+        "id": f"{TRACKER_INSTALLATION_PREFIX}{integ.id}",
+        "shelf": "tracker",
+        "connector": "linear",
+        "supported": True,
+        "read_only": False,
+        "unsupported_label": None,
+        "account_label": integ.workspace_name or integ.workspace_id or "",
+        "permissions": list(TRACKER_PERMISSIONS),
+        "key_fingerprint": token_fingerprint(integ),
+        "holder": "box",
+        "holder_deployment_id": _box_id(db),
+        "local_copy": False,
+        "holders": ["box"],
+        "grants": [{"project_id": ln.project_id, "repo_url": "", "reach": "unknown",
+                    "team_id": ln.tracker_team_id, "team_name": ln.tracker_team_name}
+                   for ln in links],
+        "base_hash": None,
+        "token_stop": None,  # nosec B105 — no stop recorded, not a credential
+        "publish_conflict": None,
+        "derived": "linear_link",
+    }
+
+
 # ---- the installation record (GRPH-P136 "Linear on the record") ---------------------------
 #
-# The existing link is shown on the tracker shelf as an installation: connector `linear`, held
-# by this box, the workspace as the account, the consent's scopes as the permissions, the
+# Publishing seats the existing link as a stored installation: connector `linear`, held
+# by this box, the workspace as the account, `TRACKER_PERMISSIONS`, the
 # token's fingerprint (never the token), and one grant per project linked to a Linear team.
-# Seating reads only what this box already stored: it never calls Linear. Publishing the row
+# Seating reads only what this box already stored: it never calls Linear, and only publishing
+# seats a row — until then the page shows `tracker_installation`'s derived row. Publishing the row
 # sends that catalog row and nothing else — the token stays on the box that completed OAuth
 # and is never sent to the org (`installation_sync.transfer_credential` refuses `linear`).
 
@@ -334,14 +406,6 @@ SHELF = "tracker"
 #: A grant names a team as `linear.app/<workspace id>/<team id>`: the catalog's `repo` is
 #: `host/owner/name`, and the team is what a Linear grant reaches.
 GRANT_HOST = "linear.app"
-
-
-def token_fingerprint(token: str) -> str | None:
-    """`sha256:…` over the token, so two holders can be compared without either showing it.
-    None for no token."""
-    if not token:
-        return None
-    return "sha256:" + hashlib.sha256(token.encode()).hexdigest()[:32]
 
 
 def seated_installation(db: Session):
@@ -361,7 +425,7 @@ def seated_installation(db: Session):
 
 def _team_grants(db: Session, integ: LinearIntegration) -> list[dict]:
     """One grant per project linked to a Linear team of this workspace, from the stored links."""
-    from app.models import Project, TrackerLink
+    from app.models import Project
 
     stmt = select(TrackerLink).where(TrackerLink.tracker_kind == CONNECTOR)
     if integ.org_id:
@@ -384,13 +448,13 @@ def seat_installation(db: Session, integ: LinearIntegration | None = None):
     from app.services import projects
 
     integ = integ if integ is not None else get_integration(db)
-    if integ is None or integ.org_id is not None or not integ.access_token_enc:
+    if integ is None or integ.org_id is not None or not integ.token_set:
         return None
     seated = seated_installation(db)
     return projects.save_installation(
         db, connector=CONNECTOR, shelf=SHELF, account_label=integ.workspace_name or "",
-        permissions=list(SCOPES),
-        key_fingerprint=token_fingerprint(sec.decrypt(integ.access_token_enc) or ""),
+        permissions=list(TRACKER_PERMISSIONS),
+        key_fingerprint=token_fingerprint(integ),
         holder="box", grants=_team_grants(db, integ),
         installation_id=seated.id if seated is not None else None)
 

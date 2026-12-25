@@ -752,17 +752,22 @@ def _linear_row(db):
     return db.scalars(select(Installation).where(Installation.connector == "linear")).one()
 
 
-def test_linking_linear_seats_a_tracker_row_with_workspace_teams_and_fingerprint(
+def test_linking_linear_stores_no_row_and_publishing_seats_workspace_teams_and_fingerprint(
         db, linear_linked):
+    # Linking is not publishing: the page shows the link as a derived row, nothing is stored.
+    assert db.scalars(select(Installation)).all() == []
+    row = linear_linked.seat_installation(db)
+    db.commit()
+    db.expire_all()
     row = _linear_row(db)
     assert (row.shelf, row.holder, row.holder_deployment_id) == ("tracker", "box", "dep_this")
     assert row.account_label == "Acme"
-    assert row.permissions == ["read", "write", "comment:create"]
-    assert row.key_fingerprint == linear_linked.token_fingerprint(LINEAR_TOKEN)
+    assert row.permissions == list(linear_linked.TRACKER_PERMISSIONS)
+    assert row.key_fingerprint == linear_linked.token_fingerprint(linear_linked.get_integration(db))
     assert LINEAR_TOKEN not in row.key_fingerprint
     assert [(g.project_id, g.repo_url) for g in row.grants] == [
         ("local-app", "linear.app/ws-acme/team-eng")]
-    assert row.base_hash is None  # seated, not published: linking is not publishing
+    assert row.base_hash is None
 
 
 def test_publishing_the_linear_catalog_adds_no_credential_on_the_console(
@@ -786,7 +791,7 @@ def test_publishing_the_linear_catalog_adds_no_credential_on_the_console(
     assert LINEAR_TOKEN not in json.dumps(console.requests)
     assert (sent["connector"], sent["shelf"], sent["account"]) == ("linear", "tracker", "Acme")
     assert sent["grants"] == [{"project": "prj_1", "repo": "linear.app/ws-acme/team-eng"}]
-    assert sent["fingerprint"] == linear_linked.token_fingerprint(LINEAR_TOKEN)
+    assert sent["fingerprint"] == linear_linked.token_fingerprint(linear_linked.get_integration(db))
     assert sent["holder"] == "box" and sent["holder_deployment"] == "dep_this"
     assert console.rows[ins_id]["holder"] == "box"
     assert console.rows[ins_id]["fingerprint"] is None  # the org holds no Linear secret
@@ -815,12 +820,16 @@ def test_publishing_linear_with_no_link_is_refused_and_sends_nothing(
 
 def test_unlinking_linear_takes_an_unpublished_seat_and_keeps_a_published_row(
         db, console, linear_linked):
+    linear_linked.seat_installation(db)
+    db.commit()
     linear_linked.unlink_integration(db)
     db.expire_all()
     assert db.scalars(select(Installation)).all() == []
 
     linear_linked.link_integration(db, access_token=LINEAR_TOKEN, workspace_id="ws-acme",
                                    workspace_name="Acme")
+    linear_linked.seat_installation(db)
+    db.commit()
     out = _publish(db, console, _linear_row(db).id)
     assert out.status == "published"
     linear_linked.unlink_integration(db)
