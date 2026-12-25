@@ -326,3 +326,22 @@ def test_summary_for_period_counts_items_from_the_ledger(db):
     assert v["item_count"] == 9 and len(mine) == 9
     assert v["total"]["hours"] == 27.0
     assert v["findings"] is None and "9 items" in v["findings_held"]["reason"]
+
+
+def _ten(missing):
+    """Ten items, the first `missing` of them without the setup split."""
+    return FlowFacts(items=tuple(
+        _it(f"A-{i}", setup=None if i < missing else 5.0, building=10) for i in range(10)))
+
+
+def test_over_half_lacking_the_split_holds_the_setup_finding_and_gives_the_count():
+    six, five = _ten(6), _ten(5)
+    assert ff.SETUP not in _rules(six)
+    notice = ff.summary(six)["setup_notice"]
+    assert notice["missing"] == 6 and notice["item_count"] == 10
+    assert "6 of 10" in notice["reason"]
+    # Total building time is reported either way.
+    stages = {s["stage"]: s["hours"] for s in ff.summary(six)["stage_bar"]["stages"]}
+    assert stages[fs.BUILDING] == 100.0
+    assert ff.SETUP in _rules(five)
+    assert ff.summary(five)["setup_notice"] is None

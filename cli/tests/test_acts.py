@@ -164,6 +164,7 @@ INVOCATIONS = {
     "agents role": ["agents", "role", "a1", "planner"],
     "keys mint": ["keys", "mint", "--role", "worker"],
     "rules import": ["rules", "import", "--prose"],
+    "flow": ["flow"],
 }
 #: Driven separately: `login` sends a password (its own test), `doctor` and `fleet` are PR 2,
 #: `setup` writes config files and so needs a repository and a target of its own

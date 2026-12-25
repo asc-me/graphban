@@ -1762,6 +1762,8 @@ OPEN_TOOLS: dict[str, str] = {
         "list_entitlements",
         # GRPH-P117: the tier routing savings rollup.
         "tier_savings",
+        # GRPH-2986: the Flow page's read.
+        "get_flow",
         # PRD-P63 S2a: the toggles read; there is no MCP write (D10).
         "get_rule_toggles", "unscoped_fixes",
         # P75 S1: any role may answer a peer's decision wait; the filer is refused in-service.
