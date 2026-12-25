@@ -26,6 +26,12 @@ seen. A head that cannot be found is a sentence naming the PR it was looking
 for, on the done refusal and on `/health`: an item the loop will never poll must
 not read as one waiting for CI.
 
+The entries a head shows are not the entries it owes (GRPH-3031): a small workflow
+can finish before the main one has created a job, and the head then shows one
+completed check-run. So a pass is written only after `_owed` has read what is
+missing — the base branch's required checks, each of which has to be present and
+finished, and the head's workflow runs, each of which has to have completed.
+
 Zero check-runs is not a green suite. A missing token, a 401 and a 404 are
 not silence — `last_error` is what `/health` reports, and `refusal_clause` is
 what the done gate appends. A head is polled at most every 60 seconds, less
@@ -345,6 +351,8 @@ def _poll(db: Session, clock: float) -> None:
         groups[key].append((item, exact))
 
     stopped: set[str] = set()
+    #: Base branch -> its required checks, read once per pass whatever the number of heads.
+    required: dict[tuple[str, str, str], tuple[list[str] | None, _Fetched | None]] = {}
     for key in order:
         if not _due(key, clock):
             continue
@@ -362,6 +370,18 @@ def _poll(db: Session, clock: float) -> None:
             continue
         fetched = _fetch(owner, repo, sha, holder.token)
         _mark_polled(key, clock)
+        verdict = None
+        if not fetched.problem:
+            verdict = judge(fetched.runs or [], noun=fetched.noun, one=fetched.one,
+                            run_ref=fetched.run_ref)
+            if verdict.kind == "pass":
+                owed, fault = _owed(db, owner, repo, sha, holder.token, fetched,
+                                    [item for item, _ in groups[key]], required)
+                if fault is not None:
+                    # What the head owes is part of the read: its fault is this head's.
+                    fetched = fault
+                elif owed is not None:
+                    verdict = owed
         if fetched.backoff:
             _set_backoff(clock + fetched.backoff)
             _record_rate_limit(db, holder.key or _LEGACY, fetched.rate, fetched.backoff)
@@ -386,8 +406,6 @@ def _poll(db: Session, clock: float) -> None:
             if fetched.backoff:
                 break
             continue
-        verdict = judge(fetched.runs or [], noun=fetched.noun, one=fetched.one,
-                        run_ref=fetched.run_ref)
         if verdict.kind in ("pass", "fail"):
             for item, exact in groups[key]:
                 _store_timings(db, item, exact, fetched.runs)
@@ -422,9 +440,10 @@ _LEGACY = "legacy"
 _APP_TOKEN_TTL = 3600.0
 #: A token this close to its expiry is not handed to a call that may outlive it.
 _APP_TOKEN_MARGIN = 60.0
-#: Read is all this loop does: checks, the Actions fallback, and the pull for a head.
+#: Read is all this loop does: checks, the Actions runs, the pull for a head, and (contents)
+#: the base branch, which names the checks it requires.
 _TOKEN_PERMISSIONS = {"checks": "read", "actions": "read", "pull_requests": "read",
-                      "metadata": "read"}
+                      "contents": "read", "metadata": "read"}
 #: Box-minted tokens by `owner/repo`: `(token, wall-clock expiry)`. This process only.
 _app_tokens: dict[str, tuple[str, float]] = {}
 
@@ -618,8 +637,11 @@ class _Fetched:
     def __init__(self, *, runs: list | None = None, problem: str = "",
                  backoff: float = 0.0, stop: bool = False, forbidden: bool = False,
                  noun: str = "check-runs", one: str = "check", run_ref: str = "",
-                 status: int = 0, rate: dict | None = None):
+                 status: int = 0, rate: dict | None = None,
+                 workflows: list | None = None):
         self.runs = runs
+        #: The head's workflow runs when this route read them, so `_owed` need not again.
+        self.workflows = workflows
         #: Set on a rate-limit answer: `{"limit", "reset"}` read off its headers.
         self.rate = rate
         self.problem = problem
@@ -773,13 +795,9 @@ def _send(url: str, token: str):
         forbidden=status == 403, status=status)
 
 
-def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
-    """The Actions route: the head's workflow runs, then each run's jobs.
-
-    A job carries the same `status`, `conclusion`, `name` and `html_url` a
-    check-run does, so `judge` reads the two alike — `startup_failure` included,
-    which GitHub uses for a job that died before it could report `failure`.
-    """
+def _fetch_workflow_runs(owner: str, repo: str, sha: str,
+                         token: str) -> tuple[list | None, _Fetched | None]:
+    """Every workflow run at this head, or the fault that kept the list from being read."""
     base = f"https://api.github.com/repos/{owner}/{repo}/actions"
     query = f"head_sha={sha}&per_page={_PAGE_SIZE}"
     runs: list = []
@@ -787,11 +805,12 @@ def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
     for page in range(2, MAX_PAGES + 2):
         got, fault = _send(url, token)
         if fault is not None:
-            return fault
+            return None, fault
         body, _ = got
         batch = body.get("workflow_runs")
         if not isinstance(batch, list):
-            return _Fetched(problem="the box could not read GitHub checks: bad response")
+            return None, _Fetched(
+                problem="the box could not read GitHub checks: bad response")
         runs.extend(batch)
         total = body.get("total_count")
         if not batch:
@@ -806,8 +825,22 @@ def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
         url = f"{base}/runs?{query}&page={page}"
     else:
         # Judging a page-worth of a longer list could miss the run that failed.
-        return _Fetched(
+        return None, _Fetched(
             problem="the box could not read GitHub checks: the workflow-run list was truncated")
+    return runs, None
+
+
+def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
+    """The Actions route: the head's workflow runs, then each run's jobs.
+
+    A job carries the same `status`, `conclusion`, `name` and `html_url` a
+    check-run does, so `judge` reads the two alike — `startup_failure` included,
+    which GitHub uses for a job that died before it could report `failure`.
+    """
+    base = f"https://api.github.com/repos/{owner}/{repo}/actions"
+    runs, fault = _fetch_workflow_runs(owner, repo, sha, token)
+    if fault is not None:
+        return fault
     if not runs:
         # Not "no jobs": nothing ran at this head at all. The owner reads this
         # sentence on the done refusal, and the two have different fixes.
@@ -846,7 +879,198 @@ def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
     if not ref:
         first = next((run for run in runs if isinstance(run, dict)), {})
         ref = str(first.get("html_url") or "")
-    return _Fetched(runs=entries, noun="jobs", one="job", run_ref=ref)
+    return _Fetched(runs=entries, noun="jobs", one="job", run_ref=ref, workflows=runs)
+
+
+# ---- what a head still owes (GRPH-3031) ----------------------------------------------------
+
+STILL_RUNNING = "GitHub checks for this head are still running"
+
+
+def _owed(db: Session, owner: str, repo: str, sha: str, token: str, fetched: _Fetched,
+          members: list, cache: dict) -> tuple[_Verdict | None, _Fetched | None]:
+    """What stands between a green-looking head and a pass: `(None, None)` when nothing does.
+
+    `fetched.runs` have all completed and none failed, which says nothing about a check
+    that has not registered yet. Two reads do: the checks the base branch requires, and the
+    head's workflow runs. A run that has not completed is owed even with no job to show.
+
+    A token may read only one of the two, and one is enough to judge by — except a base
+    branch that requires nothing, which cannot say whether anything is missing. With
+    neither, nothing is written and the fault names the permission. A fault that is not a
+    missing permission (a 401, a spent budget, a 5xx, a timeout) is returned as it is: the
+    next poll asks again, rather than passing on half an answer.
+    """
+    if fetched.backoff:
+        # The page that answered spent the budget. Asking on would be refused.
+        return None, _Fetched(
+            problem="the box could not read GitHub checks: rate limited before the head's "
+                    "workflow runs and required checks were read", backoff=fetched.backoff)
+    workflows = fetched.workflows
+    if workflows is None:
+        workflows, fault = _fetch_workflow_runs(owner, repo, sha, token)
+        if fault is not None and not _cannot_read(fault):
+            return None, fault
+    pending = [run for run in workflows or [] if not _settled(run)]
+    if pending:
+        names = ", ".join(dict.fromkeys(
+            f"{_name(run, 'unnamed')} ({_status(run)})" for run in pending))
+        return _Verdict(
+            "wait", sentence=f"{STILL_RUNNING}: waiting for workflow run {names}"), None
+
+    needed: list[str] = []
+    unread = ""
+    for number in _pull_numbers(members) or [""]:
+        base, fault = _base_branch(db, owner, repo, number, members[0], token,
+                                   (workflows or []) + (fetched.runs or []))
+        if fault is not None and not _cannot_read(fault):
+            return None, fault
+        if not base:
+            unread = "which branch the pull request targets (Pull requests: Read)"
+            continue
+        key = (owner.lower(), repo.lower(), base)
+        if key not in cache:
+            cache[key] = _required_checks(owner, repo, base, token)
+        names, fault = cache[key]
+        if fault is not None and not _cannot_read(fault):
+            return None, fault
+        if names is None:
+            unread = f"the checks {base} requires (Contents: Read)"
+        else:
+            needed.extend(name for name in names if name not in needed)
+    if workflows is None and (unread or not needed):
+        other = (f"nor {unread}" if unread
+                 else "and the base branch names no required check to go by")
+        return None, _Fetched(
+            problem=f"the box could not read what this head still owes: the token cannot read "
+                    f"the head's workflow runs (Actions: Read) {other}", status=403)
+
+    red = [run for run in workflows or [] if _conclusion(run) in FAIL_CONCLUSIONS]
+    if red:
+        # A run can fail with every visible entry green: a workflow file GitHub could not
+        # start has no job at all.
+        return _Verdict(
+            "fail", detail="failing workflow run: " + ", ".join(
+                f"{_name(run, 'unnamed')} ({_conclusion(run)})" for run in red),
+            run_ref=str(red[0].get("html_url") or "")), None
+
+    present = {_name(run, "") for run in fetched.runs or []}
+    missing = [name for name in needed if name not in present]
+    if missing:
+        return _missing_checks(owner, repo, sha, token, missing, jobs_only=fetched.noun == "jobs")
+    return None, None
+
+
+def _missing_checks(owner: str, repo: str, sha: str, token: str,
+                    missing: list[str], *,
+                    jobs_only: bool) -> tuple[_Verdict | None, _Fetched | None]:
+    """Required checks no entry carries. A required context may be a commit status, which
+    is on neither route `_fetch` reads, so that is looked up before the head is told to wait."""
+    got, fault = _send(
+        f"https://api.github.com/repos/{owner}/{repo}/commits/{sha}/status"
+        f"?per_page={_PAGE_SIZE}", token)
+    if fault is not None and not _cannot_read(fault):
+        return None, fault
+    states: dict[str, dict] = {}
+    for status in (got[0].get("statuses") or []) if got else []:
+        if isinstance(status, dict):
+            states.setdefault(str(status.get("context") or ""), status)
+    red = [name for name in missing
+           if str(states.get(name, {}).get("state") or "") in ("failure", "error")]
+    waiting = [name for name in missing if name not in red
+               and str(states.get(name, {}).get("state") or "") != "success"]
+    if waiting:
+        noun = "required check" if len(waiting) == 1 else "required checks"
+        sentence = f"{STILL_RUNNING}: waiting for {noun} {', '.join(waiting)}"
+        # A check this token can never see would read as one that is merely late.
+        blind = []
+        if jobs_only:
+            blind.append("check-runs another app posts (Checks: Read)")
+        if fault is not None:
+            blind.append("commit statuses (Commit statuses: Read)")
+        if blind:
+            sentence += f"; the token cannot read {' or '.join(blind)}"
+        return _Verdict("wait", sentence=sentence), None
+    if red:
+        return _Verdict(
+            "fail", detail="failing check: " + ", ".join(
+                f"{name} ({states[name]['state']})" for name in red),
+            run_ref=str(states[red[0]].get("target_url") or "")), None
+    return None, None
+
+
+def _cannot_read(fault: _Fetched) -> bool:
+    """A 403 or a 404 that is not a rate limit: this token does not reach that route."""
+    return fault.status in (403, 404) and not fault.backoff
+
+
+def _pull_numbers(members: list) -> list[str]:
+    """The pull requests these items carry, each once. They share a head, not always a PR."""
+    found = (_GH_PR.search(_pull_url(item) or "") for item in members)
+    return list(dict.fromkeys(match.group(3) for match in found if match))
+
+
+def _base_branch(db: Session, owner: str, repo: str, number: str, item, token: str,
+                 entries: list) -> tuple[str, _Fetched | None]:
+    """The branch pull request `number` merges into, "" when nothing readable names it.
+
+    Workflow runs and check-runs list the pull requests they ran for, with each base, so
+    that answer is free. A fork's list is empty, and then the pull request is asked. A
+    token that cannot read it falls back to the base branch the project is set to use.
+    """
+    wanted = _as_int(number)
+    for entry in entries:
+        pulls = entry.get("pull_requests") if isinstance(entry, dict) else None
+        for pull in pulls or []:
+            if wanted is not None and isinstance(pull, dict) \
+                    and _as_int(pull.get("number")) == wanted:
+                ref = _base_ref(pull)
+                if ref:
+                    return ref, None
+    if wanted is not None:
+        got, fault = _send(f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}", token)
+        if fault is not None and not _cannot_read(fault):
+            return "", fault
+        ref = _base_ref(got[0]) if got else ""
+        if ref:
+            return ref, None
+    from app.services import gitops
+    project = db.get(Project, item.project_id)
+    set_to = gitops.base_branches(db, [project]).get(project.id) if project is not None else ""
+    return (set_to or "").strip(), None
+
+
+def _base_ref(pull: dict) -> str:
+    base = pull.get("base")
+    return str(base.get("ref") or "").strip() if isinstance(base, dict) else ""
+
+
+def _required_checks(owner: str, repo: str, branch: str,
+                     token: str) -> tuple[list[str] | None, _Fetched | None]:
+    """The status checks `branch` requires: `[]` when it requires none, None when unread.
+
+    `GET /branches/{branch}` carries them for any token that reads the repository's
+    contents. `/branches/{branch}/protection` wants administration, which no holder has.
+    """
+    got, fault = _send(
+        f"https://api.github.com/repos/{owner}/{repo}/branches/{quote(branch, safe='')}", token)
+    if fault is not None:
+        return None, fault
+    protection = got[0].get("protection")
+    if not isinstance(protection, dict):
+        # GitHub sends the block for an unprotected branch too. Its absence is not "none".
+        return None, None
+    rules = protection.get("required_status_checks")
+    if not isinstance(rules, dict):
+        return [], None
+    names = [str(name) for name in rules.get("contexts") or []]
+    names += [str(check.get("context") or "") for check in rules.get("checks") or []
+              if isinstance(check, dict)]
+    return [name for name in dict.fromkeys(names) if name], None
+
+
+def _status(run) -> str:
+    return str(run.get("status") or "unknown") if isinstance(run, dict) else "unknown"
 
 
 def _lookup_head(owner: str, repo: str, number: str, branch: str, url: str,
@@ -975,7 +1199,7 @@ def judge(runs: list, noun: str = "check-runs", one: str = "check",
     if not runs:
         return _Verdict("absent", sentence=f"no {noun} were found")
     if not all(_settled(run) for run in runs):
-        return _Verdict("wait", sentence="GitHub checks for this head are still running")
+        return _Verdict("wait", sentence=STILL_RUNNING)
     failing = [run for run in runs if _conclusion(run) in FAIL_CONCLUSIONS]
     if failing:
         detail = f"failing {one}: " + ", ".join(
@@ -1000,7 +1224,7 @@ def _conclusion(run) -> str:
 
 
 def _name(run, default: str = "check") -> str:
-    return str(run.get("name") or default)
+    return str(run.get("name") or default) if isinstance(run, dict) else default
 
 
 def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tuple]]:

@@ -45,7 +45,8 @@ def _actions(monkeypatch, jobs, run_id=77):
             return _Resp(403)
         if url.split("?")[0].endswith("/actions/runs"):
             return _Resp(200, {"total_count": 1, "workflow_runs": [
-                {"id": run_id, "html_url": f"https://github.com/asc-me/graphban/actions/runs/{run_id}"}]})
+                {"id": run_id, "status": "completed", "conclusion": "success",
+                 "html_url": f"https://github.com/asc-me/graphban/actions/runs/{run_id}"}]})
         if f"/runs/{run_id}/jobs" in url:
             return _Resp(200, {"total_count": len(jobs), "jobs": jobs})
         return _Resp(404)
