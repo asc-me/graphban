@@ -260,6 +260,7 @@
 "tests/test_fleet_view.py": 5.06,
 "tests/test_fleet_watcher_attempts.py": 2.08,
 "tests/test_flow_ci.py": 3.0,
+"tests/test_flow_findings.py": 1.5,
 "tests/test_flow_stages.py": 10.3,
 "tests/test_forwarded_chain.py": 1.4,
 "tests/test_forwarded_proto.py": 1.33,
