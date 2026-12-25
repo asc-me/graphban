@@ -123,6 +123,14 @@ the cause (`read_only_deploy_key`, `no_credential` or `other`), raises a `stalle
 `gbfleet service install` and `gbfleet drain create` run the same check before installing and
 print `push check: ...`; a failure is printed again as a `WARNING`, and the install goes ahead.
 
+GitHub now and then answers `denied to deploy key` for a key that does have write access, and the
+next push over the same key goes through. So the preflight asks again before it reports a
+read-only key: three asks in all, about 3 and 10 seconds apart. Only a key refused on every ask
+is reported as `read_only_deploy_key`, and the `push_denied` detail says how many times the
+remote was asked (`asked the remote 3 times`). A spawn's claim of a new branch name on origin is
+asked again within the same bound when origin gives that answer. Other refusals are reported on
+the first answer.
+
 The check cannot see one refusal. GitHub refuses a branch that changes a file under
 `.github/workflows/` when the token has no `workflow` scope, and it says so only on the real
 push, never on a dry run. The drain then blocks that item with a `needs a person` blocker and

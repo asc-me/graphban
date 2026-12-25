@@ -777,7 +777,7 @@ def run(
             # here; on a refusal this run spawns no builder and still reviews and merges.
             if limits.max_workers > 0 and push_preflight(
                     repo, wave, planner, prd=None if line else prd,
-                    on_notice=on_notice) is not None:
+                    on_notice=on_notice, sleep=sleep) is not None:
                 limits = replace(limits, max_workers=0)
             # GRPH-2426. A run of passes whose children never claimed anything waits
             # before starting again, longer each time, instead of repeating at the
@@ -3557,6 +3557,7 @@ def _finish(
 
 def push_preflight(repo: Path, wave: Wave, planner: Graphban, *, prd: str | None,
                    on_notice: Callable[[dict], None] | None = None,
+                   sleep: Callable[[float], None] | None = None,
                    ) -> "doctor_mod.PushProbe | None":
     """GRPH-2640. Ask origin whether this clone may create a branch. None when it may.
 
@@ -3567,18 +3568,24 @@ def push_preflight(repo: Path, wave: Wave, planner: Graphban, *, prd: str | None
     notice. The caller stops spawning builders; review and merge need no push from here.
 
     No remote is not a refusal: there is nothing to push to and nothing a probe can say.
+
+    GRPH-3037. One "denied to deploy key" is not a read-only key: GitHub has given it for a
+    key that may write. `probe_push` asks again within `worktree.DEPLOY_KEY_RETRY_DELAYS`
+    (sleeping with `sleep`) and the `push_denied` detail says how many times it asked.
     """
     from . import doctor as doctor_mod
 
     remote = wt_mod.remote_for(repo)
     if not remote:
         return None
-    probe = doctor_mod.probe_push(repo, remote)
+    probe = doctor_mod.probe_push(repo, remote, sleep=sleep)
     if probe.ok:
         return None
-    wave.push_denied = {"cause": probe.cause, "detail": probe.detail, "remedy": probe.remedy}
-    reason = (f"push_denied ({probe.cause}): {probe.detail}; this host spawns no builder "
-              f"until it can push. {probe.remedy}")
+    wave.push_denied = {"cause": probe.cause, "detail": probe.detail, "remedy": probe.remedy,
+                        "attempts": probe.attempts}
+    asked = "once" if probe.attempts == 1 else f"{probe.attempts} times"
+    reason = (f"push_denied ({probe.cause}): {probe.detail} (asked the remote {asked}); "
+              f"this host spawns no builder until it can push. {probe.remedy}")
     observe.emit("push_denied", detail=reason)
     notify_push_denied(planner, prd, reason, on_notice=on_notice)
     return probe
