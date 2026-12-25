@@ -3041,6 +3041,18 @@ export interface FleetDrain {
   github_rate_limits?: FleetGithubRateLimits | null;
 }
 
+export interface FleetReviewSiblings {
+  /** One row per pair: `key` is being built on `files`, which `review_key`, in review, also names. */
+  building: { id: string; key: string; title: string; builder: string | null;
+              review_id: string; review_key: string; files: string[] }[];
+  /** Items in review whose conflicted rebase no sign-off has answered. `recheck_only` false:
+   *  the head before the rebase was never signed off, so the whole item is reviewed. */
+  rechecks: { id: string; key: string; title: string; commit: string;
+              recheck_only: boolean; hunks: string[] }[];
+  /** Items building or in review that name no file, so their overlap is not known. */
+  undeclared: string[];
+}
+
 export interface FleetOverview {
   agents: FleetAgent[];
   /** Offline agents holding nothing, folded into an exact count (GRPH-1229). */
@@ -3083,6 +3095,9 @@ export interface FleetOverview {
      *  on a person (or on an agent who declares the tool), not on the next child. */
     needs_human?: boolean;
   }[];
+  /** Builds beside a review, and reviews waiting on a conflicted rebase (GRPH-2844). Absent
+   *  from a server that predates it — not "none". */
+  review_siblings?: FleetReviewSiblings;
   clusters: {
     items: string[]; areas: string[]; predicted: boolean;
     held_by: string | null; blocked_on: string | null;

@@ -151,9 +151,9 @@ def test_hold_is_one_page_without_a_brief(client, auth, monkeypatch):
     calls = {"n": 0}
     real = prioritization.context
 
-    def counting(db, project_id):
+    def counting(db, project_id, **kwargs):
         calls["n"] += 1
-        return real(db, project_id)
+        return real(db, project_id, **kwargs)
 
     def boom(*_a, **_k):
         raise AssertionError("a hold search must not build a brief")

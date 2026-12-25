@@ -53,7 +53,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import CiPullNote, Item, utcnow
+from app.models import CiPullNote, Item, Project, utcnow
 from app.services import items as items_svc
 
 logger = logging.getLogger("graphban.ci_pull")
@@ -744,7 +744,13 @@ def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tup
     rows = db.scalars(select(Item).where(Item.status == "review")).all()
     known: list[tuple[Item, str, str, str]] = []
     unknown: list[tuple] = []
+    origin = _origin_projects(db, {item.project_id for item in rows})
     for item in rows:
+        if item.project_id in origin:
+            # GRPH-2872. A project whose repo_url is on Origin named Origin as the source
+            # of truth. GitHub is not asked about it, even when a mirror's PR link is on
+            # the item: that link is not the repository the person chose.
+            continue
         url = _pull_url(item)
         match = _GH_PR.search(url or "")
         if match is None:
@@ -757,6 +763,15 @@ def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tup
             continue
         known.append((item, sha, match.group(1), match.group(2)))
     return known, unknown
+
+
+def _origin_projects(db: Session, ids: set) -> set:
+    """The ids among `ids` whose project's `repo_url` is on Origin (GRPH-2872)."""
+    from app.services import projects as projects_svc
+    if not ids:
+        return set()
+    rows = db.execute(select(Project.id, Project.repo_url).where(Project.id.in_(ids))).all()
+    return {pid for pid, url in rows if projects_svc.is_origin_repo(url)}
 
 
 def _pull_key(owner: str, repo: str, number: str) -> str:

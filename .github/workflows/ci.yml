@@ -78,6 +78,18 @@ jobs:
             --run-url "$RUN_URL" \
             --title "$PR_TITLE" \
             --body "$PR_BODY"
+      # GRPH-2967: undefined names, syntax errors and misplaced statements in every Python
+      # tree, on every run whatever changed. A STEP of this job, not a job of its own: every
+      # suite already waits for `changes`, so a red lint skips them all and the `CI` gate
+      # reports this job's failure; a separate job would queue for another runner to do
+      # under a second of work. The rules are in ruff.toml; the version is pinned here so a
+      # ruff release cannot turn main red. `concise` prints `file:line:col: code message`.
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
+      - name: Lint Python for undefined names (ruff)
+        run: uvx ruff@0.17.8 check --output-format concise backend fleet cli scripts
       - name: Is this only a release stamp?
         id: stamp
         env:
@@ -127,6 +139,9 @@ jobs:
               # and runs the server's real rule on them. A fleet-only PR that adds a writer
               # skipped it and turned main red on the next backend PR.
               - 'fleet/src/gbfleet/*.py'
+              # GRPH-2967: test_ci_shape holds ruff.toml's rule selection, so a PR that
+              # touches only the lint config must run it; scripts/scan_ci.py maps it too.
+              - 'ruff.toml'
             frontend:
               - 'web/**'
               - '.github/workflows/ci.yml'
