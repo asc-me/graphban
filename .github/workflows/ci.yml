@@ -167,6 +167,9 @@ jobs:
               # green tick, which is the exact failure that guard exists to prevent.
               - 'docs/fleet-adapters.md'
               - 'docs/fleet-supervisor-walk.md'
+              # GRPH-2991: test_worktree_setup reads the repository's own .gbagent.toml, so a
+              # PR that touches only it must run this suite; scripts/scan_ci.py maps it too.
+              - '.gbagent.toml'
               - '.github/workflows/ci.yml'
 
   # Both refusal counts must not go up (GRPH-1158). Pure AST scan, no install needed.

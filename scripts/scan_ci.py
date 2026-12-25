@@ -83,7 +83,7 @@ TOOLS: dict[str, tuple[str, ...]] = {
 }
 
 #: Files outside the four prefixes that touch a component, mirroring CI's `paths-filter`
-#: (`.github/workflows/ci.yml`, the `backend` filter). Shared with the tests on purpose.
+#: (`.github/workflows/ci.yml`, the `backend` and `fleet` filters). Shared with the tests on purpose.
 MAPPED: tuple[tuple[str, str], ...] = (
     (".github/workflows/ci.yml", "backend/"),
     # Runs shell on our self-hosted runners; scanned like ci.yml (docs/ci-runners.md).
@@ -100,6 +100,9 @@ MAPPED: tuple[tuple[str, str], ...] = (
     (".grok/hooks/**", "backend/"),
     # GRPH-2967: the lint config CI's `changes` job runs ruff with; test_ci_shape reads it.
     ("ruff.toml", "backend/"),
+    # GRPH-2991: the commands gbfleet runs in a child's worktree. The fleet suite reads it
+    # (test_worktree_setup), so CI's `fleet` filter names it too.
+    (".gbagent.toml", "fleet/"),
 )
 
 #: Files that touch nothing. Anything else outside the prefixes is never-run "no component

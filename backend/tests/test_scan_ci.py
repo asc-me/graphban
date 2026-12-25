@@ -465,6 +465,18 @@ def test_paths_filter_mappings_touch_backend_and_say_why(repo, fakes, path):
     assert f"backend/ (via {path})" in v.detail
 
 
+def test_gbagent_config_touches_fleet_and_ci_runs_the_fleet_suite_for_it(repo, fakes):
+    """GRPH-2991: the fleet suite reads `.gbagent.toml`, so scan and filter both name it."""
+    head = _pr(repo, {".gbagent.toml": "[setup]\ncommands = []\n"})
+    v = _eval(repo, head)
+    assert v.passed, v.detail
+    assert set(v.touched.components) == {"fleet/"}
+    assert "fleet/ (via .gbagent.toml)" in v.detail
+    ci = (scan_ci.pathlib.Path(scan_ci.__file__).parents[1] / ".github/workflows/ci.yml").read_text()
+    fleet_filter = ci.split("\n            fleet:\n", 1)[1].split("\n\n", 1)[0]
+    assert "- '.gbagent.toml'" in fleet_filter
+
+
 def test_not_code_only_passes_with_touched_none(repo, fakes):
     head = _pr(repo, {"README.md": "# changed\n", ".gitignore": "*.log\n"})
     v = _eval(repo, head)
