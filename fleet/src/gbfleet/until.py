@@ -114,7 +114,7 @@ from .until_review import (
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
     _return_unfinished_blocks,
     forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
-    record_rechecks, RecheckState,
+    record_rechecks, RecheckState, MergeRebases, merge_rebases_path,
     settle_owed,
 )
 from .until_merge import (
@@ -910,6 +910,8 @@ def run(
                 drain=view,
                 progress=progress,
                 state=state,
+                rebase_log=merge_rebases_path(repo, state,
+                                              scope=drain or line or prd or ""),
                 trunk_watch=trunk_watch,
               )
               loop_minted = got.minted
@@ -1500,6 +1502,7 @@ def _loop(
     drain: "DrainView | None" = None,
     progress: dict | None = None,
     state: Path | None = None,
+    rebase_log: Path | None = None,
     trunk_watch: "source_commit.TrunkWatch | None" = None,
 ) -> Report:
     from .mcp import _runner_up, read_preferences
@@ -1866,6 +1869,8 @@ def _loop(
     rebased = RebaseState()
     #: GRPH-2843. The recheck entries this run already wrote for a resolved rebase.
     rechecks = RecheckState()
+    #: GRPH-2844. Per merge: siblings rebased, clean, conflicted and resolved, in the log.
+    merge_counts = MergeRebases(rebase_log)
     #: GRPH-2633. The last rate-limit notice text this run landed (None: never posted).
     rate_notice: str | None = None
     # GRPH-950: holds are blockers on the server, so they outlive the wave that wrote them.
@@ -2370,6 +2375,7 @@ def _loop(
             # removed: a review never waits on this.
             record_rechecks(planner, repo, base, rows, remote=remote, agent_id=agent_id,
                             state=rechecks)
+            merge_counts.resolved(repo, rows, wave.merged, remote=remote)
             # GRPH-1830. A blocker on a review row, or NOT YET twice on an unchanged head: the
             # server withholds it from `claim_review`, so a reviewer spawned for it can only
             # exit holding nothing. It waits on a person and starts no review child.
@@ -2531,11 +2537,12 @@ def _loop(
             # rebased onto the new trunk before its next CI run. One with a live child is
             # left to that child; a conflict goes to a child with the hunks.
             # `base` is the wave's ref as resolved, `origin/<branch>`, and is passed as is.
-            rebase_siblings(
+            siblings = rebase_siblings(
                 planner, repo, base, wave.merged, live=live, remote=remote,
                 owns=(drain.owns if drain is not None
                       else (lambda r: _in_wave_scope(r, prd, line))),
                 agent_id=agent_id, state=rebased)
+            merge_counts.landed(wave.merged, siblings, rebased)
             # The base moved. A hold whose dependency is done is offered again — the
             # check re-runs against the freshly fetched ref and either lets it through
             # or holds it on whatever is still missing. A dependency that is not done
