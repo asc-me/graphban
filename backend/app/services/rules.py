@@ -167,6 +167,12 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "gate key may find or file only that item. A planner key stays out of GitHub "
          "(GRPH-2771).",
          "enforced", _src("app/mcp_server.py", "Refused"), "code", risk="standard"),
+    Rule("outside_review.request_refused", "review",
+         "An outside review request names a real pull request",
+         "request_review refuses an address that is not a GitHub pull request, a request with "
+         "no acceptance points, and a repository the box cannot read, naming which (GRPH-3048).",
+         "enforced", _src("app/services/outside_review.py", "request_review"), "code",
+         risk="standard"),
     Rule("spec.remote_is_read_only", "plan", "Another deployment's spec is read-only",
          "A spec whose home is another deployment is shown here but cannot be decomposed; "
          "the refusal names its home box.",
