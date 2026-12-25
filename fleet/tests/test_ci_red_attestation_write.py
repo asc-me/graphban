@@ -2,6 +2,10 @@
 
 Sabotage: make `_take_attestation_failure` return False and
 `test_attestation_write_failure_reruns_and_never_bounces` fails — the item is bounced.
+
+GRPH-3027: a rerun GitHub refused reran nothing, so it is not one of the head's reruns.
+Sabotage: have `_rerun_jobs` take every job whatever gh answered and the five
+`refused` tests below fail — three refusals use up the reruns and the job is never rerun.
 """
 from __future__ import annotations
 
@@ -42,24 +46,57 @@ def _cp(out="", rc=0, err=""):
     return subprocess.CompletedProcess([], rc, out, err)
 
 
-def _forge(monkeypatch, log):
-    rollup = {"statusCheckRollup": [
-        {"name": "Security scans", "conclusion": "FAILURE",
-         "detailsUrl": "https://github.com/o/r/actions/runs/9/job/77"}]}
-    calls = []
+#: What `gh run rerun --job` prints, exit 1, while the job's run is still in progress.
+ALREADY_RUNNING = "run 9 cannot be rerun; This workflow is already running"
+FLAKE = "ConnectionResetError: [Errno 104] Connection reset by peer\n"
 
-    def fake(repo, *args, **kw):
-        calls.append(args)
+
+class _GitHub:
+    """A PR whose Security scans job is red.
+
+    `running` puts another job of the same run in progress, which is when `ci_rollup` already
+    reads red. `refusal` is what `gh run rerun` answers with exit 1; "" takes the rerun.
+    """
+
+    def __init__(self, log):
+        self.log, self.running, self.refusal = log, False, ""
+        self.calls: list = []
+        self.events: list = []
+
+    def gh(self, repo, *args, **kw):
+        self.calls.append(args)
         if args[0] == "pr":
-            return _cp(json.dumps(rollup))
+            rollup = [{"name": "Security scans", "conclusion": "FAILURE",
+                       "detailsUrl": "https://github.com/o/r/actions/runs/9/job/77"},
+                      {"name": "Backend tests", "detailsUrl":
+                       "https://github.com/o/r/actions/runs/9/job/78",
+                       **({"status": "IN_PROGRESS", "conclusion": ""} if self.running else
+                          {"status": "COMPLETED", "conclusion": "SUCCESS"})}]
+            return _cp(json.dumps({"statusCheckRollup": rollup}))
         if args[0] == "api":
-            return _cp(log)
+            return _cp(self.log)
+        if args[:2] == ("run", "rerun") and self.refusal:
+            return _cp(rc=1, err=self.refusal)
         return _cp()
 
-    monkeypatch.setattr(propose, "_gh", fake)
+    def reruns(self) -> int:
+        return len([a for a in self.calls if a[:2] == ("run", "rerun")])
+
+    def said(self, event: str) -> list[str]:
+        return [detail for name, detail in self.events if name == event]
+
+
+def _github(monkeypatch, log) -> _GitHub:
+    hub = _GitHub(log)
+    monkeypatch.setattr(propose, "_gh", hub.gh)
     monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", HEAD, "Security scans"))
-    monkeypatch.setattr(until.observe, "emit", lambda *a, **k: None)
-    return calls
+    monkeypatch.setattr(until.observe, "emit",
+                        lambda name, **k: hub.events.append((name, k.get("detail", ""))))
+    return hub
+
+
+def _forge(monkeypatch, log):
+    return _github(monkeypatch, log).calls
 
 
 class _Planner:
@@ -136,6 +173,94 @@ def test_a_real_failure_with_other_text_still_bounces(monkeypatch):
     planner = _Planner()
     _, _, blocked = until._ci_attested([ROW], Path("."), set(), planner=planner, agent_id="P")
     assert blocked == [ROW]
+
+
+def test_a_refused_rerun_is_not_counted_and_a_later_pass_asks_again(monkeypatch):
+    hub = _github(monkeypatch, _log(scans_passed=True))
+    planner, logged = _Planner(), set()
+    hub.refusal = "HTTP 503: Service Unavailable"
+    for _ in range(until_merge.RERUN_REFUSED_LIMIT - 1):
+        assert _read(planner, logged) == ([], [ROW], [])
+    assert not hub.said("review_ci_attestation_rerun")
+    [refused] = hub.said("review_ci_attestation_rerun_refused")
+    assert "HTTP 503: Service Unavailable" in refused and "Not counted as a rerun" in refused
+    hub.refusal = ""
+    for _ in range(until_merge.ATTEST_RERUN_LIMIT + 2):
+        assert _read(planner, logged) == ([], [ROW], [])
+    # Every one of the head's reruns was a rerun GitHub took.
+    took = hub.said("review_ci_attestation_rerun")
+    assert [d.rsplit("(", 1)[1] for d in took] == ["1/3)", "2/3)", "3/3)"]
+    assert hub.reruns() == until_merge.RERUN_REFUSED_LIMIT - 1 + until_merge.ATTEST_RERUN_LIMIT
+    assert "after 3 reruns" in hub.said("review_ci_attestation_held")[0]
+
+
+def test_a_job_refused_while_its_run_is_in_progress_is_rerun_once_the_run_has_finished(
+        monkeypatch):
+    """The probe in GRPH-3027: Security scans red, Backend tests of the same run still going."""
+    hub = _github(monkeypatch, _log(scans_passed=True))
+    planner, logged = _Planner(), set()
+    hub.running, hub.refusal = True, ALREADY_RUNNING
+    passes = until_merge.ATTEST_RERUN_LIMIT + until_merge.RERUN_REFUSED_LIMIT + 2
+    for _ in range(passes):
+        assert _read(planner, logged) == ([], [ROW], [])
+    assert hub.reruns() == passes  # asked every pass, refused every pass
+    assert not hub.said("review_ci_attestation_rerun")
+    assert not hub.said("review_ci_attestation_held")
+    [refused] = hub.said("review_ci_attestation_rerun_refused")
+    assert ALREADY_RUNNING in refused and "still in progress" in refused
+    hub.running, hub.refusal = False, ""
+    assert _read(planner, logged) == ([], [ROW], [])
+    assert hub.calls[-1] == ("run", "rerun", "--job", "77")
+    [took] = hub.said("review_ci_attestation_rerun")
+    assert took.endswith("rerun 77 (1/3)")
+    assert [tool for tool, _ in planner.calls] == ["update_item"]  # the note; never a bounce
+
+
+def test_reruns_refused_with_every_job_finished_end_in_a_hold_that_says_so(monkeypatch):
+    hub = _github(monkeypatch, _log(scans_passed=True))
+    planner, logged = _Planner(), set()
+    hub.refusal = "HTTP 403: Resource not accessible by integration"
+    for _ in range(until_merge.RERUN_REFUSED_LIMIT + 3):
+        assert _read(planner, logged) == ([], [ROW], [])
+    assert hub.reruns() == until_merge.RERUN_REFUSED_LIMIT  # then GitHub is not asked again
+    assert not hub.said("review_ci_attestation_rerun")
+    [held] = hub.said("review_ci_attestation_held")
+    assert "GitHub refused its rerun 3 times" in held and "not bounced" in held
+    assert "bounce" not in [tool for tool, _ in planner.calls]
+
+
+def test_a_refused_transport_flake_rerun_does_not_use_up_the_one_rerun(monkeypatch):
+    hub = _github(monkeypatch, FLAKE)
+    planner, logged = _Planner(), set()
+    hub.running, hub.refusal = True, ALREADY_RUNNING
+    for _ in range(until_merge.RERUN_REFUSED_LIMIT + 2):
+        assert _read(planner, logged) == ([], [ROW], [])
+    assert not hub.said("review_ci_flake_rerun")
+    assert ALREADY_RUNNING in hub.said("review_ci_flake_rerun_refused")[0]
+    hub.running = False  # the run has finished; one more refusal, then GitHub takes it
+    assert _read(planner, logged) == ([], [ROW], [])
+    hub.refusal = ""
+    assert _read(planner, logged) == ([], [ROW], [])
+    assert len(hub.said("review_ci_flake_rerun")) == 1
+    assert "bounce" not in [tool for tool, _ in planner.calls]
+    asked = hub.reruns()
+    # GRPH-1501 as before: the one rerun is spent, a second red at this head goes back.
+    assert _read(planner, logged) == ([], [], [ROW])
+    assert hub.reruns() == asked
+    assert "bounce" in [tool for tool, _ in planner.calls]
+
+
+def test_a_transport_flake_nobody_can_rerun_is_bounced_not_held_forever(monkeypatch):
+    hub = _github(monkeypatch, FLAKE)
+    planner, logged = _Planner(), set()
+    hub.refusal = "HTTP 403: Resource not accessible by integration"
+    for _ in range(until_merge.RERUN_REFUSED_LIMIT - 1):
+        assert _read(planner, logged) == ([], [ROW], [])
+    assert _read(planner, logged) == ([], [], [ROW])
+    assert "bounce" in [tool for tool, _ in planner.calls]
+    assert hub.reruns() == until_merge.RERUN_REFUSED_LIMIT
+    assert "not asked again" in hub.said("review_ci_flake_rerun_refused")[-1]
+    assert not hub.said("review_ci_flake_rerun")
 
 
 # GRPH-3028. Two transport-flake jobs in one run: GitHub takes the first rerun and refuses the

@@ -1874,9 +1874,9 @@ def _take_attestation_failure(planner: Graphban, repo: Path, branch: str, item: 
     The job's own log says the scans were clean and the box did not take the write. That is not
     a branch defect, so it is never bounced and never counts an attempt. The item's record gets
     one note per head saying so. The job is rerun up to `ATTEST_RERUN_LIMIT` times per head;
-    after that the item waits in review until a person or the box acts.
+    after that the item waits in review until a person or the box acts. A rerun GitHub
+    refused reran nothing and is not one of them (GRPH-3027).
     """
-    from . import propose
     if not branch:
         return False
     jobs = _red_jobs_matching(repo, branch, _ATTEST_WRITE_FAILURE,
@@ -1889,25 +1889,109 @@ def _take_attestation_failure(planner: Graphban, repo: Path, branch: str, item: 
     n = 0
     while ("ci_attest_rerun", item, f"{head}#{n + 1}") in logged:
         n += 1
-    if n >= ATTEST_RERUN_LIMIT:
+    refused = _refused_reruns(logged, item, head)
+    if n >= ATTEST_RERUN_LIMIT or refused >= RERUN_REFUSED_LIMIT:
         key = ("ci_attest_held", item, head)
         if key not in logged:
             logged.add(key)
+            why = (f"after {ATTEST_RERUN_LIMIT} reruns" if n >= ATTEST_RERUN_LIMIT else
+                   f"and GitHub refused its rerun {refused} times with every job finished")
             observe.emit("review_ci_attestation_held", item=item, commit=head,
                          detail=f"{item}: attestation write to the box still failing at "
-                                f"{head[:12]} after {ATTEST_RERUN_LIMIT} reruns; scans were "
-                                "clean. Held in review, not bounced.")
+                                f"{head[:12]} {why}; scans were clean. Held in review, not "
+                                "bounced.")
+        return True
+    taken, refusal = _rerun_jobs(repo, jobs)
+    if not taken:
+        # GRPH-3027: nothing was rerun, so nothing is counted. A later pass asks again.
+        _rerun_refused(repo, branch, item, head, logged, jobs, refusal,
+                       "review_ci_attestation_rerun_refused")
         return True
     logged.add(("ci_attest_rerun", item, f"{head}#{n + 1}"))
-    for job in jobs:
-        try:
-            propose._gh(repo, "run", "rerun", "--job", job)
-        except (OSError, subprocess.SubprocessError):
-            break
     observe.emit("review_ci_attestation_rerun", item=item, commit=head,
                  detail=f"{item}: attestation-write failure, not a scan finding, at "
-                        f"{head[:12]}; rerun {','.join(jobs)} ({n + 1}/{ATTEST_RERUN_LIMIT})")
+                        f"{head[:12]}; rerun {','.join(taken)} ({n + 1}/{ATTEST_RERUN_LIMIT})")
     return True
+
+
+#: Refused reruns of one head, counted only with every Actions job finished, before the drain
+#: stops asking GitHub. A refusal while a job is still running is not counted at all.
+RERUN_REFUSED_LIMIT = 3
+
+
+def _rerun_jobs(repo: Path, jobs: list[str]) -> tuple[list[str], str]:
+    """`gh run rerun --job` for each job: the ids GitHub took, and its first refusal.
+
+    GRPH-3027: gh exits non-zero when GitHub refuses, and a refused rerun reran nothing.
+    `ci_rollup` reads red on the first failed job, so the ask can come while the job's run
+    is still in progress.
+    """
+    from . import propose
+    taken: list[str] = []
+    refusal = ""
+    for job in jobs:
+        try:
+            done = propose._gh(repo, "run", "rerun", "--job", job)
+        except (OSError, subprocess.SubprocessError) as exc:
+            refusal = refusal or f"{type(exc).__name__}: {exc}"
+            break
+        if done.returncode == 0:
+            taken.append(job)
+            continue
+        said = [ln.strip() for ln in propose._gh_text(done).splitlines() if ln.strip()]
+        refusal = refusal or (said[0] if said else f"gh exited {done.returncode}")
+    return taken, refusal
+
+
+def _refused_reruns(logged: set, item: str, head: str) -> int:
+    n = 0
+    while ("ci_rerun_refused", item, f"{head}#{n + 1}") in logged:
+        n += 1
+    return n
+
+
+def _actions_running(repo: Path, branch: str) -> bool:
+    """True when an Actions job on the branch's PR has not finished. Unreadable is False."""
+    from . import propose
+    try:
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
+        if done.returncode != 0:
+            return False
+        rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    return any(isinstance(check, dict) and propose.is_actions_job(check)
+               and propose._check_verdict(check) in propose._RUNNING for check in rollup)
+
+
+def _rerun_refused(repo: Path, branch: str, item: str, head: str, logged: set,
+                   jobs: list[str], refusal: str, event: str) -> bool:
+    """Record a rerun GitHub refused (GRPH-3027). True while a later pass should ask again.
+
+    A refusal while an Actions job of the head is still running is not counted: the run
+    finishes by itself and the next ask is a new question. With every job finished, the
+    head gets `RERUN_REFUSED_LIMIT` refusals before the drain stops asking. A refusal never
+    counts as a rerun.
+    """
+    running = _actions_running(repo, branch)
+    n = _refused_reruns(logged, item, head)
+    if not running:
+        n += 1
+        logged.add(("ci_rerun_refused", item, f"{head}#{n}"))
+    again = running or n < RERUN_REFUSED_LIMIT
+    key = ("ci_rerun_refused_said", item, head, running, again)
+    if key not in logged:
+        logged.add(key)
+        if running:
+            then = "a job of the run is still in progress, asked again on a later pass"
+        elif again:
+            then = f"asked again on a later pass ({n}/{RERUN_REFUSED_LIMIT} refusals)"
+        else:
+            then = f"refused {n} times with every job finished, not asked again"
+        observe.emit(event, item=item, commit=head,
+                     detail=f"{item}: GitHub refused the rerun of {','.join(jobs)} at "
+                            f"{head[:12]}: {refusal}. Not counted as a rerun; {then}")
+    return again
 
 
 def _note_attestation_failure(planner: Graphban, item: str, head: str, jobs: list[str],
@@ -1932,58 +2016,47 @@ def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged
                            logs: dict | None = None) -> bool:
     """Rerun a red head's jobs ONCE when every failure was a transport error (GRPH-1501).
 
-    GRPH-3028: GitHub refuses a rerun while a job of the run is in progress, so after it takes
-    one job it may refuse the next. A refused job is not spent: it stays pending, the item
-    waits while the run is in progress, and the job is rerun once GitHub takes it. A job whose
-    rerun GitHub took and which is red again at this head is a real red and is not rerun again.
+    The once is a rerun GitHub took. One it refused is asked again on a later pass (GRPH-3027).
     """
-    from . import propose
     key = ("ci_flake_rerun", item, head)
     if not branch:
         return False
     jobs = transport_flake_jobs(repo, branch, logs)
     if not jobs:
         return False
-
-    def mark(kind: str, job: str) -> tuple:
-        return (kind, item, head, job)
-
     if key in logged:
-        if any(mark("ci_flake_taken", j) in logged for j in jobs):
+        # GRPH-3028: a job whose rerun GitHub took and which is red again is a real red.
+        # A job GitHub refused beside a taken one is still owed its rerun.
+        if any(("ci_flake_taken", item, head, j) in logged for j in jobs):
             return False
-        jobs = [j for j in jobs if mark("ci_flake_pending", j) in logged]
+        jobs = [j for j in jobs if ("ci_flake_pending", item, head, j) in logged]
         if not jobs:
             return False
+    taken, refusal = _rerun_jobs(repo, jobs)
+    if not taken:
+        # GRPH-3027: a refused rerun does not use up the head's one rerun. The item waits
+        # and a later pass asks again; refused past the limit, the red is handled as a red.
+        if _rerun_refused(repo, branch, item, head, logged, jobs, refusal,
+                          "review_ci_flake_rerun_refused"):
+            return True
+        logged.add(key)
+        return False
     logged.add(key)
-    taken: list[str] = []
-    refused: list[tuple[str, str]] = []
-    for job in jobs:
-        try:
-            done = propose._gh(repo, "run", "rerun", "--job", job)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        if done.returncode == 0:
-            taken.append(job)
-            logged.add(mark("ci_flake_taken", job))
-            logged.discard(mark("ci_flake_pending", job))
-        else:
-            line = next((ln.strip() for ln in propose._gh_text(done).splitlines()
-                         if ln.strip()), "")
-            refused.append((job, line))
-    if taken:
-        observe.emit("review_ci_flake_rerun", item=item, commit=head,
-                     detail=f"{item}: CI died on a transport error at {head[:12]}; rerun {','.join(taken)}")
-    if refused:
-        # Pending only while a rerun of this head is in flight to hold the run in progress.
-        in_flight = any(e[:3] == ("ci_flake_taken", item, head) for e in logged)
-        if in_flight:
-            for job, _ in refused:
-                logged.add(mark("ci_flake_pending", job))
+    for job in taken:
+        logged.add(("ci_flake_taken", item, head, job))
+        logged.discard(("ci_flake_pending", item, head, job))
+    observe.emit("review_ci_flake_rerun", item=item, commit=head,
+                 detail=f"{item}: CI died on a transport error at {head[:12]}; rerun {','.join(taken)}")
+    left = [j for j in jobs if j not in taken]
+    if left:
+        # GRPH-3028: GitHub took some and refused the rest, usually because the run is now in
+        # progress. Not spent: waited on, and rerun once the run has finished.
+        for job in left:
+            logged.add(("ci_flake_pending", item, head, job))
         observe.emit("review_ci_flake_rerun_refused", item=item, commit=head,
-                     detail=f"{item}: GitHub refused the rerun of "
-                            f"{','.join(j for j, _ in refused)} at {head[:12]}"
-                            + ("; rerun once the run has finished" if in_flight else "")
-                            + f". gh: {'; '.join(l for _, l in refused)}")
+                     detail=f"{item}: GitHub refused the rerun of {','.join(left)} at "
+                            f"{head[:12]}: {refusal}. Taken: {','.join(taken)}; rerun {','.join(left)} "
+                            "once the run has finished")
     return True
 
 
