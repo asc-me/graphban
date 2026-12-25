@@ -28,13 +28,23 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 import httpx
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Installation, InstallationCatalog, SyncLink, SyncProject, utcnow
+from app.models import (
+    Installation,
+    InstallationCatalog,
+    InstallationToken,
+    SyncLink,
+    SyncProject,
+    utcnow,
+)
+from app.security import secrets as secret_store
 from app.services import origin_app, projects
 from app.services.code_sync import NotLinked, _console_auth
 from app.services.project_sync_client import CONTRACT, RELEASE_BEFORE_REQUEST, TIMEOUT
@@ -294,6 +304,8 @@ class TokenResult:
     reset_at: str | None = None
     #: The org answered that it cannot mint. No further pull is made for this installation.
     org_secret_gone: bool = False
+    #: `forge_token` only: the token came from the box's cache and no request was made.
+    cached: bool = False
 
 
 def _mint_origin_here(db: Session, inst: Installation, repo_name: str,
@@ -313,7 +325,7 @@ def _mint_origin_here(db: Session, inst: Installation, repo_name: str,
                         if e.reset_at else None)
             return TokenResult(status="refused", reason="rate_limited", detail=e.detail,
                                reset_at=reset_at, forge="origin", holder="box")
-        unknown = e.code in ("origin_unreachable", "origin_error")
+        unknown = e.code in (origin_app.UNREACHABLE, "origin_error")
         return TokenResult(status="unknown" if unknown else "refused",
                            reason=e.code, detail=e.detail, forge="origin", holder="box")
     return TokenResult(status="ok", token=minted.token,
@@ -382,3 +394,106 @@ def installation_token(db: Session, *, installation_id: str, repo: str,
     holder = data.get("holder")
     return TokenResult(status="refused", reason=detail,
                        holder=holder if isinstance(holder, str) else None)
+
+
+# ---- the on-demand token cache (GRPH-2870) ---------------------------------------------------
+
+def _expiry(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _aware(when: datetime) -> datetime:
+    # SQLite hands a timezone column back naive; it was written as UTC.
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def forge_token(db: Session, *, installation_id: str, repo: str, now: datetime | None = None,
+                transport: httpx.BaseTransport | None = None) -> TokenResult:
+    """A token for one forge call on `repo`, minted only when the box has none that is live.
+
+    The same on-demand rule for every forge — GitHub, GitLab and Origin: the box mints when
+    its cached token for this installation and repository is missing or past `expires_at`,
+    and reuses it otherwise. There is no refresh timer. The token a call started with is the
+    caller's to keep; a later mint replaces only the cache. So a drain that outlives one
+    token (Origin's last 15 minutes) does not abort — its next call here mints a new one.
+
+    Every refusal `installation_token` makes before a request (no row, a connector this box
+    does not know, an org secret that is gone, a repository that is not `host/owner/name`) is
+    made here first, so a stopped installation never hands out a cached token. A minted token
+    whose expiry this box cannot read is returned and not cached.
+    """
+    now = _aware(now or utcnow())
+    inst = db.get(Installation, installation_id)
+    try:
+        repo_name = projects.normalize_repo_url(repo)
+    except ValueError:
+        repo_name = ""
+    refused_first = (inst is None or inst.connector not in projects.KNOWN_CONNECTORS
+                     or inst.token_stop or not repo_name)
+    if not refused_first and inst.connector == "origin" and origin_app.holds_key(db, inst.id):
+        # The box is the holder: its own grant rule is a refusal before any request too.
+        refused_first = repo_name not in {g.repo_url for g in inst.grants}
+    if refused_first:
+        return installation_token(db, installation_id=installation_id, repo=repo,
+                                  transport=transport)
+    row = _cached(db, inst.id, repo_name)
+    if row is not None and _aware(row.expires_at) > now:
+        held = secret_store.decrypt(row.token)
+        if held:  # unreadable (a rotated SECRET_ENCRYPTION_KEY) is a missing cache: mint
+            return TokenResult(status="ok", token=held,
+                               expires_at=_aware(row.expires_at).isoformat(), forge=row.forge,
+                               cached=True)
+    out = installation_token(db, installation_id=installation_id, repo=repo,
+                             transport=transport)
+    if out.status != "ok":
+        return out
+    expires = _expiry(out.expires_at)
+    if expires is None or expires <= now:
+        log.info("installations token for %s: expiry unreadable or past, not cached", inst.id)
+        return out
+    sealed = secret_store.encrypt(out.token)
+    for _ in range(2):
+        row = _cached(db, inst.id, repo_name)
+        if row is not None:
+            row.token, row.forge, row.expires_at, row.minted_at = sealed, out.forge, expires, now
+            break
+        try:
+            with db.begin_nested():
+                db.add(InstallationToken(installation_id=inst.id, repo=repo_name, token=sealed,
+                                         forge=out.forge, expires_at=expires, minted_at=now))
+            break
+        except IntegrityError:
+            # Two calls minted with an empty cache. Both tokens are valid and neither call
+            # waited; the cache keeps whichever arrives last, so read the row and overwrite.
+            continue
+    db.commit()
+    return out
+
+
+def _cached(db: Session, installation_id: str, repo_name: str) -> InstallationToken | None:
+    return db.scalar(select(InstallationToken).where(
+        InstallationToken.installation_id == installation_id,
+        InstallationToken.repo == repo_name))
+
+
+def forget_token(db: Session, *, installation_id: str, repo: str) -> bool:
+    """Drop the cached token for one installation and repository, so the next `forge_token`
+    call mints. For a caller whose forge answered 401 to a token the cache still calls live
+    (revoked, or a key that was replaced): without this the dead token would be handed out
+    until `expires_at`. Returns whether a row was dropped. Commits."""
+    try:
+        repo_name = projects.normalize_repo_url(repo)
+    except ValueError:
+        return False
+    row = _cached(db, installation_id, repo_name) if repo_name else None
+    if row is None:
+        return False
+    db.delete(row)
+    db.commit()
+    return True

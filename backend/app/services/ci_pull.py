@@ -1134,7 +1134,9 @@ def _poll_origin(db: Session, clock: float) -> None:
             continue
         _mark_polled(key, clock)
         from app.services import installation_sync
-        minted = installation_sync.installation_token(db, installation_id=inst.id, repo=repo)
+        # On demand (GRPH-2870): the cached token while it is live, a mint once it is missing
+        # or past `expires_at`. A poll that outlives one 15-minute token mints on its next call.
+        minted = installation_sync.forge_token(db, installation_id=inst.id, repo=repo)
         if minted.reason == "rate_limited":
             # The holder is inside a forge backoff: no Origin call for this identity before it.
             with _lock:
@@ -1154,6 +1156,10 @@ def _poll_origin(db: Session, clock: float) -> None:
             continue
         owner, name = _origin_owner_name(repo)
         fetched = _fetch_origin(owner, name, sha, minted.token)
+        if fetched.status == 401:
+            # Origin no longer takes this token though the cache calls it live: the next
+            # poll mints instead of handing the dead one out until it expires.
+            installation_sync.forget_token(db, installation_id=inst.id, repo=repo)
         if fetched.backoff:
             with _lock:
                 _origin_backoff[inst.id] = max(_origin_backoff.get(inst.id, 0.0),
@@ -1195,7 +1201,8 @@ def _fetch_origin(owner: str, name: str, sha: str, token: str) -> _Fetched:
         return _Fetched(problem=f"the box could not read Origin checks: origin_rate_limited "
                                 f"until {reset}", backoff=wait)
     if status != 200:
-        return _Fetched(problem=f"the box could not read Origin checks: Origin answered {status}")
+        return _Fetched(problem=f"the box could not read Origin checks: Origin answered {status}",
+                        status=status)
     try:
         body = resp.json()
     except (ValueError, TypeError):

@@ -143,6 +143,9 @@ STATUS_WRITERS = {
 RAW_UPDATE_EXEMPT = {
     ("app/services/fleet.py", "_record_lease"):
         "heartbeat: writes claimed_at, updated_at, a committed-on note and head_commit only",
+    ("app/services/items.py", "lock_review_row"):
+        "takes SQLite's writer lock by writing review_takes back to itself; "
+        "changes no status or holder",
 }
 _WATCHED_ATTRS = {"status", "claimed_by", "review_claimed_by"}
 

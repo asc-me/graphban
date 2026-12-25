@@ -35,6 +35,12 @@ returned or logged.
 **A rate limit is `origin_rate_limited` with its reset**, and no further Origin call for
 that identity (the app id and its installation) is made before the reset: `exchange` answers
 from the record without a request. The record is this process's, like the CI pull's backoff.
+
+**A timeout or a 5xx is not a rejection** (GRPH-2869). Origin gave no verdict on the app id
+or the key, so both are `origin_unreachable`: "Origin could not be reached (…). Try again."
+A rejection — Origin answered and said no — is `origin_refused` or `origin_error` and quotes
+Origin's own error text. The two never share a sentence, so a person who reads "try again"
+is not being told their key was refused.
 """
 from __future__ import annotations
 
@@ -75,6 +81,8 @@ RATE_LIMIT_DEFAULT = timedelta(seconds=60)
 #: Origin's own error text is quoted up to this many characters.
 ORIGIN_ERROR_MAX = 300
 RATE_LIMITED = "origin_rate_limited"
+#: Origin gave no verdict: no answer in time, no connection, or a 5xx. Not a rejection.
+UNREACHABLE = "origin_unreachable"
 
 #: The refusal code (the contract's `origin_installation_required`).
 INSTALLATION_REQUIRED = "origin_installation_required"
@@ -115,6 +123,14 @@ class OriginAppError(Exception):
 class OriginTestMintFailed(OriginAppError):
     """The one test mint an install makes did not return a token, so nothing was saved.
     `code`, `origin_error` and `reset_at` are the failed mint's own."""
+
+
+def _unreachable(how: str, *, origin_error: str = "") -> OriginAppError:
+    """Origin could not be reached, and to try again: the one sentence for a timeout, a failed
+    connection and a 5xx. It never quotes Origin's text — what a failing server or a gateway
+    says is not Origin's answer about this app — but `origin_error` keeps it for the record."""
+    return OriginAppError(UNREACHABLE, f"Origin could not be reached ({how}). Try again.",
+                          origin_error=origin_error)
 
 
 # ---- the key --------------------------------------------------------------------------------
@@ -380,8 +396,10 @@ def exchange(app_id: str, origin_installation_id: str, key: Ed25519PrivateKey, *
     The one call to Origin's create-installation-access-token endpoint: `mint` makes it with
     the stored key, `install` makes it with the uploaded key before anything is saved. Reads
     and writes no row. Raises `OriginAppError` naming why — with Origin's own error text when
-    Origin gave one — when Origin refuses, does not answer, rate-limits, or answers without an
-    `oit_` token. Inside a recorded rate limit it raises `origin_rate_limited` without a request.
+    Origin gave one — when Origin refuses, rate-limits, or answers without an `oit_` token.
+    A timeout, a failed connection and a 5xx are `origin_unreachable` ("could not be reached
+    … Try again"), never worded as a rejection. Inside a recorded rate limit it raises
+    `origin_rate_limited` without a request.
     """
     now = _aware(now or utcnow())
     identity = (app_id, origin_installation_id)
@@ -395,8 +413,7 @@ def exchange(app_id: str, origin_installation_id: str, key: Ed25519PrivateKey, *
             resp = client.post(url, headers={"Authorization": f"Bearer {signed}",
                                              "Accept": "application/json"})
     except httpx.HTTPError as exc:
-        raise OriginAppError("origin_unreachable",
-                             f"Origin did not answer ({type(exc).__name__})") from None
+        raise _unreachable(type(exc).__name__) from None
     if resp.status_code not in (200, 201):
         said = origin_error_text(resp, never=(signed,))
         quoted = f' Origin said: "{said}".' if said else ""
@@ -406,6 +423,8 @@ def exchange(app_id: str, origin_installation_id: str, key: Ed25519PrivateKey, *
                 _rate_limited_until[identity] = max(
                     until, _rate_limited_until.get(identity, until))
             raise _rate_limited(until, asked=True, origin_error=said)
+        if resp.status_code >= 500:
+            raise _unreachable(f"it answered {resp.status_code}", origin_error=said)
         if resp.status_code in (401, 403):
             raise OriginAppError(
                 "origin_refused",

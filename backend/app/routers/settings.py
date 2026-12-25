@@ -408,8 +408,9 @@ def _install_origin_app(db: Session, user: User, body: OriginAppKeyIn, *,
     The upload is parsed before Origin is called (GRPH-2868): one that does not parse as an
     Ed25519 private key is refused with 422, the refusal says the key is malformed, and no
     request to Origin is made. Once the key parses, a failed test mint shows Origin's own
-    error text. Every refusal rolls back, so a refused install leaves no installation and no
-    key."""
+    error text. A test mint Origin never judged (a timeout, a 5xx) is worded apart from that
+    rejection: it says Origin could not be reached and to try again (GRPH-2869). Every
+    refusal rolls back, so a refused install leaves no installation and no key."""
     try:
         row = origin_app.install(db, app_id=body.app_id,
                                  origin_installation_id=body.origin_installation_id,
@@ -420,9 +421,13 @@ def _install_origin_app(db: Session, user: User, body: OriginAppKeyIn, *,
         meta = {"code": exc.code, "origin_error": exc.origin_error}
         if exc.reset_at is not None:
             meta["reset_at"] = exc.reset_at.isoformat()
-        raise errors.Refused(
-            422, f"The test token mint failed, so nothing was saved. {exc.detail}",
-            rule_id="installation.origin_test_mint", meta=meta) from None
+        if exc.code == origin_app.UNREACHABLE:
+            detail = (f"{exc.detail} Nothing was saved, and Origin did not reject the app id "
+                      f"or the key.")
+        else:
+            detail = f"The test token mint failed, so nothing was saved. {exc.detail}"
+        raise errors.Refused(422, detail, rule_id="installation.origin_test_mint",
+                             meta=meta) from None
     except origin_app.OriginAppError as exc:
         db.rollback()
         if exc.code == origin_app.INSTALLATION_REQUIRED:

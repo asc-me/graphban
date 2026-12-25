@@ -620,3 +620,177 @@ def test_hosted_refuses_both_routes(client, auth, monkeypatch, method, path):
 @pytest.mark.parametrize("method,path", [("GET", ""), ("POST", "/pull")])
 def test_the_routes_need_a_logged_in_person(client, method, path):
     assert client.request(method, f"{BASE}{path}").status_code == 401
+
+
+# ---- the on-demand token cache (GRPH-2870, P136 "Origin" part 8) ----------------------------
+
+ORIGIN_REPO = "https://cursor.com/codebase/app"
+ORIGIN_1 = "org_ORIGIN_FIRST_TOKEN_MUST_NOT_LEAK"
+ORIGIN_2 = "org_ORIGIN_SECOND_TOKEN_MUST_NOT_LEAK"
+
+
+def _at(minute: int):
+    from datetime import datetime, timezone
+    return datetime(2026, 12, 24, 14, minute, tzinfo=timezone.utc)
+
+
+def _origin(console, token: str, expires: str) -> None:
+    console.token_answer = (200, {"token": token, "expires_at": expires, "forge": "origin"})
+
+
+def _forge(db, console, now, ins_id="ins_o", repo=ORIGIN_REPO):
+    out = sync.forge_token(db, installation_id=ins_id, repo=repo, now=now,
+                           transport=console.transport())
+    db.expire_all()
+    return out
+
+
+def test_an_origin_token_that_expires_mid_drain_is_minted_again_on_the_next_call(
+        db, console, linked):
+    """Acceptance: a drain whose Origin token expires mid-run mints a new token on its next
+    Origin call and does not abort. Origin tokens last 15 minutes; this drain runs 40."""
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    _origin(console, ORIGIN_1, "2026-12-24T14:15:00Z")
+
+    first = _forge(db, console, _at(0))
+    assert first.status == "ok" and first.token == ORIGIN_1 and not first.cached
+    held = first.token  # the call in progress keeps the token it started with
+
+    # Inside the token's life every Origin call reuses it: no request, no timer.
+    again = _forge(db, console, _at(14))
+    assert again.status == "ok" and again.token == ORIGIN_1 and again.cached
+    assert len(console.token_calls()) == 1
+
+    # Past `expires_at`: the next Origin call mints, and the drain carries on.
+    _origin(console, ORIGIN_2, "2026-12-24T14:31:00Z")
+    after = _forge(db, console, _at(16))
+    assert after.status == "ok" and after.token == ORIGIN_2 and not after.cached
+    assert after.forge == "origin" and len(console.token_calls()) == 2
+    assert held == ORIGIN_1  # the mint replaced the cache, not the caller's token
+
+    later = _forge(db, console, _at(30))
+    assert later.token == ORIGIN_2 and later.cached and len(console.token_calls()) == 2
+    assert ORIGIN_2 not in repr(later)
+
+
+def test_the_cache_holds_the_token_encrypted_per_repository(db, console, linked):
+    from app.models import InstallationToken
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    _origin(console, ORIGIN_1, "2026-12-24T14:15:00Z")
+
+    _forge(db, console, _at(0))
+    _forge(db, console, _at(1), repo="https://cursor.com/codebase/other")
+
+    rows = db.query(InstallationToken).order_by(InstallationToken.repo).all()
+    assert [r.repo for r in rows] == ["cursor.com/codebase/app", "cursor.com/codebase/other"]
+    assert len(console.token_calls()) == 2
+    if secrets.encryption_enabled():
+        assert all(ORIGIN_1 not in r.token for r in rows)
+
+
+def test_a_failed_mint_after_expiry_hands_out_no_expired_token(db, console, linked):
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    _origin(console, ORIGIN_1, "2026-12-24T14:15:00Z")
+    _forge(db, console, _at(0))
+
+    console.answer = httpx.ConnectError("down")
+    out = _forge(db, console, _at(20))
+
+    assert out.status == "unknown" and out.token is None
+
+
+def test_a_stopped_installation_hands_out_no_cached_token(db, console, linked):
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    _origin(console, ORIGIN_1, "2026-12-24T14:15:00Z")
+    _forge(db, console, _at(0))
+    db.get(Installation, "ins_o").token_stop = "org_secret_missing"
+    db.commit()
+
+    out = _forge(db, console, _at(1))
+
+    assert out.status == "refused" and out.org_secret_gone and out.token is None
+    assert len(console.token_calls()) == 1
+
+
+def test_a_token_with_an_unreadable_expiry_is_used_once_and_not_cached(db, console, linked):
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    _origin(console, ORIGIN_1, "soon")
+
+    assert _forge(db, console, _at(0)).token == ORIGIN_1
+    assert _forge(db, console, _at(1)).cached is False
+    assert len(console.token_calls()) == 2
+
+
+def test_github_follows_the_same_on_demand_rule(db, console, linked):
+    console.put("ins_a")
+    _pull(db, console)
+
+    first = _forge(db, console, _at(0), ins_id="ins_a", repo="https://github.com/Acme/App.git")
+    second = _forge(db, console, _at(59), ins_id="ins_a", repo="github.com/acme/app")
+
+    assert first.token == second.token == MINTED and second.cached
+    assert len(console.token_calls()) == 1
+
+
+def test_two_calls_that_mint_with_an_empty_cache_both_get_a_token_and_the_last_is_cached(
+        db, console, linked, monkeypatch):
+    """Another call cached its own mint between this call's read and its write. Neither
+    waited and neither fails: this call keeps its token, and the cache keeps the last one."""
+    from app.models import InstallationToken
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    _origin(console, ORIGIN_1, "2026-12-24T14:15:00Z")
+    real, reads = sync._cached, []
+
+    def stale(db, installation_id, repo_name):
+        reads.append(repo_name)
+        if len(reads) == 2:  # the other call's row lands after this call looked
+            db.add(InstallationToken(installation_id=installation_id, repo=repo_name,
+                                     token=secrets.encrypt(ORIGIN_2), forge="origin",
+                                     expires_at=_at(14), minted_at=_at(0)))
+            db.flush()
+            return None
+        return real(db, installation_id, repo_name)
+
+    monkeypatch.setattr(sync, "_cached", stale)
+    out = _forge(db, console, _at(0))
+    monkeypatch.setattr(sync, "_cached", real)
+
+    assert out.status == "ok" and out.token == ORIGIN_1 and len(reads) == 3
+    [row] = db.query(InstallationToken).all()
+    assert secrets.decrypt(row.token) == ORIGIN_1
+    again = _forge(db, console, _at(5))
+    assert again.cached and again.token == ORIGIN_1 and len(console.token_calls()) == 1
+
+
+def test_a_cached_token_the_box_can_no_longer_read_is_minted_again(db, console, linked):
+    from app.models import InstallationToken
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    _origin(console, ORIGIN_1, "2026-12-24T14:15:00Z")
+    _forge(db, console, _at(0))
+    db.query(InstallationToken).one().token = ""
+    db.commit()
+
+    out = _forge(db, console, _at(1))
+
+    assert out.token == ORIGIN_1 and not out.cached and len(console.token_calls()) == 2
+
+
+def test_forgetting_a_token_makes_the_next_call_mint(db, console, linked):
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    _origin(console, ORIGIN_1, "2026-12-24T14:15:00Z")
+    _forge(db, console, _at(0))
+
+    assert sync.forget_token(db, installation_id="ins_o", repo=ORIGIN_REPO) is True
+    assert sync.forget_token(db, installation_id="ins_o", repo=ORIGIN_REPO) is False
+    _origin(console, ORIGIN_2, "2026-12-24T14:20:00Z")
+    out = _forge(db, console, _at(5))
+
+    assert out.token == ORIGIN_2 and not out.cached and len(console.token_calls()) == 2

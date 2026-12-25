@@ -290,6 +290,33 @@ def test_a_box_that_holds_the_key_mints_without_asking_the_console(ed_key):
     assert len(origin.calls) == 1
 
 
+def test_a_box_held_origin_token_is_reused_until_it_expires_and_then_minted_again(ed_key):
+    """GRPH-2870, the box as the holder: one Origin mint serves every call inside the
+    token's life, the first call past `expires_at` mints again, and a repository whose
+    grant was taken away gets no cached token."""
+    from app.models import InstallationGrant
+    iid = _stored(ed_key)
+    start = datetime.now(timezone.utc)
+    origin = Origin(ed_key.public_key(), expires_at=(start + timedelta(minutes=15)).isoformat())
+    with SessionLocal() as db:
+        first = sync.forge_token(db, installation_id=iid, repo=REPO, now=start,
+                                 transport=origin.transport)
+        assert first.status == "ok" and first.token == MINTED and not first.cached
+        soon = sync.forge_token(db, installation_id=iid, repo=REPO,
+                                now=start + timedelta(minutes=1), transport=origin.transport)
+        assert soon.token == MINTED and soon.cached and len(origin.calls) == 1
+        late = sync.forge_token(db, installation_id=iid, repo=REPO,
+                                now=start + timedelta(minutes=16), transport=origin.transport)
+        assert late.status == "ok" and not late.cached and len(origin.calls) == 2
+
+        db.query(InstallationGrant).filter_by(installation_id=iid, repo_url=REPO).delete()
+        db.commit()
+        gone = sync.forge_token(db, installation_id=iid, repo=REPO,
+                                now=start + timedelta(minutes=1), transport=origin.transport)
+    assert gone.status == "refused" and gone.reason == "repo_not_granted" and gone.token is None
+    assert len(origin.calls) == 2
+
+
 # ---- the test mint before the save (GRPH-2866) ------------------------------------------------
 
 NEW_ROUTE = "/api/settings/installations/origin-app"
@@ -364,8 +391,8 @@ def test_a_failed_test_mint_stores_no_key_on_an_installation_that_already_exists
 @pytest.mark.parametrize("origin_kw,code,named", [
     ({"status": 403, "error": {"error": "app suspended"}}, "origin_refused", "app suspended"),
     ({"status": 422, "error": "no such app"}, "origin_error", "no such app"),
-    ({"status": 503, "error": {"detail": "upstream timeout"}}, "origin_error",
-     "upstream timeout"),
+    ({"status": 503, "error": {"detail": "upstream timeout"}}, "origin_unreachable",
+     "it answered 503"),
     ({"raises": httpx.ConnectTimeout("slow")}, "origin_unreachable", "ConnectTimeout"),
     ({"token": "ghs_not_origin"}, "origin_not_installation_token", "oit_"),
 ])
@@ -794,3 +821,124 @@ def test_an_install_missing_an_id_is_refused_without_echoing_the_key(
     assert "app id" in r.json()["detail"]
     assert origin.calls == []
     assert _saved() == ([], [])
+
+
+# ---- a timeout or a 5xx is not a rejection (GRPH-2869) -----------------------------------------
+
+UNREACHED = "Origin could not be reached"
+
+#: Every way Origin gives no verdict: it does not answer, or a server in front of it fails.
+NO_VERDICT = [
+    {"raises": httpx.ConnectTimeout("slow")},
+    {"raises": httpx.ReadTimeout("slow")},
+    {"raises": httpx.ConnectError("refused")},
+    {"status": 500, "error": {"message": "internal error"}},
+    {"status": 502, "error": "<html><body>Bad Gateway</body></html>"},
+    {"status": 503, "error": {"detail": "upstream timeout"}},
+    {"status": 504, "error": "gateway timeout"},
+]
+#: Origin answered and said no. Each carries the text Origin gave.
+REJECTIONS = [
+    ({"status": 401, "error": {"message": "app app_1 is not installed in this namespace"}},
+     "app app_1 is not installed in this namespace"),
+    ({"status": 403, "error": {"error": "app suspended"}}, "app suspended"),
+    ({"status": 404, "error": {"error": {"message": "installation oin_1 not found"}}},
+     "installation oin_1 not found"),
+    ({"status": 422, "error": "no such app"}, "no such app"),
+]
+
+
+@pytest.mark.parametrize("origin_kw", NO_VERDICT)
+def test_a_timeout_or_a_5xx_says_origin_could_not_be_reached_and_to_try_again(ed_key, origin_kw):
+    origin = Origin(ed_key.public_key(), **origin_kw)
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, origin)
+        db.commit()
+    assert exc.value.code == origin_app.UNREACHABLE == "origin_unreachable"
+    assert exc.value.detail.startswith(UNREACHED) and exc.value.detail.endswith("Try again.")
+    # Not worded as a rejection: nothing Origin "said", "refused" or "answered <status>.".
+    assert "Origin said" not in exc.value.detail and "refused" not in exc.value.detail
+    assert _saved() == ([], [])
+
+
+@pytest.mark.parametrize("origin_kw,said", REJECTIONS)
+def test_a_rejection_shows_origins_error_text_and_never_says_unreachable(ed_key, origin_kw, said):
+    origin = Origin(ed_key.public_key(), **origin_kw)
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, origin)
+        db.commit()
+    assert exc.value.code in ("origin_refused", "origin_error")
+    assert exc.value.origin_error == said and f'Origin said: "{said}".' in exc.value.detail
+    assert UNREACHED not in exc.value.detail and "Try again" not in exc.value.detail
+
+
+def test_a_5xx_keeps_what_the_server_said_on_the_record_and_out_of_the_sentence(ed_key):
+    origin = Origin(ed_key.public_key(), status=503, error={"detail": "upstream timeout"})
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, origin)
+    assert exc.value.origin_error == "upstream timeout"
+    assert exc.value.detail == "Origin could not be reached (it answered 503). Try again."
+
+
+@pytest.mark.parametrize("origin_kw", [{"raises": httpx.ReadTimeout("slow")},
+                                       {"status": 503, "error": {"detail": "upstream timeout"}}])
+def test_the_route_says_origin_could_not_be_reached_which_is_not_the_rejections_message(
+        client, auth, ed_key, monkeypatch, origin_kw):
+    """The acceptance. The same form, the same key: a timeout or a 5xx is told to try again,
+    and a rejection is shown Origin's error text. Neither message contains the other's."""
+    attempt = {"app_id": "app_1", "origin_installation_id": "oin_1",
+               "private_key": _pem(ed_key), "account_label": "acme"}
+    with monkeypatch.context() as patch:  # undone, so the second Origin below is the one asked
+        origin = _live(ed_key.public_key(), **origin_kw).install(patch)
+        r = client.post(NEW_ROUTE, headers=auth, json=attempt)
+    assert r.status_code == 422, r.text
+    unreached = r.json()["detail"]
+    assert r.json()["rule_id"] == "installation.origin_test_mint"
+    assert unreached.startswith(UNREACHED) and "Try again." in unreached
+    assert "Nothing was saved" in unreached
+    assert "The test token mint failed" not in unreached and "Origin said" not in unreached
+    assert "PRIVATE KEY" not in r.text and origin.calls[0]["jwt"] not in r.text
+    assert len(origin.calls) == 1 and _saved() == ([], [])
+
+    said = "app app_1 is not installed in this namespace"
+    origin = _live(ed_key.public_key(), status=401, error={"message": said}).install(monkeypatch)
+    r = client.post(NEW_ROUTE, headers=auth, json=attempt)
+    assert r.status_code == 422, r.text
+    assert len(origin.calls) == 1
+    rejected = r.json()["detail"]
+    assert rejected.startswith("The test token mint failed") and said in rejected
+    assert UNREACHED not in rejected and "Try again" not in rejected
+    assert _saved() == ([], [])
+
+
+def test_the_existing_installation_route_says_origin_could_not_be_reached_and_stores_no_key(
+        client, auth, ed_key, monkeypatch):
+    iid = _origin_install()
+    _live(ed_key.public_key(), raises=httpx.ConnectTimeout("slow")).install(monkeypatch)
+    r = client.post(ROUTE.format(iid), headers=auth, json={
+        "app_id": "app_1", "origin_installation_id": "oin_1", "private_key": _pem(ed_key)})
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"].startswith(UNREACHED) and "Try again." in r.json()["detail"]
+    [inst], keys = _saved()
+    assert keys == [] and inst.key_fingerprint is None
+
+
+def test_a_box_held_mint_origin_could_not_reach_is_unknown_not_refused(ed_key):
+    """A drain's token call: a 5xx is `unknown` naming `origin_unreachable`, as a timeout is;
+    a rejection is `refused`."""
+    iid = _stored(ed_key)
+    with SessionLocal() as db:
+        for origin_kw in ({"status": 503, "error": {"detail": "upstream timeout"}},
+                          {"raises": httpx.ReadTimeout("slow")}):
+            out = sync.installation_token(db, installation_id=iid, repo=REPO,
+                                          transport=Origin(ed_key.public_key(),
+                                                           **origin_kw).transport)
+            assert (out.status, out.reason) == ("unknown", "origin_unreachable"), out
+            assert out.detail.startswith(UNREACHED) and out.token is None
+        out = sync.installation_token(
+            db, installation_id=iid, repo=REPO,
+            transport=Origin(ed_key.public_key(), status=401).transport)
+    assert (out.status, out.reason) == ("refused", "origin_refused"), out
