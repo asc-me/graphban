@@ -194,7 +194,7 @@ def _pair(db: Session, conn: OAuthConnection, bound_to: str) -> dict:
     refresh = _store(db, conn, "refresh", REFRESH_PREFIX, timedelta(days=IDLE_DAYS), bound_to)
     conn.last_used_at = _now()
     db.commit()
-    return {"access_token": access, "token_type": "Bearer",
+    return {"access_token": access, "token_type": "Bearer",  # nosec B105 — the RFC 6749 token type name, not a secret
             "expires_in": int(ACCESS_TTL.total_seconds()), "refresh_token": refresh,
             "scope": conn.scope}
 
