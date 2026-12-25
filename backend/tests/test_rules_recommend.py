@@ -54,8 +54,15 @@ def _add_release_doc(db, path="docs/release.md"):
     db.commit()
 
 
+def _grant_github(db):
+    from app.services import projects as projects_svc
+    projects_svc.save_installation(db, connector="github", shelf="forge", account_label="acme",
+                                   grants=[{"project_id": PID, "repo_url": "github.com/acme/app"}])
+    db.commit()
+
+
 def _connect_github(db, monkeypatch, titles):
-    platform_svc.connect_github(db, PID, account="acme", repo="acme/app")
+    _grant_github(db)
     monkeypatch.setattr(rr, "_fetch_pr_titles", lambda repo: titles)
     rr.clear_cache()
 
@@ -67,7 +74,10 @@ def test_sources_always_listed(client, auth):
 
 
 def test_github_disconnected_reports_not_connected_and_no_pr_suggestion(client, auth, db):
-    platform_svc.disconnect_github(db, PID)
+    # The old per-project account string is not a connection (GRPH-P136).
+    cfg = platform_svc.get_config(db, PID)
+    cfg.github_connected, cfg.github_account, cfg.github_repo = True, "acme", "acme/app"
+    db.commit()
     body = _rec(client, auth)
     gh = _state(body, "github")
     assert gh["state"] == "not_available" and gh["reason"] == "not_connected"
@@ -84,7 +94,7 @@ def test_github_connected_produces_pr_title_suggestion(client, auth, db, monkeyp
 
 
 def test_github_fetch_failure_is_reported(client, auth, db, monkeypatch):
-    platform_svc.connect_github(db, PID, account="acme", repo="acme/app")
+    _grant_github(db)
 
     def boom(repo):
         raise RuntimeError("down")
