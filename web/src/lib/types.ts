@@ -3509,6 +3509,26 @@ export interface LiveStages {
   stages: LiveStageCount[];
 }
 
+/** How a room's project relates to the filter's project: itself, it links out, it is linked in, or both. */
+export type LiveRoomDirection = "self" | "out" | "in" | "both";
+
+/** One room on GET /live/rooms: a project in the filter set and its full Live board. */
+export interface LiveRoom {
+  project_id: string;
+  name: string;
+  direction: LiveRoomDirection;
+  board: LiveBoard;
+}
+
+/** GET /live/rooms (GRPH-P144): one project and every project linked to it, one link deep.
+ *  A linked project the caller cannot read, or one reached only through a link of a link, has
+ *  no room at all. The home project's room is always first. */
+export interface LiveRooms {
+  served_at: string;
+  project_id: string;
+  rooms: LiveRoom[];
+}
+
 export interface LiveUser {
   user_id: string | null;
   label: string;
@@ -5186,4 +5206,34 @@ export interface ImpactReport {
   fixed_without_you: ImpactFixed;
   delivery: ImpactDelivery;
   human_attention: ImpactAttention;
+}
+
+/** One piece of a block (GRPH-2840). A null is "not reported", never zero. */
+export interface ItemPiece {
+  id: string;
+  key: string;
+  job: string;
+  touchpoints: string[];
+  state: "done" | "running" | "waiting";
+  tier: string | null;
+  vendor: string | null;
+  model: string | null;
+  /** Who made the latest attempt; null when there is none. */
+  by: "subagent" | "parent" | null;
+  attempts: number;
+  tokens_in: number | null;
+  tokens_out: number | null;
+  /** How many attempts the token sums cover. */
+  tokens_reported: number;
+  commits: string[];
+  /** Why it last came back to the block parent, while it is still there. */
+  returned: string | null;
+  outcome: string | null;
+}
+
+export interface ItemPieces {
+  item: string;
+  /** Null when the item is not a block; empty when its block record cannot be read. */
+  pieces: ItemPiece[] | null;
+  counts: Record<ItemPiece["state"], number> | null;
 }

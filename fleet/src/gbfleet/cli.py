@@ -121,6 +121,36 @@ def _env_window() -> float | None:
         return None
     return value if value and value > 0 else None
 
+
+#: `until --max-children standing`: no total, only the guard on fruitless children (GRPH-2993).
+STANDING = "standing"
+
+
+def _max_children(raw: str) -> "int | str":
+    """`--max-children` for `until`: a number, or `standing`."""
+    if raw.strip().lower() == STANDING:
+        return STANDING
+    try:
+        return int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{raw!r} is neither a number nor `{STANDING}`") from None
+
+
+def until_limits(args) -> Limits:
+    """The `Limits` an `until` argv asks for."""
+    standing = args.max_children == STANDING
+    return Limits(
+        max_workers=args.max_workers,
+        max_children=Limits.max_children if standing else args.max_children,
+        standing=standing,
+        child_wall_clock=args.child_wall_clock,
+        quiet_after=args.quiet_after,
+        registration_window=args.registration_window,
+        subagents=args.subagents,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gbfleet",
@@ -600,7 +630,14 @@ def build_parser() -> argparse.ArgumentParser:
              "at register_agent and reports spawn_start, registered, limit_hit and spawn_failed "
              "for it. Off a capacity-routing plan the wave runs as it does without the flag",
     )
-    until.add_argument("--max-children", type=int, default=8)
+    until.add_argument(
+        "--max-children", type=_max_children, default=Limits.max_children,
+        metavar="N|standing",
+        help="how many items this run may spawn children for, in total (default: 8). "
+             "`standing` sets no total: the run goes on while there is ready work and stops "
+             "spawning only after 8 exited children in a row delivered nothing, or 8 for one "
+             "item. A standing watcher (--on prd-approved) passes `standing` to the drain it "
+             "starts unless its own argv names a number")
     until.add_argument("--child-wall-clock", type=float, default=3600.0)
     until.add_argument("--registration-window", type=float, default=_env_window(),
         help="seconds a child gets to register before it is killed as never_registered (default: the adapter's own window, 240s for claude, else 90s; env GBFLEET_REGISTRATION_WINDOW)")
@@ -1891,14 +1928,7 @@ def _until(args) -> int:
             adapter=args.adapter,
             seats=pool,
             wave_name=args.wave,
-            limits=Limits(
-                max_workers=args.max_workers,
-                max_children=args.max_children,
-                child_wall_clock=args.child_wall_clock,
-                quiet_after=args.quiet_after,
-                registration_window=args.registration_window,
-                subagents=args.subagents,
-            ),
+            limits=until_limits(args),
             workspace=Path(args.workspace) if args.workspace else None,
             debug=args.debug,
             request=args.request,

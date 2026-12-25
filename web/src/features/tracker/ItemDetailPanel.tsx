@@ -13,6 +13,7 @@ import { CHECK_COLOR, PR_STATE_COLOR } from "@/lib/meta";
 import { useItem, useItems, useLinks, useShards, useUpdateItem } from "@/lib/queries";
 import type { Fidelity, FiledFrom, Item, Reach, Status } from "@/lib/types";
 
+import { BlockPieces, isBlock } from "./BlockPieces";
 import { lineNeeds, SecurityChip } from "./LineBadges";
 import { needsMergeRecord } from "./OwnerCloseDialog";
 import { StatusMenu } from "./StatusMenu";
@@ -278,6 +279,12 @@ export function ItemDetailPanel({
               <p className="text-[13px] leading-relaxed text-fg-2">{detail ? "No description." : "Loading…"}</p>
             )}
           </Section>
+
+          {isBlock(detail?.description) && (
+            <Section label="Pieces" testId="item-pieces">
+              <BlockPieces itemId={item.id} />
+            </Section>
+          )}
 
           {evidence.length > 0 && (
             <Section label="Proof of done">

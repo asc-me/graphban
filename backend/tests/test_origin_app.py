@@ -6,7 +6,11 @@ Organised by the claim each group defends:
   refused at install, the page says they do not act as the installation, and nothing is written;
 - the app JWT is the contract's header and claims and nothing else;
 - the token drains get starts with `oit_`, and never outlives 15 minutes or the JWT;
-- a box that holds the key mints for itself through `installation_token`, without the console.
+- a box that holds the key mints for itself through `installation_token`, without the console;
+- the holder mints one test token before it saves the installation: a test mint that fails
+  saves no installation and no key, and the refusal names Origin's error (GRPH-2866);
+- a rate limit is `origin_rate_limited` with its reset, and no further Origin call is made
+  for that identity before it.
 """
 from __future__ import annotations
 
@@ -29,6 +33,8 @@ from app.services import projects as svc
 ROUTE = "/api/settings/installations/{}/origin-app"
 NOW = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
 MINTED = "oit_MINTED_ORIGIN_TOKEN_MUST_NOT_LEAK_4b1a"
+#: Origin's own words for a JWT its stored public key does not verify.
+BAD_SIGNATURE = "app JWT signature does not match the public key registered for app_1"
 REPO = "cursor.com/codebase/acme/app"
 
 
@@ -53,11 +59,18 @@ def _origin_install(holder: str = "box") -> str:
 
 
 class Origin:
-    """Origin's create-installation-access-token endpoint, as a transport."""
+    """Origin's create-installation-access-token endpoint, as a transport.
 
-    def __init__(self, public_key, *, token=MINTED, expires_at=None, status=201):
+    It keeps the public key and verifies the app JWT with it, as Origin does: a JWT signed by
+    any other key is answered `401` with `BAD_SIGNATURE`. `status`/`error`/`headers` make it
+    answer something else; `raises` makes it not answer; `during` runs while it is asked.
+    """
+
+    def __init__(self, public_key, *, token=MINTED, expires_at=None, status=201, error=None,
+                 headers=None, raises=None, during=None):
         self.public_key, self.token, self.status = public_key, token, status
         self.expires_at = expires_at or (NOW + timedelta(minutes=15)).isoformat()
+        self.error, self.headers, self.raises, self.during = error, headers, raises, during
         self.calls: list[dict] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -65,14 +78,51 @@ class Origin:
         self.calls.append({"url": str(request.url), "jwt": signed,
                            "header": jwt.get_unverified_header(signed),
                            "claims": jwt.decode(signed, options={"verify_signature": False})})
-        jwt.decode(signed, self.public_key, algorithms=["EdDSA"], audience="origin-apps",
-                   options={"verify_exp": False})  # the signature is the App's key
-        return httpx.Response(self.status, json={"token": self.token,
-                                                 "expires_at": self.expires_at})
+        if self.during is not None:
+            self.during()
+        if self.raises is not None:
+            raise self.raises
+        try:  # the signature is the App's key
+            jwt.decode(signed, self.public_key, algorithms=["EdDSA"], audience="origin-apps",
+                       options={"verify_exp": False})
+        except jwt.InvalidSignatureError:
+            return httpx.Response(401, json={"message": BAD_SIGNATURE})
+        if self.error is not None:
+            body = self.error(signed) if callable(self.error) else self.error
+            if isinstance(body, str):
+                return httpx.Response(self.status, text=body, headers=self.headers)
+            return httpx.Response(self.status, json=body, headers=self.headers)
+        return httpx.Response(self.status, headers=self.headers,
+                              json={"token": self.token, "expires_at": self.expires_at})
 
     @property
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handler)
+
+    def install(self, monkeypatch) -> "Origin":
+        """Route the service's own `httpx.Client` here, for a test that goes through a route."""
+        real = httpx.Client
+
+        def _client(*args, **kwargs):
+            kwargs["transport"] = self.transport
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(origin_app.httpx, "Client", _client)
+        return self
+
+
+def _live(public_key, **kw) -> Origin:
+    """An Origin whose token expires 15 minutes from the real clock, for a route (which has
+    no `now` to pin)."""
+    return Origin(public_key, expires_at=(datetime.now(timezone.utc)
+                                          + timedelta(minutes=15)).isoformat(), **kw)
+
+
+@pytest.fixture(autouse=True)
+def _no_recorded_rate_limit():
+    origin_app.reset_state()
+    yield
+    origin_app.reset_state()
 
 
 # ---- what is stored ---------------------------------------------------------------------------
@@ -143,12 +193,13 @@ def test_the_route_refuses_a_user_api_key_saying_it_does_not_act_as_the_installa
         assert db.get(OriginAppKey, iid) is None
 
 
-def test_the_route_stores_the_app_key_and_never_returns_it(client, auth, ed_key):
+def test_the_route_stores_the_app_key_and_never_returns_it(client, auth, ed_key, monkeypatch):
     iid = _origin_install()
+    _live(ed_key.public_key()).install(monkeypatch)
     r = client.post(ROUTE.format(iid), headers=auth, json={
         "app_id": "app_1", "origin_installation_id": "oin_1", "private_key": _pem(ed_key)})
     assert r.status_code == 200, r.text
-    assert "PRIVATE KEY" not in r.text
+    assert "PRIVATE KEY" not in r.text and MINTED not in r.text
     with SessionLocal() as db:
         assert db.get(OriginAppKey, iid).app_id == "app_1"
 
@@ -233,3 +284,270 @@ def test_a_box_that_holds_the_key_mints_without_asking_the_console(ed_key):
                                         transport=origin.transport)
     assert other.status == "refused" and other.reason == "repo_not_granted"
     assert len(origin.calls) == 1
+
+
+# ---- the test mint before the save (GRPH-2866) ------------------------------------------------
+
+NEW_ROUTE = "/api/settings/installations/origin-app"
+SAVE_ROUTE = "/api/settings/installations"
+
+
+def _saved() -> tuple[list[Installation], list[OriginAppKey]]:
+    """Every Origin installation and every App key this box has committed."""
+    with SessionLocal() as db:
+        return (db.query(Installation).filter(Installation.connector == "origin").all(),
+                db.query(OriginAppKey).all())
+
+
+def _install(db, key, origin, **kw):
+    kw.setdefault("grants", [{"project_id": "p1", "repo_url": REPO}])
+    return origin_app.install(db, app_id="app_1", origin_installation_id="oin_1",
+                              secret=_pem(key), account_label="acme",
+                              transport=origin.transport, now=NOW, **kw)
+
+
+def test_the_holder_mints_one_test_token_before_it_saves_the_installation(ed_key):
+    seen: list[tuple[int, int]] = []
+    with SessionLocal() as db:
+        # Asked through the installing session, so a row flushed before the mint would count.
+        origin = Origin(ed_key.public_key(), during=lambda: seen.append(
+            (db.query(Installation).count(), db.query(OriginAppKey).count())))
+        row = _install(db, ed_key, origin)
+        db.commit()
+        iid = row.installation_id
+    assert seen == [(0, 0)]  # one test mint, made while nothing was saved
+    [call] = origin.calls
+    assert call["header"] == {"alg": "EdDSA", "kid": "app_1", "typ": "JWT"}
+    assert call["url"] == origin_app.API + "/app/installations/oin_1/access_tokens"
+    [inst], [key] = _saved()
+    assert (inst.id, inst.holder, inst.shelf, key.installation_id) == (iid, "box", "forge", iid)
+    assert inst.key_fingerprint == origin_app.fingerprint(ed_key)
+    with SessionLocal() as db:
+        assert [g.repo_url for g in db.get(Installation, iid).grants] == [REPO]
+    assert MINTED not in repr(row)  # the test token is dropped, not kept on the row
+
+
+def test_an_install_whose_test_mint_fails_saves_no_installation_and_names_origins_error(ed_key):
+    """The acceptance. Origin kept another key's public half, so the JWT does not verify."""
+    origin = Origin(ed25519.Ed25519PrivateKey.generate().public_key())
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, origin)
+        assert not db.new and not db.dirty
+        db.commit()  # even a caller that commits anyway has nothing to commit
+    assert exc.value.code == "origin_refused"
+    assert exc.value.origin_error == BAD_SIGNATURE
+    assert BAD_SIGNATURE in exc.value.detail and "(401)" in exc.value.detail
+    assert len(origin.calls) == 1
+    assert _saved() == ([], [])
+
+
+def test_a_failed_test_mint_stores_no_key_on_an_installation_that_already_exists(ed_key):
+    iid = _origin_install()
+    origin = Origin(ed_key.public_key(), status=404,
+                    error={"error": {"message": "installation oin_1 not found"}})
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, origin, installation_id=iid)
+        db.commit()
+    assert exc.value.code == "origin_error"
+    assert "Origin answered 404" in exc.value.detail
+    assert "installation oin_1 not found" in exc.value.detail
+    [inst], keys = _saved()
+    assert keys == [] and inst.key_fingerprint is None
+
+
+@pytest.mark.parametrize("origin_kw,code,named", [
+    ({"status": 403, "error": {"error": "app suspended"}}, "origin_refused", "app suspended"),
+    ({"status": 422, "error": "no such app"}, "origin_error", "no such app"),
+    ({"status": 503, "error": {"detail": "upstream timeout"}}, "origin_error",
+     "upstream timeout"),
+    ({"raises": httpx.ConnectTimeout("slow")}, "origin_unreachable", "ConnectTimeout"),
+    ({"token": "ghs_not_origin"}, "origin_not_installation_token", "oit_"),
+])
+def test_every_way_a_test_mint_fails_saves_nothing_and_says_why(ed_key, origin_kw, code, named):
+    origin = Origin(ed_key.public_key(), **origin_kw)
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, origin)
+        db.commit()
+    assert exc.value.code == code and named in exc.value.detail
+    assert _saved() == ([], [])
+
+
+def test_what_the_box_can_refuse_itself_is_refused_before_origin_is_asked(ed_key):
+    origin = Origin(ed_key.public_key())
+    held_by_org = _origin_install(holder="org")
+    with SessionLocal() as db:
+        for kw, secret, code in [
+                ({}, USER_API_KEY, origin_app.INSTALLATION_REQUIRED),
+                ({"installation_id": "ins_missing"}, _pem(ed_key), "not_installed"),
+                ({"installation_id": held_by_org}, _pem(ed_key), "holder_elsewhere")]:
+            with pytest.raises(origin_app.OriginAppError) as exc:
+                origin_app.install(db, app_id="app_1", origin_installation_id="oin_1",
+                                   secret=secret, transport=origin.transport, now=NOW, **kw)
+            assert exc.value.code == code
+            assert not isinstance(exc.value, origin_app.OriginTestMintFailed)
+        with pytest.raises(ValueError, match="project_id"):
+            _install(db, ed_key, origin, grants=[{"repo_url": REPO}])
+        db.commit()
+    assert origin.calls == []
+    assert _saved()[1] == []
+
+
+def test_origins_error_text_never_carries_the_app_jwt_and_is_bounded(ed_key):
+    origin = Origin(ed_key.public_key(), status=401,
+                    error=lambda signed: {"message": f"rejected {signed} " + "x" * 2000})
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, origin)
+    [call] = origin.calls
+    assert call["jwt"] not in exc.value.detail and call["jwt"] not in exc.value.origin_error
+    assert exc.value.origin_error.startswith("rejected [removed] x")
+    assert len(exc.value.origin_error) <= origin_app.ORIGIN_ERROR_MAX
+
+
+def test_the_route_refuses_a_failed_test_mint_naming_origins_error_and_saves_nothing(
+        client, auth, ed_key, monkeypatch):
+    origin = Origin(ed25519.Ed25519PrivateKey.generate().public_key()).install(monkeypatch)
+    r = client.post(NEW_ROUTE, headers=auth, json={
+        "app_id": "app_1", "origin_installation_id": "oin_1", "private_key": _pem(ed_key),
+        "account_label": "acme", "grants": [{"project_id": "p1", "repo_url": REPO}]})
+    assert r.status_code == 422, r.text
+    assert r.json()["rule_id"] == "installation.origin_test_mint"
+    assert BAD_SIGNATURE in r.json()["detail"]
+    assert "nothing was saved" in r.json()["detail"]
+    assert "PRIVATE KEY" not in r.text and origin.calls[0]["jwt"] not in r.text
+    assert len(origin.calls) == 1
+    assert _saved() == ([], [])
+    view = client.get(SAVE_ROUTE, headers=auth).json()
+    assert view["shelves"]["forge"] == []
+
+
+def test_the_route_saves_the_installation_and_its_key_once_the_test_mint_succeeds(
+        client, auth, ed_key, monkeypatch):
+    origin = _live(ed_key.public_key()).install(monkeypatch)
+    r = client.post(NEW_ROUTE, headers=auth, json={
+        "app_id": "app_1", "origin_installation_id": "oin_1", "private_key": _pem(ed_key),
+        "account_label": "acme", "grants": [{"project_id": "p1", "repo_url": REPO}]})
+    assert r.status_code == 200, r.text
+    assert "PRIVATE KEY" not in r.text and MINTED not in r.text
+    [row] = r.json()["shelves"]["forge"]
+    assert (row["connector"], row["holder"], row["account_label"]) == ("origin", "box", "acme")
+    assert row["key_fingerprint"] == origin_app.fingerprint(ed_key)
+    assert len(origin.calls) == 1
+    [inst], [key] = _saved()
+    assert key.installation_id == inst.id == row["id"]
+
+
+def test_the_existing_installation_route_refuses_a_failed_test_mint_and_stores_no_key(
+        client, auth, ed_key, monkeypatch):
+    iid = _origin_install()
+    Origin(ed_key.public_key(), status=401,
+           error={"message": "app app_1 is not installed in this namespace"}).install(monkeypatch)
+    r = client.post(ROUTE.format(iid), headers=auth, json={
+        "app_id": "app_1", "origin_installation_id": "oin_1", "private_key": _pem(ed_key)})
+    assert r.status_code == 422, r.text
+    assert r.json()["rule_id"] == "installation.origin_test_mint"
+    assert "app app_1 is not installed in this namespace" in r.json()["detail"]
+    [inst], keys = _saved()
+    assert keys == [] and inst.key_fingerprint is None
+
+
+def test_a_plain_save_cannot_leave_a_box_held_origin_installation_no_test_mint_proved(
+        client, auth, ed_key, monkeypatch):
+    body = {"connector": "origin", "shelf": "forge", "account_label": "acme", "holder": "box"}
+    r = client.post(SAVE_ROUTE, headers=auth, json=body)
+    assert r.status_code == 422, r.text
+    assert r.json()["rule_id"] == "installation.origin_test_mint"
+    assert NEW_ROUTE in r.json()["detail"]
+    assert _saved() == ([], [])
+    # A keyless row that already exists is not rewritten into "installed" either.
+    keyless = _origin_install()
+    r = client.post(SAVE_ROUTE, headers=auth, json={**body, "installation_id": keyless})
+    assert r.status_code == 422, r.text
+    # Once the test mint proved the key, the same save edits the installation.
+    _live(ed_key.public_key()).install(monkeypatch)
+    r = client.post(NEW_ROUTE, headers=auth, json={
+        "app_id": "app_1", "origin_installation_id": "oin_1", "private_key": _pem(ed_key)})
+    assert r.status_code == 200, r.text
+    [iid] = [row["id"] for row in r.json()["shelves"]["forge"] if row["key_fingerprint"]]
+    r = client.post(SAVE_ROUTE, headers=auth, json={
+        **body, "account_label": "acme-renamed", "installation_id": iid})
+    assert r.status_code == 200, r.text
+    with SessionLocal() as db:
+        assert db.get(Installation, iid).account_label == "acme-renamed"
+        assert db.get(OriginAppKey, iid) is not None
+
+
+# ---- the rate limit ---------------------------------------------------------------------------
+
+def test_a_rate_limit_is_origin_rate_limited_with_the_reset_and_no_call_before_it(ed_key):
+    limited = Origin(ed_key.public_key(), status=429, headers={"Retry-After": "120"},
+                     error={"message": "too many token requests"})
+    reset = NOW + timedelta(seconds=120)
+    with SessionLocal() as db:
+        with pytest.raises(origin_app.OriginTestMintFailed) as exc:
+            _install(db, ed_key, limited)
+        assert exc.value.code == "origin_rate_limited" and exc.value.reset_at == reset
+        assert "origin_rate_limited until 2026-12-24T12:02:00Z" in exc.value.detail
+        assert "too many token requests" in exc.value.detail
+        assert origin_app.rate_limited_until("app_1", "oin_1", now=NOW) == reset
+
+        # Inside the reset no call is made for that identity — not even with another key.
+        working = Origin(ed_key.public_key())
+        other_key = ed25519.Ed25519PrivateKey.generate()
+        for key in (ed_key, other_key):
+            with pytest.raises(origin_app.OriginTestMintFailed) as again:
+                origin_app.install(db, app_id="app_1", origin_installation_id="oin_1",
+                                   secret=_pem(key), transport=working.transport,
+                                   now=reset - timedelta(seconds=1))
+            assert again.value.code == "origin_rate_limited" and again.value.reset_at == reset
+        assert working.calls == [] and len(limited.calls) == 1
+        # Another identity is not held back, and this one is asked again at the reset.
+        origin_app.exchange("app_2", "oin_1", ed_key, transport=working.transport, now=NOW)
+        assert len(working.calls) == 1
+        origin_app.install(db, app_id="app_1", origin_installation_id="oin_1",
+                           secret=_pem(ed_key), transport=working.transport, now=reset)
+        db.commit()
+    assert len(working.calls) == 2
+    assert len(_saved()[1]) == 1
+
+
+@pytest.mark.parametrize("headers,after", [
+    ({"X-RateLimit-Reset": str(int((NOW + timedelta(minutes=5)).timestamp()))},
+     timedelta(minutes=5)),
+    ({"Retry-After": "Thu, 24 Dec 2026 12:03:00 GMT"}, timedelta(minutes=3)),
+    ({}, origin_app.RATE_LIMIT_DEFAULT),
+    ({"Retry-After": "soon"}, origin_app.RATE_LIMIT_DEFAULT),
+])
+def test_the_reset_is_origins_and_a_minute_when_origin_names_none(ed_key, headers, after):
+    limited = Origin(ed_key.public_key(), status=429, headers=headers, error={})
+    with pytest.raises(origin_app.OriginAppError) as exc:
+        origin_app.exchange("app_1", "oin_1", ed_key, transport=limited.transport, now=NOW)
+    assert exc.value.code == "origin_rate_limited" and exc.value.reset_at == NOW + after
+
+
+def test_a_forbidden_answer_with_no_budget_left_is_a_rate_limit_not_a_rejection(ed_key):
+    limited = Origin(ed_key.public_key(), status=403, error={"message": "secondary limit"},
+                     headers={"X-RateLimit-Remaining": "0", "Retry-After": "30"})
+    with pytest.raises(origin_app.OriginAppError) as exc:
+        origin_app.exchange("app_1", "oin_1", ed_key, transport=limited.transport, now=NOW)
+    assert exc.value.code == "origin_rate_limited"
+    assert exc.value.reset_at == NOW + timedelta(seconds=30)
+
+
+def test_a_rate_limited_box_mint_answers_rate_limited_with_the_reset_and_stops_calling(ed_key):
+    iid = _stored(ed_key)
+    limited = Origin(ed_key.public_key(), status=429, headers={"Retry-After": "600"}, error={})
+    with SessionLocal() as db:
+        first = sync.installation_token(db, installation_id=iid, repo=REPO,
+                                        transport=limited.transport)
+        second = sync.installation_token(db, installation_id=iid, repo=REPO,
+                                         transport=limited.transport)
+    for out in (first, second):
+        assert (out.status, out.reason, out.forge, out.holder) == (
+            "refused", "rate_limited", "origin", "box")
+        assert out.token is None and "origin_rate_limited until" in out.detail
+    assert first.reset_at == second.reset_at and first.reset_at.endswith("Z")
+    assert len(limited.calls) == 1  # the second mint made no Origin call

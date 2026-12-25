@@ -19,6 +19,7 @@ from app.models import (
     BACKPORT_STATES, BACKPORT_TAG, LINK_WITHDRAWN_TAG, Agent, Enrolment, Item,
     Link, Prd, Project, utcnow,
 )
+from app.services import flow_stages as flow_stages_svc
 from app.services import keys
 from app.services import routing as routing_svc
 
@@ -4774,6 +4775,11 @@ def get_item_details(db: Session, item_id: str, readable: list[str] | None = Non
         "linked_shards": [{"id": sh.id, "text": sh.text, "source": sh.source} for sh in shards],
         "linked_requests": [{"id": r.key, "title": r.title, "type": r.type} for r in reqs],
     })
+    from app.services import pieces as pieces_svc
+    pieces = pieces_svc.for_item(db, item)
+    if pieces is not None:
+        # GRPH-2840. Only on a block: its child items, each done, running or waiting.
+        out["pieces"] = pieces
     return out
 
 
@@ -6041,6 +6047,11 @@ def _try_claim(db: Session, cand: Item, agent_id: str) -> Item | None:
         fleet_svc.restore_on_work(db, agent_id)
         db.expire_all()
         item = db.get(Item, cand.id)
+        # GRPH-2976. The claim above is a raw UPDATE, the one item write that never flushes the
+        # row, so the stage recorder's flush hook cannot see it. Recorded here at the claim's
+        # own time instead.
+        flow_stages_svc.record(db, item, at=now)
+        db.commit()
         stamp_baseline_at_start(db, item)
         # PRD-35 D7: every claim path ends here, so this is the one place a delegation is
         # linked (a declared child) or superseded (anyone else).
