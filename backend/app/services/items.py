@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from datetime import timedelta, timezone
 
 from sqlalchemy import delete, func, inspect as sa_inspect, or_, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.config import settings
 from app.errors import Refused
@@ -594,14 +594,36 @@ def _prd_held_by_another_project(db: Session, ref: str, project_id: str) -> str 
     )
 
 
-def list_items(db: Session, project_id: str | None = None, status: str | None = None) -> list[Item]:
+def list_items(db: Session, project_id: str | None = None, status: str | None = None,
+               *, open_only: bool = False) -> list[Item]:
+    """`open_only` leaves done items out in the query. A caller that keeps only open work paid
+    for every finished item's body and evidence first (GRPH-2970)."""
     stmt = select(Item)
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
     if status:
         stmt = stmt.where(Item.status == status)
+    if open_only:
+        stmt = stmt.where(Item.status != "done")
     stmt = stmt.order_by(Item.sort_order.asc(), Item.created_at.desc())
     return list(db.scalars(stmt).all())
+
+
+def list_items_done_light(db: Session, project_id: str | None = None) -> list[Item]:
+    """`list_items`, same rows and order, without the bodies of the done ones (GRPH-2970).
+
+    For a reader that needs a done item's status, links or touchpoints but not its text. Nearly
+    every item of a long-lived project is done, and their evidence was most of what such a read
+    cost. Open items are loaded whole first, and the second select then returns those same
+    instances. A body that is read on a done item after all is fetched when it is read."""
+    whole = list_items(db, project_id=project_id, open_only=True)
+    stmt = select(Item).options(
+        defer(Item.evidence), defer(Item.description), defer(Item.bounce_reason))
+    if project_id:
+        stmt = stmt.where(Item.project_id == project_id)
+    items = list(db.scalars(stmt.order_by(Item.sort_order.asc(), Item.created_at.desc())))
+    del whole  # held until here: the identity map keeps its objects weakly
+    return items
 
 
 @contextmanager

@@ -344,7 +344,7 @@ class ItemPool(list):
 
 
 def load_pool(db: Session, project_id: str | None) -> ItemPool:
-    pool = ItemPool(items_svc.list_items(db, project_id=project_id))
+    pool = ItemPool(items_svc.list_items_done_light(db, project_id))
     pool.links = {}
     ids = [i.id for i in pool]
     if ids:

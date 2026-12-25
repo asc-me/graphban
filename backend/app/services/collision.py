@@ -148,7 +148,7 @@ def serialisation_preview(db: Session, project_id: str | None, prefixes: list[st
     from app.services import fleet as fleet_svc
 
     hards = fleet_svc._hard_paths(prefixes)
-    pool = [it for it in items_svc.list_items(db, project_id=project_id) if it.status != "done"]
+    pool = items_svc.list_items(db, project_id=project_id, open_only=True)
     by_id = {it.id: it for it in pool}
     index = _symbol_index(db, project_id, pool)
     areas = {it.id: touch_areas(db, it, project_id, pool, index=index)[0] for it in pool}
@@ -418,7 +418,9 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     """
     from app.services import prioritization as prio
 
-    pool = items_svc.list_items(db, project_id=project_id, status=status)
+    # GRPH-2970: neither rule below ever keeps a done item, so the query leaves them out.
+    pool = items_svc.list_items(db, project_id=project_id, status=status,
+                                open_only=status is None)
     if status is None:
         # GRPH-886: include items in `review`. Reservations are released on the way to review,
         # so what an item there still holds is `_occupy_review_globs`' answer: the paths git
@@ -918,7 +920,7 @@ def open_clusters(db: Session, project_id: str | None) -> list[dict]:
     be a different member set and expire the decision it just made. Decisions are therefore
     judged against this wider partition, and only an item joining, leaving or finishing changes
     the set."""
-    pool = [it for it in items_svc.list_items(db, project_id=project_id) if it.status != "done"]
+    pool = items_svc.list_items(db, project_id=project_id, open_only=True)
     from app.services import fleet as fleet_svc
     areas, predicted = _areas_for(db, pool, project_id)
     return _partition([it.id for it in pool], areas, predicted,

@@ -40,7 +40,7 @@ class Context:
 
 
 def context(db: Session, project_id: str | None) -> Context:
-    items = items_svc.list_items(db, project_id=project_id)
+    items = items_svc.list_items_done_light(db, project_id)
     by_id = {it.id: it for it in items}
     ctx = Context(items=items, by_id=by_id, now=utcnow())
 

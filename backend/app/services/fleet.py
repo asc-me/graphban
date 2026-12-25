@@ -1607,7 +1607,7 @@ def held_items(db: Session, project_id: str | None) -> list[dict]:
     """Backlog/next items carrying a `blocker`, with the blocker as the reason."""
     return [
         {"id": it.key, "title": it.title, "waiting_on": it.blocker}
-        for it in items_svc.list_items(db, project_id=project_id)
+        for it in items_svc.list_items(db, project_id=project_id, open_only=True)
         if it.status in ("backlog", "next") and (it.blocker or "").strip()
     ]
 
