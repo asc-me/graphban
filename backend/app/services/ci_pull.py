@@ -200,6 +200,7 @@ def reset_state() -> None:
         _backoff_until = 0.0
         _next_poll.clear()
         _origin_backoff.clear()
+        _app_tokens.clear()
     from app.db import SessionLocal
 
     db = SessionLocal()
@@ -253,22 +254,20 @@ def _poll(db: Session, clock: float) -> None:
     if clock < _read_backoff():
         return
     candidates, headless = _candidates(db)
-    token = (settings.github_token or "").strip()
-    if not token:
-        # Unauthenticated REST is 60 calls/hour shared with the update check.
-        # Falling through to it would spend that budget and, on a private repo,
-        # look the same as a green silence. No token is a stated reason.
-        if candidates or headless:
-            sentence = "the box could not read GitHub checks: no token is set"
-            _blame_all(db, candidates, sentence)
-            _blame_pulls(db, headless, sentence)
-            _set_last_error(db, sentence)
-        else:
-            _set_last_error(db, "")
-        return
     if not candidates and not headless:
         _set_last_error(db, "")
         return
+    # GRPH-2857. One token per repository, from whoever holds the GitHub key: this box's App
+    # mints, an org-held installation is pulled. Resolved at most once per pass per repository.
+    holders: dict[tuple[str, str, str], _Holder] = {}
+
+    def holder_for(item, owner: str, repo: str) -> _Holder:
+        k = (str(item.project_id or ""), owner.lower(), repo.lower())
+        if k not in holders:
+            holders[k] = _github_token(db, k[0], owner, repo)
+            if holders[k].backoff:
+                _set_backoff(clock + holders[k].backoff)
+        return holders[k]
 
     problems: list[str] = []
     looked = False
@@ -292,8 +291,19 @@ def _poll(db: Session, clock: float) -> None:
             continue
         looked = True
         _mark_polled(key, clock)
+        holder = holder_for(item, owner, repo)
+        if holder.problem:
+            # No token, no call: the unauthenticated budget is never the fallback.
+            _blame_pulls(db, rows, holder.problem)
+            problems.append(holder.problem)
+            if holder.backoff:
+                waiting = [row for later in pull_order[index + 1:] for row in by_pull[later]]
+                _blame_pulls(db, waiting, holder.problem)
+                _set_last_error(db, problems[0])
+                return
+            continue
         sha, fault = _lookup_head(owner, repo, number, (item.branch or "").strip(), url,
-                                  token)
+                                  holder.token)
         if sha:
             # The reason it once had is stale, and a head already answered stays
             # answered whatever it took to find it.
@@ -303,13 +313,16 @@ def _poll(db: Session, clock: float) -> None:
                     found.append((row[0], sha, owner, repo))
             continue
         problem = fault.problem
+        if fault.status == 401:
+            _forget_holder_token(db, holder)
         if fault.backoff:
             _set_backoff(clock + fault.backoff)
         _blame_pulls(db, rows, problem)
         problems.append(problem)
-        if fault.stop or fault.backoff:
-            # A rejected token or a spent budget answers the same for every PR
-            # still waiting: they get the sentence, and none of them the call.
+        if fault.backoff or (fault.stop and holder.key == _LEGACY):
+            # A spent budget, or the one box-wide token rejected, answers the same for every
+            # PR still waiting: they get the sentence, and none of them the call. A holder's
+            # 401 is that repository's token, so other repositories are still asked.
             waiting = [row for later in pull_order[index + 1:] for row in by_pull[later]]
             _blame_pulls(db, waiting, problem)
             _set_last_error(db, problems[0])
@@ -327,31 +340,45 @@ def _poll(db: Session, clock: float) -> None:
             repos[key] = (owner, repo, exact.lower())
         groups[key].append((item, exact))
 
+    stopped: set[str] = set()
     for key in order:
         if not _due(key, clock):
             continue
         looked = True
         owner, repo, sha = repos[key]
-        fetched = _fetch(owner, repo, sha, token)
+        holder = holder_for(groups[key][0][0], owner, repo)
+        if holder.key in stopped:
+            continue
+        if holder.problem:
+            _mark_polled(key, clock)
+            _blame_groups(db, {key: groups[key]}, holder.problem)
+            problems.append(holder.problem)
+            if holder.backoff:
+                break
+            continue
+        fetched = _fetch(owner, repo, sha, holder.token)
         _mark_polled(key, clock)
         if fetched.backoff:
             _set_backoff(clock + fetched.backoff)
         if fetched.problem:
-            # A 401 is the token, so every head still waiting gets the same
-            # sentence. Heads already attested in this pass are left alone.
+            # A 401 is the token, so every head still waiting on that token gets the
+            # same sentence. Heads already attested in this pass are left alone.
             if fetched.stop:
+                _forget_holder_token(db, holder)
+                stopped.add(holder.key)
                 seen = False
                 targets = {}
                 for later in order:
                     if later == key:
                         seen = True
-                    if seen:
+                    if seen and holder_for(groups[later][0][0], *repos[later][:2]).key \
+                            == holder.key:
                         targets[later] = groups[later]
             else:
                 targets = {key: groups[key]}
             _blame_groups(db, targets, fetched.problem)
             problems.append(fetched.problem)
-            if fetched.stop or fetched.backoff:
+            if fetched.backoff:
                 break
             continue
         verdict = judge(fetched.runs or [], noun=fetched.noun, one=fetched.one,
@@ -365,6 +392,220 @@ def _poll(db: Session, clock: float) -> None:
             _blame_groups(db, {key: groups[key]}, verdict.sentence)
     if looked:
         _set_last_error(db, problems[0] if problems else "")
+
+
+# ---- the GitHub holder (GRPH-2857, GRPH-P136 "GitHub") -------------------------------------
+#
+# The box mints, or pulls, a repository-scoped token valid at most one hour, and every GitHub
+# call this loop makes for that repository carries it — check-runs, the Actions fallback on a
+# non-rate-limit 403, and the head lookup. Who holds the key decides where the token comes from:
+#
+# - a `github` installation granted on the project's repository and held by this box, or this
+#   box's connected App when no installation names another holder: this box mints;
+# - a granted installation held by the org (or another box): the token is pulled from the
+#   console (`installation_sync.forge_token`, cached until `expires_at`);
+# - a box with no GitHub holder at all keeps the box-wide `GITHUB_TOKEN` it ran on before.
+#
+# Once any GitHub holder exists, a missing or refused token is a stated reason and no call is
+# made: neither `GITHUB_TOKEN` nor the unauthenticated budget is a fallback.
+
+PREFIX = "the box could not read GitHub checks"
+NO_TOKEN = f"{PREFIX}: no token is set and no GitHub holder is installed"
+GITHUB_HOST = "github.com"
+_LEGACY = "legacy"
+#: GitHub's ceiling for an installation token. The box keeps none longer, whatever it is told.
+_APP_TOKEN_TTL = 3600.0
+#: A token this close to its expiry is not handed to a call that may outlive it.
+_APP_TOKEN_MARGIN = 60.0
+#: Read is all this loop does: checks, the Actions fallback, and the pull for a head.
+_TOKEN_PERMISSIONS = {"checks": "read", "actions": "read", "pull_requests": "read",
+                      "metadata": "read"}
+#: Box-minted tokens by `owner/repo`: `(token, wall-clock expiry)`. This process only.
+_app_tokens: dict[str, tuple[str, float]] = {}
+
+
+class _Holder:
+    """Where one repository's token came from, or why there is none."""
+
+    def __init__(self, *, token: str = "", problem: str = "", key: str = "",
+                 backoff: float = 0.0, installation_id: str = "", repo_url: str = "",
+                 app_cache: str = ""):
+        self.token = token
+        self.problem = problem
+        #: Heads sharing a key share a token, so a 401 on one is the answer for all of them.
+        self.key = key
+        self.backoff = backoff
+        self.installation_id = installation_id
+        self.repo_url = repo_url
+        self.app_cache = app_cache
+
+    def __repr__(self) -> str:  # the token is never in a repr or a log line
+        return f"_Holder(key={self.key!r}, problem={self.problem!r})"
+
+
+def _github_token(db: Session, project_id: str, owner: str, repo: str) -> _Holder:
+    """The token for `owner/repo` on this project, or the sentence naming why there is none."""
+    from app.services import github_app
+
+    repo_url = f"{GITHUB_HOST}/{owner}/{repo}".lower()
+    granted = _github_grants(db, project_id, repo_url)
+    row = github_app.get_row(db)
+    here = github_app.connected(row)
+    seat = None
+    if granted:
+        from app.services.registration import deployment_id
+        me = deployment_id(db)
+        seat = next((i for i in granted
+                     if i.holder == "box" and i.holder_deployment_id == me), None)
+    others = [i for i in granted if i is not seat]
+    if seat is not None or (here and not others):
+        if not here:
+            return _Holder(problem=(f"{PREFIX}: the holder for {owner}/{repo} is this box, "
+                                    f"and it holds no GitHub App key"))
+        return _mint_here(row, owner, repo)
+    if others:
+        return _pull_from_holder(db, others[0], owner, repo, repo_url)
+    if db.scalar(select(Installation.id).where(Installation.connector == "github").limit(1)):
+        return _Holder(problem=(f"{PREFIX}: no GitHub installation is granted on {owner}/{repo} "
+                                f"for this project, so there is no holder to ask for a token"))
+    token = (settings.github_token or "").strip()
+    if not token:
+        # Unauthenticated REST is 60 calls/hour shared with the update check.
+        # Falling through to it would spend that budget and, on a private repo,
+        # look the same as a green silence. No token is a stated reason.
+        return _Holder(problem=NO_TOKEN)
+    return _Holder(token=token, key=_LEGACY)
+
+
+def _github_grants(db: Session, project_id: str, repo_url: str) -> list:
+    """The `github` installations granted on this project's `repo_url`, oldest first."""
+    rows = db.execute(
+        select(Installation, InstallationGrant)
+        .join(InstallationGrant, InstallationGrant.installation_id == Installation.id)
+        .where(Installation.connector == "github", InstallationGrant.project_id == project_id)
+        .order_by(Installation.created_at, Installation.id)).all()
+    out = []
+    for inst, grant in rows:
+        if (grant.repo_url or "").strip().lower() == repo_url and inst not in out:
+            out.append(inst)
+    return out
+
+
+def _holder_name(inst: Installation) -> str:
+    if inst.holder == "org":
+        return "the org"
+    return f"deployment {inst.holder_deployment_id or 'unnamed'}"
+
+
+def _pull_from_holder(db: Session, inst: Installation, owner: str, repo: str,
+                      repo_url: str) -> _Holder:
+    from app.services import installation_sync
+
+    minted = installation_sync.forge_token(db, installation_id=inst.id, repo=repo_url)
+    if minted.status == "ok" and minted.token:
+        return _Holder(token=minted.token, key=f"ins:{inst.id}:{repo_url}",
+                       installation_id=inst.id, repo_url=repo_url)
+    why = minted.reason or minted.status
+    if minted.detail:
+        why = f"{why}: {minted.detail}"
+    problem = (f"{PREFIX}: no token from the holder ({_holder_name(inst)}) for "
+               f"{owner}/{repo} ({why})")
+    if minted.reason == "rate_limited":
+        # The holder is inside a forge backoff: no GitHub call for this identity before it.
+        return _Holder(problem=problem, backoff=60.0)
+    return _Holder(problem=problem)
+
+
+def _mint_here(row, owner: str, repo: str) -> _Holder:
+    """This box holds the App's key: one repository-scoped installation token, at most an hour."""
+    from app.services import github_app
+
+    cache = f"{owner}/{repo}".lower()
+    key = f"app:{cache}"
+    wall = time.time()
+    with _lock:
+        held = _app_tokens.get(cache)
+    if held is not None and held[1] - _APP_TOKEN_MARGIN > wall:
+        return _Holder(token=held[0], key=key, app_cache=cache)
+    who = "the holder (this box's GitHub App)"
+    try:
+        jwt_token = github_app.app_jwt(row)
+    except github_app.GitHubAppError as exc:
+        return _Holder(problem=f"{PREFIX}: {who} cannot sign for {owner}/{repo}: {exc}")
+    answer = github_app.ask_installation(jwt_token, owner, repo)
+    if answer["state"] == "not_installed":
+        return _Holder(problem=f"{PREFIX}: {who} is not installed on {owner}/{repo}")
+    if answer["state"] != "reachable":
+        detail = str(answer.get("detail") or "")
+        return _Holder(problem=(f"{PREFIX}: could not ask GitHub whether {who} reaches "
+                                f"{owner}/{repo}: {detail}"),
+                       backoff=60.0 if "rate limited" in detail else 0.0)
+    url = f"{github_app.API}/app/installations/{answer['installation_id']}/access_tokens"
+    try:
+        resp = httpx.post(url, headers={"Authorization": f"Bearer {jwt_token}",
+                                        "Accept": "application/vnd.github+json",
+                                        "User-Agent": "graphban-api"},
+                          json={"repositories": [repo], "permissions": dict(_TOKEN_PERMISSIONS)},
+                          timeout=_FETCH_TIMEOUT)
+    except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
+        return _Holder(problem=f"{PREFIX}: {who} could not mint a token: {type(exc).__name__}")
+    status = int(getattr(resp, "status_code", 0) or 0)
+    headers = _header_map(resp)
+    if _rate_limited(status, headers, resp):
+        return _Holder(problem=f"{PREFIX}: {who} could not mint a token: rate limited",
+                       backoff=_backoff_seconds(headers) or 60.0)
+    if status not in (200, 201):
+        return _Holder(problem=f"{PREFIX}: GitHub refused {who}'s token mint ({status})")
+    try:
+        body = resp.json()
+    except (ValueError, TypeError):
+        body = None
+    token = str(body.get("token") or "") if isinstance(body, dict) else ""
+    if not token:
+        return _Holder(problem=f"{PREFIX}: GitHub's token mint for {who} carried no token")
+    expires = wall + _APP_TOKEN_TTL
+    raw = str(body.get("expires_at") or "")
+    if raw:
+        try:
+            from datetime import datetime, timezone
+            stated = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if stated.tzinfo is None:
+                stated = stated.replace(tzinfo=timezone.utc)
+            expires = min(expires, stated.timestamp())
+        except ValueError:
+            pass
+    with _lock:
+        _app_tokens[cache] = (token, expires)
+    return _Holder(token=token, key=key, app_cache=cache)
+
+
+def _forget_holder_token(db: Session, holder: _Holder) -> None:
+    """GitHub answered 401 to a token the cache still calls live: the next pass mints."""
+    if holder.app_cache:
+        with _lock:
+            _app_tokens.pop(holder.app_cache, None)
+    elif holder.installation_id:
+        from app.services import installation_sync
+        installation_sync.forget_token(db, installation_id=holder.installation_id,
+                                       repo=holder.repo_url)
+
+
+def _rate_limited(status: int, headers: dict, resp=None) -> bool:
+    """A 429, or a 403 that is GitHub's rate limit — primary (a spent `X-RateLimit-Remaining`,
+    whatever its reset says), secondary (`Retry-After`), or a body that says so. Such a 403
+    is a budget, not a route this token cannot read, so it never falls through to Actions."""
+    if status == 429:
+        return True
+    if status != 403:
+        return False
+    if _backoff_seconds(headers) or str(headers.get("x-ratelimit-remaining") or "") == "0":
+        return True
+    try:
+        body = resp.json() if resp is not None else None
+    except (ValueError, TypeError):
+        body = None
+    message = str(body.get("message") or "") if isinstance(body, dict) else ""
+    return "rate limit" in message.lower()
 
 
 class _Fetched:
@@ -447,11 +688,10 @@ def _fetch_check_runs(owner: str, repo: str, sha: str, token: str) -> _Fetched:
         if status == 404:
             return _Fetched(problem="the box could not read GitHub checks: GitHub answered 404")
         if status in (403, 429):
-            wait = _backoff_seconds(headers)
-            if status == 429 or wait:
+            if _rate_limited(status, headers, resp):
                 return _Fetched(
                     problem="the box could not read GitHub checks: rate limited",
-                    backoff=wait or 60.0)
+                    backoff=_backoff_seconds(headers) or 60.0)
             return _Fetched(
                 problem=f"the box could not read GitHub checks: GitHub answered {status}",
                 forbidden=status == 403)
@@ -515,11 +755,10 @@ def _send(url: str, token: str):
         return None, _Fetched(problem="the box could not read GitHub checks: GitHub answered 404",
                               status=404)
     if status in (403, 429):
-        wait = _backoff_seconds(headers)
-        if status == 429 or wait:
+        if _rate_limited(status, headers, resp):
             return None, _Fetched(
                 problem="the box could not read GitHub checks: rate limited",
-                backoff=wait or 60.0, status=status)
+                backoff=_backoff_seconds(headers) or 60.0, status=status)
     return None, _Fetched(
         problem=f"the box could not read GitHub checks: GitHub answered {status}",
         forbidden=status == 403, status=status)

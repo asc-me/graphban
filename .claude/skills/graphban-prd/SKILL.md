@@ -40,3 +40,24 @@ A decompose bug adds the PRD body to `backend/tests/fixtures/prds/` and a rule i
 ## Verdict
 
 `submit_verdict` citations are `{kind, ref}` and must resolve. `kind` is `code` (a code-graph path), `intent` (a baseline section — what an absence finding cites), or `evidence` (an item key). A citation that does not resolve is rejected. Signing work you claimed is flagged.
+
+## Diagrams, citations and links
+
+A diagram is a fenced block. A ```` ```mermaid ```` fence holds Mermaid; its first line names the diagram type (`flowchart`, `sequenceDiagram`, ...). A ```` ```sketch ```` fence holds a scene as JSON: `shapes` and `arrows`, both lists. A shape has `id`, `kind` (`rectangle`, `ellipse`, `diamond`, `text` or `freehand`), numeric `x`, `y`, `w`, `h`, a `label` and a `style`. An arrow has `from` and `to`, each a shape id, and an optional `label`. Worked example:
+
+```sketch
+{"shapes":[{"id":"api","kind":"rectangle","x":0,"y":0,"w":120,"h":48,"label":"API","style":{}},{"id":"db","kind":"ellipse","x":200,"y":0,"w":120,"h":48,"label":"Database","style":{}}],"arrows":[{"from":"api","to":"db","label":"reads"}]}
+```
+
+A citation is a token in prose, a list item, a heading or a diagram label. Text in a code span or a non-diagram code fence is not read.
+
+- `@code:backend/app/services/prds.py` cites a code-graph path.
+- `@item:GRPH-12` cites an item, here or in a project reached by a live project link.
+- `@prd:GRPH-P1` cites a whole PRD.
+- `@prd:GRPH-P1#Goals` cites one section of a PRD, checked against its approved baseline.
+- `@stack:api` cites a stack component.
+- `@doc:DOC-7` cites a reference document, the preamble or a contract by document id, at its newest version.
+
+A web link is `[text](https://example.com)`. Only `http` and `https` are links; any other scheme is plain text.
+
+The reply to `create_prd`, `update_prd`, `put_document`, `put_contract`, and `create_item` or `update_item` with a description carries `diagram_problems` (`{block, lang, reason}` per block that cannot be drawn) and `unresolved_citations` (`{token, reason}` per citation that does not resolve). An empty list means the body was checked and nothing was found. Neither refuses the write: read them and fix the body.

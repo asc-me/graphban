@@ -281,3 +281,46 @@ def test_library_and_sync_storage_show_the_rendered_key_after_a_retag(client, au
     assert st["report"]["conflict_details"][0]["prd_id"] == key
     ids = [p["id"] for p in out["prds"]] + out["conflict_ids"] + [r["prd_id"] for r in st["rows"]]
     assert prd.id not in ids and prd.id not in st["report"]["conflicts"]
+
+
+def test_library_lists_reference_documents_and_live_link_contracts(client, auth, db, pid):
+    """GRPH-2997: `documents_other` carries the newest reference version and each contract."""
+    from app.services import documents as doc_svc
+    from app.services import project_links as links_svc
+
+    empty = client.get("/api/specs/library", params={"project_id": pid}, headers=auth)
+    assert empty.status_code == 200 and empty.json()["documents_other"] == []
+
+    doc_svc.put_reference(db, project_id=pid, title="Runbook", body="first text")
+    newer = doc_svc.put_reference(db, project_id=pid, title="Runbook", body="second text")
+    db.add(Project(id="prj_partner", name="Partner", tag="PTN"))
+    db.commit()
+    link, _ = links_svc.create(db, from_project_id="prj_partner", to_project_id=pid, key_id=KEY)
+    put = links_svc.put_contract(db, home_project_id=pid, counterparty_project_id="prj_partner",
+                                 body="We answer within a day.")
+    contract = put["contract"]
+
+    r = client.get("/api/specs/library", params={"project_id": pid}, headers=auth)
+    assert r.status_code == 200
+    rows = r.json()["documents_other"]
+    refs = [x for x in rows if x["kind"] == "reference"]
+    assert refs == [{"kind": "reference", "id": newer["id"], "title": "Runbook", "version": 2,
+                     "content_hash": content_hash("second text")}]
+    cons = [x for x in rows if x["kind"] == "contract"]
+    assert cons == [{"kind": "contract", "id": contract["id"], "title": "Contract", "version": 1,
+                     "content_hash": content_hash("We answer within a day."),
+                     "link_id": link.id, "from_project_id": "prj_partner",
+                     "to_project_id": pid, "owner": True}]
+    # The linking end lists the same contract and does not own it.
+    other = specs_library(db, "prj_partner")
+    assert [(x["kind"], x["owner"]) for x in other] == [("contract", False)]
+    # A removed link lists nothing, though the document is kept.
+    links_svc.remove(db, from_project_id="prj_partner", to_project_id=pid, key_id=KEY)
+    after = client.get("/api/specs/library", params={"project_id": pid}, headers=auth).json()
+    assert [x["kind"] for x in after["documents_other"]] == ["reference"]
+
+
+def specs_library(db, project_id):
+    from app.services import specs as specs_svc
+
+    return specs_svc.library(db, project_id)["documents_other"]

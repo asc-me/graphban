@@ -102,6 +102,88 @@ approved and nobody asked the judge, the panel says so rather than looking clean
 The **Linked** dropdown lists tracker items with a checkbox to link/unlink; linked ids show
 as chips on the list view.
 
+## Diagrams, citations and links
+
+A diagram is a fenced block in any body: a PRD, the preamble, a reference document, a
+contract or an item description.
+
+- A ```` ```mermaid ```` fence holds Mermaid. Its first line names the diagram type
+  (`flowchart`, `sequenceDiagram`, ...). The server checks for an empty body, an unclosed
+  fence and an unknown diagram type; it does not parse the full Mermaid grammar.
+- A ```` ```sketch ```` fence holds a scene as JSON with two lists, `shapes` and `arrows`.
+  A shape has `id`, `kind` (`rectangle`, `ellipse`, `diamond`, `text` or `freehand`),
+  numeric `x`, `y`, `w`, `h`, a `label` and a `style`. An arrow has `from` and `to`, each a
+  shape id, and an optional `label`. The server checks a sketch by the same scene rules the
+  renderer uses.
+
+Worked sketch example:
+
+```sketch
+{"shapes":[{"id":"api","kind":"rectangle","x":0,"y":0,"w":120,"h":48,"label":"API","style":{}},{"id":"db","kind":"ellipse","x":200,"y":0,"w":120,"h":48,"label":"Database","style":{}}],"arrows":[{"from":"api","to":"db","label":"reads"}]}
+```
+
+A citation is a token in prose, a list item, a heading or a diagram node label. It is drawn
+as a link in one of four states: checking, resolved, unresolved with its reason, or could not
+check. Text in a code span or a non-diagram code fence is not read for tokens, and one request
+resolves every citation in a document.
+
+| Token | Example | Cites |
+| --- | --- | --- |
+| `@code:` | `@code:backend/app/services/prds.py` | A code-graph path |
+| `@item:` | `@item:GRPH-12` | An item here, or in a project reached by a live project link (else `no link to that project`) |
+| `@prd:<id>` | `@prd:GRPH-P1` | A whole PRD |
+| `@prd:<id>#<section>` | `@prd:GRPH-P1#Goals` | One section, checked against the approved baseline |
+| `@stack:` | `@stack:api` | A stack component |
+| `@doc:<id>` | `@doc:DOC-7` | A reference document, the preamble or a contract, at its newest version |
+
+A web link is `[text](https://example.com)` and opens in a new tab. Only `http` and `https`
+addresses are links; any other scheme is drawn as plain text.
+
+Citations are stored per document version. `get_prd`, `get_document` and `get_item_details`
+return `cited_by` (`cited_by_state` is `built`, or `not_built` with `cited_by: null` while the
+table is rebuilt). A save that removes or renames a cited heading returns `broken_citations`;
+the save is not refused.
+
+### Write feedback
+
+The replies to `create_prd`, `update_prd`, `put_document`, `put_contract`, and `create_item`
+or `update_item` when they carry a description, have two fields:
+
+- `diagram_problems` — one `{block, lang, reason}` for each Mermaid or sketch block that
+  cannot be drawn; `block` is its position among the diagram blocks in the body.
+- `unresolved_citations` — one `{token, reason}` for each citation that does not resolve.
+
+Both are on every such reply. An empty list means the body was checked and nothing was found.
+Neither refuses the write.
+
+## Library, search and contracts
+
+- **Library.** `GET /specs/library` lists PRDs, the preamble, design-set documents and, in
+  `documents_other`, each reference document (newest version per title) and each contract on
+  a live link this project is an end of (`kind` `reference` or `contract`). The Specs page
+  shows both kinds under their own headings with counts, and the Spec reader opens each.
+- **Search.** `GET /specs/search?project_id=&q=&kinds=&status=` is the REST form of
+  `search_docs` and backs the Specs page search box. `kinds` defaults to PRD baselines and
+  draft PRDs; `preamble`, `reference` and `contract` are searched only when named. Every hit
+  names its kind, heading and matching text, and opens the reader at that heading. When
+  `top_k` cuts matches, the reply says how many.
+- **Contract reader.** `GET /project-links/{link_id}/contract` returns the contract to a
+  person who can read either end. `PUT` from a person who can write the owning project stores
+  a new version stamped `user:<id>`; from the linking side it files the proposed text as a fix
+  on the owning project and names the filed item. The reader shows the editor to the owner
+  and "Propose a change" to the linking side.
+
+## Storage (`SPEC_STORE`)
+
+Documents are kept through one storage port. `SPEC_STORE`, read once at start, picks the
+adapter: `local` (the default, a local folder with today's paths) or `s3` (any S3-compatible
+store; endpoint, bucket, prefix and credentials come from the environment). An unknown value stops the box at start. Under the
+project's root the store holds `PRDs/<name>.md` (two-way), and export-only `preamble.md`,
+`references/<title>.md`, `contracts/<link id>.md` and `manifest.json`. Document blobs live
+under `blobs/<sha256>`; changing the setting copies nothing by itself, and
+`python -m app.spec_store copy --from <adapter> --to <adapter>` copies blobs between stores.
+The Specs storage panel names the adapter and, for `s3`, the endpoint and bucket.
+
 ## How it works
 
 - Service: `backend/app/services/prds.py` — CRUD, templates, `create_version` (snapshot +

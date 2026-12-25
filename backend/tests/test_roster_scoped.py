@@ -191,7 +191,9 @@ def _norm(obj, names):
 
 
 _P144_AGENT = ("vendor", "model")
-_P144_HOLDING = ("stage", "blocked", "bounces", "escalated")
+_P144_HOLDING = ("stage", "blocked", "bounces", "escalated",
+                 # GRPH-2937: tracker order and grouping; test_live.py covers them.
+                 "sort_order", "number", "kind", "prd", "line", "question_state")
 
 
 def _strip_p144(board):

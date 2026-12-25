@@ -29,6 +29,7 @@ from . import service as service_mod
 from . import surface as surface_mod
 from . import teardown as teardown_mod
 from .lock import RepoLocked, describe_holder
+from .outage import RestartWait
 from .seat import Seat, codes_from_text, parse_seat_line
 from dataclasses import replace
 
@@ -1312,6 +1313,13 @@ def _spend_gate(directory, gate):
     return check
 
 
+def _restart_wait(client: Graphban) -> RestartWait:
+    """A watcher's wait for a restarting server (GRPH-3024): its log is stdout. Flushed, since
+    the line has to be readable while the wait it announces is going on."""
+    return RestartWait(lambda: client.server_info(),
+                       lambda _event, detail: print(f"watcher: {detail}", flush=True))
+
+
 def _watch(args, api_key: str) -> int:
     """A standing watcher (GRPH-P115 D1): cycle until no drain it started is still running.
 
@@ -1433,7 +1441,8 @@ def _watch(args, api_key: str) -> int:
             report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
                                                            every=every),
             unopted=bool(getattr(args, "include_unopted", False)),
-            record=record if args.on == watcher_mod.PRD_APPROVED else None)
+            record=record if args.on == watcher_mod.PRD_APPROVED else None,
+            outage=_restart_wait(client))
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository,
             ObservationRefused) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
@@ -1513,7 +1522,7 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
             start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code),
-            paused=paused, announce=announce, **merge_hooks)
+            paused=paused, announce=announce, outage=_restart_wait(client), **merge_hooks)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
