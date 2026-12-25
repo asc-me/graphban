@@ -13,7 +13,7 @@ from datetime import timedelta
 
 from sqlalchemy import event, func, select
 
-from app.models import Event, FlowCiJob, FlowStage, Item
+from app.models import Event, FlowCiJob, FlowStage, Item, Prd
 from app.services import flow_stages as fs
 from tests.test_flow_api import END, START, _h, db  # noqa: F401  (db is a fixture)
 from tests.test_flow_tool import _key, _mcp
@@ -26,6 +26,13 @@ def _seed(db, n, start=0):
     """`n` items with stage time in the period: most merged, some still open, every fifth
     bounced, every seventh with a CI job. Numbers start far above anything the app issued."""
     base = (db.scalar(select(func.max(Item.number)).where(Item.project_id == "core")) or 0) + 1
+    prd_base = (db.scalar(select(func.max(Prd.number)).where(Prd.project_id == "core")) or 0) + 1
+    # One PRD per ten items, so distinct PRDs grow with the item count and a per-PRD key
+    # lookup (`Item.prd_key` once per PRD) grows the count too.
+    prds = [Prd(id=f"perf-prd-{i}", project_id="core", number=prd_base + (i - start) // 10,
+                title=f"flow perf prd {i}") for i in range(start, start + n, 10)]
+    db.add_all(prds)
+    db.flush()
     items, stages, events, jobs = [], [], [], []
     for i in range(start, start + n):
         item_id = f"perf-{i}"
@@ -33,6 +40,7 @@ def _seed(db, n, start=0):
         merged = i % 4 != 3
         items.append(Item(id=item_id, project_id="core", number=base + i - start,
                           title=f"flow perf {i}", kind=KINDS[i % len(KINDS)],
+                          prd_id=f"perf-prd-{i - i % 10}",
                           status="done" if merged else "in_progress"))
         stages += [
             FlowStage(project_id="core", item_id=item_id, stage=fs.READY,
@@ -108,6 +116,7 @@ def test_the_summary_for_3000_items_is_under_a_second_and_its_statements_do_not_
 
     assert body["item_count"] == BIG, "the fixture must reach the size the acceptance names"
     assert body["headline"]["items_merged"] == BIG * 3 // 4
+    assert len(body["available_filters"]["prds"]) == BIG // 10
     assert len(big) == len(small), (len(small), len(big))
     assert elapsed < 1.0, f"get_flow over {BIG} items took {elapsed:.2f}s"
 
