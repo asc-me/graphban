@@ -13,6 +13,7 @@ credential call and the DELETE as that file says. Organised by the claim each gr
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -20,7 +21,16 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from app.db import SessionLocal
-from app.models import Installation, InstallationGrant, OriginAppKey, Project, SyncLink, SyncProject
+from app.models import (
+    Installation,
+    InstallationGrant,
+    InstallationToken,
+    OriginAppKey,
+    Project,
+    SyncLink,
+    SyncProject,
+    utcnow,
+)
 from app.security import secrets
 from app.services import installation_sync as sync
 from app.services import origin_app
@@ -290,11 +300,34 @@ def test_a_first_publish_moves_the_grants_and_leaves_none_behind(db, console, li
     assert {g.installation_id for g in rows} == {"cin_1"}
 
 
+def test_a_first_publish_keeps_the_cached_token_under_the_consoles_id(db, console, linked):
+    """The cached token (GRPH-2870) hangs off the installation with ON DELETE CASCADE. The
+    credential did not change, so the row moves to the console's id and is not minted again."""
+    local_id = _local(db)
+    expires = utcnow() + timedelta(minutes=10)
+    db.add(InstallationToken(installation_id=local_id, repo="github.com/acme/widgets",
+                             token=secrets.encrypt("ghs_cached"), forge="github",
+                             expires_at=expires))
+    db.commit()
+    token_id = db.query(InstallationToken).one().id
+
+    assert _publish(db, console, local_id).id == "cin_1"
+
+    row = db.query(InstallationToken).one()
+    assert (row.id, row.installation_id, row.repo) == (token_id, "cin_1",
+                                                       "github.com/acme/widgets")
+    assert secrets.decrypt(row.token) == "ghs_cached"
+    with SessionLocal() as other:
+        on_disk = other.query(InstallationToken).one()
+        assert (on_disk.id, on_disk.installation_id) == (token_id, "cin_1")
+
+
 def test_every_table_that_points_at_an_installation_is_carried_across_a_rekey():
     """The rekey reads its children off the metadata. This names them, so a new table that
     hangs off `installations.id` shows up here and is looked at."""
     assert sorted(f"{c.table.name}.{c.name}" for c in sync._children_of_installation()) == [
-        "installation_grants.installation_id", "origin_app_keys.installation_id"]
+        "installation_grants.installation_id", "installation_tokens.installation_id",
+        "origin_app_keys.installation_id"]
 
 
 def test_a_published_row_contains_no_secret_after_a_transfer_either(db, console, linked):

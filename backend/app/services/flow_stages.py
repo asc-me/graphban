@@ -25,7 +25,7 @@ from datetime import datetime, timezone
 from sqlalchemy import event, inspect, select
 from sqlalchemy.orm import Session
 
-from app.models import Delegation, Event, FlowStage, Item, utcnow
+from app.models import Delegation, Enrolment, Event, FlowStage, Item, utcnow
 
 READY = "ready"
 STARTING = "starting"
@@ -52,22 +52,44 @@ def _aware(dt: datetime | None) -> datetime | None:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
+def _seat_open(e: Enrolment, item_id: str, now: datetime) -> bool:
+    """A seat bound to the item that nobody has registered on yet, still redeemable."""
+    expires = _aware(e.expires_at)
+    return (e.item_id == item_id and e.consumed_at is None and not e.revoked
+            and (expires is None or expires > now))
+
+
 def _handed_out(db: Session, item: Item) -> bool:
-    """An unlinked delegation is open on the item: handed to an agent nobody has claimed as.
+    """The item is handed to an agent that has not claimed it yet (GRPH-2977).
+
+    A handout is either way a drain or planner gives an item to an agent before the agent
+    holds it: an unlinked delegation (`delegate`), or a worker seat bound to the item that
+    nobody has registered on (`mint_enrolment item=` / `delegate seat=`). Either one is the
+    STARTING stage; a direct claim has neither, so it goes from ready straight to building.
 
     Read from the session's pending objects too, because the hook runs before the flush that
-    inserts the delegation that made it so.
+    inserts the delegation or seat that made it so.
     """
+    now = utcnow()
+
     def unlinked(d: Delegation) -> bool:
         return (d.item_id == item.id and not d.agent_id and not d.closed_reason
                 and not d.outcome)
 
-    if any(isinstance(o, Delegation) and unlinked(o) for o in db.new):
-        return True
+    for o in db.new:
+        if isinstance(o, Delegation) and unlinked(o):
+            return True
+        if isinstance(o, Enrolment) and _seat_open(o, item.id, now):
+            return True
     rows = db.scalars(select(Delegation).where(
         Delegation.item_id == item.id, Delegation.agent_id.is_(None),
         Delegation.closed_reason.is_(None), Delegation.outcome.is_(None))).all()
-    return any(unlinked(d) for d in rows)
+    if any(unlinked(d) for d in rows):
+        return True
+    seats = db.scalars(select(Enrolment).where(
+        Enrolment.item_id == item.id, Enrolment.consumed_at.is_(None),
+        Enrolment.revoked.is_(False))).all()
+    return any(_seat_open(e, item.id, now) for e in seats)
 
 
 def _built_before(db: Session, item: Item) -> bool:
@@ -161,6 +183,16 @@ def _on_flush(session: Session, _ctx, _instances) -> None:
                 item = session.get(Item, obj.item_id)
                 if item is not None:
                     targets.setdefault(item.id, item)
+        elif isinstance(obj, Enrolment) and obj.item_id:
+            # A seat bound to the item is a handout when minted and stops being one when
+            # revoked. Its consumption is NOT watched: the bound claim that follows the
+            # registration moves the item to building, and recording the gap between the
+            # two commits would write a spurious return to ready.
+            st = inspect(obj)
+            if st.pending or st.attrs["revoked"].history.has_changes():
+                item = session.get(Item, obj.item_id)
+                if item is not None:
+                    targets.setdefault(item.id, item)
     if not targets:
         return
     with session.no_autoflush:
@@ -185,8 +217,14 @@ def item_timeline(db: Session, item: Item, *, now: datetime | None = None) -> di
 
     `ready_to_merged_hours` runs from the first stage's start to the last stage's end and is
     None while a stage is still open: an item still in flow has no total yet, which is not
-    zero. `handout_to_merged_hours` starts where the ready stage ends (the handout or a
-    direct claim), and is None for the same reason.
+    zero. `handout_to_merged_hours` starts at the handout and is None for the same reason.
+
+    THE HANDOUT (GRPH-2977) is whichever comes first: a drain or planner hands the item to
+    an agent (the first `starting` row) or somebody claims it directly (the first `building`
+    row). It is the start of the first row past ready, so a block or a withdrawn handout
+    before it does not move it, and an item that went straight to building has its handout
+    at the claim. `handout_at` is None for an item never handed out, and so is
+    `handout_to_merged_hours`: no handout is not a zero-hour one.
     """
     rows = rows_for(db, item.id)
     now = now or utcnow()
@@ -200,14 +238,26 @@ def item_timeline(db: Session, item: Item, *, now: datetime | None = None) -> di
             "open": end is None, "derived": bool(r.derived),
         })
     closed = bool(rows) and all(r.ended_at is not None for r in rows)
+    handout_at = handout_of(rows)
     total = handout = None
     if closed:
         first, last = _aware(rows[0].started_at), _aware(rows[-1].ended_at)
         total = (last - first).total_seconds() / 3600
-        handout_at = next((_aware(r.ended_at) for r in rows if r.stage == READY), first)
-        handout = (last - handout_at).total_seconds() / 3600
+        if handout_at is not None:
+            handout = (last - handout_at).total_seconds() / 3600
     return {"item": item.key, "stages": stages, "ready_to_merged_hours": total,
+            "handout_at": handout_at.isoformat() if handout_at else None,
             "handout_to_merged_hours": handout, "measured": bool(rows)}
+
+
+#: The stages an item can only be in once it has been handed out or claimed.
+_PAST_HANDOUT = (STARTING, BUILDING, WAITING_FOR_REVIEW, REVIEWING, WAITING_FOR_REWORK,
+                 WAITING_TO_MERGE)
+
+
+def handout_of(rows: list[FlowStage]) -> datetime | None:
+    """When the item was handed out: the start of its first row past ready, or None."""
+    return next((_aware(r.started_at) for r in rows if r.stage in _PAST_HANDOUT), None)
 
 
 # ---- backfill ----------------------------------------------------------------------------
