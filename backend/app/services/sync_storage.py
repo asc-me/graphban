@@ -107,6 +107,31 @@ def blob_backend(db: Session | None = None):
     return drive_sync.LocalFolderBackend(settings.sync_dir, blob_root=blob_dir(row))
 
 
+def _endpoint_shown(endpoint: str) -> str:
+    """The endpoint as a person may read it: no `user:password@`, no query, no fragment. A key
+    can be written into any of the three, and the panel shows none of them."""
+    value = (endpoint or "").strip()
+    scheme, sep, rest = value.partition("://")
+    if not sep:
+        scheme, rest = "", value
+    for mark in ("?", "#"):
+        rest = rest.partition(mark)[0]
+    authority, slash, path = rest.partition("/")
+    return f"{scheme}{sep}{authority.rsplit('@', 1)[-1]}{slash}{path}".rstrip("/")
+
+
+def store_fact() -> dict:
+    """The adapter that holds this box's documents (GRPH-3018): `{adapter}`, and for `s3` its
+    `endpoint` and `bucket`. Read from the store `configured_store` built, so it names the one
+    in use. Never a credential: the access keys are not read here, and the endpoint is shown
+    through `_endpoint_shown`."""
+    store = configured_store()
+    if store is None:
+        return {"adapter": "local"}
+    return {"adapter": store.name, "endpoint": _endpoint_shown(store.endpoint),
+            "bucket": store.bucket}
+
+
 def _validate(name: str, value: str) -> str:
     value = (value or "").strip()
     if not value:
@@ -249,9 +274,9 @@ def status(db: Session, project_id: str) -> dict:
 
 
 def frozen_status(db: Session, project_id: str) -> dict:
-    """The three facts, the row sync states, and a preview report, keyed on the frozen PRD id
-    (the join key for sync state). Writes nothing (beyond creating the empty config row on
-    first read)."""
+    """The store in use, the three facts, the row sync states, and a preview report, keyed on
+    the frozen PRD id (the join key for sync state). Writes nothing (beyond creating the empty
+    config row on first read)."""
     row = get_config(db)
     folder = path_fact(folder_path(row), configured=bool(row.folder_path))
     root = project_root(row, project_id)
@@ -270,6 +295,7 @@ def frozen_status(db: Session, project_id: str) -> dict:
         rows = [{"prd_id": p.id, "title": p.title, "status": p.status, "sync_state": UNKNOWN,
                  "file_name": "", "error": ""} for p in prd_svc.list_prds(db, project_id=project_id)]
     return {
+        "store": store_fact(),
         "folder": folder,
         "blob_dir": blobs,
         "index": index_fact(db, project_id),

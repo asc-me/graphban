@@ -924,3 +924,64 @@ def test_the_credential_path_is_never_shown_on_the_console(client, auth, tmp_pat
     db.close()
     assert fact["credential"]["set"] is True
     assert str(cred) not in str(fact)
+
+
+# ---- the store in use (GRPH-3018) ----------------------------------------------------------
+
+def _s3_settings(monkeypatch, **over):
+    from app.services import sync_storage
+
+    values = {"spec_store": "s3", "s3_endpoint": "https://s3.example.test:9000",
+              "s3_bucket": "specs-bucket", "s3_prefix": "box1",
+              "s3_access_key_id": "AKIDSHOWNNOWHERE", "s3_secret_access_key": "sEcReT/shown+nowhere",
+              **over}
+    for k, v in values.items():
+        monkeypatch.setattr(settings, k, v)
+    monkeypatch.setattr(sync_storage, "_s3_stores", {})
+    return values
+
+
+def test_the_payload_names_the_local_adapter_and_no_endpoint_or_bucket(client, auth, monkeypatch):
+    monkeypatch.setattr(settings, "spec_store", "local")
+    _project(client, auth)
+    out = client.get(f"{URL}?project_id=sync", headers=auth).json()
+    assert out["store"] == {"adapter": "local"}
+
+
+def test_the_payload_names_s3_with_its_endpoint_and_bucket_and_no_credential(
+        client, auth, tmp_path, monkeypatch):
+    _project(client, auth)
+    _prd("One", "# One\n\nbody\n")
+    v = _s3_settings(monkeypatch)
+    want = {"adapter": "s3", "endpoint": "https://s3.example.test:9000", "bucket": "specs-bucket"}
+    # Every response that carries the panel payload: the read, the save and the run.
+    replies = [
+        client.get(f"{URL}?project_id=sync", headers=auth),
+        client.put(f"{URL}?project_id=sync", json={"folder_path": str(tmp_path)}, headers=auth),
+        client.post(f"{URL}/run?project_id=sync", headers=auth),
+    ]
+    for r in replies:
+        assert r.status_code == 200, r.text
+        assert r.json()["store"] == want
+        for secret in (v["s3_access_key_id"], v["s3_secret_access_key"]):
+            assert secret not in r.text
+
+
+def test_a_credential_written_into_the_endpoint_is_not_shown(client, auth, monkeypatch):
+    _project(client, auth)
+    _s3_settings(monkeypatch,
+                 s3_endpoint="https://urluser:urlpass@minio.test:9000/base/?X-Amz-Signature=sig1#frag2")
+    r = client.get(f"{URL}?project_id=sync", headers=auth)
+    assert r.json()["store"] == {"adapter": "s3", "endpoint": "https://minio.test:9000/base",
+                                 "bucket": "specs-bucket"}
+    for secret in ("urluser", "urlpass", "sig1", "frag2", "AKIDSHOWNNOWHERE",
+                   "sEcReT/shown+nowhere"):
+        assert secret not in r.text
+
+
+def test_endpoint_shown_keeps_a_plain_endpoint_and_drops_userinfo_without_a_scheme():
+    from app.services.sync_storage import _endpoint_shown
+
+    assert _endpoint_shown("http://minio:9000/") == "http://minio:9000"
+    assert _endpoint_shown("user:pass@minio:9000") == "minio:9000"
+    assert _endpoint_shown("") == ""
