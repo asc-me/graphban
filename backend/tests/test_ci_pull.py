@@ -1112,3 +1112,39 @@ def test_the_pull_route_and_its_token_scope_are_documented():
     assert "Do not open a tunnel" in exposure
     assert "CI_PULL_SECONDS" in config
     assert "does not fall through" in config
+
+
+# ---- Origin (GRPH-2872) ----------------------------------------------------------------
+
+def _set_repo(db, project_id, url):
+    from app.models import Project
+    from app.services import projects as projects_svc
+    project = db.get(Project, project_id)
+    projects_svc.set_repo_url(project, url)
+    db.commit()
+
+
+def test_an_origin_repository_never_calls_github_even_with_a_mirror_link(db, monkeypatch):
+    from app.services import projects as projects_svc
+    _set_repo(db, "core", "https://cursor.com/codebase/graphban")
+    assert projects_svc.is_origin_repo("cursor.com/codebase/graphban")
+    item = _item(db, head=_sha("origin"))
+    _headless(db)
+    calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
+    ci_pull.run_once(db, now=0)
+    assert calls == []
+    db.refresh(item)
+    assert _suite(item) == []
+
+
+def test_a_mirrored_github_repository_stays_on_the_github_connector(db, monkeypatch):
+    from app.services import projects as projects_svc
+    _set_repo(db, "core", "git@github.com:asc-me/graphban.git")
+    assert not projects_svc.is_origin_repo("github.com/asc-me/graphban")
+    assert projects_svc.repo_host("https://GitHub.com/a/b.git") == "github.com"
+    item = _item(db, head=_sha("mirror"))
+    calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 1 and "asc-me/graphban" in calls[0]["url"]
+    db.refresh(item)
+    assert _suite(item)[0][1][0]["passed"] is True

@@ -78,12 +78,95 @@ def _call_limit(args: tuple[str, ...]) -> str:
     return "graphql"
 
 
+#: GRPH-2872 (P136 Origin). A repository whose remote is on this host named Origin as its
+#: source of truth. Neither GitHub nor `gh` is called for it; with no Origin installation the
+#: call fails here, before `gh`. A mirror whose remote is still on github.com stays on `gh`.
+ORIGIN_HOST = "cursor.com"
+ORIGIN_NO_INSTALLATION = "origin_no_installation"
+
+
+def _git_config(repo: Path) -> Path | None:
+    """The config file of the repository at `repo`, read off disk (no `git` call, so a
+    stubbed `subprocess.run` sees only the `gh` argv it expects). A worktree's `.git` is a
+    file naming its gitdir; that gitdir's `commondir` holds the shared config."""
+    dot = Path(repo) / ".git"
+    try:
+        if dot.is_file():
+            text = dot.read_text(encoding="utf-8", errors="replace").strip()
+            if not text.startswith("gitdir:"):
+                return None
+            gitdir = Path(text[len("gitdir:"):].strip())
+            if not gitdir.is_absolute():
+                gitdir = (Path(repo) / gitdir).resolve()
+            common = gitdir / "commondir"
+            if common.is_file():
+                rel = common.read_text(encoding="utf-8", errors="replace").strip()
+                gitdir = (gitdir / rel).resolve() if rel else gitdir
+            config = gitdir / "config"
+        elif dot.is_dir():
+            config = dot / "config"
+        else:
+            return None
+        return config if config.is_file() else None
+    except OSError:
+        return None
+
+
+def remote_host(repo: Path, remote: str = "origin") -> str:
+    """The host of `remote`'s url in the repository at `repo`, lowercased; "" when unknown.
+
+    `https://cursor.com/codebase/x`, `git@cursor.com:codebase/x` and
+    `ssh://git@cursor.com:22/codebase/x` all answer `cursor.com`.
+    """
+    config = _git_config(repo)
+    if config is None:
+        return ""
+    try:
+        lines = config.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    section = ""
+    want = f'[remote "{remote}"]'
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith("["):
+            section = line
+            continue
+        if section != want or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.strip().lower() != "url":
+            continue
+        m = re.match(r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)|(?:[^@/]*@)?([^/:]+):)",
+                     value.strip(), re.IGNORECASE)
+        return (m.group(1) or m.group(2)).lower() if m else ""
+    return ""
+
+
+def origin_refusal(repo: Path) -> subprocess.CompletedProcess | None:
+    """A failed answer, made without running `gh`, when `repo` is an Origin repository.
+
+    This box has no Origin client and holds no Origin installation, so the call cannot be
+    made; it is never handed to `gh`, which would fail inside GitHub with a misleading
+    error. None for any other remote — a GitHub mirror of an Origin repository included."""
+    if remote_host(repo) != ORIGIN_HOST:
+        return None
+    return subprocess.CompletedProcess(
+        ["gh"], 1, "",
+        f"{ORIGIN_NO_INSTALLATION}: this repository's remote is on {ORIGIN_HOST} (Origin); "
+        "no Origin installation is held, so neither GitHub nor gh was called\n")
+
+
 def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
     # GRPH-2633. The identity's budget gates every gh call: while a rate limit holds the
     # budget this call draws on, no real call is made before the reset — the answer reads
     # as the same limit, so the caller waits exactly as it would on a real one. A call that
     # dies on the limit records one event naming the limit, the identity and the reset.
     from . import github_budget, github_rate, github_token
+    # GRPH-2872. Origin is refused first: the rate gate may itself ask `gh` who it is.
+    refused = origin_refusal(repo)
+    if refused is not None:
+        return refused
     blocked = github_rate.gate(repo, limit=_call_limit(args))
     if blocked is not None:
         return blocked
@@ -1175,6 +1258,12 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
     returns not-ok and does not create. `gh pr create` dying on it opens the same draft
     through the REST pulls endpoint. Any other create failure is reported as before.
     """
+    refused = origin_refusal(repo)
+    if refused is not None:
+        # GRPH-2872. Origin before `gh`: a missing `gh` is not why an Origin branch was
+        # not proposed, and `gh` is never the client for it.
+        return Proposed(branch=branch, skipped=True,
+                        reason=f"nothing proposed {branch}: {refused.stderr.strip()}")
     if not find():
         return Proposed(branch=branch, skipped=True,
                         reason=f"gh is not installed, so nothing proposed {branch}. {INSTALL}")
