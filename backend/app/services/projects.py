@@ -1183,6 +1183,11 @@ def cache_catalog_row(db: Session, row: dict, *,
     fields, grants = installation_fields_from_catalog(row, local_projects=local_projects)
     inst = db.get(Installation, fields["id"])
     if inst is not None and inst.publish_conflict:
+        seen = inst.publish_current_hash or inst.base_hash or ""
+        if inst.token_stop and fields["base_hash"] and fields["base_hash"] != seen:
+            # The console's row moved while this box's change was refused: a person consented
+            # again, so the stop lifts though the pulled version is not written over the change.
+            inst.token_stop, inst.token_stopped_at = None, None
         inst.publish_current_hash = fields["base_hash"] or inst.publish_current_hash
         db.flush()
         return inst
