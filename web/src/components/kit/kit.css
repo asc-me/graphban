@@ -22,3 +22,19 @@
 @media (prefers-reduced-motion: reduce) {
   .kit-pulse { animation: none; opacity: 0.575; transform: none; }
 }
+
+/* A bar grows once, from its start edge, over the overlay duration (PRD-144). The bar's
+   length is the information, so reduced motion draws it at full length at once. */
+@keyframes kitGrow {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+
+.kit-grow {
+  transform-origin: left center;
+  animation: kitGrow var(--duration-overlay) var(--ease-out) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kit-grow { animation: none; transform: none; }
+}

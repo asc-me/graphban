@@ -2,6 +2,8 @@ import { useMemo, useState } from "react";
 import { Download } from "lucide-react";
 import { Link } from "react-router-dom";
 
+import { AgentFace } from "@/components/kit/AgentFace";
+import "@/components/kit/kit.css";
 import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import {
   FETCH_FAILED,
@@ -23,6 +25,7 @@ import type {
   UsageProjectRow,
 } from "@/lib/types";
 import { formatCount } from "@/lib/format";
+import { faceColor, modelVendor } from "@/lib/modelFamily";
 
 const RANGES = [7, 30, 90] as const;
 
@@ -468,8 +471,11 @@ function ModelRow({ row, peak }: { row: UsageModelRow; peak: number }) {
   return (
     <tr className="border-b border-line/60" data-testid={`usage-model-row-${row.vendor}`}>
       <td className="px-4 py-2">
-        <span className="text-muted">{row.vendor}</span>
-        <span className="ml-2 font-mono text-small text-accent">{row.model}</span>
+        <span className="inline-flex items-center gap-2">
+          <AgentFace vendor={row.vendor} model={row.model} size={14} />
+          <span className="text-muted">{row.vendor}</span>
+          <span className="font-mono text-small text-accent">{row.model}</span>
+        </span>
       </td>
       <td className="px-4 py-2 text-right font-mono">{formatCount(row.spawns)}</td>
       <td className="px-4 py-2 text-right">
@@ -481,9 +487,12 @@ function ModelRow({ row, peak }: { row: UsageModelRow; peak: number }) {
         ) : (
           <div className="flex items-center justify-end gap-2">
             <span className="h-1 w-16 overflow-hidden rounded-sm bg-line">
+              {/* Coloured by family from the shared module, the same colour as the row's face. */}
               <span
-                className="block h-full bg-accent"
-                style={{ width: `${(row.tokens / peak) * 100}%` }}
+                className="kit-grow block h-full"
+                data-testid="usage-model-bar"
+                data-family={modelVendor(row.vendor, row.model)}
+                style={{ width: `${(row.tokens / peak) * 100}%`, backgroundColor: faceColor(row.vendor, row.model) }}
               />
             </span>
             <span className="w-20 font-mono">{formatCount(row.tokens)}</span>
