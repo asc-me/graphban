@@ -384,3 +384,44 @@ def test_the_reference_reader_shows_the_same_cited_by_list(db, client, auth):
     assert res.status_code == 200, res.text
     assert res.json()["cited_by"] == [{"source_kind": "prd", "source_id": source.key,
                                        "title": "Source", "token": f"@doc:{ref['id']}"}]
+
+
+# ---------------------------------------------------------------------------------------
+# GRPH-3009 — a citation into an approved baseline is checked against the baseline.
+# ---------------------------------------------------------------------------------------
+
+
+def test_a_section_only_in_the_live_draft_of_an_approved_prd_is_unresolved(db, client, auth):
+    _built(db)
+    target = prds_svc.create_prd(db, title="Target", project_id="core",
+                                 body="## Goals\n\nx\n\n## Scope\n\ny\n")
+    prds_svc.freeze_baseline(db, target)
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\n- @prd:{target.key}#Scope\n")
+    # The draft drops Scope and adds Later after approval: neither is agreed intent yet.
+    draft = "## Goals\n\nx\n\n## Later\n\nz\n"
+    res = client.patch(f"/api/prds/{target.key}", json={"body": draft}, headers=auth)
+    assert res.status_code == 200, res.text
+    assert res.json()["broken_citations"] == []
+    db.expire_all()
+    assert prds_svc.get_prd(db, target.id).body == draft
+
+    body = (f"- @prd:{target.key}#Later\n- @prd:{target.key}#Scope\n"
+            f"- @prd:{target.key}#Goals\n")
+    assert citations_svc.unresolved_citations(db, "core", body) == [
+        {"token": f"@prd:{target.key}#Later", "reason": "renamed section"}]
+    stored = {r.token: (r.status, r.reason) for r in _rows(db, "prd", source.id)}
+    assert stored[f"@prd:{target.key}#Scope"] == ("resolved", "")
+
+    # A rebaseline freezes the draft: now Later resolves and the Scope citation breaks.
+    prds_svc.freeze_baseline(db, prds_svc.get_prd(db, target.id))
+    assert citations_svc.unresolved_citations(db, "core", body) == [
+        {"token": f"@prd:{target.key}#Scope", "reason": "renamed section"}]
+    db.expire_all()
+    stored = {r.token: (r.status, r.reason) for r in _rows(db, "prd", source.id)}
+    assert stored[f"@prd:{target.key}#Scope"] == ("unresolved", "renamed section")
+
+
+def test_a_prd_never_approved_is_cited_by_its_live_body(db):
+    target = prds_svc.create_prd(db, title="Target", project_id="core", body="## Goals\n\nx\n")
+    assert citations_svc.unresolved_citations(db, "core", f"@prd:{target.key}#Goals") == []
