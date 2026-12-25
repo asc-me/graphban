@@ -2236,6 +2236,120 @@ def test_open_rows_close_over_several_passes_within_the_per_pass_limit(db, monke
         assert [fs._aware(r.ended_at) for r in rows] == [merged_at]
 
 
+# ---- a renamed repository answers 301 (GRPH-3083) ------------------------------------------
+
+def _renamed(routes, calls):
+    """Answer by exact URL from `routes`; record every URL and the token it carried."""
+    def responder(url, headers):
+        calls.append((url, headers.get("Authorization")))
+        return routes.get(url) or _Resp(500)
+    return responder
+
+
+_OLD = "https://api.github.com/repos/asc-me/graphban/pulls/3035"
+_NEW = "https://api.github.com/repositories/42/pulls/3035"
+
+
+def test_a_merge_read_follows_githubs_301_for_a_renamed_repository(db, monkeypatch):
+    from app.services import flow_stages as fs
+
+    item = _waiting(db)
+    merged_at = (utcnow() - timedelta(hours=30)).replace(microsecond=0)
+    calls = []
+    _github(monkeypatch, _renamed({
+        _OLD: _Resp(301, headers={"Location": _NEW}),
+        _NEW: _Resp(200, _merged_body(merged_at)),
+    }, calls))
+    ci_pull.run_once(db, now=1000.0)
+
+    assert [u for u, _ in calls] == [_OLD, _NEW]
+    # The same token went to the new path: it is api.github.com.
+    assert calls[0][1] and calls[1][1] == calls[0][1]
+    db.expire_all()
+    assert [fs._aware(r.ended_at) for r in fs.rows_for(db, item.id)] == [merged_at]
+    assert _flow(db)["merge_wait_left_out"] is None
+
+
+@pytest.mark.parametrize("location", [
+    "https://evil.example.com/repositories/42/pulls/3035",
+    "http://api.github.com/repositories/42/pulls/3035",
+    "https://api.github.com.evil.example/x",
+])
+def test_a_redirect_off_api_github_is_not_followed_and_is_noted(db, monkeypatch, location):
+    from app.services import flow_stages as fs
+
+    item = _waiting(db)
+    calls = []
+    _github(monkeypatch, _renamed({_OLD: _Resp(301, headers={"Location": location})}, calls))
+    ci_pull.run_once(db, now=1000.0)
+
+    # Only the first request was made: the token never left api.github.com.
+    assert [u for u, _ in calls] == [_OLD]
+    db.expire_all()
+    assert [r.ended_at for r in fs.rows_for(db, item.id)] == [None]
+    left = _flow(db)["merge_wait_left_out"]
+    assert left["reasons"] == [{"reason": f"{ci_pull.MERGE_PREFIX}: GitHub answered 301",
+                                "count": 1}]
+
+
+def test_a_redirect_chain_is_bounded_and_the_pass_goes_on(db, monkeypatch):
+    from app.services import flow_stages as fs
+
+    looping = _waiting(db)
+    other = _waiting(db, number=3036)
+    merged_at = (utcnow() - timedelta(hours=30)).replace(microsecond=0)
+    hop = "https://api.github.com/repositories/42/pulls/3035?hop="
+    routes = {_OLD: _Resp(301, headers={"Location": hop + "1"})}
+    for n in range(1, 10):
+        routes[hop + str(n)] = _Resp(301, headers={"Location": hop + str(n + 1)})
+    routes["https://api.github.com/repos/asc-me/graphban/pulls/3036"] = _Resp(
+        200, _merged_body(merged_at))
+    calls = []
+    _github(monkeypatch, _renamed(routes, calls))
+    ci_pull.run_once(db, now=1000.0)
+
+    chased = [u for u, _ in calls if "3035" in u]
+    assert len(chased) == ci_pull.MAX_REDIRECTS + 1
+    db.expire_all()
+    assert [r.ended_at for r in fs.rows_for(db, looping.id)] == [None]
+    assert [fs._aware(r.ended_at) for r in fs.rows_for(db, other.id)] == [merged_at]
+    left = _flow(db)["merge_wait_left_out"]
+    assert left["reasons"] == [{
+        "reason": f"{ci_pull.MERGE_PREFIX}: GitHub redirected more than "
+                  f"{ci_pull.MAX_REDIRECTS} times", "count": 1}]
+
+
+def test_requests_spent_on_redirects_count_toward_the_per_pass_limit(db, monkeypatch):
+    from app.services import flow_stages as fs
+
+    monkeypatch.setattr(ci_pull, "MERGE_READS_PER_PASS", 3)
+    merged_at = (utcnow() - timedelta(hours=30)).replace(microsecond=0)
+    routes = {}
+    items = []
+    for n in range(3):
+        number = 5000 + n
+        items.append(_waiting(db, number=number))
+        old = f"https://api.github.com/repos/asc-me/graphban/pulls/{number}"
+        new = f"https://api.github.com/repositories/42/pulls/{number}"
+        routes[old] = _Resp(301, headers={"Location": new})
+        routes[new] = _Resp(200, _merged_body(merged_at))
+    calls = []
+    _github(monkeypatch, _renamed(routes, calls))
+
+    spent = []
+    for clock in (1000.0, 1001.0, 1002.0):
+        before = len(calls)
+        ci_pull.run_once(db, now=clock)
+        spent.append(len(calls) - before)
+    # Two requests an item: the first pass closes one and is cut short on the second, which
+    # is noted nothing and asked whole in the next pass.
+    assert spent == [3, 3, 2]
+    assert all(n <= 3 for n in spent)
+    db.expire_all()
+    for it in items:
+        assert [fs._aware(r.ended_at) for r in fs.rows_for(db, it.id)] == [merged_at]
+
+
 def test_a_pr_closed_without_merging_ends_the_stage_and_is_not_merged(db, monkeypatch):
     from app.services import flow_stages as fs
 
