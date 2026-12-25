@@ -321,3 +321,71 @@ def test_corpus_pieces_that_name_a_command_keep_what_the_base_gave_them(
     _section, part5 = pieces["GRPH-P138"]
     assert part5["touchpoints"] and part5["touchpoints"][0] == "web/", part5["touchpoints"]
     assert not [t for t in part5["touchpoints"] if t.startswith("cli/")], part5["touchpoints"]
+
+
+# --- a list of commands in mid-sentence (the second bounce) ------------------------------
+
+_MID_SENTENCE = [
+    "Live entries are listed by default for `seats`, `agents` and `keys`, with a count.",
+    "By default, `seats`, `agents` and `keys` list live entries.",
+    "The gban commands `seats`, `agents` and `keys` list live entries.",
+]
+_HANDLERS = [f"{_CLI}::cmd_{c}" for c in ("seats", "agents", "keys")]
+
+
+@pytest.mark.parametrize("clause", _MID_SENTENCE)
+def test_a_list_of_commands_in_mid_sentence_is_placed_by_place(clause):
+    """Sabotage: move the `^` of `_TICK_RUN` back outside its optional group."""
+    placed, missed = blocks_svc._place(clause, "", _graph())
+    assert placed == _HANDLERS and missed == [], (placed, missed)
+
+
+def test_p151s_snapshot_clause_places_the_commands_the_prd_names():
+    """`login`, `whoami` and `setup` are not commands the PRD names; `adopt` and `doctor` are."""
+    placed, missed = blocks_svc._place(
+        "Snapshot tests hold the printed output of `login`, `whoami`, `setup`, `adopt` and "
+        "`doctor` for a success and a failure of each.", "", _graph())
+    assert placed == [f"{_GBAN}/adopt.py", f"{_GBAN}/doctor.py"] and missed == []
+
+
+@pytest.mark.parametrize("body", _MID_SENTENCE)
+def test_a_list_of_commands_in_mid_sentence_is_placed_by_propose_touchpoints(
+        client, auth, monkeypatch, body):
+    """The handlers' file, not `services/keys.py` and not the whole `cli/src/gban/` tree."""
+    tps = _touchpoints_of(client, auth, monkeypatch, "Lists", body)
+    assert _CLI in [t.split("::", 1)[0] for t in tps], tps
+    assert _KEYS not in tps and f"{_GBAN}/" not in tps, tps
+
+
+def test_p151_commands_with_its_list_in_mid_sentence_places_no_backend_file(
+        client, auth, monkeypatch):
+    """The bullet "- `seats`, `agents` and `keys`: live entries …" reworded, as bounced."""
+    was = ("- `seats`, `agents` and `keys`: live entries are listed by default, with a count "
+           "of the rest and the flag that shows them.")
+    now = ("- Live entries are listed by default for `seats`, `agents` and `keys`, with a "
+           "count of the rest and the flag that shows them.")
+    assert was in _P151
+    _quiet_search(monkeypatch)
+    prd = client.post("/api/prds", json={"title": _TITLE, "body": _P151.replace(was, now)},
+                      headers=auth).json()
+    _describe(prd["id"], _NODES, _EDGES)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    tps = _all_touchpoints(_by_section(dry)["Commands"])
+    assert _KEYS not in tps and not [t for t in tps if t.startswith("backend/")], tps
+    assert _CLI in [t.split("::", 1)[0] for t in tps], tps
+
+
+def test_one_bare_word_in_mid_sentence_is_not_a_command():
+    """Sabotage: `if hits and (heads_item or len(hits) >= 2)` → `if hits`.
+
+    One word is a command only at the head of a list item. "The `keys` table" and "`keys`
+    and `rows`" name one of the PRD's commands, and say nothing of a list of them.
+    """
+    commands = prd_svc.prd_commands("Run `gban keys` and `gban seats`.")
+    for text in ("The `keys` table holds them.", "Each of `keys` and `rows` is a table.",
+                 "`keys`: the table", "They are stored in `keys`."):
+        assert prd_svc.listed_command_words(text, commands) == {}, text
+    assert prd_svc.listed_command_words("- `keys`: live entries", commands) == {
+        "keys": "gban keys"}
+    placed, _missed = blocks_svc._place("The `keys` table holds them.", "", _graph())
+    assert placed == []

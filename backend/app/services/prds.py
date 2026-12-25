@@ -7593,9 +7593,11 @@ def prd_commands(text: str) -> dict[str, str]:
 
 
 #: A run of backticked tokens joined by commas, `and`, `or` or a slash: "`seats`, `agents` and
-#: `keys`". Group 1 is what comes before the run on its line, group 2 the run.
+#: `keys`", anywhere on a line. Group 1 is the list marker when the run opens its line (and
+#: is unset for a run in mid-sentence), group 2 the run. The `^` is inside the optional
+#: group: outside it, only a run at the start of a line matched at all.
 _TICK_RUN = re.compile(
-    r"(?m)^([ \t]*(?:[-*+]|\d+[.)])?[ \t]*)?"
+    r"(?m)(^[ \t]*(?:[-*+]|\d+[.)])?[ \t]*)?"
     r"(`[^`\n]+`(?:[ \t]*(?:,[ \t]*(?:and[ \t]+|or[ \t]+)?|and|or|/|&)[ \t]*`[^`\n]+`)*)")
 
 
