@@ -1,5 +1,6 @@
 """The signed-in user's alerts (GRPH-1527)."""
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -14,7 +15,10 @@ router = APIRouter(tags=["alerts"])
 
 @router.get("/me/alerts")
 def my_alerts(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return alerts_svc.list_for_user(db, user.id)
+    # Already JSON-native (strings, numbers, booleans, None), so it is sent as it is rather
+    # than walked again by `jsonable_encoder`, which cost a fifth of a 6,000-alert bell
+    # (GRPH-3063). The body is the same bytes either way.
+    return JSONResponse(alerts_svc.list_for_user(db, user.id))
 
 
 @router.post("/me/alerts/{alert_id}/read")

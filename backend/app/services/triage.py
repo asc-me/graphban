@@ -17,7 +17,7 @@ import time
 from functools import partial
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.models import Item, Request, User, utcnow
 from app.services import collision as collision_svc
@@ -189,7 +189,10 @@ def _blocks_many(db: Session, waits: list[Item]) -> dict[str, dict]:
 
 
 def _blocker_rows(db: Session, project_id: str, now) -> list[dict]:
-    ctx = prio.context(db, project_id)
+    # Open items only (GRPH-3063): every row is an open item, and `blocked_by` answers the same
+    # for one without the project's finished items — a finished same-project dependency blocks
+    # nothing either way (GRPH-2970). Building thousands of finished items was most of the read.
+    ctx = prio.context(db, project_id, open_only=True)
     # `triage_blockers` renders `it.key` for items it read with the same `list_items(project_id)`
     # call `ctx` made, so a row's item is a key lookup rather than a resolve and a get of its own
     # (GRPH-1901). Holding `ctx` for the whole render is what makes that safe: the identity map
@@ -293,9 +296,25 @@ def _answered_rows(db: Session, project_id: str, now) -> list[dict]:
 
 
 def _collision_rows(db: Session, project_id: str, now) -> list[dict]:
-    by_id = {it.id: it for it in items_svc.list_items(db, project_id=project_id)}
+    clusters = collision_svc.triage(db, project_id)
+    # The items the clusters name, without their bodies (GRPH-3063). Reading the whole
+    # project here, evidence and all, was most of what a missed held count cost on a project
+    # of thousands of finished items, and a row renders none of it. Clusters are drawn from
+    # open work, so the open items answer them; a named id that is not one is read by id,
+    # rather than every member going into one IN list psycopg spends a third of a second
+    # parsing.
+    named = {i for c in clusters for i in c["items"]}
+    by_id: dict[str, Item] = {}
+    if named:
+        light = (defer(Item.evidence), defer(Item.description), defer(Item.bounce_reason))
+        by_id = {it.id: it for it in db.scalars(select(Item).options(*light).where(
+            Item.project_id == project_id, Item.status != "done")) if it.id in named}
+        rest = named - by_id.keys()
+        if rest:
+            by_id.update((it.id, it) for it in db.scalars(select(Item).options(*light).where(
+                Item.project_id == project_id, Item.id.in_(rest))))
     rows = []
-    for c in collision_svc.triage(db, project_id):
+    for c in clusters:
         members = sorted((by_id[i] for i in c["items"] if i in by_id),
                          key=lambda it: (it.sort_order, it.number or 0))
         if len(members) < 2:

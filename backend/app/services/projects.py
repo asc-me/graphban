@@ -490,11 +490,21 @@ def badge_counts(db: Session, project_id: str) -> dict[str, int]:
     # rule to those: still one statement, and it reads pairs rather than agents. A count
     # written as `count(distinct host)` would drop the label-derived and unspecified
     # buckets and disagree with the page it links to.
-    pairs = db.execute(
-        select(Agent.capabilities["host"].as_string(), Agent.label)
-        .where(*roster).distinct()
-    ).all()
-    hosts = {outpost_host(host, label) for host, label in pairs}
+    #
+    # On Postgres the label's host is cut out in SQL with the same pattern (GRPH-3063), so the
+    # pairs are (host, label host): one per outpost-ish, not one per distinctly-labelled agent.
+    # A box of 60,000 agents with unique labels read and parsed 60,000 pairs here per route.
+    if db.get_bind().dialect.name == "postgresql":
+        label_host = func.substring(Agent.label, _LABEL_HOST.pattern)
+        pairs = db.execute(
+            select(Agent.capabilities["host"].as_string(), label_host).where(*roster).distinct()
+        ).all()
+        hosts = {outpost_host(host, f"@{lh}" if lh else "") for host, lh in pairs}
+    else:
+        pairs = db.execute(
+            select(Agent.capabilities["host"].as_string(), Agent.label).where(*roster).distinct()
+        ).all()
+        hosts = {outpost_host(host, label) for host, label in pairs}
 
     return {
         "items_open": db.scalar(
