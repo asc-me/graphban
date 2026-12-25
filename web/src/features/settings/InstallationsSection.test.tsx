@@ -68,6 +68,32 @@ describe("InstallationsSection (GRPH-2848)", () => {
   });
 });
 
+describe("InstallationsSection — Linear on the tracker shelf (GRPH-2879)", () => {
+  it("shows the existing Linear link held by this box, its fingerprint and its team grants", async () => {
+    renderWith({
+      catalog: { state: "known", reason: null, revision: 1, pulled_at: null, failed_at: null },
+      shelves: {
+        forge: [],
+        tracker: [row({
+          id: "linear:linteg_1", shelf: "tracker", connector: "linear", account_label: "Acme",
+          holder: "box", holders: ["box"], base_hash: null, key_fingerprint: "sha256:0123456789abcdef",
+          derived: "linear_link",
+          grants: [{ project_id: "core", repo_url: "", reach: "unknown", team_id: "t1", team_name: "Platform Eng" }],
+        })],
+        destination: [],
+      },
+      other: [],
+    });
+    const lin = await screen.findByTestId("installation-linear:linteg_1");
+    expect(lin.textContent).toContain("linear");
+    expect(lin.textContent).toContain("tracker");
+    expect(lin.textContent).toContain("held by box");
+    const note = screen.getByTestId("installation-linear:linteg_1-linear");
+    expect(note.textContent).toContain("sha256:0123456789abcdef");
+    expect(note.textContent).toContain("Platform Eng → core");
+  });
+});
+
 describe("OriginAppInstallForm (GRPH-2867)", () => {
   const empty: InstallationsPage = {
     catalog: { state: "known", reason: null, revision: 1, pulled_at: null, failed_at: null },
