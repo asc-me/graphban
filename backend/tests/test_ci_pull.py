@@ -1602,3 +1602,51 @@ def test_a_holder_rate_limit_makes_no_github_call(db, monkeypatch):
     db.refresh(item)
     assert _suite(item) == []
     assert "rate_limited" in (ci_pull.last_error() or "")
+
+
+# ---- an Origin repository, beyond GRPH-2871/2872 (GRPH-2873) ---------------------------
+
+@pytest.mark.parametrize("token", ["test-token", ""])
+def test_changing_repo_url_to_cursor_com_makes_no_github_call_with_or_without_a_token(
+        db, monkeypatch, token):
+    monkeypatch.setattr(settings, "github_token", token, raising=False)
+    _set_repo(db, "core", "https://cursor.com/codebase/graphban.git")
+    head = _sha("origin-head")
+    item = _item(db, head=head)
+    _headless(db)
+    calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
+    ci_pull.run_once(db, now=0)
+    assert calls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "hosted on Cursor Origin" in ci_pull.refusal_clause([head], db)
+    with pytest.raises(items_svc.MissingAttestation):
+        items_svc.update_item(db, item.id, status="done")
+
+
+def test_an_item_naming_an_origin_repo_is_skipped_while_its_neighbour_is_polled(db, monkeypatch):
+    origin = _item(db, head=_sha("on-origin"))
+    origin.repo = "cursor.com/codebase/graphban"
+    db.commit()
+    github = _item(db, head=_sha("on-github"))
+    calls = _github(monkeypatch, lambda url, headers: _ok(url, headers, [_check("test")]))
+    ci_pull.run_once(db, now=0)
+    assert [c["url"] for c in calls if _sha("on-origin") in c["url"]] == []
+    assert any(_sha("on-github") in c["url"] for c in calls)
+    db.refresh(github)
+    assert _suite(github)
+
+
+@pytest.mark.parametrize("url,origin", [
+    ("cursor.com/codebase/app", True),
+    ("https://cursor.com/codebase/app.git", True),
+    ("git@cursor.com:codebase/app", True),
+    ("github.com/acme/app", False),
+    ("notcursor.com/acme/app", False),
+    ("", False),
+    (None, False),
+    ("not a url", False),
+])
+def test_is_origin_repo(url, origin):
+    from app.services import projects as projects_svc
+    assert projects_svc.is_origin_repo(url) is origin
