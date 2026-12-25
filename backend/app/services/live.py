@@ -16,6 +16,7 @@ from app.services import agent_calls as calls_svc
 from app.services import delegation as delegation_svc
 from app.services import fleet as fleet_svc
 from app.services import handles
+from app.services import hold_reasons as hold_svc
 from app.services import items as items_svc
 from app.services import live_stage as stage_svc
 
@@ -476,6 +477,8 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         "users": users_out,
         "user_counts": user_counts,
         "stages": stages,
+        # GRPH-2935. Each drain's last held set: why ready tickets were held back.
+        "held": hold_svc.for_project(db, project_id),
     }
 
 

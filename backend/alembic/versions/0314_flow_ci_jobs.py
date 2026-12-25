@@ -4,16 +4,16 @@
 finished, read from the CI poll the box already makes. A missing time is NULL, which reads as
 not measured. A new table, so nothing to backfill.
 
-Revision ID: 0313
-Revises: 0312
+Revision ID: 0314
+Revises: 0313
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0313"
-down_revision: Union[str, None] = "0312"
+revision: str = "0314"
+down_revision: Union[str, None] = "0313"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

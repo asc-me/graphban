@@ -33,6 +33,13 @@ LEFT = "ready_item_left"
 #: The `unread` source of the delegation pass. The scope reads use `scope:<key>`.
 DELEGATION = "delegation"
 
+#: Held-set kinds (GRPH-2935) for reasons that are not a skip event's own name.
+CONTENTION = "contention"
+HELD = "held"
+UNREAD = "unread"
+NO_SLOT = "no_slot"
+NOT_OFFERED = "not_offered"
+
 
 class CycleLedger:
     def __init__(self) -> None:
@@ -42,6 +49,8 @@ class CycleLedger:
         #: Scope keys this host seats; None is all of them (a joined host seats one).
         self.only: Collection[str] | None = None
         self._why: dict[str, str] = {}
+        #: item -> the held-set kind of its `_why` (GRPH-2935): the skip event's name.
+        self._kinds: dict[str, str] = {}
         #: item -> the hold or missing slot of the LAST divvy; `_all` when it stopped them all.
         self._divvy: dict[str, str] = {}
         self._all = ""
@@ -96,12 +105,15 @@ class CycleLedger:
             return
         if event == DELEGATED:
             self._why[item] = DELEGATED
+            self._kinds.pop(item, None)
         elif event in SKIPS:
             self._why[item] = f"{event}: {fields.get('detail') or 'no reason given'}"
+            self._kinds[item] = event
 
-    def note_skip(self, item: str, why: str) -> None:
+    def note_skip(self, item: str, why: str, kind: str = "") -> None:
         """A skip whose event is not repeated each time (or has no item on it)."""
         self._why[str(item)] = why
+        self._kinds[str(item)] = kind or HELD
 
     def note_divvy(self, held: dict[str, str] | None = None, stopped: str = "") -> None:
         """What the divvy just read holds back. `stopped`: nothing at all may be seated."""
@@ -111,28 +123,53 @@ class CycleLedger:
     def note_ready(self, scope: str, items: Iterable[str]) -> None:
         self.ready[scope] = {str(i) for i in items if i}
 
-    def why_left(self, item: str) -> str | None:
-        """Why `item` was not delegated, or None when it was."""
+    def _left(self, item: str) -> tuple[str, str] | None:
+        """`(kind, reason)` for why `item` was not delegated, or None when it was.
+
+        `kind` is the slug the server's held set files the reason under (GRPH-2935):
+        the skip event's name, `contention` for a cluster the divvy held, `unread`,
+        `no_slot`, or `not_offered`.
+        """
         if item in self._divvy:
-            return self._divvy[item]
+            return CONTENTION, self._divvy[item]
         said = self._why.get(item)
         if said == DELEGATED:
             return None
         if said:
-            return said
+            return self._kinds.get(item) or HELD, said
         for row in self.unread_rows():
             if item in (row.get("items") or []):
-                return f"unread: {row.get('read')} got no answer ({row.get('error')})"
+                return UNREAD, f"unread: {row.get('read')} got no answer ({row.get('error')})"
         if self._all:
-            return self._all
-        return ("held: the server's collision_clusters did not offer it as free work "
-                "(an unfinished dependency, or missing acceptance or touchpoints)")
+            return NO_SLOT, self._all
+        return NOT_OFFERED, ("held: the server's collision_clusters did not offer it as free "
+                             "work (an unfinished dependency, or missing acceptance or "
+                             "touchpoints)")
+
+    def why_left(self, item: str) -> str | None:
+        """Why `item` was not delegated, or None when it was."""
+        got = self._left(item)
+        return got[1] if got else None
+
+    def _ready_items(self) -> list[str]:
+        return sorted({i for scope, ids in self.ready.items()
+                       if self.only is None or scope in self.only for i in ids})
+
+    def held(self) -> list[dict]:
+        """`[{item, kind, detail}]` for every ready item this cycle held back (GRPH-2935).
+
+        What the drain notice sends as `held`, so the server's Live read can say why.
+        """
+        out = []
+        for item in self._ready_items():
+            got = self._left(item)
+            if got:
+                out.append({"item": item, "kind": got[0], "detail": got[1]})
+        return out
 
     def left(self) -> list[dict]:
         """`[{item, reason}]` for every ready item this cycle did not delegate."""
-        items = {i for scope, ids in self.ready.items()
-                 if self.only is None or scope in self.only for i in ids}
-        rows = [(i, self.why_left(i)) for i in sorted(items)]
+        rows = [(i, self.why_left(i)) for i in self._ready_items()]
         return [{"item": i, "reason": why} for i, why in rows if why]
 
     def report_left(self) -> None:
