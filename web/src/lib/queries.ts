@@ -2516,6 +2516,17 @@ export function useLive(projectId?: string, user?: string | null) {
   });
 }
 
+/** The Stage Strip for one project (GRPH-P144): agents working at each stage now. Polled at
+ *  heartbeat cadence like the board it is read from. */
+export function useLiveStages(projectId?: string) {
+  return useQuery({
+    queryKey: ["live-stages", projectId],
+    queryFn: () => api.liveStages(projectId!),
+    refetchInterval: 50_000,
+    enabled: !!projectId,
+  });
+}
+
 /** The Runs report (GRPH-2215). Polled slowly: a run changes at drain cadence, not per call. */
 export function useRuns(projectId: string | undefined, filter: RunsFilter = {}) {
   return useQuery({
