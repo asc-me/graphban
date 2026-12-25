@@ -17,6 +17,7 @@ from app.services import delegation as delegation_svc
 from app.services import fleet as fleet_svc
 from app.services import handles
 from app.services import items as items_svc
+from app.services import live_stage as stage_svc
 
 # D9: hard cap on agents in the payload. Census (`user_counts`) is still the
 # full set. No number in the PRD; match presence's board size, not a page.
@@ -269,6 +270,9 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
     if stored_ids:
         for it in db.scalars(select(Item).where(Item.id.in_(stored_ids))).all():
             items[it.id] = it
+    # GRPH-P144: stage, bounces and escalation for every held ticket, in one batch.
+    staged = stage_svc.for_items(db, list(items.values()))
+    no_stage = {"stage": None, "blocked": False, "bounces": 0, "escalated": False}
 
     # PRD-34 D6/D19: two statements for the whole board, never one per agent. The board
     # composes; it does not query the feed table itself (PRD-33 A12 extended, A16).
@@ -295,6 +299,7 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
             "phase": h.get("phase"),
             "phase_basis": h.get("phase_basis"),
             "pr": _holding_pr(items.get(h.get("stored_id"))),
+            **staged.get(h.get("stored_id") or "", no_stage),
         } for h in holdings_in]
         state = a.get("state") or "offline"
         # Quarantine is a verdict, not presence: it passes through the roster whatever the
@@ -323,6 +328,7 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
             "key": a.get("key"),
             "label": a.get("label") or "",
             "role": a.get("active_role"),
+            **stage_svc.agent_identity(row),
             "state": state,
             "quarantined": quarantined,
             "last_seen_at": a.get("last_seen_at"),
@@ -344,6 +350,11 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         })
 
     online_agents = sum(1 for a in annotated if _is_online(a["state"]))
+    # "Working at a stage now": an online agent holding a ticket at that stage. Every online
+    # agent is loaded (the scoped roster drops only offline ones), so this count is exact.
+    stages = stage_svc.stage_counts({
+        a["id"]: {h["stage"] for h in a["holdings"] if h.get("stage")}
+        for a in annotated if _is_online(a["state"])})
     by_role_all = _by_role(annotated)
 
     groups: dict = {}
@@ -464,4 +475,5 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         "retention_days": calls_svc.retention_days(),
         "users": users_out,
         "user_counts": user_counts,
+        "stages": stages,
     }
