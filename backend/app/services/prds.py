@@ -13392,6 +13392,13 @@ def _remainder_piece(prd: Prd, pr: dict, left: list[dict], context: str) -> dict
         pr.get("touchpoint_evidence") or [])
     blocker = _piece_blocker(
         prd.key, no_clause, not touchpoints, pr.get("_gate_blocker") or "")
+    # GRPH-3057. A piece that creates a file is still its creator once it is folded in
+    # here. Without this the next piece carrying the file was taken for the creator, and
+    # the remainder was filed waiting on the piece that needs its file.
+    carried = _tp_files(touchpoints)
+    creates = list(dict.fromkeys(
+        f for sub in [*left, *(pr.get("_remainder_creators") or [])]
+        for f in sub.get("creates_files") or [] if f in carried))
     return {
         "title": f"Implement: {pr['section']} — remainder",
         "description": _compose_task(
@@ -13400,6 +13407,7 @@ def _remainder_piece(prd: Prd, pr: dict, left: list[dict], context: str) -> dict
         "touchpoints": touchpoints,
         "touchpoint_evidence": evidence,
         "blocker": f"{blocker}\n{_unevidenced_blocker(touchpoints, evidence)}".strip(),
+        **({"creates_files": creates} if creates else {}),
     }
 
 
@@ -14891,7 +14899,12 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 # need the remainder even when every piece was accepted.
                 remainder = bool(chosen) and bool(left or pr["_level_clauses"])
                 if remainder:
-                    chosen = [*chosen, _remainder_piece(prd, pr, left, context)]
+                    # GRPH-3057. The remainder the dry run offered may itself be the
+                    # creator; the one rebuilt here keeps that.
+                    chosen = [*chosen, _remainder_piece(prd, {
+                        **pr, "_remainder_creators": [
+                            s for s in pr["sub_items"] if s.get("remainder")],
+                    }, left, context)]
                 if chosen:
                     share_created_files(db, prd, bodies.get(pr["section"], ""), chosen)
                     ids = _file_split(

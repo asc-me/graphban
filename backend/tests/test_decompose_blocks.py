@@ -218,6 +218,76 @@ def test_a_new_file_the_opening_paragraph_names_reaches_the_later_piece(client, 
         db.close()
 
 
+def test_a_creator_folded_into_the_remainder_is_still_built_first(client, auth):
+    # `splits` names only the later piece, so Tool is filed inside the remainder. The
+    # dry run already gave Behaviour the new files; taking "the first piece that carries
+    # the file" for the creator then filed the remainder waiting on Behaviour.
+    from sqlalchemy import select
+
+    from app.db import SessionLocal
+    from app.models import Item, Link
+    from tests.prd_approve import approve_id
+
+    prd, subs = _split_review(
+        client, auth,
+        f"A new `{_NEW_SVC}` holds the tool, registered in `{_MCP}` and tested in "
+        f"a new `{_NEW_TEST}`.",
+        f"`sign_off` in `{_FLEET}` refuses an item nobody else reviewed.")
+    assert subs["Behaviour"]["depends_on_piece"] == "Tool"
+    approve_id(prd["id"])
+    key = client.post("/api/api-keys", json={"name": "split-rem", "project_id": "core"},
+                      headers=auth).json()["plaintext"]
+    made = client.post("/api/mcp", json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "decompose_prd", "arguments": {
+            "prd_id": prd["id"], "create": True,
+            "splits": {"Asking for a review": ["Behaviour"]}}},
+    }, headers={"X-API-Key": key}).json()["result"]["structuredContent"]
+    db = SessionLocal()
+    try:
+        rows = [db.get(Item, i) for i in made["created"]]
+        by = {r.title.split(" — ")[1]: r for r in rows
+              if r.prd_section == "Asking for a review"}
+        assert set(by) == {"Behaviour", "remainder"}
+        behaviour, rest = by["Behaviour"], by["remainder"]
+        assert {_NEW_SVC, _NEW_TEST} <= {t.split("::", 1)[0] for t in rest.touchpoints}
+        ids = {behaviour.id, rest.id}
+        deps = db.scalars(select(Link).where(
+            Link.type == "dependency", Link.a.in_(ids), Link.b.in_(ids))).all()
+        assert [(l.a, l.b) for l in deps] == [(behaviour.id, rest.id)]
+        assert "which piece remainder creates" in deps[0].reason
+    finally:
+        db.close()
+
+
+def test_the_rebuilt_remainder_keeps_what_it_and_its_pieces_create(client, auth):
+    from app.db import SessionLocal
+
+    made = client.post("/api/prds", json={"title": "Rem", "body": "# Rem\n\n## Work\nx\n",
+                                         "project_id": "core"}, headers=auth).json()
+    db = SessionLocal()
+    try:
+        prd = db.get(prd_svc.Prd, made["id"])
+        pr = {"section": "Work", "touchpoints": ["new.py", "c.py"],
+              "_level_clauses": ["it works"],
+              # The remainder the dry run offered was itself a creator.
+              "_remainder_creators": [{"creates_files": ["new.py", "gone.py"]}]}
+        left = [{"heading": "One", "_gbody": "one", "_own_clauses": ["one is done"],
+                 "touchpoints": ["a.py"], "creates_files": ["a.py"]}]
+        rem = prd_svc._remainder_piece(prd, pr, left, "")
+        # Only a file the remainder carries: `gone.py` is on none of its touchpoints.
+        assert rem["creates_files"] == ["a.py", "new.py"]
+        other = {"heading": "Two", "touchpoints": ["a.py", "new.py"]}
+        assert prd_svc._creators([other, rem]) == {"a.py": 1, "new.py": 1}
+        plain = prd_svc._remainder_piece(
+            prd, {"section": "Work", "touchpoints": ["c.py"]},
+            [{"heading": "One", "_gbody": "one", "_own_clauses": ["one is done"],
+              "touchpoints": ["a.py"]}], "")
+        assert "creates_files" not in plain
+    finally:
+        db.close()
+
+
 def test_a_split_that_names_no_new_file_adds_no_dependency(client, auth):
     _prd, subs = _split_review(
         client, auth,
