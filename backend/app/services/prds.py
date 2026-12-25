@@ -10963,7 +10963,79 @@ def paragraph_pieces(text: str) -> list[tuple[str, str]]:
     """
     if any(_INLINE_ACCEPTANCE.match(line) for line in (text or "").splitlines()):
         return []
-    return [(_paragraph_label(i, p), p) for i, p in enumerate(_paragraphs(text), 1)]
+    paras = _paragraphs(text)
+    if len(paras) == 1:
+        paras = _top_bullets(paras[0]) or paras
+    return [(_paragraph_label(i, p), p) for i, p in enumerate(paras, 1)]
+
+
+#: A bullet's marker, at the start of its line: "- ", "* ", "+ ". Not a number.
+_BULLET = re.compile(r"^[-*+]\s+")
+
+
+def _top_bullets(text: str) -> list[str]:
+    """The top-level bullets of a text that is nothing but a list, or `[]` (GRPH-3060).
+
+    GRPH-P151 "Commands" is five bullets, one per command, with no paragraph above them:
+    `_paragraphs` keeps a list together, so the whole section read as one paragraph and
+    was offered whole with 8 clauses. With no paragraph to introduce it, each top-level
+    bullet is a piece. Nested and wrapped lines stay with their bullet. A list under an
+    introducing paragraph does not start with a marker, so it stays one piece with it.
+    Fewer than two bullets is `[]`. A numbered list is not split: its points are the
+    ordered rules of one flow (GRPH-P143 "Spawning through a review hold").
+    """
+    lines = (text or "").splitlines()
+    if not lines or not _BULLET.match(lines[0]):
+        return []
+    bullets: list[list[str]] = []
+    in_fence = False
+    for line in lines:
+        if not in_fence and _BULLET.match(line):
+            bullets.append([])
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+        if not (_TOUCHES_LINE.match(line.strip()) and not in_fence):
+            bullets[-1].append(line)
+    out = ["\n".join(b).strip() for b in bullets]
+    return out if len(out) >= 2 else []
+
+
+def _command_names(bullet: str) -> set[str]:
+    """The commands a bullet is about: the backticked names before its first colon, or
+    all of them when it leads with none. A flag (`--verbose`) is no command."""
+    lead = bullet.split(":", 1)[0]
+    for text in (lead, bullet):
+        names = {m.group(1).strip() for m in _BACKTICK_SPAN.finditer(text)}
+        names = {n for n in names if n and not n.startswith("-")}
+        if names:
+            return names
+    return set()
+
+
+def place_by_command(clauses: list[str], pieces: list[tuple[str, str]],
+                     ) -> tuple[dict[str, list[str]], list[str], list[str]]:
+    """`(per piece, unplaced, unnamed)` for the clauses of a list split (GRPH-3060).
+
+    A clause naming a command goes to the one bullet naming it: `gban doctor` is the
+    `doctor` bullet's. A clause naming commands of two bullets is no one piece's, so it
+    is unplaced. `unnamed` clauses name no bullet's command and are placed as any
+    section-level clause is.
+    """
+    names = {heading: _command_names(body) for heading, body in pieces}
+    placed: dict[str, list[str]] = {}
+    unplaced: list[str] = []
+    unnamed: list[str] = []
+    for clause in clauses:
+        spans = [f" {' '.join(m.group(1).split())} " for m in _BACKTICK_SPAN.finditer(clause)]
+        owners = [heading for heading, mine in names.items()
+                  if any(f" {name} " in span for name in mine for span in spans)]
+        if len(owners) == 1:
+            placed.setdefault(owners[0], []).append(clause)
+        elif owners:
+            unplaced.append(clause)
+        else:
+            unnamed.append(clause)
+    return placed, unplaced, unnamed
 
 
 def _paragraphs(text: str) -> list[str]:
@@ -14269,8 +14341,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             if inline_rows:
                 level, level_split, _dupes, split_lost = route_level_by_inline(
                     level, real, inline_rows)
+            by_command: dict[str, list[str]] = {}
+            shared: list[str] = []
+            if _top_bullets("\n\n".join(_paragraphs(split_body))):
+                by_command, shared, level = place_by_command(level, real)
             placed = place_level_clauses(level, real, preamble)
-            unplaced = placed.pop("", [])
+            unplaced = [*shared, *placed.pop("", [])]
+            for heading, mine in by_command.items():
+                placed[heading] = [*mine, *placed.get(heading, [])]
             drafts: list[dict] = []
             for heading, gbody in real:
                 piece = "\n\n".join(part for part in (preamble, gbody) if part)
