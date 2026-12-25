@@ -668,7 +668,7 @@ def batched_row_lookups(db: Session, items: list[Item]):
         rows[prd.id].append(prd)
     db.info.setdefault("gb_complete_ids", {})[Prd] = rows
     try:
-        with waits_svc.batched(db, items):
+        with waits_svc.batched(db, items), flow_stages_svc.batched_review_since(db, items):
             yield held
     finally:
         db.info.get("gb_complete_ids", {}).pop(Prd, None)
@@ -4418,6 +4418,15 @@ def item_dict(item: Item) -> dict:
         why = review_needs_person(item)
         if why:
             out["review_needs_person"] = why
+        # GRPH-2955. When this stay in review began, a unix timestamp like `claimed_at`,
+        # from the stage record. `claimed_at` is not that time: a heartbeat moves it and
+        # handing the build lease back empties it. Present only when the record has it; a
+        # row without the key has an UNKNOWN age, not a young one. Reply-only.
+        from sqlalchemy.orm import object_session
+        db = object_session(item)
+        since = flow_stages_svc.review_since(db, item) if db is not None else None
+        if since is not None:
+            out["review_since"] = int(since.timestamp())
     if item.decision:
         # The agent's question and options, and the answer once given (GRPH-1137). Present
         # only on a decision wait; `notify` bookkeeping stays server-side. Reply-only.

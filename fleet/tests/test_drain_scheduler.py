@@ -520,26 +520,46 @@ def test_an_item_moved_between_cycles_is_seated_under_its_new_scope(
 
 # ---- Read-only verification, beside the existing divvy and CI gate (GRPH-2955) -----------
 
+#: The repository as the roster's drain record spells it, and the base as the loop holds it:
+#: the REF `resolve_wave_base` answers, not the branch name. The capacity sample is keyed by
+#: the branch, as its documentation says.
+REPO = "github.com/org/repo"
+BASE_REF = "origin/main"
+
+
 def _candidate(key, scope=A, **fields):
+    """A row as the review listing sends it: in review the build lease stamp is empty.
+
+    `review_since` is absent unless a test gives one, the way a server without the stage
+    record (or a row older than it) answers."""
     kind = "line_id" if scope == L else "prd_id"
-    return {"id": key, "project_id": "core", "branch": "gb/" + key,
-            "status": "review", kind: scope, **fields}
+    return {"id": key, "project_id": "core", "branch": "gb/" + key, "claimed_at": "",
+            "status": "review", "evidence": [], kind: scope, **fields}
 
 
 def _record(*scopes, agent="host-a"):
-    return {"project_id": "core", "repo": "org/repo",
+    return {"project_id": "core", "repo": REPO,
             "scopes": [{"kind": "line" if s == L else "prd", "scope": s} for s in scopes],
             "leases": [], "merger": {"agent_id": agent, "live": True, "expires_at": "later"}}
 
 
+def _lease(item, *, live, head=None, branch=None, agent="host-a", host="dead"):
+    """A lease row as `drains.leases_payload` sends it."""
+    return {"item": item, "agent_id": agent, "host": host, "branch": branch, "head": head,
+            "expires_at": "lease-end", "live": live}
+
+
+def _pool(heads, free=1):
+    return {REPO: {"main": {"free_runners": free, "expires_at": 2_000_000_000,
+                            "heads": {h: {"demand": 1, "pending_updates": 0} for h in heads}}}}
+
+
 def _verification(monkeypatch, rows, agent="host-a", free=1):
     monkeypatch.setenv("GB_VERIFY_OBSERVE_PROJECTS", "other, core")
-    run = scheduler.Verification.start("core", agent, "main", rows)
+    run = scheduler.Verification.start("core", agent, BASE_REF, rows)
     run.drains = [_record(A, B, L)]
     run.checked = {key: ("unknown", f"tip-{key}") for key in run.rows}
-    heads = {head: {"demand": 1, "pending_updates": 0} for _, head in run.checked.values()}
-    run.capacity = {"org/repo": {"main": {"free_runners": free,
-                                         "expires_at": 2_000_000_000, "heads": heads}}}
+    run.capacity = _pool([head for _, head in run.checked.values()], free)
     return run
 
 
@@ -564,16 +584,15 @@ def test_observation_reuses_the_scoped_queue_without_calls(monkeypatch, count, s
 def test_the_project_must_opt_in_even_for_a_gb_branch(monkeypatch):
     rows = [_candidate("I-1")]
     monkeypatch.delenv("GB_VERIFY_OBSERVE_PROJECTS", raising=False)
-    assert scheduler.Verification.start("core", "a", "main", rows) is None
+    assert scheduler.Verification.start("core", "a", BASE_REF, rows) is None
     monkeypatch.setenv("GB_VERIFY_OBSERVE_PROJECTS", "core-backup")
-    assert scheduler.Verification.start("core", "a", "main", rows) is None
+    assert scheduler.Verification.start("core", "a", BASE_REF, rows) is None
 
 
 def test_two_drains_one_owner_expiry_and_no_lost_update(monkeypatch):
     rows = [_candidate("shared"), _candidate("free", B), _candidate("dep", blocked_by=["shared"])]
     records = [_record(A), _record(B, agent="host-b")]
-    lease = {"item": "shared", "host": "dead", "agent_id": "host-a",
-             "live": True, "expires_at": "lease-end", "branch": None, "head": None}
+    lease = _lease("shared", live=True)
     records[0]["leases"].append(lease)
 
     def replay(host):
@@ -584,38 +603,79 @@ def test_two_drains_one_owner_expiry_and_no_lost_update(monkeypatch):
     for host in ("host-a", "host-b"):
         held = replay(host)["shared"]
         assert (held["would"], held["owner"], held["reconsider"]) == ("hold", "host-a", "lease-end")
-        assert held["reason"] == "outstanding delegation"
+        assert (held["reason"], held["lease"]) == ("outstanding delegation", "live")
     assert replay("host-b")["free"]["would"] == "admit"
     assert replay("host-a")["free"]["would"] == "hold"
     assert replay("host-b")["dep"]["reason"] == "blocked dependency"
-    # The server reports expiry and the next merger election. A recorded branch
-    # still needs P143's normal takeover checks, even though the host is gone.
-    lease.update(live=False, branch="gb/shared", head="old")
+    # The host dies. The server reports the lease lapsed and elects the next merger, and
+    # the row STAYS on the roster: no host takes a lease for an item already in review,
+    # and the server deletes none. The branch did not move, so nothing is held for it.
+    lease.update(live=False, branch="gb/shared", head="tip-shared")
     records[0]["merger"]["agent_id"] = "host-b"
-    lapsed = replay("host-b")["shared"]
-    assert "takeover" in lapsed["reason"]
-    assert (lapsed["lease_branch"], lapsed["lease_head"]) == ("gb/shared", "old")
-    assert lease["head"] == "old"
-    records[0]["leases"].clear()
-    assert replay("host-b")["shared"]["would"] == "admit"
+    for _cycle in range(2):
+        recovered = replay("host-b")["shared"]
+        assert (recovered["would"], recovered["owner"]) == ("admit", "host-b")
+        assert (recovered["lease"], recovered["lease_branch"], recovered["lease_head"]) == (
+            "lapsed", "gb/shared", "tip-shared")
     assert replay("host-a")["shared"]["would"] == "hold"
+    assert replay("host-a")["shared"]["reason"] == "another merger"
+    assert records[0]["leases"] == [lease] and lease["head"] == "tip-shared"
+
+
+def test_a_lapsed_lease_holds_only_work_the_remote_may_not_have(monkeypatch):
+    """The dead host's lease recorded a head. Only an unexplained difference is a hold."""
+    gone, head = "0123456789abcdef", "fedcba9876543210"
+
+    def replay(lease, ci="unknown", evidence=()):
+        run = _verification(monkeypatch, [_candidate("I", evidence=list(evidence))])
+        run.drains[0]["leases"].append(lease)
+        run.checked["I"] = (ci, head)
+        run.capacity = _pool([head])
+        return run.decisions(SCOPES, 100)[0]
+
+    # Git abbreviates: the lease's twelve characters are the head just checked.
+    assert replay(_lease("I", live=False, branch="gb/I", head=head[:12]))["would"] == "admit"
+    # The branch moved after the lease recorded it, to a commit nothing on the item names.
+    moved = replay(_lease("I", live=False, branch="gb/I", head=gone))
+    assert (moved["would"], moved["lease"], moved["lease_head"]) == ("hold", "lapsed", gone)
+    assert "head moved" in moved["reason"] and gone[:12] in moved["reason"]
+    # It moved to a commit gbfleet recorded on the item: the item's own known work
+    # (the GRPH-2990 rule), e.g. the P143 rebase that keeps a row in review.
+    for note in (f"gbfleet: head is {head}", f"gbfleet: committed {head[:12]} on `gb/I`"):
+        known = replay(_lease("I", live=False, branch="gb/I", head=gone),
+                       evidence=[{"kind": "note", "detail": note}])
+        assert (known["would"], known["lease"]) == ("admit", "lapsed")
+    # A branch with no recorded head cannot be compared.
+    blind = replay(_lease("I", live=False, branch="gb/I"))
+    assert blind["would"] == "hold" and "recorded no head" in blind["reason"]
+    # A lapsed lease that never had a branch left nothing behind.
+    assert replay(_lease("I", live=False))["would"] == "admit"
+    # What CI says of the head is reported before any of it: the loop is already past it.
+    for ci, said in (("pending", "verification in progress"), ("green", "already verified")):
+        for lease in (_lease("I", live=False, branch="gb/I", head=gone),
+                      _lease("I", live=False, branch="gb/I")):
+            seen = replay(lease, ci)
+            assert (seen["reason"], seen["ci"], seen["lease"]) == (said, ci, "lapsed")
 
 
 def test_verification_priorities_and_holds_never_change_the_input(monkeypatch):
     import copy
 
-    rows = [_candidate("old", claimed_at=1), _candidate("new", claimed_at=3),
-            _candidate("dep", blocked_by=["new"]), _candidate("expensive"),
-            _candidate("updates"), _candidate("repair", L, kind="fix"),
-            _candidate("busy", review_claimed_by="reviewer"), _candidate("wide", B),
-            _candidate("moved", head_commit="other-tip"), _candidate("same"),
-            _candidate("pending"), _candidate("delegated")]
+    names = ["old", "new", "dep", "expensive", "updates", "repair", "busy", "wide", "same",
+             "pending", "delegated"]
+    extra = {"dep": {"blocked_by": ["new"]}, "repair": {"kind": "fix"},
+             "busy": {"review_claimed_by": "reviewer"}}
+    scope = {"repair": L, "wide": B}
+    # Every row has an age, and the newest name entered review first: were the item name
+    # or the listing order the tie-break in use, "old" and "new" would swap below.
+    rows = [_candidate(name, scope.get(name, A), review_since=1_000 + at, **extra.get(name, {}))
+            for at, name in enumerate(reversed(names))]
     run = _verification(monkeypatch, rows, free=4)
     run.checked["pending"] = ("pending", "tip-pending")
     run.checked["same"] = ("unknown", "tip-new")
     run.delegated.add("delegated")
     run.spend = {"stopped": {B: "spend ceiling"}}
-    heads = run.capacity["org/repo"]["main"]["heads"]
+    heads = run.capacity[REPO]["main"]["heads"]
     heads["tip-expensive"]["demand"] = 5
     heads["tip-updates"]["pending_updates"] = 2
     before = copy.deepcopy(run)
@@ -624,12 +684,13 @@ def test_verification_priorities_and_holds_never_change_the_input(monkeypatch):
     assert [d["item"] for d in decisions if d["would"] == "admit"] == [
         "repair", "new", "old", "updates"]
     by_item = {d["item"]: d for d in decisions}
+    assert {d["age_order"] for d in decisions} == {"measured"}
+    assert by_item["old"]["review_since"] > by_item["new"]["review_since"]
     assert by_item["busy"]["owner"] == "reviewer"
     assert by_item["wide"]["reason"] == "spend ceiling"
     assert by_item["same"]["reason"] == "same head already queued"
     assert by_item["pending"]["reason"] == "verification in progress"
     assert by_item["delegated"]["reason"] == "outstanding delegation"
-    assert by_item["moved"]["reason"] == "head moved"
     assert "consolidate" in by_item["updates"]["reason"]
     assert "exceeds" in by_item["expensive"]["reason"]
 
@@ -644,8 +705,9 @@ def test_capacity_is_project_repo_base_and_head_specific_and_expires(monkeypatch
     for when, want in [(100, "admit"), (2_000_000_000, "unknown")]:
         run.read_capacity(tmp_path)
         assert run.decisions(SCOPES, when)[0]["would"] == want
-    for data in ({"other": good}, {"core": {"other/repo": good["org/repo"]}},
-                 {"core": {"org/repo": {"other": good["org/repo"]["main"]}}}, None):
+    for data in ({"other": good}, {"core": {"org/repo": good[REPO]}},
+                 {"core": {REPO: {"other": good[REPO]["main"]}}},
+                 {"core": {REPO: {BASE_REF: good[REPO]["main"]}}}, None):
         path.write_text(json.dumps(data) if data else "{")
         run.read_capacity(tmp_path)
         decision = run.decisions(SCOPES, 100)[0]
@@ -654,7 +716,7 @@ def test_capacity_is_project_repo_base_and_head_specific_and_expires(monkeypatch
     run.checked["I"] = ("unknown", "new-head")
     assert run.decisions(SCOPES, 100)[0]["would"] == "unknown"
     run.checked["I"] = ("unknown", "tip-I")
-    good["org/repo"]["main"]["free_runners"] = 0
+    good[REPO]["main"]["free_runners"] = 0
     assert run.decisions(SCOPES, 100)[0]["would"] == "hold"
 
 
@@ -774,8 +836,8 @@ def test_observing_a_real_tick_adds_no_ledger_or_github_reads(
 
 
 def test_two_mergers_budget_the_same_head_once_and_respect_the_live_scope(monkeypatch):
-    rows = [_candidate("first", claimed_at=1), _candidate("twin", B, claimed_at=2),
-            _candidate("later", B, claimed_at=3)]
+    rows = [_candidate("first", review_since=1), _candidate("twin", B, review_since=2),
+            _candidate("later", B, review_since=3)]
     for agent in ("host-a", "host-b"):
         run = _verification(monkeypatch, rows, agent, free=2)
         run.drains = [_record(A), _record(B, agent="host-b")]
@@ -792,8 +854,8 @@ def test_two_mergers_budget_the_same_head_once_and_respect_the_live_scope(monkey
 def test_existing_review_refusals_prioritize_the_unblocker(monkeypatch):
     from gbfleet.until_review import review_refusal
 
-    run = _verification(monkeypatch, [_candidate("first", claimed_at=1),
-                                      _candidate("new", claimed_at=2), _candidate("wait")])
+    run = _verification(monkeypatch, [_candidate("first", review_since=1),
+                                      _candidate("new", review_since=2), _candidate("wait")])
     run.withheld = {"wait": review_refusal(_candidate("wait", blocked_by=["new"]))}
     admitted = [r["item"] for r in run.decisions(SCOPES, 100) if r["would"] == "admit"]
     assert admitted == ["new"]
@@ -805,3 +867,159 @@ def test_a_running_check_holds_another_item_at_the_same_tip(monkeypatch):
     seen = {r["item"]: r for r in run.decisions(SCOPES, 100)}
     assert seen["new"]["reason"] == "same head already queued"
     assert {d["would"] for d in seen.values()} == {"hold"}
+
+
+def test_the_documented_capacity_file_matches_the_ref_the_loop_holds(monkeypatch, tmp_path):
+    """The loop's base is the ref `resolve_wave_base` answers; the file is keyed by branch."""
+    import json
+
+    from gbfleet import worktree
+    from gbfleet.supervisor import resolve_wave_base
+    from tests.test_supervisor import _cloned_repo, _g
+
+    repo = _cloned_repo(tmp_path)
+    # A branch name with a slash of its own, pushed from the other clone.
+    _g(tmp_path / "seed", "push", "-q", "origin", "main:refs/heads/release/1.2")
+    state = tmp_path / "state"
+    state.mkdir()
+    default = resolve_wave_base(repo, None)
+    flagged = resolve_wave_base(repo, None, base_branch="main")
+    release = resolve_wave_base(repo, None, base_branch="release/1.2")
+    assert default.ref == flagged.ref == worktree.default_ref(repo, "origin") == BASE_REF
+    assert release.ref == "origin/release/1.2"
+    monkeypatch.setenv("GB_VERIFY_OBSERVE_PROJECTS", "core")
+    for base, branch in ((default, "main"), (flagged, "main"), (release, "release/1.2")):
+        run = scheduler.Verification.start("core", "host-a", base.ref, [_candidate("I")])
+        run.drains = [_record(A)]
+        run.checked["I"] = ("unknown", "tip-I")
+        pool = {"expires_at": 2_000_000_000, "free_runners": 2,
+                "heads": {"tip-I": {"demand": 1, "pending_updates": 0}}}
+        # Exactly the documented shape: project, the roster's repo, the base branch.
+        (state / "verification-capacity.json").write_text(
+            json.dumps({"core": {REPO: {branch: pool}}}))
+        run.read_capacity(state)
+        seen = run.decisions(SCOPES, 100)[0]
+        assert (seen["would"], seen["capacity"], seen["free_runners"], seen["base"]) == (
+            "admit", "measured", 2, branch)
+        # A sample for another branch of the same repository is not this base's.
+        other = "release/1.2" if branch == "main" else "main"
+        (state / "verification-capacity.json").write_text(
+            json.dumps({"core": {REPO: {other: pool}}}))
+        run.read_capacity(state)
+        assert run.decisions(SCOPES, 100)[0]["capacity"] == "unknown"
+    assert scheduler.base_branch("") == "" and scheduler.base_branch("main") == "main"
+
+
+def test_age_is_when_the_row_entered_review_and_a_missing_age_is_not_a_young_one(monkeypatch):
+    """One free runner, rows as the server sends them: `claimed_at` "" on every one."""
+    def replay(rows):
+        run = _verification(monkeypatch, rows)
+        return {d["item"]: d for d in run.decisions(SCOPES, 100)}
+
+    # The row longest in review goes first, whatever its number or its place in the list.
+    aged = replay([_candidate("G-999", review_since=2_000), _candidate("G-1000", review_since=1_000)])
+    assert (aged["G-1000"]["would"], aged["G-999"]["would"]) == ("admit", "hold")
+    assert aged["G-999"]["reason"] == "runner demand exceeds capacity"
+    assert {d["age_order"] for d in aged.values()} == {"measured"}
+    assert aged["G-1000"]["review_since"] == 1_000
+    # No age on any row. It is said, and the tie falls to the item NUMBER, not to its
+    # spelling: "G-1000" sorts before "G-999" as text.
+    for rows in ([_candidate("G-1000"), _candidate("G-999")],
+                 [_candidate("G-999"), _candidate("G-1000")]):
+        blind = replay(rows)
+        assert (blind["G-999"]["would"], blind["G-1000"]["would"]) == ("admit", "hold")
+        assert {(d["review_since"], d["age_order"]) for d in blind.values()} == {
+            ("unknown", "unknown")}
+    # The build lease stamp is not an age. An older row whose builder handed its lease
+    # back ("") beside a newer row whose builder is still alive (a recent stamp): the
+    # stamp ranks nothing, in either direction.
+    for stamp in (1, 1_798_000_000):
+        mixed = replay([_candidate("G-999"), _candidate("G-1000", claimed_at=stamp)])
+        assert (mixed["G-999"]["would"], mixed["G-1000"]["would"]) == ("admit", "hold")
+    # One row with an age and one without: the unknown one is not ranked as the youngest
+    # (the row with an age does not jump it), and age is reported as not ordering.
+    for known in ("G-999", "G-1000"):
+        other = "G-1000" if known == "G-999" else "G-999"
+        part = replay([_candidate(known, review_since=5), _candidate(other)])
+        assert (part["G-999"]["would"], part["G-1000"]["would"]) == ("admit", "hold")
+        assert (part[known]["review_since"], part[other]["review_since"]) == (5, "unknown")
+        assert {d["age_order"] for d in part.values()} == {"unknown"}
+    # A malformed age is no age.
+    for bad in ("", 0, -5, "1798000000", True, None):
+        assert replay([_candidate("G-1", review_since=bad)])["G-1"]["review_since"] == "unknown"
+
+
+def _dead_host_tick(repo, tmp_path, scripts, monkeypatch, ci):
+    """One real drain cycle over GRPH-0, whose cluster lease expired with its host.
+
+    The lease row stays on the roster, as the server leaves it. The documented capacity
+    file is on disk. Returns the observations and the roles the loop minted."""
+    import json
+
+    from gbfleet import until_merge
+    from gbfleet.supervisor import Limits
+    from tests.test_supervisor import KEY, _factory
+    from tests.test_until_drain_record import Board, Ledger, _drain_clients, _scope
+
+    class PollComplete(Exception):
+        pass
+
+    def finish(_seconds):
+        raise PollComplete
+
+    workspace = tmp_path / "ws"
+    state = tmp_path / "state"
+    state.mkdir()
+    head = "head-gb/GRPH-0"
+    (state / "verification-capacity.json").write_text(json.dumps({"core": {REPO: {"main": {
+        "expires_at": 4_000_000_000, "free_runners": 2,
+        "heads": {head: {"demand": 1, "pending_updates": 0}}}}}}))
+    rows = [_candidate("GRPH-0", review_since=1_798_000_000)]
+    board = Board(Ledger([_scope(A)]))
+    payload = board.ledger.payload
+    record = _record(A, agent="GRPH-P1")
+    record["leases"] = [_lease("GRPH-0", live=False, branch="gb/GRPH-0", head=head)]
+    board.ledger.payload = lambda: [{**payload()[0], **record}]
+    seen, minted = [], []
+    planner, supervisor = _drain_clients(workspace, board, review=rows,
+                                         on_mint=lambda role: minted.append(role))
+    planner.project_id = supervisor.project_id = "core"
+    monkeypatch.setenv("GB_VERIFY_OBSERVE_PROJECTS", "core")
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda repo, branch: (ci, "head-" + branch, ""))
+
+    def heard(event, fields):
+        if event == "verification_observation":
+            seen.append(fields)
+
+    with until.observe.listening(heard), pytest.raises(PollComplete):
+        until.run(repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+                  api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+                  workspace=workspace, poll=0, sleep=finish, empty_ticks=3,
+                  limits=Limits(max_workers=1), drain="main")
+    assert seen and {d["item"] for d in seen} == {"GRPH-0"}
+    assert {(d["lease"], d["lease_head"], d["lease_branch"]) for d in seen} == {
+        ("lapsed", head, "gb/GRPH-0")}
+    assert {(d["review_since"], d["age_order"]) for d in seen} == {(1_798_000_000, "measured")}
+    return seen, minted
+
+
+def test_the_running_loop_matches_the_documented_capacity_file(tmp_path, scripts, monkeypatch):
+    """A clone with a remote: the loop holds `origin/main`, the file says `main`."""
+    from tests.test_supervisor import _cloned_repo
+
+    seen, _ = _dead_host_tick(_cloned_repo(tmp_path), tmp_path, scripts, monkeypatch, "green")
+    assert {(d["base"], d["repo"], d["capacity"], d["free_runners"]) for d in seen} == {
+        ("main", REPO, "measured", 2)}
+
+
+@pytest.mark.parametrize("ci, reason", [
+    ("green", "already verified"), ("pending", "verification in progress")])
+def test_the_running_loop_does_not_hold_a_dead_hosts_row_for_a_takeover(
+        ci, reason, git_repo, tmp_path, scripts, monkeypatch):
+    """The loop goes on to staff the row, so the observation says what CI said of its head.
+
+    Nothing takes over a lease for an item already in review. A hold "until the takeover"
+    was repeated every cycle while the loop spawned reviewers for the same row."""
+    seen, minted = _dead_host_tick(git_repo, tmp_path, scripts, monkeypatch, ci)
+    assert {(d["ci"], d["reason"], d["head"]) for d in seen} == {(ci, reason, "head-gb/GRPH-0")}
+    assert bool(minted) == (ci == "green")

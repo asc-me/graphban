@@ -20,6 +20,7 @@ existed. Those rows are marked `derived`, and a second run writes nothing new.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from sqlalchemy import event, inspect, select
@@ -178,6 +179,61 @@ event.listen(Session, "before_flush", _on_flush)
 def rows_for(db: Session, item_id: str) -> list[FlowStage]:
     return list(db.scalars(select(FlowStage).where(FlowStage.item_id == item_id)
                            .order_by(FlowStage.started_at, FlowStage.id)).all())
+
+
+#: `db.info` key of the map `batched_review_since` warms: item id -> start of its stay.
+_REVIEW_SINCE = "gb_review_since"
+_REVIEW_STAGES = (WAITING_FOR_REVIEW, REVIEWING)
+_CHUNK = 500
+
+
+def _stay_start(rows: list[FlowStage]) -> datetime | None:
+    """The start of the unbroken run of review stages that ends `rows` (oldest first)."""
+    since = None
+    for row in reversed(rows):
+        if row.stage not in _REVIEW_STAGES:
+            break
+        since = row.started_at
+    return _aware(since)
+
+
+def review_since(db: Session, item: Item) -> datetime | None:
+    """When `item` entered its CURRENT stay in review, or None when the record cannot say.
+
+    A stay in review is an unbroken run of `waiting_for_review` and `reviewing` rows: a
+    reviewer claiming the item, or a claim lapsing, moves it between the two and does not
+    restart the stay. A bounce and a rebuild do. None for an item that is not in review, and
+    for one that entered review before the recorder existed and has no row for it: that age
+    is unknown, and the caller must not read it as "just arrived" (GRPH-2955).
+    """
+    if item is None or item.status != "review":
+        return None
+    warmed = db.info.get(_REVIEW_SINCE)
+    if warmed is not None and item.id in warmed:
+        return warmed[item.id]
+    return _stay_start(rows_for(db, item.id))
+
+
+@contextmanager
+def batched_review_since(db: Session, items: list[Item]):
+    """Answer `review_since` for a page of rows from one read per chunk, not one per row.
+
+    The review listing a drain polls renders every row in review; a statement per row is the
+    N+1 `items.batched_row_lookups` exists to stop. The map is dropped on exit, like
+    `waits.batched`, so no later read is served a time from rows that have since changed.
+    """
+    ids = [i.id for i in items if i.status == "review"]
+    found: dict[str, list[FlowStage]] = {i: [] for i in ids}
+    for at in range(0, len(ids), _CHUNK):
+        for row in db.scalars(select(FlowStage)
+                              .where(FlowStage.item_id.in_(ids[at:at + _CHUNK]))
+                              .order_by(FlowStage.started_at, FlowStage.id)):
+            found[row.item_id].append(row)
+    db.info[_REVIEW_SINCE] = {i: _stay_start(rows) for i, rows in found.items()}
+    try:
+        yield
+    finally:
+        db.info.pop(_REVIEW_SINCE, None)
 
 
 def item_timeline(db: Session, item: Item, *, now: datetime | None = None) -> dict:
