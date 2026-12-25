@@ -293,7 +293,7 @@ CEILING = 20643
 # `get_contract`, both on the opt-in `misc` tier (TIER_TOKENS["misc"] 2331 -> 2789).
 # CORE_TOKENS does not move. One-line descriptions. The owning side writes a version;
 # the linking side files the change. Headroom 15.
-MEASURED_TOKENS = 20629  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+MEASURED_TOKENS = 20627  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming
