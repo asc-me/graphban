@@ -923,6 +923,112 @@ jobs:
           .venv/Scripts/python -m pytest -q --collect-only </dev/null > all-ids.txt
           .venv/Scripts/python ../scripts/windows_shard_check.py verify all-ids.txt ../shard-ids/*/shard-ids.txt
 
+  # GRPH-2953 (GRPH-P145): run GRPH-2952's cheaper fleet-only selection BESIDE the full path
+  # and record whether it would have reached the same answer, and at what runner cost.
+  # An experiment, never enforcement:
+  #   - NOT in `ci.needs` and `continue-on-error: true`, so nothing it does can change the
+  #     required `CI` verdict. `test_ci_shape` keeps it out of the gate.
+  #   - It holds no gate key and never calls attest_ci.py: it cannot emit `suite_green`.
+  #   - It removes no job. Every job it compares with still runs and still gates.
+  # It waits for the full backend path and the existing fleet and Windows checks (part of
+  # both plans) so it can compare finished results; the gate does not wait for it, so it adds
+  # no time to the required check. scripts/fleet_shadow.py holds the rules: mixed changes are
+  # not eligible, an unclassified input, a missing result or a failure only the full suite saw
+  # blocks promotion. A selection that changed in this diff (scan_ci.py, or this workflow)
+  # lands outside fleet/, so it keeps the full path.
+  fleet-shadow:
+    name: Fleet-only shadow selection (advisory)
+    needs: [changes, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, fleet, windows-fleet, windows-shard-check]
+    if: always() && needs.changes.outputs.fleet == 'true' && needs.changes.outputs.stamp_only != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, graphban-ci]
+    continue-on-error: true
+    # The selection is a handful of backend test files; the plan alone is under a second.
+    # 30 covers checkout, venv and install on a host running six jobs, like the backend jobs.
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      # First, before checkout, so the measured cost includes this job's own overhead.
+      - name: Start the cost clock
+        id: clock
+        working-directory: .
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          # The HEAD, as scan_ci.py's --fleet-plan refuses a checkout that is not the head.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+      - name: Propose the selection
+        id: plan
+        working-directory: .
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 scripts/scan_ci.py --fleet-plan --base "$BASE_SHA" --head "$HEAD_SHA" > "$RUNNER_TEMP/fleet-plan.json"
+          cat "$RUNNER_TEMP/fleet-plan.json"
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print("mode=" + p["mode"]); print("tests=" + " ".join(t.removeprefix("backend/") for t in p["tests"]))' "$RUNNER_TEMP/fleet-plan.json" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@v5
+        if: steps.plan.outputs.mode == 'shadow'
+        with:
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
+          cache-dependency-glob: backend/pyproject.toml
+      - if: steps.plan.outputs.mode == 'shadow'
+        run: uv venv --python 3.12 .venv
+      - if: steps.plan.outputs.mode == 'shadow'
+        run: python3 scripts/lock_constraints.py write uv.lock "$RUNNER_TEMP/lock-constraints.txt"
+      - if: steps.plan.outputs.mode == 'shadow'
+        run: uv pip install -e ".[dev]" -c "$RUNNER_TEMP/lock-constraints.txt"
+      - name: The suite's venv equals uv.lock
+        if: steps.plan.outputs.mode == 'shadow'
+        run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
+      - name: pytest (the shadow selection only)
+        id: selection
+        if: steps.plan.outputs.mode == 'shadow'
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
+          SELECTED: ${{ steps.plan.outputs.tests }}
+        run: |
+          # Word-split on purpose: SELECTED is space-separated test paths from the plan.
+          # shellcheck disable=SC2086
+          scripts/stackdump_watchdog.sh 540,690 -- .venv/bin/python -m pytest -q -n auto $SELECTED
+      - name: Compare with the full gate and record the cost
+        if: always()
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          SHADOW: ${{ steps.selection.outcome }}
+          STARTED: ${{ steps.clock.outputs.started }}
+        run: |
+          FINISHED=$(date +%s)
+          gh run view "$RUN_ID" --json jobs > "$RUNNER_TEMP/jobs.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/jobs.json"
+          python3 scripts/fleet_shadow.py \
+            --plan-file "$RUNNER_TEMP/fleet-plan.json" \
+            --needs-json "$NEEDS_JSON" \
+            --shadow "${SHADOW:-not-run}" \
+            --jobs-file "$RUNNER_TEMP/jobs.json" \
+            --started "$STARTED" --finished "$FINISHED" \
+            --out "$RUNNER_TEMP/fleet-shadow.json" \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fleet-shadow
+          path: ${{ runner.temp }}/fleet-shadow.json
+          if-no-files-found: warn
+          retention-days: 30
+
   # GRPH-P57 D2: the security scans that a fleet merge into the RELEASE ref requires, attested
   # as `scans_clean` on the pull request's head. Deliberately NOT in `ci.needs` and never a
   # required check: a blocking job would gate every feature PR on scans at the forge, and the
