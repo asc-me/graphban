@@ -674,8 +674,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "related_work",
         "description": (
-            "Items sharing touchpoints or links with an item, best-first. Read-only. Only "
-            "dependency rows are full items; others: id/title/status/project_id/tags, score/shared/link_types."
+            "Items sharing touchpoints or links with `id`, best-first. Read-only. Only dependency "
+            "rows are full; others: id/title/status/project_id/tags/score/shared/link_types."
         ),
         "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
     },
