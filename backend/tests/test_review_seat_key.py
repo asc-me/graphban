@@ -290,3 +290,53 @@ def test_keys_minted_before_this_change_are_unbound(client, watcher_key, fleet, 
     wave = r.json()["plaintext"]
     agent = _ok(client, wave, "register_agent", {"label": "w"})["agent_id"]
     assert _ok(client, wave, "create_item", {"title": "allowed", "agent_id": agent})["id"]
+
+
+def test_get_context_names_only_what_gbfleet_up_needs(client, bound):
+    """The key runs beside hostile code: no readable projects, links or maintenance line."""
+    ctx = _ok(client, bound["key"], "get_context", {})
+    assert set(ctx) == {"project_id", "project_name", "repo_url", "key_project_id",
+                        "eligible_roles", "scopes", "gitops", "release_channel"}
+    for absent in ("readable_projects", "writable_projects", "project_count",
+                   "pending_prd_links", "maintenance_line"):
+        assert absent not in ctx
+
+
+def test_gbfleet_up_starts_a_child_on_the_key(client, bound):
+    """The reads and the seat check `gbfleet up` makes before it starts a child, through the
+    real gbfleet client, land on the three allowed routes and none of them stops the wave."""
+    import sys
+    from pathlib import Path
+
+    import httpx
+
+    src = Path(__file__).resolve().parents[2] / "fleet" / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from gbfleet.client import Graphban
+    from gbfleet.seat import Seat
+    from gbfleet.supervisor import Wave, _read_allocation, gitops_base_branch, seats_unrecordable
+
+    from app.security.deps import REVIEW_SEAT_KEY_ROUTES
+
+    paths: list[str] = []
+
+    class _Bridge(httpx.BaseTransport):
+        def handle_request(self, request):
+            paths.append(request.url.path)
+            headers = {k: v for k, v in request.headers.items()
+                       if k.lower() not in {"host", "content-length"}}
+            sent = client.request(request.method, request.url.path, content=request.content,
+                                  headers=headers)
+            return httpx.Response(sent.status_code, content=sent.content, headers={
+                "content-type": sent.headers.get("content-type", "application/json")})
+
+    gb = Graphban(base_url="http://testserver", api_key=bound["key"], transport=_Bridge())
+    wave = Wave()
+    assert _read_allocation(gb, wave) is not None
+    assert not wave.server_error and not wave.offline, wave.failures
+    assert seats_unrecordable(gb, [Seat(code=bound["code"], server_url="http://testserver",
+                                        api_key=bound["key"])]) == []
+    gitops_base_branch(gb)
+    gb.fleet_status()
+    assert paths and set(paths) <= REVIEW_SEAT_KEY_ROUTES, paths

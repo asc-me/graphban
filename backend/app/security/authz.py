@@ -769,9 +769,10 @@ def require_prd_key_item_write(db: Session, key: ApiKey, tool: str, args: dict) 
 
 REVIEW_SEAT_KEY_RULE = "keys.review_seat_limited"
 
-#: Reads `gbfleet up` makes before a child exists. `fleet_status` and `propose_allocation`
-#: are answered from this key's own seat only (`mcp_server._review_seat_answer`).
-REVIEW_SEAT_KEY_STARTUP = frozenset({"get_context", "fleet_status", "propose_allocation"})
+#: Reads `gbfleet up` makes before a child exists. All three are answered from this key's
+#: own seat only (`mcp_server._review_seat_answer`).
+REVIEW_SEAT_KEY_ROSTER = frozenset({"fleet_status", "propose_allocation"})
+REVIEW_SEAT_KEY_STARTUP = REVIEW_SEAT_KEY_ROSTER | {"get_context"}
 #: A reviewer's reads, each limited to its own item (or that item's PRD).
 REVIEW_SEAT_KEY_READS = frozenset({"get_item_details", "get_prd"})
 #: A reviewer's acts. Each needs the agent this key registered on its seat.

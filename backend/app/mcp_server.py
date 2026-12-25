@@ -3811,24 +3811,41 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     quotas.enforce_org_rate(_org_id)
     quotas.meter_call(db, _org_id)
 
-    if key.review_seat_id and name in ("fleet_status", "propose_allocation"):
-        return _review_seat_answer(db, key, name, pid)
     handler = TOOL_HANDLERS.get(name)
     if handler is None:
         raise errors.Validation(f"unknown tool: {name}",
                                 hint="call tools/list for the available tools")
-    return handler(ToolCall(db=db, name=name, args=args, key=key, session_id=session_id,
-                            defer=defer, scope_out=scope_out, readable=readable,
-                            allowed=allowed, pid=pid))
+    call = ToolCall(db=db, name=name, args=args, key=key, session_id=session_id,
+                    defer=defer, scope_out=scope_out, readable=readable,
+                    allowed=allowed, pid=pid)
+    if key.review_seat_id:
+        # GRPH-3087. The start-up reads answer from this key's own seat only.
+        narrowed = _review_seat_answer(call, handler)
+        if narrowed is not None:
+            return narrowed
+    return handler(call)
 
 
-def _review_seat_answer(db: Session, key: ApiKey, name: str, pid: str | None) -> dict:
-    """`fleet_status` / `propose_allocation` for a review-seat key (GRPH-3087).
+#: What `get_context` tells a review-seat key: what `gbfleet up` needs to start a child.
+#: Never the readable projects, pending cross-project links or the maintenance line.
+_REVIEW_SEAT_CONTEXT = ("project_id", "project_name", "repo_url", "key_project_id",
+                        "eligible_roles", "scopes", "gitops", "release_channel")
 
-    `gbfleet up` reads both before it starts a child. A key running beside outside code must
-    not read the project's roster, so the answer names only the agents this key registered
-    on its own seat, and what they hold of its own item.
+
+def _review_seat_answer(call: ToolCall, handler) -> dict | None:
+    """The start-up reads for a review-seat key (GRPH-3087), or None for any other tool.
+
+    `gbfleet up` reads `get_context`, `fleet_status` and `propose_allocation` before it
+    starts a child. A key running beside outside code must not read the project's roster or
+    its links, so `get_context` keeps only `_REVIEW_SEAT_CONTEXT`, and the roster names only
+    the agents this key registered on its own seat, and what they hold of its own item.
     """
+    db, key, name, pid = call.db, call.key, call.name, call.pid
+    if name == "get_context":
+        full = handler(call)
+        return {k: full.get(k) for k in _REVIEW_SEAT_CONTEXT}
+    if name not in authz.REVIEW_SEAT_KEY_ROSTER:
+        return None
     agents = db.scalars(select(Agent).where(Agent.api_key_id == key.id,
                                             Agent.enrolment_id == key.review_seat_id)).all()
     item = db.get(Item, key.review_item_id) if key.review_item_id else None
