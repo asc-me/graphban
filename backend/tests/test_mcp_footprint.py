@@ -301,7 +301,10 @@ CEILING = 20836
 # 2789 -> 2975). CORE_TOKENS does not move. One-line description, seven string properties,
 # a one-field outputSchema. Subtracting the tool leaves 20635, under the old ceiling: the
 # raise is the new tool, which this guard permits. Headroom 15.
-MEASURED_TOKENS = 20821  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 20821 -> 20826 (GRPH-3000): `search_docs` takes `kinds` and `status`, two bare strings, paid
+# partly by a shorter description. On the opt-in `prd` tier (TIER_TOKENS["prd"] 3884 -> 3890);
+# CORE_TOKENS and CEILING do not move. Headroom 10.
+MEASURED_TOKENS = 20826  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

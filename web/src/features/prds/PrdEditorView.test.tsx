@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -72,7 +72,7 @@ function coverage(): PrdCoverage {
 // setTimeout that ran after jsdom was gone ("window is not defined"), turning a passing run red.
 const clients: QueryClient[] = [];
 
-async function show(status: string) {
+async function show(status: string, at = "") {
   mocks.prd.mockResolvedValue({
     id: "GRPH-P103", title: "Closed one", status, version: "v1.0",
     linked: [], updated_at: "2026-12-01", project_id: "core",
@@ -89,7 +89,7 @@ async function show(status: string) {
   clients.push(qc);
   render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter initialEntries={["/prds/GRPH-P103"]}>
+      <MemoryRouter initialEntries={[`/prds/GRPH-P103${at}`]}>
         <ProjectProvider>
           <Routes>
             <Route path="/prds/:id" element={<PrdEditorView />} />
@@ -190,6 +190,16 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     const list = await screen.findByTestId("prd-renumber-citations");
     expect(list).toHaveTextContent("prds.body (PRD-4)");
     expect(screen.getByTestId("prd-renumber-notice")).toHaveTextContent("Renamed PRD-1 to PRD-4");
+  });
+
+  it("opens at the heading the address names (GRPH-3000)", async () => {
+    const scrolled: string[] = [];
+    Element.prototype.scrollIntoView = function scrollIntoView(this: Element) {
+      scrolled.push(this.id);
+    };
+    await show("draft", "#s1");
+    expect(await screen.findByRole("heading", { name: "S1" })).toHaveAttribute("id", "s1");
+    await waitFor(() => expect(scrolled).toEqual(["s1"]));
   });
 
   it("leaves an open PRD editable", async () => {
