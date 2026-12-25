@@ -5843,6 +5843,34 @@ class InstallationGrant(Base):
     )
 
 
+class GitLabServiceAccount(Base):
+    """The GitLab connector's service account, held by this box for one installation (GRPH-2859).
+
+    The GitLab connector is a service account on the top-level group (`group_path`), added only
+    to the projects the installation grants. The box stores that account's token through
+    `security.secrets.encrypt`, and no API returns it — only `token_fingerprint` (mirrored onto
+    `installations.key_fingerprint`) and `token_expires_at`, the expiry GitLab reports for the
+    token (NULL when GitLab named none). Rotation is refused unless the caller names the current
+    fingerprint. A group access token and a person's PAT are not this connector.
+    """
+
+    __tablename__ = "gitlab_service_accounts"
+
+    installation_id: Mapped[str] = mapped_column(
+        ForeignKey("installations.id", ondelete="CASCADE"), primary_key=True)
+    base_url: Mapped[str] = mapped_column(String)
+    group_path: Mapped[str] = mapped_column(String)
+    account_id: Mapped[str] = mapped_column(String)
+    account_username: Mapped[str] = mapped_column(String)
+    token: Mapped[str] = mapped_column(Text)
+    token_fingerprint: Mapped[str] = mapped_column(String)
+    token_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                              nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 onupdate=utcnow)
+
+
 class OriginAppKey(Base):
     """The Origin App's Ed25519 private key, held by this box for one installation (GRPH-2864).
 

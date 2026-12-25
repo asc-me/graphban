@@ -260,7 +260,18 @@ export interface InstallationView {
   key_fingerprint: string | null; holder: string; holder_deployment_id: string | null;
   local_copy: boolean; holders: string[]; grants: InstallationGrant[]; base_hash: string | null;
   token_stop: { reason: string; detail: string; at: string | null } | null;
+  /** GitLab rows on the installations page only (GRPH-2859): the service account's token as
+   *  the page shows it — never the token. `null` when this box holds no token for the row. */
+  gitlab?: GitLabAccountView | null;
 }
+export interface GitLabAccountView {
+  base_url: string; group: string; account_username: string; token_fingerprint: string;
+  /** `null`: GitLab named no expiry for the token. */
+  token_expires_at: string | null; token_expired: boolean;
+}
+/** POST /api/settings/installations/{id}/gitlab/rotate. Rotation names the current token by
+ *  its fingerprint; without `token`, GitLab rotates the stored token itself. */
+export interface GitLabRotateBody { current_fingerprint: string; token?: string }
 /** `catalog.state` is `unknown` until a pull succeeds and after one fails; the cached rows are
  *  still listed then, so an empty shelf under `unknown` is not "nothing installed". */
 /** POST /api/settings/installations/origin-app. `private_key` is sent once and never read back. */
@@ -925,6 +936,13 @@ export const api = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  /** Rotate a box-held GitLab service-account token (GRPH-2859). Refused with 409 unless
+   *  `current_fingerprint` is the stored token's. */
+  rotateGitLabToken: (installationId: string, body: GitLabRotateBody) =>
+    request<InstallationsPage>(
+      `/settings/installations/${encodeURIComponent(installationId)}/gitlab/rotate`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   githubAppManifest: (body: { org: string; name: string }) =>
     request<GitHubAppManifest>("/settings/github-app/manifest", {
       method: "POST",

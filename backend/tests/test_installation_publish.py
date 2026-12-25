@@ -327,7 +327,8 @@ def test_every_table_that_points_at_an_installation_is_carried_across_a_rekey():
     """The rekey reads its children off the metadata. This names them, so a new table that
     hangs off `installations.id` shows up here and is looked at."""
     assert sorted(f"{c.table.name}.{c.name}" for c in sync._children_of_installation()) == [
-        "installation_grants.installation_id", "installation_tokens.installation_id",
+        "gitlab_service_accounts.installation_id", "installation_grants.installation_id",
+        "installation_tokens.installation_id",
         "origin_app_keys.installation_id"]
 
 

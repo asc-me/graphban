@@ -1,7 +1,7 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type OriginAppInstallBody, type OwnerCloseBody } from "./api";
+import { api, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
@@ -1588,6 +1588,17 @@ export function useInstallOriginApp() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: OriginAppInstallBody) => api.installOriginApp(body),
+    onSuccess: (page) => qc.setQueryData(keys.installations, page),
+  });
+}
+
+/** Rotate a box-held GitLab service-account token, naming the current one by its
+ *  fingerprint (GRPH-2859). */
+export function useRotateGitLabToken() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ installationId, body }: { installationId: string; body: GitLabRotateBody }) =>
+      api.rotateGitLabToken(installationId, body),
     onSuccess: (page) => qc.setQueryData(keys.installations, page),
   });
 }
