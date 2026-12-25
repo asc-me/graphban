@@ -14,7 +14,14 @@ people already look:
 - **The head moved.** A verdict for a commit that is no longer the PR's head posts nothing:
   it is saved on the item, which stays in `review` for the new head (`hold_if_stale`).
 - **A failed post never changes the verdict.** It is recorded on `item.pr["verdict"]` and as a
-  note, and `retry_failed` posts it again.
+  note, and `retry_failed` tries it again.
+- **A post is resumable, and the review is posted once.** The moment GitHub accepts the
+  review it is saved on `item.pr["verdict"]` (`review_posted`, `review_id`) and committed. A
+  later step that fails — resolving the threads, reading back the threads a bounce opened —
+  is retried on its own; the review is never posted a second time. The review POST itself is
+  sent once per try (never re-sent inside a try), and each review carries a hidden marker
+  naming its verdict, so a review GitHub accepted whose answer never arrived is found and
+  adopted on the retry instead of posted again.
 
 GitHub is reached as the App installation `ci_pull._github_token` resolves for the repository
 (the outside builder's own App, created private under their account), else the box's token.
@@ -139,10 +146,11 @@ def _message(data: Any) -> str:
 
 
 def _gh(method: str, path: str, token: str, body: dict | None = None,
-        ok: tuple[int, ...] = (200, 201)) -> Any:
-    """`_call` with transient failures (no answer, 5xx, 429) tried again; a refusal raises."""
+        ok: tuple[int, ...] = (200, 201), tries: int = _TRIES) -> Any:
+    """`_call` with transient failures (no answer, 5xx, 429) tried again; a refusal raises.
+    `tries=1` for a request that must not be repeated blind (posting a review)."""
     status, data = 0, None
-    for _ in range(_TRIES):
+    for _ in range(tries):
         status, data = _call(method, f"{API}{path}", token, body)
         if status in ok:
             return data
@@ -287,8 +295,31 @@ def _post_review(token: str, owner: str, repo: str, number: int, *, event: str, 
         payload["commit_id"] = commit
     if comments:
         payload["comments"] = comments
-    out = _gh("POST", f"/repos/{owner}/{repo}/pulls/{number}/reviews", token, payload)
+    # One try. No answer, or a 5xx, does not say whether GitHub took the review, and sending
+    # it again blind is how a pull request ends up with two. The retry looks for it first.
+    out = _gh("POST", f"/repos/{owner}/{repo}/pulls/{number}/reviews", token, payload, tries=1)
     return out if isinstance(out, dict) else {}
+
+
+def _marker(item: Item, verdict: dict) -> str:
+    """A hidden line that names this one verdict in the review's body (GitHub does not render
+    an HTML comment). `at` is when the verdict was given, so a second bounce at the same
+    commit is a different verdict with a different marker."""
+    return (f"<!-- graphban-verdict {item.key} {verdict.get('kind')} "
+            f"{verdict.get('commit') or '-'} {verdict.get('at') or '-'} -->")
+
+
+def _find_posted(token: str, owner: str, repo: str, number: int, marker: str) -> dict | None:
+    """The review on the pull request that carries `marker`, or None."""
+    for page in range(1, 11):
+        batch = _gh("GET", f"/repos/{owner}/{repo}/pulls/{number}/reviews"
+                    f"?per_page=100&page={page}", token) or []
+        for r in batch:
+            if isinstance(r, dict) and marker in str(r.get("body") or ""):
+                return r
+        if len(batch) < 100:
+            break
+    return None
 
 
 def _review_comment_ids(token: str, owner: str, repo: str, number: int, review_id) -> list[int]:
@@ -330,91 +361,127 @@ def resolve_opened_threads(token: str, owner: str, repo: str, number: int,
     return resolved
 
 
-def _send(db: Session, item: Item, verdict: dict) -> dict:
-    """Post `verdict` once. Returns what was posted; raises PostFailed."""
-    owner, repo, number = pr_address(item)  # type: ignore[misc]
-    token = _token(db, item, owner, repo)
+def _keep(db: Session, item: Item, verdict: dict) -> None:
+    item.pr = {**(item.pr or {}), "verdict": dict(verdict)}
+    db.commit()
+
+
+def _post_once(db: Session, item: Item, verdict: dict, token: str, owner: str, repo: str,
+               number: int) -> None:
+    """Get this verdict's one review onto the pull request and SAVE that it is there, before
+    anything else is tried. Raises PostFailed when GitHub did not take it."""
     pull = _gh("GET", f"/repos/{owner}/{repo}/pulls/{number}", token) or {}
     author = str((pull.get("user") or {}).get("login") or "").lower()
     app = _app_login(db)
     as_author = bool(app and author == app)
     kind, commit, agent = verdict["kind"], verdict.get("commit") or "", verdict.get("by") or ""
-    pr = item.pr or {}
-    out: dict = {"as_author": as_author}
-
-    if kind == APPROVE:
-        def body(a: bool) -> str:
-            return approval_body(item, commit, agent, as_author=a)
-        try:
-            review = _post_review(token, owner, repo, number,
-                                  event="COMMENT" if as_author else "APPROVE",
-                                  body=body(as_author), commit=commit, comments=[])
-        except PostFailed as exc:
-            if as_author or not _own_pr_refusal(exc):
-                raise
-            out["as_author"] = True
-            review = _post_review(token, owner, repo, number, event="COMMENT",
-                                  body=body(True), commit=commit, comments=[])
-        out["review_id"] = review.get("id")
-        out["resolved_threads"] = resolve_opened_threads(
-            token, owner, repo, number, list(pr.get("threads_opened") or []))
-        return out
-
+    marker = _marker(item, verdict)
     reason = verdict.get("reason") or ""
-    threads = findings(reason, list(pr.get("files") or []))
+    threads = [] if kind == APPROVE else findings(reason, list((item.pr or {}).get("files") or []))
+    unthreaded = False
 
-    def post(a: bool, comments: list[dict], unthreaded: list[dict] | None = None) -> dict:
-        return _post_review(token, owner, repo, number,
-                            event="COMMENT" if a else "REQUEST_CHANGES",
-                            body=changes_body(item, reason, agent, as_author=a,
-                                              unthreaded=unthreaded),
-                            commit=commit, comments=comments)
-    try:
+    def post(a: bool, comments: list[dict], listed: list[dict] | None = None) -> dict:
+        if kind == APPROVE:
+            event = "COMMENT" if a else "APPROVE"
+            body = approval_body(item, commit, agent, as_author=a)
+        else:
+            event = "COMMENT" if a else "REQUEST_CHANGES"
+            body = changes_body(item, reason, agent, as_author=a, unthreaded=listed)
+        return _post_review(token, owner, repo, number, event=event,
+                            body=f"{body}\n\n{marker}", commit=commit, comments=comments)
+
+    # An earlier try failed without saying whether GitHub took the review (no answer, a 5xx,
+    # a fault after the POST): look for it before posting, and adopt it if it is there.
+    review = (_find_posted(token, owner, repo, number, marker)
+              if verdict.get("state") != "pending" else None)
+    if review is not None:
+        as_author = str(review.get("state") or "").upper() == "COMMENTED" or as_author
+    else:
         try:
-            review = post(as_author, threads)
+            try:
+                review = post(as_author, threads)
+            except PostFailed as exc:
+                if as_author or not _own_pr_refusal(exc):
+                    raise
+                as_author = True
+                review = post(True, threads)
         except PostFailed as exc:
-            if as_author or not _own_pr_refusal(exc):
+            # A finding on a line outside the diff makes GitHub refuse the whole review: post
+            # it once more with the findings in the body, so the verdict still lands.
+            if not threads or "422" not in str(exc):
                 raise
-            out["as_author"] = as_author = True
-            review = post(True, threads)
-    except PostFailed as exc:
-        # A finding on a line outside the diff makes GitHub refuse the whole review: post it
-        # once more with the findings in the body, so the verdict still lands.
-        if not threads or "422" not in str(exc):
-            raise
-        review = post(out["as_author"], [], unthreaded=threads)
-        threads = []
-        out["unthreaded"] = True
-    out["review_id"] = review.get("id")
-    out["threads_opened"] = (_review_comment_ids(token, owner, repo, number, review["id"])
-                             if threads and review.get("id") else [])
-    return out
+            review = post(as_author, [], listed=threads)
+            threads, unthreaded = [], True
+    verdict.update(review_posted=True, review_id=review.get("id"), as_author=as_author,
+                   threaded=bool(threads), unthreaded=unthreaded)
+    _keep(db, item, verdict)
+
+
+def _send(db: Session, item: Item, verdict: dict) -> None:
+    """Carry `verdict` to the pull request, from wherever an earlier try stopped: the review
+    if it is not there yet, then the step that follows it. Updates `verdict` in place;
+    raises PostFailed naming what GitHub refused, with `verdict["step"]` saying where."""
+    owner, repo, number = pr_address(item)  # type: ignore[misc]
+    token = _token(db, item, owner, repo)
+    if not verdict.get("review_posted"):
+        verdict["step"] = "review"
+        _post_once(db, item, verdict, token, owner, repo, number)
+    if verdict["kind"] == APPROVE:
+        verdict["step"] = "resolve_threads"
+        done = resolve_opened_threads(token, owner, repo, number,
+                                      list((item.pr or {}).get("threads_opened") or []))
+        verdict["resolved_threads"] = list(dict.fromkeys(
+            list(verdict.get("resolved_threads") or []) + done))
+    elif verdict.get("threaded") and verdict.get("review_id"):
+        verdict["step"] = "read_threads"
+        verdict["threads_opened"] = _review_comment_ids(token, owner, repo, number,
+                                                        verdict["review_id"])
+    else:
+        verdict["threads_opened"] = []
+
+
+#: What a failure after the review landed is called on the item.
+_STEP_FAILED = {
+    "resolve_threads": "the threads Graphban opened could not be resolved",
+    "read_threads": "the threads it opened could not be read back, so a later sign-off cannot "
+                    "resolve them yet",
+}
 
 
 def _attempt(db: Session, item: Item) -> dict:
     verdict = dict((item.pr or {}).get("verdict") or {})
     verdict["attempts"] = int(verdict.get("attempts") or 0) + 1
+    name = str(verdict.get("kind") or "").replace("_", " ")
     try:
-        posted = _send(db, item, verdict)
+        _send(db, item, verdict)
     except PostFailed as exc:
         verdict.update(state="failed", error=str(exc), retry_after=(
             utcnow() + timedelta(minutes=2 ** min(verdict["attempts"], 6))).isoformat())
-        note = (f"outside review: the {verdict['kind'].replace('_', ' ')} verdict could not be "
-                f"posted to the pull request (try {verdict['attempts']}): {exc}. The verdict "
-                "stands" + ("; the post is tried again" if verdict["attempts"] < MAX_ATTEMPTS
-                            else "; it will not be tried again — a person posts it"))
+        again = ("it is tried again" if verdict["attempts"] < MAX_ATTEMPTS
+                 else "it will not be tried again — a person does it")
+        if verdict.get("review_posted"):
+            # The review is on the pull request and stays the only one: the retry does the
+            # step that failed, not the review.
+            note = (f"outside review: the {name} review is posted on the pull request, but "
+                    f"{_STEP_FAILED.get(verdict.get('step'), 'a later step failed')} "
+                    f"(try {verdict['attempts']}): {exc}. No second review is posted; {again}")
+        else:
+            note = (f"outside review: the {name} verdict could not be posted to the pull "
+                    f"request (try {verdict['attempts']}): {exc}. The verdict stands; {again}")
         item.pr = {**(item.pr or {}), "verdict": verdict}
         item.evidence = items_svc.append_evidence(item.evidence, [{"kind": "note",
                                                                     "detail": note}])
         db.commit()
         return verdict
-    verdict.update(state="posted", error="", posted_at=utcnow().isoformat(), **posted)
+    verdict.update(state="posted", error="", posted_at=utcnow().isoformat())
+    verdict.pop("step", None)
+    verdict.pop("retry_after", None)
     pr = {**(item.pr or {}), "verdict": verdict}
-    if posted.get("threads_opened"):
+    if verdict["kind"] == APPROVE:
+        pr["threads_opened"] = []  # every thread Graphban opened is resolved now
+    elif verdict.get("threads_opened"):
         pr["threads_opened"] = list(dict.fromkeys(
-            list(pr.get("threads_opened") or []) + posted["threads_opened"]))
-    if posted.get("resolved_threads"):
-        pr["threads_opened"] = []
+            list(pr.get("threads_opened") or []) + verdict["threads_opened"]))
     item.pr = pr
     db.commit()
     return verdict

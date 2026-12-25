@@ -34,6 +34,9 @@ class FakeGitHub:
         self.head = HEAD
         self.author = "outside-builder"
         self.fail = 0  # answer this many POSTs to /reviews with a 502
+        self.lose = 0  # ACCEPT this many review POSTs, then answer 502: the answer is lost
+        self.graphql_refuses = False  # 403 on /graphql, as for an App that may not resolve
+        self.comments_fail = 0  # answer this many GETs of a review's comments with a 502
         self.reviews: dict[int, dict] = {}
         # One thread a person opened before Graphban looked; it must stay open.
         self.threads = [{"id": "T-human", "isResolved": False, "first": 1}]
@@ -57,11 +60,24 @@ class FakeGitHub:
                 self.threads.append({"id": f"T-{cid}", "isResolved": False, "first": cid})
                 ids.append(cid)
             self.reviews[rid] = {**body, "comment_ids": ids}
+            if self.lose:
+                self.lose -= 1
+                return 502, {"message": "Bad Gateway"}
             return 200, {"id": rid}
+        if method == "GET" and path.startswith("/repos/acme/widgets/pulls/7/reviews?"):
+            return 200, [{"id": rid, "body": r["body"],
+                          "state": {"APPROVE": "APPROVED", "COMMENT": "COMMENTED",
+                                    "REQUEST_CHANGES": "CHANGES_REQUESTED"}[r["event"]]}
+                         for rid, r in self.reviews.items()]
         m = re.fullmatch(r"/repos/acme/widgets/pulls/7/reviews/(\d+)/comments\?per_page=100",
                          path)
+        if method == "GET" and m and self.comments_fail:
+            self.comments_fail -= 1
+            return 502, {"message": "Bad Gateway"}
         if method == "GET" and m:
             return 200, [{"id": i} for i in self.reviews[int(m.group(1))]["comment_ids"]]
+        if method == "POST" and path == "/graphql" and self.graphql_refuses:
+            return 403, {"message": "Resource not accessible by integration"}
         if method == "POST" and path == "/graphql":
             if body["query"].startswith("mutation"):
                 t = next(t for t in self.threads if t["id"] == body["variables"]["id"])
@@ -158,6 +174,38 @@ def _item(item_id):
         s.close()
 
 
+def _back_to_review(item_id):
+    """The outside builder pushed its fix and sent the item back for review."""
+    from app.db import SessionLocal
+    from app.models import Item
+
+    s = SessionLocal()
+    try:
+        it = s.get(Item, item_id)
+        it.status, it.claimed_by, it.bounce_pinned_to = "review", None, None
+        s.commit()
+    finally:
+        s.close()
+
+
+def _retry(item_id) -> int:
+    """One `retry_failed` pass with this item's backoff already over."""
+    from app.db import SessionLocal
+    from app.models import Item, utcnow
+
+    s = SessionLocal()
+    try:
+        it = s.get(Item, item_id)
+        v = dict(it.pr["verdict"])
+        if v.get("retry_after"):
+            v["retry_after"] = (utcnow() - timedelta(seconds=1)).isoformat()
+            it.pr = {**it.pr, "verdict": v}
+            s.commit()
+        return pr_verdict.retry_failed(s)
+    finally:
+        s.close()
+
+
 # ---- a bounce --------------------------------------------------------------------------------
 
 
@@ -203,16 +251,7 @@ def test_a_sign_off_resolves_the_threads_graphban_opened_and_no_others(client, r
     item_id, rk, agent = request_
     _bounce(client, rk, agent, item_id)
     assert gh.open_threads() == {"T-human", "T-9001", "T-9002"}
-    from app.db import SessionLocal
-    from app.models import Item
-
-    s = SessionLocal()
-    try:  # the outside builder pushed its fix and sent the item back for review
-        it = s.get(Item, item_id)
-        it.status, it.claimed_by, it.bounce_pinned_to = "review", None, None
-        s.commit()
-    finally:
-        s.close()
+    _back_to_review(item_id)
     _sign_off(client, rk, agent, item_id)
     assert gh.open_threads() == {"T-human"}
     v = _item(item_id)["pr"]
@@ -324,7 +363,7 @@ def test_a_failed_post_is_retried_after_its_backoff(client, request_, gh):
     from app.models import Item, utcnow
 
     item_id, rk, agent = request_
-    gh.fail = 3  # every try inside the sign-off call
+    gh.fail = 1  # the review POST is sent once per try, never re-sent inside one
     _sign_off(client, rk, agent, item_id)
     assert _item(item_id)["pr"]["verdict"]["state"] == "failed"
     s = SessionLocal()
@@ -340,6 +379,94 @@ def test_a_failed_post_is_retried_after_its_backoff(client, request_, gh):
     v = _item(item_id)["pr"]["verdict"]
     assert v["state"] == "posted" and v["attempts"] == 2
     assert [r["event"] for r in gh.posted()] == ["APPROVE"]
+
+
+# ---- a post is resumable: the review is posted once -------------------------------------------
+
+
+def test_a_sign_off_whose_threads_cannot_be_resolved_posts_one_approval_however_often_it_retries(
+        client, request_, gh):
+    """The re-review flow: a bounce opened two threads, the builder fixed them, the sign-off's
+    approval lands and then GitHub refuses the thread resolution. Every retry does the step
+    that is left and never the review. Sabotage: stop saving `review_posted` in `_post_once`
+    (or post whenever `_send` runs), and each retry sends another APPROVE."""
+    item_id, rk, agent = request_
+    _bounce(client, rk, agent, item_id)
+    _back_to_review(item_id)
+    gh.graphql_refuses = True
+    assert _sign_off(client, rk, agent, item_id)["status"] == "done"
+    it = _item(item_id)
+    v = it["pr"]["verdict"]
+    assert v["state"] == "failed" and v["review_posted"] is True and v["review_id"]
+    assert v["step"] == "resolve_threads" and "403" in v["error"]
+    # Shown on the item for what it is: the review is there, the resolution is not.
+    assert any("review is posted on the pull request" in (e.get("detail") or "")
+               and "could not be resolved" in (e.get("detail") or "")
+               and "No second review is posted" in (e.get("detail") or "")
+               for e in it["evidence"])
+    for _ in range(3):
+        assert _retry(item_id) == 0
+    assert gh.sent_events() == ["REQUEST_CHANGES", "APPROVE"]
+    assert gh.open_threads() == {"T-human", "T-9001", "T-9002"}
+    # GitHub answers again: the threads resolve, and still no second approval.
+    gh.graphql_refuses = False
+    assert _retry(item_id) == 1
+    assert gh.sent_events() == ["REQUEST_CHANGES", "APPROVE"]
+    assert gh.open_threads() == {"T-human"}
+    it = _item(item_id)
+    assert it["pr"]["verdict"]["state"] == "posted" and it["pr"]["threads_opened"] == []
+    assert sorted(it["pr"]["verdict"]["resolved_threads"]) == ["T-9001", "T-9002"]
+
+
+def test_a_bounce_whose_threads_cannot_be_read_back_posts_one_review_and_one_set_of_threads(
+        client, request_, gh):
+    """GitHub takes the review requesting changes, then the read of its comments fails. The
+    retry reads them; it does not post the review, and its threads, again. Sabotage: as above."""
+    item_id, rk, agent = request_
+    gh.comments_fail = 99
+    assert _bounce(client, rk, agent, item_id)["status"] == "next"
+    v = _item(item_id)["pr"]["verdict"]
+    assert v["state"] == "failed" and v["review_posted"] is True and v["step"] == "read_threads"
+    assert _retry(item_id) == 0
+    gh.comments_fail = 0
+    assert _retry(item_id) == 1
+    assert gh.sent_events() == ["REQUEST_CHANGES"]
+    assert gh.open_threads() == {"T-human", "T-9001", "T-9002"}  # one set of threads
+    it = _item(item_id)
+    assert it["pr"]["verdict"]["state"] == "posted" and it["pr"]["threads_opened"] == [9001, 9002]
+    # And the threads read back on the retry are the ones a later sign-off resolves.
+    _back_to_review(item_id)
+    _sign_off(client, rk, agent, item_id)
+    assert gh.open_threads() == {"T-human"}
+
+
+def test_a_review_github_accepted_without_answering_is_found_and_not_posted_again(
+        client, request_, gh):
+    """The review lands but its answer is lost (a 502 after GitHub took it). The POST is not
+    re-sent inside the try, and the retry finds the review by its marker and adopts it.
+    Sabotage: skip `_find_posted`, or retry the review POST inside `_gh`, and there are two."""
+    item_id, rk, agent = request_
+    gh.lose = 1
+    _sign_off(client, rk, agent, item_id)
+    v = _item(item_id)["pr"]["verdict"]
+    assert v["state"] == "failed" and not v.get("review_posted")
+    assert gh.sent_events() == ["APPROVE"]
+    assert _retry(item_id) == 1
+    assert gh.sent_events() == ["APPROVE"] and len(gh.posted()) == 1
+    v = _item(item_id)["pr"]["verdict"]
+    assert v["state"] == "posted" and v["review_id"] == 100
+
+
+def test_a_second_verdict_on_the_same_commit_is_its_own_review(client, request_, gh):
+    """The marker names one verdict, not one commit: a bounce that failed to post and a later
+    bounce at the same commit do not adopt each other's review."""
+    item_id, rk, agent = request_
+    _bounce(client, rk, agent, item_id)
+    _back_to_review(item_id)
+    _bounce(client, rk, agent, item_id)
+    assert gh.sent_events() == ["REQUEST_CHANGES", "REQUEST_CHANGES"]
+    first, second = gh.posted()
+    assert first["body"].splitlines()[-1] != second["body"].splitlines()[-1]
 
 
 # ---- what is not an outside review -----------------------------------------------------------
