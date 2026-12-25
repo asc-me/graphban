@@ -34,7 +34,9 @@ from typing import Mapping
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import AttemptTelemetry, Delegation, Event, FlowCiJob, FlowStage, Item, utcnow
+from app import tagging
+from app.models import (AttemptTelemetry, Delegation, Event, FlowCiJob, FlowStage, Item, Project,
+                        utcnow)
 from app.services import flow_ci
 from app.services import flow_stages as fs
 
@@ -317,11 +319,32 @@ def _aware(dt: datetime | None) -> datetime | None:
 _CLEARED_BLOCKER = "blocker cleared on leaving blocked:"
 
 
-def _blocker_recorded(item: Item) -> bool:
+def _blocker_recorded(item) -> bool:
     if (item.blocker or "").strip():
         return True
     return any(isinstance(e, dict) and str(e.get("detail") or "").startswith(_CLEARED_BLOCKER)
                for e in (item.evidence or []))
+
+
+@dataclass(frozen=True)
+class _ItemRow:
+    """What `facts_for` reads of an item. Plain columns rather than `Item` (GRPH-2987):
+    building thousands of ORM rows, each decoding every JSON column, cost most of a read."""
+    key: str
+    blocker: str | None
+    evidence: list | None
+    bounce_reason: str | None
+
+
+def _item_rows(db: Session, ids: set[str]) -> dict[str, _ItemRow]:
+    if not ids:
+        return {}
+    return {i: _ItemRow(key=tagging.render(tag, "item", number), blocker=blocker,
+                        evidence=evidence, bounce_reason=reason)
+            for i, number, tag, blocker, evidence, reason in db.execute(
+                select(Item.id, Item.number, Project.tag, Item.blocker, Item.evidence,
+                       Item.bounce_reason)
+                .join(Project, Project.id == Item.project_id).where(Item.id.in_(ids)))}
 
 
 def facts_for(db: Session, project_id: str, start: datetime, end: datetime, *,
@@ -351,7 +374,7 @@ def facts_for(db: Session, project_id: str, start: datetime, end: datetime, *,
 
     ci = _ci_runs(db, project_id, start, end)
     ids = set(hours) | {item_id for item_id, _ in ci}
-    items = {i.id: i for i in db.scalars(select(Item).where(Item.id.in_(ids)))} if ids else {}
+    items = _item_rows(db, ids)
 
     reasons: dict[str, list[str]] = {}
     if hours:
