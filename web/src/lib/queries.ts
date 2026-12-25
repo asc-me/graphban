@@ -704,6 +704,20 @@ export function useLinkContract(projectId: string, linkId: string) {
   });
 }
 
+/** Write or propose the contract on one link (GRPH-3014). A stored version refreshes the
+ *  reader and the Specs list; a proposal changes neither, but the read is refetched anyway. */
+export function usePutLinkContract(projectId: string, linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: string) => api.putLinkContract(linkId, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.linkContract(projectId, linkId) });
+      qc.invalidateQueries({ queryKey: keys.specLibrary(projectId) });
+      qc.invalidateQueries({ queryKey: ["project-links", projectId] });
+    },
+  });
+}
+
 /** The Specs list (GRPH-1318). One read; the page filters it. A missing preamble is null, not an error. */
 export function useSpecLibrary(projectId?: string) {
   return useQuery({
