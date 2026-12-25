@@ -4,6 +4,7 @@ import os
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -608,6 +609,65 @@ def console_script(name: str) -> Path:
     nothing to do with what it was checking (GRPH-588).
     """
     return Path(sys.executable).parent / (f"{name}.exe" if os.name == "nt" else name)
+
+
+# How many fresh interpreters may start and exit in a row while the command under test
+# shows no sign of life, and the pause before each one.
+STALL_CONTROLS = 30
+CONTROL_PAUSE_S = 1.0
+
+
+def fresh_interpreter() -> None:
+    """One unit of "what this host can do right now": start Python, exit."""
+    subprocess.run([sys.executable, "-c", "pass"], check=True)
+
+
+def run_to_exit(
+    argv: list[str],
+    out_dir: Path,
+    *,
+    pause: float = CONTROL_PAUSE_S,
+    control: Callable[[], None] = fresh_interpreter,
+) -> subprocess.CompletedProcess[str]:
+    """Run a real process to its exit; fail only when it is stuck, not when the host is slow.
+
+    GRPH-3066: `subprocess.run(timeout=30)` failed on a loaded CI host and could not say
+    whether the command had hung or was just not being scheduled. So there is no limit on total
+    time here. PYTHONVERBOSE makes the child write a line per import, which is its progress,
+    and the yardstick is other processes on the same host: a child that writes nothing while
+    `STALL_CONTROLS` fresh interpreters each start and finish is stalled. A slow host slows
+    the yardstick too. The suite's per-test ceiling still bounds everything.
+    """
+    out, err = out_dir / "stdout", out_dir / "stderr"
+    env = {**os.environ, "PYTHONVERBOSE": "1"}
+    with out.open("wb") as o, err.open("wb") as e:
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=o, stderr=e, env=env)
+    seen, idle = -1, 0
+    try:
+        while True:
+            try:
+                child.wait(timeout=pause)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            written = out.stat().st_size + err.stat().st_size
+            seen, idle = written, (idle + 1 if written == seen else 0)
+            if idle >= STALL_CONTROLS:
+                tail = err.read_text(encoding="utf-8", errors="replace")[-600:]
+                pytest.fail(
+                    f"{argv} stalled: {idle} fresh interpreters started and exited on this "
+                    f"host while it made no progress. The last it wrote:\n{tail}"
+                )
+            control()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    return subprocess.CompletedProcess(
+        argv, child.returncode,
+        out.read_text(encoding="utf-8", errors="replace"),
+        err.read_text(encoding="utf-8", errors="replace"),
+    )
 
 
 def make_stub_script(
