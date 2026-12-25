@@ -565,6 +565,12 @@ def ledger_ci(row: dict, head: str = "", *, repo: Path | None = None,
     """
     atts = _ci_attestations(row)
     if not atts:
+        # GRPH-2871. On a Cursor Origin remote GitHub's rollup is not CI: its green does
+        # not attest the head, so the row waits for an attestation the ledger carries.
+        from .propose import origin_hosted, origin_refusal
+        hosted = origin_hosted(repo)
+        if hosted:
+            return "waiting", origin_refusal(hosted)
         return "", ""
     named = (head or "").strip().lower()
     if not named:

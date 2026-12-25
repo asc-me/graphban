@@ -1112,3 +1112,140 @@ def test_the_pull_route_and_its_token_scope_are_documented():
     assert "Do not open a tunnel" in exposure
     assert "CI_PULL_SECONDS" in config
     assert "does not fall through" in config
+
+
+# ---- Cursor Origin (GRPH-2871) ---------------------------------------------------------
+
+ORIGIN_REPO = "cursor.com/codebase/acme/app"
+ORIGIN_PR = "https://cursor.com/codebase/acme/app/pull/7"
+
+
+def _origin_item(db, *, head, github_url=ORIGIN_PR, repo=None):
+    item = _item(db, head=head, github_url=github_url)
+    if repo is not None:
+        item.repo = repo
+        db.commit()
+        db.refresh(item)
+    return item
+
+
+def _install_origin(db, repo=ORIGIN_REPO, project_id="core", ins_id="ins_origin"):
+    from app.models import Installation, InstallationGrant
+    inst = Installation(id=ins_id, shelf="forge", connector="origin", holder="org")
+    db.add(inst)
+    db.flush()
+    db.add(InstallationGrant(installation_id=ins_id, project_id=project_id, repo_url=repo))
+    db.commit()
+    return inst
+
+
+def _mint(monkeypatch, result=None):
+    from app.services import installation_sync
+    calls = []
+
+    def fake(db, *, installation_id, repo, transport=None):
+        calls.append((installation_id, repo))
+        return result or installation_sync.TokenResult(
+            status="ok", token="oit_test", expires_at="2026-12-24T00:15:00Z", forge="origin")
+
+    monkeypatch.setattr(installation_sync, "installation_token", fake)
+    return calls
+
+
+def test_origin_head_reads_origin_check_runs_and_never_github(db, monkeypatch):
+    head = _sha("origin-green")
+    item = _origin_item(db, head=head)
+    _install_origin(db)
+    mints = _mint(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert mints == [("ins_origin", ORIGIN_REPO)]
+    assert [c["url"] for c in calls] == [
+        f"https://api.cursor.com/v1/origin/repos/acme/app/commits/{head}/check-runs"]
+    assert calls[0]["headers"]["Authorization"] == "Bearer oit_test"
+    db.refresh(item)
+    [(receipt, preds)] = _suite(item)
+    assert receipt["adapter"] == "origin-checks"
+    assert preds[0]["passed"] is True
+    assert preds[0]["detail"] == "all 1 Origin check-runs completed and none failed"
+
+
+def test_a_github_pr_on_a_cursor_repo_is_not_attested_by_github_actions(db, monkeypatch):
+    """The person moved `repo_url` to Origin: GitHub's green run does not attest the head."""
+    head = _sha("moved-to-origin")
+    item = _origin_item(db, head=head, github_url=PR, repo=ORIGIN_REPO)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("test"))))
+    mints = _mint(monkeypatch)
+    ci_pull.run_once(db, now=0)
+    assert calls == [] and mints == []
+    db.refresh(item)
+    assert _suite(item) == []
+    clause = ci_pull.refusal_clause([head], db)
+    assert "hosted on Cursor Origin" in clause and ORIGIN_REPO in clause
+    with pytest.raises(items_svc.MissingAttestation):
+        items_svc.update_item(db, item.id, status="done")
+
+
+def test_project_repo_url_on_cursor_routes_its_items_to_origin(db, monkeypatch):
+    from app.models import Project
+    project = db.get(Project, "core")
+    before = project.repo_url
+    project.repo_url = ORIGIN_REPO
+    db.commit()
+    try:
+        head = _sha("project-origin")
+        item = _item(db, head=head, github_url=PR)
+        calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("test"))))
+        ci_pull.run_once(db, now=0)
+        assert calls == []
+        db.refresh(item)
+        assert _suite(item) == []
+    finally:
+        project.repo_url = before
+        db.commit()
+
+
+def test_origin_without_a_token_writes_nothing_and_names_why(db, monkeypatch):
+    from app.services import installation_sync
+    head = _sha("origin-notoken")
+    item = _origin_item(db, head=head)
+    _install_origin(db)
+    _mint(monkeypatch, installation_sync.TokenResult(status="unknown",
+                                                    reason="the console is not linked"))
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert calls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    assert "the console is not linked" in ci_pull.refusal_clause([head], db)
+
+
+def test_origin_rate_limit_holds_further_calls_until_the_reset(db, monkeypatch):
+    head = _sha("origin-limited")
+    item = _origin_item(db, head=head)
+    _install_origin(db)
+    _mint(monkeypatch)
+    calls = _github(monkeypatch, lambda url, headers: _Resp(429, {}, {"retry-after": "600"}))
+    ci_pull.run_once(db, now=0)
+    assert len(calls) == 1
+    assert "origin_rate_limited until" in ci_pull.refusal_clause([head], db)
+    ci_pull.run_once(db, now=120)  # past the poll floor, inside the reset
+    assert len(calls) == 1
+    ci_pull.run_once(db, now=700)
+    assert len(calls) == 2
+    db.refresh(item)
+    assert _suite(item) == []
+
+
+def test_origin_red_check_is_a_failed_suite(db, monkeypatch):
+    head = _sha("origin-red")
+    item = _origin_item(db, head=head)
+    _install_origin(db)
+    _mint(monkeypatch)
+    _github(monkeypatch, lambda url, headers: _Resp(
+        200, {"check_runs": [_check("lint", conclusion="failure")]}))
+    ci_pull.run_once(db, now=0)
+    db.refresh(item)
+    [(receipt, preds)] = _suite(item)
+    assert receipt["adapter"] == "origin-checks"
+    assert preds[0]["passed"] is False and "lint (failure)" in preds[0]["detail"]

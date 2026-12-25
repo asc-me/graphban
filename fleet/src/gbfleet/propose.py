@@ -64,6 +64,87 @@ def find() -> str:
     return shutil.which("gh") or ""
 
 
+#: GRPH-2871 (GRPH-P136 "Origin"). A remote on this host is Cursor Origin, not GitHub.
+ORIGIN_HOST = "cursor.com"
+#: Where drains call Origin for pull requests, commits and checks.
+ORIGIN_API = "https://api.cursor.com/v1/origin"
+_REMOTE = re.compile(r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)(?::\d*)?|(?:[^@/]*@)?([^/:]+):?)/?(.+)$",
+                     re.IGNORECASE)
+
+
+def _git_config_path(repo: Path) -> Path | None:
+    """The config file of `repo`'s repository, read from disk: a worktree's `.git` file
+    names its gitdir, whose `commondir` names the shared one. No subprocess, so asking
+    costs nothing and adds no call a caller's fake would have to expect."""
+    dot = Path(repo) / ".git"
+    try:
+        if dot.is_dir():
+            return dot / "config"
+        if not dot.is_file():
+            return None
+        text = dot.read_text(encoding="utf-8", errors="replace")
+        if "gitdir:" not in text:
+            return None
+        gitdir = Path(text.split("gitdir:", 1)[1].strip())
+        if not gitdir.is_absolute():
+            gitdir = Path(repo) / gitdir
+        common = gitdir / "commondir"
+        if common.is_file():
+            shared = Path(common.read_text(encoding="utf-8", errors="replace").strip())
+            gitdir = shared if shared.is_absolute() else gitdir / shared
+        return gitdir / "config"
+    except OSError:
+        return None
+
+
+def remote_url(repo: Path, remote: str = "origin") -> str:
+    """The `url` of `remote` in `repo`'s git config, or ""."""
+    path = _git_config_path(repo)
+    if path is None:
+        return ""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    want = f'[remote "{remote}"]'
+    inside = False
+    for line in lines:
+        text = line.strip()
+        if text.startswith("["):
+            inside = text.replace("\t", " ") == want
+            continue
+        if inside and "=" in text:
+            key, _, value = text.partition("=")
+            if key.strip().lower() == "url":
+                return value.strip()
+    return ""
+
+
+def origin_hosted(repo: Path | str | None) -> str:
+    """`cursor.com/owner/name` when `repo`'s `origin` remote is on Cursor Origin, else "".
+
+    A person who set the remote to `cursor.com/…` named Origin as the source of truth;
+    whether it mirrors a GitHub repository is not this function's question."""
+    if repo is None:
+        return ""
+    m = _REMOTE.match(remote_url(Path(repo)))
+    if not m:
+        return ""
+    host = (m.group(1) or m.group(2) or "").lower()
+    if host != ORIGIN_HOST and not host.endswith("." + ORIGIN_HOST):
+        return ""
+    path = m.group(3).strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    return f"{ORIGIN_HOST}/{path}".lower()
+
+
+def origin_refusal(name: str) -> str:
+    """The sentence for a `gh` call refused because the remote is on Cursor Origin."""
+    return (f"{name} is hosted on Cursor Origin, not GitHub: gbfleet does not run gh for it, "
+            f"and this drain has no Origin installation to call at {ORIGIN_API} instead")
+
+
 def _call_limit(args: tuple[str, ...]) -> str:
     """Which GitHub budget a `gh` argv draws on (GRPH-2633). `gh api` on a REST path, `run`
     and `auth` are the REST core quota; `gh api graphql` and the pr commands speak GraphQL
@@ -84,6 +165,11 @@ def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedPr
     # as the same limit, so the caller waits exactly as it would on a real one. A call that
     # dies on the limit records one event naming the limit, the identity and the reset.
     from . import github_budget, github_rate, github_token
+    # GRPH-2871. A `cursor.com` remote is Cursor Origin: `gh` never runs against it, and
+    # the refusal says where the repository lives instead of a GitHub error about it.
+    hosted = origin_hosted(repo)
+    if hosted:
+        return subprocess.CompletedProcess(["gh", *args], 1, "", origin_refusal(hosted) + "\n")
     blocked = github_rate.gate(repo, limit=_call_limit(args))
     if blocked is not None:
         return blocked
