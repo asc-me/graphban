@@ -64,19 +64,43 @@ def defer_code_links():
         _CODE_LINK_BATCH.reset(token)
 
 
+class HeldCommitRollback(RuntimeError):
+    """`db.rollback()` was called while `hold_commits` held the session's commits.
+
+    Outside the hold, the services a caller reaches have each committed, so a rollback
+    undoes only the caller's own pending write. Inside it nothing has been committed, so
+    the same rollback drops every write of the block. A decompose lost the tasks it had
+    filed this way and still reported them as created (GRPH-3139). Raising fails the
+    block, which is the answer a caller can act on.
+    """
+
+
 @contextmanager
 def hold_commits(db: Session):
     """Turn ``db.commit`` into ``flush`` for the block; the caller commits once after it.
 
     For a caller that files several items through services that commit on their own, and
     must not let another session see any of them before the last is linked (GRPH-3139).
+
+    ``db.rollback()`` inside the block raises `HeldCommitRollback`. A service that must
+    undo one write uses a savepoint (``db.begin_nested()``), which still works here. The
+    caller rolls back after the block, when a failure has left it.
     """
-    real = db.commit
+    real_commit, real_rollback = db.commit, db.rollback
+
+    def refuse_rollback() -> None:
+        raise HeldCommitRollback(
+            "db.rollback() while commits are held would drop every write the block has "
+            "made, not only the caller's own; guard one write with db.begin_nested(), "
+            "or let the block fail")
+
     db.commit = db.flush  # type: ignore[method-assign]
+    db.rollback = refuse_rollback  # type: ignore[method-assign]
     try:
         yield
     finally:
-        db.commit = real  # type: ignore[method-assign]
+        db.commit = real_commit  # type: ignore[method-assign]
+        db.rollback = real_rollback  # type: ignore[method-assign]
 
 STATUSES = ["backlog", "next", "in_progress", "review", "done", "blocked"]
 FIDELITIES = ["low", "high"]  # low = specifiable now; high = needs a prototype (AL-68)

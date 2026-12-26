@@ -163,3 +163,122 @@ def test_no_task_is_claimable_until_the_call_has_written_its_links(client, auth,
     finally:
         db.close()
 
+
+
+def test_a_rollback_inside_create_fails_the_call_and_files_nothing(client, auth, monkeypatch):
+    """A service that rolls the session back while create holds its commits would drop the
+    tasks filed so far, and the call would go on and report them. It raises instead.
+
+    Sabotage: leave `db.rollback` alone in `hold_commits` and the call returns five
+    created ids of which the first rows do not exist.
+    """
+    import pytest
+    from sqlalchemy import select
+
+    from app.services import links as links_svc
+
+    _no_search(monkeypatch)
+    prd = _approved_prd(client, auth, 5, open_items=0)
+    real = links_svc.create_link
+    calls = {"n": 0}
+
+    def create_link(db, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            db.rollback()
+        return real(db, **kw)
+
+    monkeypatch.setattr(links_svc, "create_link", create_link)
+    db = SessionLocal()
+    try:
+        with pytest.raises(items_svc.HeldCommitRollback):
+            prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), create=True,
+                              touchpoints=_touchpoints(5))
+        assert calls["n"] == 1
+        # The hold is over: the session commits and rolls back for real again.
+        db.rollback()
+        assert db.commit.__func__ is type(db).commit
+        assert db.rollback.__func__ is type(db).rollback
+    finally:
+        db.close()
+    other = SessionLocal()
+    try:
+        assert list(other.scalars(select(prd_svc.Item).where(
+            prd_svc.Item.prd_id == prd["id"]))) == []
+    finally:
+        other.close()
+    monkeypatch.setattr(links_svc, "create_link", real)
+    out = _create(prd, 5)
+    assert len(out["created"]) == 5
+
+
+def test_a_savepoint_still_undoes_one_write_while_commits_are_held(client, auth):
+    """What `hold_commits` tells a service to use instead of `db.rollback()`."""
+    import pytest
+
+    prd = client.post("/api/prds", json={"title": "Hold", "body": _body(1)},
+                      headers=auth).json()
+    pid = prd["project_id"]
+    db = SessionLocal()
+    try:
+        with items_svc.hold_commits(db):
+            kept = items_svc.create_item(db, title="kept", project_id=pid)
+            with pytest.raises(ValueError):
+                with db.begin_nested():
+                    items_svc.create_item(db, title="undone", project_id=pid, commit=False)
+                    raise ValueError("undo this one")
+            with pytest.raises(items_svc.HeldCommitRollback):
+                db.rollback()
+            kept_id = kept.id
+        db.commit()
+    finally:
+        db.close()
+    other = SessionLocal()
+    try:
+        titles = {it.title for it in items_svc.list_items(other, project_id=pid)}
+        assert "kept" in titles and "undone" not in titles
+        assert other.get(prd_svc.Item, kept_id) is not None
+    finally:
+        other.close()
+
+
+def test_create_item_without_commit_leaves_the_transaction_to_its_caller(client, auth):
+    """`commit=False` used to be committed anyway by the item's `code` links.
+
+    Sabotage: call `sync_code_links(db, item)` without `commit=commit` in `create_item`
+    and the item is visible to the second session before its caller commits.
+    """
+    from sqlalchemy import select
+
+    from app.models import Link
+
+    prd = client.post("/api/prds", json={"title": "Caller", "body": _body(1)},
+                      headers=auth).json()
+    pid = prd["project_id"]
+    db = SessionLocal()
+    other = SessionLocal()
+    try:
+        peer = items_svc.create_item(db, title="peer", touchpoints=[_HUB], project_id=pid)
+        peer_id = peer.id
+        item = items_svc.create_item(db, title="uncommitted", touchpoints=[_HUB],
+                                     project_id=pid, commit=False)
+        item_id = item.id
+        # The link is written, in the caller's transaction.
+        assert "code" in clustering._links_for(db, item_id)[peer_id]
+        assert other.get(prd_svc.Item, item_id) is None
+        assert other.scalars(select(Link).where(Link.a == item_id)).first() is None
+        other.rollback()
+        db.rollback()
+        assert db.get(prd_svc.Item, item_id) is None
+        assert db.scalars(select(Link).where(Link.a == item_id)).first() is None
+        # And the caller's commit lands the item and its link together.
+        item = items_svc.create_item(db, title="committed", touchpoints=[_HUB],
+                                     project_id=pid, commit=False)
+        item_id = item.id
+        db.commit()
+        assert other.get(prd_svc.Item, item_id) is not None
+        assert other.scalars(select(Link).where(
+            Link.a == item_id, Link.b == peer_id, Link.type == "code")).first() is not None
+    finally:
+        other.close()
+        db.close()

@@ -3582,6 +3582,60 @@ def test_a_refused_section_that_gains_pieces_is_split_and_supersedes_its_item(cl
         db.close()
 
 
+def test_a_refused_link_move_keeps_the_tasks_the_call_filed(client, auth):
+    """GRPH-3139. A link the re-split cannot move is refused; the call's tasks stay filed.
+
+    Report depends on the refused item, and the caller makes the section depend on Report,
+    so moving Report's link onto the pieces would be a cycle. `_supersede_refused` rolled
+    the session back on that refusal. Create is one transaction, so the rollback dropped
+    every task the call had filed, and the reply still named them as created. The rows
+    are read from a second session: the first one's identity map would answer for rows
+    that were never committed.
+    """
+    from app.db import SessionLocal
+    from app.models import Item, Link
+    from sqlalchemy import select
+
+    db, prd_id, blocked, report = _refused_then_reshaped(client, auth)
+    try:
+        out = prd_svc.decompose(
+            db, prd_svc.get_prd(db, prd_id), create=True, touchpoints=_RESPLIT_TPS,
+            add_links=[{"section": "Savings measure", "depends_on": "Report"}])
+        blocked_id, report_id = blocked.id, report.id
+    finally:
+        db.close()
+    assert len(out["created"]) == 2
+    other = SessionLocal()
+    try:
+        pieces = [other.get(Item, i) for i in out["created"]]
+        assert all(p is not None for p in pieces), out["created"]
+        assert {p.prd_section for p in pieces} == {"Savings measure"}
+        old = other.get(Item, blocked_id)
+        assert old.status == "done" and old.resolution["kind"] == "superseded"
+        [entry] = out["superseded"]
+        assert entry["resolved"] is True and entry["refused"] == ""
+        assert sorted(entry["pieces"]) == sorted(p.key for p in pieces)
+        # Both moves were cycles: refused and named, and nothing was written for them.
+        assert entry["links_moved"] == []
+        assert {(r["a"], r["b"]) for r in entry["links_refused"]} == {
+            (report_id, p.id) for p in pieces}
+        for piece in pieces:
+            assert other.scalars(select(Link).where(
+                Link.a == report_id, Link.b == piece.id)).first() is None
+            # The link the caller asked for is written.
+            assert other.scalars(select(Link).where(
+                Link.a == piece.id, Link.b == report_id,
+                Link.type == "dependency")).first() is not None
+        # Every link the reply names exists.
+        keys = {r.key: r.id for r in other.scalars(select(Item).where(Item.prd_id == prd_id))}
+        for row in out["links"]:
+            assert other.scalars(select(Link).where(
+                Link.a == keys[row["a"]], Link.b == keys[row["b"]],
+                Link.type == "dependency")).first() is not None, row
+    finally:
+        other.close()
+
+
 def test_splits_on_a_reshaped_refused_section_files_the_named_pieces(client, auth):
     db, prd_id, blocked, report = _refused_then_reshaped(client, auth)
     try:

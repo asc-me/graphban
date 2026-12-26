@@ -9444,7 +9444,9 @@ def _filing(db: Session):
     once: a drain reading the claimable list partway through finds none of this call's
     tasks, so it never claims one whose dependency links are not written yet (GRPH-3122
     was claimed while the rest of its PRD was being filed). A call that fails files
-    nothing, so a retry cannot file anything twice. The `code` links of the whole batch
+    nothing, so a retry cannot file anything twice. A `db.rollback()` from a service
+    reached inside the block raises (`items.HeldCommitRollback`) and fails the call: it
+    would drop the tasks filed so far while the call carried on and reported them. The `code` links of the whole batch
     are written from one read of the project, after the dependency links: a pair the call
     orders by a dependency carries that link and no `code` link beside it. `create_item`
     reports its parts as `create.<part>` phases.
@@ -13985,7 +13987,10 @@ def _supersede_refused(db: Session, prd: Prd, section: str, old: list[Item],
                         confidence=link.confidence if link.confidence is not None else 1.0,
                         project_id=link.project_id)
                 except errors.Refused as e:
-                    db.rollback()
+                    # No rollback (GRPH-3139). `create_link` refuses a cycle before it
+                    # adds anything, so there is nothing to undo, and this runs inside
+                    # `_filing`: a rollback here dropped every task the call had filed
+                    # while the reply went on naming them as created.
                     refused_links.append({"a": a, "b": b, "type": link.type, "reason": str(e)})
                     continue
                 moved.append({"a": a, "b": b, "type": link.type})
