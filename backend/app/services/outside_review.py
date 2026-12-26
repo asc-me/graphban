@@ -211,6 +211,28 @@ def _reopen(db: Session, item: Item, added: list[str], by: str | None) -> None:
     observations_svc.on_reopen(db, item)
 
 
+def _restart(db: Session, item: Item, by: str | None) -> None:
+    """A new request for a pull request whose item closed as not reviewed: back to review."""
+    from app.services import observations as observations_svc
+
+    item.status = "review"
+    item.done_at = None
+    item.resolution = None
+    item.reviewed_by = None
+    item.reviewed_by_capabilities = None
+    item.review_claimed_by = None
+    item.review_claimed_at = None
+    item.review_takes = 0
+    pr = dict(item.pr or {})
+    pr.pop("closed", None)
+    item.pr = pr
+    item.evidence = items_svc.append_evidence(item.evidence, [{
+        "kind": "note",
+        "detail": ("outside review: asked again after the pull request closed before a "
+                   "verdict" + (f", by {by}" if by else "") + " — back to review")}])
+    observations_svc.on_reopen(db, item)
+
+
 def request_review(
     db: Session, *, project_id: str, pr: str, acceptance: list[str] | None,
     submitted_by: str | None = None, title: str | None = None, summary: str | None = None,
@@ -248,7 +270,11 @@ def request_review(
         all_files = list(dict.fromkeys(list(item.touchpoints or []) + files))
         prev = item.pr or {}
         summary = summary or str(prev.get("summary") or "")
-        reopened = bool(added) and item.status == "done"
+        # GRPH-3050: a pull request closed before a verdict closed its item as not reviewed.
+        # Asking again (after it is reopened) restarts the review, new points or none.
+        unreviewed = item.status == "done" and \
+            (item.resolution or {}).get("kind") == items_svc.NOT_REVIEWED
+        reopened = (bool(added) or unreviewed) and item.status == "done"
         item.description = _body(url, merged, all_files, summary)
         item.touchpoints = all_files
         item.pr = {**prev, "url": url, "files": all_files, "acceptance": merged,
@@ -257,7 +283,9 @@ def request_review(
         if submitted_by and not item.built_by:
             item.built_by = submitted_by
         _record_pr_url(item, url)
-        if reopened:
+        if reopened and unreviewed:
+            _restart(db, item, submitted_by)
+        elif reopened:
             _reopen(db, item, added, submitted_by)
         db.commit()
         return item, {"created": False, "added": added, "reopened": reopened,

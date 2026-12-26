@@ -33,6 +33,26 @@ REVIEW_RETRY_BACKOFF_S = 30.0
 REVIEW_RETRY_BACKOFF_MAX_S = 300.0
 
 
+#: GRPH-3050. The tag `request_review` files an outside item with: a pull request built
+#: somewhere else, handed in for review only. Mirrors `items.OUTSIDE_TAG` on the server.
+OUTSIDE_TAG = "outside-review"
+
+
+def outside_item(row: object) -> bool:
+    """Was this row built somewhere else (GRPH-P149)? Read from the tags the row already
+    carries, so telling one apart costs no call. `gbfleet` never rebases its branch, pushes
+    to it, marks its pull request ready or merges it, whatever the drain's merge setting:
+    its owner merges it. A `--prd`, `--line` or `--drain` run leaves it to the review watcher."""
+    if not isinstance(row, dict):
+        return False
+    return OUTSIDE_TAG in (row.get("tags") or [])
+
+
+def drop_outside(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """`(rows built here, outside rows)`, in their order."""
+    return ([r for r in rows if not outside_item(r)], [r for r in rows if outside_item(r)])
+
+
 #: A review hold whose item has left `review` (a bounce sends it to `next`): it holds nothing.
 HOLD_GONE = "gone"
 #: A review hold whose item is in review with no live reviewer and no review claim. Its areas
@@ -1310,6 +1330,9 @@ def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
             if seen and pair not in state.retry:
                 continue
             if str(row.get("status") or "") not in SIBLING_STATUSES:
+                continue
+            if outside_item(row):
+                # GRPH-3050: its owner keeps its branch up to date; nothing is pushed to it.
                 continue
             if owns is not None and not owns(row):
                 continue
