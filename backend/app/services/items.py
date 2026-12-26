@@ -5811,12 +5811,34 @@ def _described_on_base(db: Session, projects: set[str], touchpoint: str) -> bool
     ).limit(1)) is not None
 
 
+def _defect_on_base(db: Session, dependent: Item, blocker: Item) -> bool:
+    """Whether a fix found during `dependent` can be built from the base (GRPH-3176).
+
+    `found_during` says where a defect was SEEN. A trunk test that turns the finder's CI red
+    is found during it and needs nothing from its branch. True only when that is shown: the
+    fix declares touchpoints, the code map describes each one, and the finder declares none
+    of them. A glob proves nothing, since it can match a file the finder's branch adds."""
+    from app.services.clustering import why_match
+    from app.services.fleet import areas_collide
+
+    paths = [p for p in (blocker.touchpoints or []) if isinstance(p, str) and p.strip()]
+    if not paths or any(_GLOB_CHARS & set(p) for p in paths):
+        return False
+    theirs = [p for p in (dependent.touchpoints or []) if isinstance(p, str)]
+    # `why_match` as well: `areas_collide` lets a tests-folder glob and a test file it covers
+    # share a drain (GRPH-1399), but the glob still declares that file.
+    if areas_collide(paths, theirs) or any(why_match(p, t) for p in paths for t in theirs):
+        return False
+    projects = {dependent.project_id, blocker.project_id}
+    return all(_described_on_base(db, projects, p) for p in paths)
+
+
 def _cannot_start_reasons(db: Session, dependent: Item, blocker: Item) -> tuple[list[str], list[str]]:
     """Why `blocker` cannot start before `dependent` lands, and what could not be checked."""
     reasons: list[str] = []
     unverified: list[str] = []
     origin = db.scalar(select(Link.b).where(Link.a == blocker.id, Link.type == "found_during"))
-    if origin == dependent.id:
+    if origin == dependent.id and not _defect_on_base(db, dependent, blocker):
         reasons.append(f"{blocker.key} was filed found_during {dependent.key}, so its work "
                        f"builds on {dependent.key}'s unlanded branch")
     paths, verifiable = _branch_only_paths(db, dependent, blocker)
@@ -5890,8 +5912,8 @@ def dependency_deadlocks(db: Session, *, project_id: str | None = None,
     """Items in `review` held by a dependency that cannot clear (GRPH-2427), naming both.
 
     A pair is a deadlock when the blocker is not done and either sits `backlog`/`blocked`
-    with nobody holding it, or cannot start before the reviewed item lands (found during it,
-    or touching files only its branch creates). Scoped to a project, a PRD (either end on
+    with nobody holding it, or cannot start before the reviewed item lands (found during it
+    and not shown to be on the base, or touching files only its branch creates). Scoped to a project, a PRD (either end on
     it) or one item (either end). Always a list: empty means it looked and found none.
 
     `loaded`, with `prd_id`, is the PRD's project's items as the caller already read them:
