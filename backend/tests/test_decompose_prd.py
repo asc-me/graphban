@@ -5,9 +5,15 @@ an oversized section with no `###` heading, and a later section that mentions an
 earlier label. The dry run used to return nothing fileable.
 """
 import pathlib
+import threading
 from types import SimpleNamespace
 
+import pytest
+
+from app.services import decompose as decompose_svc
 from app.services import prds as prd_svc
+from tests import decompose_call
+from tests.decompose_call import decompose
 
 
 _P92_SHAPE = """\
@@ -54,7 +60,7 @@ def test_a_flat_acceptance_list_maps_onto_the_section_it_names(client, auth):
     """
     prd = client.post("/api/prds", json={"title": "P92 shape", "body": _P92_SHAPE},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert set(by) == {_D1, _D2, _D3, _D4, _D5}
     assert by[_D1]["acceptance"] == ["Each source is read by its parser"]
@@ -105,7 +111,7 @@ def test_read_paths_are_not_write_touchpoints_and_low_scores_need_a_name(client,
     ])
     db.close()
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     touch = by["Sources"]["touchpoints"]
     assert "AGENTS.md" not in touch
@@ -134,7 +140,7 @@ def test_oversized_section_splits_or_is_refused(client, auth):
     )
     prd = client.post("/api/prds", json={"title": "Split or refuse", "body": body},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     wide = by["Wide"]
     assert wide["oversized"] is True
@@ -188,7 +194,7 @@ def test_a_refused_split_is_blocked_not_claimable(client, auth):
     ])
     db.close()
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     blob = {p["section"]: p for p in dry["proposals"]}["Blob"]
     assert blob["split_refused"]
     assert blob["acceptance"] == ["the blob is stored"]
@@ -383,7 +389,7 @@ def test_p92_d1_sources_are_reads_not_write_touchpoints(client, auth):
     ])
     db.close()
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     d1 = {p["section"]: p for p in dry["proposals"]}[_P92_D1_HEADING]
     assert not (set(d1["touchpoints"]) & set(_P92_GUIDANCE))
     assert not (set(e["path"] for e in d1["touchpoint_evidence"]) & set(_P92_GUIDANCE))
@@ -422,7 +428,7 @@ def test_a_common_noun_defined_as_a_record_links_nobody(client, auth):
     )
     prd = client.post("/api/prds", json={"title": "Nouns", "body": body},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert prd_svc._defined_names("An item is a record with a status.") == []
     assert prd_svc._defined_names("Ours is a record of a codebase.") == []
@@ -467,7 +473,7 @@ def test_a_four_letter_plural_heading_still_receives_its_clause(client, auth):
     )
     prd = client.post("/api/prds", json={"title": "Plurals", "body": body},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert by["Runs"]["acceptance"] == ["the run is stored"]
     assert by["Docs"]["acceptance"] == ["a doc explains the setting"]
@@ -483,7 +489,7 @@ def test_import_run_dependencies_follow_the_record_not_the_label(client, auth):
     """
     prd = client.post("/api/prds", json={"title": "P92 deps", "body": _P92_SHAPE},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert [d["section"] for d in by[_D4]["depends_on"]] == [_D3]
     assert [d["section"] for d in by[_D5]["depends_on"]] == [_D3]
@@ -508,7 +514,7 @@ def test_a_route_one_section_defines_is_what_the_caller_depends_on(client, auth)
         "## Acceptance\n### Writer\n- the route exists\n### Caller\n- a post lands\n"
     )
     prd = client.post("/api/prds", json={"title": "Route", "body": body}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert [d["section"] for d in by["Caller"]["depends_on"]] == ["Writer"]
     assert by["Writer"]["depends_on"] == []
@@ -815,7 +821,7 @@ def test_a_directory_node_does_not_crowd_out_the_files_named_under_it(client, au
     ])
     db.close()
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     alert = {p["section"]: p for p in dry["proposals"]}["Alert"]
     assert set(alert["touchpoints"]) == {
         "backend/alembic/versions",
@@ -871,7 +877,7 @@ def test_truncation_keeps_named_files_ahead_of_search_hits(client, auth, monkeyp
     ])
     db.close()
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     touch = {p["section"]: p for p in dry["proposals"]}["Alert"]["touchpoints"]
     assert "backend/app" not in touch
     assert touch[:4] == [
@@ -969,7 +975,7 @@ def test_p92_real_body_leaves_no_clause_unassigned_and_no_section_unfed(client, 
     """
     prd = client.post("/api/prds", json={"title": "P92", "body": _P92_BODY},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert set(by) == {_D1, _D2, _D3, _D4, _D5}
 
@@ -1195,7 +1201,7 @@ def test_p92_real_body_files_a_touchpoint_for_every_section(client, auth, monkey
     prd = client.post("/api/prds", json={"title": "P92 real", "body": _P92_BODY},
                       headers=auth).json()
     _describe(_project_of(prd["id"]), _P92_GRAPH, _P92_EDGES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert set(by) == {_D1, _D2, _D3, _D4, _D5}
     assert dry["no_touchpoints"] == []
@@ -1285,7 +1291,7 @@ def _p92_split_dry(client, auth, monkeypatch):
     prd = client.post("/api/prds", json={"title": "P92 real", "body": _P92_BODY},
                       headers=auth).json()
     _describe(_project_of(prd["id"]), _P92_GRAPH, _P92_EDGES)
-    return prd, client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return prd, decompose(client, auth, prd["id"])
 
 
 def _starting(clauses, prefix):
@@ -1636,7 +1642,7 @@ def test_p114_proposes_no_scope_task_and_no_fleet_module(client, auth, monkeypat
     prd = client.post("/api/prds", json={"title": "P114 shape", "body": _P114_SHAPE},
                       headers=auth).json()
     _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _LIVE_GBAN_CLI])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert [p["section"] for p in dry["proposals"]] == ["Decisions"], dry["proposals"]
     assert dry["no_acceptance"] == []
     touch = dry["proposals"][0]["touchpoints"]
@@ -1686,7 +1692,7 @@ def test_a_name_the_section_only_reads_is_not_a_touchpoint(client, auth, monkeyp
                       headers=auth).json()
     _describe(_project_of(prd["id"]), [{"path": "AGENTS.md", "kind": "doc",
                                         "name": "AGENTS.md", "summary": "Agent guide."}])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     sources = {p["section"]: p for p in dry["proposals"]}["Sources"]
     assert sources["touchpoints"] == []
     assert sources["touchpoint_evidence"] == []
@@ -1696,7 +1702,7 @@ def _proposal_for(client, auth, nodes, body, title, section):
     """The decompose proposal for one section of a PRD described over `nodes`."""
     prd = client.post("/api/prds", json={"title": title, "body": body}, headers=auth).json()
     _describe(_project_of(prd["id"]), nodes)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}[section]
 
 
@@ -1778,7 +1784,7 @@ def _p92_dry(client, auth, monkeypatch):
     prd = client.post("/api/prds", json={"title": "P92 real", "body": _P92_BODY},
                       headers=auth).json()
     _describe(_project_of(prd["id"]), _P92_GRAPH, _P92_EDGES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}
 
 
@@ -1918,9 +1924,7 @@ def test_p92_creation_links_are_written_at_create(client, auth, monkeypatch):
 
     prd, _dry = _p92_split_dry(client, auth, monkeypatch)
     approve_id(prd["id"])
-    r = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth)
-    assert r.status_code == 200, r.text
-    out = r.json()
+    out = decompose(client, auth, prd["id"], create=True)
     created = {(e["section"], e["depends_on"]) for e in out["links"]}
     assert (_D2, _D4) in created and (_D5, _D4) in created, out["links"]
     assert (_D2, _D1) in created and (_D5, _D1) in created, out["links"]
@@ -2186,7 +2190,7 @@ def _p104_dry(client, auth, monkeypatch):
     prd = client.post("/api/prds", json={"title": "P104", "body": _P104_BODY},
                       headers=auth).json()
     _describe(_project_of(prd["id"]), _P104_GRAPH, _P104_EDGES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return prd, dry
 
 
@@ -2215,6 +2219,56 @@ def test_p104_proposes_no_file_only_a_common_word_led_to(client, auth, monkeypat
     # S1 says `question` only as a message kind; S5 names `question_recipients` itself.
     assert "backend/app/services/question_recipients.py" not in _all_paths(by[_P104_S1_T])
     assert "backend/app/services/question_recipients.py" in _all_paths(by[_P104_S5_T])
+
+
+def _hold_decompose(monkeypatch) -> threading.Event:
+    """No inline wait, and the work does not start until the returned gate is set: the POST
+    answers `pending` on any runner, fast or slow."""
+    gate = threading.Event()
+    real = prd_svc.decompose
+
+    def held(*args, **kwargs):
+        gate.wait(30)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(prd_svc, "decompose", held)
+    monkeypatch.setattr(decompose_svc, "INLINE_SECONDS", 0)
+    return gate
+
+
+def test_a_dry_run_slower_than_the_inline_wait_is_read_when_finished(
+        client, auth, monkeypatch):
+    """GRPH-3170: past `INLINE_SECONDS` the POST answers `pending` with no proposals, and
+    `_p104_dry` handed that to its tests as the result."""
+    gate = _hold_decompose(monkeypatch)
+    polled = []
+    real_read = decompose_svc.read_job
+
+    def read(job, prd_key):
+        out = real_read(job, prd_key)
+        polled.append(out.get("pending"))
+        gate.set()  # only a caller that follows the pending reply lets the work run
+        return out
+
+    monkeypatch.setattr(decompose_svc, "read_job", read)
+    _prd, dry = _p104_dry(client, auth, monkeypatch)
+    assert polled[:1] == [True], polled
+    assert {_P104_S1_T, _P104_S3_T} <= {p["section"] for p in dry["proposals"]}
+
+
+def test_a_dry_run_that_never_finishes_fails_naming_the_pending_reply(
+        client, auth, monkeypatch):
+    """The failure says the reply was `pending`, not that a section is missing."""
+    gate = _hold_decompose(monkeypatch)
+    monkeypatch.setattr(decompose_call, "PENDING_LIMIT_S", 0)
+    try:
+        with pytest.raises(pytest.fail.Exception, match="still `pending`"):
+            _p104_dry(client, auth, monkeypatch)
+    finally:
+        gate.set()
+        for t in threading.enumerate():
+            if t.name.startswith("decompose-"):
+                t.join(30)
 
 
 def test_p104_s1_is_not_ordered_after_s3(client, auth, monkeypatch):
@@ -2477,7 +2531,7 @@ def _p104r_dry(client, auth, monkeypatch):
     prd = client.post("/api/prds", json={"title": "P104 v1.1", "body": _P104R_BODY},
                       headers=auth).json()
     _describe(_project_of(prd["id"]), _P104_GRAPH, _P104_EDGES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return prd, dry
 
 
@@ -2602,7 +2656,6 @@ Retention prunes what the Message store section holds, after Sending has written
 
 def test_a_rerun_after_a_cut_off_create_writes_every_previewed_link(
         client, auth, monkeypatch):
-    import pytest
     from sqlalchemy import select
 
     from app.db import SessionLocal
@@ -2888,7 +2941,7 @@ through picking a provider.
 def _settings_ui(client, auth, body):
     prd = client.post("/api/prds", json={"title": "Settings", "body": body},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}["Settings UI"]
 
 
@@ -3248,7 +3301,7 @@ def test_a_section_with_no_touchpoints_names_what_the_graph_did_not_place(client
     body = (f"# P109\n\n## {_P109_LICENSE}\n{_P109_BODIES[_P109_LICENSE]}\n"
             "## Acceptance\n- sign-up without the license box ticked is refused with 422\n")
     prd = client.post("/api/prds", json={"title": "P109", "body": body}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     lic = {p["section"]: p for p in dry["proposals"]}[_P109_LICENSE]
     assert lic["touchpoints"] == []
     nouns = lic["unresolved_nouns"]
@@ -3263,7 +3316,7 @@ def test_unresolved_nouns_is_empty_when_the_section_has_touchpoints(client, auth
     body = ("# X\n\n## Widgets\nChange `backend/app/services/widgets.py` so the users table "
             "keeps widgets.\n\n## Acceptance\n- widgets are kept\n")
     prd = client.post("/api/prds", json={"title": "X", "body": body}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     widgets = {p["section"]: p for p in dry["proposals"]}["Widgets"]
     assert widgets["touchpoints"] == ["backend/app/services/widgets.py"]
     assert widgets["unresolved_nouns"] == []
@@ -3362,7 +3415,7 @@ def _p114_decisions(client, auth, monkeypatch):
         {"path": "scripts", "evidence": "inferred"},
         {"path": "fleet/src/gbfleet/until.py", "evidence": "inferred"}])
     prd = client.post("/api/prds", json={"title": "P114", "body": _P114}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return dry, {p["section"]: p for p in dry["proposals"]}["Decisions"]
 
 
@@ -3765,7 +3818,7 @@ def test_section_touches_reads_every_path_on_the_line():
 def test_every_split_piece_carries_the_whole_touches_line(client, auth):
     prd = client.post("/api/prds", json={"title": "Touches", "body": _TOUCHES_SECTION},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     wide = {p["section"]: p for p in dry["proposals"]}["Summary v2"]
     assert [s["heading"] for s in wide["sub_items"]] == ["Gate rows", "Line rows", "v2 push"]
     for sub in wide["sub_items"]:
@@ -4062,7 +4115,7 @@ def test_p127_dry_run_proposes_the_paths_its_sections_name(client, auth, monkeyp
     prd = client.post("/api/prds", json={"title": "P127 shape", "body": _P127_SHAPE},
                       headers=auth).json()
     _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _P127_NODES])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p["touchpoints"] for p in dry["proposals"]}
     config = by["Directory-resolved agent config"]
     assert "fleet/src/gbfleet/mcp.py" in config, config
@@ -4237,7 +4290,7 @@ def test_p127_repos_section_on_a_file_only_graph_proposes_model_migration_and_se
                       headers=auth).json()
     _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _BOX_NODES],
               [dict(src=e.src, dst=e.dst, type=e.type) for e in _BOX_EDGES])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     repos = {p["section"]: p for p in dry["proposals"]}["Several repositories per project"]
     for path in ("backend/app/models/__init__.py", "backend/alembic/versions/",
                  "cli/src/gban/config.py"):
@@ -4257,7 +4310,7 @@ def test_p127_repos_section_lists_resolve_project_when_the_graph_has_no_symbol_l
     prd = client.post("/api/prds", json={"title": "P127 old map", "body": _P127_BOX},
                       headers=auth).json()
     _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _BOX_NODES])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     repos = {p["section"]: p for p in dry["proposals"]}["Several repositories per project"]
     assert "backend/app/models/__init__.py" in repos["touchpoints"], repos["touchpoints"]
     assert "cli/src/gban/setup.py" not in repos["touchpoints"]
@@ -4318,7 +4371,7 @@ def test_p127_repos_section_places_repo_url_when_the_package_is_also_a_module_no
                       headers=auth).json()
     _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _BOX_PACKAGE_NODES],
               [dict(src=e.src, dst=e.dst, type=e.type) for e in _BOX_EDGES])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     repos = {p["section"]: p for p in dry["proposals"]}["Several repositories per project"]
     for path in ("backend/app/models/__init__.py", "backend/alembic/versions/"):
         assert path in repos["touchpoints"], repos["touchpoints"]
@@ -4339,7 +4392,7 @@ def test_an_owns_edge_name_places_the_file_not_a_symbol_touchpoint(client, auth,
                       headers=auth).json()
     _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _BOX_NODES],
               [dict(src=e.src, dst=e.dst, type=e.type) for e in _BOX_EDGES])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     setup = {p["section"]: p for p in dry["proposals"]}["Setup"]
     assert "cli/src/gban/setup.py" in setup["touchpoints"], setup["touchpoints"]
     assert not any("::" in t for t in setup["touchpoints"]), setup["touchpoints"]
@@ -4413,9 +4466,7 @@ def test_p127_box_full_symbol_touchpoints_are_only_names_the_map_places(
     _describe(_project_of(prd["id"]), [dict(vars(n)) for n in _FULL_BOX_NODES],
               [dict(src=e.src, dst=e.dst, type=e.type) for e in _FULL_BOX_EDGES])
     approve_id(prd["id"])
-    r = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth)
-    assert r.status_code == 200, r.text
-    out = r.json()
+    out = decompose(client, auth, prd["id"], create=True)
     assert out["created"], out
     placed = {e.dst for e in _FULL_BOX_EDGES if "::" in e.dst} - {
         "fleet/src/gbfleet/client.py::graphban", "fleet/src/gbfleet/mcp.py::fleet"}
@@ -4513,7 +4564,7 @@ def test_symbol_placements_do_not_truncate_the_command_create_and_view_home(
                       headers=auth).json()
     _describe(_project_of(prd["id"]), [dict(vars(n)) for n in nodes],
               [dict(src=e.src, dst=e.dst, type=e.type) for e in edges])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     serve = {p["section"]: p for p in dry["proposals"]}["Serve"]
     assert "cli/src/gban/mcp.py" in serve["touchpoints"], serve["touchpoints"]
     # GRPH-2821: the view home is the settings screen file, not the feature directory.
@@ -4563,7 +4614,7 @@ def test_two_sections_naming_two_functions_of_one_file_propose_two_symbols(
     rewrite for owns-edge placements and both sections propose plain `pkg/a.py`."""
     _quiet_semantic(monkeypatch)
     prd = _two_fn_prd(client, auth, _TWO_FN_BODY)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p["touchpoints"] for p in dry["proposals"]}
     assert "pkg/a.py::foo" in by["Foo returns a list"], by
     assert "pkg/a.py::bar" in by["Bar returns a mapping"], by
@@ -4581,7 +4632,7 @@ def test_filing_two_function_proposals_gives_two_collision_clusters(client, auth
     _quiet_semantic(monkeypatch)
     prd = _two_fn_prd(client, auth, _TWO_FN_BODY)
     approve_id(prd["id"])
-    out = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    out = decompose(client, auth, prd["id"], create=True)
     assert len(out["created"]) == 2, out
     from app.db import SessionLocal
     from app.services import collision
@@ -4605,7 +4656,7 @@ def test_a_section_that_names_the_file_keeps_the_whole_file(client, auth, monkey
     body = ("# One file\n\n## Foo and its file\n`foo()` returns a list, and `pkg/a.py` gains "
             "a module docstring.\n\n## Acceptance\n- `foo()` returns a list\n")
     prd = _two_fn_prd(client, auth, body)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     touchpoints = {p["section"]: p for p in dry["proposals"]}["Foo and its file"]["touchpoints"]
     assert "pkg/a.py" in touchpoints, touchpoints
     assert not any(t.startswith("pkg/a.py::") for t in touchpoints), touchpoints
@@ -4618,7 +4669,7 @@ def test_a_name_two_files_define_proposes_no_symbol(client, auth, monkeypatch):
     body = ("# One name\n\n## Foo returns a list\n`foo()` returns a list of rows.\n\n"
             "## Acceptance\n- `foo()` returns a list of rows\n")
     prd = _two_fn_prd(client, auth, body, edges=edges)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     touchpoints = {p["section"]: p for p in dry["proposals"]}["Foo returns a list"]["touchpoints"]
     assert not any("::" in t for t in touchpoints), touchpoints
     assert dry["symbol_touchpoints"]["total"] == 0, dry["symbol_touchpoints"]
@@ -4630,7 +4681,7 @@ def test_symbol_touchpoints_is_zero_when_no_section_names_a_symbol(client, auth,
     body = ("# Docs\n\n## Package docs\n`pkg/a.py` gains a module docstring.\n\n"
             "## Acceptance\n- the module has a docstring\n")
     prd = _two_fn_prd(client, auth, body)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert dry["symbol_touchpoints"] == {"total": 0, "per_proposal": {"Package docs": 0}}, dry
 
 
