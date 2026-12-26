@@ -436,3 +436,107 @@ def test_the_tool_declares_component_required(client, auth):
     assert "Required" in described
     for code in ("grph", "gbc", "gbr"):
         assert code in described
+
+
+# --- GRPH-3124: what the report carries -------------------------------------------------
+
+#: The cloud console's public intake (GRPH-P87 part 6). It takes no token. Not yet the
+#: default: the default moves to it in the release after the console accepts a component.
+CONSOLE = "https://console.graphban.dev/api/public/requests"
+
+
+def _console_no_token(monkeypatch):
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_url", CONSOLE)
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_token", "")
+
+
+def test_the_default_address_is_still_todays_intake():
+    """Moving the default to the console waits until the console accepts a component —
+    moved early, every report would be refused there. Read from the class, so an
+    environment override on this box cannot make the pin pass or fail."""
+    from app.config import Settings
+    assert Settings.model_fields["upstream_feedback_url"].default == (
+        "https://feedback.asc-me.dev/api/public/requests")
+
+
+class _Intake:
+    """A fake intake: records every report that reaches it, as the receiver would see it."""
+
+    def __init__(self):
+        self.received = []
+
+    def __call__(self, url, json=None, timeout=None):
+        self.received.append({"url": url, "json": json})
+        return _FakeResp({"request": {"id": f"R-{len(self.received)}"}, "duplicates": []})
+
+
+@pytest.mark.parametrize("component", ["grph", "gbc", "gbr"])
+def test_a_bug_and_a_feature_reach_the_console_with_no_token(client, auth, monkeypatch, component):
+    intake = _Intake()
+    monkeypatch.setattr(up_svc.httpx, "post", intake)
+    _console_no_token(monkeypatch)
+    assert up_svc.report_enabled(), up_svc.unconfigured_reason()
+
+    r = client.post("/api/reports/upstream", headers=auth, json={
+        "component": component, "type": "bug", "title": f"{component} crashes on save",
+        "detail": "repro: save twice"})
+    assert r.status_code == 200, r.text
+    key = client.post("/api/api-keys", json={"name": "reporter"}, headers=auth).json()["plaintext"]
+    out = _mcp(client, key, "report_graphban_issue", {
+        "component": component, "type": "feature", "title": f"{component}: dark mode",
+        "detail": "a toggle in settings"})
+    assert out["ok"] is True, out
+
+    assert [x["url"] for x in intake.received] == [CONSOLE, CONSOLE]
+    bug, feature = (x["json"] for x in intake.received)
+    assert {k: bug[k] for k in ("component", "type", "title", "detail")} == {
+        "component": component, "type": "bug", "title": f"{component} crashes on save",
+        "detail": "repro: save twice"}
+    assert {k: feature[k] for k in ("component", "type", "title", "detail")} == {
+        "component": component, "type": "feature", "title": f"{component}: dark mode",
+        "detail": "a toggle in settings"}
+    assert bug["reporter"] == "in-app" and feature["reporter"] == "agent"
+    from app.version import __version__
+    assert bug["app_version"] == feature["app_version"] == __version__
+    assert "token" not in bug and "token" not in feature
+
+
+def test_the_report_carries_no_project_org_or_deployment_id(client, auth, monkeypatch):
+    """Reads the WHOLE payload as text, so a field added anywhere — nested in meta, or
+    under a new key — is caught, not only the keys this test happens to know about."""
+    import json as json_mod
+
+    from app.db import SessionLocal
+    from app.models import Organization, Project, SyncLink
+    from app.services.registration import deployment_id
+
+    with SessionLocal() as db:
+        db.add(Organization(id="org-cust-7f3a", name="Customer Org"))
+        link = db.get(SyncLink, "instance") or SyncLink(id="instance")
+        link.deployment_id = "dep-cust-91c2"
+        db.add(link)
+        db.flush()
+        dep = deployment_id(db)
+        db.commit()
+        projects = [p.id for p in db.query(Project).all()]
+        orgs = [o.id for o in db.query(Organization).all()]
+    assert projects and "org-cust-7f3a" in orgs and dep == "dep-cust-91c2"
+
+    intake = _Intake()
+    monkeypatch.setattr(up_svc.httpx, "post", intake)
+    _console_no_token(monkeypatch)
+    for project in projects:
+        key = client.post("/api/api-keys", json={"name": "reporter", "project_id": project},
+                          headers=auth).json()["plaintext"]
+        out = _mcp(client, key, "report_graphban_issue",
+                   {"component": "grph", "type": "bug", "title": "t", "detail": "d"})
+        assert out["ok"] is True, out
+    r = client.post("/api/reports/upstream", headers=auth,
+                    json={"component": "gbr", "type": "enhancement", "title": "t"})
+    assert r.status_code == 200, r.text
+
+    assert len(intake.received) == len(projects) + 1
+    for sent in intake.received:
+        text = json_mod.dumps(sent["json"])
+        for ident in [*projects, *orgs, dep]:
+            assert ident not in text, f"{ident!r} left the box in {text}"
