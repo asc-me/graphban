@@ -115,3 +115,60 @@ def test_the_proxy_warning_is_silent_when_correctly_configured(monkeypatch, capl
     startup.check_security()
     assert "TRUSTED_PROXY" not in caplog.text, \
         "the proxy warning fires even when a trusted proxy is configured"
+
+
+# ---- GRPH-3070: the MCP client approval page cannot be framed ----------------------------
+#
+# Every page carries `frame-ancestors 'self' https:` for the roadmap embed, which lets any
+# https site frame a page. On the approval page that is clickjacking: a site lays the page
+# under its own content and tricks a click on Approve. So that one path is served with
+# `frame-ancestors 'none'` and `X-Frame-Options: DENY`, by both things that serve the web app.
+
+
+@pytest.fixture
+def spa(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.main import _mount_spa
+
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "index.html").write_text("<div id=root></div>", encoding="utf-8")
+    app = FastAPI()
+    _mount_spa(app, tmp_path)
+    return TestClient(app)
+
+
+@pytest.mark.parametrize("path", ["/oauth/authorize?client_id=c&state=s", "/oauth/authorize/"])
+def test_the_approval_page_cannot_be_framed(spa, path):
+    r = spa.get(path)
+    assert r.status_code == 200
+    assert r.headers["content-security-policy"] == "frame-ancestors 'none'"
+    assert r.headers["x-frame-options"] == "DENY"
+
+
+@pytest.mark.parametrize("path", ["/", "/roadmap", "/oauth/authorized-elsewhere"])
+def test_every_other_page_keeps_the_embed_policy(spa, path):
+    from app.main import SPA_SECURITY_HEADERS
+
+    r = spa.get(path)
+    assert r.headers["content-security-policy"] == SPA_SECURITY_HEADERS["Content-Security-Policy"]
+    assert "x-frame-options" not in r.headers
+
+
+def test_caddy_serves_the_approval_page_unframed_and_leaves_the_rest():
+    import pathlib
+    import re
+
+    conf = (pathlib.Path(__file__).resolve().parents[2] / "web" / "Caddyfile").read_text()
+    m = re.search(r"@oauth_consent path ([^\n]+)\n\s*header @oauth_consent \{([^}]*)\}", conf)
+    assert m, "the Caddyfile has no header block for the approval page"
+    assert set(m.group(1).split()) == {"/oauth/authorize", "/oauth/authorize/"}
+    block = m.group(2)
+    # `defer`: without it the shared security_headers block runs after and puts the embed
+    # policy back (seen against a running Caddy 2.11).
+    assert "defer" in block
+    assert "Content-Security-Policy \"frame-ancestors 'none'\"" in block
+    assert 'X-Frame-Options "DENY"' in block
+    shared = conf.split("(security_headers)")[1].split("(access_log)")[0]
+    assert "Content-Security-Policy \"frame-ancestors 'self' https:\"" in shared

@@ -129,6 +129,7 @@ NOT_VERIFIED = ("This name was supplied by the client and is not verified. Check
                 "address before you approve.")
 #: The registry rule (`services/rules.py`) every approval refusal names.
 APPROVAL_RULE = "keys.signin_approval"
+WRITE_RULE = "keys.signin_write_needs_write"
 API_KEY_CANNOT_APPROVE = ("approving an MCP client needs a signed-in session; "
                           "an API key cannot approve")
 
@@ -253,7 +254,7 @@ def approve(body: ApproveIn, request: Request, db: Session = Depends(get_db),
             raise HTTPException(400, "the client did not ask for write access")
         if not authz.can_write(db, user.id, body.project_id):
             raise Refused(403, "you cannot write to this project, so you cannot "
-                               "give a client write access to it", rule_id=APPROVAL_RULE,
+                               "give a client write access to it", rule_id=WRITE_RULE,
                           hint="approve it read-only, or ask a project owner for write access")
     if client.approved_at is None:
         client.approved_at = utcnow()

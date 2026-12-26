@@ -405,12 +405,16 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "enforced", _src("app/services/fleet.py", "_signin_refused"), "code",
          risk="standard"),
     Rule("keys.signin_approval", "build",
-         "Only a signed-in person approves an MCP client, and only for what they can do",
+         "Only a signed-in person approves an MCP client",
          "Approving an MCP sign-in needs a person signed in to the web app: an API key, as "
-         "X-API-Key or Bearer, is refused by name. Write access is given only on a project the "
-         "person can write to (GRPH-3070).",
+         "X-API-Key or Bearer, is refused by name (GRPH-3070).",
          "enforced", _src("app/routers/oauth.py", "_signed_in_person"), "code",
          risk="standard"),
+    Rule("keys.signin_write_needs_write", "build",
+         "A person gives an MCP client write access only where they can write",
+         "Approving an MCP client read and write is refused on a project the approving person "
+         "cannot write to; read-only is still open to them (GRPH-3070).",
+         "enforced", _src("app/routers/oauth.py", "approve"), "code", risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
          "agent, through the same gates as claim_item, or is refused. It never leaves an "

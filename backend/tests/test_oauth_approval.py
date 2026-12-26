@@ -112,7 +112,7 @@ def test_a_person_without_write_access_is_not_offered_write_on_that_project(clie
     # And the server holds the line, not only the page.
     r = _approve(client, person["headers"], person["reads"], access="write")
     assert r.status_code == 403
-    assert r.json()["rule_id"] == "keys.signin_approval"
+    assert r.json()["rule_id"] == "keys.signin_write_needs_write"
     with SessionLocal() as db:
         assert db.query(OAuthConnection).count() == 0
 

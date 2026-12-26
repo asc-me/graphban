@@ -1105,6 +1105,15 @@ SPA_SECURITY_HEADERS = {
     "Content-Security-Policy": "frame-ancestors 'self' https:",
 }
 
+#: The MCP client approval page (GRPH-3070) may not be framed by any site: a frame would let
+#: another page lay it under its own content and trick a click on Approve. Only these paths;
+#: every other page keeps `SPA_SECURITY_HEADERS`, which the roadmap embed needs.
+UNFRAMED_PATHS = ("/oauth/authorize", "/oauth/authorize/")
+UNFRAMED_HEADERS = {
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+}
+
 #: nginx `location /assets/` and `location /` — asserted against the template in tests.
 SPA_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
 SPA_SHELL_CACHE_CONTROL = "no-cache"
@@ -1162,9 +1171,12 @@ def _mount_spa(application: FastAPI, dist: pathlib.Path) -> None:
     @application.middleware("http")
     async def _security_headers(request, call_next):
         response = await call_next(request)
+        path = request.url.path
+        if path in UNFRAMED_PATHS:
+            for name, value in UNFRAMED_HEADERS.items():
+                response.headers[name] = value
         for name, value in SPA_SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
-        path = request.url.path
         if path.startswith("/assets/"):
             response.headers.setdefault("Cache-Control", SPA_ASSET_CACHE_CONTROL)
         elif not path.startswith("/api/"):
