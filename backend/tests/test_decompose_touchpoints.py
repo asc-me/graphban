@@ -1462,20 +1462,130 @@ _SCANS = "backend/app/services/scans.py"
 _TOPOLOGY = "backend/app/services/scan_topology.py"
 _P152_DEFERRED = ("This PRD does not settle how a wrapped tool finds, parses or matches "
                   "files beyond what is written here.")
+_CLI_SETUP = "cli/src/gban/setup.py"
+#: The same phrase with the verb in its base form. `cli/src/gban/setup.py` defines `match`.
+_BASE_FORM_VERBS = (
+    "This does not settle how to find, parse or match files beyond this.",
+    "A tool must find, parse or match files.",
+    "Match files by glob.",
+    "- Match files by glob.",
+    "A scanner may parse or filter files.",
+    "The script can normalize or merge records.",
+    "It must check or build files.",
+    "Then matching files are read, and merged records are kept.",
+    # GRPH-P142: an adjective before a plural noun that is also in the verb list.
+    "- A write whose body has no diagram returns both fields as empty lists.",
+    "If neither holds, the caller already holds between files.",
+)
 
 
 def test_a_common_word_in_prose_is_not_the_function_of_that_name():
     """"finds, parses or matches files" is three verbs, not a function `matches` that files.
 
+    The base form is the same verb: "find, parse or match files", "Match files by glob."
+
     Sabotage: drop the `_inflected_verb_and_object` check in `_prose_subsystem_names` and
-    `matches` comes back, placing the hook (asserted below).
+    `matches` comes back, placing the hook. Drop the `_plain_english_verb` check and
+    `match` comes back from every base-form sentence, placing `cli/src/gban/setup.py`.
+    Drop the `_PLAIN_MODIFIERS` check and `empty` places the web file.
     """
-    edges = [SimpleNamespace(src=_EDIT_HOOK, dst=f"{_EDIT_HOOK}::matches", type="owns")]
+    edges = [SimpleNamespace(src=_EDIT_HOOK, dst=f"{_EDIT_HOOK}::matches", type="owns"),
+             SimpleNamespace(src=_CLI_SETUP, dst=f"{_CLI_SETUP}::match", type="owns"),
+             SimpleNamespace(src="a/filters.py", dst="a/filters.py::filter", type="owns"),
+             SimpleNamespace(src="a/merging.py", dst="a/merging.py::merge", type="owns"),
+             SimpleNamespace(src="a/builder.py", dst="a/builder.py::build", type="owns"),
+             SimpleNamespace(src="a/matcher.py", dst="a/matcher.py::matching", type="owns"),
+             SimpleNamespace(src="a/merged.py", dst="a/merged.py::merged", type="owns"),
+             SimpleNamespace(src="web/src/a/View.tsx", dst="web/src/a/View.tsx::empty",
+                             type="owns"),
+             SimpleNamespace(src="a/ranges.py", dst="a/ranges.py::between", type="owns")]
     assert prd_svc._prose_subsystem_names(_P152_DEFERRED) == []
     assert prd_svc._prose_subsystem_files(_P152_DEFERRED, edges) == []
-    # The subject-verb reading GRPH-2756 relies on still holds.
-    assert [n.lower() for n in prd_svc._prose_subsystem_names(
-        "When a symbol is missing, decompose says so.")] == ["decompose"]
+    for text in _BASE_FORM_VERBS:
+        assert prd_svc._prose_subsystem_names(text) == [], text
+        assert prd_svc._prose_subsystem_files(text, edges) == [], text
+    # The subject-verb reading GRPH-2756 relies on still holds, before a verb that is
+    # also a plural noun ("lists") as well as before one that is not ("says").
+    decompose = "backend/app/services/prds.py"
+    edges.append(SimpleNamespace(src=decompose, dst=f"{decompose}::decompose", type="owns"))
+    for text in ("When a symbol is missing, decompose says so.",
+                 "decompose lists the symbols.", "- Decompose lists them."):
+        assert [n.lower() for n in prd_svc._prose_subsystem_names(text)] == ["decompose"]
+        assert [p for p, _why in prd_svc._prose_subsystem_files(text, edges)] == [decompose]
+    # A name that is not an English word is still read where it opens its clause.
+    assert prd_svc._prose_subsystem_names("run_drain files the item.") == ["run_drain"]
+
+
+def test_a_plain_verb_is_recognised_in_its_regular_forms():
+    verb = prd_svc._plain_english_verb
+    for word in ("match", "Match", "matches", "matched", "matching", "merge", "merged",
+                 "merging", "filter", "filters", "filtered", "build", "builds", "parse",
+                 "parsing", "copies", "copied", "dropped", "skipping", "sort", "scan"):
+        assert verb(word), word
+    for word in ("decompose", "decomposes", "heartbeat", "sign_off", "run_drain", "status",
+                 "process_all", "gitlab", "bless", "red"):
+        assert not verb(word), word
+
+
+_SWAMP = "cli/src/gban/swamp.py"
+
+
+def _setup_edges():
+    return [SimpleNamespace(src=_SWAMP, dst=f"{_SWAMP}::setup", type="owns"),
+            SimpleNamespace(src=_CLI_SETUP, dst=f"{_CLI_SETUP}::match", type="owns")]
+
+
+def test_a_prose_word_is_the_file_the_prd_writes_out_for_it():
+    """GRPH-P114: "Setup writes no ..." is `gban setup`, whose file the PRD writes out.
+
+    Sabotage: stop passing the PRD body to `_prose_subsystem_files` from
+    `propose_touchpoints` (or drop the `written` lookup) and `swamp.py` comes back.
+    """
+    files = prd_svc._prose_subsystem_files
+    text = "- D4. No secret-handling grant. Setup writes no `autoMode.allow` prose."
+    body = f"## Scope\n\nIn: gban setup ({_CLI_SETUP}) for the grant.\n\n## D4\n\n{text}\n"
+    # With no PRD to say otherwise, the one file with a function `setup` is placed.
+    assert [p for p, _why in files(text, _setup_edges())] == [_SWAMP]
+    placed = files(text, _setup_edges(), body)
+    assert [p for p, _why in placed] == [_CLI_SETUP], placed
+    assert "the PRD writes out" in placed[0][1] and _CLI_SETUP in placed[0][1], placed
+    # Two files of that name, or a test of it, do not say which: nothing is placed.
+    two = body + "The server side is backend/app/services/setup.py.\n"
+    assert files(text, _setup_edges(), two) == []
+    only_test = f"## Scope\n\nFiles: cli/tests/test_setup.py.\n\n{text}\n"
+    assert [p for p, _why in files(text, _setup_edges(), only_test)] == [_SWAMP]
+    # A file of that name the graph does not hold is not placed, and neither is `swamp.py`.
+    absent = f"## Scope\n\nIn: gban setup (tools/setup.py).\n\n{text}\n"
+    assert files(text, _setup_edges(), absent) == []
+    # The PRD writes out the file that defines the function: nothing changes.
+    same = f"## Scope\n\nThe wizard is {_SWAMP}; see docs/setup.md.\n\n{text}\n"
+    assert [p for p, _why in files(text, _setup_edges(), same)] == [_SWAMP]
+
+
+def test_the_prd_written_file_reaches_a_dry_run(client, auth):
+    """End to end: the section about `gban setup` gets `setup.py`, not `swamp.py`."""
+    body = ("## Problem\n\ngban setup grants nothing today.\n\n"
+            "## Grant\n\n- Setup writes no `autoMode.allow` prose.\n"
+            "- Setup records the grant it made.\n\n"
+            f"## Scope\n\nIn: gban setup ({_CLI_SETUP}) for the grant.\n")
+    prd = client.post("/api/prds", json={"title": "Setup grant", "body": body},
+                      headers=auth).json()
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    db = SessionLocal()
+    try:
+        code_graph.describe_code(
+            db, project_id=prd["project_id"],
+            nodes=[{"path": p, "kind": "file", "summary": ""} for p in (_SWAMP, _CLI_SETUP)],
+            edges=[{"src": _SWAMP, "dst": f"{_SWAMP}::setup", "type": "owns"},
+                   {"src": _CLI_SETUP, "dst": f"{_CLI_SETUP}::match", "type": "owns"}])
+    finally:
+        db.close()
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    by = {p["section"]: p for p in dry["proposals"]}
+    assert _CLI_SETUP in by["Grant"]["touchpoints"], by["Grant"]
+    assert _SWAMP not in by["Grant"]["touchpoints"], by["Grant"]["touchpoint_evidence"]
 
 
 def test_the_same_word_written_as_code_is_matched():

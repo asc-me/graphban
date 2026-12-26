@@ -7104,9 +7104,71 @@ def _prose_subsystem_names(text: str) -> list[str]:
                 continue
             if _inflected_verb_and_object(token, match.group(2)):
                 continue
+            if _plain_english_verb(token) or low in _PLAIN_MODIFIERS:
+                continue
         seen.add(low)
         out.append(token)
     return out
+
+
+#: Verbs a spec uses for what a tool does to its data, in their base form. Each is also a
+#: likely function name, and in prose it is the verb (GRPH-3167). The tracker's own verbs
+#: are not here: "decompose lists" names the function (GRPH-2756).
+_PLAIN_VERBS = frozenset("""
+accept add append apply assert attach build cache call cancel catch change check choose
+clean clear clone close collect combine compare compile compute convert copy count cover
+create decode define delete detect disable discard download drop dump emit enable encode
+ensure exclude execute export extend extract fetch fill filter find flush format generate
+handle hide ignore import include index insert inspect install keep label limit link list
+load lock log lookup map mark match merge move name normalize notify open order parse
+pass patch pick post print process prune publish pull purge push query queue raise read
+reject reload remove rename render repeat replace report request require reset resolve
+restore retry return run save scan schedule search select send serve set share show skip
+sort split start stop store submit sync test throw trace track trim unlock update upload
+use validate verify visit wait walk watch wrap write yield
+""".split())
+
+#: Words that stand before a noun or join two clauses, and are never the subject of the
+#: work (GRPH-3167). P142's "returns both fields as empty lists" is an adjective and a
+#: noun; `empty` is a function in one web file, and the section got that file.
+_PLAIN_MODIFIERS = frozenset("""
+about above across again against almost along already although always among another
+anything around because behind below beside between beyond blank current currently
+default different directly double during either empty everything exactly except existing
+explicit explicitly final finally first fresh fully inside instead invalid itself later
+least merely missing multiple neither never often outside previous previously quite
+rather really second several simply since single sometimes stale still their themselves
+these third those though through throughout toward towards under unless until usually
+valid whether while whose within without
+""".split())
+
+
+def _plain_english_verb(word: str) -> bool:
+    """Whether a plain `word` is an ordinary English verb, in any of its regular forms.
+
+    GRPH-3167. "find, parse or match files", "A tool must match files" and the bullet
+    "Match files by glob." are a verb and its object. `match` opens its clause each time
+    and "files" is in `_PROSE_ACTOR`'s verb list, so the base form read as a function
+    `match` that files something, the same way "matches files" did. The form of the two
+    words cannot tell "match files" from "decompose lists"; what the word is can. A word
+    in `_PLAIN_VERBS` is the function only where the text writes it as code: backticked,
+    called, or spelled as a name (`match_files`). Those never reach this reading.
+    """
+    low = word.lower()
+    if low in _PLAIN_VERBS:
+        return True
+    stems: list[str] = []
+    for ending in ("ing", "ed", "es", "s", "d"):
+        if low.endswith(ending) and len(low) - len(ending) >= 3:
+            stem = low[:-len(ending)]
+            stems.append(stem)
+            if ending in ("ing", "ed"):
+                stems.append(stem + "e")
+                if len(stem) >= 4 and stem[-1] == stem[-2]:
+                    stems.append(stem[:-1])
+    if low.endswith(("ies", "ied")):
+        stems.append(low[:-3] + "y")
+    return any(stem in _PLAIN_VERBS for stem in stems)
 
 
 def _inflected_verb_and_object(word: str, verb: str) -> bool:
@@ -7127,7 +7189,29 @@ def _inflected_verb_and_object(word: str, verb: str) -> bool:
     return low.endswith("s") and not low.endswith(("ss", "us", "is"))
 
 
-def _prose_subsystem_files(text: str, edges) -> list[tuple[str, str]]:
+#: A file written out with its directory: "cli/src/gban/setup.py". Group 2 is the file's
+#: name without its extension, group 3 the extension.
+_WRITTEN_FILE = re.compile(
+    r"(?<![\w./-])((?:[\w.-]+/)+([\w-]+)\.([A-Za-z0-9]{1,5}))(?![\w/-]|\.\w)")
+
+
+def _files_written_as(body: str) -> dict[str, list[str]]:
+    """Lowercased file name -> the source files of that name the PRD writes out, in order.
+
+    `docs/setup.md` and `cli/tests/test_setup.py` are not where a function's work is done.
+    """
+    out: dict[str, list[str]] = {}
+    for match in _WRITTEN_FILE.finditer(_FENCED_BLOCK.sub(" ", body or "")):
+        path = match.group(1)
+        if match.group(3).lower() not in _SOURCE_EXT or _definition_rank(path):
+            continue
+        found = out.setdefault(match.group(2).lower(), [])
+        if path not in found:
+            found.append(path)
+    return out
+
+
+def _prose_subsystem_files(text: str, edges, body: str = "") -> list[tuple[str, str]]:
     """`(path, evidence)` for a prose subsystem name one source file defines.
 
     A plain word is English before it is a name when it is backticked (GRPH-2028):
@@ -7135,23 +7219,41 @@ def _prose_subsystem_files(text: str, edges) -> list[tuple[str, str]]:
     A word the section uses as the function that does the work, defined by exactly
     one source file, is that file. Two definers, or only a test, place nothing —
     the section did not say which.
+
+    GRPH-3167. `body` is the whole PRD. P114 says "Setup writes no `autoMode.allow`"
+    and "gban setup (cli/src/gban/setup.py)": the word is the command, and the PRD wrote
+    out its file. `cli/src/gban/swamp.py` is the one file with a function `setup`, and
+    three sections got it. Where the PRD writes one file of the word's name, the word is
+    that file. Two such files, or one the graph does not hold, place nothing.
     """
     defined: dict[str, list[str]] = {}
+    files: set[str] = set()
     for file, name in _edge_symbols(edges):
+        files.add(file)
         low = name.lower()
         if file not in defined.setdefault(low, []):
             defined[low].append(file)
+    written = _files_written_as(body) if body else {}
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     for token in _prose_subsystem_names(text):
         source = [p for p in defined.get(token.lower(), []) if not _definition_rank(p)]
         uniq = list(dict.fromkeys(source))
-        if len(uniq) != 1 or uniq[0] in seen:
+        if len(uniq) != 1:
             continue
-        seen.add(uniq[0])
-        out.append((uniq[0],
-                    f"the section names `{token}` in prose, a name in this file's "
-                    "symbol list"))
+        path = uniq[0]
+        why = f"the section names `{token}` in prose, a name in this file's symbol list"
+        named = written.get(token.lower(), [])
+        if named and path not in named:
+            if len(named) != 1 or named[0] not in files:
+                continue
+            path = named[0]
+            why = (f"the section names `{token}` in prose, and the PRD writes out "
+                   f"`{path}` as the file of that name")
+        if path in seen:
+            continue
+        seen.add(path)
+        out.append((path, why))
     return out
 
 
@@ -11134,7 +11236,7 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     # wins its own evidence. This is the call that places a subsystem written only
     # in prose; dropping it leaves the section with the quoted examples or with
     # nothing.
-    for path, evidence in _prose_subsystem_files(raw, edges):
+    for path, evidence in _prose_subsystem_files(raw, edges, getattr(prd, "body", "") or ""):
         add(path, evidence)
     # GRPH-2821. "sign-off" said throughout a section is `sign_off`; a framing gloss
     # ("holds its files (`_occupy_review_globs`)") is what the heading's hold means.
