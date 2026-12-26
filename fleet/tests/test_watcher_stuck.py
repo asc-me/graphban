@@ -158,11 +158,104 @@ def test_a_running_child_survives_the_sweep_when_its_reason_leaves(tmp_path):
 def test_unstick_argv_names_drain_prd_seat_file_and_skill():
     argv = watcher.unstick_argv([], "D1", "stuck", "/s/D1--stuck.seat", "GRPH-P7",
                                 ["claude", "--model", "opus"])
-    assert argv[:4] == ["claude", "--model", "opus", "-p"]
-    prompt = argv[4]
+    assert argv[:3] == ["claude", "--model", "opus"] and argv[-2] == "-p"
+    prompt = argv[-1]
     assert "graphban-unstick" in prompt and "D1" in prompt and "/s/D1--stuck.seat" in prompt
     assert prompt.count("GRPH-P7") >= 2 and "finish notice" in prompt  # tickets name the PRD
     assert "WORKER-" not in prompt
+
+
+# ---- GRPH-3145: the default unstick child is granted its tools by name --------------------------
+
+def test_the_default_unstick_command_grants_the_skills_tools_by_name(tmp_path):
+    """A headless child cannot ask for approval. The default command grants the Graphban tools
+    the unstick and red-CI skills call, those skills, Read of its own seat file, and the shell
+    commands the skills name, each by its own prefix: no open shell, no writes, no web, and
+    nothing that skips permissions."""
+    seat = tmp_path / "D1--stuck.seat"
+    argv = watcher.unstick_argv([], "D1", "stuck", str(seat), "GRPH-P7",
+                                ["claude", "--model", "opus"])
+    allowed = argv[argv.index("--allowedTools") + 1].split(",")
+    assert allowed == [
+        "mcp__graphban__register_agent", "mcp__graphban__get_context",
+        "mcp__graphban__fleet_status", "mcp__graphban__get_item_details",
+        "mcp__graphban__search_items", "mcp__graphban__related_work",
+        "mcp__graphban__get_prd", "mcp__graphban__search_memory",
+        "mcp__graphban__collision_clusters", "mcp__graphban__release_item",
+        "mcp__graphban__bounce", "mcp__graphban__create_item", "mcp__graphban__link_items",
+        "mcp__graphban__update_item", "mcp__graphban__heartbeat",
+        "mcp__graphban__report_entitlement_event",
+        f"Read(//{seat.resolve().as_posix().lstrip('/')})",
+        "Skill(graphban-unstick)", "Skill(graphban-red-ci)",
+        "Bash(gban fleet service status:*)", "Bash(gh run view:*)", "Bash(gh run list:*)",
+        "Bash(gh run rerun:*)", "Bash(gh pr view:*)", "Bash(gh pr checks:*)"]
+    # Every shell grant is one command's prefix; none is the open shell.
+    shell = [a for a in allowed if a.startswith("Bash")]
+    assert shell and all(a.startswith("Bash(") and a.endswith(":*)") and " " in a for a in shell)
+    denied = argv[argv.index("--disallowedTools") + 1].split(",")
+    assert set(denied) == {"Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch"}
+    assert "Bash" not in denied  # a deny by name would take the granted prefixes with it
+    assert not [a for a in argv if "skip-permissions" in a or "bypassPermissions" in a]
+    assert argv[-2] == "-p" and argv.index("--disallowedTools") < argv.index("-p")
+    # What the unstick skill tells the child to run first is granted.
+    assert {"mcp__graphban__fleet_status", "mcp__graphban__get_item_details"} <= set(allowed)
+
+
+def test_an_unstick_template_is_the_operators_and_gets_no_grant_added():
+    argv = watcher.unstick_argv(["mytool", "{prompt}"], "D1", "stuck", "/s", "GRPH-P7")
+    assert argv[0] == "mytool" and "--allowedTools" not in argv
+
+
+def _refused_child(tmp_path, key="D1--stuck"):
+    """A finished unstick child whose stdout is the record claude 2.1.348 printed for a run
+    with a refused call (fixture `claude_result_refused.json`), reaped by the watcher."""
+    (tmp_path / f"{key}.pid").write_text("999999999")  # the child ran and exited
+    (tmp_path / f"{key}.out").write_text((FIXTURES / "claude_result_refused.json").read_text())
+    (tmp_path / f"{key}.attempt").write_text(json.dumps(
+        {"seat_id": "s1", "pid": 0, "out": f"{key}.out", "adapter": "claude:opus",
+         "subject": "D1 (stuck)"}))
+    logs: list[str] = []
+    assert watcher.report_attempts(tmp_path, lambda **kw: {}, log=logs.append) == ["D1 (stuck)"]
+    return logs
+
+
+def test_a_refused_unstick_child_that_never_registered_is_logged_as_refused(tmp_path):
+    reaped = _refused_child(tmp_path)
+    assert any("D1 (stuck)'s child was refused tool calls" in x and "Bash(touch)" in x
+               for x in reaped)
+    started, logs = [], []
+    view = FakeView(_row())
+    view.seats[("D1", "stuck")] = "unused"  # register_agent never ran
+    assert _cycle(view, tmp_path, started, logs) == []
+    assert started == []
+    assert any("its unstick child was refused tool calls" in x and "Bash(touch)" in x
+               and "never registered" in x for x in logs)
+    assert not any("has not registered; it counts once it registers" in x for x in logs)
+
+
+def test_response_needed_after_a_refused_attempt_names_the_refused_tools(tmp_path):
+    _refused_child(tmp_path)
+    started, logs = [], []
+    view = FakeView(_row())
+    view.seats[("D1", "stuck")] = "consumed"  # it registered, then was refused the rest
+    for _ in range(2):
+        assert _cycle(view, tmp_path, started, logs) == []
+    assert started == [] and len(view.alerts) == 1
+    text = view.alerts[0][2]
+    assert "after one unstick attempt" in text
+    assert "was refused tool calls it was not granted (Bash(touch))" in text
+    # once the reason clears, the record of the refusal goes with the other markers
+    view.rows = []
+    _cycle(view, tmp_path, started, logs)
+    assert not (tmp_path / "D1--stuck.refused").exists()
+
+
+def test_a_new_child_does_not_inherit_the_last_ones_refusal(tmp_path):
+    _refused_child(tmp_path)
+    started, logs = [], []
+    view = FakeView(_row())  # the seat expired unused: the server reads it as no attempt
+    assert _cycle(view, tmp_path, started, logs) == ["D1--stuck"]
+    assert not (tmp_path / "D1--stuck.refused").exists()
 
 
 def test_unstick_tier_is_frontier_by_default_and_can_be_overridden():
@@ -534,11 +627,15 @@ def test_main_on_stuck_mints_through_the_server_and_starts_one_frontier_child(
                      "--adapter", "claude"])
     assert code == 0
     assert len(spawned) == 1  # second cycle: the child is live, nothing new
-    assert spawned[0][:4] == ["claude", "--model", "opus", "-p"]
-    assert "gb-p7" in spawned[0][4] and "GRPH-P7" in spawned[0][4]
+    assert spawned[0][:3] == ["claude", "--model", "opus"] and spawned[0][-2] == "-p"
+    assert "gb-p7" in spawned[0][-1] and "GRPH-P7" in spawned[0][-1]
     assert "WORKER-Q7Z2K9" not in " ".join(spawned[0])
     seat_file = tmp_path / "stuck" / "gb-p7--stuck.seat"
-    assert seat_file.read_text().strip() == "WORKER-Q7Z2K9" and str(seat_file) in spawned[0][4]
+    assert seat_file.read_text().strip() == "WORKER-Q7Z2K9" and str(seat_file) in spawned[0][-1]
+    # GRPH-3145: the child the watcher really starts carries the grant, with its own seat file.
+    granted = spawned[0][spawned[0].index("--allowedTools") + 1].split(",")
+    assert f"Read(//{seat_file.resolve().as_posix().lstrip('/')})" in granted
+    assert "mcp__graphban__register_agent" in granted
     # The watcher slept once, for its service interval. `time.sleep` is patched
     # process-wide, so `gbfleet.client._wait_bounded`'s sub-second polls (1ms doubling to
     # 50ms) land in the same record when its first look misses under contention

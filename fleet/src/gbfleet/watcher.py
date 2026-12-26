@@ -150,10 +150,44 @@ ARBITER_SKILL_GRANT = "Skill(graphban-arbiter)"
 #: Never granted to the default child: it reads text others wrote, on a host that holds the
 #: watcher's key, so it gets no shell, no writes and no web.
 ARBITER_DENIED_TOOLS = ("Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch")
+#: Vendors whose default watcher child can be granted its tools by name (`--allowedTools`).
+#: A headless child cannot ask anyone to approve a tool call, so a call that is not granted is
+#: refused (GRPH-3145: measured on claude 2.1 with no user settings). Any other vendor needs a
+#: command after `--`; skipping permissions is never the default for a child that reads text
+#: others wrote.
+GRANT_VENDORS: frozenset[str] = frozenset({"claude"})
 #: Vendors whose default arbiter command can be limited to that grant. Any other needs a
 #: command after `--` for `--on ruling-wanted` (a headless child cannot ask for approval, and
 #: skipping permissions is never an option).
-ARBITER_GRANT_VENDORS: frozenset[str] = frozenset({"claude"})
+ARBITER_GRANT_VENDORS: frozenset[str] = GRANT_VENDORS
+
+#: The Graphban tools the `graphban-answer` skill calls on one wait (GRPH-3145), plus what a
+#: seated child calls to register and stay present. The default answer child is granted
+#: exactly these, Read of its seat file and the skill; shell, writes and web are denied by
+#: name (`ARBITER_DENIED_TOOLS`), since it reads text others wrote.
+ANSWER_GRAPHBAN_TOOLS = ("register_agent", "get_context", "search_items", "get_item_details",
+                         "get_prd", "search_memory", "related_work", "answer_wait",
+                         "link_items", "add_memory", "heartbeat", "report_entitlement_event")
+ANSWER_SKILL_GRANT = "Skill(graphban-answer)"
+
+#: The Graphban tools the `graphban-unstick` skill and the `graphban-red-ci` skill it hands
+#: red CI to call (GRPH-3145): read the drain and its items, release a stale hold, send a
+#: regression back, file a ticket and record evidence.
+UNSTICK_GRAPHBAN_TOOLS = ("register_agent", "get_context", "fleet_status", "get_item_details",
+                          "search_items", "related_work", "get_prd", "search_memory",
+                          "collision_clusters", "release_item", "bounce", "create_item",
+                          "link_items", "update_item", "heartbeat",
+                          "report_entitlement_event")
+UNSTICK_SKILL_GRANTS = ("Skill(graphban-unstick)", "Skill(graphban-red-ci)")
+#: The shell commands those two skills name, each granted by its own prefix and no other:
+#: the drain service's status, and reading or rerunning a CI run. `gbfleet up` is not here:
+#: it starts another agent under the watcher's environment, so an operator who wants the
+#: unstick child to start a reviewer passes a command after `--`.
+UNSTICK_SHELL_GRANTS = ("Bash(gban fleet service status:*)", "Bash(gh run view:*)",
+                        "Bash(gh run list:*)", "Bash(gh run rerun:*)",
+                        "Bash(gh pr view:*)", "Bash(gh pr checks:*)")
+#: Never granted to the default unstick child: it diagnoses, it does not write files or browse.
+UNSTICK_DENIED_TOOLS = ("Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch")
 
 #: The tools a watcher calls, and nothing else. The prd-approved watcher also writes its one
 #: drain record (GRPH-2729): `add_to_drain` / `remove_from_drain` are planner-gated, so it
@@ -1043,6 +1077,13 @@ def answer_command(adapter: str, binary: str | None = None,
             f"(it knows {', '.join(sorted(PROMPT_ADAPTERS))}). Pass the command after `--`, "
             "with {prompt} where the prompt goes and {wait} (wait-decision) or {drain}, "
             "{reason}, {prd} and {seat_file} (stuck) for the rest.")
+    if vendor not in GRANT_VENDORS:
+        raise AdapterError(
+            f"--on {event}: adapter {vendor!r} cannot be granted its child's tools by name (it "
+            f"knows {', '.join(sorted(GRANT_VENDORS)) or 'none'}), and a headless child cannot "
+            "ask for approval, so every tool call would be refused. Pass the command after "
+            "`--`, with {prompt} where the prompt goes and {wait} (wait-decision) or {drain}, "
+            "{reason}, {prd} and {seat_file} (stuck) for the rest.")
     found = resolve(vendor, binary=binary, model=model)
     # GRPH-2309: the result record is where the child's tokens are read from at reap. Plain
     # text carries none: an attempt with no tokens is spend unknown — warned about by default,
@@ -1050,15 +1091,41 @@ def answer_command(adapter: str, binary: str | None = None,
     return [str(found.binary), *found.adapter.model_argv(model), "--output-format", "json"]
 
 
+def tool_grant(tools: tuple[str, ...], *, seat_file: str = "", also: tuple[str, ...] = (),
+               denied: tuple[str, ...] = ()) -> list[str]:
+    """A default child's tool grant (claude): the Graphban tools in `tools`, Read of its own
+    seat file, and the rules in `also` (a skill, a shell command prefix), each by name and
+    nothing else; `denied` is refused by name whatever the host's own settings allow.
+
+    A headless run cannot ask anyone to approve a tool, so without this every call is refused
+    on a host with no permission rules; and it is never `--dangerously-skip-permissions`."""
+    allowed = [f"mcp__graphban__{t}" for t in tools]
+    if seat_file:
+        allowed.append(f"Read(//{Path(seat_file).resolve().as_posix().lstrip('/')})")
+    allowed += also
+    out = ["--allowedTools", ",".join(allowed)]
+    if denied:
+        out += ["--disallowedTools", ",".join(denied)]
+    return out
+
+
+def answer_grant(seat_file: str = "") -> list[str]:
+    """The default answer child's grant (GRPH-3145): the Graphban tools the `graphban-answer`
+    skill calls, Read of its seat file and that skill; no shell, no writes and no web."""
+    return tool_grant(ANSWER_GRAPHBAN_TOOLS, seat_file=seat_file, also=(ANSWER_SKILL_GRANT,),
+                      denied=ARBITER_DENIED_TOOLS)
+
+
 def answer_argv(template: list[str], wait: str, command: list[str] | None = None,
                 seat_file: str = "") -> list[str]:
     """The answer child's command: the operator's template with `{wait}`, `{seat_file}` and
-    `{prompt}` filled in, or `COMMAND -p PROMPT` (from `answer_command`) when none was given."""
+    `{prompt}` filled in, or `COMMAND <answer_grant> -p PROMPT` (from `answer_command`) when
+    none was given. A template is the operator's: nothing is granted for it."""
     prompt = ANSWER_PROMPT.format(wait=wait)
     if seat_file:
         prompt += ANSWER_SEAT.format(seat_file=seat_file)
     if not template:
-        return [*(command or ["claude"]), "-p", prompt]
+        return [*(command or ["claude"]), *answer_grant(seat_file), "-p", prompt]
     return [a.replace("{wait}", wait).replace("{seat_file}", seat_file)
             .replace("{prompt}", prompt) for a in template]
 
@@ -1123,6 +1190,51 @@ def spawn_answer(template: list[str], directory: Path, wait: str,
 # stdout. The record lives on disk until it lands, so a watcher that restarts still owes it.
 
 ATTEMPT = ".attempt"
+#: Beside a finished answer or unstick child's pidfile when its tool calls were refused
+#: (GRPH-3145): the tools, one per line. The next cycle reads it, so such a child is never
+#: logged as one that ran and found nothing.
+REFUSED = ".refused"
+
+
+#: How many refused tools one log line or notice names before it counts the rest.
+REFUSED_NAMED = 8
+
+
+def _named(tools: list[str]) -> str:
+    more = len(tools) - REFUSED_NAMED
+    return ", ".join(tools[:REFUSED_NAMED]) + (f" and {more} more" if more > 0 else "")
+
+
+def refused_note(directory: Path, key: str) -> str:
+    """The tools `key`'s finished child was refused, comma-joined, or "" when none are
+    recorded."""
+    try:
+        return _named([t for t in (directory / f"{key}{REFUSED}").read_text().splitlines() if t])
+    except OSError:
+        return ""
+
+
+def _note_refused(directory: Path, path: Path, rec: dict, subject: str, text: str,
+                  log: Callable[[str], None]) -> None:
+    """Log, once, the tool calls a finished child was refused, and leave them beside its
+    pidfile for the cycle that would otherwise call it a child that found nothing."""
+    from .adapters import refused_tools
+
+    if rec.get("refused_said"):
+        return
+    tools = refused_tools(str(rec.get("adapter") or "").partition(":")[0], text)
+    if not tools:
+        return
+    log(f"watcher: {subject}'s child was refused tool calls it was not granted "
+        f"({_named(tools)}): a headless run cannot ask for approval. It is recorded as "
+        "refused, not as a child that looked and found nothing. Allow them in this host's "
+        "settings for the child's vendor, or pass a command after `--` that grants them")
+    try:
+        if (directory / f"{path.stem}.pid").exists():  # an answer or unstick child: one try
+            (directory / f"{path.stem}{REFUSED}").write_text("\n".join(tools) + "\n")
+        path.write_text(json.dumps({**rec, "refused_said": True}))  # a retried post says it once
+    except OSError:
+        pass
 
 
 def _owed(directory: Path) -> list[tuple[Path, dict]]:
@@ -1168,6 +1280,7 @@ def report_attempts(directory: Path, post: Callable[..., object],
         except OSError:
             text = ""
         adapter = str(rec.get("adapter") or "")
+        _note_refused(directory, path, rec, subject, text, log)
         facts = result_facts(adapter.partition(":")[0], text)
         payload = {"enrolment_id": seat_id, "adapter": adapter or None,
                    **{k: facts[k] for k in ("tokens_in", "tokens_out", "turns_used")
@@ -1220,14 +1333,20 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
     for path in stale:
         path.unlink(missing_ok=True)
         path.with_suffix(".seat").unlink(missing_ok=True)
+        path.with_suffix(REFUSED).unlink(missing_ok=True)
     for wait in open_ids:
         if (directory / f"{wait}.pid").exists():
-            state = "is still running" if drain_running(directory, wait) else "ran and left it open"
+            refused = refused_note(directory, wait)
+            state = ("is still running" if drain_running(directory, wait)
+                     else f"was refused tool calls it was not granted ({refused}), so the "
+                          "sources were not read; this is not a question they did not decide"
+                     if refused else "ran and left it open")
             log(f"watcher: {wait} skipped: its answer child {state}")
             continue
         if (stop := gate()):
             log(f"watcher: {wait} waiting: {stop}")
             break
+        (directory / f"{wait}{REFUSED}").unlink(missing_ok=True)  # the new child's own record
         try:
             start(wait)
         except OSError as exc:
@@ -1308,11 +1427,8 @@ def arbiter_grant(seat_file: str) -> list[str]:
     its own seat file and the `graphban-arbiter` skill, nothing else allowed and shell, writes and web denied by name. A headless
     run cannot ask anyone to approve a tool, so without this every call is refused; and it is
     never `--dangerously-skip-permissions`."""
-    seat = Path(seat_file).resolve().as_posix().lstrip("/")
-    allowed = [f"mcp__graphban__{t}" for t in ARBITER_GRAPHBAN_TOOLS] + [f"Read(//{seat})",
-                                                                        ARBITER_SKILL_GRANT]
-    return ["--allowedTools", ",".join(allowed),
-            "--disallowedTools", ",".join(ARBITER_DENIED_TOOLS)]
+    return tool_grant(ARBITER_GRAPHBAN_TOOLS, seat_file=seat_file,
+                      also=(ARBITER_SKILL_GRANT,), denied=ARBITER_DENIED_TOOLS)
 
 
 def arbiter_argv(template: list[str], wait: str, command: list[str] | None, *,
@@ -2021,15 +2137,25 @@ def unstick_adapter(adapter: str, tiers: list[str] | None = None,
     return f"{vendor}:{model}" if model else adapter
 
 
+def unstick_grant(seat_file: str = "") -> list[str]:
+    """The default unstick child's grant (GRPH-3145): the Graphban tools the `graphban-unstick`
+    and `graphban-red-ci` skills call, those two skills, Read of its seat file and the shell
+    commands the skills name, each by its own prefix. No open shell, no writes and no web."""
+    return tool_grant(UNSTICK_GRAPHBAN_TOOLS, seat_file=seat_file,
+                      also=(*UNSTICK_SKILL_GRANTS, *UNSTICK_SHELL_GRANTS),
+                      denied=UNSTICK_DENIED_TOOLS)
+
+
 def unstick_argv(template: list[str], drain: str, reason: str, seat_file: str = "",
                  prd: str = "", command: list[str] | None = None) -> list[str]:
     """The unstick child's command: the template with `{drain}`, `{reason}`, `{prd}`,
-    `{seat_file}` and `{prompt}` filled in, or `COMMAND -p PROMPT` (`answer_command` of
-    `unstick_adapter`, so frontier by default)."""
+    `{seat_file}` and `{prompt}` filled in, or `COMMAND <unstick_grant> -p PROMPT`
+    (`answer_command` of `unstick_adapter`, so frontier by default). A template is the
+    operator's: nothing is granted for it."""
     prompt = UNSTICK_PROMPT.format(drain=drain, reason=reason, prd=prd or "none",
                                    seat_file=seat_file)
     if not template:
-        return [*(command or ["claude"]), "-p", prompt]
+        return [*(command or ["claude"]), *unstick_grant(seat_file), "-p", prompt]
     return [a.replace("{drain}", drain).replace("{reason}", reason).replace("{prd}", prd)
             .replace("{seat_file}", seat_file).replace("{prompt}", prompt) for a in template]
 
@@ -2066,7 +2192,7 @@ def _bump_idle(directory: Path, key: str) -> int:
     return n
 
 
-_STUCK_MARKERS = (".pid", ".idle", ".alert", ".seat")
+_STUCK_MARKERS = (".pid", ".idle", ".alert", ".seat", REFUSED)
 
 
 def _sweep_stuck(view: StuckView, directory: Path, keys: set[str],
@@ -2081,7 +2207,7 @@ def _sweep_stuck(view: StuckView, directory: Path, keys: set[str],
         key = path.stem
         if key in keys:
             continue
-        if path.suffix in (".pid", ".seat") and drain_running(directory, key):
+        if path.suffix in (".pid", ".seat", REFUSED) and drain_running(directory, key):
             continue
         if path.suffix == ".alert":
             drain, _, reason = key.rpartition("--")
@@ -2157,13 +2283,22 @@ def cycle_stuck(view: StuckView, *, directory: Path,
             log(f"{tag} skipped: its unstick child is still running")
             continue
         seat = row.get("seat")
+        # GRPH-3145: a child whose tool calls were refused did not find "nothing to fix".
+        refused = refused_note(directory, key)
         if seat == "consumed":
             # The child registered (the attempt counts) and the reason is still here on a
             # later cycle.
             _respond(view, directory, row,
-                     f"{drain} is still stuck ({reason}) after one unstick attempt", log, tag)
+                     f"{drain} is still stuck ({reason}) after one unstick attempt"
+                     + (f"; that attempt was refused tool calls it was not granted ({refused})"
+                        if refused else ""), log, tag)
             continue
         if seat == "unused":
+            if refused:
+                log(f"{tag} skipped: its unstick child was refused tool calls it was not "
+                    f"granted ({refused}) and never registered; the seat counts as no attempt "
+                    "if it expires unused")
+                continue
             log(f"{tag} skipped: an unstick seat is minted and its child has not registered; "
                 "it counts once it registers, and not at all if it expires unused")
             continue
@@ -2171,6 +2306,7 @@ def cycle_stuck(view: StuckView, *, directory: Path,
             log(f"{tag} waiting: {stop}")
             break
         (directory / f"{key}.pid").unlink(missing_ok=True)  # a child that never registered
+        (directory / f"{key}{REFUSED}").unlink(missing_ok=True)  # the new child's own record
         code = view.mint(drain, reason)
         if code is None:
             log(f"{tag} skipped: the server already records an unstick attempt")

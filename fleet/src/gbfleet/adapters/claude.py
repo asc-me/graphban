@@ -8,6 +8,7 @@ directory, never anywhere git could see it.
 from __future__ import annotations
 
 import os
+import re
 
 import tempfile
 from pathlib import Path
@@ -66,6 +67,10 @@ REGISTRATION_WINDOW = 240.0
 #: is "session gone" — a fresh child either way.
 CONTEXT_FULL = "prompt_too_long"
 
+#: The program a refused shell command starts with (`refused_tools`): its name and nothing
+#: after it. A command that starts with anything else (`VAR=x cmd`, a subshell) is "Bash".
+_PROGRAM = re.compile(r"(?:[\w./-]*/)?([\w.-]{1,40})(?=\s|$)")
+
 
 class ClaudeCode(Adapter):
     name = "claude"
@@ -120,6 +125,36 @@ class ClaudeCode(Adapter):
         A truncated or empty stdout is `{}`, never zeros.
         """
         return usage_facts(result_record(stdout))
+
+    @staticmethod
+    def refused_tools(stdout: str) -> list[str]:
+        """The tool calls claude's `--output-format json` record lists as refused (GRPH-3145).
+
+        Measured on 2.1.348 with no user settings: the `type: result` record carries
+        `permission_denials`, one `{tool_name, tool_use_id, tool_input}` per refused call,
+        and the run still exits 0 with `is_error: false`. A refused shell command is
+        `tool_name: "Bash"` with the command in `tool_input.command`; it is named
+        `Bash(<program>)`, since "Bash" alone would not say what to grant. Only the program's
+        name is kept: the arguments are text the model wrote, and this goes into a log and a
+        notice. Each name once, in the order refused. No record, or one without the list,
+        is [].
+        """
+        record = result_record(stdout)
+        denials = record.get("permission_denials") if isinstance(record, dict) else None
+        names: list[str] = []
+        for denial in denials if isinstance(denials, list) else []:
+            if not isinstance(denial, dict) or not isinstance(denial.get("tool_name"), str):
+                continue
+            name = denial["tool_name"]
+            asked = denial.get("tool_input")
+            command = asked.get("command") if isinstance(asked, dict) else None
+            if name == "Bash" and isinstance(command, str):
+                program = _PROGRAM.match(command.strip())
+                if program:
+                    name = f"Bash({program.group(1)})"
+            if name and name not in names:
+                names.append(name)
+        return names
 
     @staticmethod
     def session_facts(stdout: str) -> dict:
