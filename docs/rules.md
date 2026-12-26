@@ -261,7 +261,7 @@ names a command that runs on the reviewer's machine, so it lives on the project
   while the setting is on. With the setting off, `suite_green` is required exactly as before.
 - **`review.not_checked_settled`.** A point the reviewer marks `{"not_checked": "<point>"}` in
   its sign-off evidence is stored on the item, and the sign-off is refused `409` until a
-  signed-in person settles each marked point (`POST /api/items/{id}/settle-not-checked`). No
+  signed-in person settles each marked point (`POST /api/items/{id}/settle-not-checked`). A mark names the sign-off's commit (a mark without one is refused), and a settlement counts only for a mark at the commit it settled, so a new head needs a new settlement. No
   caller's evidence can carry a settlement. This holds with or without CI.
 
 ## `gitops.merge_method` — how the supervisor merges (GRPH-1428)

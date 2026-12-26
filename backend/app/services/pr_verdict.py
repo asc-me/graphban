@@ -266,7 +266,7 @@ def approval_body(item: Item, commit: str, agent_id: str, *, as_author: bool = F
               ""]
     lines += _no_ci_lines(item)
     lines += ["## Acceptance"]
-    settled = _settled(item)
+    settled = _settled(item, commit)
     for p in _points(item):
         if p in settled:
             lines.append(f"- {p} — not checked by the reviewer; settled by a person: {settled[p]}")
@@ -288,9 +288,12 @@ def _no_ci_lines(item: Item) -> list[str]:
     return [f"No CI ran: this repository has none. The reviewer ran `{command}` itself.", ""]
 
 
-def _settled(item: Item) -> dict[str, str]:
+def _settled(item: Item, commit: str) -> dict[str, str]:
+    """Points a person settled at the signed-off commit (a settlement of an older head is
+    not about this one)."""
     from app.services import outside_review
-    return {p: str(e.get("detail") or "") for p, e in outside_review.settled(item).items()}
+    return {p: str(e.get("detail") or "")
+            for p, e in outside_review.settled(item, commit).items()}
 
 
 def changes_body(item: Item, reason: str, agent_id: str, *, as_author: bool = False,

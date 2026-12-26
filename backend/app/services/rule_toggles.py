@@ -655,6 +655,11 @@ def set_no_ci(db: Session, project_id: str, *, actor: object, test_command: str 
         if len(cmd) > NO_CI_MAX_COMMAND or "\n" in cmd or "\r" in cmd:
             raise Validation(f"`test_command` is one line of at most {NO_CI_MAX_COMMAND} "
                              "characters")
+        if "`" in cmd:
+            # The verdict quotes the command between backticks; one inside would end the
+            # quote early and the pull request would name a different command.
+            raise Validation("`test_command` may not contain a backtick",
+                             hint="use $(...) for command substitution")
         p.no_ci = {"test_command": cmd, "set_by": user.id, "set_at": int(time.time()),
                    "reason": why}
     events_svc.record_user(

@@ -394,35 +394,74 @@ def not_checked_marks(raw_evidence: list | None) -> list[tuple[str, str]]:
     return out
 
 
+def _marks(item: Item) -> list[dict]:
+    return [e for e in item.evidence or []
+            if isinstance(e, dict) and isinstance(e.get("not_checked"), str)]
+
+
 def marked_not_checked(item: Item) -> list[str]:
     """Every point a reviewer marked not checked on this item, in order."""
     out: list[str] = []
-    for e in item.evidence or []:
-        if isinstance(e, dict) and isinstance(e.get("not_checked"), str):
-            if e["not_checked"] not in out:
-                out.append(e["not_checked"])
+    for e in _marks(item):
+        if e["not_checked"] not in out:
+            out.append(e["not_checked"])
     return out
 
 
-def settled(item: Item) -> dict[str, dict]:
-    """point -> the person's settlement `{settled, settled_by, detail}`. Written only by
-    `settle_not_checked`; `normalize_evidence` keeps neither field from any caller."""
-    return {e["settled"]: e for e in item.evidence or []
-            if isinstance(e, dict) and isinstance(e.get("settled"), str) and e.get("settled_by")}
+def _settlements(item: Item) -> list[dict]:
+    """The person's settlements `{settled, commit, settled_by, detail}`. Written only by
+    `settle_not_checked`; `normalize_evidence` keeps none of these fields from any caller."""
+    return [e for e in item.evidence or []
+            if isinstance(e, dict) and isinstance(e.get("settled"), str) and e.get("settled_by")]
+
+
+def _is_settled(item: Item, point: str, commit: str) -> bool:
+    from app.services import items as items_svc
+    return any(e["settled"] == point and commit
+               and items_svc.same_commit(str(e.get("commit") or ""), commit)
+               for e in _settlements(item))
+
+
+def settled(item: Item, commit: str | None = None) -> dict[str, dict]:
+    """point -> its settlement, only for a settlement at `commit` when one is named."""
+    from app.services import items as items_svc
+    return {e["settled"]: e for e in _settlements(item)
+            if commit is None or items_svc.same_commit(str(e.get("commit") or ""), commit)}
+
+
+def open_marks(item: Item) -> list[dict]:
+    """Every mark no person has settled AT THE COMMIT IT WAS MADE ON. A settlement is a
+    person's check of one head: after a bounce and a new push, the same point marked at the
+    new head needs a new settlement, and an old one answers nothing (GRPH-3052)."""
+    out: list[dict] = []
+    for e in _marks(item):
+        if not _is_settled(item, e["not_checked"], str(e.get("commit") or "")) \
+                and all(o["not_checked"] != e["not_checked"]
+                        or o.get("commit") != e.get("commit") for o in out):
+            out.append(e)
+    return out
 
 
 def unsettled(item: Item) -> list[str]:
-    done = settled(item)
-    return [p for p in marked_not_checked(item) if p not in done]
+    """The points of `open_marks`, each once, with the commit it waits on."""
+    out: list[str] = []
+    for e in open_marks(item):
+        label = f"{e['not_checked']} (at {str(e.get('commit') or '')[:12]})"
+        if label not in out:
+            out.append(label)
+    return out
 
 
-def mark_not_checked(item: Item, marks: list[tuple[str, str]], agent_id: str) -> list[str]:
-    """Store the reviewer's not-checked marks on the item; returns the points newly marked.
-    Written straight onto the stored record, so the mark survives a refused sign-off."""
-    have = marked_not_checked(item)
-    rows = [{"kind": "note", "not_checked": p, "by": agent_id,
-             "detail": f"not checked by {agent_id}: {p}" + (f" — {why}" if why else "")}
-            for p, why in marks if p not in have]
+def mark_not_checked(item: Item, marks: list[tuple[str, str]], agent_id: str,
+                     commit: str) -> list[str]:
+    """Store the reviewer's not-checked marks at `commit`; returns the points newly marked. A
+    point already marked at that same commit is not marked twice. Written straight onto the
+    stored record, so the mark survives a refused sign-off."""
+    have = {(e["not_checked"], e.get("commit")) for e in _marks(item)}
+    rows = [{"kind": "note", "not_checked": p, "commit": commit, "by": agent_id,
+             "detail": f"not checked by {agent_id} at {commit[:12]}: {p}"
+                       + (f" — {why}" if why else "")}
+            for p, why in marks if (p, commit) not in have]
     if rows:
         item.evidence = list(item.evidence or []) + rows
     return [r["not_checked"] for r in rows]
@@ -444,17 +483,22 @@ def settle_not_checked(db: Session, item_id: str, *, actor: object, point: str,
     authz.require_writable(db, user.id, item.project_id)
     why = rule_toggles._reason(reason)
     want = (point or "").strip()
-    marked = marked_not_checked(item)
-    if want not in marked:
+    # The commit comes from the open mark, never from the caller: a person settles the head
+    # the reviewer could not check, and that settlement answers for no other head.
+    mark = next((e for e in reversed(open_marks(item)) if e["not_checked"] == want), None)
+    if mark is None:
+        open_now = unsettled(item)
         raise errors.Validation(
-            f"{item.key} has no point marked not checked as {want!r}",
-            hint=("marked: " + "; ".join(marked)) if marked else "nothing is marked not checked")
+            f"{item.key} has no open point marked not checked as {want!r}",
+            hint=("open: " + "; ".join(open_now)) if open_now
+            else "nothing marked not checked is waiting for a person")
+    commit = str(mark.get("commit") or "")
     item.evidence = list(item.evidence or []) + [{
-        "kind": "note", "settled": want, "settled_by": user.id,
-        "detail": f"settled by {user.name or user.id}: {want} — {why}"}]
+        "kind": "note", "settled": want, "commit": commit, "settled_by": user.id,
+        "detail": f"settled by {user.name or user.id} at {commit[:12]}: {want} — {why}"}]
     events_svc.record_user(db, user, action="settle_not_checked", target_type="item",
                            target_id=item.id, project_id=item.project_id,
-                           meta={"point": want, "reason": why})
+                           meta={"point": want, "commit": commit, "reason": why})
     db.commit()
     db.refresh(item)
     return item

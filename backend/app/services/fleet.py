@@ -5108,7 +5108,12 @@ def _no_ci_gate(db: Session, item: Item, agent_id: str, commit: str | None,
     marks = outside_review.not_checked_marks(raw_evidence if isinstance(raw_evidence, list)
                                              else [raw_evidence] if raw_evidence else [])
     if marks:
-        outside_review.mark_not_checked(item, marks, agent_id)
+        if not commit or not items_svc._COMMIT.match(commit.strip()):
+            raise Refused(
+                409, f"{item.key} cannot be signed off: it marks a point not checked and names "
+                "no commit. A mark, and the person's settlement of it, is about one head",
+                rule_id=NOT_CHECKED_RULE, hint="pass commit=<the head you reviewed>")
+        outside_review.mark_not_checked(item, marks, agent_id, commit.strip())
     open_points = outside_review.unsettled(item)
     if open_points:
         if marks:

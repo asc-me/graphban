@@ -116,7 +116,7 @@ A point the reviewer could not check, such as an Apple test on a Linux reviewer,
 sign-off evidence as `{"kind": "note", "not_checked": "<the point>", "detail": "<why>"}`.
 The mark is stored on the item, and the sign-off is refused until a person settles the point
 at `POST /api/items/<id>/settle-not-checked` with `{"point": "<the point>", "reason": "..."}`.
-The reviewer then signs off again, and the verdict names who settled the point.
+The reviewer then signs off again, and the verdict names who settled the point. A mark needs the sign-off's `commit`, and a settlement is about that head only: after a send-back and a new push, the same point marked again needs a new settlement. A test command may not contain a backtick, because the verdict quotes it between backticks.
 
 ## 4. Connect the MCP client
 

@@ -248,3 +248,54 @@ def test_a_review_seat_key_records_the_run_through_sign_off(client, auth):
         "id": mine, "agent_id": me, "commit": rsk._SHA,
         "evidence": [{"kind": "test", "detail": "it works"}, RUN]})
     assert out["status"] == "done"
+
+
+def test_a_settlement_answers_only_for_the_head_it_checked(client, auth, request_, gh):
+    """Settle at head A, bounce, push head B, mark the same point again: the sign-off is
+    refused until a person settles it at B. Sabotage: have `_is_settled` ignore the commit."""
+    from tests.test_pr_verdict import NEW_HEAD, _bounce
+
+    item_id, rk, agent = request_
+    mark = {"kind": "note", "not_checked": "tests pass", "detail": "needs a Mac"}
+    err = _refusal(_sign(client, rk, agent, item_id, POINTS + [mark]))
+    assert err.get("rule_id") == "review.not_checked_settled", err
+    r = client.post(f"/api/items/{item_id}/settle-not-checked",
+                    json={"point": "tests pass", "reason": "passes on my Mac at A"},
+                    headers=auth)
+    assert r.status_code == 200 and r.json()["unsettled"] == [], r.text
+
+    gh.head = NEW_HEAD  # the builder pushed a fix after the send-back
+    assert _bounce(client, rk, agent, item_id)["status"] == "review"
+    assert _mcp(client, rk, "claim_review", {"agent_id": agent, "wait_seconds": 0})["claimed"]
+    err = _refusal(_sign(client, rk, agent, item_id, POINTS + [mark], commit=NEW_HEAD))
+    assert err.get("rule_id") == "review.not_checked_settled", err
+    assert NEW_HEAD[:12] in err["message"]
+    # The mark at B is stored: signing again without it is still refused.
+    err = _refusal(_sign(client, rk, agent, item_id, POINTS, commit=NEW_HEAD))
+    assert err.get("rule_id") == "review.not_checked_settled", err
+
+    r = client.post(f"/api/items/{item_id}/settle-not-checked",
+                    json={"point": "tests pass", "reason": "passes on my Mac at B"},
+                    headers=auth)
+    assert r.status_code == 200 and r.json()["unsettled"] == [], r.text
+    out = _mcp(client, rk, "sign_off", {"id": item_id, "agent_id": agent, "commit": NEW_HEAD,
+                                        "evidence": POINTS, "waive": WAIVE})
+    assert out["status"] == "done", out
+    body = gh.posted()[-1]["body"]
+    assert "passes on my Mac at B" in body and "passes on my Mac at A" not in body
+
+
+def test_a_mark_without_a_commit_is_refused(client, request_, gh):
+    item_id, rk, agent = request_
+    res = _call(client, rk, "sign_off", {
+        "id": item_id, "agent_id": agent, "waive": WAIVE,
+        "evidence": POINTS + [{"kind": "note", "not_checked": "tests pass", "detail": "x"}]})
+    err = _refusal(res)
+    assert err.get("rule_id") == "review.not_checked_settled" and "no commit" in err["message"]
+
+
+def test_a_command_with_a_backtick_is_refused(client, auth):
+    client.post("/api/projects", json={"name": "Alpha"}, headers=auth)
+    r = _no_ci(client, auth, command="make test `whoami`")
+    assert r.status_code == 422 and "backtick" in r.text, r.text
+    assert _no_ci(client, auth, command="make test $(whoami)").status_code == 200
