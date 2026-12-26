@@ -195,16 +195,28 @@ def test_a_call_through_an_alias_is_recorded_under_the_canonical_name(client, au
     # sending it (GRPH-1982); a token makes this the success path the schema describes.
     monkeypatch.setattr(up_svc.settings, "upstream_feedback_token", "tok_test")
     key = client.post("/api/api-keys", json={"name": "aliased"}, headers=auth).json()
-    client.post("/api/mcp", headers={"X-API-Key": key["plaintext"]},
-                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                      "params": {"name": "report_agentledger_issue",
-                                 "arguments": {"title": "via the old name"}}})
+    # Judge only THIS call: set aside whatever an earlier test in the worker recorded, and
+    # put it back afterwards so the shard's probe data is the union it was.
+    earlier = {n: set(keys) for n, keys in schema_probe._seen.items()}
+    schema_probe._seen.pop("report_graphban_issue", None)
+    schema_probe._seen.pop("report_agentledger_issue", None)
+    try:
+        r = client.post("/api/mcp", headers={"X-API-Key": key["plaintext"]},
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": "report_agentledger_issue",
+                                         "arguments": {"component": "grph",
+                                                       "title": "via the old name",
+                                                       "type": "bug", "detail": "steps here"}}})
+        assert not r.json()["result"].get("isError"), r.json()
 
-    assert "report_graphban_issue" in schema_probe._seen
-    assert "report_agentledger_issue" not in schema_probe._seen, (
-        "the probe filed the call under the alias; a tool reached only by its old name "
-        "would read as never exercised"
-    )
+        assert "report_graphban_issue" in schema_probe._seen
+        assert "report_agentledger_issue" not in schema_probe._seen, (
+            "the probe filed the call under the alias; a tool reached only by its old name "
+            "would read as never exercised"
+        )
+    finally:
+        for n, keys in earlier.items():
+            schema_probe._seen.setdefault(n, set()).update(keys)
 
 
 def test_answer_grill_emits_graded(client, auth, monkeypatch):
