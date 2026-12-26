@@ -1092,6 +1092,7 @@ def _doctor_cli(home, monkeypatch, capsys, report, code, *argv):
         returncode, stdout, stderr = code, report, ""
 
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # Windows reads USERPROFILE, not HOME
     monkeypatch.setattr("gban.doctor.shutil.which", lambda name: "/usr/bin/gbfleet")
     monkeypatch.setattr("gban.doctor.subprocess.run", lambda *a, **kw: Done())
     monkeypatch.setattr("gban.doctor.authenticated", lambda url: _Server())
