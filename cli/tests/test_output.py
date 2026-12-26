@@ -204,6 +204,14 @@ def test_wrap_to_width_never_wraps_a_command():
             assert len(line) <= 60
 
 
+def test_not_checked_is_wrapped_and_its_heading_styled_like_the_other_parts():
+    out = output.Output(not_checked=[output.NotChecked("the server " * 8, "no network")])
+    plain = output.render(out, width=30)
+    assert all(len(line) <= 30 for line in plain.splitlines())
+    assert "\x1b[" not in plain
+    assert f"\x1b[1;36m{output.NOT_CHECKED}:\x1b[0m" in output.render(out, color=True)
+
+
 def test_unreachable_and_expired_signin_use_shared_layout(monkeypatch, capsys):
     """A failure partway prints Result / Needs attention / Details / Next, no traceback."""
     from gban import cli as cli_mod

@@ -260,7 +260,7 @@ def emit(out: Output, stream=None, *, limit: int = LIST_LIMIT) -> None:
 
 def render(out: Output, *, limit: int = LIST_LIMIT, width: int | None = None,
            color: bool = False) -> str:
-    """Lay ``out`` out in the four parts, leaving out each empty one.
+    """Lay ``out`` out in up to five parts, leaving out each empty one.
 
     ``width`` wraps prose to that many columns; a command line is never wrapped, so it can
     be copied as printed. ``color`` styles the part headings only — every word stands
