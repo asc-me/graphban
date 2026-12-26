@@ -63,6 +63,7 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta
+from typing import Callable
 from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
@@ -819,7 +820,7 @@ def _outside_note(item: Item, detail: str) -> None:
 
 
 def close_not_reviewed(db: Session, item: Item, state: str, at: datetime | None,
-                       head: str = "", defer=None) -> None:
+                       head: str = "", *, defer: Callable) -> None:
     """The pull request merged or closed before a verdict: the item closes as not reviewed.
 
     `done` with `resolution.kind = not_reviewed`, and no reviewer, so it never reads as
@@ -842,8 +843,9 @@ def close_not_reviewed(db: Session, item: Item, state: str, at: datetime | None,
     # Through `update_item`, the one gated writer of `done` (test_gated_completion): a
     # resolution is its closure without delivery, which needs no attestation and is never
     # a sign-off.
-    # `defer` holds what closing sets off (the work `update_item` runs once an item is done)
-    # until the pass has committed the close; None runs it inline.
+    # `defer` holds what closing sets off (the model calls `update_item` makes once an item
+    # is done) until the pass has read every pull request and committed: run inline, they
+    # can take minutes and would hold up the pass that reads CI.
     items_svc.update_item(
         db, item.id, defer=defer, status="done",
         resolution={"kind": items_svc.NOT_REVIEWED, "pr_state": state,
@@ -873,7 +875,7 @@ def _back_to_review(item: Item, head: str) -> None:
 
 
 def apply_outside_pull(db: Session, item: Item, *, head: str,
-                       outcome: tuple[str, datetime] | None, defer=None) -> str:
+                       outcome: tuple[str, datetime] | None, defer: Callable) -> str:
     """Act on one read of an outside item's pull request. Returns what happened:
     `closed`, `returned`, `held`, `recorded` or `unchanged`. Does not commit."""
     if item.status == "done":
@@ -918,7 +920,24 @@ def apply_outside_pull(db: Session, item: Item, *, head: str,
 
 
 def _poll_outside(db: Session, clock: float) -> None:
-    """Read the pull request of every open outside item; see `apply_outside_pull`."""
+    """Read the pull request of every open outside item; see `apply_outside_pull`.
+
+    What a close sets off is collected and run only once the whole pass has finished and
+    committed, also when it stops early for a rate limit, each job on its own: a job that
+    fails is logged and neither stops the others nor undoes a close."""
+    committed: list = []
+    try:
+        _read_outside(db, clock, committed)
+    finally:
+        for job in committed:
+            try:
+                job()
+            except Exception:  # noqa: BLE001 - the close is committed; this cannot undo it
+                logger.warning("outside review: work set off by a close failed", exc_info=True)
+
+
+def _read_outside(db: Session, clock: float, committed: list) -> None:
+    """The reads of `_poll_outside`. A close's jobs reach `committed` only after its commit."""
     if clock < _read_backoff():
         return
     holders: dict[tuple[str, str, str], _Holder] = {}
@@ -960,16 +979,11 @@ def _poll_outside(db: Session, clock: float) -> None:
         _clear_observation(db, key)
         body = got[0] if isinstance(got[0], dict) else {}
         head = _nested_sha(body.get("head"))
-        after_commit: list = []
+        pending: list = []
         apply_outside_pull(db, item, head=head, outcome=pull_outcome(body),
-                           defer=after_commit.append)
+                           defer=pending.append)
         db.commit()
-        for job in after_commit:
-            try:
-                job()
-            except Exception:  # noqa: BLE001 - the close is committed; this cannot undo it
-                logger.warning("outside review: work after closing %s failed", item.id,
-                               exc_info=True)
+        committed.extend(pending)
 
 
 # ---- the GitHub holder (GRPH-2857, GRPH-P136 "GitHub") -------------------------------------

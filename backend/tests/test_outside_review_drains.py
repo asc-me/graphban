@@ -63,8 +63,11 @@ def _bounce(db, item: Item) -> Item:
 
 def _read(db, item: Item, head: str, outcome=None) -> str:
     db.refresh(item)
-    got = ci_pull.apply_outside_pull(db, item, head=head, outcome=outcome)
+    jobs: list = []
+    got = ci_pull.apply_outside_pull(db, item, head=head, outcome=outcome, defer=jobs.append)
     db.commit()
+    for job in jobs:
+        job()
     db.refresh(item)
     return got
 
@@ -261,3 +264,55 @@ def test_the_poll_closes_an_item_whose_pr_merged_before_a_verdict(db, monkeypatc
     got = db.get(Item, item.id)
     assert got.status == "done" and got.resolution["kind"] == items_svc.NOT_REVIEWED
     assert got.reviewed_by is None
+
+
+def test_closing_work_runs_after_the_last_pr_is_read_and_a_failing_job_undoes_nothing(
+        db, monkeypatch):
+    """Two outside PRs merged before a verdict. Each close sets off a job that fails and
+    one that records how many PRs had been read when it ran. Both run only after the last
+    read; the failure stops neither the pass nor the other job, and undoes neither close."""
+    first = _outside(db)
+    second = _outside(db, pr="https://github.com/acme/widgets/pull/8")
+    reads: list[str] = []
+    ran: list[int] = []
+
+    class _Resp:
+        status_code = 200
+        headers: dict = {}
+
+        def json(self):
+            return {"state": "closed", "merged_at": "2026-12-25T10:00:00Z",
+                    "closed_at": "2026-12-25T10:00:00Z", "head": {"sha": _sha("h1")}}
+
+    def get(url, headers=None, timeout=None):
+        reads.append(url)
+        return _Resp()
+
+    real = items_svc.update_item
+
+    def update_item(db_, item_id, defer=None, **fields):
+        out = real(db_, item_id, defer=defer, **fields)
+        if fields.get("status") == "done" and defer is not None:
+            def boom():
+                raise RuntimeError("enrichment failed")
+            defer(boom)
+            defer(lambda: ran.append(len(reads)))
+        return out
+
+    from app.config import settings
+    ci_pull.reset_state()
+    monkeypatch.setattr(settings, "github_token", "test-token", raising=False)
+    monkeypatch.setattr(ci_pull.httpx, "get", get)
+    monkeypatch.setattr(ci_pull.items_svc, "update_item", update_item)
+    try:
+        ci_pull.run_once(db, now=1000.0)
+    finally:
+        ci_pull.reset_state()
+    # The CI pass reads the PRs too; the outside pass reads each once more, last.
+    assert reads[-2:] == ["https://api.github.com/repos/acme/widgets/pulls/7",
+                          "https://api.github.com/repos/acme/widgets/pulls/8"]
+    assert ran == [len(reads), len(reads)]
+    db.expire_all()
+    for it in (first, second):
+        got = db.get(Item, it.id)
+        assert got.status == "done" and got.resolution["kind"] == items_svc.NOT_REVIEWED
