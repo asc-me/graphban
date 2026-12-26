@@ -15,6 +15,7 @@ import json
 import re
 import time
 from collections.abc import Sequence
+from typing import NoReturn
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, case, func, or_, select, update
@@ -660,10 +661,7 @@ def register_agent(db: Session, *, project_id: str, api_key, label: str = "",
     if is_signin_credential(api_key):
         # GRPH-3073. The dispatcher refuses this by name; the service refuses it too, since a
         # sign-in credential resolves to no role and would otherwise fall through to a default.
-        from app.errors import Refused
-        raise Refused(403, "register_agent is not available to a signed-in client",
-                      rule_id="review.role_gated_tools",
-                      hint="use an API key or a fleet seat to join a fleet")
+        _signin_refused("register_agent")
     seat = None
     if enrolment_code:
         seat = consume_enrolment(db, code=enrolment_code, project_id=project_id,
@@ -2016,6 +2014,9 @@ def check_tool_role(db: Session, *, tool: str, api_key, agent_id: str | None,
     role, resolved = role_for_call(db, api_key=api_key, agent_id=agent_id)
     if role == "*":
         return
+    if role == SIGNIN_ROLE:
+        _check_signin_call(tool, args)
+        return
 
     who = resolved or f"key {getattr(api_key, 'name', '') or getattr(api_key, 'id', '?')}"
 
@@ -2033,12 +2034,6 @@ def check_tool_role(db: Session, *, tool: str, api_key, agent_id: str | None,
             )
 
     required = TOOL_ROLES.get(tool)
-    if role == SIGNIN_ROLE and signin_refuses(tool):
-        # GRPH-3073. A sign-in credential holds no role, so every tool it is refused needs
-        # one it lacks — including `register_agent` and the others no role map names. It
-        # rides the role refusal below rather than a raise of its own: the dispatcher stamps
-        # that one with `review.role_gated_tools`.
-        required = required or ROLES
     if role == "unidentified" and (required or (tool == "update_item"
                                                 and (args or {}).get("status") in _BEYOND_WORKER)
                                   or (tool == "update_item" and _writes_branch(args))
@@ -2074,14 +2069,12 @@ def check_tool_role(db: Session, *, tool: str, api_key, agent_id: str | None,
         )
 
     # The argument-level ceiling. A worker may call `update_item`; it may not write `done`.
-    # A signed-in client (GRPH-3073) is held to it too, or it could finish work through the
-    # door `sign_off` closes to it.
-    if tool == "update_item" and role in ("worker", SIGNIN_ROLE):
+    if tool == "update_item" and role == "worker":
         status = (args or {}).get("status")
         if status in _BEYOND_WORKER:
             raise authz.Forbidden(
                 f"update_item(status={status!r}) is beyond the worker ceiling; "
-                f"{who} is registered as {role!r}",
+                f"{who} is registered as 'worker'",
                 hint="move it to 'review'; the self-review ban gates sign-off",
             )
 
@@ -2091,10 +2084,10 @@ def check_tool_role(db: Session, *, tool: str, api_key, agent_id: str | None,
     # GRPH-2006: `clear_branch` is the explicit clear, and the same rewrite.
     if tool == "update_item" and (str((args or {}).get("branch") or "").strip()
                                   or (args or {}).get("clear_branch") is True):
-        if role in ("worker", SIGNIN_ROLE):
+        if role == "worker":
             raise authz.Forbidden(
                 f"update_item(branch=…) is planner/supervisor work; "
-                f"{who} is registered as {role!r}",
+                f"{who} is registered as 'worker'",
                 hint="a planner or the supervisor that cut the tree retargets the branch",
             )
         if role == "unidentified":
@@ -2116,6 +2109,35 @@ def check_tool_role(db: Session, *, tool: str, api_key, agent_id: str | None,
                 f"{who} is registered as 'worker'",
                 hint="release_item does not write `done`; the self-review ban gates sign-off",
             )
+
+
+#: The rule a signed-in client's refusals name (GRPH-3073, `services/rules.py`).
+SIGNIN_RULE = "keys.signin_core_tools"
+
+
+def _signin_refused(tool: str, why: str = "") -> NoReturn:
+    """Refuse a signed-in client `tool`, naming `SIGNIN_RULE` (the one raise for the rule)."""
+    from app.errors import Refused
+
+    raise Refused(403, f"{tool} is not available to a signed-in client{why}",
+                  rule_id=SIGNIN_RULE,
+                  hint="a signed-in client has no planner or worker role; use an API key "
+                       "or a fleet seat for fleet work")
+
+
+def _check_signin_call(tool: str, args: dict | None) -> None:
+    """The whole gate for a signed-in client (GRPH-3073): the core tools and nothing else.
+
+    It holds no role, so the fleet's tools refuse it, and the ceilings a worker is held to
+    hold it too — `update_item` may not write `done` or the branch, or the client could
+    finish work through the door `sign_off` closes to it.
+    """
+    if signin_refuses(tool):
+        _signin_refused(tool)
+    if tool == "update_item" and (args or {}).get("status") in _BEYOND_WORKER:
+        _signin_refused(tool, f" with status {(args or {}).get('status')!r}")
+    if tool == "update_item" and _writes_branch(args):
+        _signin_refused(tool, " with a branch write")
 
 
 def _writes_branch(args: dict | None) -> bool:
@@ -2200,9 +2222,6 @@ def tools_off_limits(role: str) -> list[str]:
 
 
 def _hint_for(tool: str, role: str) -> str:
-    if role == SIGNIN_ROLE:
-        return ("a signed-in client has no planner or worker role; use an API key or a "
-                "fleet seat for fleet work")
     if role == "worker":
         return "your work moves to review; the self-review ban gates sign-off"
     if role == "planner":
