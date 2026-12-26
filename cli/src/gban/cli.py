@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1003,8 +1004,8 @@ def cmd_adopt(args) -> int:
             return code
         # Guided: the plan above, then one question; a yes runs exactly what --apply runs.
         if not _adopt_ask(args, "Apply these changes? [y/N] "):
-            print(f"{PROG}: nothing was applied and nothing written. `{PROG} adopt --apply` "
-                  "applies this plan", file=sys.stderr)
+            print(f"{PROG}: nothing was applied and nothing written. "
+                  f"`{_adopt_command(args, '--apply')}` applies this plan", file=sys.stderr)
             return 0
     code, doc, human = _adopt_apply(args, repo, client, url, project, how, create, target,
                                     pack, install)
@@ -1390,7 +1391,8 @@ def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre
             # Stop here, and record what was written so far: `--undo` reverses a partial
             # apply the same way as a complete one.
             manifest.settle("stopped", step=step, why=f"{type(exc).__name__}: {exc}")
-            output_mod.emit(_adopt_stopped(step, exc, done, manifest.path), sys.stderr)
+            output_mod.emit(_adopt_stopped(step, exc, done, manifest.path,
+                                           _adopt_command(args, "--apply")), sys.stderr)
             return 1, {"ok": False, "applied": False, "project": project or None,
                        "stopped_at": step, "done": done, "error": str(exc),
                        "manifest": str(manifest.path), "undo": f"{PROG} adopt --undo"}, ""
@@ -1416,11 +1418,41 @@ def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre
                   "import_run": (run or {}).get("id"), "rules": trial, **made}, "\n".join(human)
 
 
-def _adopt_stopped(step: str, exc: Exception, done: list[str], manifest_path) -> "output_mod.Output":
+def _adopt_command(args, *flags: str, project: str | None = None) -> str:
+    """`gban adopt` as this run was typed, with `flags` added: a command the plan prints has
+    to do what the plan said, so it carries every option that decides it (GRPH-3094).
+
+    Carried: `--server` and `--project` when the FLAG was typed (a value from the environment
+    or the settings file is still there for the next run), a `--scope` that is not the
+    default, and `--no-install`, `--no-permissions`, `--no-report`. `project` names another
+    project instead of the typed one. Not carried: `--json`, `--yes`, `--verbose`, `--all`
+    and `--apply` — each is one run's own, and the caller adds the ones it means. Every word
+    is shell-quoted, so the line runs as printed."""
+    words = [PROG, "adopt"]
+    server = getattr(args, "server", None)
+    if server:
+        words += ["--server", str(server)]
+    if project is None and _project_flag(args):
+        project = str(args.project)
+    if project:
+        words += ["--project", project]
+    scope = getattr(args, "scope", None)
+    if scope and scope != "user":
+        words += ["--scope", str(scope)]
+    words += [flag for flag, dest in (("--no-install", "no_install"),
+                                      ("--no-permissions", "no_permissions"),
+                                      ("--no-report", "no_report")) if getattr(args, dest, False)]
+    return " ".join(shlex.quote(w) for w in [*words, *flags])
+
+
+def _adopt_stopped(step: str, exc: Exception, done: list[str], manifest_path,
+                   again_cmd: str = "") -> "output_mod.Output":
     """An apply that stopped partway, in the shared layout: the step it stopped at first,
-    what was already done, and the commands to put it back or to start again."""
+    what was already done, and the commands to put it back or to start again. `again_cmd` is
+    the apply as this run was typed (`_adopt_command`), so starting again adopts onto the
+    same project with the same options."""
     undo = output_mod.Step(f"{PROG} adopt --undo", "put back what the adopt changed so far")
-    again = output_mod.Step(f"{PROG} adopt --apply",
+    again = output_mod.Step(again_cmd or f"{PROG} adopt --apply",
                             "adopt again once the cause is fixed (after the undo)")
     return output_mod.Output(
         result=f"{PROG} adopt stopped at step `{step}`: {exc}",
@@ -1606,8 +1638,9 @@ def _adopt_plan_text(args, repo: Path, project: str, url: str, planned: dict) ->
     shown = _project_label(args, project)
     if getattr(args, "verbose", False):
         return "\n".join(_adopt_plan_lines(repo, project, url, planned, verbose=True,
-                                           shown=shown))
-    return output_mod.render(_adopt_plan_summary(repo, project, url, planned, shown),
+                                           shown=shown,
+                                           apply_cmd=_adopt_command(args, "--apply")))
+    return output_mod.render(_adopt_plan_summary(repo, project, url, planned, shown, args),
                              width=output_mod.terminal_width(),
                              color=output_mod.use_color())
 
@@ -1626,10 +1659,15 @@ def _adopt_rules_words(rec: dict) -> str:
 
 
 def _adopt_plan_summary(repo: Path, project: str, url: str, planned: dict,
-                        shown: str) -> "output_mod.Output":
+                        shown: str, args) -> "output_mod.Output":
     """`gban adopt` without --apply, summarised by group: which project, then what changes in
     the repository, in home config and in services (GRPH-3094). Short by construction: the
-    longest lists are counts, and `--verbose` lists each file."""
+    longest lists are counts, and `--verbose` lists each file.
+
+    Every command it prints is built from this run's own options (`_adopt_command`), so the
+    printed `--apply` does what this plan says. Next is the run order: look at every file
+    first if wanted, then apply. Another project to join is a different plan, not a step of
+    this one, so it is said before the details with its own command."""
     target = planned.get("project") or {}
     action = target.get("action")
     if action == "create":
@@ -1656,15 +1694,12 @@ def _adopt_plan_summary(repo: Path, project: str, url: str, planned: dict,
         D("Rules", _adopt_rules_words(planned.get("recommendation") or {})),
         D("Stays outside Graphban", f"{len(planned['outside'])} items"),
     ]
-    steps = [output_mod.Step(f"{PROG} adopt --apply", "make these changes"),
-             output_mod.Step(f"{PROG} adopt --verbose", "list every file it will change")]
-    could_join = [c for c in target.get("could_join") or [] if re.fullmatch(r"[\w.-]+", str(c))]
-    if action == "create" and could_join:
-        steps.append(output_mod.Step(f"{PROG} adopt --project {could_join[0]}",
-                                     "add this repository to an existing project instead"))
+    steps = [output_mod.Step(_adopt_command(args, "--verbose"),
+                             "optional: list every file it will change"),
+             output_mod.Step(_adopt_command(args, "--apply"), "make these changes")]
     return output_mod.Output(
         result=f"Adopt {repo}: {which}. Nothing is written until --apply.",
-        problems=_adopt_plan_problems(planned), details=details, next=steps)
+        problems=_adopt_plan_problems(planned, args), details=details, next=steps)
 
 
 def _adopt_clash_words(entry: dict) -> str:
@@ -1677,11 +1712,34 @@ def _adopt_clash_words(entry: dict) -> str:
             + f"; that repo's {who} will point here until it is re-adopted")
 
 
-def _adopt_plan_problems(planned: dict) -> list:
+#: A default plan names this many of the projects the repository could join; the rest are
+#: counted (PRD-151: a line of sixty project ids is not read).
+JOINABLE_SHOWN = 3
+
+
+def _adopt_plan_problems(planned: dict, args) -> list:
     """Every warning and unknown the full plan carries, as problems the default plan puts
-    before its details: a summary never hides what the person should know before --apply."""
+    before its details: a summary never hides what the person should know before --apply.
+
+    First the one choice that outlasts an undo: a project that would be made although others
+    could take the repository. It comes with the plan for the other answer, a command of its
+    own and not a step after the apply."""
     P, S = output_mod.Problem, output_mod.Step
     problems, named = [], set()
+    target = planned.get("project") or {}
+    joinable = [str(c) for c in target.get("could_join") or []]
+    if target.get("action") == "create" and joinable:
+        more = len(joinable) - JOINABLE_SHOWN
+        # An id is a slug; one that is not is never put in a command a person copies.
+        first = next((c for c in joinable if re.fullmatch(r"[\w.-]+", c)), "")
+        problems.append(P(
+            f"no project lists this repository, so a new one named {target['name']} will be "
+            "created. It could join an existing project instead: "
+            + ", ".join(joinable[:JOINABLE_SHOWN])
+            + (f" and {more} more, which --verbose lists" if more > 0 else ""),
+            S(_adopt_command(args, project=first),
+              f"plan adding this repository to {first} instead of making a project")
+            if first else "plan again with --project and the id of the project to join"))
     for e in planned["home_entries"]:
         if e.get("replaces") and e["config"] not in named:
             named.add(e["config"])
@@ -1691,7 +1749,7 @@ def _adopt_plan_problems(planned: dict) -> list:
     rec = planned.get("recommendation") or {}
     if rec.get("state") == "unknown" and not rec.get("governed"):
         problems.append(P(f"rules: unknown — {rec.get('reason') or 'the preview failed'}",
-                          S(f"{PROG} adopt", "plan again once the cause is fixed")))
+                          S(_adopt_command(args), "plan again once the cause is fixed")))
     if not planned["pack_read"]:
         problems.append(P("pack paths: unknown: the server's pack could not be read, so it is "
                           "not known which of your files the pack leaves as they are",
@@ -1755,7 +1813,7 @@ def _would_words(would: list[dict]) -> list[str]:
 
 
 def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
-                      verbose: bool = False, shown: str = "") -> list[str]:
+                      verbose: bool = False, shown: str = "", apply_cmd: str = "") -> list[str]:
     """`gban adopt` without --apply: every item --apply would touch, and what stays outside.
     The first lines name the server, the project and how it was matched (GRPH-2442); the
     skills are one line unless `verbose`. `shown` is the project as a person reads it, id and
@@ -1830,7 +1888,7 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
         human += _adopt_level_lines(rec)
     human.append("     stays outside Graphban:")
     human += [f"       {o}" for o in planned["outside"]]
-    human.append(f"     `{PROG} adopt --apply` does it, in this order: "
+    human.append(f"     `{apply_cmd or f'{PROG} adopt --apply'}` does it, in this order: "
                  + ", ".join(planned["steps"]))
     return human
 
