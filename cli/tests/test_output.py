@@ -207,3 +207,23 @@ def test_adopt_plan_is_capped_at_25_lines_with_groups_counted():
     lines = cli._adopt_plan_lines(Path("/r"), "p", "http://x", planned)
     assert len(lines) <= cli.PLAN_LINE_LIMIT
     assert any("40 repo files" in l for l in lines)
+
+
+def test_unreachable_and_expired_signin_use_shared_layout(monkeypatch, capsys):
+    """A failure partway prints Result / Needs attention / Details / Next, no traceback."""
+    from gban import cli as cli_mod
+    from gban.client import NoSession, Unreachable
+
+    for exc, code, fix in ((Unreachable("connection refused"), cli_mod.EXIT_UNREACHABLE, "gban doctor"),
+                           (NoSession("session expired"), cli_mod.EXIT_NO_SESSION, "gban login")):
+        def boom(args, _e=exc):
+            raise _e
+        monkeypatch.setitem(cli_mod.COMMANDS, "agents", boom)
+        monkeypatch.setattr(cli_mod, "_poll", lambda a: None)
+        monkeypatch.setattr(cli_mod, "_adopt_keys", lambda a: None)
+        assert cli_mod.main(["agents"]) == code
+        err = capsys.readouterr().err
+        assert err.splitlines()[0].startswith("gban agents stopped:")
+        for part in ("Needs attention:", "Details:", "Next:", f"  {fix}"):
+            assert part in err
+        assert "Traceback" not in err
