@@ -387,13 +387,28 @@ def _span(seconds: float) -> str:
     return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
 
 
+def this_host() -> str:
+    """The id saved for this machine, which a session's record names, or "" when unreadable."""
+    from .supervisor import saved_host_id  # supervisor is not imported at load: a cycle
+    try:
+        return saved_host_id()
+    except OSError:
+        return ""
+
+
 def decide(rework: Rework | None, adapter: str, *, now: float | None = None,
-           within: float | None = None) -> Decision:
+           within: float | None = None, host: str | None = None,
+           held: Callable[[str], bool | None] | None = None) -> Decision:
     """Resume the builder's session, or start fresh and say why.
 
     Every "cannot tell" answer is fresh: a missing count, a missing last-turn time, a
     session recorded by another adapter. A fresh start costs only the warm context; a
     resume on a guess writes into a session nobody chose.
+
+    `host` is this machine's saved id (None reads it). A CLI keeps a session on the machine
+    that ran it (GRPH-3101), so one recorded on another host is fresh. When the record names
+    no host, or this machine's id is unreadable, `held` is asked whether the session is
+    stored here: False is fresh, and None (the adapter cannot tell) resumes.
     """
     if rework is None or not rework.reason:
         return Decision(False, why="the item was not sent back")
@@ -406,6 +421,11 @@ def decide(rework: Rework | None, adapter: str, *, now: float | None = None,
     if sid is None:
         return Decision(False, why=f"the session belongs to {session.get('adapter') or '?'}, "
                                    f"and this child runs on {adapter}")
+    made_on = str(session.get("host") or "").strip()
+    here = (this_host() if host is None else host) if made_on else ""
+    if made_on and here and made_on != here:
+        return Decision(False, why=f"the session belongs to another host ({made_on}; this "
+                                   f"host is {here})")
     if session.get("context_full"):
         return Decision(False, why=f"{adapter} reported the session's context is full")
     resumes = session.get("resumes")
@@ -421,6 +441,9 @@ def decide(rework: Rework | None, adapter: str, *, now: float | None = None,
     if age > limit:
         return Decision(False, why=f"the session's last turn was {_span(age)} ago, past the "
                                    f"{_span(limit)} window")
+    if not (made_on and here) and held is not None and held(sid) is False:
+        return Decision(False, why=f"the session is not on this host: {adapter} has no "
+                                   f"stored session {sid} here")
     return Decision(True, session_id=sid)
 
 
@@ -604,13 +627,14 @@ def _rewrite(path: Path, text: str) -> None:
 
 
 def factory(inner, rework: Rework | None, *, post: Callable[..., object] | None = None,
-            applied: Applied | None = None):
+            applied: Applied | None = None, host: str | None = None):
     """`inner`, with the warm-rework decision applied to the launch it builds for the item.
 
     `inner` is returned untouched for a first build. Otherwise the launch it builds for the
     seat bound to `rework.item` is either changed to resume the builder's session — the
     resume turn replaces the instruction, and `post` records the resume on the attempt
     record — or left fresh, with every earlier attempt's notes appended to the instruction.
+    `host` is this machine's saved id, as `decide` takes it.
     A review-only seat and a seat bound to another item pass through.
     """
     if rework is None:
@@ -624,7 +648,8 @@ def factory(inner, rework: Rework | None, *, post: Callable[..., object] | None 
         if state.force_fresh:
             decision = Decision(False, why=state.force_fresh)
         else:
-            decision = decide(rework, launch.adapter)
+            decision = decide(rework, launch.adapter, host=host,
+                              held=lambda sid: adapters.holds_session(launch, sid))
         path = Path(instruction_file)
         earlier = earlier_work(rework, tree)
         if earlier:

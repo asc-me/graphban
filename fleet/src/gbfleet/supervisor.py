@@ -7565,6 +7565,12 @@ def _session_post(child: Child) -> dict:
     if not found:
         return {}
     post = {**found, "last_turn_at": datetime.now(timezone.utc).isoformat()}
+    # GRPH-3101. The CLI keeps the session on the machine that ran it, so the drain that
+    # takes the rework has to know which one. Unreadable is left out: "not recorded".
+    try:
+        post["session_host"] = saved_host_id()
+    except OSError:
+        pass
     # GRPH-2447. The adapter's OWN "context is full" signal, read by its module off what the
     # CLI printed. Posted only when it said so: the rework after it starts fresh. Absent is
     # "no signal", which leaves the resume cap as the only limit.
