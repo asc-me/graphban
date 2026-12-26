@@ -917,3 +917,40 @@ def test_p142_contracts_does_not_wait_on_citations(client, auth, monkeypatch):
     by = {p["section"]: p for p in dry["proposals"]}
     deps = [d["section"] for d in by["Contracts for people"]["depends_on"]]
     assert "Citations in every body" not in deps, by["Contracts for people"]["depends_on"]
+
+
+# GRPH-3167. GRPH-P152's S1 adds the four categories; S2 writes a record per category and
+# S3 sends each new category. Neither names S1's heading, so both started beside it.
+def test_p152_sections_that_act_on_the_added_categories_depend_on_s1(client, auth):
+    """Sabotage: stop filling `added` in `propose_introduced_links` and S2 and S3 come back
+    with no dependency on S1 (asserted below)."""
+    from pathlib import Path
+
+    from tests.test_decompose_corpus import read_corpus
+
+    path = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P152.md"
+    _prd_id, _version, body = read_corpus(path)
+    by = _dry(client, auth, body)
+    s1 = "S1. Categories and the scan record"
+    for section in ("S2. Scanner scripts", "S3. Scan health in the stack report"):
+        deps = {d["section"]: d for d in by[section]["depends_on"]}
+        assert s1 in deps, by[section]["depends_on"]
+        assert "adds the categories" in deps[s1]["why"], deps[s1]
+    assert {d["section"] for d in by[s1]["depends_on"]} == set(), by[s1]["depends_on"]
+
+
+def test_an_added_noun_needs_the_heading_and_the_add_clause():
+    order = ["Categories", "Scripts", "Other"]
+    bodies = {"Categories": "- Add the four categories to `CATEGORIES`.",
+              "Scripts": "One script per category.",
+              "Other": "Nothing relevant here."}
+    edges = prd_svc.propose_introduced_links(order, bodies, set(order), [])
+    assert [(e["section"], e["depends_on"]) for e in edges] == [("Scripts", "Categories")]
+    # A heading that does not carry the noun adds nothing a later section waits on.
+    bodies2 = {**bodies}
+    edges = prd_svc.propose_introduced_links(["Setup", "Scripts"],
+                                             {"Setup": bodies2["Categories"],
+                                              "Scripts": bodies2["Scripts"]},
+                                             {"Setup", "Scripts"}, [])
+    assert edges == []
+    assert prd_svc._added_nouns("Add the categories as rows.") == []

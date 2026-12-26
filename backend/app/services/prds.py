@@ -7108,12 +7108,116 @@ def _prose_subsystem_names(text: str) -> list[str]:
             line = body[body.rfind("\n", 0, match.start()) + 1:match.start()]
             if not _CLAUSE_OPENS.search(line):
                 continue
+            if _inflected_verb_and_object(token, match.group(2)):
+                continue
+            if _plain_english_verb(token) or low in _PLAIN_MODIFIERS:
+                continue
         seen.add(low)
         out.append(token)
     return out
 
 
-def _prose_subsystem_files(text: str, edges) -> list[tuple[str, str]]:
+#: Verbs a spec uses for what a tool does to its data, in their base form. Each is also a
+#: likely function name, and in prose it is the verb (GRPH-3167). The tracker's own verbs
+#: are not here: "decompose lists" names the function (GRPH-2756).
+_PLAIN_VERBS = frozenset("""
+accept add append apply assert attach build cache call cancel catch change check choose
+clean clear clone close collect combine compare compile compute convert copy count cover
+create decode define delete detect disable discard download drop dump emit enable encode
+ensure exclude execute export extend extract fetch fill filter find flush format generate
+handle hide ignore import include index insert inspect install keep label limit link list
+load lock log lookup map mark match merge move name normalize notify open order parse
+pass patch pick post print process prune publish pull purge push query queue raise read
+reject reload remove rename render repeat replace report request require reset resolve
+restore retry return run save scan schedule search select send serve set share show skip
+sort split start stop store submit sync test throw trace track trim unlock update upload
+use validate verify visit wait walk watch wrap write yield
+""".split())
+
+#: Words that stand before a noun or join two clauses, and are never the subject of the
+#: work (GRPH-3167). P142's "returns both fields as empty lists" is an adjective and a
+#: noun; `empty` is a function in one web file, and the section got that file.
+_PLAIN_MODIFIERS = frozenset("""
+about above across again against almost along already although always among another
+anything around because behind below beside between beyond blank current currently
+default different directly double during either empty everything exactly except existing
+explicit explicitly final finally first fresh fully inside instead invalid itself later
+least merely missing multiple neither never often outside previous previously quite
+rather really second several simply since single sometimes stale still their themselves
+these third those though through throughout toward towards under unless until usually
+valid whether while whose within without
+""".split())
+
+
+def _plain_english_verb(word: str) -> bool:
+    """Whether a plain `word` is an ordinary English verb, in any of its regular forms.
+
+    GRPH-3167. "find, parse or match files", "A tool must match files" and the bullet
+    "Match files by glob." are a verb and its object. `match` opens its clause each time
+    and "files" is in `_PROSE_ACTOR`'s verb list, so the base form read as a function
+    `match` that files something, the same way "matches files" did. The form of the two
+    words cannot tell "match files" from "decompose lists"; what the word is can. A word
+    in `_PLAIN_VERBS` is the function only where the text writes it as code: backticked,
+    called, or spelled as a name (`match_files`). Those never reach this reading.
+    """
+    low = word.lower()
+    if low in _PLAIN_VERBS:
+        return True
+    stems: list[str] = []
+    for ending in ("ing", "ed", "es", "s", "d"):
+        if low.endswith(ending) and len(low) - len(ending) >= 3:
+            stem = low[:-len(ending)]
+            stems.append(stem)
+            if ending in ("ing", "ed"):
+                stems.append(stem + "e")
+                if len(stem) >= 4 and stem[-1] == stem[-2]:
+                    stems.append(stem[:-1])
+    if low.endswith(("ies", "ied")):
+        stems.append(low[:-3] + "y")
+    return any(stem in _PLAIN_VERBS for stem in stems)
+
+
+def _inflected_verb_and_object(word: str, verb: str) -> bool:
+    """Whether a plain `word` before `verb` is itself a verb, and `verb` its object noun.
+
+    GRPH-3167. P152 says a wrapped tool "finds, parses or matches files". `matches` opens
+    its clause after "or" and "files" is in `_PROSE_ACTOR`'s verb list, so the phrase read
+    as a function `matches` that files something, and `gb_after_file_edit.py`, which
+    defines a `matches`, was placed on two sections. An English subject in its -s form is
+    a plural noun, and a plural subject takes the bare verb ("matches file"), not "files":
+    two -s words in a row are a verb and its object. A singular noun ending in "ss" or
+    "us" ("process", "status") is not an -s form. A name written as code (`matches`,
+    `match_files`) never reaches this reading.
+    """
+    low, verb_low = word.lower(), verb.lower()
+    if not verb_low.endswith("s") or verb_low.endswith("ss"):
+        return False
+    return low.endswith("s") and not low.endswith(("ss", "us", "is"))
+
+
+#: A file written out with its directory: "cli/src/gban/setup.py". Group 2 is the file's
+#: name without its extension, group 3 the extension.
+_WRITTEN_FILE = re.compile(
+    r"(?<![\w./-])((?:[\w.-]+/)+([\w-]+)\.([A-Za-z0-9]{1,5}))(?![\w/-]|\.\w)")
+
+
+def _files_written_as(body: str) -> dict[str, list[str]]:
+    """Lowercased file name -> the source files of that name the PRD writes out, in order.
+
+    `docs/setup.md` and `cli/tests/test_setup.py` are not where a function's work is done.
+    """
+    out: dict[str, list[str]] = {}
+    for match in _WRITTEN_FILE.finditer(_FENCED_BLOCK.sub(" ", body or "")):
+        path = match.group(1)
+        if match.group(3).lower() not in _SOURCE_EXT or _definition_rank(path):
+            continue
+        found = out.setdefault(match.group(2).lower(), [])
+        if path not in found:
+            found.append(path)
+    return out
+
+
+def _prose_subsystem_files(text: str, edges, body: str = "") -> list[tuple[str, str]]:
     """`(path, evidence)` for a prose subsystem name one source file defines.
 
     A plain word is English before it is a name when it is backticked (GRPH-2028):
@@ -7121,23 +7225,41 @@ def _prose_subsystem_files(text: str, edges) -> list[tuple[str, str]]:
     A word the section uses as the function that does the work, defined by exactly
     one source file, is that file. Two definers, or only a test, place nothing —
     the section did not say which.
+
+    GRPH-3167. `body` is the whole PRD. P114 says "Setup writes no `autoMode.allow`"
+    and "gban setup (cli/src/gban/setup.py)": the word is the command, and the PRD wrote
+    out its file. `cli/src/gban/swamp.py` is the one file with a function `setup`, and
+    three sections got it. Where the PRD writes one file of the word's name, the word is
+    that file. Two such files, or one the graph does not hold, place nothing.
     """
     defined: dict[str, list[str]] = {}
+    files: set[str] = set()
     for file, name in _edge_symbols(edges):
+        files.add(file)
         low = name.lower()
         if file not in defined.setdefault(low, []):
             defined[low].append(file)
+    written = _files_written_as(body) if body else {}
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     for token in _prose_subsystem_names(text):
         source = [p for p in defined.get(token.lower(), []) if not _definition_rank(p)]
         uniq = list(dict.fromkeys(source))
-        if len(uniq) != 1 or uniq[0] in seen:
+        if len(uniq) != 1:
             continue
-        seen.add(uniq[0])
-        out.append((uniq[0],
-                    f"the section names `{token}` in prose, a name in this file's "
-                    "symbol list"))
+        path = uniq[0]
+        why = f"the section names `{token}` in prose, a name in this file's symbol list"
+        named = written.get(token.lower(), [])
+        if named and path not in named:
+            if len(named) != 1 or named[0] not in files:
+                continue
+            path = named[0]
+            why = (f"the section names `{token}` in prose, and the PRD writes out "
+                   f"`{path}` as the file of that name")
+        if path in seen:
+            continue
+        seen.add(path)
+        out.append((path, why))
     return out
 
 
@@ -7680,12 +7802,35 @@ def module_qualifiers(text: str) -> dict[str, str]:
     P104's Problem section writes `items.HIDDEN_REF` and `items.render_ref`; its S4 then says
     `HIDDEN_REF` alone. The PRD has already said which module that is (GRPH-1980).
     """
+    prose = _FENCED_BLOCK.sub(" ", text or "")
     seen: dict[str, set[str]] = {}
-    for span in _BACKTICK_SPAN.finditer(_FENCED_BLOCK.sub(" ", text or "")):
+    for span in _BACKTICK_SPAN.finditer(prose):
         match = _MODULE_SYMBOL.match(span.group(1).strip())
         if match:
             seen.setdefault(match.group(2).lower(), set()).add(match.group(1).lower())
-    return {name: next(iter(mods)) for name, mods in seen.items() if len(mods) == 1}
+    # GRPH-3167. P152's Problem writes "(`backend/app/services/scans.py`, `CATEGORIES`)";
+    # its S1 then says "Add the four categories to `CATEGORIES`". The PRD has said which
+    # file holds the name, so the value is that path. Only a name that is not a plain word:
+    # "(`cli.py`, `run`)" says nothing about every later `run`.
+    paths: dict[str, set[str]] = {}
+    for match in _PATH_NAME_PAIR.finditer(prose):
+        path, name = match.group(1).strip(), match.group(2)
+        if not _PLAIN_WORD.fullmatch(name):
+            paths.setdefault(name.lower(), set()).add(path)
+    out = {name: next(iter(mods)) for name, mods in seen.items() if len(mods) == 1}
+    for name, found in paths.items():
+        stems = {_node_stem(p).lower() for p in found}
+        if len(found) == 1 and seen.get(name, stems) <= stems:
+            out[name] = next(iter(found))
+        else:
+            out.pop(name, None)
+    return out
+
+
+#: A file and a name in it, written together in parentheses: "(`services/scans.py`,
+#: `CATEGORIES`)". The path has a directory and an extension.
+_PATH_NAME_PAIR = re.compile(
+    r"\(\s*`((?:[\w.-]+/)+[\w.-]+\.[A-Za-z0-9]+)`\s*,\s*`([A-Za-z_]\w*)`\s*\)")
 
 
 #: Directory names too general to say which file a plain word means: every tree has them.
@@ -8011,6 +8156,10 @@ def _section_creates_data_file(text: str, token: str) -> bool:
 _SYMBOL_NAME = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$")
 
 
+#: A constant as code writes it: `CATEGORIES`, `MAX_SEATS` (GRPH-3167).
+_CONSTANT_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*")
+
+
 def _is_symbol_name(token: str) -> bool:
     """Whether `token` reads as a function, class or field name rather than a word or a file."""
     if not _SYMBOL_NAME.match(token) or _PLAIN_WORD.fullmatch(token):
@@ -8158,6 +8307,8 @@ def _resolve_named_things(nodes, text: str, edges=None,
     """
     symbols: dict[str, list[str]] = {}
     members: dict[str, list[str]] = {}
+    #: `(lowercased tail, file)` -> the members as the graph spells them (GRPH-3167).
+    spelled: dict[tuple[str, str], set[str]] = {}
     stems: dict[str, list[str]] = {}
     described: list[tuple[str, str]] = []
     packages: set[str] = set()
@@ -8175,6 +8326,8 @@ def _resolve_named_things(nodes, text: str, edges=None,
             for full in ((getattr(n, "name", "") or "").strip(),
                          (getattr(n, "path", "") or "").partition("::")[2]):
                 tail = full.rsplit(".", 1)[-1].lower() if full else ""
+                if tail:
+                    spelled.setdefault((tail, path), set()).add(full)
                 if tail and path not in members.setdefault(tail, []):
                     members[tail].append(path)
         for key in (_node_stem(path).lower(), path.rsplit("/", 1)[-1].lower()):
@@ -8191,8 +8344,35 @@ def _resolve_named_things(nodes, text: str, edges=None,
         if file not in defined.setdefault(low_name, []):
             defined[low_name].append(file)
         tail = low_name.rsplit(".", 1)[-1]
+        if "." in low_name:
+            spelled.setdefault((tail, file), set()).add(name)
         if "." in low_name and file not in members.setdefault(tail, []):
             members[tail].append(file)
+
+    def member_files(token: str) -> list[str]:
+        """The files holding a member whose tail is `token`, the way the section writes it.
+
+        GRPH-3167. P152 names `CATEGORIES`, the constant in `scans.py`. `scan_topology.py`
+        holds `ScanCell.categories`, a field whose comment says "subset of
+        scans.CATEGORIES"; a lowercase field is not the constant the section names. A name
+        written in capitals matches only a member spelled the same, or, for an
+        environment-style name (`UPSTREAM_FEEDBACK_URL`), a field of a settings class
+        (`Settings.upstream_feedback_url`, GRPH-3140).
+        """
+        low = token.lower()
+        files = members.get(low, [])
+        if not _CONSTANT_NAME.fullmatch(token):
+            return files
+
+        def fits(full: str) -> bool:
+            owner, _dot, tail = full.rpartition(".")
+            if tail == token:
+                return True
+            owner = owner.rsplit(".", 1)[-1]
+            return bool(_SETTING_NAME.fullmatch(token)) and owner.endswith(("Settings",
+                                                                            "Config"))
+
+        return [p for p in files if any(fits(f) for f in spelled.get((low, p), ()))]
     #: Symbol nodes and listed names together, for a name that is never a plain word
     #: (`cmd_stack`) or one the section ties to its module itself (`delegation.tier`).
     listed = {name: [*symbols.get(name, []), *defined.get(name, [])]
@@ -8220,6 +8400,8 @@ def _resolve_named_things(nodes, text: str, edges=None,
     def best(paths: list[str]) -> str:
         return min(paths, key=lambda p: (_definition_rank(p), len(p), p))
 
+    in_graph = {path for path, _entry in described}
+
     depends: dict[str, set[str]] | None = None
     out: list[tuple[int, str, str, bool]] = []
     program_named = _program_named_commands(text)
@@ -8245,6 +8427,12 @@ def _resolve_named_things(nodes, text: str, edges=None,
         if kind == "name":
             low = token.lower()
             plain = _PLAIN_WORD.fullmatch(token) is not None and low not in called
+            paired = (qualifiers or {}).get(low, "")
+            if not plain and "/" in paired and paired in in_graph:
+                # GRPH-3167. The PRD wrote this file beside the name; that is where it is.
+                out.append((0, paired, f"the section names `{token}`, and the PRD names "
+                                       f"this file for it (`{paired}`, `{token}`)", False))
+                continue
             if not plain and not listed.get(low) and "." not in token:
                 # GRPH-3140. An MCP tool resolves to its handler and the service the
                 # handler calls, never through a file that only quotes the name. A
@@ -8262,7 +8450,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
             if not plain and not listed.get(low):
                 # GRPH-2513. A field the graph holds as a model's member (`repo_url` on
                 # `Project`), or a function an entry says its file defines.
-                fields = sorted({p for p in members.get(low, []) if _is_model_path(p)})
+                fields = sorted({p for p in member_files(token) if _is_model_path(p)})
                 if fields and _field_only_read(text, token):
                     continue
                 if fields:
@@ -8302,7 +8490,7 @@ def _resolve_named_things(nodes, text: str, edges=None,
                                     "the model this file defines")
                         continue
             tier, hits = 0, symbols.get(low, []) or defined_in(low, plain) or [
-                p for p in members.get(low, []) if not plain]
+                p for p in member_files(token) if not plain]
             if not hits:
                 tier, hits = 1, sorted(set(stems.get(low, [])))
                 if plain and len({_dir_of(p) for p in hits if not _definition_rank(p)}) > 1:
@@ -11058,7 +11246,7 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     # wins its own evidence. This is the call that places a subsystem written only
     # in prose; dropping it leaves the section with the quoted examples or with
     # nothing.
-    for path, evidence in _prose_subsystem_files(raw, edges):
+    for path, evidence in _prose_subsystem_files(raw, edges, getattr(prd, "body", "") or ""):
         add(path, evidence)
     # GRPH-2821. "sign-off" said throughout a section is `sign_off`; a framing gloss
     # ("holds its files (`_occupy_review_globs`)") is what the heading's hold means.
@@ -13341,6 +13529,7 @@ def propose_introduced_links(
     rank = {s: i for i, s in enumerate(order)}
     seen = {(e["section"], e["depends_on"]) for e in existing}
     introduced: dict[str, list[str]] = {}
+    added: dict[str, list[str]] = {}
     before = framing or ""
     for section in order:
         body = bodies.get(section, "")
@@ -13371,6 +13560,13 @@ def propose_introduced_links(
                 names.append(subject)
         if names:
             introduced[section] = names
+        # GRPH-3167. "Add the four categories to `CATEGORIES`" under "Categories and the
+        # scan record" adds the things later sections act on ("one script per category",
+        # "each new category"). The Problem already says "scan categories": these are new
+        # ones, so an earlier use does not stop it. The heading must carry the noun.
+        for noun in _added_nouns(body):
+            if _heading_carries_noun(section, noun):
+                added.setdefault(section, []).append(noun)
     edges: list[dict] = []
     for dep in order:
         if dep not in proposed:
@@ -13404,7 +13600,52 @@ def propose_introduced_links(
                         edge["existing"] = True
                     edges.append(edge)
                     break
+            if (dep, target) in seen:
+                continue
+            for noun in added.get(target, []):
+                found = _noun_pattern(noun).search(text)
+                if found:
+                    seen.add((dep, target))
+                    edge = {"section": dep, "depends_on": target,
+                            "why": f'body uses "{found.group(0)}", and "{target}" adds '
+                                   f'the {noun}',
+                            "matched": found.group(0), "reference": "introduced_name",
+                            "inferred": True}
+                    if target not in proposed:
+                        edge["existing"] = True
+                    edges.append(edge)
+                    break
     return edges
+
+
+#: "Add the four categories to `CATEGORIES`", "add the new states to `STATES`": a clause
+#: that opens by adding plural things to a collection the section names as code.
+_ADDS_TO_COLLECTION = re.compile(
+    r"(?im)^[ \t]*(?:[-*+][ \t]+|\d+\.[ \t]+)?add[ \t]+the[ \t]+"
+    r"(?:(?:\d+|two|three|four|five|six|seven|eight|nine|ten|new)[ \t]+){0,2}"
+    r"([a-z]{3,}s)[ \t]+to[ \t]+`[^`\n]+`")
+
+
+def _added_nouns(body: str) -> list[str]:
+    """The plural nouns a section adds to a named collection (GRPH-3167)."""
+    out: list[str] = []
+    for match in _ADDS_TO_COLLECTION.finditer(_FENCED_BLOCK.sub(" ", body or "")):
+        noun = match.group(1).lower()
+        if not noun.endswith("ss") and noun not in out:
+            out.append(noun)
+    return out
+
+
+def _noun_pattern(plural: str) -> re.Pattern[str]:
+    """`plural` or its singular as a whole word: "categories" and "category"."""
+    if plural.endswith("ies"):
+        single = plural[:-3] + "y"
+    elif plural.endswith(("ches", "shes", "xes", "ses")):
+        single = plural[:-2]
+    else:
+        single = plural[:-1]
+    return re.compile(rf"(?<![A-Za-z0-9_])(?:{re.escape(plural)}|{re.escape(single)})"
+                      r"(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
 def propose_shared_file_links(
