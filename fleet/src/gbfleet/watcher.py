@@ -122,7 +122,10 @@ ANSWER_SEAT = (" Register with register_agent using the enrolment code in the fi
 
 #: What one arbiter child is told (GRPH-3110). It holds a key limited to `{wait}` (GRPH-3109):
 #: register, read, recommend_ruling on that question, and nothing else.
-ARBITER_PROMPT = ("You are the arbiter for the open wait:decision item {wait}. It has already been "
+#: It names the `graphban-arbiter` skill first (GRPH-3113); the sentences after it stand alone, so
+#: a host without the skill still works.
+ARBITER_PROMPT = ("Run the graphban-arbiter skill on the open wait:decision item {wait}. "
+                  "You are the arbiter for the open wait:decision item {wait}. It has already been "
                   "handed to a person, and no recorded source decided it. Register with "
                   "register_agent using the enrolment code in the file {seat_file}: it is a seat "
                   "minted for this question, so read it and never print it. Read the question, "
@@ -142,6 +145,8 @@ WATCHER_KEY_ENV = "GBFLEET_API_KEY"  # nosec B105 - a variable name, not its val
 ARBITER_GRAPHBAN_TOOLS = ("register_agent", "get_context", "get_item_details", "related_work",
                           "search_items", "search_memory", "get_prd", "recommend_ruling",
                           "heartbeat", "report_entitlement_event")
+#: The one skill the default child may load (GRPH-3113): the prompt names it.
+ARBITER_SKILL_GRANT = "Skill(graphban-arbiter)"
 #: Never granted to the default child: it reads text others wrote, on a host that holds the
 #: watcher's key, so it gets no shell, no writes and no web.
 ARBITER_DENIED_TOOLS = ("Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch")
@@ -1299,12 +1304,13 @@ def arbiter_environment(arbiter_key: str, watcher_key: str,
 
 
 def arbiter_grant(seat_file: str) -> list[str]:
-    """The default child's tool grant (claude): the Graphban tools its key may call and Read of
-    its own seat file, nothing else allowed and shell, writes and web denied by name. A headless
+    """The default child's tool grant (claude): the Graphban tools its key may call, Read of
+    its own seat file and the `graphban-arbiter` skill, nothing else allowed and shell, writes and web denied by name. A headless
     run cannot ask anyone to approve a tool, so without this every call is refused; and it is
     never `--dangerously-skip-permissions`."""
     seat = Path(seat_file).resolve().as_posix().lstrip("/")
-    allowed = [f"mcp__graphban__{t}" for t in ARBITER_GRAPHBAN_TOOLS] + [f"Read(//{seat})"]
+    allowed = [f"mcp__graphban__{t}" for t in ARBITER_GRAPHBAN_TOOLS] + [f"Read(//{seat})",
+                                                                        ARBITER_SKILL_GRANT]
     return ["--allowedTools", ",".join(allowed),
             "--disallowedTools", ",".join(ARBITER_DENIED_TOOLS)]
 

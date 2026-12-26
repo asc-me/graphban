@@ -44,7 +44,7 @@ Leave wait:secret, wait:access, wait:deploy, and wait:merge blocked. Name them.
 A quote: answer_wait(wait, answer, source={kind: session|prd|memory|decision, ref, quote}). ref is the PRD key, shard id or decision key; it must resolve. It stores the answer and releases the original. Never update_item the wait to done: that is refused without a stored answer.
 Do not update_prd. Do not answer_grill. Do not move the original item. Do not publish_memory.
 
-Before you ask a person, look for a question with the same subject: read the wait's decision.subject, then search_items tags=["wait:decision"] query=SUBJECT project_id=PROJECT, open and done. An open one on that subject: link_items type=dependency a=<this wait> b=<that one> and leave this wait blocked. An answered one that decides this question: quote it with source kind decision.
+Before you ask a person, look for a question with the same subject: read the wait's decision.subject, then search_items query=SUBJECT project_id=PROJECT, then again with status=done. The subject is matched; leave the tag filter off, since an answered question can lose its wait:decision tag. An open one on that subject: link_items type=dependency a=<this wait> b=<that one> and leave this wait blocked. An answered one that decides this question: quote it with source kind decision.
 
 No quote: answer_wait(wait, needs_person=true), then print the question, your recommendation, and one line on why the sources do not decide. The wait stays blocked.
 
@@ -77,7 +77,7 @@ Silence is ask. A conflict is ask. Two reasonable readings are ask. A new contra
 Look for a question with the same subject before you ask a person. Two sessions must not ask a person the same thing.
 
 - The wait's `decision.subject` names what it is about, such as `next-beta`. Read it with `get_item_details`. No subject: search by the question's words instead.
-- `search_items(tags=["wait:decision"], query=SUBJECT, project_id=PROJECT)`, open and `status=done`. A subject belongs to one project; the same subject in another project is another question.
+- `search_items(query=SUBJECT, project_id=PROJECT)`, then again with `status=done`. `query` matches the question's subject. Leave the tag filter off: an answered question that carried its own work loses its `wait:decision` tag. A subject belongs to one project; the same subject in another project is another question.
 - An open question on that subject: do not ask again. `link_items` type `dependency`, `a` this wait, `b` the open one, and leave this wait blocked. Its answer reaches both.
 - An answered question on that subject: read its answer. When it decides this question, quote it with `source` kind `decision`. When it does not, ask, and name it beside your recommendation.
 - Filing a new question yourself: pass `subject`, and `question_kind` when one fits (`merge-order`, `send-back`, `scope`, `priority`, `release`, `other`). A subject already open in the project is refused, and the refusal names the open question: depend on it. A reply that names an earlier answered question is the answer someone already gave; read it before you ask.

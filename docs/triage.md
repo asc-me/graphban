@@ -65,7 +65,7 @@ release, spend or mint credentials. It is never asked about `wait:secret`, `wait
 `wait:deploy` or `wait:merge`, about a grill question, or about work built outside the fleet
 (`request_review`). An agent that asked a question, or built or reviewed the work waiting on
 it, cannot recommend on it. If the question or its options change, the old recommendation is
-shown as out of date. With the arbiter off or its watcher stopped, questions still reach you
+no longer shown, and a new one may be made on the new version. With the arbiter off or its watcher stopped, questions still reach you
 as before, with no recommendation.
 
 **Answering.** **Accept** records the recommended answer as your own, with a reference to the

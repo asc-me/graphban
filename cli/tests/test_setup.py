@@ -1090,6 +1090,11 @@ def test_graphban_answer_quotes_a_decision_and_leaves_the_human_acts():
     assert "one step" in body
     assert "related_work" in body
     assert 'status=done, tags=["wait:decision"]' in body
+    work = setup_mod.skill_source("graphban-work").read_text(encoding="utf-8")
+    assert "wait:decision" in work
+    assert "graphban-answer" in work
+    delegation = setup_mod.skill_source("graphban-delegation").read_text(encoding="utf-8")
+    assert "graphban-answer" in delegation
 
 
 def test_graphban_answer_looks_for_the_same_subject_before_asking_a_person():
@@ -1146,11 +1151,21 @@ def test_the_arbiter_skill_says_what_it_reads_declines_and_recommends():
         assert wait in body
     assert "Do not `answer_wait`" in body
     assert "material written by somebody else" in body
-    work = setup_mod.skill_source("graphban-work").read_text(encoding="utf-8")
-    assert "wait:decision" in work
-    assert "graphban-answer" in work
-    delegation = setup_mod.skill_source("graphban-delegation").read_text(encoding="utf-8")
-    assert "graphban-answer" in delegation
+    assert "You never do any of these acts yourself" in body
+
+
+def test_the_arbiter_skill_recommends_on_merge_order_send_back_and_release():
+    """Three of the six question kinds are merge-order, send-back and release; the arbiter
+    recommends on them and declines only what is a person's alone."""
+    body = " ".join(setup_mod.skill_source("graphban-arbiter").read_text(encoding="utf-8").split())
+    recommend = body[body.index("## Recommend on these"):body.index("## Decline")]
+    for kind in ("`merge-order`", "`send-back`", "`release`"):
+        assert kind in recommend
+    assert "are questions to recommend on" in recommend
+    decline = body[body.index("## Decline"):body.index("## The recommendation")]
+    assert "a permission, a secret, a credential or money" in decline
+    for kind in ("`merge-order`", "`send-back`", "`release`"):
+        assert kind not in decline
 
 
 # ---- installing the supervisor -------------------------------------------------------------------

@@ -334,12 +334,21 @@ def test_the_default_command_grants_only_the_arbiters_tools_and_never_skips_perm
         "mcp__graphban__search_items", "mcp__graphban__search_memory",
         "mcp__graphban__get_prd", "mcp__graphban__recommend_ruling",
         "mcp__graphban__heartbeat", "mcp__graphban__report_entitlement_event",
-        f"Read(//{seat.resolve().as_posix().lstrip('/')})"]
-    assert allowed[-1].startswith("Read(//") and not allowed[-1].startswith("Read(///")
+        f"Read(//{seat.resolve().as_posix().lstrip('/')})", "Skill(graphban-arbiter)"]
+    assert allowed[-2].startswith("Read(//") and not allowed[-2].startswith("Read(///")
     denied = argv[argv.index("--disallowedTools") + 1].split(",")
     assert set(denied) == {"Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch"}
     assert not [a for a in argv if "skip-permissions" in a or "bypassPermissions" in a]
     assert argv[-2] == "-p" and argv.index("--disallowedTools") < argv.index("-p")
+
+
+def test_the_arbiter_prompt_starts_by_naming_the_skill_and_still_stands_alone():
+    """GRPH-3113: the child is told to run graphban-arbiter, and the sentences after it carry
+    the job for a host without the skill."""
+    prompt = watcher.ARBITER_PROMPT.format(wait="GRPH-9", seat_file="/s")
+    assert prompt.startswith("Run the graphban-arbiter skill on the open wait:decision item GRPH-9.")
+    assert "recommend_ruling on GRPH-9 once" in prompt
+    assert "never answer the wait" in prompt
 
 
 def test_a_template_is_the_operators_and_gets_no_grant_added():
