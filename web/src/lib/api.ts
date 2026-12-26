@@ -2337,8 +2337,9 @@ export interface SpecPreamble {
   id: string;
   version: number;
   title: string;
-  cites_prd_id: string;
-  prd_hash: string;
+  /** Null when the preamble cites no PRD; `prd_hash` is then null too. */
+  cites_prd_id: string | null;
+  prd_hash: string | null;
   content_hash: string;
   created_by: string;
   sections: { heading: string; text: string }[];
