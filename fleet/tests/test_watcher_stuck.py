@@ -204,6 +204,18 @@ def test_the_default_unstick_command_grants_the_skills_tools_by_name(tmp_path):
 def test_an_unstick_template_is_the_operators_and_gets_no_grant_added():
     argv = watcher.unstick_argv(["mytool", "{prompt}"], "D1", "stuck", "/s", "GRPH-P7")
     assert argv[0] == "mytool" and "--allowedTools" not in argv
+    assert "granted by name" not in argv[1]  # nothing was granted, so nothing says so
+
+
+def test_the_default_unstick_prompt_says_what_to_do_when_a_call_is_refused():
+    """The prompt names "start a reviewer" and the default grant has no command that starts an
+    agent: the default child is told not to retry a refused call and to name the item."""
+    argv = watcher.unstick_argv([], "D1", "stuck", "/s/D1--stuck.seat", "GRPH-P7", ["claude"])
+    prompt = argv[-1]
+    assert "start a reviewer" in prompt
+    assert "when a call is refused, do not try it again" in prompt
+    assert "name the item in your finish notice" in prompt
+    assert not [a for a in argv[argv.index("--allowedTools") + 1].split(",") if "gbfleet" in a]
 
 
 def _refused_child(tmp_path, key="D1--stuck"):

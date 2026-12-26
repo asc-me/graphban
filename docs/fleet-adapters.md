@@ -1214,7 +1214,10 @@ watcher's state directory, outside it.
 
 The unstick child gets no open shell. Its prompt also lets it start a reviewer, and that is
 `gbfleet up`, which starts another agent under the watcher's environment; it is not in the
-default grant. `until --on review-ready` is the watcher that starts reviewers. An operator who
+default grant. The default child's prompt says so: a refused call is not tried again, and an
+unclaimed review it cannot start a reviewer for is named in its finish notice. A grant adds to
+the host's own Claude settings, so a host whose settings allow `gbfleet up` still lets the
+child use it. `until --on review-ready` is the watcher that starts reviewers. An operator who
 wants the unstick child to do more passes a command after `--`.
 
 **A command after `--` is the operator's.** Nothing is granted for it and nothing is denied:

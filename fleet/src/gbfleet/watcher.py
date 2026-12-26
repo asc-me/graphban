@@ -113,6 +113,15 @@ UNSTICK_PROMPT = ("Run the graphban-unstick skill on the stuck drain {drain} (re
                   "adopt, set reach or acknowledge reach: those are Response Needed for the "
                   "person.")
 
+#: Added to the unstick prompt for the default command (GRPH-3145). Its grant has no command
+#: that starts an agent, and the prompt above names "start a reviewer": on a host whose own
+#: settings allow one the child may still use it, and on a host with none it is told what to
+#: do with the refusal instead of trying again.
+UNSTICK_GRANTED = (" Your tools are granted by name and nobody can approve another: when a "
+                   "call is refused, do not try it again. Starting a reviewer needs a command "
+                   "that is not granted by default, so when a review is unclaimed and you "
+                   "cannot start one, name the item in your finish notice.")
+
 ANSWER_PROMPT = ("Run the graphban-answer skill on the open wait:decision item {wait}. Answer it only "
                  "from the sources the skill names. If they do not decide, leave the wait open.")
 #: Added to the answer prompt when the child has a seat (GRPH-2309): the seat is how its
@@ -182,7 +191,8 @@ UNSTICK_SKILL_GRANTS = ("Skill(graphban-unstick)", "Skill(graphban-red-ci)")
 #: The shell commands those two skills name, each granted by its own prefix and no other:
 #: the drain service's status, and reading or rerunning a CI run. `gbfleet up` is not here:
 #: it starts another agent under the watcher's environment, so an operator who wants the
-#: unstick child to start a reviewer passes a command after `--`.
+#: unstick child to start a reviewer passes a command after `--` (`UNSTICK_GRANTED` tells
+#: the default child so).
 UNSTICK_SHELL_GRANTS = ("Bash(gban fleet service status:*)", "Bash(gh run view:*)",
                         "Bash(gh run list:*)", "Bash(gh run rerun:*)",
                         "Bash(gh pr view:*)", "Bash(gh pr checks:*)")
@@ -2155,7 +2165,8 @@ def unstick_argv(template: list[str], drain: str, reason: str, seat_file: str = 
     prompt = UNSTICK_PROMPT.format(drain=drain, reason=reason, prd=prd or "none",
                                    seat_file=seat_file)
     if not template:
-        return [*(command or ["claude"]), *unstick_grant(seat_file), "-p", prompt]
+        return [*(command or ["claude"]), *unstick_grant(seat_file), "-p",
+                prompt + UNSTICK_GRANTED]
     return [a.replace("{drain}", drain).replace("{reason}", reason).replace("{prd}", prd)
             .replace("{seat_file}", seat_file).replace("{prompt}", prompt) for a in template]
 
