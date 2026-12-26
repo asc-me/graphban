@@ -1645,10 +1645,34 @@ def append_evidence(existing, incoming, *, review_wait: dict | None = None,
             rows[0]["review_wait"] = review_wait
         else:
             rows[0]["review_invalidated"] = True
+    # GRPH-3142: an attestation records WHEN it was stored, so the auditor export can order
+    # it against the merge (GRPH-P97 §4). The time is the server's: `normalize_evidence`
+    # rebuilds an attestation from a closed key set, so a client-sent `recorded_at` never
+    # reaches here, and the stamp is set after that. A retry is still a retry — equality
+    # ignores the stamp, so the same receipt sent twice keeps its first time and stays one
+    # row. Older receipts with no stamp stay as they are; the export reports them as
+    # `data_missing` rather than guessing.
+    seen = [_without_recorded_at(e) for e in out]
+    stamp = None
     for row in rows:
-        if row not in out:
+        if row["kind"] == "attestation":
+            if row in seen:
+                continue
+            if stamp is None:
+                stamp = utcnow().isoformat()
+            seen.append(dict(row))
+            out.append({**row, "recorded_at": stamp})
+        elif row not in out:
             out.append(row)
     return out
+
+
+def _without_recorded_at(receipt):
+    """`receipt` with the server's `recorded_at` stamp taken off, for retry comparison."""
+    if isinstance(receipt, dict) and receipt.get("kind") == "attestation" \
+            and "recorded_at" in receipt:
+        return {k: v for k, v in receipt.items() if k != "recorded_at"}
+    return receipt
 
 
 def sabotage_receipts(evidence) -> list[dict]:
