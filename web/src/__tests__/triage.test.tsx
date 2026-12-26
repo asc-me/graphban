@@ -93,6 +93,7 @@ const m = vi.hoisted(() => ({
   me: vi.fn(async () => ({ id: "u1", name: "Alex Smith", handle: "alex", email: "", avatar: "", initials: "AS" })),
   arbiter: vi.fn(),
   setArbiter: vi.fn(),
+  rulingsSummary: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -159,6 +160,50 @@ describe("Arbiter switch (GRPH-3110)", () => {
     renderTriage();
     await userEvent.click(await screen.findByRole("switch", { name: /Arbiter recommends answers/ }));
     expect(await screen.findByText(/requires the project owner or an admin/)).toBeInTheDocument();
+  });
+});
+
+const outcomes = (over: Record<string, unknown> = {}) => ({
+  accepted: 0, answered_differently: 0, passed_on: 0, agreement: null, ...over,
+});
+const kindRow = (kind: string, over: Record<string, unknown> = {}) => ({
+  kind, recommendations: 0, declined: 0, open: 0, out_of_date: 0, not_recorded: 0, middle_seconds: null,
+  ...outcomes(), answer_first: outcomes(), ...over,
+});
+
+describe("Agreement numbers (GRPH-3112)", () => {
+  it("shows each kind's counts and shares, says a kind has none, and that the numbers decide nothing", async () => {
+    m.rulingsSummary.mockResolvedValue({
+      project_id: "prj_core",
+      decides_nothing: "These numbers do not let the arbiter decide anything: it only recommends.",
+      kinds: [
+        kindRow("release", {
+          recommendations: 6, accepted: 3, answered_differently: 1, passed_on: 1, declined: 2, open: 1,
+          out_of_date: 1, agreement: 0.75, middle_seconds: 720,
+          answer_first: outcomes({ accepted: 1, answered_differently: 1, agreement: 0.5 }),
+        }),
+        kindRow("scope", { recommendations: 1, passed_on: 1, middle_seconds: 30 }),
+        kindRow("priority"),
+      ],
+    });
+    renderTriage();
+    const toggle = await screen.findByRole("button", { name: /Agreement numbers/ });
+    expect(m.rulingsSummary).not.toHaveBeenCalled();
+    await userEvent.click(toggle);
+    expect(await screen.findByTestId("rulings-decides-nothing")).toHaveTextContent(/do not let the arbiter decide anything/);
+    expect(m.rulingsSummary).toHaveBeenCalledWith("prj_core");
+    const release = screen.getByTestId("rulings-kind-release");
+    expect(release).toHaveTextContent("75% of 4");
+    expect(release).toHaveTextContent("+1 out of date");
+    expect(release).toHaveTextContent("12 min");
+    expect(screen.getByTestId("rulings-answer-first-release")).toHaveTextContent("50% of 2");
+    // passed on alone: nothing to compare, no percentage
+    const scope = screen.getByTestId("rulings-kind-scope");
+    expect(scope).toHaveTextContent("No answers to compare");
+    expect(scope).not.toHaveTextContent("%");
+    const none = screen.getByTestId("rulings-kind-priority");
+    expect(none).toHaveTextContent("No recommendations yet");
+    expect(none).not.toHaveTextContent("%");
   });
 });
 

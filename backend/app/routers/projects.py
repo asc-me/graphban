@@ -404,6 +404,20 @@ def get_arbiter(project_id: str, db: Session = Depends(get_db), who=Depends(_arb
     return rulings_svc.arbiter_state(db, _arbiter_project(db, project_id), can_change=can_change)
 
 
+@router.get("/{project_id}/rulings/summary")
+def get_rulings_summary(project_id: str, db: Session = Depends(get_db),
+                        who=Depends(_arbiter_reader)):
+    """The agreement numbers (GRPH-3112): per question kind, what was done with the arbiter's
+    recommendations. Counts only. A person needs read access; an API key only for a project it
+    can read (404 otherwise)."""
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_readable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    _arbiter_project(db, project_id)
+    return rulings_svc.summary(db, project_id)
+
+
 @router.put("/{project_id}/arbiter")
 def set_arbiter(project_id: str, body: ArbiterWrite, db: Session = Depends(get_db),
                 user: User = Depends(_arbiter_person)):

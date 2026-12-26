@@ -506,3 +506,108 @@ def for_answered(db: Session, wait: Item) -> list[dict]:
     """The recommendations on the version of the question that was answered, never an older one."""
     version = question_version(wait)
     return [r for r in for_item(db, wait) if r["question_version"] == version]
+
+
+# ---- agreement numbers (GRPH-P153 "Agreement numbers", GRPH-3112) -----------------------------
+#
+# Read from the rows as they are, never from running totals: undoing an answer clears a row's
+# outcome and its answer-first mark, and the next read simply counts it again. Counts only — no
+# text, no per-question rows — so an answer-first recommendation still hidden leaks nothing.
+
+#: What the Triage page says under the numbers (owner decision 2026-12-25).
+DECIDES_NOTHING = (
+    "These numbers do not let the arbiter decide anything: it only recommends. Letting it decide "
+    "one kind of question alone is for a later PRD. As a guide only, that would take at least 30 "
+    "answered questions of that kind, with 95% agreement on those the person answered first.")
+
+
+def _share(accepted: int, differently: int) -> float | None:
+    """Accepted over accepted plus answered differently. Passed on is in neither. None (no
+    percentage) when nothing was answered either way."""
+    answered = accepted + differently
+    return round(accepted / answered, 4) if answered else None
+
+
+def _answered_at(item: Item, row: Ruling):
+    from datetime import datetime, timezone
+
+    answer = _decision(item).get("answer")
+    at = answer.get("at") if isinstance(answer, dict) else None
+    if isinstance(at, (int, float)):
+        return datetime.fromtimestamp(at, tz=timezone.utc)
+    return row.settled_at
+
+
+def _aware(dt):
+    from datetime import timezone
+    return dt.replace(tzinfo=timezone.utc) if dt is not None and dt.tzinfo is None else dt
+
+
+def _empty_kind(kind: str) -> dict:
+    return {"kind": kind, "recommendations": 0, "accepted": 0, "answered_differently": 0,
+            "passed_on": 0, "declined": 0, "open": 0, "out_of_date": 0, "not_recorded": 0,
+            "agreement": None, "middle_seconds": None,
+            "answer_first": {"accepted": 0, "answered_differently": 0, "passed_on": 0,
+                             "agreement": None}}
+
+
+def summary(db: Session, project_id: str) -> dict:
+    """Per question kind, what was done with the arbiter's recommendations in `project_id`.
+
+    - `recommendations`: `recommend` rows on any version; `declined`: `decline` rows, which
+      never get an outcome and are counted only there.
+    - `accepted`, `answered_differently`, `passed_on`: the stored outcome.
+    - `open`: no outcome, the question unanswered and on the version recommended on.
+      `out_of_date`: no outcome and the question has changed since — never settled, never open.
+      `not_recorded`: no outcome although the question was answered on that version (answered
+      before outcomes were stored).
+    - `agreement`: accepted / (accepted + answered differently); None with no such answers.
+    - `answer_first`: the same outcomes and share for those the person answered before seeing
+      the recommendation. They are also in the kind's totals.
+    - `middle_seconds`: the median time from the question's creation to its answer, over the
+      recommendations with an outcome.
+
+    Every kind in `waits.QUESTION_KINDS` is listed; one with no recommendations reads zeros
+    and `agreement` None. Two statements: the rulings, then their questions.
+    """
+    from statistics import median
+
+    rows = db.scalars(select(Ruling).where(Ruling.project_id == project_id)
+                      .order_by(Ruling.id)).all()
+    ids = sorted({r.item_id for r in rows})
+    items = {it.id: it for it in db.scalars(select(Item).where(Item.id.in_(ids))).all()} \
+        if ids else {}
+    kinds = {k: _empty_kind(k) for k in waits_svc.QUESTION_KINDS}
+    waits: dict[str, list[float]] = {k: [] for k in kinds}
+    for r in rows:
+        item = items.get(r.item_id)
+        if item is None:
+            continue
+        kind = (waits_svc.decision_dict(item) or {}).get("question_kind") \
+            or waits_svc.DEFAULT_QUESTION_KIND
+        out = kinds.setdefault(kind, _empty_kind(kind))
+        waits.setdefault(kind, [])
+        if r.kind == "decline":
+            out["declined"] += 1
+            continue
+        out["recommendations"] += 1
+        if r.outcome in OUTCOMES:
+            out[r.outcome] += 1
+            if r.answer_first:
+                out["answer_first"][r.outcome] += 1
+            at, made = _aware(_answered_at(item, r)), _aware(item.created_at)
+            if at is not None and made is not None:
+                waits[kind].append(max(0.0, (at - made).total_seconds()))
+        elif r.question_version != question_version(item):
+            out["out_of_date"] += 1
+        elif _answered(item):
+            out["not_recorded"] += 1
+        else:
+            out["open"] += 1
+    for kind, out in kinds.items():
+        out["agreement"] = _share(out["accepted"], out["answered_differently"])
+        af = out["answer_first"]
+        af["agreement"] = _share(af["accepted"], af["answered_differently"])
+        out["middle_seconds"] = int(median(waits[kind])) if waits[kind] else None
+    return {"project_id": project_id, "kinds": list(kinds.values()),
+            "decides_nothing": DECIDES_NOTHING}

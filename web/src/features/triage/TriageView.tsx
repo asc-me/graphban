@@ -14,6 +14,7 @@ import type { DrainNote as DrainNoteData, TriageFeedRow } from "@/lib/types";
 
 import { SaysSameNeeded, TABS, actionsFor, answerTextAction, answeredMetaCopy, duplicateHintCopy, formatAge, inTab, rowTitle, type TriageAction, type Undo } from "./actions";
 import { DrainNote } from "./DrainNote";
+import { RulingsSummary } from "./RulingsSummary";
 import { OPEN_ANSWER_EVENT, TriageDetail, sourceHref } from "./TriageDetail";
 
 /**
@@ -373,6 +374,8 @@ export function TriageView() {
           <Kbd>J</Kbd><Kbd>K</Kbd> move · <Kbd>1–5</Kbd> tabs · <Kbd>A…H</Kbd> answer · <Kbd>C</Kbd> type an answer · <Kbd>⌫</Kbd> undo
         </span>
       </div>
+
+      {projectId && <RulingsSummary projectId={projectId} />}
 
       {failedSources.length > 0 && (
         <div role="alert" className="border-b border-st-review/30 bg-st-review/[0.07] px-6 py-2 text-small text-st-review">
