@@ -1664,7 +1664,43 @@ def _adopt_plan_summary(repo: Path, project: str, url: str, planned: dict,
                                      "add this repository to an existing project instead"))
     return output_mod.Output(
         result=f"Adopt {repo}: {which}. Nothing is written until --apply.",
-        details=details, next=steps)
+        problems=_adopt_plan_problems(planned), details=details, next=steps)
+
+
+def _adopt_clash_words(entry: dict) -> str:
+    """A home entry another repo uses, which the adopt takes over (GRPH-2442)."""
+    clash = entry["replaces"]
+    who = "Grok" if entry.get("harness") == "grok" else "Codex"
+    other = clash.get("project") or clash.get("repo") or "another repo"
+    return (f"replaces the entry {other} uses"
+            + (f" ({clash['repo']})" if clash.get("repo") and clash.get("project") else "")
+            + f"; that repo's {who} will point here until it is re-adopted")
+
+
+def _adopt_plan_problems(planned: dict) -> list:
+    """Every warning and unknown the full plan carries, as problems the default plan puts
+    before its details: a summary never hides what the person should know before --apply."""
+    P, S = output_mod.Problem, output_mod.Step
+    problems, named = [], set()
+    for e in planned["home_entries"]:
+        if e.get("replaces") and e["config"] not in named:
+            named.add(e["config"])
+            problems.append(P(f"{e['config']}: {_adopt_clash_words(e)}",
+                              "run the adopt again in that repo when it should have its "
+                              "entry back"))
+    rec = planned.get("recommendation") or {}
+    if rec.get("state") == "unknown" and not rec.get("governed"):
+        problems.append(P(f"rules: unknown — {rec.get('reason') or 'the preview failed'}",
+                          S(f"{PROG} adopt", "plan again once the cause is fixed")))
+    if not planned["pack_read"]:
+        problems.append(P("pack paths: unknown: the server's pack could not be read, so it is "
+                          "not known which of your files the pack leaves as they are",
+                          S(f"{PROG} doctor", "check the server and its pack")))
+    for d in planned["detected"]:
+        if not d["head"]:
+            problems.append(P(f"{d['path']} is in the working tree only, so the rules import "
+                              "cannot cite it", "commit it before --apply"))
+    return problems
 
 
 def _adopt_preview(client, project: str, repo: Path) -> dict:
@@ -1772,12 +1808,7 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
         if clash and e["config"] not in named:
             # Said once per file: Grok and Codex keep one entry per machine (GRPH-2442).
             named.add(e["config"])
-            who = "Grok" if e.get("harness") == "grok" else "Codex"
-            other = clash.get("project") or clash.get("repo") or "another repo"
-            human.append(f"         replaces the entry {other} uses"
-                         + (f" ({clash['repo']})" if clash.get("repo") and clash.get("project")
-                            else "")
-                         + f"; that repo's {who} will point here until it is re-adopted")
+            human.append(f"         {_adopt_clash_words(e)}")
     if not planned["home_entries"]:
         human.append("       none")
     human.append("     services:")

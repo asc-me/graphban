@@ -848,6 +848,11 @@ def test_a_file_graphban_wrote_is_not_kept_as_yours(world):
 
 
 def test_a_server_with_no_pack_says_kept_is_unknown(world, capsys):
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    text = capsys.readouterr().out
+    assert "unknown: the server's pack could not be read" in text
+    assert text.index("Needs attention:") < text.index("unknown: the server's pack") < (
+        text.index("Details:"))
     assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
     assert "unknown: the server's pack could not be read" in capsys.readouterr().out
 
@@ -1197,6 +1202,11 @@ def test_a_refused_preview_prints_unknown_with_the_servers_reason_and_the_rest_o
         world, capsys):
     world["server"].preview_refusal = Refused(403, "read-only access to this project's project")
 
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    text = capsys.readouterr().out
+    assert text.index("Needs attention:") < text.index(
+        "rules: unknown — read-only access to this project's project") < text.index("Details:")
+
     assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
 
     human = capsys.readouterr().out
@@ -1402,10 +1412,14 @@ def test_a_matched_or_created_project_says_how(fresh, capsys):
 
 
 def test_a_grok_entry_another_repo_uses_is_named(world, capsys):
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
-    text = capsys.readouterr().out
     want = ("replaces the entry elsewhere uses (" + OTHER + "); that repo's Grok will point "
             "here until it is re-adopted")
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    text = capsys.readouterr().out
+    assert text.count(want) == 1, text
+    assert text.index("Needs attention:") < text.index(want) < text.index("Details:")
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
+    text = capsys.readouterr().out
     assert text.count(want) == 1, text
 
     assert _adopt() == 0
@@ -1721,10 +1735,14 @@ def test_a_named_value_matching_no_project_is_refused_before_any_plan(world, cap
 
 def test_the_default_plan_is_at_most_25_lines_names_the_project_and_verbose_lists_files(
         fresh, capsys):
+    # A repository with no problems: a pack the server serves, and no home entry of another
+    # repo's to take over.
+    fresh["grok"].unlink()
+    fresh["server"].pack = {"git_sha": "abc", "files": []}
     assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
     text = capsys.readouterr().out
     lines = text.splitlines()
-    assert len(lines) <= 25
+    assert len(lines) <= 25 and "Needs attention:" not in text
     assert "a new project" in lines[0] and "will be created" in lines[0]
     for group in ("Repository:", "Home config:", "Services:", "Next:"):
         assert any(l.lstrip().startswith(group) for l in lines), group
