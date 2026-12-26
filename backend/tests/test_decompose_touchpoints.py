@@ -1583,7 +1583,7 @@ def test_the_prd_written_file_reaches_a_dry_run(client, auth):
                    {"src": _CLI_SETUP, "dst": f"{_CLI_SETUP}::match", "type": "owns"}])
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert _CLI_SETUP in by["Grant"]["touchpoints"], by["Grant"]
     assert _SWAMP not in by["Grant"]["touchpoints"], by["Grant"]["touchpoint_evidence"]
