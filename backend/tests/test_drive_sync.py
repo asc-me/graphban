@@ -242,6 +242,21 @@ def test_the_file_the_front_matter_and_the_manifest_carry_the_rendered_key(clien
         assert entry["path"] == f"PRDs/{prd.key} — Gates.md"
 
 
+def test_a_file_without_its_key_line_gets_it_at_the_next_sync(client, auth, tmp_path):
+    """A file written before the `key` line existed is rewritten like any stale front matter."""
+    _project(client, auth)
+    with SessionLocal() as db:
+        prd = _legacy_prd(db)
+        drive_sync.sync(db, "sync", root_dir=tmp_path)
+        fp = tmp_path / "PRDs" / f"{prd.key} — Gates.md"
+        fp.write_text(fp.read_text().replace(f"key: {prd.key}\n", ""))
+        assert f"key: {prd.key}" not in fp.read_text()
+        rep = drive_sync.sync(db, "sync", root_dir=tmp_path)
+        assert rep["updated_file"] == [prd.id] and rep["conflicts"] == []
+        assert f"\nkey: {prd.key}\n" in fp.read_text()
+        assert _names(tmp_path) == [fp.name]
+
+
 @pytest.mark.parametrize("stored_id", ["AL-P14", "PRD-2"])
 def test_an_untouched_old_file_is_moved_to_the_rendered_key(client, auth, tmp_path, monkeypatch,
                                                             stored_id):

@@ -193,7 +193,7 @@ made in the old file, writes the file under the current key and deletes the old 
 conflict keeps its file as it is until the conflict is settled. If an old file and a current
 one both exist and the old one holds text the ledger does not, that is a conflict too, and
 neither is deleted. A file whose name a person chose keeps that name. A file that is not moved
-gets its current `key` line the next time the sync writes it.
+but lacks its current `key` line is rewritten at the next sync, as any stale front matter is.
 
 The Specs storage panel names the adapter and, for `s3`, the endpoint and bucket.
 
