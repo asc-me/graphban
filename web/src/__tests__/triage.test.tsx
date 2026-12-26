@@ -83,6 +83,7 @@ const m = vi.hoisted(() => ({
   undoBlocker: vi.fn(async () => ({})),
   answerBlocker: vi.fn(async () => ({})),
   answerBlockerText: vi.fn(async () => ({})),
+  acceptRuling: vi.fn(async () => ({})),
   decideCollision: vi.fn(async () => ({ id: 7 })),
   undoCollisionDecision: vi.fn(async () => ({})),
   acceptPrdLink: vi.fn(async () => ({ status: "accepted" })),
@@ -96,6 +97,11 @@ const m = vi.hoisted(() => ({
 
 vi.mock("@/lib/api", () => ({
   api: { projects: vi.fn(async () => [core]), ...m },
+  // The real helper: it reads `rule_id` from a refused request's JSON body.
+  refusalRule: (e: unknown) => {
+    try { return (JSON.parse(e instanceof Error ? e.message : "") as { rule_id?: string }).rule_id ?? null; }
+    catch { return null; }
+  },
 }));
 
 function renderTriage(path = "/p/CORE/triage") {
@@ -1040,5 +1046,114 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     renderTriage("/triage");
     expect(await screen.findByRole("link", { name: "Decide in Link oversight" }))
       .toHaveAttribute("href", "/oversight");
+  });
+
+  // ---- the person's answer (GRPH-3111) ----------------------------------------------------------
+
+  const ruling = {
+    id: 7, kind: "recommend" as const, question_version: "v1", answer_first: false, hidden: false,
+    outcome: "" as const, option: "Postgres", reason: "one store to run",
+    would_change: "a cache-only workload", model: "opus",
+    sources: [{ kind: "memory", ref: "m_store", quote: "postgres everywhere" }],
+  };
+  const withRuling = (extra: Partial<NonNullable<Extract<TriageFeedRow, { kind: "blocker" }>["decision"]>> = {}) =>
+    ({ ...blocker, id: "GRPH-920", decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null, ...extra } }) as TriageFeedRow;
+
+  it("shows the recommendation, why, what would change it, each source, and that an agent made it", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(within(card).getByText("Postgres")).toBeInTheDocument();
+    expect(within(card).getByText("one store to run")).toBeInTheDocument();
+    expect(within(card).getByText(/What would change it: a cache-only workload/)).toBeInTheDocument();
+    expect(within(card).getByRole("link", { name: "m_store" })).toBeInTheDocument();
+    expect(within(card).getByText(/Made by an agent \(opus\)/)).toBeInTheDocument();
+  });
+
+  it("Accept sends the recommendation and the version the page showed", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    renderTriage();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    await waitFor(() => expect(m.acceptRuling).toHaveBeenCalledWith("GRPH-920", 7, "v1"));
+  });
+
+  it("Accept is not the primary action: Enter does not answer for the person", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    renderTriage();
+    await screen.findByRole("button", { name: /Accept recommendation/ });
+    await userEvent.setup().keyboard("{Enter}");
+    expect(m.acceptRuling).not.toHaveBeenCalled();
+  });
+
+  it("a refused Accept because the question changed says so and re-reads the feed", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    m.acceptRuling.mockRejectedValueOnce(new Error(JSON.stringify({
+      detail: "changed", rule_id: "ruling.accept_current_version" })));
+    renderTriage();
+    const calls = m.projectTriage.mock.calls.length;
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    expect(await screen.findByText(/The question changed while you were reading/)).toBeInTheDocument();
+    await waitFor(() => expect(m.projectTriage.mock.calls.length).toBeGreaterThan(calls));
+  });
+
+  it("a question to be answered first says a recommendation exists and shows no text or Accept", async () => {
+    const hidden = { ...ruling, answer_first: true, hidden: true, option: undefined, reason: undefined,
+      would_change: undefined, sources: undefined, model: undefined };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [hidden] })]));
+    renderTriage();
+    expect(await screen.findByTestId("ruling-hidden")).toBeInTheDocument();
+    expect(screen.queryByText("one store to run")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Accept recommendation/ })).not.toBeInTheDocument();
+  });
+
+  it("asks whether the answer says the same when the server needs to know, then sends it", async () => {
+    m.projectTriage.mockResolvedValue(feed([{ ...withRuling(), decision: {
+      question: "Which store?", options: [], question_version: "v1", rulings: [] } } as TriageFeedRow]));
+    m.answerBlockerText.mockRejectedValueOnce(new Error(JSON.stringify({
+      detail: "say whether", rule_id: "ruling.says_same_needed" })));
+    renderTriage();
+    const user = userEvent.setup();
+    await user.type(await screen.findByRole("textbox"), "use the boring one{Enter}");
+    const ask = await screen.findByTestId("says-same");
+    expect(m.answerBlockerText).toHaveBeenCalledTimes(1);
+    await user.click(within(ask).getByRole("button", { name: /Yes, the same/ }));
+    await waitFor(() => expect(m.answerBlockerText).toHaveBeenLastCalledWith("GRPH-920", "use the boring one", true));
+  });
+
+  it("says when the arbiter and the asker used the same model, and nothing when they did not", async () => {
+    const t = { n: 1, model: "opus", asker_model: "opus", same_model: true, ended: "recommended" };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ arbiter_tries: [t] })]));
+    const first = renderTriage();
+    expect(await screen.findByTestId("same-model")).toHaveTextContent(/same model \(opus\)/);
+    first.unmount?.();
+  });
+
+  it("says nothing about models when they differ or one is blank", async () => {
+    const t = { n: 1, model: "opus", asker_model: "", same_model: false, ended: "recommended" };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ arbiter_tries: [t] })]));
+    renderTriage();
+    await screen.findByTestId("recommendation");
+    expect(screen.queryByTestId("same-model")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["accepted", "This recommendation was accepted."],
+    ["answered_differently", "The answer given was different."],
+    ["passed_on", "The answer was passed on from a session."],
+  ] as const)("an answered row says the %s outcome as one sentence with no 'you'", async (outcome, sentence) => {
+    const row: TriageAnsweredRow = {
+      id: "GRPH-907", kind: "answered", title: "which store?", age_seconds: 120, paths: [],
+      question: "Which store?", answer: "redis", by: { agent: null, user: "dana" }, source: null,
+      quote: null, answered_by: "answered by dana",
+      drain: { status: "not_live", prd: null, message: "" }, rulings: [{ ...ruling, outcome }],
+    };
+    m.projectTriage.mockResolvedValue(feed([row]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(card).toHaveTextContent(sentence);
+    expect(card.textContent).not.toMatch(/\bYou (answered|passed|accepted)/);
   });
 });

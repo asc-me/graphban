@@ -1,4 +1,4 @@
-import { api, type AnswerWaitResult } from "@/lib/api";
+import { api, refusalRule, type AnswerWaitResult } from "@/lib/api";
 import type { DrainNote as DrainNoteData, MaintenanceLine, TriageFeedRow, TriageTab } from "@/lib/types";
 
 /** Reverses one action. Resolves once the server has restored the row. */
@@ -86,21 +86,59 @@ const HOUR = 3_600_000;
  */
 const OPTION_KEYS = "abdfgh";
 
+/**
+ * Thrown when the person answered a question chosen to be answered first and the two answers are
+ * not both one of its options: the page asks whether they say the same, then `retry`s (GRPH-3111).
+ */
+export class SaysSameNeeded extends Error {
+  constructor(public retry: (saysSame: boolean) => ReturnType<TriageAction["run"]>) {
+    super("Say whether your answer is the same as the recommendation.");
+  }
+}
+
+/** Said when Accept was refused because the question changed while the person was reading. */
+export const QUESTION_CHANGED_COPY =
+  "The question changed while you were reading. The new version is shown; read it and answer again.";
+
+/** One answer call, with the says-the-same question and the receipt both handled in one place. */
+function answerRun(
+  row: TriageFeedRow, label: (owner: string) => string,
+  call: (saysSame?: boolean) => Promise<AnswerWaitResult>,
+): TriageAction["run"] {
+  const owner = row.kind === "blocker" ? (row.owner ?? "the agent") : "the agent";
+  const go = async (saysSame?: boolean): ReturnType<TriageAction["run"]> => {
+    let a: AnswerWaitResult;
+    try {
+      a = await call(saysSame);
+    } catch (e) {
+      const rule = refusalRule(e);
+      if (rule === "ruling.says_same_needed") throw new SaysSameNeeded(go);
+      if (rule === "ruling.accept_current_version") throw new Error(QUESTION_CHANGED_COPY);
+      throw e;
+    }
+    return {
+      result: answeredCopy(label(owner), a),
+      command: a?.drain?.command,
+      drain: a?.drain ?? MISSING_DRAIN,
+      undo: () => api.undoBlocker(row.id),
+    };
+  };
+  return () => go();
+}
+
 /** A person's own-words answer to a decision wait (`POST /answer` with `text`). */
 export function answerTextAction(row: TriageFeedRow, text: string): TriageAction {
-  const owner = row.kind === "blocker" ? (row.owner ?? "the agent") : "the agent";
   return {
     key: "", label: "Send answer", answers: true,
-    run: async () => {
-      const a = await api.answerBlockerText(row.id, text);
-      return {
-        result: answeredCopy(`Answered "${text}" — ${owner} resumed`, a),
-        command: a?.drain?.command,
-        drain: a?.drain ?? MISSING_DRAIN,
-        undo: () => api.undoBlocker(row.id),
-      };
-    },
+    run: answerRun(row, (owner) => `Answered "${text}" — ${owner} resumed`,
+      (same) => (same === undefined ? api.answerBlockerText(row.id, text) : api.answerBlockerText(row.id, text, same))),
   };
+}
+
+/** The recommendation Accept would record: this version's, shown, and a recommendation not a decline. */
+export function acceptableRuling(row: TriageFeedRow) {
+  if (row.kind !== "blocker") return undefined;
+  return row.decision?.rulings?.find((r) => r.kind === "recommend" && !r.hidden && !r.out_of_date);
 }
 
 /**
@@ -159,17 +197,17 @@ export function actionsFor(
       // Options past the sixth have no key, but are never dropped.
       const options = row.decision.options.map<TriageAction>((o, i) => ({
         key: OPTION_KEYS[i] ?? "", label: o, option: true, answers: true,
-        run: async () => {
-          const a = await api.answerBlocker(row.id, o);
-          return {
-            result: answeredCopy(`Answered "${o}" — ${owner} resumed`, a),
-            command: a?.drain?.command,
-            drain: a?.drain ?? MISSING_DRAIN,
-            undo: () => api.undoBlocker(row.id),
-          };
-        },
+        run: answerRun(row, (who) => `Answered "${o}" — ${who} resumed`,
+          (same) => (same === undefined ? api.answerBlocker(row.id, o) : api.answerBlocker(row.id, o, same))),
       }));
-      return [...options, escalate, snooze];
+      const rec = acceptableRuling(row);
+      // Never primary: ↵ must not answer a human decision, and Accept is the person's own press.
+      const accept: TriageAction[] = rec ? [{
+        key: "r", label: "Accept recommendation", answers: true,
+        run: answerRun(row, (who) => `Accepted the recommendation — ${who} resumed`,
+          () => api.acceptRuling(row.id, rec.id, row.decision?.question_version)),
+      }] : [];
+      return [...accept, ...options, escalate, snooze];
     }
     return [
       {

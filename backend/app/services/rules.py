@@ -538,6 +538,24 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "An agent that asked a question, or built or reviewed the item that waits on it, "
          "cannot recommend an answer to it (GRPH-3109).",
          "enforced", _src("app/services/rulings.py", "PartyRefused"), "code", risk="standard"),
+    Rule("ruling.accept_by_person", "build", "Only a signed-in person accepts a recommendation",
+         "Accept on an arbiter's recommendation records it as the person's own answer; an agent "
+         "or an API key cannot accept one, and an answer an agent passes on is stored as "
+         "passed on (GRPH-3111).",
+         "enforced", _src("app/services/rulings.py", "AcceptNeedsPerson"), "code",
+         risk="standard"),
+    Rule("ruling.accept_current_version", "build", "Accept is checked against the question as it is now",
+         "When the question or its options changed after the page loaded, Accept is refused and "
+         "the page shows the new version; the check is made when Accept is pressed, in the "
+         "transaction that records the answer.",
+         "enforced", _src("app/services/rulings.py", "QuestionChanged"), "code",
+         risk="standard"),
+    Rule("ruling.says_same_needed", "build", "An answer-first answer says whether it matches",
+         "On a question chosen to be answered first, when the person's answer and the "
+         "recommendation are not both one of the options, nothing is recorded until the person "
+         "says whether they mean the same.",
+         "enforced", _src("app/services/rulings.py", "SaysSameNeeded"), "code",
+         risk="standard"),
     Rule("review.adversarial_evidence", "review", "Sign-off needs adversarial evidence",
          "Work above the effort threshold is signed off only with a sabotage receipt.",
          "enforced", _src("app/services/fleet.py", "MissingAdversarialEvidence"), "code",
