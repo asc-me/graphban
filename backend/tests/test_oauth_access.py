@@ -110,3 +110,55 @@ def test_an_ordinary_key_with_no_roles_still_resolves_to_every_role(person):
         assert fleet.eligible_roles(key) == fleet.ROLES
         assert fleet.role_for_call(db, api_key=key, agent_id=None) == ("*", None)
         fleet.check_tool_role(db, tool="claim_next", api_key=key, agent_id=None)
+
+
+# ---- GRPH-3074: part 4 — what the refusal says, and a read-only connection ---------------
+
+
+def test_the_refusal_says_a_signed_in_client_cannot_and_a_key_or_seat_can(client, person):
+    _, tok = _signin(client, person)
+    body = _call(client, tok["access_token"], "claim_next", {})
+    text = json.dumps(body)
+    assert "claim_next is not available to a signed-in client" in text, text
+    assert "an API key or a fleet seat can make this call" in text, text
+
+
+def test_a_read_only_connections_tool_list_holds_only_read_tools(client, person):
+    from app.mcp_server import _READ_ONLY
+
+    _, tok = _signin(client, person, scope="mcp:read")
+    names = _tool_names(client, tok["access_token"])
+    assert names, "a read-only connection still lists its read tools"
+    assert names <= set(_READ_ONLY), sorted(names - set(_READ_ONLY))
+    assert "get_context" in names
+    assert not names & {"create_item", "update_item", *EIGHT}
+
+
+@pytest.mark.parametrize("name, arguments", [
+    ("create_item", {"title": "t"}),
+    ("update_item", {"id": "X-1", "status": "review"}),
+    ("claim_next", {}),
+])
+def test_a_read_only_connection_calling_a_write_tool_gets_the_read_only_key_refusal(
+        client, person, name, arguments):
+    from tests.test_oauth_tokens import HTTPS
+
+    conn_id, tok = _signin(client, person, scope="mcp:read")
+    uid, pid = person
+    with SessionLocal() as db:
+        signin_name = db.get(ApiKey, conn_id).name
+        key, plaintext = apikey.generate_api_key(db, uid, "plain-read", scopes=["read"],
+                                                 project_id=pid, owner_kind="person",
+                                                 owner_id=uid)
+        db.commit()
+    signin = _call(client, tok["access_token"], name, arguments)
+    r = client.post("/api/mcp", headers={**HTTPS, "X-API-Key": plaintext},
+                    json={"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                          "params": {"name": name, "arguments": arguments}})
+    assert r.status_code == 200, r.text
+    plain = r.json()
+    assert "mutates state" in json.dumps(signin), signin
+    assert "signed-in client" not in json.dumps(signin)
+    # The same refusal, but for the key's own name.
+    assert json.dumps(signin).replace(json.dumps(signin_name)[1:-1], "<key>") == \
+        json.dumps(plain).replace("plain-read", "<key>")
