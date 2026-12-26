@@ -73,7 +73,7 @@ uv tool install "git+https://github.com/asc-me/graphban.git#subdirectory=cli"
 Releasing is [docs/releasing.md](https://github.com/asc-me/graphban/blob/main/docs/releasing.md).
 
 ```bash
-gban --server https://cloud.agentldgr.dev login   # --server and --project go before the command
+gban --server https://cloud.agentldgr.dev login   # --server and --project go before or after the command
 gban doctor                       # both halves: the ledger, and the local fleet
                                   # (also reports the result to the server; --no-report opts out)
 gban agents                       # the roster, and why an agent is stuck

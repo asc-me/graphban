@@ -9,11 +9,11 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import { CLIENTS, McpInstall, type KeyScope } from "@/features/settings/McpInstall";
 import { SignOutSessionDialog, keysSignOutRevokes, sessionName } from "@/features/settings/MachinesPanel";
 import { SyncCredentialInstall } from "@/features/settings/SyncCredentialInstall";
-import { api } from "@/lib/api";
+import { api, type OAuthConnection } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { copyText } from "@/lib/clipboard";
 import { errorDetail } from "@/lib/errors";
-import { keys, useApiKeys, useSessions } from "@/lib/queries";
+import { keys, useApiKeys, useEndOAuthConnection, useOAuthConnections, useSessions } from "@/lib/queries";
 import { relTime } from "@/lib/relTime";
 import { settingsPath } from "@/lib/routes";
 import type { ApiKey, Session } from "@/lib/types";
@@ -1189,6 +1189,83 @@ function KeysTab({ rows, loading, error, onRetry, projectName, onAction, onSignO
   );
 }
 
+/** One connected MCP client (GRPH-3076): client, person, project, access, last use, and End. */
+function ConnectionRow({ c }: { c: OAuthConnection }) {
+  const end = useEndOAuthConnection();
+  const [confirming, setConfirming] = React.useState(false);
+  const connected = relTime(c.created_at);
+  return (
+    <div className="rounded-[11px] border border-line-2 bg-surface-2 px-3 py-2.5" data-testid="oauth-connection">
+      <div className="flex items-center gap-x-3">
+        <span className="min-w-0 truncate text-[13px] text-fg-2" title={c.client_id}>{c.client_name}</span>
+        <span className={cn(chip, "flex-none border-line-2 text-muted")}>{c.project_name}</span>
+        <span className={cn(chip, "flex-none border-line-2", c.access === "write" ? "text-amber-400" : "text-muted")}>
+          {c.access === "write" ? "read and write" : "read-only"}
+        </span>
+        <span className={cn("ml-auto flex-none whitespace-nowrap font-mono text-[10px]", c.last_used_at ? "text-faint-2" : "text-amber-400")}
+              title={c.last_used_at ?? undefined}>
+          {lastUsedLabel(c.last_used_at)}
+        </span>
+        {confirming ? (
+          <>
+            <Button size="sm" variant="danger" className="whitespace-nowrap" disabled={end.isPending}
+                    onClick={() => end.mutate(c.id)}>
+              {end.isPending ? "Ending…" : "End now"}
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => { setConfirming(false); end.reset(); }}>Cancel</Button>
+          </>
+        ) : (
+          <Button size="sm" variant="danger" className="whitespace-nowrap" onClick={() => setConfirming(true)}>End</Button>
+        )}
+      </div>
+      <p className="mt-1 text-[11.5px] text-muted">
+        Approved by {c.approved_by_you ? "you" : c.user_name}{connected ? ` · connected ${connected}` : ""}
+      </p>
+      {confirming && !end.isError && (
+        <p className="mt-1 text-[11.5px] text-muted">
+          Its access token stops working on the client&apos;s next call; signing in again opens a new connection.
+        </p>
+      )}
+      {end.isError && (
+        <p role="alert" className="mt-1 text-[11.5px] text-st-blocked">
+          Could not end it: {errorDetail(end.error, "The server did not say why.")}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** Connected MCP clients, beside the keys: the ones you approved and, on projects you
+ *  administer, everybody's (GRPH-3076). */
+function ConnectionsSection() {
+  const { data = [], isPending, isError, error, refetch } = useOAuthConnections();
+  return (
+    <section className="mb-5 mt-6" aria-label="Connected clients">
+      <div className="mb-2">
+        <h3 className="text-lead font-semibold text-fg">Connected clients</h3>
+        <p className="text-[12px] text-muted">
+          MCP clients that signed in instead of using a key. You see the ones you approved and, on a project you
+          administer, everybody&apos;s. Ending one stops its tokens at once.
+        </p>
+      </div>
+      {isPending ? (
+        <p className="text-[12px] text-muted">Loading connections…</p>
+      ) : isError ? (
+        <p role="alert" className="text-[12px] text-st-blocked">
+          Could not load connections: {errorDetail(error, "The server did not say why.")}{" "}
+          <button type="button" className="underline" onClick={() => void refetch()}>Retry</button>
+        </p>
+      ) : data.length === 0 ? (
+        <p className="text-[12px] text-muted" data-testid="oauth-connections-empty">No connected clients.</p>
+      ) : (
+        <div className="space-y-2">
+          {data.map((c) => <ConnectionRow key={c.id} c={c} />)}
+        </div>
+      )}
+    </section>
+  );
+}
+
 const WORKING_KEYS_LABEL = "Working keys for this project and All projects";
 
 export function ApiKeysPanel() {
@@ -1277,6 +1354,7 @@ export function ApiKeysPanel() {
             onAction={(key, type) => setDlg({ type, key })}
             onSignOut={setSignOut}
           />
+          <ConnectionsSection />
         </>
       )}
       {dlg && (

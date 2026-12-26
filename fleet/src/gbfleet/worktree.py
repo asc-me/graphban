@@ -17,6 +17,7 @@ the tool this PRD refused, running slower.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import re
@@ -203,12 +204,18 @@ SSH_CONTROL_PERSIST = "300"
 #: bytes on macOS (108 on Linux; the smaller one is used everywhere).
 _SOCKET_PATH_MAX = 103
 
-#: What ssh puts after the directory: `/`, the 40-character `%C` hash, and the
-#: `.<16 random characters>` it binds the master socket under before renaming it into
+#: How many characters of a connection's fingerprint go in its socket's name (GRPH-3106).
+#: Five base32 characters are 25 bits, and they only have to tell apart the few aliases and
+#: keys one person uses for one host. Each one more is a home directory that can no longer
+#: hold a socket.
+_SOCKET_FINGERPRINT = 5
+
+#: What ssh puts after the directory: `/`, the fingerprint and its `-`, the 40-character
+#: `%C` hash, and the `.<16 random characters>` it binds the master socket under before renaming it into
 #: place. Leaving the suffix out of the sum lets through a directory whose socket ssh
 #: then refuses ("path too long for Unix domain socket"); ssh carries on without the
 #: shared connection, with that line in every git call's stderr.
-_SOCKET_NAME_ROOM = 1 + 40 + 17
+_SOCKET_NAME_ROOM = 1 + _SOCKET_FINGERPRINT + 1 + 40 + 17
 _ssh_command_cache: dict[str, str | None] = {}
 
 
@@ -224,6 +231,100 @@ def _ssh_url(url: str) -> bool:
     return bool(colon) and "/" not in head and len(head) > 1
 
 
+def _ssh_destination(url: str) -> tuple[str, str] | None:
+    """`(destination, port)` as git hands them to ssh for this ssh URL, or None.
+
+    `destination` keeps the `user@` and the host as written, alias included; `port` is ""
+    when the URL names none. None for a URL with no usable host, and for a host or user
+    starting with `-`, which ssh would read as an option (git refuses those too).
+    """
+    url = url.strip()
+    if "://" in url:
+        authority = url.split("://", 1)[1].split("/", 1)[0]
+        scp = False
+    else:
+        # `host:path`, `user@[::1]:path` and `[user@host:port]:path`.
+        bracket = re.match(r"[^\[\]:/]*\[[^\]]*\]", url)
+        authority = bracket.group(0) if bracket else url.partition(":")[0]
+        scp = True
+    user, at, host = authority.rpartition("@")
+    if scp and authority.startswith("[") and authority.endswith("]"):
+        user, at, host = authority[1:-1].rpartition("@")
+        if host.count(":") > 1:
+            host = f"[{host}]"
+    port = ""
+    if host.startswith("["):
+        host, _, after = host[1:].partition("]")
+        port = after.lstrip(":")
+    else:
+        host, _, port = host.partition(":")
+    if not host or host.startswith("-") or user.startswith("-"):
+        return None
+    if port and not port.isdigit():
+        return None
+    return f"{user}{at}{host}", port
+
+
+def _ssh_identity(cwd: str, destination: str, port: str) -> tuple[tuple[str, ...], str] | None:
+    """`(endpoint, fingerprint)` of the connection ssh would open, or None if ssh won't say.
+
+    `endpoint` is the resolved host name, port and user: all that `%C` knows. The
+    fingerprint covers the alias and everything `ssh -G` resolves for it, the identity
+    files included, so two connections with one fingerprint are interchangeable.
+    `ssh -G` reads the config and connects to nothing.
+    """
+    command = ["ssh", "-G", *(["-p", port] if port else []), destination]
+    try:
+        answer = subprocess.run(
+            command, cwd=cwd, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if answer.returncode != 0:
+        return None
+    resolved = dict(line.partition(" ")[::2] for line in answer.stdout.splitlines())
+    endpoint = tuple(resolved.get(name, "") for name in ("hostname", "port", "user"))
+    if not all(endpoint):
+        return None
+    alias = destination.rpartition("@")[2]
+    digest = hashlib.sha256(f"{alias}\n{answer.stdout}".encode()).digest()
+    return endpoint, base64.b32encode(digest).decode().lower()[:_SOCKET_FINGERPRINT]
+
+
+def _connection_fingerprint(cwd: str, url: str) -> str | None:
+    """What names the shared connection to `url` apart from others to the same host.
+
+    None, so nothing is shared, when ssh cannot say which key it would use, or when
+    another remote of this clone (a push URL with its own deploy key, say) reaches the same
+    host, port and user some other way. One `GIT_SSH_COMMAND` serves every remote of the
+    clone, and it cannot give those two different sockets.
+    """
+    wanted = _ssh_destination(url)
+    if wanted is None:
+        return None
+    own = _ssh_identity(cwd, *wanted)
+    if own is None:
+        return None
+    try:
+        listed = subprocess.run(
+            ["git", "remote", "-v"], cwd=cwd, capture_output=True, text=True, timeout=10,
+        ).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    others = set()
+    for line in listed:
+        # `<name>\t<url> (fetch)`, with `insteadOf` and `pushInsteadOf` applied.
+        other = re.sub(r" \((?:fetch|push)\).*\Z", "", line.partition("\t")[2])
+        if _ssh_url(other):
+            others.add(_ssh_destination(other))
+    for destination in others - {wanted, None}:
+        found = _ssh_identity(cwd, *destination)
+        if found is None or (found[0] == own[0] and found[1] != own[1]):
+            return None
+    return own[1]
+
+
 def shared_ssh_command(cwd: Path | str) -> str | None:
     """The `GIT_SSH_COMMAND` that shares one ssh connection for `cwd`'s remote, or None.
 
@@ -233,6 +334,11 @@ def shared_ssh_command(cwd: Path | str) -> str | None:
     ControlMaster under the supervisor's state dir lets every git call in the run ride
     one connection. None — leave git alone — when the user set `GIT_SSH_COMMAND`,
     `GIT_SSH` or `core.sshCommand` themselves, or the remote is not ssh.
+
+    GRPH-3106. The socket is shared only by remotes ssh would reach the same way. `%C`
+    hashes the resolved host, port and user, so two deploy keys behind two `Host` aliases
+    of github.com had one socket, and whichever drain connected first chose the key for
+    both. `_connection_fingerprint` goes in front of it.
 
     None on Windows too. A shared connection is a unix-domain socket: Win32-OpenSSH has
     no ControlMaster, and the ssh bundled with Git for Windows fails or hangs on one. The
@@ -259,12 +365,14 @@ def shared_ssh_command(cwd: Path | str) -> str | None:
     except (OSError, subprocess.SubprocessError):
         configured, url = "", ""
     if not configured and _ssh_url(url):
-        command = _control_master_command()
+        fingerprint = _connection_fingerprint(key, url)
+        if fingerprint is not None:
+            command = _control_master_command(fingerprint)
     _ssh_command_cache[key] = command
     return command
 
 
-def _control_master_command() -> str | None:
+def _control_master_command(fingerprint: str) -> str | None:
     import shlex
 
     if SSH_CONTROL_DIR is not None:
@@ -282,7 +390,7 @@ def _control_master_command() -> str | None:
     return (
         "ssh -o ControlMaster=auto "
         f"-o ControlPersist={SSH_CONTROL_PERSIST} "
-        f"-o ControlPath={shlex.quote(str(directory / '%C'))}"
+        f"-o ControlPath={shlex.quote(str(directory / f'{fingerprint}-%C'))}"
     )
 
 
@@ -295,11 +403,13 @@ def git_env(cwd: Path | str, base: dict[str, str] | None = None) -> dict[str, st
     personal SSH key or PAT. None when there is nothing to add and no `base`, so
     `subprocess` inherits the environment as it always has.
     """
-    from . import github_token
+    from . import github_token, gitlab_remote
 
     command = shared_ssh_command(cwd)
     source = os.environ if base is None else base
     env = github_token.overlay_env(source, cwd)
+    # GRPH-2862. A GitLab remote pushes with the installation holder's token.
+    env = gitlab_remote.overlay_env(env, cwd)
     if command is not None:
         env = dict(env)
         env["GIT_SSH_COMMAND"] = command
@@ -3876,6 +3986,10 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     # is not "not logged in": the credential is fine; the allowance is what waits.
     if github_rate.gate(repo) is not None:
         return None
+    if github_token.gh_refusal():
+        # GRPH-2874. The holder gave no token and the person's login is not its stand-in:
+        # unread, not "not logged in" — `gh auth login` is not the remedy.
+        return None
     host = github_budget.host_of(repo)
     if github_budget.cached_auth(host) is True:
         return True
@@ -3944,6 +4058,10 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
             return False
     except (OSError, subprocess.SubprocessError):
         return None
+    if github_token.gh_refusal():
+        # GRPH-2874. No token from the holder: this host cannot read PRs as it, and does
+        # not read them as the person.
+        return False
     try:
         done = subprocess.run(
             ["gh", "api", "repos/{owner}/{repo}/pulls?per_page=1"],

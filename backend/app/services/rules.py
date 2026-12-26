@@ -167,6 +167,28 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "gate key may find or file only that item. A planner key stays out of GitHub "
          "(GRPH-2771).",
          "enforced", _src("app/mcp_server.py", "Refused"), "code", risk="standard"),
+    Rule("outside_review.request_refused", "review",
+         "An outside review request names a real pull request",
+         "request_review refuses an address that is not a GitHub pull request, a request with "
+         "no acceptance points (showing the shape to send), a repository the box cannot read, "
+         "a repository that is not the project's own and a pull request from a fork, naming "
+         "which (GRPH-3048, GRPH-3049).",
+         "enforced", _src("app/services/outside_review.py", "request_review"), "code",
+         risk="standard"),
+    Rule("review.no_ci_run_recorded", "review",
+         "No CI: the sign-off records a run of the named test command",
+         "On a project a person marked as having no CI, a sign-off is refused without the "
+         "reviewer's run of the project's test command at the attested commit (a test receipt "
+         "naming the command, 0 failed). The run is stored as the reviewer's own "
+         "attestation, never as suite_green; with the setting off, suite_green is required "
+         "as before (GRPH-3052).",
+         "enforced", _src("app/services/fleet.py", "_no_ci_gate"), "code", risk="high"),
+    Rule("review.not_checked_settled", "review",
+         "A point marked not checked waits for a person",
+         "A reviewer marks a point it could not check (an Apple test on a Linux reviewer) as "
+         "not checked; the sign-off is refused until a signed-in person settles each such "
+         "point (GRPH-3052).",
+         "enforced", _src("app/services/fleet.py", "_no_ci_gate"), "code", risk="high"),
     Rule("spec.remote_is_read_only", "plan", "Another deployment's spec is read-only",
          "A spec whose home is another deployment is shown here but cannot be decomposed; "
          "the refusal names its home box.",
@@ -264,6 +286,20 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "access token or a person's PAT is refused at consent and at a pasted rotation, the "
          "refusal names the kind offered, and nothing is written.",
          "enforced", _src("app/routers/settings.py", "store_gitlab_token"), "code",
+         scope="org", risk="standard"),
+    Rule("installation.gitlab_consent_complete", "build",
+         "The GitLab consent names the group, the projects and the token",
+         "The box-held GitLab consent form refuses a submit with the top-level group, the "
+         "projects or the service-account token missing, names the missing field, and does "
+         "not ask GitLab. There is no token-format check: GitLab's answer is the validation.",
+         "enforced", _src("app/routers/settings.py", "gitlab_consent"), "code",
+         scope="org", risk="standard"),
+    Rule("installation.gitlab_consent_membership", "build",
+         "The GitLab consent saves nothing for a project the account is not a member of",
+         "Before the box-held GitLab consent saves, GitLab is asked whether the service account "
+         "is a member of each named project. A project GitLab says it is not a member of is "
+         "refused, naming that project, and nothing is saved.",
+         "enforced", _src("app/routers/settings.py", "gitlab_consent"), "code",
          scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
@@ -363,6 +399,42 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "PRD, and it may not act as an agent registered on another key.",
          "enforced", _src("app/security/authz.py", "require_prd_key_caller"), "code",
          risk="standard"),
+    Rule("keys.review_seat_limited", "build",
+         "A review-seat key reviews only its own item, on its own seat",
+         "A key minted with review_seat and item (by the credential that minted that "
+         "review-only seat) registers only on that seat, then reads only that item and its "
+         "PRD, claims only that item's review, heartbeats, reports usage, and signs off or "
+         "bounces only that item. Every other tool and every route but /api/mcp and the "
+         "start-up routes of gbfleet up is refused by name, and the key dies with its seat "
+         "(GRPH-3087).",
+         "enforced", _src("app/security/authz.py", "_review_refused"), "code",
+         risk="standard"),
+    Rule("keys.signin_core_tools", "build",
+         "A signed-in client gets the core tools and no fleet role",
+         "The credential an MCP sign-in mints holds no planner or worker role. It cannot join "
+         "a fleet, claim work, sign off work or send work back: register_agent, claim_next, "
+         "next_cluster, claim_cluster, claim_review, sign_off, bounce, release_item, delegate "
+         "and every role-gated tool are left out of its tool list and refused by name, and "
+         "update_item may not write done or the branch for it (GRPH-3073).",
+         "enforced", _src("app/services/fleet.py", "_signin_refused"), "code",
+         risk="standard"),
+    Rule("keys.signin_approval", "build",
+         "Only a signed-in person approves an MCP client",
+         "Approving an MCP sign-in needs a person signed in to the web app: an API key, as "
+         "X-API-Key or Bearer, is refused by name (GRPH-3070).",
+         "enforced", _src("app/routers/oauth.py", "_signed_in_person"), "code",
+         risk="standard"),
+    Rule("keys.signin_write_needs_write", "build",
+         "A person gives an MCP client write access only where they can write",
+         "Approving an MCP client read and write is refused on a project the approving person "
+         "cannot write to; read-only is still open to them (GRPH-3070).",
+         "enforced", _src("app/routers/oauth.py", "approve"), "code", risk="standard"),
+    Rule("keys.signin_end_connection", "build",
+         "Only its approver or a project admin ends an MCP sign-in connection",
+         "Ending an MCP client's connection is refused to anybody but the person who approved "
+         "it and an owner or admin of its project; ending it kills its access token, refresh "
+         "token and any unused code at once (GRPH-3076).",
+         "enforced", _src("app/routers/oauth.py", "end_connection"), "code", risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
          "agent, through the same gates as claim_item, or is refused. It never leaves an "
@@ -610,6 +682,7 @@ LIBRARY_RISK: dict[str, str] = {
     "build.undeclared_files": "high",         # a change outside declared files
     "plan.exclusive_areas": "high",           # two items on one single-writer path
     "plan.review_holds": "high",              # a path git cannot merge, built under a review
+    "review.outside_review": "high",          # outside code run on this deployment's machines
     # standard: the record was incomplete, or the rule shapes process.
     "review.evidence_attached": "standard",   # missing evidence
     "review.distinct_vendor": "standard",

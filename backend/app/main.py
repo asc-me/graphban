@@ -1,5 +1,6 @@
 import asyncio
 import pathlib
+import re
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
@@ -896,6 +897,10 @@ from app.routers import me_alerts as me_alerts_routes  # noqa: E402
 app.include_router(me_alerts_routes.router, prefix=API)
 from app.routers import https as https_routes  # noqa: E402
 app.include_router(https_routes.router, prefix=API)
+# OAuth discovery for the MCP endpoint (GRPH-3068, P148): the RFC 9728 / RFC 8414 documents
+# live under the root `/.well-known/`, so this router has no /api prefix.
+from app.routers import oauth as oauth_routes  # noqa: E402
+app.include_router(oauth_routes.router)
 app.include_router(projects.router, prefix=API)
 app.include_router(projects.links_router, prefix=API)
 app.include_router(items.router, prefix=API)
@@ -980,15 +985,45 @@ from app.services import ci_pull as ci_pull_svc  # noqa: E402 — GRPH-1822
 from app.services import upstream as upstream_svc  # noqa: E402 — GRPH-1982
 
 
+def _collation_health(s) -> dict:
+    """Whether the operating system still sorts text the way this database's indexes were
+    built (GRPH-3082). A Postgres image update can move glibc under an existing volume;
+    Postgres then warns in each session and rebuilds nothing.
+
+    Reads only. The repair takes a backup and locks every index, so it is a person's step:
+    docs/deploy.md, "Collation version mismatch". `state`:
+      match / mismatch  both versions are known and compared
+      not_applicable    SQLite, or a Postgres locale that carries no version (C, POSIX)
+      unknown           one version is missing or the read failed. Not a clean result.
+    The versions are named only on a mismatch: this endpoint is unauthenticated."""
+    try:
+        if s.get_bind().dialect.name != "postgresql":
+            return {"state": "not_applicable"}
+        recorded, actual = s.execute(text(
+            "SELECT datcollversion, pg_database_collation_actual_version(oid) "
+            "FROM pg_database WHERE datname = current_database()")).one()
+    except Exception:  # noqa: BLE001 — health must never raise; Postgres < 15 has no such column
+        return {"state": "unknown"}
+    if recorded is None and actual is None:
+        return {"state": "not_applicable"}
+    if recorded is None or actual is None:
+        return {"state": "unknown"}
+    if recorded == actual:
+        return {"state": "match"}
+    return {"state": "mismatch", "database_version": recorded, "system_version": actual}
+
+
 @app.get("/health")
 def health():
     """Liveness + release identity. Always HTTP 200 while the process is up (so the
     container healthcheck tracks the API, not the DB); `db` reports readiness, and
     `version`+`git_sha` tell you exactly what revision is running (see docs/deploy.md)."""
     db_ok = True
+    collation = {"state": "unknown"}
     try:
         with SessionLocal() as s:
             s.execute(text("SELECT 1"))
+            collation = _collation_health(s)
     except Exception:  # noqa: BLE001 — health must never raise
         db_ok = False
     # Local import, looked up at call time: `gban doctor` reads the channel here
@@ -1001,6 +1036,9 @@ def health():
         "version": __version__,
         "git_sha": settings.resolved_git_sha,
         "db": "ok" if db_ok else "down",
+        # GRPH-3082. `status` stays "ok" on a mismatch: the box serves, and a caller that
+        # waits for "ok" after an update must not hang on a repair only a person can run.
+        "db_collation": collation,
         # Embedding readiness (AL-248). The startup check already warns on a stub embedder
         # in hosted mode — but stdout is not a surface anyone watches, and the hosted
         # instance ran for days on stub embeddings with that warning scrolling past in the
@@ -1068,6 +1106,34 @@ SPA_SECURITY_HEADERS = {
     "Content-Security-Policy": "frame-ancestors 'self' https:",
 }
 
+#: The MCP client approval page (GRPH-3070) may not be framed by any site: a frame would let
+#: another page lay it under its own content and trick a click on Approve. Only that page;
+#: every other page keeps `SPA_SECURITY_HEADERS`, which the roadmap embed needs.
+UNFRAMED_PAGE = "/oauth/authorize"
+_SLASHES = re.compile(r"/{2,}")
+
+
+def unframed(path: str) -> bool:
+    """Is this address one the web app routes to the approval page?
+
+    The app's router matches without regard to case, with any number of trailing slashes,
+    and after percent-decoding, so an exact compare is bypassed by `/OAuth/Authorize`,
+    `/oauth/authorize//` or `/oauth/authoriz%65`: each rendered the page with the embed
+    policy. So decide on the normalised path. It also collapses repeated slashes and decodes
+    once more than the server already has, which covers more than the router matches: the
+    strict header on a page that turns out not to be the approval page costs nothing, and
+    the embed policy on one that is costs the click.
+    """
+    from urllib.parse import unquote
+
+    return _SLASHES.sub("/", unquote(path)).lower().rstrip("/") == UNFRAMED_PAGE
+
+
+UNFRAMED_HEADERS = {
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+}
+
 #: nginx `location /assets/` and `location /` — asserted against the template in tests.
 SPA_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
 SPA_SHELL_CACHE_CONTROL = "no-cache"
@@ -1125,9 +1191,12 @@ def _mount_spa(application: FastAPI, dist: pathlib.Path) -> None:
     @application.middleware("http")
     async def _security_headers(request, call_next):
         response = await call_next(request)
+        path = request.url.path
+        if unframed(path):
+            for name, value in UNFRAMED_HEADERS.items():
+                response.headers[name] = value
         for name, value in SPA_SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
-        path = request.url.path
         if path.startswith("/assets/"):
             response.headers.setdefault("Cache-Control", SPA_ASSET_CACHE_CONTROL)
         elif not path.startswith("/api/"):

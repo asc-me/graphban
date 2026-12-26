@@ -56,7 +56,8 @@ One guide per area of the left nav that the guides above do not already cover.
 
 | Doc | What it covers |
 | --- | --- |
-| [MCP tools](mcp.md) | The 96 MCP tools, JSON-RPC endpoint, API-key auth, error taxonomy, call metering |
+| [MCP tools](mcp.md) | The 97 MCP tools, JSON-RPC endpoint, API-key auth, error taxonomy, call metering |
+| [Outside review](outside-review.md) | Get an independent review of a pull request built elsewhere (Unbound, any MCP client): project, GitHub App, a running reviewer, and a key with the `misc` tier for `request_review` |
 | [Grok Build](grok-build.md) | Connect Grok Build (xAI's coding CLI) to Graphban's MCP + prime it on the loop |
 | [Fleet on another machine](fleet-remote.md) | Standing a drain up on a Linux box — the vendor logins that cannot be scripted, `gbfleet service`, linger |
 | [Vendor adapters](fleet-adapters.md) | The fleet vendor-adapter support matrix |

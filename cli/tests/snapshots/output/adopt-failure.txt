@@ -1,0 +1,8 @@
+exit 1
+--- stdout
+--- stderr
+gban adopt did not run.
+
+Needs attention:
+  - --delete-project and --export go with --undo
+    fix: add --undo to reverse an adopt, or leave those flags out

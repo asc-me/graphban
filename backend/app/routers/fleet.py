@@ -99,6 +99,11 @@ class FleetKeyIn(BaseModel):
     also: list[str] = []
     wave: str = "wave-1"
     label: str = ""
+    # GRPH-3087. A REVIEW-SEAT key: the id of one review-only seat the asking credential
+    # minted, and the one item it reviews. Both or neither; role must be `worker`. The key
+    # registers only on that seat and makes only a reviewer's calls on that item.
+    review_seat: str = ""
+    item: str = ""
 
 
 @router.get("/presence")
@@ -170,7 +175,8 @@ def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get
         row, plaintext = fleet_svc.mint_fleet_key(
             db, user_id=user_id, project_id=body.project_id, role=body.role,
             wave=body.wave, label=body.label, also=body.also,
-            session_id=session_id, asking_key=asking_key)
+            session_id=session_id, asking_key=asking_key,
+            review_seat=body.review_seat, review_item=body.item)
     except ValueError as e:
         raise HTTPException(422, str(e))
     except fleet_svc.FleetMintRefused as e:
@@ -182,9 +188,11 @@ def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get
     record = events_svc.record_key if asking_key is not None else events_svc.record_user
     record(db, caller, action="mint_fleet_key", target_type="apikey",
            target_id=row.id, project_id=body.project_id,
-           meta={"role": body.role, "wave": body.wave})
+           meta={"role": body.role, "wave": body.wave,
+                 **({"review_seat": row.review_seat_id} if row.review_seat_id else {})})
     return {"id": row.id, "plaintext": plaintext, "role": body.role, "roles": row.roles or [],
             "wave": body.wave,
+            "review_seat": row.review_seat_id, "item": body.item.strip() or None,
             "expires_at": row.expires_at, "prefix": row.prefix,
             "tool_tiers": row.tool_tiers or []}
 
@@ -712,7 +720,9 @@ def post_github_token(body: GithubTokenIn, db: Session = Depends(get_db),
     Authenticated by the drain credential, like `/drain-host`: the supervisor's coordination
     with the box, not an agent's act (PRD-22 §4). No credential is a 401; a project this key
     cannot write is a 404; an agent not on this key a 422. A box with no App, or a repository
-    the App does not reach, is a 422 naming which — the host falls back to the person's token.
+    the App does not reach, is a 422 naming which. The body's `holder` says whether the host may
+    fall back to the person's login: null (no holder at all) is the only answer that lets it;
+    a named holder that gave no token means `gh` is not run as the person (GRPH-2874).
     The token is returned to the asking host only and recorded encrypted until it expires.
     """
     from app.services import drains as drains_svc
@@ -724,6 +734,42 @@ def post_github_token(body: GithubTokenIn, db: Session = Depends(get_db),
         raise HTTPException(422, str(exc)) from exc
     try:
         return drains_svc.grant_github_token(
+            db, project_id=pid, agent_id=agent, api_key_id=key.id,
+            drain_ref=body.drain or "", scope_ref=body.scope or "", host=body.host,
+            host_id=body.host_id, allowed_project_ids=authz.key_writable_ids(db, key))
+    except drains_svc.HolderRefused as exc:
+        # GRPH-2874. A holder exists and gave no token: `holder` names it, and the host
+        # does not fall back to the person's `gh` login.
+        return JSONResponse(status_code=422,
+                            content={"detail": str(exc), "holder": exc.holder})
+    except drains_svc.DrainRefused as exc:
+        if str(exc) == drains_svc.NO_GITHUB_HOLDER:
+            # No holder at all: `holder: null` is the one answer the host may fall back on.
+            return JSONResponse(status_code=422, content={"detail": str(exc), "holder": None})
+        raise HTTPException(422, str(exc)) from exc
+    except drains_svc.DrainNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/gitlab-token")
+def post_gitlab_token(body: GithubTokenIn, db: Session = Depends(get_db),
+                      key: ApiKey = Depends(get_agent_key)):
+    """The installation holder's GitLab token for this drain host's repository (GRPH-2862).
+
+    Same credential and body as `/github-token`. A repository on no GitLab host, no GitLab
+    installation granted on it, or a holder that gives no token (`gitlab_token_missing`,
+    `gitlab_token_unavailable`, …) is a 422 naming the holder and why; the host does not fall
+    back to `gh`. The token is returned to the asking host only.
+    """
+    from app.services import drains as drains_svc
+
+    pid = _watcher_project(db, key, body.project_id)
+    try:
+        agent = fleet_svc.minter_for(db, body.agent_id or "", key)
+    except fleet_svc.NotYourAgent as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        return drains_svc.grant_gitlab_token(
             db, project_id=pid, agent_id=agent, api_key_id=key.id,
             drain_ref=body.drain or "", scope_ref=body.scope or "", host=body.host,
             host_id=body.host_id, allowed_project_ids=authz.key_writable_ids(db, key))
@@ -927,6 +973,9 @@ class AttemptIn(BaseModel):
     #: back on the item's brief as `session`.
     session_id: str | None = Field(default=None, max_length=128)
     last_turn_at: datetime | None = None
+    #: GRPH-3101: the saved host id of the machine that ran `session_id`. Read back as
+    #: `session.host`; absent from an older `gbfleet`, which reads as not recorded.
+    session_host: str | None = Field(default=None, max_length=64)
     #: GRPH-2447: on the LAUNCH shape, the adapter session this child was started to resume.
     #: The item's resume count is read from these, so a drain restart does not reset it.
     resumed_session: str | None = Field(default=None, max_length=128)
@@ -968,6 +1017,10 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
                                     delegation_id=body.delegation_id)
     if target is None or not authz.can_write(db, key.user_id, target.project_id):
         raise HTTPException(404, "no such attempt")
+    if key.review_seat_id and (target.seat is None or target.seat.id != key.review_seat_id):
+        # GRPH-3087. A review-seat key records only its own child's attempt; any other
+        # address answers as one that does not exist.
+        raise HTTPException(404, "no such attempt")
     if body.enrolment_code:
         row = harness_svc.record_launch(db, target=target, winner=body.winner,
                                         runner_up=body.runner_up, source=body.source,
@@ -987,6 +1040,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "diff_shape": body.diff_shape, "tool_errors": body.tool_errors,
             "session_id": (body.session_id or "").strip() or None,
             "last_turn_at": harness_svc._aware(body.last_turn_at),
+            "session_host": (body.session_host or "").strip() or None,
             "context_full": body.context_full,
             "served_model": (body.served_model or "").strip() or None,
             "setup_seconds": body.setup_seconds, "test_seconds": body.test_seconds,

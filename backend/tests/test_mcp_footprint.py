@@ -24,7 +24,7 @@ from app.services import tool_tiers
 #
 # Raising CEILING is a decision, not a fix. The history below is a series of raises that the
 # docstring itself argues should have been trims.
-CEILING = 20836
+CEILING = 20976
 # 13592 -> 13595 (GRPH-146). `get_code_map` gained `limit`/`offset` so a bounded read is
 # possible at all, and that two-property addition did NOT fit: it cost ~73 tokens against 8 of
 # headroom. It was paid for inside the manifest rather than by raising the ceiling — four
@@ -304,7 +304,13 @@ CEILING = 20836
 # 20821 -> 20826 (GRPH-3000): `search_docs` takes `kinds` and `status`, two bare strings, paid
 # partly by a shorter description. On the opt-in `prd` tier (TIER_TOKENS["prd"] 3884 -> 3890);
 # CORE_TOKENS and CEILING do not move. Headroom 10.
-MEASURED_TOKENS = 20826  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 20826 -> 20966, and CEILING 20836 -> 20976 with it (GRPH-3048): one tool, `request_review`, on
+# the opt-in `misc` tier (TIER_TOKENS["misc"] 2975 -> 3114). One-line description, three
+# properties, a one-field outputSchema. CORE_TOKENS does not move. Headroom 10.
+# 20966 -> 20965 (GRPH-3049): `request_review` takes `summary`, paid by a shorter description
+# and `acceptance` leaving `required` (the handler refuses it, showing the shape). misc
+# 3114 -> 3113. Headroom 11.
+MEASURED_TOKENS = 20965  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

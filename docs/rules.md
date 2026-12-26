@@ -227,6 +227,21 @@ re-checked. A predicate that did not run is not a pass, and it must be attested 
 - **Audit:** `GET /api/rules/toggles` returns `effective_predicates` for this rule — each name
   with its source (`deployment` or `project`). The rule history records who set the list and why.
 
+## `review.outside_review` — reviewing pull requests built somewhere else (GRPH-3053)
+
+Stage Review, enforced in `outside_review.request_review`; primitive `outside_review`
+(`enforced`, `on_direction` loosen), param `package_sites` (a list of `host[:port]`,
+`superset_loosens`). **Off until a person turns it on:** a box whose pack carries no template for
+it reads off, the opposite of the review gates, because what it allows is code nobody here wrote
+run on this deployment's machines. While it is off, `request_review` is refused naming who can
+turn it on — a signed-in owner or admin of the project (or an org admin, for every project); an
+API key or an agent cannot (`rules.person_adopts`). On a box whose pack does not carry the rule,
+the refusal says that instead: the rule is not listed under Settings → Rules until an operator
+installs a pack that carries it. `package_sites` are the package hosts the
+outside reviewer's container may reach besides the model provider and Graphban; the item
+`request_review` files carries them in `pr.package_sites`, and the watcher reads them from there
+(docs/fleet-adapters.md, "Outside review runs in a container"). Risk mark: high.
+
 ## `review.sign_off_before_done` — `done` needs an independent sign-off (GRPH-1940)
 
 Stage Review, enforced in `items.update_item`; primitive `sign_off_before_done` (`enforced`,
@@ -245,6 +260,24 @@ reviewed, while the same call on a fleet key was refused.
   can switch this project to the exploratory level on the Rules page". An agent can relay that
   recommendation; it cannot flip the switch (agents only tighten, GRPH-P91). A person turns it
   off per project or org, or applies a strictness profile that pins it off (`exploratory`).
+
+## `review.no_ci_run_recorded` and `review.not_checked_settled` — a repository with no CI (GRPH-3052)
+
+Stage Review, enforced in `fleet.sign_off` (`_no_ci_gate`). Not pack templates: the setting
+names a command that runs on the reviewer's machine, so it lives on the project
+(`Project.no_ci`) and only a signed-in project owner or admin sets it
+(`PUT /api/projects/{id}/no-ci`). An API key is refused naming `rules.person_adopts`.
+
+- **`review.no_ci_run_recorded`.** With the setting on, a sign-off is refused `409` unless its
+  evidence records the reviewer's run of the named command at the attested commit: a
+  `{kind: test}` receipt whose `detail` holds the command verbatim and whose `failed` is `0`.
+  A run with failures is refused as a bounce. The run is stored as the reviewer's own
+  `fleet.no_ci_run` attestation, never as `suite_green`, and the CI cooldown accepts it only
+  while the setting is on. With the setting off, `suite_green` is required exactly as before.
+- **`review.not_checked_settled`.** A point the reviewer marks `{"not_checked": "<point>"}` in
+  its sign-off evidence is stored on the item, and the sign-off is refused `409` until a
+  signed-in person settles each marked point (`POST /api/items/{id}/settle-not-checked`). A mark names the sign-off's commit (a mark without one is refused), and a settlement counts only for a mark at the commit it settled, so a new head needs a new settlement. No
+  caller's evidence can carry a settlement. This holds with or without CI.
 
 ## `gitops.merge_method` — how the supervisor merges (GRPH-1428)
 
@@ -307,15 +340,16 @@ A project can only *change* a rule once the box's pack carries it.
 | `memory.write_mode` (`mode`) | 0.6.0 | 1.10.0 | 2026.11.35 |
 | `plan.shared_files` | not in a pack yet | 1.14.0 | the first release carrying GRPH-2610 |
 | `plan.review_holds` | not in a pack yet | 1.15.0 | the first release carrying GRPH-2841 |
+| `review.outside_review` | not in a pack yet | 1.16.0 | the first release carrying GRPH-3053 |
 
 `gitops.merge_method` is a gitops field, not a library rule, and needs no template.
 
 ## Primitive stage and direction (P91 S1)
 
-Every primitive in the contract (`docs/rule-primitive-contract.json`, primitive API 1.15.0)
+Every primitive in the contract (`docs/rule-primitive-contract.json`, primitive API 1.16.0)
 declares a `stage` (one of the seven) and an `on_direction`: whether switching the rule on
-`tighten`s or `loosen`s what agents may do (`generated_files` and `shared_files` loosen; the rest
-tighten). A param
+`tighten`s or `loosen`s what agents may do (`generated_files`, `shared_files` and `outside_review` loosen;
+the rest tighten). A param
 may declare a `comparator` (`greater_tightens`, `greater_loosens`, `superset_tightens`,
 `superset_loosens`); a param with none is not proposable as a change. `rule_pack.direction()`
 computes `tighten` | `loosen` | `not_proposable` from the contract alone. `rule_pack.validate_draft()`

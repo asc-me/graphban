@@ -14,12 +14,14 @@ import {
   type SpecReferenceDocument,
   type SpecScreen,
 } from "@/lib/api";
+import type { CitedBy, CitedByState } from "@/lib/types";
 import { cn } from "@/lib/cn";
 import { Markdown } from "@/lib/markdown";
 import {
   keys,
   useItems,
   useLinkContract,
+  usePutLinkContract,
   useSpecDesignSet,
   useSpecDocument,
   useSpecLibrary,
@@ -34,7 +36,8 @@ import { DiagramTextSlot } from "./DiagramTextEditor";
  * project preamble, the set constraints of one design set, a reference document and the
  * contract on a project link (GRPH-2998). The preamble and the constraints get preview and
  * history only, so nothing reachable from them can write either document. A reference
- * document and a contract are read-only here: no control on either view writes.
+ * document is read-only here. A contract has one write control (GRPH-3014): the owning
+ * project edits it, and the linking project proposes a change, which files a fix on the owner.
  *
  * Color: the approved green (`st-done`) is used for the status `approved` and the word
  * `baseline` on a hash, nowhere else. Every other state word is readable as a word.
@@ -332,7 +335,10 @@ export function ReferenceReaderView() {
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {tab === "preview" ? (
-          <ReferenceBody doc={doc} />
+          <div className="space-y-6">
+            <ReferenceBody doc={doc} />
+            <CitedByList citedBy={doc.cited_by} state={doc.cited_by_state} />
+          </div>
         ) : (
           <div className="space-y-1.5" data-testid="reference-history">
             {[...doc.history].reverse().map((h) => (
@@ -382,8 +388,80 @@ export function ContractBody({ contract }: { contract: SpecContract }) {
   return <Markdown source={contract.body} />;
 }
 
-/** The contract on one project link, read-only (GRPH-2998). Either end of the link reads the
- *  same body. Writing or proposing a change is not on this view. */
+/** The one write control on a contract (GRPH-3014). The owning project sees an editor that
+ *  stores a new version. The linking project sees "Propose a change": its text is filed as a
+ *  fix on the owner and no version is stored, so the reply's filed item is named. */
+export function ContractWriter({ contract, owner, linkId }: { contract: SpecContract; owner: boolean; linkId: string }) {
+  const { activeId } = useProjectCtx();
+  const put = usePutLinkContract(activeId, linkId);
+  const [open, setOpen] = React.useState(false);
+  const [text, setText] = React.useState("");
+  const [done, setDone] = React.useState<string | null>(null);
+  const label = owner ? (contract.attached ? "Edit contract" : "Write contract") : "Propose a change";
+
+  if (!open) {
+    return (
+      <div className="mb-4" data-testid={owner ? "contract-editor" : "contract-propose"}>
+        <Button
+          type="button"
+          size="sm"
+          onClick={() => {
+            setText(contract.body ?? "");
+            setDone(null);
+            setOpen(true);
+          }}
+        >
+          {label}
+        </Button>
+        {done && <p className="mt-2 text-small text-muted" role="status" data-testid="contract-write-result">{done}</p>}
+      </div>
+    );
+  }
+  return (
+    <form
+      className="mb-4 space-y-2"
+      data-testid={owner ? "contract-editor" : "contract-propose"}
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!text.trim()) return;
+        put.mutate(text, {
+          onSuccess: (r) => {
+            setOpen(false);
+            setDone(r.filed ? `${r.reason}: filed ${r.filed.id} on ${r.filed.project_id}.` : `${r.reason}.`);
+          },
+        });
+      }}
+    >
+      <p className="text-small text-muted">
+        {owner
+          ? "Saving stores a new version of the contract on this project."
+          : `This project does not own the contract. Sending files your text as a fix on ${contract.project_id ?? "the owning project"}; the contract changes only when that project writes it.`}
+      </p>
+      <textarea
+        aria-label={owner ? "Contract text" : "Proposed contract text"}
+        className="h-64 w-full rounded-[9px] border border-control bg-surface-2 p-3 font-mono text-[12px] text-fg outline-none"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+      />
+      <div className="flex gap-2">
+        <Button type="submit" size="sm" disabled={!text.trim() || put.isPending}>
+          {owner ? "Save version" : "Send proposal"}
+        </Button>
+        <Button type="button" size="sm" variant="ghost" onClick={() => setOpen(false)}>
+          Cancel
+        </Button>
+      </div>
+      {put.isError && (
+        <p className="text-body text-red-500" role="alert">
+          {owner ? "Could not save the contract" : "Could not send the proposal"}: {errText(put.error)}
+        </p>
+      )}
+    </form>
+  );
+}
+
+/** The contract on one project link (GRPH-2998). Either end of the link reads the same body.
+ *  The owner edits it; the linking side proposes a change (GRPH-3014). */
 export function ContractReaderView() {
   const { linkId = "" } = useParams();
   const { activeId } = useProjectCtx();
@@ -412,16 +490,21 @@ export function ContractReaderView() {
       <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-2 text-small text-muted">
         <span data-testid="contract-owner">
           {contract.project_id === null
-            ? "Read-only."
+            ? "The read did not say which project owns the contract."
             : contract.project_id === activeId
-              ? "Read-only here. This project owns the contract."
-              : `Read-only. ${contract.project_id} owns the contract; this project reads it through the link.`}
+              ? "This project owns the contract."
+              : `${contract.project_id} owns the contract; this project reads it through the link.`}
         </span>
         <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} /></div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {tab === "preview" ? (
-          <ContractBody contract={contract} />
+          <>
+            {contract.project_id !== null && (
+              <ContractWriter contract={contract} owner={contract.project_id === activeId} linkId={contract.link_id ?? linkId} />
+            )}
+            <ContractBody contract={contract} />
+          </>
         ) : (
           <div className="space-y-1.5" data-testid="contract-history">
             {contract.attached && contract.version !== null ? (
@@ -657,6 +740,60 @@ export function PrdReferenceDocuments({ projectId, prdId }: { projectId: string;
               <span className="min-w-0 flex-1 truncate text-accent">{d.title}</span>
             </Link>
           ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const CITE_KIND: Record<CitedBy["source_kind"], string> = {
+  prd: "PRD", item: "Item", preamble: "Preamble", reference: "Reference", contract: "Contract",
+};
+
+function citedByHref(c: CitedBy): string | null {
+  if (c.source_kind === "prd") return `/prds/${encodeURIComponent(c.source_id)}`;
+  if (c.source_kind === "reference") return `/prds/documents/${encodeURIComponent(c.source_id)}`;
+  if (c.source_kind === "preamble") return "/prds/preamble";
+  return null;
+}
+
+/** What cites this document (GRPH-3008), from the stored citation table. The PRD editor and
+ *  the reference reader show the same list. A null list is "not built yet", never "nothing
+ *  cites it"; an older server that sends no field shows nothing at all. */
+export function CitedByList({ citedBy, state }: { citedBy: CitedBy[] | null | undefined; state: CitedByState | undefined }) {
+  if (state === undefined) return null;
+  const rows = citedBy ?? [];
+  return (
+    <div data-testid="cited-by">
+      <div className="mb-2 font-mono text-[10px] uppercase tracking-wide text-faint">
+        Cited by · {state === "built" ? rows.length : "…"}
+      </div>
+      {state !== "built" || citedBy == null ? (
+        <p className="text-body text-muted" data-testid="cited-by-not-built">
+          The citation index is being built. What cites this is not known yet.
+        </p>
+      ) : rows.length === 0 ? (
+        <p className="text-body text-muted" data-testid="cited-by-empty">Nothing cites this.</p>
+      ) : (
+        <div className="space-y-1">
+          {rows.map((c) => {
+            const href = citedByHref(c);
+            const label = (
+              <>
+                <span className="w-[72px] flex-none font-mono text-[10px] text-faint">{CITE_KIND[c.source_kind]}</span>
+                <span className="min-w-0 flex-1 truncate">
+                  <span className={href ? "text-accent" : "text-fg-2"}>{c.title || c.source_id}</span>
+                  <span className="ml-2 font-mono text-[10px] text-muted">{c.token}</span>
+                </span>
+              </>
+            );
+            const key = `${c.source_kind}:${c.source_id}:${c.token}`;
+            return href ? (
+              <Link key={key} to={href} data-testid="cited-by-row" className="flex items-center gap-2 text-small hover:underline">{label}</Link>
+            ) : (
+              <div key={key} data-testid="cited-by-row" className="flex items-center gap-2 text-small">{label}</div>
+            );
+          })}
         </div>
       )}
     </div>

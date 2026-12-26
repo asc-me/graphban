@@ -101,6 +101,7 @@ DRAIN_CYCLE_PATH = "/api/fleet/drain-cycle"
 #: coordination with the box on the drain credential, like DRAIN_HOST_PATH — not an
 #: agent's act, so a REST route and not a tool.
 GITHUB_TOKEN_PATH = "/api/fleet/github-token"  # nosec B105 — a REST path, not a credential
+GITLAB_TOKEN_PATH = "/api/fleet/gitlab-token"  # nosec B105 — a REST path, not a credential
 TIER_MAP_PATH = "/api/fleet/tier-map"
 WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
 #: The deployment and org ceilings, one read per watcher cycle (GRPH-2746). Not a drain
@@ -119,9 +120,26 @@ BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
     {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
      UNSTICK_PATH, WATCHER_REPORT_PATH, MERGER_LEASE_PATH, CLUSTER_LEASE_PATH,
-     DRAIN_HOST_PATH, DRAIN_CYCLE_PATH, GITHUB_TOKEN_PATH, SUITE_ADOPT_PATH,
+     DRAIN_HOST_PATH, DRAIN_CYCLE_PATH, GITHUB_TOKEN_PATH, GITLAB_TOKEN_PATH,
+     SUITE_ADOPT_PATH,
      BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
      BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
+
+
+#: Where a key bound to ONE review-only seat and ONE item is minted (GRPH-3087), for the
+#: container an outside review runs in (GRPH-3053). Deliberately NOT in `ALLOWED_PATHS`: the
+#: same route mints wave keys with a planner's reach, and this client asks for none of
+#: those — `_is_review_seat_key_mint` admits the one bound shape and nothing else.
+FLEET_KEYS_PATH = "/api/fleet/keys"
+
+
+def _is_review_seat_key_mint(path: str, payload: dict) -> bool:
+    """A POST to the key route that can only yield a review-seat key: a `worker` key naming
+    its seat and its item, with no extra role. Any other body to that path is refused."""
+    return (path == FLEET_KEYS_PATH and payload.get("role") == "worker"
+            and not payload.get("also")
+            and bool(str(payload.get("review_seat") or "").strip())
+            and bool(str(payload.get("item") or "").strip()))
 
 
 def _is_bench_request_act(path: str) -> bool:
@@ -147,6 +165,19 @@ def is_restarting(exc: BaseException | None) -> bool:
     resolve, or a proxy answered 502, 503 or 504. A timeout is not one: a server that accepts
     and does not answer is up."""
     return bool(getattr(exc, "restarting", False))
+
+
+def is_timeout(exc: BaseException | None) -> bool:
+    """Whether `exc` is a server read that did not answer within its deadline (GRPH-3058). Not
+    a restart (`is_restarting`), and a one-off run still fails on it at once. A standing
+    watcher waits it out instead (`outage.RestartWait(timeouts=True)`): its cycle only reads,
+    so one cut short loses nothing, and exiting stops the drain it started."""
+    return bool(getattr(exc, "timed_out", False))
+
+
+def _timed_out(exc: BaseException) -> bool:
+    """httpx's half of `is_timeout`. `_Abandoned` (our own deadline) is a ReadTimeout too."""
+    return isinstance(exc, httpx.TimeoutException)
 
 
 def _connection_lost(exc: BaseException) -> bool:
@@ -180,13 +211,20 @@ class ObservationRefused(RuntimeError):
     """
 
     def __init__(self, message: str = "", status: int | None = None, body: str = "",
-                 restarting: bool = False) -> None:
+                 restarting: bool = False, timed_out: bool = False) -> None:
         super().__init__(message)
+        #: See `is_timeout`.
+        self.timed_out = timed_out
         self.status = status
         #: See `is_restarting`.
         self.restarting = restarting or status in RESTART_HTTP
         #: The reply body when the server answered (a 409 carries `current_version`).
         self.body = body
+
+
+class ReviewSeatKeyUnsupported(ObservationRefused):
+    """The server answered the review-seat key mint with a key that is NOT bound to the seat
+    (GRPH-3053): it is from before GRPH-3087 and ignored the binding. The key is dropped."""
 
 
 class ServerUnreachable(RuntimeError):
@@ -197,9 +235,12 @@ class ServerUnreachable(RuntimeError):
     tool error means the server is fine and answered.
     """
 
-    def __init__(self, message: str = "", tool: str = "", restarting: bool = False) -> None:
+    def __init__(self, message: str = "", tool: str = "", restarting: bool = False,
+                 timed_out: bool = False) -> None:
         super().__init__(message)
         self.tool = tool
+        #: See `is_timeout`.
+        self.timed_out = timed_out
         #: See `is_restarting`.
         self.restarting = restarting
 
@@ -1061,6 +1102,58 @@ class Graphban:
             raise ObservationRefused(f"{GITHUB_TOKEN_PATH}: empty reply")
         return got
 
+    def mint_review_seat_key(self, *, seat: str, item: str, wave: str,
+                             project_id: str = "", label: str = "",
+                             timeout: float = 20.0) -> str:
+        """Mint the key an outside reviewer's container reaches Graphban with (GRPH-3053):
+        one bound to the review-only seat `seat` (its id, not its code) and to `item`, so
+        it registers on that seat and makes a reviewer's calls on that item and no others
+        (GRPH-3087). Asked on the credential whose agent minted the seat — the watcher's.
+
+        Returns the key. It is a credential: it goes to the container's environment by
+        name and nowhere else — never logged, never on a command line. Raises
+        ObservationRefused when the server refused, and ALSO when the reply is not bound
+        to this seat and item: a server from before GRPH-3087 ignores the two fields and
+        answers with an ordinary wave key, which must never reach the container.
+        """
+        project = project_id or self.project_id
+        if not (seat and item and project):
+            raise ObservationRefused(
+                f"{FLEET_KEYS_PATH}: a review-seat key needs its seat, its item and the "
+                "project; nothing was asked")
+        payload = {"project_id": project, "role": "worker", "wave": wave,
+                   "label": label or f"outside review of {item}",
+                   "review_seat": seat, "item": item}
+        got = self._post(FLEET_KEYS_PATH, payload, timeout=timeout, strict=True)
+        key = str((got or {}).get("plaintext") or "")
+        bound = (isinstance(got, dict) and got.get("review_seat") == seat
+                 and got.get("item") == item and got.get("role") == "worker"
+                 and set(got.get("roles") or []) <= {"worker"})
+        if not key or not bound:
+            raise ReviewSeatKeyUnsupported(
+                f"{FLEET_KEYS_PATH}: the reply is not a key bound to seat {seat} — this "
+                "server does not mint review-seat keys (GRPH-3087); the key it returned "
+                "is not used")
+        return key
+
+    def post_gitlab_token(self, *, agent_id: str, drain: str = "", scope: str = "",
+                          host: str, host_id: str | None = None,
+                          timeout: float = 15.0) -> dict:
+        """A drain host's ask for the installation holder's GitLab token (GRPH-2862).
+
+        Same credential and body as `post_github_token`. Raises ObservationRefused when the
+        ask did not land: a 422 is the box's refusal, naming the holder and its reason
+        (`gitlab_token_missing`, `gitlab_token_unavailable`, no installation); there is no
+        fallback to `gh`. The reply's `token` is a credential and goes nowhere else.
+        """
+        payload = {"agent_id": agent_id, "drain": drain or None, "scope": scope or None,
+                   "host": host, "host_id": host_id,
+                   "project_id": self.project_id or None}
+        got = self._post(GITLAB_TOKEN_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{GITLAB_TOKEN_PATH}: empty reply")
+        return got
+
     def post_watcher_report(self, *, watcher: str, event: str, every: int,
                             timeout: float = 10.0) -> dict:
         """One watcher cycle (GRPH-2342): tag, event and interval, in the client's project.
@@ -1085,7 +1178,8 @@ class Graphban:
 
     def _post(self, path: str, payload: dict, *, timeout: float,
               strict: bool = False) -> dict | None:
-        if path not in ALLOWED_PATHS and not _is_bench_request_act(path):
+        if (path not in ALLOWED_PATHS and not _is_bench_request_act(path)
+                and not _is_review_seat_key_mint(path, payload)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "
                 "A REST surface on a credential with authority is widened deliberately or "
@@ -1102,13 +1196,14 @@ class Graphban:
             self._http = None
             if strict:
                 raise ObservationRefused(
-                    f"{path}: no complete reply within {timeout:g}s"
+                    f"{path}: no complete reply within {timeout:g}s", timed_out=True,
                 ) from exc
             return None
         except httpx.HTTPError as exc:
             if strict:
                 raise ObservationRefused(
-                    f"{path}: {exc}", restarting=_connection_lost(exc)) from exc
+                    f"{path}: {exc}", restarting=_connection_lost(exc),
+                    timed_out=_timed_out(exc)) from exc
             return None
         finally:
             if path in item_cache_mod.ITEM_POSTS:
@@ -1186,7 +1281,8 @@ class Graphban:
                 # lands and get httpx's RuntimeError mid-request (the GRPH-1235 hazard).
                 self._http = None
             raise ServerUnreachable(f"{self.endpoint}: {exc!r}", tool=label,
-                                    restarting=_connection_lost(exc)) from exc
+                                    restarting=_connection_lost(exc),
+                                    timed_out=_timed_out(exc)) from exc
 
         if response.status_code >= 500:
             # A 5xx is the server failing to answer, which for D-i's purposes is the

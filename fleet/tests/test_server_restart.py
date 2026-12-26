@@ -18,7 +18,7 @@ import pytest
 
 from gbfleet import cli, observe, watcher
 from gbfleet.client import (ALLOWED_TOOLS, Graphban, ObservationRefused, ProtocolError,
-                            ServerUnreachable, is_restarting)
+                            ServerUnreachable, is_restarting, is_timeout)
 from gbfleet.outage import GRACE_S, MAX_DELAY_S, RestartWait
 from gbfleet.supervisor import Limits
 from gbfleet.until import PLANNER_TOOLS, run
@@ -64,6 +64,8 @@ class Outage:
             self.refused += 1
             if self.status is None:
                 raise httpx.ConnectError("connection refused", request=request)
+            if self.status == "timeout":
+                raise httpx.ReadTimeout("timed out", request=request)
             return httpx.Response(self.status, text="away")
         return self.inner(request)
 
@@ -71,7 +73,7 @@ class Outage:
 # ---- the standing watcher -----------------------------------------------------------------------
 
 def _watch(monkeypatch, tmp_path: Path, git_repo: Path, clock: Clock, *, lasts: float,
-           status: int | None = 502):
+           status: int | str | None = 502):
     """`until --on prd-approved` through `main`: it starts one drain, then the server goes away
     on its second cycle. Returns `(exit code, drains started, outage)`."""
     scopes: list[str] = []
@@ -182,6 +184,64 @@ def test_a_watcher_does_not_wait_on_a_refusal_or_a_failing_server(
     assert code == (1 if status == 500 else 0)
     assert "the server is not answering" not in capsys.readouterr().out
     assert clock.sleeps == [11]
+
+
+# ---- a timed-out read (GRPH-3058) ---------------------------------------------------------------
+
+def test_a_watcher_rides_out_one_timed_out_read_and_keeps_its_drain(
+        monkeypatch, tmp_path, git_repo, capsys):
+    """One read times out, the next answers: the same process, the same drain, two log lines.
+
+    Sabotage: drop `timeouts=True` from `cli._restart_wait` (a timeout raised out of the cycle
+    again). The watcher exits 1 on the ReadTimeout and this goes red.
+    """
+    clock = Clock()
+    code, started, outage = _watch(monkeypatch, tmp_path, git_repo, clock, lasts=1,
+                                   status="timeout")
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert outage.refused == 1
+    assert [d.looks for d in started] == [2]
+    assert out.out.count("the server is not answering") == 1
+    assert "ReadTimeout" in out.out
+    assert out.out.count("the server is back after") == 1
+
+
+def test_a_watcher_whose_every_read_times_out_exits_naming_it_after_the_grace(
+        monkeypatch, tmp_path, git_repo, capsys):
+    clock = Clock()
+    code, _started, outage = _watch(monkeypatch, tmp_path, git_repo, clock, lasts=10**6,
+                                    status="timeout")
+    out = capsys.readouterr()
+    assert code == 1 and "ReadTimeout" in out.err
+    assert outage.refused > 3
+    assert GRACE_S <= clock() - outage.began < GRACE_S + MAX_DELAY_S
+    assert out.out.count("the server is not answering") == 1
+    assert out.out.count("still not answering after 600s") == 1
+
+
+@pytest.mark.parametrize("exc", [
+    ServerUnreachable("http://gb/api/mcp: HTTP 500"),
+    ObservationRefused("/api/fleet/x: HTTP 401", status=401),
+    ObservationRefused("/api/fleet/x: HTTP 403", status=403),
+    ProtocolError("HTTP 401: key refused"),
+], ids=["500", "401", "403", "refused-key"])
+def test_a_watcher_that_waits_out_timeouts_still_does_not_wait_on_a_refusal(exc):
+    clock, logs = Clock(), []
+    outage = RestartWait(lambda: None, lambda event, _t: logs.append(event), clock=clock,
+                         sleep=clock.sleep, timeouts=True)
+    assert outage.wait(exc) is False
+    assert logs == [] and clock.sleeps == []
+
+
+def test_only_a_watcher_waits_out_a_timeout():
+    """A one-off run's wait (`until`) still fails on a timeout at once, as before."""
+    timeout = ServerUnreachable("ReadTimeout('timed out')", timed_out=True)
+    clock = Clock()
+    assert RestartWait(lambda: None, lambda *_: None, clock=clock,
+                       sleep=clock.sleep).wait(timeout) is False
+    assert RestartWait(lambda: None, lambda *_: None, clock=clock, sleep=clock.sleep,
+                       timeouts=True).wait(timeout) is True
 
 
 @pytest.mark.parametrize("event", [watcher.STUCK, watcher.WAIT_DECISION, watcher.REVIEW_READY])
@@ -348,6 +408,7 @@ def test_a_lost_connection_is_a_restart_and_a_timeout_is_not(failure, restart):
         raise failure
 
     assert is_restarting(_raised(respond)) is restart
+    assert is_timeout(_raised(respond)) is (not restart)
 
 
 def test_a_bad_certificate_is_not_a_restart():

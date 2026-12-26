@@ -342,6 +342,117 @@ def test_a_resume_that_starts_no_child_falls_back_to_a_fresh_one_on_the_same_sea
     assert "treated as gone" in drain.named("warm_fresh")[0]["detail"]
 
 
+# ---- which host holds the session (GRPH-3101) -------------------------------------------------
+
+HERE, ELSEWHERE = "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"
+
+
+def _on_host(rework: warm.Rework, host: str | None) -> warm.Rework:
+    return replace(rework, session={**rework.session, "host": host})
+
+
+def test_a_session_from_another_host_starts_fresh_on_the_first_launch(
+        tmp_path, monkeypatch, fake):
+    """Acceptance 1 and 3. No `--resume` launch is made, whatever the local store says.
+    Sabotage: drop the host comparison from `warm.decide` and a resume is launched."""
+    monkeypatch.setattr(fake, "holds_session", lambda sid, env: True, raising=False)
+    drain = _Drain(tmp_path, monkeypatch)
+    monkeypatch.setattr(until_delegate, "saved_host_id", lambda: HERE)
+    monkeypatch.setattr(supervisor, "saved_host_id", lambda: HERE)
+    drain.spawn(_on_host(_rework(), ELSEWHERE))
+
+    assert fake.calls == [] and drain.planner.posts == []
+    (launch,), (turn,) = drain.launches, drain.turns
+    assert "--resume" not in launch.argv
+    assert REASON in turn and all(note in turn for note in NOTES)
+    assert drain.named("warm_resume") == [] and drain.named("warm_resume_failed") == []
+    (fresh,) = drain.named("warm_fresh")
+    assert "belongs to another host" in fresh["detail"] and ELSEWHERE in fresh["detail"]
+
+
+def test_a_session_from_this_host_is_resumed_without_asking_the_store(
+        tmp_path, monkeypatch, fake):
+    """Acceptance 4."""
+    asked: list[str] = []
+    monkeypatch.setattr(fake, "holds_session",
+                        lambda sid, env: asked.append(sid) or False, raising=False)
+    monkeypatch.setattr(supervisor, "saved_host_id", lambda: HERE)
+    drain = _Drain(tmp_path, monkeypatch)
+    drain.spawn(_on_host(_rework(), HERE))
+    assert fake.calls == [(SESSION, tmp_path)] and asked == []
+    assert drain.named("warm_fresh") == []
+
+
+@pytest.mark.parametrize("held, resumed", [(False, False), (True, True), (None, True)])
+def test_a_session_with_no_recorded_host_is_looked_for_locally(
+        tmp_path, monkeypatch, fake, held, resumed):
+    """Acceptance 2 and 3. Only a store that was read and lacks the session starts fresh;
+    an adapter that cannot tell resumes as before.
+    Sabotage: drop `held=` from `warm.factory`'s `decide` call and the first case resumes."""
+    monkeypatch.setattr(fake, "holds_session", lambda sid, env: held, raising=False)
+    drain = _Drain(tmp_path, monkeypatch)
+    drain.spawn(_on_host(_rework(), None))
+    assert len(drain.launches) == 1
+    assert fake.calls == ([(SESSION, tmp_path)] if resumed else [])
+    if not resumed:
+        (fresh,) = drain.named("warm_fresh")
+        assert "is not on this host" in fresh["detail"] and SESSION in fresh["detail"]
+        assert all(note in drain.turns[0] for note in NOTES)
+
+
+def test_a_host_id_that_cannot_be_read_falls_back_to_the_store(monkeypatch, fake):
+    def unreadable():
+        raise OSError("read-only home")
+
+    monkeypatch.setattr(supervisor, "saved_host_id", unreadable)
+    rework, now = _on_host(_rework(), ELSEWHERE), NOW.timestamp()
+    assert "is not on this host" in warm.decide(rework, "fake", now=now,
+                                                held=lambda sid: False).why
+    assert warm.decide(rework, "fake", now=now, held=lambda sid: True).resume
+
+
+def test_the_exit_post_names_the_host_that_ran_the_session(monkeypatch, fake):
+    """Sabotage: drop `session_host` from `supervisor._session_post`."""
+    monkeypatch.setattr(supervisor, "saved_host_id", lambda: HERE)
+    child = SimpleNamespace(adapter="fake", stdout_text=lambda: "done",
+                            tail=lambda *a, **k: "")
+    post = supervisor._session_post(child)
+    assert (post["session_id"], post["session_host"]) == (SESSION, HERE)
+
+
+@pytest.mark.parametrize("adapter, variable, stored", [
+    ("claude", "CLAUDE_CONFIG_DIR", f"projects/-w-line-3/{SESSION}.jsonl"),
+    ("codex", "CODEX_HOME", f"sessions/2026/12/25/rollout-2026-12-25T13-10-38-{SESSION}.jsonl"),
+    ("grok", "GROK_HOME", f"sessions/%2Fw%2Fline-3/{SESSION}/chat_history.jsonl"),
+])
+def test_each_real_adapter_looks_where_its_cli_keeps_sessions(
+        tmp_path, monkeypatch, adapter, variable, stored):
+    """The layouts are the ones claude, codex and grok left on the measuring host. The
+    child's own environment names the store, so a selected login is looked up in its own."""
+    monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    launch = replace(_launch([adapter], tmp_path), adapter=adapter)
+    assert adapters.holds_session(launch, SESSION) is False, "no store at all holds nothing"
+
+    path = tmp_path / "home" / f".{adapter}" / stored
+    path.parent.mkdir(parents=True)
+    path.write_text("{}")
+    assert adapters.holds_session(launch, SESSION) is True
+    assert adapters.holds_session(launch, SESSION[:-1] + "0") is False
+    assert adapters.holds_session(launch, "*") is False, "an id is not a pattern"
+    assert adapters.holds_session(launch, f"../{SESSION}") is False
+    other = replace(launch, env={variable: str(tmp_path / "other")})
+    assert adapters.holds_session(other, SESSION) is False
+
+
+def test_a_store_that_cannot_be_read_is_cannot_tell(tmp_path):
+    (tmp_path / "file").write_text("")
+    assert adapters.stored_under(tmp_path / "file", "*/{id}", SESSION) is None
+    launch = _launch(["x"], tmp_path)
+    assert adapters.holds_session(replace(launch, adapter="no-such-adapter"), SESSION) is None
+    assert adapters.holds_session(replace(launch, adapter="qwen-code"), SESSION) is None
+
+
 # ---- a first build is untouched ---------------------------------------------------------------
 
 def test_a_first_build_gets_the_instruction_it_always_got(tmp_path, monkeypatch, fake):

@@ -1,0 +1,10 @@
+exit 0
+--- stdout
+Everything is fine.
+
+Details:
+  Checks: 1 passed
+
+Next:
+  gban doctor --no-report --verbose  # list every check
+--- stderr

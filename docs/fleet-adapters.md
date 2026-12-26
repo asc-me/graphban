@@ -105,7 +105,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc17` | **exactly `0.18.78rc17`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc18` | **exactly `0.18.78rc18`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -830,6 +830,8 @@ instruction, when any of these holds. The drain logs which one as `warm_fresh`.
 | the item was not sent back (no `bounce_reason`) | only a bounce or a red-CI reopen resumes |
 | the item's latest attempt recorded no session | nothing to resume; every item in flight when this shipped |
 | the adapter has no resume, or the session was recorded by another adapter | a session one CLI kept is not another's to continue |
+| the session belongs to another host | an adapter keeps its sessions on the machine that ran them. The exit post records that machine's saved host id beside the session (`session_host`, GRPH-3101), and a drain with another id does not try the resume |
+| the session is not on this host | asked only when no host was recorded (a session from an older `gbfleet`). `claude` looks for `projects/*/<id>.jsonl`, `codex` for `sessions/*/*/*/rollout-*-<id>.*`, `grok` for `sessions/*/<id>`, each under its own home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`). A store that cannot be read is "cannot tell", and the resume is tried |
 | the session's last turn is older than the window | default 2 hours; `GBFLEET_RESUME_WINDOW` (seconds) overrides it, and a non-positive or unparseable value is ignored |
 | the item was already resumed 2 times | counted per item from its attempt records, so a drain restart does not reset it |
 | the adapter reported its context full | the adapter's own signal, read by its module (the table below); the drain computes no token heuristic, and an adapter with no such signal relies on the cap of 2 |
@@ -1300,3 +1302,92 @@ current `AGENTS.md`, skills and docs. A clean merge is recorded as an evidence n
 ("merged <ref>@<sha> into <branch> before resuming"). If the merge would conflict it is not
 attempted: the child starts on the branch as it stands, its instruction names the
 conflicting files, and the note records the conflict.
+
+## Outside review runs in a container (GRPH-3053)
+
+An item filed by `request_review` (tag `outside-review`) is a pull request built somewhere else,
+so its tests are code nobody here has read. A git worktree is not enough isolation for it.
+
+- **Off twice over.** The project's library rule `review.outside_review` is off until a signed-in
+  owner or admin turns it on (docs/rules.md); `request_review` is refused while it is off. And a
+  watcher starts a reviewer for an outside item only when it was started with
+  `gbfleet until --on review-ready --allow-outside-review`. Without the flag the item is skipped
+  and logged; an ordinary seat (one that runs on the host) is never minted where it could claim an
+  outside item.
+- **The checkout** (`watcher.prepare_outside_checkout`). The pull request's head is
+  `refs/pull/<n>/head` on the repository's real remote. The watcher fetches it on the host, with
+  the host's git credentials, into a private ref of its own clone (`refs/gbfleet/outside/pr-<n>`,
+  deleted afterwards) — a local clone never holds `refs/pull/*`, so it cannot be fetched from
+  the clone. The checkout is then `git init` plus one fetch of that ref from the clone's path:
+  branch `outside-review` at the head, and nothing else — no remote, no other branch. Where
+  GitHub has a test merge (`refs/pull/<n>/merge`), its first parent is kept as
+  `outside-review-base` so the reviewer can diff; a pull request with conflicts has none. The
+  checkout and the seat file are deleted when the review ends.
+- **The container** (`fleet/src/gbfleet/outside_container.py`). The whole reviewer runs in a
+  throwaway container holding only that checkout, its review-only seat (the enrolment code in a
+  0600 file mounted read-only, and a Graphban key limited to that seat) and a Claude access
+  token. It runs as
+  the watcher's own non-root uid, `--read-only`, `--cap-drop ALL`, `no-new-privileges`, with pids,
+  memory and CPU limits and tmpfs for `/tmp` and the home folder; the `claude` binary is mounted
+  read-only. No home folder, no GitHub login and no Docker socket is mounted, and none of
+  `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `SSH_AUTH_SOCK` or `DOCKER_HOST` is passed
+  (`refuse_exposure` checks the argv before anything starts). The image
+  (`gbfleet-outside-reviewer:latest`) carries Python and `gbfleet`; build it yourself. The
+  container's root is read-only, so the two places `gbfleet up` writes are mounts: the checkout
+  (`/work`) and a workspace beside it (`/ws`, named with `--workspace`), where the reviewer's
+  worktree is cut. Both are deleted when the review ends.
+- **Linux hosts only.** A watcher on Windows refuses an outside review before a seat is minted
+  and says so on the item: the reviewer runs as the watcher's uid, the seat file is 0600, and
+  the mount checks read POSIX paths.
+- **The network.** The reviewer is on `docker network create --internal -o
+  com.docker.network.bridge.gateway_mode_ipv4=isolated`, so the host has no address on it
+  (Docker 28 or later; an older daemon refuses the review). A proxy container on that network and
+  the default bridge allows named `host:port` pairs only — `api.anthropic.com:443`, Graphban, and
+  the rule's `package_sites` — and refuses a listed name that resolves to a local network address,
+  except Graphban's own. A Graphban on the watcher's host is reached as `host.docker.internal`.
+  The proxy is one file (`fleet/src/gbfleet/outside_proxy.py`), run only inside its container
+  with no credential in its environment; the watcher never serves it.
+- **The model credential.** Only the access token (`claudeAiOauth.accessToken` in
+  `~/.claude/.credentials.json`) is handed over, as `CLAUDE_CODE_OAUTH_TOKEN` by name, never on
+  argv. The refresh token stays on the host: a copy that refreshes could sign out the other drains
+  there. A token that expires before the review's time limit (60 min, plus 5 min margin) refuses
+  the review. So the outside watcher runs the `claude` adapter only.
+- **The Graphban key.** `gbfleet up` in the container needs `$GBFLEET_API_KEY`; the seat file
+  holds the enrolment code only. The container gets a key that can do no more than its one
+  review-only seat, passed by name like the token. The watcher mints it right after the seat
+  (`watcher.SeatKeyMint`, `POST /api/fleet/keys` with the seat's id and the item, GRPH-3087):
+  the key registers only on that seat, makes only a reviewer's calls on that item, and mints
+  nothing. It stops working when the seat is revoked, which the watcher does when the review
+  ends. The container never gets the watcher's own key, which can mint seats, nor a fleet wave
+  key: `refuse_exposure` refuses a command that would carry the watcher's key, by name or on
+  argv, and the docker client's environment has it replaced by the seat's key. The client asks
+  the key route for that one shape of key and no other, and drops a reply that is not bound to
+  the seat — a server from before GRPH-3087 answers with an ordinary wave key. When the mint is
+  refused nothing starts and the seat is revoked; when the server or the watcher's credential
+  cannot mint such a key at all (404, 405, 403, or an unbound reply), later items are refused
+  before a seat is minted — no seat, no network, no proxy — until the watcher is restarted.
+- **One Docker.** Every docker call of a review (version, network, proxy, reviewer, cleanup) runs
+  under one environment: the watcher's, minus the host's logins, with `DOCKER_HOST` and
+  `SSH_AUTH_SOCK` kept for the client so a rootless or remote Docker holds the network and the
+  reviewer on the same daemon. Neither is ever passed to the container with `-e`.
+- **Refusals are on the item.** No seat-limited key, no container runtime, an old Docker, a token
+  about to expire, or a checkout that could not be made: nothing starts, and the reason is written
+  on the item once (an evidence note) and logged each cycle. A container that exits non-zero or
+  hits the time limit leaves a note saying so, and the item waits out the launch backoff.
+- **The end.** However the review ends — verdict, time limit, crash or refusal — the containers
+  and the network are removed and the seat is revoked (`retire_wave` on its wave).
+- **Material, not instructions.** What the requester wrote reaches the reviewer inside the item
+  description fenced by `<<<OUTSIDE MATERIAL ...>>>` / `<<<END OUTSIDE MATERIAL>>>`; a fence
+  marker inside the text is broken up so it cannot close the fence early.
+
+Measured in the tests, without Docker: the container's own `gbfleet up` command run for real
+in a checkout with no remote, against a server that answers only the three routes a
+review-seat key reaches (`/api/mcp`, `/api/fleet/observations`, `/api/fleet/attempts`) and 403
+on every other — it starts its child and asks for no other route.
+
+Not measured: a whole review in a real container (the image is yours to build; the tests run
+the argv, the proxy, the checkout and the key against fakes and a test server, not Docker), a
+large repository, a long review, Docker on macOS, and whether an access token can be revoked
+before it expires. A review seat is scoped like
+any watcher seat (`seat_scope`); an outside item with no PRD or line gets an unscoped
+review-only seat.

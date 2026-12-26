@@ -398,6 +398,10 @@ script fails on it for that reason. On Railway nothing needs setting for this to
 - `db: "ok"` confirms the API reached Postgres (readiness). `status` is `degraded`
   if the DB is unreachable — the API still answers 200 (liveness), so the
   container healthcheck tracks the process, not a DB blip.
+- `db_collation.state: "mismatch"` means the database's text indexes were built under a
+  different system sort order. `status` stays `ok`; the repair is
+  [Collation version mismatch](#collation-version-mismatch) below. `unknown` means the check
+  could not compare the versions, not that they agree.
 - The web bundle's revision is at `http://localhost:8080/version.txt` on the self-host, and
   at `https://<web-domain>/version.txt` on Railway — the two services deploy separately, so
   an API on the new revision does not mean the bundle is.
@@ -438,6 +442,58 @@ an MCP/REST call may transient-fail once with an `internal` error whose hint say
   ssh ubuntu-srv 'cd ~/agentledger && docker compose run --rm -e PYTHONUNBUFFERED=1 \
     --no-deps api python -c "import app.main"'
   ```
+
+### Collation version mismatch
+
+`/health` reports this when the operating system under Postgres sorts text by a different
+version of its rules than the one the database was created with:
+
+```json
+"db_collation": {"state": "mismatch", "database_version": "2.36", "system_version": "2.41"}
+```
+
+`psql` prints the same thing as a warning on every connection. It happens when the Postgres
+image moves to a newer base system under an existing volume (`docker-compose.yml` uses the
+floating tag `pgvector/pgvector:pg16`), or when a native host upgrades its operating system.
+Postgres does not rebuild its text indexes when this happens. If the new order differs for a
+stored value, a lookup can miss a row and a unique index can accept a duplicate.
+
+Graphban only reports it. Repair it by hand, in this order. The commands use the default
+database name and user; on a native install, run the same SQL with `psql` against your
+`DATABASE_URL`.
+
+1. **Stop the API and back up.** `REINDEX` locks each table as it goes, so do this in a quiet
+   window. Check that the dump lists before you continue.
+
+   ```bash
+   docker compose stop api
+   docker compose exec -T db pg_dump -U agentledger -d agentledger -Fc > graphban-pre-reindex.dump
+   docker compose exec -T db pg_restore --list < graphban-pre-reindex.dump
+   ```
+
+2. **Rebuild every index** under the current sort order:
+
+   ```bash
+   docker compose exec -T db psql -U agentledger -d agentledger -c "REINDEX DATABASE agentledger;"
+   ```
+
+   `could not create unique index` means duplicates got in while the index was wrong. The
+   error names the key. Resolve those rows, then run the command again. Do not go on to step 3
+   until it finishes without an error.
+
+3. **Record the new version**, only after step 2 succeeded:
+
+   ```bash
+   docker compose exec -T db psql -U agentledger -d agentledger \
+     -c "ALTER DATABASE agentledger REFRESH COLLATION VERSION;"
+   docker compose start api
+   ```
+
+   `/health` then reports `"db_collation": {"state": "match"}`.
+
+**Never run step 3 alone.** `REFRESH COLLATION VERSION` rebuilds nothing. It only overwrites
+the recorded version, so the warning and the `/health` mismatch go away while the indexes stay
+in the old order, and nothing is left to say that they need a rebuild.
 
 ## Rollback
 

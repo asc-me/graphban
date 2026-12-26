@@ -201,7 +201,8 @@ def test_an_expired_session_says_what_to_do_and_exits_three(home, monkeypatch, c
 
     monkeypatch.setattr("gban.cli.authenticated", dead)
     assert main(["whoami"]) == EXIT_NO_SESSION
-    assert "session expired, run `gban login`" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "refresh token revoked" in err and "\n  gban login" in err
 
 
 def test_an_unreachable_server_is_a_different_exit_code_from_an_expired_session(
@@ -310,7 +311,7 @@ def test_whoami_in_repository_b_prints_b_from_the_directory_not_the_stored_defau
     _whoami_in(tmp_path, monkeypatch, "super-arc", _TWO)
     assert main(["whoami"]) == 0
     out = capsys.readouterr().out
-    assert "project super-arc (from this directory)" in out
+    assert "super-arc, from this directory" in out
     assert "stored default 'agentledger' is not used" in out
 
 
@@ -339,7 +340,7 @@ def test_whoami_is_silent_when_cwd_matches_configured_project(
     assert main(["whoami"]) == 0
     out = capsys.readouterr().out
     assert "WARNING" not in out
-    assert "project agentledger (from this directory)" in out
+    assert "Project: agentledger, from this directory" in out
     assert "not used" not in out
 
 

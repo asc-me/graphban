@@ -42,6 +42,8 @@ Sabotage, each run against this file (what failed is in the item's evidence):
 from __future__ import annotations
 
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -662,13 +664,24 @@ posix_only = pytest.mark.skipif(os.name == "nt", reason="no ssh ControlMaster on
 @pytest.fixture
 def ssh_world(git_repo: Path, monkeypatch):
     """A checkout whose remote is ssh, and a control directory short enough for a socket
-    (pytest's own tmp_path is too deep for one on macOS)."""
+    (pytest's own tmp_path is too deep for one on macOS). `ssh` on PATH is the real one,
+    reading `<control>/../config` in place of the config of whoever runs the tests."""
     wt._ssh_command_cache.clear()
     monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
     monkeypatch.delenv("GIT_SSH", raising=False)
     root = Path(tempfile.mkdtemp(prefix="gbssh-", dir=None if os.name == "nt" else "/tmp"))
     control = root / "ssh"
     monkeypatch.setattr(wt, "SSH_CONTROL_DIR", control)
+    real = shutil.which("ssh")
+    if os.name != "nt":
+        if not real:
+            pytest.skip("no OpenSSH client: these tests ask the real `ssh -G`")
+        (root / "config").write_text("")
+        (root / "bin").mkdir()
+        wrapper = root / "bin" / "ssh"
+        wrapper.write_text(f'#!/bin/sh\nexec "{real}" -F "{root}/config" "$@"\n')
+        wrapper.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}")
     _git(git_repo, "remote", "add", "origin", "git@github.com:example/repo.git")
     yield git_repo, control
     wt._ssh_command_cache.clear()
@@ -691,24 +704,134 @@ def test_a_windows_supervisor_keeps_gits_own_connections(ssh_world, monkeypatch)
     assert not control.exists()
 
 
+def _control_path(repo: Path, *destination: str) -> str:
+    """The socket ssh itself says it would use for a git call in `repo`."""
+    command = shlex.split(wt.git_env(repo)["GIT_SSH_COMMAND"])
+    out = subprocess.run([*command, "-G", *destination], check=True, capture_output=True,
+                         text=True, stdin=subprocess.DEVNULL).stdout
+    return next(line.split(" ", 1)[1] for line in out.splitlines()
+                if line.startswith("controlpath "))
+
+
+def _clone_of(root: Path, name: str, url: str) -> Path:
+    repo = root / name
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "remote", "add", "origin", url)
+    return repo
+
+
+@posix_only
+@pytest.mark.parametrize("second_key", ["two", "one"])
+def test_two_host_aliases_of_one_host_do_not_share_a_connection(ssh_world, second_key):
+    """GRPH-3106. Two repositories on github.com, a deploy key each, through two aliases:
+    `%C` is the same for both, and the first drain to connect chose the key for both.
+
+    Sabotage: `ControlPath=<dir>/%C` as before — one path for both clones."""
+    _, control = ssh_world
+    root = control.parent
+    (root / "config").write_text(
+        f"Host github.com\n  IdentityFile {root}/one\n"
+        f"Host github-control\n  HostName github.com\n  IdentityFile {root}/{second_key}\n")
+    a = _clone_of(root, "a", "git@github.com:example/one.git")
+    b = _clone_of(root, "b", "git@github-control:example/two.git")
+
+    assert _control_path(a, "git@github.com") != _control_path(b, "git@github-control")
+
+
+@posix_only
+def test_one_alias_with_another_identity_file_is_another_connection(ssh_world):
+    """Sabotage: fingerprint the alias alone — the path outlives the change of key."""
+    repo, control = ssh_world
+    config = control.parent / "config"
+    config.write_text("Host github.com\n  IdentityFile /keys/one\n")
+    before = _control_path(repo, "git@github.com")
+    config.write_text("Host github.com\n  IdentityFile /keys/two\n")
+    wt._ssh_command_cache.clear()
+
+    assert _control_path(repo, "git@github.com") != before
+
+
+@posix_only
+def test_two_clones_with_one_alias_share_a_connection(ssh_world):
+    """The point of GRPH-2491, across clones and however the URL is spelled.
+
+    Sabotage: put the clone's path in the fingerprint — every clone is on its own."""
+    repo, control = ssh_world
+    again = _clone_of(control.parent, "again", "git@github.com:example/repo.git")
+    spelled = _clone_of(control.parent, "spelled", "ssh://git@github.com/example/repo.git")
+
+    path = _control_path(repo, "git@github.com")
+    assert _control_path(again, "git@github.com") == path
+    assert _control_path(spelled, "git@github.com") == path
+
+
+@posix_only
+def test_a_clone_that_pushes_with_another_key_shares_nothing(ssh_world):
+    """One `GIT_SSH_COMMAND` serves the fetch and the push URL, so it cannot give them two
+    sockets. A second remote on the same alias, or on another host, changes nothing.
+
+    Sabotage: drop the loop over the clone's other remotes — the push rides the fetch's
+    key."""
+    repo, control = ssh_world
+    (control.parent / "config").write_text(
+        "Host github-push\n  HostName github.com\n  IdentityFile /keys/push\n")
+    alone = wt.shared_ssh_command(repo)
+    assert alone
+    _git(repo, "remote", "add", "fork", "git@github.com:someone/repo.git")
+    _git(repo, "remote", "add", "mirror", "git@gitlab.com:example/repo.git")
+    wt._ssh_command_cache.clear()
+    assert wt.shared_ssh_command(repo) == alone
+
+    _git(repo, "remote", "set-url", "--push", "origin", "git@github-push:example/repo.git")
+    wt._ssh_command_cache.clear()
+    assert wt.shared_ssh_command(repo) is None
+
+
+@posix_only
+def test_an_ssh_that_cannot_resolve_the_remote_shares_nothing(ssh_world):
+    """Not knowing the key is not "the same key"."""
+    repo, control = ssh_world
+    (control.parent / "config").write_text("NoSuchOption yes\n")
+    assert wt.shared_ssh_command(repo) is None
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("git@github.com:o/r.git", ("git@github.com", "")),
+    ("alias:o/r.git", ("alias", "")),
+    ("ssh://git@h.example/o/r.git", ("git@h.example", "")),
+    ("ssh://git@h.example:2222/o/r.git", ("git@h.example", "2222")),
+    ("ssh://git@[::1]:2222/o/r.git", ("git@::1", "2222")),
+    ("git@[::1]:o/r.git", ("git@::1", "")),
+    ("[git@h.example:2222]:o/r.git", ("git@h.example", "2222")),
+    ("[::1]:o/r.git", ("::1", "")),
+    ("ssh://-oProxyCommand=x/o", None),
+    ("-oProxyCommand=x:o", None),
+    ("ssh:///o/r.git", None),
+])
+def test_the_destination_is_the_one_git_gives_ssh(url, expected):
+    assert wt._ssh_destination(url) == expected
+
+
 @posix_only
 def test_a_control_directory_too_deep_for_a_socket_is_not_used(ssh_world, monkeypatch):
-    """ssh binds the master socket at `<dir>/<40-char %C>.<16 random chars>`, and a unix
-    socket path holds 103 bytes: 45 for the directory, no more.
+    """ssh binds the master socket at `<dir>/<5>-<40-char %C>.<16 random chars>`, and a
+    unix socket path holds 103 bytes: 39 for the directory, no more.
 
-    Sabotage: budget for `<dir>/%C` alone (`len + 42 > 100`) — the 46-byte directory gets
+    Sabotage: leave the fingerprint out of `_SOCKET_NAME_ROOM` — the 40-byte directory gets
     a ControlPath ssh then refuses as too long."""
     repo, control = ssh_world
-    fits = control.parent / ("s" * (45 - len(str(control.parent)) - 1))
-    deep = control.parent / ("s" * (46 - len(str(control.parent)) - 1))
-    assert len(str(fits)) == 45 and len(str(deep)) == 46
+    fits = control.parent / ("s" * (39 - len(str(control.parent)) - 1))
+    deep = control.parent / ("s" * (40 - len(str(control.parent)) - 1))
+    assert len(str(fits)) == 39 and len(str(deep)) == 40
 
     monkeypatch.setattr(wt, "SSH_CONTROL_DIR", deep)
     assert wt.git_env(repo) is None and not deep.exists()
 
     wt._ssh_command_cache.clear()
     monkeypatch.setattr(wt, "SSH_CONTROL_DIR", fits)
-    assert f"ControlPath={fits}/%C" in wt.git_env(repo)["GIT_SSH_COMMAND"]
+    path = _control_path(repo, "git@github.com")
+    assert path.startswith(f"{fits}/") and len(path) + len(".") + 16 == 103
 
 
 @posix_only
@@ -718,7 +841,7 @@ def test_an_ssh_remote_gets_a_shared_control_master(ssh_world):
     assert env is not None
     command = env["GIT_SSH_COMMAND"]
     assert "ControlMaster=auto" in command and "ControlPersist=" in command
-    assert f"ControlPath={control}/%C" in command
+    assert re.search(rf"ControlPath={re.escape(str(control))}/[a-z2-7]{{5}}-%C$", command)
     assert control.is_dir()
 
 

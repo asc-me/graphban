@@ -80,6 +80,9 @@ class Server:
         self.issued = set(issued)
 
     def call(self, method, path, body=None):
+        if method == "GET" and path == "/api/projects":
+            # A named project is checked against the readable ones first (GRPH-3047).
+            return [{"id": "core", "name": "Core", "tag": "CORE"}]
         if method == "GET" and path == "/api/api-keys":
             return [{"prefix": key[:10], "unowned": key in self.unowned, "revoked": False}
                     for key in sorted(self.issued)]
@@ -1365,15 +1368,60 @@ def test_the_directory_can_match_on_the_project_name_too(tmp_path):
     assert pid == "core"
 
 
-def test_an_explicit_project_skips_the_lookup(tmp_path):
-    """Naming one says the thing the match exists to work out."""
-    class Refusing:
-        def call(self, *a, **k):
-            pytest.fail("asked the server after being told the project")
+class _Readable:
+    """The projects a session can read, as `GET /api/projects` lists them (GRPH-3047)."""
 
-    pid, how = setup_mod.resolve_project(Refusing(), tmp_path / "anything", asked="mine")
+    ROWS = [{"id": "unbound", "name": "Unbound", "tag": "UNBD"},
+            {"id": "core", "name": "Core", "tag": "CORE"},
+            # Its id is another project's tag: the id must still win (an exact id first).
+            {"id": "UNBD", "name": "Clash", "tag": "CLSH"}]
 
-    assert (pid, how) == ("mine", "named")
+    def __init__(self):
+        self.calls = []
+
+    def call(self, method, path, body=None):
+        self.calls.append((method, path))
+        assert (method, path) == ("GET", "/api/projects"), (method, path)
+        return [dict(r) for r in self.ROWS]
+
+
+@pytest.mark.parametrize("asked, want", [
+    ("unbound", "unbound"),   # the id
+    ("CORE", "core"),         # the tag
+    ("core", "core"),         # an id that is also the lower-case tag
+    ("unbd", "unbound"),      # the tag in lower case
+    ("Clsh", "UNBD"),         # the tag in mixed case
+    ("UNBD", "UNBD"),         # an exact id beats another project's tag
+])
+def test_a_named_project_resolves_by_id_or_tag(tmp_path, asked, want):
+    """Naming one says the thing the match exists to work out — by the id, or by the tag a
+    person sees on every item, and the caller always gets the id back."""
+    pid, how = setup_mod.resolve_project(_Readable(), tmp_path / "anything", asked=asked)
+
+    assert (pid, how) == (want, "named")
+
+
+def test_a_named_project_nobody_can_read_is_refused_by_name(tmp_path):
+    """GRPH-3047: `nonsense-xyz` used to come back unchecked, so a plan could name a project
+    that does not exist. The refusal names the value and every readable id and tag."""
+    with pytest.raises(setup_mod.UnknownProject) as exc:
+        setup_mod.resolve_project(_Readable(), tmp_path / "anything", asked="nonsense-xyz")
+
+    assert not isinstance(exc.value, setup_mod.NoProject), "adopt would plan a create"
+    msg = str(exc.value)
+    assert "'nonsense-xyz'" in msg
+    for shown in ("unbound (UNBD)", "core (CORE)", "UNBD (CLSH)"):
+        assert shown in msg
+
+
+def test_the_tag_still_does_not_match_a_directory(tmp_path):
+    """`names` documents why: a directory called `unbd` is not the Unbound project."""
+    here = tmp_path / "unbd"
+    here.mkdir()
+    rows = [r for r in _Readable.ROWS if r["id"] != "UNBD"]
+
+    with pytest.raises(setup_mod.NoProject):
+        setup_mod.match_directory(rows, here)
 
 
 def test_no_match_is_an_error_not_a_fallback(tmp_path):
@@ -1385,6 +1433,7 @@ def test_no_match_is_an_error_not_a_fallback(tmp_path):
 
     assert "unable to resolve a project" in str(exc.value)
     assert "core" in str(exc.value), "did not say what it could have matched"
+    assert "gban adopt" in str(exc.value)
 
 
 def test_a_stored_default_is_refused_and_named(tmp_path):
@@ -1401,6 +1450,7 @@ def test_a_stored_default_is_refused_and_named(tmp_path):
     said = str(exc.value)
     assert "deliberately NOT used" in said
     assert "--project a" in said, "refused without saying how to proceed"
+    assert "gban adopt" in said, "refused without naming the verb that creates a project"
 
 
 def test_a_directory_matching_two_projects_is_refused(tmp_path):
@@ -1464,6 +1514,50 @@ def test_setup_command_refuses_an_unknown_tier_before_mint(tmp_path, monkeypatch
     assert "valid tiers" in out
     for name in setup_mod.KNOWN_TIERS:
         assert name in out
+
+
+def test_setup_refuses_a_named_value_matching_no_project_before_anything(
+        tmp_path, monkeypatch, wired, capsys):
+    """GRPH-3047: refused by name, the readable ids and tags listed, nothing minted or written."""
+    from gban import cli as cli_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / ".claude.json"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("CLAUDE_CONFIG_PATH", str(home))
+    server = Server()
+    wired(server)
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": server)
+
+    code = cli_mod.main(["--server", URL, "--project", "nonsense-xyz", "setup",
+                         "--no-install", "--no-report", "--no-permissions"])
+
+    assert code == cli_mod.EXIT_REFUSED
+    got = capsys.readouterr()
+    assert "'nonsense-xyz'" in got.err and "core (CORE)" in got.err
+    assert server.minted == []
+    assert not home.exists()
+
+
+def test_setup_by_tag_names_the_project_by_id_and_tag(tmp_path, monkeypatch, wired, capsys):
+    from gban import cli as cli_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / ".claude.json"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("CLAUDE_CONFIG_PATH", str(home))
+    server = Server()
+    wired(server)
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": server)
+
+    code = cli_mod.main(["--server", URL, "--project", "CORE", "setup",
+                         "--no-install", "--no-report", "--no-permissions"])
+
+    assert code == 0
+    assert "core (CORE)" in capsys.readouterr().out
+    assert json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
 
 
 def test_setup_resolves_the_directory_through_the_command(tmp_path, monkeypatch, capsys):
@@ -1973,13 +2067,14 @@ def test_the_bounced_install_line_is_rejected_by_the_check():
     assert not all(len(p) == 1 for p in packages)
 
 
-def test_the_old_subcommand_flag_order_is_still_rejected():
-    """Sabotage for the test above: the bounced strings must fail to parse, or it proves nothing."""
+def test_a_command_with_an_unknown_flag_or_verb_is_rejected():
+    """Sabotage for the quick-start parse test: a wrong string must fail to parse, or it proves
+    nothing. The flag after the verb was the wrong string here until GRPH-3046 accepted it."""
     import pytest
 
     from gban.cli import _parser
 
-    for argv in (["login", "--server", "https://x"], ["setup", "--project", "core"]):
+    for argv in (["login", "--sever", "https://x"], ["set-up", "--project", "core"]):
         with pytest.raises(SystemExit):
             _parser().parse_args(argv)
 

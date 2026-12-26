@@ -1,4 +1,4 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice } from "@/lib/types";
+import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -226,6 +226,13 @@ export interface HttpsStatus {
   max_names: number; covered_names: string[]; leaf_not_after: string | null;
   ca_not_after: string | null; ca_certificate_path: string;
   https_port?: number; https_url?: string | null;
+  signin?: McpSignin;
+}
+/** The one address MCP clients sign in at (GRPH-3068, P148). `address` is null when sign-in is
+ *  off, and `reason` then says why. `chosen` is "" while the box's reported address is used. */
+export interface McpSignin {
+  enabled: boolean; address: string | null; chosen: string; reported: string | null;
+  reason: string; mcp_url: string | null; metadata_url: string | null;
 }
 
 /** The org's GitHub App (GRPH-2631). `unknown` is "GitHub could not be asked", which is a
@@ -283,10 +290,23 @@ export interface GitLabAccountView {
   /** Of those, the ones past their window whose revocation GitLab has not accepted: each is
    *  still live at GitLab until GitLab's own expiry, the next midnight UTC. */
   minted_revocations_failed: number;
+  /** Reach per granted project, GitLab's answer (GRPH-2863). `reason` is null when
+   *  `reachable`; an `unreachable` project says why, never an empty pipeline list. */
+  projects?: { project_id: string; repo_url: string; reach: string; reason: string | null }[];
 }
 /** POST /api/settings/installations/{id}/gitlab/rotate. Rotation names the current token by
  *  its fingerprint; without `token`, GitLab rotates the stored token itself. */
 export interface GitLabRotateBody { current_fingerprint: string; token?: string }
+/** POST /api/settings/installations/gitlab — the box-held GitLab consent (GRPH-2861). The
+ *  group, the projects and the token are all mandatory; GitLab checks the token's kind and
+ *  the service account's membership of each project before anything is saved. */
+export interface GitLabConsentBody {
+  group: string;
+  projects: { project_id: string; repo_url: string }[];
+  token: string;
+  base_url?: string;
+  account_label?: string;
+}
 /** `catalog.state` is `unknown` until a pull succeeds and after one fails; the cached rows are
  *  still listed then, so an empty shelf under `unknown` is not "nothing installed". */
 /** POST /api/settings/installations/origin-app. `private_key` is sent once and never read back. */
@@ -855,6 +875,21 @@ export const api = {
   httpsStopUsing: () => request<HttpsStatus>("/https/certificate", { method: "DELETE" }),
   httpsRedirect: (enabled: boolean) =>
     request<HttpsStatus>("/https/redirect", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  httpsSignin: (address: string) =>
+    request<HttpsStatus>("/https/signin", { method: "PUT", body: JSON.stringify({ address }) }),
+  // GRPH-3070, P148 Approval: the page a signed-in person approves an MCP client on.
+  oauthDescribe: (req: OAuthAuthorizeRequest) =>
+    request<OAuthConsent>("/oauth/authorize/request", { method: "POST", body: JSON.stringify(req) }),
+  oauthApprove: (req: OAuthAuthorizeRequest, projectId: string, access: OAuthAccess) =>
+    request<{ redirect_to: string }>("/oauth/authorize", {
+      method: "POST", body: JSON.stringify({ ...req, project_id: projectId, access }),
+    }),
+  oauthDeny: (req: OAuthAuthorizeRequest) =>
+    request<{ redirect_to: string }>("/oauth/authorize/deny", { method: "POST", body: JSON.stringify(req) }),
+  /** GRPH-3076: connected MCP clients the signed-in person may manage, and ending one. */
+  oauthConnections: () => request<{ connections: OAuthConnection[] }>("/oauth/connections"),
+  endOAuthConnection: (id: string) =>
+    request<{ ended: string }>(`/oauth/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   httpsRemoveName: (name: string) =>
     request<HttpsStatus>(`/https/names/${encodeURIComponent(name)}`, { method: "DELETE" }),
   // `refresh` bypasses the server's one-minute cache (the Check button).
@@ -948,6 +983,14 @@ export const api = {
    *  write-only: nothing returns it. */
   installOriginApp: (body: OriginAppInstallBody) =>
     request<InstallationsPage>("/settings/installations/origin-app", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  /** The box-held GitLab consent (GRPH-2861): a new GitLab installation held by this box.
+   *  A missing field, a token that is not a service account's, or a project the account is
+   *  not a member of is refused with 422 naming it, and nothing is saved. */
+  gitlabConsent: (body: GitLabConsentBody) =>
+    request<InstallationsPage>("/settings/installations/gitlab", {
       method: "POST",
       body: JSON.stringify(body),
     }),
@@ -1498,6 +1541,13 @@ export const api = {
   /** The contract on one project link, as `get_contract` returns it. Either end may read it. */
   linkContract: (linkId: string) =>
     request<SpecContract>(`/project-links/${encodeURIComponent(linkId)}/contract`),
+  /** Write the contract on a link (GRPH-3014). The owning end stores a version; the linking
+   *  end files the text as a fix on the owner, and `filed` names that item. */
+  putLinkContract: (linkId: string, body: string) =>
+    request<ContractWriteResult>(`/project-links/${encodeURIComponent(linkId)}/contract`, {
+      method: "PUT",
+      body: JSON.stringify({ body }),
+    }),
   specDesignSet: (setId: string) => request<SpecDesignSet>(`/specs/design-sets/${setId}`),
   compileScreen: (setId: string, screen?: string) =>
     request<SpecDesignSet>(`/specs/design-sets/${setId}/compile`, {
@@ -2254,6 +2304,10 @@ export interface SpecReferenceDocument {
   body_state: SpecBodyState;
   body: string | null;
   history: { id: string; version: number; content_hash: string; created_by: string; current: boolean }[];
+  /** GRPH-3008: what cites this document (any version). Null while the citation table is not
+   *  built. Older servers leave both out. */
+  cited_by?: CitedBy[] | null;
+  cited_by_state?: CitedByState;
 }
 
 /** The contract on a project link, as `get_contract` returns it. `attached` false is "this link
@@ -2268,6 +2322,15 @@ export interface SpecContract {
   body: string | null;
   project_id: string | null;
   link_id: string | null;
+}
+
+/** What `PUT /project-links/{id}/contract` replies (GRPH-3014). `edited` is a new version
+ *  stored by the owner; `filed` is the fix a proposal from the linking side became, else null. */
+export interface ContractWriteResult {
+  edited: boolean;
+  reason: string;
+  contract: SpecContract;
+  filed: { id: string; project_id: string; title: string } | null;
 }
 
 
@@ -2508,4 +2571,49 @@ export interface ConflictDetail {
   file_name: string;
   byte_length: number;
   path: string;
+}
+
+/** An MCP client's authorization request, as the approval page read it from its web address
+ *  (GRPH-3070). Passed back unchanged with the person's choice. */
+export interface OAuthAuthorizeRequest {
+  client_id: string;
+  redirect_uri: string;
+  response_type: string;
+  scope: string;
+  state: string | null;
+  code_challenge: string | null;
+  code_challenge_method: string | null;
+  resource: string | null;
+}
+
+export type OAuthAccess = "read" | "write";
+
+/** One connected MCP client (GRPH-3076): every row listed, the caller can end. */
+export interface OAuthConnection {
+  id: string;
+  client_id: string;
+  client_name: string;
+  user_id: string;
+  user_name: string;
+  project_id: string;
+  project_name: string;
+  access: OAuthAccess;
+  scope: string;
+  created_at: string | null;
+  last_used_at: string | null;
+  approved_by_you: boolean;
+}
+
+/** What the approval page shows. `client_name` is the client's own and never verified. */
+export interface OAuthConsent {
+  client_id: string;
+  client_name: string;
+  client_name_verified: false;
+  client_name_note: string;
+  client_uri: string | null;
+  redirect_uri: string;
+  scopes_requested: string[];
+  write_offered: boolean;
+  default_access: OAuthAccess;
+  projects: { id: string; name: string; tag: string; can_write: boolean }[];
 }

@@ -29,6 +29,7 @@ from pathlib import Path
 
 from gban import clean_branches as cb
 from gban import clean_worktrees as cw
+from gban.output import Detail, Output, Problem, Step, rows
 
 RESTORE_HINT = "git branch <name> <sha>"
 BACKUP_DIRNAME = "gban-clean"
@@ -336,45 +337,61 @@ def report(outcome: Outcome) -> dict:
     return data
 
 
-def render(data: dict) -> list[str]:
-    lines = [f"base: {data['base']}"]
+def layout(data: dict, apply_command: str = "gban clean --apply") -> Output:
+    """What `gban clean` prints: what was (or would be) removed first, what could not be read
+    as problems, then every candidate and everything kept, each with its reason."""
+    c, k, t = data["candidates"], data["kept"], data["totals"]
+    applied = data["applied"]
+    verb = "remove" if applied else "would remove"
+    problems = []
     if data["forge_failure"]:
-        lines.append(f"forge failure: {data['forge_failure']} — only branches merged by "
-                     "ancestry are removable; squash-merged branches are kept")
+        problems.append(Problem(
+            f"forge failure: {data['forge_failure']} — only branches merged by ancestry are "
+            "removable; squash-merged branches are kept",
+            "fix what it names (often a sign-in to the forge), then run clean again"))
     if data["ledger_failure"]:
-        lines.append(f"gbfleet ledger failure: {data['ledger_failure']} — every worktree is kept")
-    verb = "remove" if data["applied"] else "would remove"
-    c, k = data["candidates"], data["kept"]
-    lines.append(f"\nworktrees to {verb.split()[-1]} ({len(c['worktrees'])}):")
-    lines += [f"  {w['path']} — {w['reason']}" for w in c["worktrees"]]
-    lines.append(f"\nbranches to {verb.split()[-1]} ({len(c['branches'])}):")
-    lines += [f"  {b['name']} {b['sha'][:12]} — {b['reason']}" for b in c["branches"]]
-    lines.append(f"\nkept worktrees ({len(k['worktrees'])}):")
-    lines += [f"  {w['path']} — {w['reason']}" for w in k["worktrees"]]
-    lines.append(f"\nkept branches with a pushed copy ({len(k['branches'])}):")
-    lines += [f"  {b['name']} — {b['reason']}" for b in k["branches"]]
-    lines.append(f"\nlocal-only branches, never removed — `git branch -D` is yours "
-                 f"({len(k['local_only'])}):")
-    lines += [f"  {b['name']} — {b['age_days']}d old, last commit: {b['last_commit']}"
-              for b in k["local_only"]]
-    t = data["totals"]
-    lines.append(f"\ntotals: {verb} {t['worktrees']} worktree(s) and {t['branches']} branch(es); "
-                 f"kept {t['kept_worktrees']} worktree(s), {t['kept_branches']} pushed branch(es), "
-                 f"{t['local_only']} local-only branch(es)")
-    if not data["applied"]:
-        lines.append("dry run: nothing changed. `gban clean --apply` removes the candidates.")
-        return lines
-    if data.get("backup"):
-        lines.append(f"backup: {data['backup']}")
-        lines.append(f"restore a branch with: {data['restore']}  "
-                     "(a worktree: restore its branch, then git worktree add <path> <branch>)")
-    r, n = data["removed"], data["not_removed"]
-    lines.append(f"removed {len(r['worktrees'])} worktree(s) and {len(r['branches'])} branch(es)")
-    for w in n["worktrees"]:
-        lines.append(f"  kept {w['path']} — {w['reason']}")
-    for b in n["branches"]:
-        lines.append(f"  kept {b['name']} — {b['reason']}")
-    return lines
+        problems.append(Problem(
+            f"gbfleet ledger failure: {data['ledger_failure']} — every worktree is kept",
+            "fix what it names, then run clean again"))
+
+    def group(title: str, entries: list[str]) -> list[Detail]:
+        return [Detail(f"{title} ({len(entries)})"), *rows(f"  {e}" for e in entries)]
+
+    details = [Detail("base", data["base"])]
+    if applied:
+        r, n = data["removed"], data["not_removed"]
+        result = (f"gban clean: removed {len(r['worktrees'])} worktree(s) and "
+                  f"{len(r['branches'])} branch(es)")
+        held = [f"{w['path']} — {w['reason']}" for w in n["worktrees"]]
+        held += [f"{b['name']} — {b['reason']}" for b in n["branches"]]
+        if held:
+            result += f"; {len(held)} candidate(s) not removed"
+            details += group("candidates not removed", held)
+        if data.get("backup"):
+            details += [
+                Detail("backup", data["backup"]),
+                Detail("restore a branch with", f"{data['restore']} (a worktree: restore its "
+                       "branch, then git worktree add <path> <branch>)")]
+    else:
+        result = (f"gban clean: dry run: nothing changed; would remove {t['worktrees']} "
+                  f"worktree(s) and {t['branches']} branch(es)")
+    details.append(Detail(
+        "totals", f"{verb} {t['worktrees']} worktree(s) and {t['branches']} branch(es); "
+        f"kept {t['kept_worktrees']} worktree(s), {t['kept_branches']} pushed branch(es), "
+        f"{t['local_only']} local-only branch(es)"))
+    details += group("worktrees to remove", [f"{w['path']} — {w['reason']}"
+                                             for w in c["worktrees"]])
+    details += group("branches to remove", [f"{b['name']} {b['sha'][:12]} — {b['reason']}"
+                                            for b in c["branches"]])
+    details += group("kept worktrees", [f"{w['path']} — {w['reason']}" for w in k["worktrees"]])
+    details += group("kept branches with a pushed copy", [f"{b['name']} — {b['reason']}"
+                                                          for b in k["branches"]])
+    details += group("local-only branches, never removed — `git branch -D` is yours", [
+        f"{b['name']} — {b['age_days']}d old, last commit: {b['last_commit']}"
+        for b in k["local_only"]])
+    step = [Step(apply_command, "remove the candidates")] if (
+        not applied and (t["worktrees"] or t["branches"])) else []
+    return Output(result=result, problems=problems, details=details, next=step)
 
 
 def run(

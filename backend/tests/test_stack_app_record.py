@@ -488,7 +488,12 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0318"]
+    assert script.get_heads() == ["0323"]
+    assert script.get_revision("0323").down_revision == "0322"  # GRPH-3101, session host
+    assert script.get_revision("0322").down_revision == "0321"  # GRPH-3052, project no-CI
+    assert script.get_revision("0321").down_revision == "0320"  # GRPH-3087, review-seat keys
+    assert script.get_revision("0320").down_revision == "0319"  # GRPH-3069, oauth clients
+    assert script.get_revision("0319").down_revision == "0318"  # GRPH-3068, mcp_signin
     assert script.get_revision("0318").down_revision == "0317"  # GRPH-3007, stored citations
     assert script.get_revision("0317").down_revision == "0316"  # GRPH-2859, gitlab_service_accounts
     assert script.get_revision("0316").down_revision == "0315"  # GRPH-2981, attempt step timings

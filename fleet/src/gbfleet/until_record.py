@@ -224,8 +224,11 @@ class DrainView:
         return bool(row.get("prd_id")) and row.get("prd_id") in self.keys("prd")
 
     def split(self, rows: list[dict]) -> tuple[list[dict], list[dict]]:
-        """(this drain's review rows, everyone else's)."""
-        return ([r for r in rows if self.owns(r)], [r for r in rows if not self.owns(r)])
+        """(this drain's review rows, everyone else's). An outside item is never this
+        drain's (GRPH-3050): only the review watcher staffs it."""
+        from .until_review import outside_item
+        return ([r for r in rows if self.owns(r) and not outside_item(r)],
+                [r for r in rows if not self.owns(r) or outside_item(r)])
 
     def widen(self, beyond: list[dict]) -> list[dict]:
         """What `review.staff_every_row` adds (GRPH-1273): other PRDs' rows, as for a `--prd`
@@ -957,6 +960,19 @@ def _split_by_prd(rows: list[dict], prd: str | None,
     """(this run's review rows, everyone else's) — GRPH-1188, GRPH-1697. Without `--prd` or
     `--line` every row is this run's, as before. With `--prd`, a row with another `prd_id`, a
     `line_id`, or neither is outside. With `--line`, only the line's own rows are inside."""
+    if line or prd:
+        # GRPH-3050: a scoped run never staffs an outside item; only the review watcher (a
+        # run with no scope) picks one up. Read from the row's own tags, so no call is added.
+        from .until_review import outside_item
+        beyond = [r for r in rows if outside_item(r)]
+        rows = [r for r in rows if not outside_item(r)]
+        inside, rest = _split_scoped(rows, prd, line)
+        return inside, rest + beyond
+    return rows, []
+
+
+def _split_scoped(rows: list[dict], prd: str | None,
+                  line: str | None) -> tuple[list[dict], list[dict]]:
     if line:
         return ([r for r in rows if r.get("line_id") == line],
                 [r for r in rows if r.get("line_id") != line])

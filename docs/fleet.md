@@ -290,6 +290,12 @@ A 401, a 403, a refused key, a timeout, a 500 and a failed certificate check are
 and are not waited for. An installed service also waits before its first call. A one-off
 `until` does not, so a mistyped `--server` still fails at once.
 
+**A standing watcher also waits out a timed-out read (GRPH-3058).** A server that accepts and
+does not answer in time is up, so a run still fails on it at once. A watcher's cycle only
+reads, though, and exiting stops the drain it started, so a timed-out read ends that cycle and
+the watcher waits as for a restart: the same two log lines, the same 10-minute grace. A server
+that keeps timing out ends the watcher after the grace with exit 1, naming the `ReadTimeout`.
+
 A read the server never answered is not "nothing ready" (GRPH-2816). When a scope listing, an
 item's dependency, the delegation or the cluster lease times out and the cycle would exit
 `idle` or `idle-with-waits`, it exits `server_unreachable`, exit 1, and `detail` names the read
@@ -418,8 +424,12 @@ A host that stops renewing lapses after the presence timeout (150s), or the drai
 host then takes its work, after checking that the dead host's branch did not move past the last
 commit it reported; when it moved with work that has not landed, the open items that own that
 branch are blocked "held for a person" rather than built twice (GRPH-2677) — a move whose PR is
-merged with a tree identical to the merge commit's already landed, and is taken. An unreadable
-remote takes nothing.
+merged with a tree identical to the merge commit's already landed, and is taken. A remote branch
+that is an ancestor of the last reported head has not moved: the host stopped before it pushed.
+The cluster is taken, the log says the remote is behind the reported head, and the rework
+continues from that head (GRPH-3059). Any other tip that a gbfleet head note on the item records
+is taken and continued from too, also when this clone does not have the reported head. An
+unreadable remote takes nothing.
 
 Every host has an id drawn once from the operating system's random source, at least 64 bits,
 saved in `~/.config/gbfleet/host-id` and read back on restart. It is not the hostname: two

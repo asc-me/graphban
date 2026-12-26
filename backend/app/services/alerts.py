@@ -6,11 +6,12 @@ ONE transaction, so a failed write leaves the wait unhanded and the next sweep r
 from __future__ import annotations
 
 import uuid
+from contextlib import contextmanager
 from datetime import timedelta
 from types import SimpleNamespace
 
 from sqlalchemy import and_, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app import tagging
 from app.models import Alert, Item, Link, OrgMembership, Prd, Project, Run, WatcherReport, utcnow
@@ -610,6 +611,11 @@ def clear_settled_stall(db: Session, prd_id: str | None) -> int:
     return len(live)
 
 
+#: An alert renders an item's key, title, PRD and holder, never its text (GRPH-3063): the
+#: bodies and evidence stay unread, and are fetched if something reads them after all.
+_LIGHT = (defer(Item.evidence), defer(Item.description), defer(Item.bounce_reason))
+
+
 def _askers(db: Session, wait_ids: list[str]) -> dict[str, Item]:
     """The asker of each wait: the first item it depends on that still exists.
 
@@ -620,7 +626,8 @@ def _askers(db: Session, wait_ids: list[str]) -> dict[str, Item]:
     pairs = db.execute(select(Link.b, Link.a)
                        .where(Link.type == "dependency", Link.b.in_(wait_ids))
                        .order_by(Link.id)).all()
-    deps = {i.id: i for i in db.scalars(select(Item).where(Item.id.in_({a for _, a in pairs})))}
+    deps = {i.id: i for i in db.scalars(select(Item).options(*_LIGHT).where(
+        Item.id.in_({a for _, a in pairs})))}
     askers: dict[str, Item] = {}
     for wait_id, dep_id in pairs:
         if wait_id in askers:
@@ -649,11 +656,53 @@ class _Lookup:
     def __init__(self, db: Session, rows: list[Alert]):
         self.db = db
         wait_ids = [r.item_id for r in rows if r.item_id]
-        self.waits = {i.id: i for i in db.scalars(select(Item).where(Item.id.in_(wait_ids)))}
+        self.waits = {i.id: i for i in db.scalars(
+            select(Item).options(*_LIGHT).where(Item.id.in_(wait_ids)))}
         self.askers = _askers(db, wait_ids)
         self.projects = {p.id: p for p in db.scalars(
             select(Project).where(Project.id.in_({r.project_id for r in rows})))}
         self._drain: dict[tuple[str, str | None], str] = {}
+        # GRPH-3063: every PRD a row renders — a drain notice's own, and the `prd_key` of a
+        # wait or its asker — read in one statement. A `get(Prd, id)` per row cost a statement
+        # each (the identity map holds them weakly, and a stored PRD id may be shared by two
+        # projects, so a loaded row alone does not answer it): 6,000 alerts measured 4,700
+        # statements and 3.7 s. Held as the full set of rows per id, the registration
+        # `items.batched_row_lookups` makes, so `get` answers exactly what it would have read.
+        prd_ids = {r.prd_id for r in rows if r.prd_id} | {
+            i.prd_id for i in (*self.waits.values(), *self.askers.values()) if i.prd_id}
+        self.prds: dict[str, list[Prd]] = {prd_id: [] for prd_id in prd_ids}
+        if prd_ids:
+            for prd in db.scalars(select(Prd).where(Prd.id.in_(prd_ids))):
+                self.prds[prd.id].append(prd)
+        # The runs of every (project, PRD) a drain notice names, newest first, one statement.
+        self.runs: dict[tuple[str, str], list[Run]] = {}
+        drained = {(r.project_id, r.prd_id) for r in rows
+                   if r.prd_id and r.kind != STUCK_KIND and r.kind not in WATCHER_KINDS
+                   and r.kind != KEY_IDLE_KIND}
+        if drained:
+            for run in db.scalars(select(Run).where(
+                    Run.project_id.in_({p for p, _ in drained}), Run.scope_kind == "prd",
+                    Run.scope_id.in_({d for _, d in drained}))
+                    .order_by(Run.started_at.desc())):
+                if (run.project_id, run.scope_id) in drained:
+                    self.runs.setdefault((run.project_id, run.scope_id), []).append(run)
+
+    @contextmanager
+    def holding_prds(self):
+        """Let `get(Prd, id)` answer from the PRDs read above while the list renders."""
+        complete = self.db.info.setdefault("gb_complete_ids", {})
+        before = complete.get(Prd)
+        merged = dict(before) if isinstance(before, dict) else {}
+        merged.update(self.prds)
+        if before is None or isinstance(before, dict):
+            complete[Prd] = merged
+        try:
+            yield
+        finally:
+            if before is None:
+                complete.pop(Prd, None)
+            else:
+                complete[Prd] = before
 
     def wait(self, row: Alert) -> Item | None:
         return self.waits.get(row.item_id)
@@ -667,12 +716,16 @@ class _Lookup:
         return self._drain[key]
 
 
-def _run_for_drain(db: Session, row: Alert) -> str | None:
+def _run_for_drain(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> str | None:
     """The run a drain notice came from (GRPH-2217): the PRD's latest run that the alert's
     outcome closed, else its latest run. None when the PRD has no run (an alert older than runs)."""
-    runs = list(db.scalars(select(Run).where(
-        Run.project_id == row.project_id, Run.scope_kind == "prd", Run.scope_id == row.prd_id,
-    ).order_by(Run.started_at.desc())))
+    if lookup is not None:
+        runs = lookup.runs.get((row.project_id, row.prd_id), [])
+    else:
+        runs = list(db.scalars(select(Run).where(
+            Run.project_id == row.project_id, Run.scope_kind == "prd",
+            Run.scope_id == row.prd_id,
+        ).order_by(Run.started_at.desc())))
     outcome = row.kind.removeprefix("drain_")
     for run in runs:
         if run.outcome == outcome:
@@ -730,7 +783,7 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
             "question": row.title, "body": row.body, "wait": None, "ticket": None,
             "prd": tagging.render(project.tag, "prd", prd.number)
             if project is not None and prd is not None else None,
-            "asked_by": None, "run_id": _run_for_drain(db, row),
+            "asked_by": None, "run_id": _run_for_drain(db, row, lookup=seen),
             "prd_id": row.prd_id,
             "created_at": row.created_at.isoformat() if row.created_at else None,
             "read": row.read_at is not None,
@@ -771,7 +824,10 @@ def list_for_user(db: Session, user_id: str) -> dict:
     owned_org_projects = select(Project.id).where(Project.org_id.in_(
         select(OrgMembership.org_id).where(OrgMembership.user_id == user_id,
                                            OrgMembership.role == "owner")))
-    rows = db.scalars(select(Alert).where(
+    # Read as rows, not mapped Alerts (GRPH-3063): the list only reads columns, and building
+    # an ORM object per alert was a third of what 6,000 of them cost. A row answers the same
+    # attribute names `alert_dict` reads.
+    rows = db.execute(select(*Alert.__table__.c).where(
         Alert.user_id == user_id, Alert.cleared_at.is_(None), Alert.kind != PAUSE_KIND,
         or_(Alert.project_id.in_(readable),
             # A key's idle notice is about the reader's own key (or their org's), which may
@@ -781,8 +837,9 @@ def list_for_user(db: Session, user_id: str) -> dict:
                  Alert.project_id.in_(owned_org_projects))))
                       .order_by(Alert.created_at.desc(), Alert.id.desc())).all()
     lookup = _Lookup(db, rows)
-    return {"unread": sum(r.read_at is None for r in rows),
-            "alerts": [alert_dict(db, r, lookup=lookup) for r in rows]}
+    with lookup.holding_prds():
+        alerts = [alert_dict(db, r, lookup=lookup) for r in rows]
+    return {"unread": sum(r.read_at is None for r in rows), "alerts": alerts}
 
 
 def mark_read(db: Session, user_id: str, alert_id: str) -> bool:
