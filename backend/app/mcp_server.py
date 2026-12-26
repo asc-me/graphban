@@ -6471,20 +6471,21 @@ def tool_report_graphban_issue(call: ToolCall) -> Any:
         code = e.response.status_code
         if code == 404:
             raise errors.Conflict(
-                "upstream accepted the connection but could not resolve its project "
-                f"(404). {up_svc.explain_upstream_404()}.",
+                f"{up_svc.not_sent_message(e)}: it could not resolve its project. "
+                f"{up_svc.explain_upstream_404()}.",
                 hint="configuration, not transient — retrying will not help",
             )
         raise errors.Conflict(
-            f"upstream rejected the report: HTTP {code}",
+            up_svc.not_sent_message(e),
             hint=("configuration, not transient — retrying will not help"
-                  if code < 500 else "upstream server error — retry later"),
+                  if code < 500 else "not queued or retried — file again later"),
         )
     except httpx.HTTPError as e:
-        raise errors.Conflict(f"upstream unreachable: {e}", hint="retry later")
+        raise errors.Conflict(up_svc.not_sent_message(e),
+                              hint="not queued or retried — file again later")
     req = result.get("request", {})
     return {
-        "ok": True, "request_id": req.get("id"),
+        "ok": True, "sent": True, "request_id": req.get("id"),
         "target": up_svc.target_host(), "duplicates": result.get("duplicates", []),
     }
 
