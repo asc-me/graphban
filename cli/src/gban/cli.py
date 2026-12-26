@@ -2994,7 +2994,7 @@ def _stopped(args, reason: str, why: str, step) -> None:
         problems=[output_mod.Problem(why, step)],
         details=[output_mod.Detail("Stopped at", f"contacting the server for `{PROG} {cmd}`")],
         next=[step])
-    print(output_mod.render(out), file=sys.stderr)
+    output_mod.emit(out, sys.stderr)
 
 
 if __name__ == "__main__":  # pragma: no cover

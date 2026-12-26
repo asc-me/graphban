@@ -175,6 +175,20 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "which (GRPH-3048, GRPH-3049).",
          "enforced", _src("app/services/outside_review.py", "request_review"), "code",
          risk="standard"),
+    Rule("review.no_ci_run_recorded", "review",
+         "No CI: the sign-off records a run of the named test command",
+         "On a project a person marked as having no CI, a sign-off is refused without the "
+         "reviewer's run of the project's test command at the attested commit (a test receipt "
+         "naming the command, 0 failed). The run is stored as the reviewer's own "
+         "attestation, never as suite_green; with the setting off, suite_green is required "
+         "as before (GRPH-3052).",
+         "enforced", _src("app/services/fleet.py", "_no_ci_gate"), "code", risk="high"),
+    Rule("review.not_checked_settled", "review",
+         "A point marked not checked waits for a person",
+         "A reviewer marks a point it could not check (an Apple test on a Linux reviewer) as "
+         "not checked; the sign-off is refused until a signed-in person settles each such "
+         "point (GRPH-3052).",
+         "enforced", _src("app/services/fleet.py", "_no_ci_gate"), "code", risk="high"),
     Rule("spec.remote_is_read_only", "plan", "Another deployment's spec is read-only",
          "A spec whose home is another deployment is shown here but cannot be decomposed; "
          "the refusal names its home box.",
@@ -404,6 +418,17 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "update_item may not write done or the branch for it (GRPH-3073).",
          "enforced", _src("app/services/fleet.py", "_signin_refused"), "code",
          risk="standard"),
+    Rule("keys.signin_approval", "build",
+         "Only a signed-in person approves an MCP client",
+         "Approving an MCP sign-in needs a person signed in to the web app: an API key, as "
+         "X-API-Key or Bearer, is refused by name (GRPH-3070).",
+         "enforced", _src("app/routers/oauth.py", "_signed_in_person"), "code",
+         risk="standard"),
+    Rule("keys.signin_write_needs_write", "build",
+         "A person gives an MCP client write access only where they can write",
+         "Approving an MCP client read and write is refused on a project the approving person "
+         "cannot write to; read-only is still open to them (GRPH-3070).",
+         "enforced", _src("app/routers/oauth.py", "approve"), "code", risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
          "agent, through the same gates as claim_item, or is refused. It never leaves an "

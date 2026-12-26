@@ -351,3 +351,203 @@ def request_review(
     db.commit()
     return item, {"created": True, "added": deduped, "reopened": False,
                   "reviewer": reviewer_status(db, item, submitted_by)}
+
+
+# ---- repositories with no CI (GRPH-3052) ------------------------------------------------------
+#
+# A project whose repository has no CI names a test command (`rule_toggles.set_no_ci`, a
+# person's call). The reviewer runs it and records the run on `sign_off`; the sign-off stores
+# that run as the reviewer's own attestation under `NO_CI_ADAPTER`, never as `suite_green`,
+# which only CI may attest. A point the reviewer could not check (an Apple test on a Linux
+# reviewer) is marked not checked and holds the sign-off until a person settles it.
+
+#: The adapter of the attestation a no-CI sign-off writes, and its one predicate.
+NO_CI_ADAPTER = "fleet.no_ci_run"
+NO_CI_PREDICATE = "no_ci_test_run"
+
+
+def names_command(detail: str, command: str) -> bool:
+    """Does `detail` name `command` whole? The command must stand on its own: not preceded by
+    a word character or a command character, and followed by the end, whitespace, a quote, or
+    the punctuation prose puts after a command (`: 41 passed`). A run of `make test-lint` is
+    not a run of `make test`, nor is `pytest -qx` one of `pytest -q`."""
+    pattern = (r"(?<![^\s`'\"(\[])" + re.escape(command)
+               + r"(?=$|[\s`'\":,;)\]]|[.!?](?:\s|$))")
+    return re.search(pattern, detail) is not None
+
+
+def no_ci_run(evidence: list | None, command: str) -> dict | None:
+    """The newest `{kind: test}` receipt in `evidence` that ran `command`: its `detail` holds
+    the command verbatim and it says how many tests failed (`failed`, an int). None when no
+    receipt records a run of that command. A receipt that does not say `failed` records
+    nothing a gate can read, so it is not a run."""
+    want = (command or "").strip()
+    for e in reversed(list(evidence or [])):
+        if (isinstance(e, dict) and e.get("kind") == "test" and want
+                and names_command(str(e.get("detail") or ""), want)
+                and isinstance(e.get("failed"), int) and not isinstance(e.get("failed"), bool)):
+            return e
+    return None
+
+
+def no_ci_receipt(command: str, run: dict, commit: str, agent_id: str) -> dict:
+    """The attestation a passing no-CI run becomes on the sign-off."""
+    passed = run.get("passed")
+    counts = f"{passed} passed, 0 failed" if isinstance(passed, int) else "0 failed"
+    return {
+        "kind": "attestation",
+        "adapter": NO_CI_ADAPTER,
+        "commit": commit,
+        "predicates": [{
+            "name": NO_CI_PREDICATE,
+            "passed": True,
+            "detail": (f"no CI ran: the repository has none. Reviewer {agent_id} ran `{command}` "
+                       f"at {commit[:12]}: {counts}. Not suite_green"),
+        }],
+    }
+
+
+def no_ci_attested(evidence: list | None, commits: list[str]) -> dict | None:
+    """The newest no-CI attestation at one of `commits`, or None."""
+    from app.services import items as items_svc
+    for a in reversed(items_svc.valid_attestations(evidence or [])):
+        if a.get("adapter") != NO_CI_ADAPTER:
+            continue
+        if any(isinstance(q, dict) and q.get("name") == NO_CI_PREDICATE and q.get("passed") is True
+               for q in a.get("predicates") or []) and any(
+                items_svc.same_commit(str(a.get("commit") or ""), c) for c in commits if c):
+            return a
+    return None
+
+
+def no_ci_command_of(evidence: list | None) -> str | None:
+    """The command the newest no-CI attestation says the reviewer ran, for the verdict."""
+    from app.services import items as items_svc
+    for a in reversed(items_svc.attestation_receipts(evidence or [])):
+        if a.get("adapter") == NO_CI_ADAPTER:
+            for q in a.get("predicates") or []:
+                m = re.search(r"ran `([^`]*)`", str(q.get("detail") or ""))
+                if m:
+                    return m.group(1)
+    return None
+
+
+def not_checked_marks(raw_evidence: list | None) -> list[tuple[str, str]]:
+    """`(point, why)` for each receipt a reviewer sent with `not_checked: "<point>"`."""
+    out: list[tuple[str, str]] = []
+    for e in raw_evidence or []:
+        if isinstance(e, dict) and isinstance(e.get("not_checked"), str) and e["not_checked"].strip():
+            point = e["not_checked"].strip()
+            if point not in [p for p, _ in out]:
+                out.append((point, str(e.get("detail") or "").strip()))
+    return out
+
+
+def _marks(item: Item) -> list[dict]:
+    return [e for e in item.evidence or []
+            if isinstance(e, dict) and isinstance(e.get("not_checked"), str)]
+
+
+def marked_not_checked(item: Item) -> list[str]:
+    """Every point a reviewer marked not checked on this item, in order."""
+    out: list[str] = []
+    for e in _marks(item):
+        if e["not_checked"] not in out:
+            out.append(e["not_checked"])
+    return out
+
+
+def _settlements(item: Item) -> list[dict]:
+    """The person's settlements `{settled, commit, settled_by, detail}`. Written only by
+    `settle_not_checked`; `normalize_evidence` keeps none of these fields from any caller."""
+    return [e for e in item.evidence or []
+            if isinstance(e, dict) and isinstance(e.get("settled"), str) and e.get("settled_by")]
+
+
+def _is_settled(item: Item, point: str, commit: str) -> bool:
+    from app.services import items as items_svc
+    return any(e["settled"] == point and commit
+               and items_svc.same_commit(str(e.get("commit") or ""), commit)
+               for e in _settlements(item))
+
+
+def settled(item: Item, commit: str | None = None) -> dict[str, dict]:
+    """point -> its settlement, only for a settlement at `commit` when one is named."""
+    from app.services import items as items_svc
+    return {e["settled"]: e for e in _settlements(item)
+            if commit is None or items_svc.same_commit(str(e.get("commit") or ""), commit)}
+
+
+def open_marks(item: Item) -> list[dict]:
+    """Every mark no person has settled AT THE COMMIT IT WAS MADE ON. A settlement is a
+    person's check of one head: after a bounce and a new push, the same point marked at the
+    new head needs a new settlement, and an old one answers nothing (GRPH-3052)."""
+    out: list[dict] = []
+    for e in _marks(item):
+        if not _is_settled(item, e["not_checked"], str(e.get("commit") or "")) \
+                and all(o["not_checked"] != e["not_checked"]
+                        or o.get("commit") != e.get("commit") for o in out):
+            out.append(e)
+    return out
+
+
+def unsettled(item: Item) -> list[str]:
+    """The points of `open_marks`, each once, with the commit it waits on."""
+    out: list[str] = []
+    for e in open_marks(item):
+        label = f"{e['not_checked']} (at {str(e.get('commit') or '')[:12]})"
+        if label not in out:
+            out.append(label)
+    return out
+
+
+def mark_not_checked(item: Item, marks: list[tuple[str, str]], agent_id: str,
+                     commit: str) -> list[str]:
+    """Store the reviewer's not-checked marks at `commit`; returns the points newly marked. A
+    point already marked at that same commit is not marked twice. Written straight onto the
+    stored record, so the mark survives a refused sign-off."""
+    have = {(e["not_checked"], e.get("commit")) for e in _marks(item)}
+    rows = [{"kind": "note", "not_checked": p, "commit": commit, "by": agent_id,
+             "detail": f"not checked by {agent_id} at {commit[:12]}: {p}"
+                       + (f" — {why}" if why else "")}
+            for p, why in marks if (p, commit) not in have]
+    if rows:
+        item.evidence = list(item.evidence or []) + rows
+    return [r["not_checked"] for r in rows]
+
+
+def settle_not_checked(db: Session, item_id: str, *, actor: object, point: str,
+                       reason: str | None) -> Item:
+    """A person settles a point a reviewer marked not checked (GRPH-3052). Only a signed-in
+    person with write access to the item's project: an API key is refused naming
+    `rules.person_adopts`, like every other person-only write."""
+    from app.security import authz
+    from app.services import events as events_svc
+    from app.services import rule_toggles
+
+    user = rule_toggles._require_person(db, actor)
+    item = db.get(Item, item_id)
+    if item is None:
+        raise errors.NotFound(f"item {item_id!r} not found")
+    authz.require_writable(db, user.id, item.project_id)
+    why = rule_toggles._reason(reason)
+    want = (point or "").strip()
+    # The commit comes from the open mark, never from the caller: a person settles the head
+    # the reviewer could not check, and that settlement answers for no other head.
+    mark = next((e for e in reversed(open_marks(item)) if e["not_checked"] == want), None)
+    if mark is None:
+        open_now = unsettled(item)
+        raise errors.Validation(
+            f"{item.key} has no open point marked not checked as {want!r}",
+            hint=("open: " + "; ".join(open_now)) if open_now
+            else "nothing marked not checked is waiting for a person")
+    commit = str(mark.get("commit") or "")
+    item.evidence = list(item.evidence or []) + [{
+        "kind": "note", "settled": want, "commit": commit, "settled_by": user.id,
+        "detail": f"settled by {user.name or user.id} at {commit[:12]}: {want} — {why}"}]
+    events_svc.record_user(db, user, action="settle_not_checked", target_type="item",
+                           target_id=item.id, project_id=item.project_id,
+                           meta={"point": want, "commit": commit, "reason": why})
+    db.commit()
+    db.refresh(item)
+    return item

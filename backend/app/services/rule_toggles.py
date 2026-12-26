@@ -611,6 +611,69 @@ def sign_off_before_done(db: Session, project_id: str | None) -> bool:
     return bool(resolve(db, SIGN_OFF_BEFORE_DONE_RULE, project_id)["on"]["value"])
 
 
+#: GRPH-3052: a repository with no CI. Not a pack template: the setting names a COMMAND that
+#: runs on the reviewer's machine, so it lives on the project (`Project.no_ci`) and is written
+#: by `set_no_ci` alone — a signed-in project admin, never an API key, never an agent.
+NO_CI_RULE = "review.no_ci_run_recorded"
+#: GRPH-3052: a point a reviewer marked not checked holds the sign-off until a person settles it.
+NOT_CHECKED_RULE = "review.not_checked_settled"
+NO_CI_MAX_COMMAND = 500
+
+
+def no_ci(db: Session, project_id: str | None) -> dict | None:
+    """The project's no-CI setting `{test_command, set_by, set_at, reason}`, or None when the
+    repository has CI (the default: `suite_green` is required as it always was)."""
+    p = db.get(Project, project_id) if project_id else None
+    raw = getattr(p, "no_ci", None) if p is not None else None
+    if not isinstance(raw, dict) or not str(raw.get("test_command") or "").strip():
+        return None
+    return dict(raw)
+
+
+def no_ci_command(db: Session, project_id: str | None) -> str | None:
+    """The test command a reviewer runs in place of CI, or None when the repository has CI."""
+    s = no_ci(db, project_id)
+    return str(s["test_command"]).strip() if s else None
+
+
+def set_no_ci(db: Session, project_id: str, *, actor: object, test_command: str | None,
+              reason: str | None) -> dict | None:
+    """Mark the project's repository as having no CI and name its test command, or clear it
+    (`test_command=None`). Only a signed-in project owner or admin (`_check_project_writer`):
+    an API key — an agent's credential, an MCP sign-in included — is refused naming
+    `PERSON_RULE`. Owner decision 2026-12-25: the command runs in the reviewer's container, so
+    nobody but a person who administers the project may choose it."""
+    user = _check_project_writer(db, actor, project_id)
+    why = _reason(reason)
+    p = db.get(Project, project_id)
+    if p is None:
+        raise NotFound(f"project {project_id!r} not found")
+    old = no_ci(db, project_id)
+    if test_command is None:
+        p.no_ci = None
+    else:
+        if not isinstance(test_command, str) or not test_command.strip():
+            raise Validation("`test_command` must be the command a reviewer runs, or null to "
+                             "say the repository has CI",
+                             hint='e.g. {"test_command": "make test", "reason": "..."}')
+        cmd = test_command.strip()
+        if len(cmd) > NO_CI_MAX_COMMAND or "\n" in cmd or "\r" in cmd:
+            raise Validation(f"`test_command` is one line of at most {NO_CI_MAX_COMMAND} "
+                             "characters")
+        if "`" in cmd:
+            # The verdict quotes the command between backticks; one inside would end the
+            # quote early and the pull request would name a different command.
+            raise Validation("`test_command` may not contain a backtick",
+                             hint="use $(...) for command substitution")
+        p.no_ci = {"test_command": cmd, "set_by": user.id, "set_at": int(time.time()),
+                   "reason": why}
+    events_svc.record_user(
+        db, user, action="set_no_ci", target_type="project", target_id=project_id,
+        project_id=project_id, meta={"reason": why, "old": old, "new": p.no_ci})
+    db.commit()
+    return no_ci(db, project_id)
+
+
 def outside_review_on(db: Session, project_id: str | None) -> bool:
     """Is outside review turned on for this project (GRPH-3053)? Absent from the loaded pack,
     or no project to read it for, reads False — nobody has turned it on."""
@@ -628,6 +691,7 @@ def outside_review_package_sites(db: Session, project_id: str | None) -> list[st
     if not isinstance(sites, list):
         return []
     return [str(s).strip() for s in sites if isinstance(s, str) and s.strip()]
+
 
 def effective(db: Session, project_id: str | None) -> list[dict]:
     """Every library rule's effective toggle for a project, in library order."""

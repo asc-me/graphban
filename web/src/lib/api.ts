@@ -877,6 +877,15 @@ export const api = {
     request<HttpsStatus>("/https/redirect", { method: "PUT", body: JSON.stringify({ enabled }) }),
   httpsSignin: (address: string) =>
     request<HttpsStatus>("/https/signin", { method: "PUT", body: JSON.stringify({ address }) }),
+  // GRPH-3070, P148 Approval: the page a signed-in person approves an MCP client on.
+  oauthDescribe: (req: OAuthAuthorizeRequest) =>
+    request<OAuthConsent>("/oauth/authorize/request", { method: "POST", body: JSON.stringify(req) }),
+  oauthApprove: (req: OAuthAuthorizeRequest, projectId: string, access: OAuthAccess) =>
+    request<{ redirect_to: string }>("/oauth/authorize", {
+      method: "POST", body: JSON.stringify({ ...req, project_id: projectId, access }),
+    }),
+  oauthDeny: (req: OAuthAuthorizeRequest) =>
+    request<{ redirect_to: string }>("/oauth/authorize/deny", { method: "POST", body: JSON.stringify(req) }),
   httpsRemoveName: (name: string) =>
     request<HttpsStatus>(`/https/names/${encodeURIComponent(name)}`, { method: "DELETE" }),
   // `refresh` bypasses the server's one-minute cache (the Check button).
@@ -2558,4 +2567,33 @@ export interface ConflictDetail {
   file_name: string;
   byte_length: number;
   path: string;
+}
+
+/** An MCP client's authorization request, as the approval page read it from its web address
+ *  (GRPH-3070). Passed back unchanged with the person's choice. */
+export interface OAuthAuthorizeRequest {
+  client_id: string;
+  redirect_uri: string;
+  response_type: string;
+  scope: string;
+  state: string | null;
+  code_challenge: string | null;
+  code_challenge_method: string | null;
+  resource: string | null;
+}
+
+export type OAuthAccess = "read" | "write";
+
+/** What the approval page shows. `client_name` is the client's own and never verified. */
+export interface OAuthConsent {
+  client_id: string;
+  client_name: string;
+  client_name_verified: false;
+  client_name_note: string;
+  client_uri: string | null;
+  redirect_uri: string;
+  scopes_requested: string[];
+  write_offered: boolean;
+  default_access: OAuthAccess;
+  projects: { id: string; name: string; tag: string; can_write: boolean }[];
 }
