@@ -540,3 +540,16 @@ def test_the_report_carries_no_project_org_or_deployment_id(client, auth, monkey
         text = json_mod.dumps(sent["json"])
         for ident in [*projects, *orgs, dep]:
             assert ident not in text, f"{ident!r} left the box in {text}"
+
+
+# --- GRPH-3126: a blank URL does not call -------------------------------------------------
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+def test_a_blank_url_makes_no_network_call(monkeypatch, blank):
+    monkeypatch.setattr(up_svc.httpx, "post", _explode)
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_url", blank)
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_token", "tok")
+    assert up_svc.target_host() == ""
+    assert up_svc.warn_if_unconfigured() is None
+    with pytest.raises(up_svc.UpstreamUnconfigured):
+        up_svc.submit_upstream(component="grph", type_="bug", title="x")
