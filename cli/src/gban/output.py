@@ -1,15 +1,19 @@
 """One layout for every gban command's human output (PRD-151, Output layout).
 
 A command does not print its own text. It builds one :class:`Output` — result, problems,
-details, next steps — and hands it to :func:`render`, which lays it out in up to four parts,
+details, next steps — and hands it to :func:`render`, which lays it out in up to five parts,
 in this order:
 
 1. **Result** — one line saying what happened or what will happen, naming the project as
    id and tag (:func:`project_label`).
 2. **Needs attention** — one entry per problem, in plain words, each with its own fix.
-3. **Details** — short grouped facts; a long list is summarised by its count, with the
+3. **Not checked** — checks that could not run, each with why. Never counted as passes
+   (:func:`passes`), and a run with any says so instead of "Everything is fine".
+   The command decides what is a problem (it stopped the command, or will stop the person
+   working in this repository); this module only prints.
+4. **Details** — short grouped facts; a long list is summarised by its count, with the
    command that lists the rest.
-4. **Next** — the commands to run, one per line, in order, each with a few words on what
+5. **Next** — the commands to run, one per line, in order, each with a few words on what
    it does.
 
 An empty part is left out entirely, Needs attention included. The Result line is always
@@ -34,7 +38,8 @@ from dataclasses import dataclass, field
 LIST_LIMIT = 10
 
 ALL_FINE = "Everything is fine."
-ATTENTION, DETAILS, NEXT = "Needs attention", "Details", "Next"
+ATTENTION, NOT_CHECKED, DETAILS, NEXT = (
+    "Needs attention", "Not checked", "Details", "Next")
 INDENT = "  "
 
 # A blank the reader would have to fill in before the command runs.
@@ -113,6 +118,18 @@ class Detail:
             object.__setattr__(self, "items", tuple(self.items))
 
 
+@dataclass(frozen=True)
+class NotChecked:
+    """A check that could not run, and why. It is never a pass and never a problem."""
+
+    text: str
+    why: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.text.strip():
+            raise LayoutError("a check that could not run is named")
+
+
 @dataclass
 class Output:
     """The one small fixed structure every command hands to :func:`render`."""
@@ -120,6 +137,7 @@ class Output:
     result: str = ""
     problems: list[Problem] = field(default_factory=list)
     details: list[Detail] = field(default_factory=list)
+    not_checked: list[NotChecked] = field(default_factory=list)
     next: list[Step] = field(default_factory=list)
 
     @property
@@ -164,18 +182,33 @@ def _detail(d: Detail, limit: int) -> list[str]:
             f"{INDENT}{_command_line(d.more)}"]
 
 
-def _default_result(problems: int) -> str:
+def passes(passed: int, problems: int, not_checked: int) -> str:
+    """The summary of a run of checks. Checks that could not run are counted apart: they
+    are not in the passes, so ``passed`` counts only checks that ran and found nothing."""
+    parts = [f"{passed} passed"]
+    if problems:
+        parts.append(f"{problems} failed")
+    if not_checked:
+        parts.append(f"{not_checked} not checked")
+    return ", ".join(parts)
+
+
+def _default_result(problems: int, not_checked: int = 0) -> str:
     if not problems:
-        return ALL_FINE
-    return "1 problem needs attention." if problems == 1 else (
-        f"{problems} problems need attention.")
+        # "Everything is fine" is only said when nothing was left unchecked.
+        return ALL_FINE if not not_checked else (
+            f"No problems found; {not_checked} not checked.")
+    base = "1 problem needs attention" if problems == 1 else (
+        f"{problems} problems need attention")
+    return f"{base}; {not_checked} not checked." if not_checked else f"{base}."
 
 
 def render(out: Output, *, limit: int = LIST_LIMIT) -> str:
     """Lay ``out`` out in the four parts, leaving out each empty one."""
     # The Result line always comes first. A command that gave none still gets one: that
     # everything is fine, or how many problems follow.
-    lines = [" ".join(out.result.split()) or _default_result(len(out.problems))]
+    lines = [" ".join(out.result.split()) or _default_result(
+        len(out.problems), len(out.not_checked))]
     if out.problems:
         lines += ["", f"{ATTENTION}:"]
         for p in out.problems:
@@ -184,6 +217,11 @@ def render(out: Output, *, limit: int = LIST_LIMIT) -> str:
                 lines.append(f"{INDENT}{INDENT}fix: {' '.join(p.fix.split())}")
             else:
                 lines += [f"{INDENT}{l}" for l in _steps(p.fix)]
+    if out.not_checked:
+        lines += ["", f"{NOT_CHECKED}:"]
+        for n in out.not_checked:
+            why = " ".join(n.why.split())
+            lines.append(f"{INDENT}- {' '.join(n.text.split())}" + (f" ({why})" if why else ""))
     if out.details:
         lines += ["", f"{DETAILS}:"]
         for d in out.details:
