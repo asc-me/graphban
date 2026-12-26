@@ -39,6 +39,11 @@ scan at its merged head — is `data_missing` with the reason. A field that cann
 (a malformed record) is `data_missing` for that field alone, so one bad row never fails the
 export as a whole and never silently drops the change.
 
+People are shown by NAME, never by email address (GRPH-3131), in both files. A user's name
+that is empty or is itself an email address falls back to their handle, and any email-shaped
+text left anywhere in the export (a title, a predicate's detail) is withheld before it leaves
+`build`. Only a project owner or admin may download it (the route enforces that).
+
 This export states evidence; it is not an attestation of compliance. It carries no verdict,
 total or percentage.
 """
@@ -47,13 +52,15 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from datetime import datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import CodeScan, FlowStage, Item
+from app.models import CodeScan, FlowStage, Item, User
 from app.services import fleet as fleet_svc
+from app.services import handles
 from app.services import flow_stages
 from app.services import items as items_svc
 from app.services import person_independence as pi
@@ -64,6 +71,10 @@ MERGE_TIME_UNKNOWN = "merge_time_unknown"
 
 NOTICE = ("Evidence for an auditor, read from this Graphban box. It is not an attestation of "
           "compliance and carries no verdict, total or percentage.")
+
+#: What an email address in the export is replaced with (GRPH-3131).
+EMAIL_WITHHELD = "[email withheld]"
+_EMAIL = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 
 #: Where a merge time was read from.
 SOURCE_GITHUB = "github"
@@ -180,14 +191,34 @@ def merge_time(db: Session, item: Item) -> tuple[datetime | None, str]:
 
 # ---- one row -----------------------------------------------------------------------------
 
-def _actor(db: Session, agent_id: str | None, role: str) -> tuple[str | dict, str | dict]:
+def _actor(db: Session, agent_id: str | None, role: str, project_id: str | None = None) -> tuple[str | dict, str | dict]:
     """`(agent, user)` for the builder or reviewer, each `data_missing` when unrecorded."""
     if not agent_id:
         return missing(f"no {role} recorded"), missing(f"no {role} recorded")
     user, why = pi.resolve_agent(db, agent_id)
     if user is None:
         return agent_id, missing(why)
-    return agent_id, {"user_id": user.id, "name": user.name}
+    return agent_id, {"user_id": user.id, "name": display_name(db, user, project_id)}
+
+
+def display_name(db: Session, user, project_id: str | None) -> str:
+    """The person's name, or their handle when the name is empty or is an email address —
+    the export never shows an email address (GRPH-3131)."""
+    name = (user.name or "").strip()
+    if name and not _EMAIL.search(name):
+        return name
+    return handles.project_handle(db, user, project_id)
+
+
+def scrub_emails(value):
+    """`value` with every email-shaped string replaced by `EMAIL_WITHHELD`, recursively."""
+    if isinstance(value, str):
+        return _EMAIL.sub(EMAIL_WITHHELD, value)
+    if isinstance(value, dict):
+        return {k: scrub_emails(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [scrub_emails(v) for v in value]
+    return value
 
 
 def _diversity(item: Item) -> dict:
@@ -273,9 +304,12 @@ def change_row(db: Session, item: Item, merged_at: datetime | None, source: str)
         commit_cell, commit = commit, ""
     else:
         commit_cell = commit or missing("no merge commit recorded")
-    builder, builder_user = _pair(_read("builder", _actor, db, item.built_by, "builder"))
-    reviewer, reviewer_user = _pair(_read("reviewer", _actor, db, item.reviewed_by, "reviewer"))
+    builder, builder_user = _pair(_read("builder", _actor, db, item.built_by, "builder",
+                                              item.project_id))
+    reviewer, reviewer_user = _pair(_read("reviewer", _actor, db, item.reviewed_by, "reviewer",
+                                                item.project_id))
     who = _read("participation", pi.participation, db, item)
+    who = _named(db, who, item.project_id)
     if who.get(DATA_MISSING):
         why = who["reason"]
         who = {"agent_independence": _not_compared(why),
@@ -299,6 +333,16 @@ def change_row(db: Session, item: Item, merged_at: datetime | None, source: str)
         "security_scans": _read("security scan", _security_scans, db, item.project_id, commit,
                                 merged_at),
     }
+
+
+def _named(db: Session, who: dict, project_id: str | None) -> dict:
+    """`participation`'s second person carries `display_name`, not the raw `User.name`."""
+    person = (who.get("person_independence") or {}).get("person") if isinstance(who, dict) else None
+    if isinstance(person, dict) and person.get("user_id"):
+        user = db.get(User, person["user_id"])
+        if user is not None:
+            person["name"] = display_name(db, user, project_id)
+    return who
 
 
 def _pair(value) -> tuple:
@@ -327,13 +371,13 @@ def build(db: Session, project_id: str, start: datetime, end: datetime) -> dict:
         elif start <= when < end:
             changes.append((when, item.number, change_row(db, item, when, source)))
     changes.sort(key=lambda t: (t[0], t[1]))
-    return {
+    return scrub_emails({
         "project_id": project_id,
         "range": {"start": _iso(start), "end": _iso(end), "by": "merge time"},
         "notice": NOTICE,
         "changes": [row for _, _, row in changes],
         MERGE_TIME_UNKNOWN: unknown,
-    }
+    })
 
 
 def _cell(value) -> str:
@@ -348,7 +392,7 @@ def _cell(value) -> str:
 
 def _user_cell(user) -> str:
     if isinstance(user, dict) and not user.get(DATA_MISSING):
-        return str(user.get("user_id") or "")
+        return str(user.get("name") or "")
     return _cell(user)
 
 

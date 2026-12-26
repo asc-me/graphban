@@ -252,6 +252,21 @@ change is an activity event, `publish_to_org`, naming who changed which flag. Tu
 removes what was published; turning it back on republishes on the next sync. To opt out after
 upgrading, untick it here.
 
+### Auditor export
+
+Every change merged in a range of days, for an auditor: who built it, who reviewed it, whether
+they were independent agents and people, its attestations and the security scans at its merged
+head (GRPH-P97 §4). It is evidence, not a compliance verdict — it carries no score or total.
+
+- Only a project **owner or admin** sees the control, and `GET /api/projects/{id}/audit-export`
+  refuses anyone else with a 403 (a caller who cannot read the project gets a 404).
+- Pick the first and last day (UTC, both included) and press **Download CSV** or
+  **Download JSON**. Both files carry the same changes; a merged change whose merge time was
+  never recorded is listed in a separate section.
+- People are shown by **name**, never by email address. A name that is empty or is itself an
+  email address shows the person's handle, and any email address in other text (a title, a
+  check's detail) is replaced with `[email withheld]`.
+
 ### Archive
 
 Put a finished walk or test project away (GRPH-1955). Archiving is soft and reversible — not
