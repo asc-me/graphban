@@ -89,67 +89,222 @@ Change a number here and in `ci.yml` together, or that test goes red.
   26 GB. The table adds up to the whole host without it. Before you add a runner or raise a
   limit, load the model and check `MemAvailable` (`grep MemAvailable /proc/meminfo`) while it
   is loaded and CI is busy. A table that adds up is not enough.
-- **Workers**: the backend jobs set `PYTEST_XDIST_AUTO_NUM_WORKERS: "4"`, and every runner's
-  `.env` sets `PYTEST_XDIST_AUTO_NUM_WORKERS=4` too, so a job that runs `pytest -n auto`
+- **Workers**: the backend jobs set `PYTEST_XDIST_AUTO_NUM_WORKERS: "4"`, and each runner's
+  `.env` should set `PYTEST_XDIST_AUTO_NUM_WORKERS=4` too, so a job that runs `pytest -n auto`
   without its own bound (the fleet job, for one) gets 4 workers on this host and not 32.
+
+### Verify effective runner capacity (read-only)
+
+Inspect **all 12 registered services**. Only 1–5 and 7–11 are budgeted on this host.
+Keep 6 and 12 out of service even if another runner goes down. If an excluded unit is
+running or online, report it to the operator and pause changes. Never count it as
+extra capacity or interrupt its work. An excluded unit with `UnitFileState=enabled`
+can start at boot even when offline now. Escalate that risk before the next reboot.
+
+Run this from a workstation with Python 3, SSH access to `ms-s1-ubt` and permission to
+list repository runners with `gh`. Save the output before any work, after each change and
+again after the validation job. The check reads systemd's loaded values in bytes. It also
+checks GitHub for the six general runners on the other hosts. It excludes the ledger runner.
+
+```sh
+python3 - <<'PY'
+import json, subprocess
+from datetime import datetime, timezone
+
+def read(*args):
+    try:
+        return subprocess.check_output(args, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as err:
+        print(err)
+        return ""
+
+print(datetime.now(timezone.utc).isoformat())
+target = dict(MemoryHigh="3758096384", MemoryMax="4294967296", MemorySwapMax="0",
+              OOMPolicy="continue", Restart="always", RestartUSec="15s")
+fields = ["LoadState", "UnitFileState", "ActiveState", "SubState", "Result", *target]
+host = read("ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ConnectTimeout=6", "ms-s1-ubt", """
+    boot=$(cat /proc/sys/kernel/random/boot_id) || boot=unknown
+    count=$(awk '/^oom_kill /{print $2}' /proc/vmstat) || count=unknown
+    echo "boot=${boot:-unknown} oom_kill=${count:-unknown}"
+    for n in $(seq 1 12); do
+        unit=actions.runner.asc-me-graphban.ms-s1-ubt-ci-$n.service
+        if row=$(systemctl show "$unit" -p Id,%s); then echo; echo "$row"; fi
+    done
+""" % ",".join(fields))
+counter, *blocks = host.split("\n\n")
+print(counter or "boot and oom_kill unknown")
+units = {}
+for block in blocks:
+    row = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+    if row.get("Id") and row.get("LoadState") == "loaded":
+        units[row["Id"]] = row
+
+try:
+    page = json.loads(read("gh", "api", "repos/asc-me/graphban/actions/runners?per_page=100"))
+    runners = page["runners"] if page["total_count"] == len(page["runners"]) else []
+except (ValueError, KeyError, TypeError):
+    runners = []
+
+def github(name):
+    hits = [r for r in runners if r.get("name") == name]
+    if len(hits) != 1 or not hits[0].get("labels"):
+        return "unknown"
+    runner = hits[0]
+    if "graphban-ci" not in [label.get("name") for label in runner["labels"]]:
+        return "wrong-label"
+    if runner.get("status") not in ("online", "offline"):
+        return "unknown"
+    busy = json.dumps(runner["busy"]) if type(runner.get("busy")) is bool else "unknown"
+    return runner["status"] + " busy=" + busy
+
+print("runner", "GitHub", "budget", *fields, "settings", sep="\t")
+for n in range(1, 13):
+    name = f"ms-s1-ubt-ci-{n}"
+    unit = units.get(f"actions.runner.asc-me-graphban.{name}.service", {})
+    values = [unit.get(k) or "unknown" for k in fields]
+    match = all(unit.get(k) == v for k, v in target.items())
+    settings = "unknown" if "unknown" in values else "match" if match else "drift"
+    budget = "excluded" if n in (6, 12) else "in"
+    print(name, github(name), budget, *values, settings, sep="\t")
+for machine in ("ubuntu-srv", "rog-om-01"):
+    for n in range(1, 4):
+        name = f"{machine}-ci-{n}"
+        print(name, github(name), "other host", sep="\t")
+PY
+```
+
+`match` compares the six settings only. A missing unit, partial read, truncated runner
+list or ambiguous name leaves the affected observation unknown. Resolve access or obtain
+the full list before proceeding. Check the unit and GitHub independently, even when one
+side says online. Treat drift on an excluded unit as information only.
+
+| Unit | GitHub | Decision |
+| --- | --- | --- |
+| `failed/failed`, result `oom-kill`, limits `infinity`, restart `no` | offline | Investigate the kill and the missing limits. No slot. |
+| `inactive/dead`, result `success`, owner confirms a maintenance hold | offline | Deliberately inactive. Leave stopped until the owner releases the hold. |
+| `systemctl show` denied or unit missing | online, `busy=false` | Host state and limits unknown. Do not change or credit it. |
+
+**Read-only observations (GRPH-3040).** On 2026-12-25 all twelve units showed
+unlimited memory and swap, `OOMPolicy=stop` and `Restart=no`. Runners 3 and 6 were
+offline. On 2026-12-26 runner 3 was back among the ten active units with the budgeted
+limits. Runner 6 was inactive. Runner 12 had failed with `oom-kill` and still showed
+the older 2.5/3 GiB settings. Both excluded services were enabled at boot.
+GitHub showed both excluded units offline and six other general runners online on
+the other hosts. Both snapshots had sixteen online runners. No additional slot is
+credited from these observations.
 
 ### Runner setup on ms-s1-ubt
 
-Each CI runner gets a systemd drop-in, so an out-of-memory kill ends one job and the runner
-comes back. Write it once per runner and reload:
+**Operator only, one idle unit at a time.** This procedure applies to the ten budgeted units.
+
+1. Set `unit` to the full service name, including `.service`. Check the service's
+   history with its owner and `journalctl -u "$unit"`. For a failed runner also
+   inspect `journalctl -k` over the incident window. Confirm why it stopped
+   and that it should return. A successful last exit alone cannot establish intent.
+   Keep unknowns and maintenance holds out of the rollout. Investigate the two
+   excluded units separately. Check 6's stop history with the owner and investigate
+   12's OOM event. Confirm that both will remain stopped across boot. Bringing either
+   back requires a separate capacity decision.
+2. Reserve a maintenance window that prevents new assignments to the selected runner.
+   Let any current job finish. Confirm GitHub reports `busy=false` and there is no
+   `Runner.Worker` in its service cgroup. A single idle observation can race a dispatch.
+   If you cannot keep it idle, defer the change. Never stop a running job.
+3. Record the initial inventory, whether the unit was running, `systemctl cat "$unit"`
+   and the current worker setting. Privately back up the selected unit's `memory.conf`
+   and runner's `.env` with modes and ownership, marking absent files explicitly.
+   Keep secrets out of the receipt. Review any pending host changes before reloading.
+   Preserve the 14 GiB reserve, including the separate `MemoryMax=6G` budget per
+   `graphban-control` runner. Leave their units, other services and Docker limits
+   alone. Check `MemAvailable` with ollama loaded and CI busy before raising limits,
+   as described above. Stop if the reserve cannot be maintained.
+4. Set `RUNNER_NUMBER` to the selected runner's number. The following preview
+   prints the drop-in for one eligible runner and makes no changes. Stop if it
+   rejects the selection. Otherwise merge the printed settings
+   into `/etc/systemd/system/<unit>.d/memory.conf`, retaining unrelated directives.
+   As the runner user set exactly one `PYTEST_XDIST_AUTO_NUM_WORKERS=4` in
+   `~/actions-runner-ms-s1-ubt-ci-<n>/.env`.
 
 ```sh
-# The ten runners that run. ci-6 and ci-12 are stopped.
+(
 for n in 1 2 3 4 5 7 8 9 10 11; do
-  unit=actions.runner.asc-me-graphban.ms-s1-ubt-ci-$n.service
-  sudo mkdir -p /etc/systemd/system/$unit.d
-  sudo tee /etc/systemd/system/$unit.d/memory.conf >/dev/null <<'UNIT'
+  [ "$n" = "${RUNNER_NUMBER:-}" ] || continue
+  cat <<'UNIT'
 [Service]
-# The limits for this runner and everything its job starts (GRPH-2961). MemoryHigh stays
-# above the frontend job's 2660 MiB peak, or that job freezes (GRPH-3102).
+# Stay above the frontend job's 2660 MiB peak (GRPH-3102).
 MemoryHigh=3584M
 MemoryMax=4G
 MemorySwapMax=0
-# A kernel OOM kill of one process (a pytest worker) fails that job; the runner keeps running.
 OOMPolicy=continue
-# If the runner itself dies anyway, it comes back instead of staying offline.
 Restart=always
 RestartSec=15
 UNIT
-  grep -q '^PYTEST_XDIST_AUTO_NUM_WORKERS=' ~/actions-runner-ms-s1-ubt-ci-$n/.env ||
-    echo 'PYTEST_XDIST_AUTO_NUM_WORKERS=4' >> ~/actions-runner-ms-s1-ubt-ci-$n/.env
+  exit 0
 done
-sudo systemctl daemon-reload
+echo 'Select one budgeted RUNNER_NUMBER (1–5 or 7–11).' >&2
+exit 1
+)
 ```
 
-Restart a runner only while it is idle (`systemctl restart` cancels the job it is running).
-Check one with `systemctl show <unit> -p MemoryMax,MemoryHigh,OOMPolicy,Restart`.
+5. Reload systemd with `systemctl daemon-reload`. Reconfirm isolation and idleness
+   before restarting only this unit, or starting it if cleared to return. Recheck the
+   inventory. Require `match`, `active/running` and GitHub online with `graphban-ci`
+   before allowing work again. Confirm four workers in the job log.
+6. Wait for a normal **Backend tests (Postgres + pgvector)** shard on this runner.
+   Verify the job details with the command below. Require the exact runner name, a
+   start after the change, `completed` and `success`. Repeat the inventory. Subtract
+   the before `oom_kill` from the after value only for the same boot and nondecreasing
+   counters. This counts host-wide kernel OOM kills, including other workloads.
+   A missing value or a reboot makes the delta unknown. Investigate any increase.
+   Also check for [a runner frozen at MemoryHigh](#a-runner-frozen-at-memoryhigh)
+   before moving on. An online listener can still have a stalled job.
+7. Credit one recovered slot only for a previously unavailable budgeted runner still healthy
+   after this successful job with zero new OOM kills. A busy runner contributes no
+   immediately free slot. Attach the receipt below before moving to the next runner.
+   If evidence is incomplete or the checks fail, stop the rollout and give the owner
+   the outstanding action. For rollback, isolate and wait for idle again, restore the
+   saved files (remove only files created here), reload, return the unit to its prior
+   running or stopped state and repeat the inventory.
 
-Writing this file is not applying it. On 2026-12-25 no CI runner on ms-s1-ubt had the
-drop-in (`MemoryMax=infinity`, `OOMPolicy=stop`, every `.env` at
-`PYTEST_XDIST_AUTO_NUM_WORKERS=8`). The host then ran out of memory: a host-wide kill took
+```sh
+gh api "repos/asc-me/graphban/actions/jobs/${JOB_ID:?set the numeric job ID}" \
+  --jq '[.id,.runner_name,.name,.started_at,.completed_at,.status,.conclusion] | @tsv'
+```
+
+| Receipt per runner | Attach to the work item |
+| --- | --- |
+| Before and after | UTC inventories, unit state and result, boot policy, effective limits and restart policy, GitHub status and occupancy |
+| Validation | Job ID and output, worker count, boot ID and both OOM counts with delta |
+| Decision | Recovered slots, owner and remaining action or rollback result |
+
+### Diagnosing a missing drop-in
+
+On 2026-12-25 no CI runner on ms-s1-ubt had the drop-in (`MemoryMax=infinity`, `OOMPolicy=stop`, every `.env` at
+`PYTEST_XDIST_AUTO_NUM_WORKERS=8`). A host-wide OOM kill then took
 pytest worker `gw3` of run 51829059283 on ms-s1-ubt-ci-10, mid-way through a test that does
 no I/O, and systemd stopped five runners (GRPH-3064). A red backend job that saw an OOM kill
 now prints its own runner unit's `MemoryMax` and `OOMPolicy` and warns
-`Runner has no memory drop-in` when they are not the ones above (`backend/scripts/host_oom.sh`).
-That warning means the host needs this section applied, not that the code needs a fix.
+`Runner has no memory drop-in` for an unlimited ceiling or a policy other than
+`continue` (`backend/scripts/host_oom.sh`). The warning calls for a host check.
+A finite but stale ceiling can escape this warning. Run the inventory to compare
+the actual settings against the full budget.
 
-- `MemoryMax` is a cgroup ceiling. At it, the kernel kills the largest process **in that
-  runner's cgroup**, which is a pytest worker, not the runner's listener and not a process
-  in another runner. xdist then reports the crashed worker and its test, so the job is red
-  with a name instead of losing contact with GitHub.
+- `MemoryMax` confines a cgroup OOM to processes in that cgroup. The kernel can kill
+  a pytest worker or the listener. A worker loss can surface in xdist as a named crash.
 - `MemoryHigh` makes the kernel reclaim page cache and throttle the runner before the
   ceiling. That helps only when there is page cache to reclaim. A job whose anonymous memory
   alone is above `MemoryHigh` is throttled until it barely runs, and it is not killed. See
   [A runner frozen at MemoryHigh](#a-runner-frozen-at-memoryhigh).
-- `OOMPolicy=continue` is the line that keeps the runner up. systemd's default (`stop`)
-  stops the whole unit when the kernel kills one of its processes, which is how ci-6 went
-  offline. `Restart=always` covers the listener itself dying.
-- `MemorySwapMax=0`: a runner over its budget fails its own job; it does not push the rest
-  of the host into swap.
+- `OOMPolicy=continue` lets surviving processes continue. With `stop`, systemd stops the
+  whole unit after a kill. `Restart=always` covers the listener itself dying.
+- `MemorySwapMax=0` keeps the runner from using the host's swap.
 
-The `graphban-control` runners on the same host belong to the reserve. Give them the same
-drop-in with `MemoryMax=6G`, or the 14 GiB reserve does not hold.
+The `graphban-control` runners have a separate `MemoryMax=6G` allowance each within
+the 14 GiB reserve. Their settings are outside this procedure.
+
+### Registering a runner
+
+Only add a runner after a separate capacity decision and budget check.
 
 To add a runner, get a registration token
 (`gh api -X POST repos/asc-me/graphban/actions/runners/registration-token`) and run
@@ -178,10 +333,11 @@ cat /sys/fs/cgroup/system.slice/$unit/memory.{current,high,events}   # run twice
 ps -eLo stat,pid,comm,cgroup:200 | grep '^D' | grep -F "$unit"
 ```
 
-To free it, raise `MemoryHigh` (and `MemoryMax` above it) in the runner's `memory.conf`, then
-run `sudo systemctl daemon-reload`. The new limit applies to the running service without a
-restart. That day all three runners were free within a minute. Check `MemAvailable` first, as
-the budget above says, and change the table and the drop-in here to match.
+In that incident the operator raised `MemoryHigh` (and `MemoryMax` above it) in
+`memory.conf` and ran `systemctl daemon-reload`. The new limits applied without a
+restart and all three runners were free within a minute. Escalate a live stall to
+the operator. Check `MemAvailable` first as described above. Any change beyond the
+current budget requires a fresh capacity decision and matching table and drop-in.
 
 ## A ledger box behind NAT
 
