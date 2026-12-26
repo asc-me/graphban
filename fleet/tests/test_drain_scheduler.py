@@ -979,7 +979,7 @@ def _dead_host_tick(repo, tmp_path, scripts, monkeypatch, ci, *, installed=False
     head = "head-gb/GRPH-0"
     (state / "verification-capacity.json").write_text(json.dumps({"core": {REPO: {"main": {
         "measured_at": 1, "expires_at": 4_000_000_000, "free_runners": 2,
-        "heads": {head: {"demand": 1, "pending_updates": 0, "pr": 7, "requests": []}}}}}}))
+        "heads": {head: {"demand": 1, "pending_updates": 0, "pr": 7, "pending_base_updates": []}}}}}}))
     rows = [_candidate("GRPH-0", review_since=1_798_000_000)]
     board = Board(Ledger([_scope(A)]))
     payload = board.ledger.payload
@@ -1322,6 +1322,7 @@ def test_export_replay_correlates_actual_revisions_and_proves_only_one_saving(
     decision = verification.decisions(SCOPES, 510)[0]
     assert (decision["free_runners"], decision["demand"], decision["pending_updates"]) == (4, 2, 2)
     assert decision["would"] == "admit" and decision["demand_run"] == 100
+    assert [u["id"] for u in decision["pending_base_updates"]] == ["one", "two"]
     assert verification.decisions(SCOPES, 600)[0]["capacity"] == "unknown"
     assert verification.decisions(SCOPES, 499)[0]["capacity"] == "unknown"
     assert verification.decisions(SCOPES, 510)[0]["pr"] == 7
@@ -1445,7 +1446,7 @@ def test_uncertain_or_necessary_work_never_earns_savings(monkeypatch, defect):
     elif defect == "wrong_project":
         event["project_id"] = "another"
     else:
-        event["requests"][0]["id"] = "two"
+        event["pending_base_updates"][0]["id"] = "two"
     report = scheduler.verification_replay(capture, [event])
     assert report["avoidable_runner_minutes"] == 0
     assert not any(r["avoidable"] for r in report["runs"])

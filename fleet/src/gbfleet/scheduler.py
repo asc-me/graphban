@@ -353,7 +353,7 @@ class Verification:
             from .propose import pr_selector
 
             # A revision can be shared by multiple PRs. A contradictory ledger
-            # receipt must never lend this PR somebody else's pending requests.
+            # receipt must never lend this PR somebody else's pending base updates.
             selector = pr_selector(row)
             if "/pull/" in selector and selector.rstrip("/") != f"https://{repo}/pull/{estimate['pr']}":
                 return None, None, None
@@ -523,7 +523,7 @@ class Verification:
                 estimate = pool["heads"][head]
                 observation.update(measured_at=pool.get("measured_at"),
                                    expires_at=pool["expires_at"], pr=estimate.get("pr"),
-                                   requests=estimate.get("requests"),
+                                   pending_base_updates=estimate.get("pending_base_updates"),
                                    demand_run=estimate.get("demand_run"))
             result.append(observation)
         return result
@@ -882,7 +882,7 @@ def _linux_demand(run: dict, at: float) -> int | None:
 
 
 def verification_sample(capture: dict) -> dict:
-    """Build one expiring P145 snapshot from a runner census, CI jobs and pending requests."""
+    """Build one expiring P145 snapshot from a runner census, CI jobs and pending base updates."""
     from .drain_outcome import _epoch
 
     at, expiry = _epoch(capture.get("measured_at")), _epoch(capture.get("expires_at"))
@@ -936,13 +936,13 @@ def verification_sample(capture: dict) -> dict:
             # No guessing between PRs sharing a revision or possible reference attempts.
             heads[head] = {}
             continue
-        requests = grouped.get(head, [])
+        updates = grouped.get(head, [])
         valid = (pending_complete and sources.get(run["pr"], head) == head
-                 and all(r["pr"] == run["pr"] for r in requests))
+                 and all(r["pr"] == run["pr"] for r in updates))
         heads[head] = {
             "pr": run["pr"], "demand": _linux_demand(run, at), "demand_run": run["id"],
-            "pending_updates": len(requests) if valid else None,
-            "requests": requests if valid else None,
+            "pending_updates": len(updates) if valid else None,
+            "pending_base_updates": updates if valid else None,
         }
     pool = {"measured_at": at, "expires_at": expiry, "free_runners": free,
             "heads": heads}
@@ -979,21 +979,21 @@ def _safe_pair(event: dict, runs: list[dict]) -> bool:
     if (len(runs) != 2 or event.get("pending_updates") != 2 or event.get("would") != "admit"
             or not event.get("owner") or event["owner"] != event.get("observer")):
         return False
-    requests = {r["id"]: r for r in event["requests"]}
-    if len(requests) != 2 or set(requests) != {r.get("request_id") for r in runs}:
+    updates = {r["id"]: r for r in event["pending_base_updates"]}
+    if len(updates) != 2 or set(updates) != {r.get("request_id") for r in runs}:
         return False
     a, b = runs
     for run in runs:
-        request = requests[run["request_id"]]
+        update = updates[run["request_id"]]
         submitted = _epoch(run.get("submitted_at"))
         created = _epoch(run.get("created_at"))
-        requested = _epoch(request.get("requested_at"))
+        requested = _epoch(update.get("requested_at"))
         if (submitted is None or created is None or requested is None
-                or request.get("pr") != run["pr"]
+                or update.get("pr") != run["pr"]
                 or not requested <= event["measured_at"] <= event["observed_at"] < submitted <= created
                 or submitted >= event["expires_at"] or run.get("owner") != event["owner"]
                 or run.get("reason") != "base_refresh" or run.get("run_attempt") != 1
-                or not run.get("base_sha") or run["base_sha"] != request.get("base_sha")
+                or not run.get("base_sha") or run["base_sha"] != update.get("base_sha")
                 or run.get("source_head") != event["head"] or run.get("head_sha") == event["head"]
                 or not run.get("tree_sha") or run["tree_sha"] != run.get("clean_replay_tree")
                 or not all(run.get(key) is True for key in (
@@ -1031,13 +1031,13 @@ def verification_replay(capture: dict, events: Iterable[dict]) -> dict:
             continue
         at, measured, expires = (_epoch(event.get(k))
                                  for k in ("observed_at", "measured_at", "expires_at"))
-        requests = event.get("requests")
+        updates = event.get("pending_base_updates")
         known = (event.get("capacity") == "measured" and event.get("pr") and event.get("head")
                  and None not in (at, measured, expires) and measured <= at < expires
-                 and isinstance(requests, list) and len(requests) == event.get("pending_updates")
+                 and isinstance(updates, list) and len(updates) == event.get("pending_updates")
                  and all(isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]
-                         and submissions[r["id"]] <= 1 for r in requests)
-                 and len({r["id"] for r in requests}) == len(requests))
+                         and submissions[r["id"]] <= 1 for r in updates)
+                 and len({r["id"] for r in updates}) == len(updates))
         matched = []
         certain = known and complete
         if known:

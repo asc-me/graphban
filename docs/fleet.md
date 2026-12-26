@@ -74,7 +74,7 @@ updated fleet package installed.
    in **both** drains' environments. Apply at a normal service start without interrupting a
    running job. The opt-in matches the exact `--project` ID. An invalid or elapsed deadline
    disables observation. Leaving the deadline unset retains the original unbounded opt-in.
-2. From an existing CI export and pending-request record, prepare `sample.json` as described
+2. From an existing CI export and record of pending base updates, prepare `sample.json` as described
    below. Publish it to the drain owner's state directory. Run as that same user with the
    service's temporary directory. The command assumes one project, repository and base in
    the file. Preserve other entries when a state directory is shared.
@@ -119,6 +119,9 @@ Each unsubmitted request names its unique string `id`, `pr`, full `source_head`,
 requested `base_sha` and `requested_at`. Carry the request IDs from the drain decision
 record. If that record is unavailable, omit the field. An empty array with count zero
 means the queue was actually read. Never substitute a page length for a source total.
+The generated sample and each measured observation carry the per-head count in
+`pending_updates` and the exact list in `pending_base_updates`. Replay matches the
+IDs in that list to actual submissions.
 
 For **actual.json** include all matching submissions and attempts through sample expiry.
 Set `run_count` to the expected distinct run-attempt count and `complete` to true only
