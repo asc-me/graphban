@@ -351,8 +351,12 @@ def test_gban_doctor_prints_the_playbooks_line(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli.doctor_mod, "run", lambda *a, **k: ([], 0))
     assert cli.main(["--server", URL, "doctor", "--no-report"]) == 0
     out = capsys.readouterr()
-    assert "playbooks" in out.out and "at abc" in out.out and "just now" not in out.out
+    # A poll that was not due is not in the default view (GRPH-P151), nor counted as a pass.
+    assert "playbooks" not in out.out and "Checks: 0 passed" in out.out
     assert "last poll" not in out.err
+    assert cli.main(["--server", URL, "doctor", "--no-report", "--verbose"]) == 0
+    out = capsys.readouterr()
+    assert "playbooks" in out.out and "at abc" in out.out and "just now" not in out.out
 
 
 # --- GRPH-1506: hook files ride the pack, each to its own path -------------------------------

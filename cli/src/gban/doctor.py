@@ -11,8 +11,10 @@ the same reason: "we could not tell" must never render as "nothing is wrong".
 """
 from __future__ import annotations
 
+import html
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -20,6 +22,7 @@ from pathlib import Path
 
 from gban import config, gitignore
 from gban.client import Client, NoSession, Refused, Unreachable, authenticated
+from gban.output import Detail, LayoutError, NotChecked, Output, Problem, Step, passes
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
 
@@ -820,3 +823,179 @@ def render(lines: list[dict]) -> str:
         # else's report without losing the two lines they came for.
         out += [f"    {row}".rstrip() for row in (l.get("report") or "").splitlines()]
     return "\n".join(out)
+
+
+# ---- the default view (GRPH-P151, Commands) --------------------------------------------------
+#
+# `render` above is the whole table and is what `--verbose` prints. The default counts the
+# passes and lists only what is wrong, or could not be checked, for THIS repository.
+
+#: One finding line of `gbfleet doctor`'s report. Read for the default view only: the report
+#: itself is still kept, and printed by `--verbose`, exactly as the supervisor wrote it.
+_FLEET_FINDING = re.compile(r"^  \[(PASS|FAIL|UNKNOWN) *\] (.*?)(?: — (.*))?$")
+_FLEET_REMEDY = " " * 12
+_SERVICE = re.compile(r"^fleet service \((.+)\)$")
+#: A command a finding names in backticks, that can be printed on its own line.
+_COMMAND = re.compile(r"`((?:gban|gbfleet|uv|loginctl|gh) [^`]+)`")
+#: How many unchecked items the default view names, and how wide each may be, so a run with
+#: no failures stays within 15 lines on an 80-column terminal.
+UNCHECKED_SHOWN = 3
+UNCHECKED_WIDTH = 76
+
+
+def fleet_findings(report: str) -> list[dict]:
+    """The findings in a `gbfleet doctor` report; [] when it is not in that shape."""
+    found: list[dict] = []
+    open_finding = False
+    for row in (report or "").splitlines():
+        match = _FLEET_FINDING.match(row)
+        if match:
+            status, name, detail = match.groups()
+            found.append({"status": status, "name": name, "detail": detail or "", "remedy": ""})
+            open_finding = True
+        elif not row.strip():
+            open_finding = False
+        elif open_finding and row.startswith(_FLEET_REMEDY):
+            found[-1]["remedy"] = row.strip()
+    return found
+
+
+def service_repo(name: str) -> str:
+    """The repository an installed `gbfleet` service drains, read from its unit file; "" when
+    no unit file says. gban cannot import gbfleet, so these paths follow `gbfleet.service`."""
+    home = Path.home()
+    plist = home / "Library" / "LaunchAgents" / f"dev.graphban.fleet.{name}.plist"
+    try:
+        if plist.is_file():
+            with plist.open("rb") as fh:
+                return str(plistlib.load(fh).get("WorkingDirectory") or "")
+        unit = home / ".config" / "systemd" / "user" / f"gbfleet-{name}.service"
+        if unit.is_file():
+            match = re.search(r"^WorkingDirectory=(.+)$", unit.read_text("utf-8"), re.M)
+            return match.group(1).strip() if match else ""
+        task = home / ".config" / "gbfleet" / "tasks" / f"gbfleet-{name}.xml"
+        if task.is_file():
+            match = re.search(r"<WorkingDirectory>(.*?)</WorkingDirectory>",
+                              task.read_text("utf-16"))
+            return html.unescape(match.group(1)) if match else ""
+    except Exception:  # noqa: BLE001 — an unreadable unit is "could not tell", not a crash
+        return ""
+    return ""
+
+
+def _repo_roots(repo: Path) -> set[Path]:
+    """This checkout's root and, for a linked worktree, the main checkout's."""
+    here = repo.resolve()
+    for folder in (here, *here.parents):
+        dot = folder / ".git"
+        if dot.is_dir():
+            return {folder}
+        if dot.is_file():
+            roots = {folder}
+            try:
+                gitdir = Path(dot.read_text("utf-8").partition("gitdir:")[2].strip())
+            except (OSError, ValueError):
+                return roots
+            if gitdir.parent.name == "worktrees":
+                roots.add(gitdir.parent.parent.parent.resolve())
+            return roots
+    return {here}
+
+
+def _is_elsewhere(name: str, roots: set[Path]) -> bool:
+    """Is this finding a fleet service for another repository? One whose repository cannot
+    be told stays listed: hiding it would read as nothing wrong."""
+    match = _SERVICE.match(name)
+    where = service_repo(match.group(1)) if match else ""
+    if not where:
+        return False
+    return Path(where).resolve() not in roots
+
+
+def _fix(text: str, remedy: str) -> tuple[str, Step | str]:
+    """(the problem's words, its fix) — a command on its own line when one is named, and
+    then not repeated in the words."""
+    source = remedy or text
+    match = _COMMAND.search(source)
+    # A remedy that opens with anything else is advice that mentions a command.
+    if match and (not remedy or source[:match.start()].strip() in ("", "run")):
+        command = match.group(1)
+        after = source[match.end():].strip(" ,;.—") if remedy else ""
+        try:
+            step = Step(command, after or "fixes this")
+        except LayoutError:
+            pass
+        else:
+            trimmed = re.sub(rf"\s*(?:—|;)\s*(?:run )?`{re.escape(command)}`$", "", text)
+            return trimmed, step
+    return text, remedy or Step("gban doctor --verbose", "read the full report")
+
+
+def _short(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= UNCHECKED_WIDTH else text[:UNCHECKED_WIDTH - 1].rstrip() + "…"
+
+
+def summary(lines: list[dict], *, repo: Path | None = None, project: str = "",
+            source: str = "", next_step: Step | None = None) -> Output:
+    """What `gban doctor` prints by default: failures, unchecked items and a count of passes,
+    for this repository. Fleet services of other repositories are only counted."""
+    roots = _repo_roots(repo or Path.cwd())
+    passed = 0
+    elsewhere = 0
+    problems: list[Problem] = []
+    unchecked: list[str] = []
+
+    def take(status: str, label: str, detail: str, remedy: str = "") -> None:
+        nonlocal passed
+        if status == PASS:
+            passed += 1
+            return
+        words = f"{label}: {detail}" if detail else label
+        if status == FAIL:
+            problems.append(Problem(*_fix(words, remedy)))
+        else:
+            unchecked.append(words)
+
+    for line in lines:
+        findings = fleet_findings(line.get("report") or "")
+        if line["name"] == "playbooks" and line["detail"].startswith("not checked now"):
+            continue  # a poll that was not due asks nothing of the reader
+        if not findings:
+            detail = line["detail"]
+            rows = (line.get("report") or "").strip().splitlines()
+            if line["status"] == FAIL and rows:
+                detail = f"`gbfleet doctor` failed: {rows[-1].strip()}"
+            take(line["status"], line["name"], detail)
+            continue
+        failed = False
+        for found in findings:
+            failed = failed or found["status"] == FAIL
+            if _is_elsewhere(found["name"], roots):
+                elsewhere += found["status"] == FAIL
+            # `gban doctor` names no adapter, so this one is never about the repository.
+            elif not (found["name"] == "adapter" and found["status"] == UNKNOWN):
+                take(found["status"], found["name"], found["detail"], found["remedy"])
+        if line["status"] == FAIL and not failed:
+            take(FAIL, "gbfleet", "`gbfleet doctor` failed without naming a failed check")
+
+    named = f" for {project}" + (f" ({source})" if source else "") if project else ""
+    if problems:
+        count = ("1 problem needs" if len(problems) == 1
+                 else f"{len(problems)} problems need")
+        result = f"{count} attention{named}."
+    elif elsewhere:
+        result = f"No problems in this repository{named}."
+    elif unchecked:
+        result = f"No problems found{named}; {len(unchecked)} not checked."
+    else:
+        result = f"Everything is fine{named}."
+
+    shown = [NotChecked(_short(t)) for t in unchecked[:UNCHECKED_SHOWN]]
+    if len(unchecked) > UNCHECKED_SHOWN:
+        shown.append(NotChecked(f"and {len(unchecked) - UNCHECKED_SHOWN} more"))
+    details = [Detail("Checks", passes(passed, len(problems), len(unchecked)))]
+    if elsewhere:
+        details.append(Detail("Failing fleet services in other repositories", str(elsewhere)))
+    return Output(result=result, problems=problems, not_checked=shown, details=details,
+                  next=[next_step] if next_step else [])

@@ -1058,3 +1058,86 @@ def test_doctor_outside_any_checkout_names_the_stored_default(home, monkeypatch,
     assert main(["--json", "doctor", "--no-report"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert "agentledger (the stored default" in payload["lines"][0]["detail"]
+
+
+# ---- GRPH-3095: the default view counts passes and lists this repository's trouble ------------
+
+_REPORT = """gbfleet 1.0 doctor
+built from abc
+
+  [PASS   ] host platform — posix
+  [UNKNOWN] adapter — none named
+            pass --adapter to check the vendor you intend to run
+  [PASS   ] repository
+  [FAIL   ] fleet service (mine) — installed and NOT running (exit 3)
+            read the logs
+  [FAIL   ] fleet service (theirs) — installed and NOT running (exit 3)
+            read the logs
+  [FAIL   ] fleet service (other) — mine: not loaded
+            `gbfleet service install --name other` again
+
+  2 ok, 3 failed, 1 unknown
+  unknown is not ok: these were not checked, not checked and found fine
+"""
+
+
+def _unit(home, name, repo):
+    unit = home / ".config" / "systemd" / "user" / f"gbfleet-{name}.service"
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text(f"[Service]\nWorkingDirectory={repo}\n")
+
+
+def _doctor_cli(home, monkeypatch, capsys, report, code, *argv):
+    class Done:
+        returncode, stdout, stderr = code, report, ""
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr("gban.doctor.shutil.which", lambda name: "/usr/bin/gbfleet")
+    monkeypatch.setattr("gban.doctor.subprocess.run", lambda *a, **kw: Done())
+    monkeypatch.setattr("gban.doctor.authenticated", lambda url: _Server())
+    monkeypatch.setattr("gban.doctor.gitignore.check", lambda repo: [])
+    got = main(["doctor", "--no-report", *argv])
+    return got, capsys.readouterr().out
+
+
+def test_doctor_lists_only_this_repositorys_services_and_counts_the_rest(
+        home, monkeypatch, capsys):
+    _unit(home, "mine", home)
+    _unit(home, "theirs", "/srv/elsewhere")
+    _unit(home, "other", "/srv/elsewhere-too")
+    code, out = _doctor_cli(home, monkeypatch, capsys, _REPORT, 1)
+    assert code == 1
+    assert "fleet service (mine)" in out
+    assert "theirs" not in out and "(other)" not in out
+    assert "Failing fleet services in other repositories: 2" in out
+    assert "host platform" not in out and "none named" not in out
+    assert out.index("Needs attention") < out.index("passed")
+    assert "  gban doctor --no-report --verbose  # list every check" in out
+
+
+def test_doctor_verbose_shows_the_embedded_report_in_full(home, monkeypatch, capsys):
+    _unit(home, "theirs", "/srv/elsewhere")
+    _, out = _doctor_cli(home, monkeypatch, capsys, _REPORT, 1, "--verbose")
+    for row in _REPORT.splitlines():
+        assert row.rstrip() in out
+
+
+def test_doctor_with_no_failures_is_at_most_15_lines(home, monkeypatch, capsys):
+    report = "".join(f"  [UNKNOWN] check {i} — {'could not ask ' * 20}\n" for i in range(12))
+    code, out = _doctor_cli(home, monkeypatch, capsys, report, 0)
+    assert code == 0
+    assert len(out.strip().splitlines()) <= 15, out
+    assert "not checked" in out.splitlines()[0] and "Everything is fine" not in out
+
+
+def test_doctor_prints_a_named_fix_once_on_its_own_line(home, monkeypatch, capsys):
+    _unit(home, "other", home)
+    _, out = _doctor_cli(home, monkeypatch, capsys, _REPORT, 1)
+    assert "  gbfleet service install --name other  # again" in out
+    assert out.count("gbfleet service install --name other") == 1
+
+
+def test_doctor_does_not_hide_a_failed_report_it_cannot_read(home, monkeypatch, capsys):
+    code, out = _doctor_cli(home, monkeypatch, capsys, "Traceback\nboom\n", 2)
+    assert code == 1
+    assert "`gbfleet doctor` failed: boom" in out
