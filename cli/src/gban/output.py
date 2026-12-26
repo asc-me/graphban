@@ -55,6 +55,37 @@ _COMPOSITE = re.compile(r"&&|\|\||;|\n")
 _SHELL = re.compile(r"[|&<>`]|\$\(")
 
 
+def _shell_view(cmd: str) -> str:
+    """``cmd`` as a shell reads it for syntax: quoted text is a word, not syntax.
+
+    Single-quoted text and a backslash-escaped character are left out. Of double-quoted text
+    only what a shell still runs there is kept: a backtick and ``$(``. So a quoted URL with
+    ``&`` in it is one plain word, and ``"$(id)"`` is still a substitution. A quote that is
+    never closed gives the whole command back: nothing is assumed to be quoted.
+    """
+    out, quote, i = [], "", 0
+    while i < len(cmd):
+        c = cmd[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+        elif c == "\\":
+            i += 1  # the escaped character is a literal one
+        elif quote:
+            if c == '"':
+                quote = ""
+            elif c == "`":
+                out.append(c)
+            elif cmd.startswith("$(", i):
+                out.append("$(")
+        elif c in "'\"":
+            quote = c
+        else:
+            out.append(c)
+        i += 1
+    return cmd if quote else "".join(out)
+
+
 class LayoutError(ValueError):
     """A command handed the layout something it may not print."""
 
@@ -75,10 +106,13 @@ class Step:
             raise LayoutError(f"a command comes with a few words on what it does: {cmd!r}")
         if _BLANK.search(cmd):
             raise LayoutError(f"a printed command never has a blank to fill in: {cmd!r}")
-        if _COMPOSITE.search(cmd):
+        # A printed command is one line, quoted or not; the rest is read as a shell reads it,
+        # so `&` or `;` inside a quoted word (a URL) is not a second command.
+        bare = _shell_view(cmd)
+        if "\n" in cmd or _COMPOSITE.search(bare):
             raise LayoutError(
                 f"one command per step, never several joined into one: {cmd!r}")
-        if _SHELL.search(cmd):
+        if _SHELL.search(bare):
             raise LayoutError(f"a printed command has no pipes or shell syntax: {cmd!r}")
         object.__setattr__(self, "command", cmd)
         object.__setattr__(self, "does", does)

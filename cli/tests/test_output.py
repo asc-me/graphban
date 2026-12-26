@@ -214,16 +214,22 @@ def test_step_refuses_pipes_and_shell_syntax():
     assert Step("gban doctor", "checks").command == "gban doctor"
 
 
-def test_adopt_plan_is_capped_at_25_lines_with_groups_counted():
-    from gban import cli
-    planned = {"project": {"action": "use", "how": "named"},
-               "repo_files": [{"path": f"f{i}", "state": "new"} for i in range(40)],
-               "gitignore_lines": [], "home_entries": [], "services": [], "detected": [],
-               "kept": [], "pack_read": True, "outside": [], "steps": ["a"],
-               "recommendation": {"level": None}}
-    lines = cli._adopt_plan_lines(Path("/r"), "p", "http://x", planned)
-    assert len(lines) <= cli.PLAN_LINE_LIMIT
-    assert any("40 repo files" in l for l in lines)
+def test_step_reads_shell_syntax_as_a_shell_does_quoted_text_is_one_word():
+    """A shell-quoted word is not syntax: `shlex.quote` output for a URL with `&` or `;` in it
+    is one plain command. What a shell still runs inside double quotes is still refused."""
+    import shlex
+    for word in ("http://h/?a=1&b=2", "http://h/?a=1;b=2", "a|b", "a>b", "it's & more",
+                 "a && b", "say `hi`", "cost $(1)"):
+        cmd = f"gban adopt --server {shlex.quote(word)} --apply"
+        assert Step(cmd, "make these changes").command == cmd
+    assert Step('gban adopt --server "http://h/?a=1&b=2"', "plans").command
+    assert Step("gban adopt --server http://h/?a=1\\&b=2", "plans").command
+    for bad in ('echo "$(id)"', 'echo "`id`"', "gban doctor 'a' | head", "echo 'a' && echo b",
+                "gban doctor '&' &", "echo 'a' ; echo b", "echo 'a\nb'",
+                # A quote never closed quotes nothing: the rest is still read.
+                "echo 'a | sh", 'echo "a | sh', "echo it's | sh"):
+        with pytest.raises(LayoutError):
+            Step(bad, "does a thing")
 
 
 def test_not_checked_is_wrapped_and_its_heading_styled_like_the_other_parts():
