@@ -331,6 +331,20 @@ def test_health_is_clean_and_never_prints_the_token_when_set(client, monkeypatch
     assert "tok_secret_value_9" not in r.text
 
 
+def test_health_says_nothing_is_missing_when_the_url_needs_no_token(client, monkeypatch):
+    """A URL that takes no token (the cloud console) is on with an empty token."""
+    _self_hosted_no_token(monkeypatch)
+    got = client.get("/health").json()["upstream_feedback"]
+    assert got == {"configured": True, "missing": None}
+
+
+def test_health_names_a_blank_url_as_why_reports_are_off(client, monkeypatch):
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_url", "   ")
+    got = client.get("/health").json()["upstream_feedback"]
+    assert got["configured"] is False
+    assert "UPSTREAM_FEEDBACK_URL" in got["missing"]
+
+
 def test_the_refusal_never_carries_a_token_value(monkeypatch):
     """The refusal names the setting. It is only raised with the token unset, but a
     declared-required self-hosted host must not leak anything else either."""
