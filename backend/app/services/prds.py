@@ -7466,6 +7466,124 @@ def _definition_of_mention(token: str, mentioners: list[str],
     return best, sorted(votes[best])[0]
 
 
+#: What an MCP server names a tool's handler (GRPH-3140): `tool_report_graphban_issue`
+#: handles `report_graphban_issue`, and the tool name itself is no symbol anywhere.
+_TOOL_HANDLER_FORMS = ("{}", "tool_{}", "_tool_{}", "handle_{}", "_handle_{}", "{}_tool")
+#: Words of a tool name too common to say which service backs it.
+_TOOL_NAME_STOP = frozenset({"tool", "get", "set", "list", "the", "and", "for", "graphban"})
+#: Before a backticked tool: the section tells someone to call it, or says a thing does
+#: not ("call `report_graphban_issue` with …", "does not call `report_graphban_issue`").
+_CALLS_THE_TOOL = re.compile(
+    r"\b(?:call|calls|calling|invoke|invokes|invoking|use|uses|using|run|runs)\s+"
+    r"(?:the\s+)?$", re.IGNORECASE)
+
+
+def _is_mcp_source(path: str) -> bool:
+    """A source file named for MCP, outside tests, migrations and the web tree."""
+    base = (path or "").rsplit("/", 1)[-1].lower()
+    return ("mcp" in base and base.endswith((".py", ".ts", ".go", ".rs", ".js"))
+            and not _definition_rank(path) and not _is_web_touchpoint(path))
+
+
+def _tool_only_called(raw: str, token: str) -> bool:
+    """Whether every backticked mention of a tool is a call to it, not a change to it.
+
+    GRPH-3140. P87's Skill says "call `report_graphban_issue` with `type` …" and its Hook
+    "does not call `report_graphban_issue`". Neither section changes the tool: the skill
+    tells an agent to use it, and the hook says it does not.
+    """
+    spans = _mention_spans(raw, token)
+    return bool(spans) and all(_CALLS_THE_TOOL.search(before[-60:]) for before, _a in spans)
+
+
+def _tool_handler_files(token: str, defined: dict[str, list[str]],
+                        described: list[tuple[str, str]],
+                        depends: dict[str, set[str]]) -> list[tuple[str, str]]:
+    """`(path, evidence)` for an MCP tool's handler file and the service it calls (GRPH-3140).
+
+    The handler is a function the MCP server file defines under one of
+    `_TOOL_HANDLER_FORMS`. The service is the one file that file depends on whose graph
+    entry names the tool, or shares at least two of the tool name's words with it
+    (`upstream.py`, "Backs the report_agentledger_issue tool", for
+    `report_graphban_issue`). A test or other file whose entry only quotes the name never
+    places here: the mention tier is not asked once the handler is found.
+    """
+    low = token.lower()
+    handlers: list[tuple[str, str]] = []
+    for form in _TOOL_HANDLER_FORMS:
+        name = form.format(low)
+        for path in defined.get(name, []):
+            if _is_mcp_source(path) and path not in {h for h, _n in handlers}:
+                handlers.append((path, name))
+    if not handlers:
+        return []
+    out = [(path, f"the section names the MCP tool `{token}`; `{name}` in this file "
+                  "handles it") for path, name in handlers]
+    words = ({_name_word(w) for w in re.split(r"[^a-z0-9]+", low) if len(w) > 2}
+             - _TOOL_NAME_STOP)
+    entries = dict(described)
+    scored: list[tuple[int, str]] = []
+    for handler, _name in handlers:
+        for dst in depends.get(handler, ()):
+            if ("::" in dst or _definition_rank(dst) or _node_stem(dst) == "__init__"
+                    or _is_mcp_source(dst) or _is_web_touchpoint(dst)):
+                continue
+            entry = entries.get(dst, "")
+            if _whole_token(entry, low):
+                score = len(words) + 1
+            else:
+                said = {_name_word(w) for w in re.split(r"[^a-z0-9]+", entry) if len(w) > 2}
+                score = len(words & (said | _path_words(dst)))
+            if score >= 2:
+                scored.append((score, dst))
+    if scored:
+        top = max(score for score, _d in scored)
+        service = min((d for score, d in scored if score == top), key=lambda p: (len(p), p))
+        out.append((service, f"the section names the MCP tool `{token}`; its handler's "
+                             "file depends on this one, whose code graph entry is about "
+                             "the same tool"))
+    return out
+
+
+#: Words of a setting name too common to say which file reads it.
+_SETTING_NAME_STOP = frozenset({
+    "url", "uri", "path", "dir", "key", "token", "name", "mode", "enabled", "enable",
+    "max", "min", "default", "timeout", "secret", "host", "port", "the", "and", "for"})
+#: An environment-style setting: `UPSTREAM_FEEDBACK_URL`.
+_SETTING_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+#: How many readers a setting places at most.
+_SETTING_READERS_MAX = 3
+
+
+def _setting_reader_files(token: str, settings_file: str, nodes,
+                          edges) -> list[tuple[str, str]]:
+    """`(path, evidence)` for files that read the setting `token` from `settings_file`.
+
+    GRPH-3140. `UPSTREAM_FEEDBACK_URL` is a field of `config.py`, and the behaviour the
+    section changes is in `upstream.py`, which reads it. A reader is a source file that
+    depends on the settings file and whose name shares a word of the setting's name
+    (`upstream`), or whose graph entry names the setting. Every module imports the
+    settings file; a shared word is what says this one reads THIS setting.
+    """
+    low = token.lower()
+    words = ({_name_word(w) for w in low.split("_") if len(w) > 2} - _SETTING_NAME_STOP)
+    entries = {_node_file(n): f" {getattr(n, 'name', '') or ''} "
+                              f"{getattr(n, 'summary', '') or ''} ".lower() for n in nodes}
+    scored: list[tuple[int, str]] = []
+    for src, dsts in _dependency_map(edges).items():
+        if (settings_file not in dsts or src == settings_file or "::" in src
+                or _definition_rank(src) or _node_stem(src) == "__init__"):
+            continue
+        score = len(words & _path_words(src))
+        if _whole_token(entries.get(src, ""), low):
+            score += len(words) + 1
+        if score:
+            scored.append((score, src))
+    scored.sort(key=lambda sp: (-sp[0], len(sp[1]), sp[1]))
+    return [(src, f"the section names the setting `{token}`, a field of `{settings_file}`; "
+                  "this file reads it") for _score, src in scored[:_SETTING_READERS_MAX]]
+
+
 #: A backticked token that is one plain lowercase word: `question`, `note`, `directive`.
 _PLAIN_WORD = re.compile(r"[a-z]+")
 #: `links.link_endpoints`, `items.HIDDEN_REF`: a module and a name in it. A leading path
@@ -8044,6 +8162,17 @@ def _resolve_named_things(nodes, text: str, edges=None,
         if kind == "name":
             low = token.lower()
             plain = _PLAIN_WORD.fullmatch(token) is not None and low not in called
+            if not plain and not listed.get(low) and "." not in token:
+                # GRPH-3140. An MCP tool resolves to its handler and the service the
+                # handler calls, never through a file that only quotes the name. A
+                # section that only calls the tool changes neither.
+                if depends is None:
+                    depends = _dependency_map(edges)
+                tool_files = _tool_handler_files(token, defined, described, depends)
+                if tool_files:
+                    if not _tool_only_called(text, token):
+                        out.extend((0, path, why, False) for path, why in tool_files)
+                    continue
             if not plain and not listed.get(low):
                 # GRPH-2513. A field the graph holds as a model's member (`repo_url` on
                 # `Project`), or a function an entry says its file defines.
@@ -8175,6 +8304,11 @@ def _resolve_named_things(nodes, text: str, edges=None,
                     1: f"the section names `{token}`, which is this file",
                 }[tier]
             out.append((tier, best(hits), why, False))
+            if tier == 0 and _SETTING_NAME.fullmatch(token):
+                # GRPH-3140. A setting places the files that read it, not only the
+                # settings file that declares it.
+                out.extend((1, path, why_read, False) for path, why_read
+                           in _setting_reader_files(token, best(hits), nodes, edges))
         elif kind == "command":
             match = _CLI_COMMAND.match(token)
             program, sub = match.group(1), match.group(2)
@@ -14438,6 +14572,23 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             ]
         else:
             tps = [e["path"] for e in tp_evidence]
+        # GRPH-3140. Say plainly what happened to a caller's list: it replaced the
+        # proposal, or the placed files were kept beside it (GRPH-2712's extras). A
+        # caller who meant to replace can then see which proposed files stayed.
+        given_report: dict | None = None
+        if given:
+            kept_both = [t for t in kept_paths if t not in given] if add_mode else []
+            given_report = {
+                "mode": "kept_both" if add_mode else "replaced",
+                "given": list(given),
+                "kept_proposed": kept_both,
+                "why": (
+                    "the section's text names none of the given paths and they omit "
+                    f"files it placed ({', '.join(kept_both)}), so both were kept; "
+                    "name a given path in the section, or include the placed files "
+                    "you want, to replace"
+                    if add_mode else "the given paths replaced the proposed ones"),
+            }
         # GRPH-2740. Inferred paths only. A page accepted by frontend tests lands under
         # web/src/ and drops the CLI commands it tells a person to run. A section the
         # API stores drops the view directory "the page shows" reserved. A list the
@@ -14933,6 +15084,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "description": described,
             "touchpoints": tps,
             "touchpoint_evidence": tp_evidence,
+            # GRPH-3140. None when the caller passed no list for this section.
+            "touchpoints_given": given_report,
             # GRPH-2756. Symbols that occurred only inside a quoted example. They are
             # not touchpoints. Empty means the section named no symbol only as an
             # example — looked, not "nobody checked".
