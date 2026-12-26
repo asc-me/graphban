@@ -4,7 +4,7 @@ gban: signed in to http://gb.invalid as alex@example.com.
 
 Details:
   Session: TMP/session.json (mode 600)
-  Project: project core (the only one you can read)
+  Project: core, the only one you can read
 
 Next:
   gban setup  # enable delegation on it

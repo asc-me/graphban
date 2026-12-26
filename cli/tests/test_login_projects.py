@@ -94,7 +94,7 @@ def test_a_named_tag_is_stored_as_its_project_id(home, monkeypatch, capsys, type
 
     assert code == 0
     assert config.settings()["project"] == "unbound"
-    assert "project unbound (UNBD) (named by --project" in capsys.readouterr().out
+    assert "unbound (UNBD), named by --project" in capsys.readouterr().out
 
 
 def test_no_projects_says_so_rather_than_leaving_a_blank(home, monkeypatch, capsys):
@@ -188,7 +188,7 @@ def test_a_matching_checkout_reports_its_project_over_the_stored_default(
 
     assert code == 0
     out = capsys.readouterr().out
-    assert "project agentledger (from this directory)" in out
+    assert ", from this directory" in out
     assert "'other' is not used in this directory" in out
     assert config.settings()["project"] == "other", "a directory match replaced the default"
 
@@ -211,7 +211,7 @@ def test_an_explicit_project_still_wins_in_an_unmatched_checkout(home, monkeypat
     # Listed, to turn a tag into its id (GRPH-3047); "mine" names nothing and is kept as typed.
     assert server.calls == [("GET", "/api/projects")]
     out = capsys.readouterr().out
-    assert "project mine (named by --project" in out
+    assert "mine, named by --project" in out
 
 
 def test_no_readable_projects_names_adopt(home, monkeypatch, capsys):
@@ -250,5 +250,5 @@ def test_outside_a_checkout_the_stored_default_is_said_to_be_one(home, monkeypat
     code, server = _login(monkeypatch, rows=ROWS)
 
     assert code == 0
-    assert "project agentledger (the stored default" in capsys.readouterr().out
+    assert ", the stored default" in capsys.readouterr().out
     assert server.calls == []

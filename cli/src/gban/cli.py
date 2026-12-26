@@ -667,7 +667,7 @@ def _finish_login(args, url: str, email: str, pair: dict) -> int:
             f"this directory: {why}", "pick one with --project on `gban setup`"))
     elif chosen:
         details.append(output_mod.Detail(
-            "Project", f"project {pick.label or chosen} ({LOGIN_SOURCES[source]})"))
+            "Project", f"{pick.label or chosen}, {LOGIN_SOURCES[source]}"))
         if source == "directory" and stored and stored != chosen:
             details.append(output_mod.Detail(
                 "Note", f"the stored default {stored!r} is not used in this directory"))
@@ -689,7 +689,7 @@ def _finish_login(args, url: str, email: str, pair: dict) -> int:
             f"WARNING: could not list your projects ({why}).",
             "name one with --project when a command needs it"))
     else:
-        details.append(output_mod.Detail("Project", "you can read no projects yet; one can also "
+        details.append(output_mod.Detail("Project", "none yet; you can read no projects, and one can also "
                                                     "be created in the web app"))
         nxt.append(_step(f"{PROG} adopt", "in a checkout, create a project for it"))
     human = output_mod.Output(result=result, problems=problems, details=details, next=nxt)
@@ -819,14 +819,14 @@ def cmd_whoami(args) -> int:
     human = output_mod.Output(result=f"{PROG}: {me.get('email') or me.get('id')} at {url}")
     if project:
         human.details.append(output_mod.Detail(
-            "Project", f"project {_project_label(args, project)} ({PROJECT_SOURCES[source]})"))
+            "Project", f"{_project_label(args, project)}, {PROJECT_SOURCES[source]}"))
         if source == "directory" and stored and stored != project:
             human.details.append(output_mod.Detail(
                 "Note", f"the stored default {stored!r} is not used in this directory"))
         human.next.append(_step(f"{PROG} doctor", "check that everything is wired up"))
     else:
         human.details.append(output_mod.Detail(
-            "Project", "no project: this directory matches none and no default is set"))
+            "Project", "none; this directory matches no project and no default is set"))
         human.next.append(_step(f"{PROG} adopt", "in a checkout, create a project for it"))
     mismatch = _cwd_project_mismatch(client, project) if source == "named" else ""
     if mismatch:
