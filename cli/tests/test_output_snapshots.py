@@ -21,11 +21,13 @@ from test_login_projects import _login, home  # noqa: F401 - `home` is a fixture
 SNAPSHOTS = Path(__file__).resolve().parent / "snapshots" / "output"
 
 
-def _check(name: str, code: int, capsys, tmp_path: Path) -> str:
-    got = capsys.readouterr()
-    text = f"exit {code}\n--- stdout\n{got.out}--- stderr\n{got.err}"
-    for real in (str(tmp_path.resolve()), str(tmp_path)):
-        text = text.replace(real, "TMP")
+def _portable(text: str, *tmp: str) -> str:
+    """``text`` with what differs from run to run, or from system to system, held still."""
+    # Windows prints paths with backslashes, sometimes mixed with forward ones; the files hold
+    # one spelling. No snapshot has a backslash of its own.
+    text = text.replace("\\", "/")
+    for real in tmp:
+        text = text.replace(real.replace("\\", "/"), "TMP")
     # Clock stamps in paths, and file hashes, differ from run to run.
     text = re.sub(r"\d{8}T\d{6}Z", "STAMP", text)
     text = re.sub(r"\b[0-9a-f]{12,64}\b", "HASH", text)
@@ -34,7 +36,18 @@ def _check(name: str, code: int, capsys, tmp_path: Path) -> str:
     # How many skills ship is not this layout's business: one line stands for them all.
     text = re.sub(r"(?:^  PASS    local  skill .*\n)+", "  PASS    local  skill  (each)\n", text,
                   flags=re.M)
-    text = re.sub(r"\d+ files \(\d+ new", "N files (N new", text)
+    return re.sub(r"\d+ files \(\d+ new", "N files (N new", text)
+
+
+def test_a_windows_path_reads_like_the_snapshot():
+    tmp = "C:\\Users\\runner\\Temp\\t0"
+    assert _portable(f"Session: {tmp}\\home\\session.json", tmp) == "Session: TMP/home/session.json"
+
+
+def _check(name: str, code: int, capsys, tmp_path: Path) -> str:
+    got = capsys.readouterr()
+    text = f"exit {code}\n--- stdout\n{got.out}--- stderr\n{got.err}"
+    text = _portable(text, str(tmp_path.resolve()), str(tmp_path))
     path = SNAPSHOTS / f"{name}.txt"
     if os.environ.get("GRAPHBAN_UPDATE_OUTPUT"):
         SNAPSHOTS.mkdir(parents=True, exist_ok=True)
