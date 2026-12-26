@@ -139,7 +139,24 @@ def spa(tmp_path):
     return TestClient(app)
 
 
-@pytest.mark.parametrize("path", ["/oauth/authorize?client_id=c&state=s", "/oauth/authorize/"])
+# Every spelling the web app's router sends to the approval page: it matches without regard to
+# case, with any number of trailing slashes, and after percent-decoding (measured with
+# react-router 7 `matchRoutes`). An exact compare left `/OAuth/Authorize` and
+# `/oauth/authorize//` framable while still rendering the page.
+APPROVAL_SPELLINGS = [
+    "/oauth/authorize?client_id=c&state=s",
+    "/oauth/authorize/",
+    "/OAuth/Authorize",
+    "/OAUTH/AUTHORIZE//",
+    "/oauth/authorize//",
+    "/oauth/authorize///?client_id=c",
+    "/oauth/authoriz%65",
+    "/oauth/%41uthorize/",
+    "/oauth//authorize",
+]
+
+
+@pytest.mark.parametrize("path", APPROVAL_SPELLINGS)
 def test_the_approval_page_cannot_be_framed(spa, path):
     r = spa.get(path)
     assert r.status_code == 200
@@ -147,7 +164,8 @@ def test_the_approval_page_cannot_be_framed(spa, path):
     assert r.headers["x-frame-options"] == "DENY"
 
 
-@pytest.mark.parametrize("path", ["/", "/roadmap", "/oauth/authorized-elsewhere"])
+@pytest.mark.parametrize("path", ["/", "/roadmap", "/embed/roadmap", "/oauth/authorized-elsewhere",
+                                  "/oauth/authorize/more", "/oauth", "/x/oauth/authorize"])
 def test_every_other_page_keeps_the_embed_policy(spa, path):
     from app.main import SPA_SECURITY_HEADERS
 

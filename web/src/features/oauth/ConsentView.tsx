@@ -25,13 +25,55 @@ export function readAuthorizeRequest(search: string): OAuthAuthorizeRequest {
 export const leave = { to: (url: string) => window.location.assign(url) };
 
 /**
+ * Is this page inside a frame? A `top` that cannot be compared counts as framed: the answer
+ * that shows no button is the safe one.
+ */
+export function isFramed(win: { top: unknown; self: unknown } = window): boolean {
+  try {
+    return win.top !== win.self;
+  } catch {
+    return true;
+  }
+}
+
+/** A seam so tests can put the page in a frame; jsdom's `window.top` cannot be replaced. */
+export const frame = { inside: () => isFramed() };
+
+/**
  * Approve an MCP client (GRPH-3070, P148 Approval). The signed-in person sees the client's
  * name — said plainly to be the client's own, unverified — the address it returns to and
  * what it asks for, then picks one project and read-only (the starting choice) or read and
  * write. Write is offered only on projects the person can write to; the server refuses it
  * anywhere else too.
+ *
+ * Inside a frame it shows no approve or decline control and asks nothing of the server. The
+ * server already serves this address with `frame-ancestors 'none'`, but that header rides on
+ * the document: a framed page of the app that navigates here on the client loads no new
+ * document and gets no new header. This guard does not depend on the address.
  */
 export function ConsentView() {
+  return frame.inside() ? <FramedNotice /> : <ConsentForm />;
+}
+
+function FramedNotice() {
+  const here = typeof window === "undefined" ? "" : window.location.href;
+  return (
+    <div className="flex min-h-full items-center justify-center p-6">
+      <div className="w-full max-w-md rounded-[16px] border border-line bg-surface-3/70 p-6">
+        <h1 className="mb-3 text-[16px] font-semibold">Connect an MCP client</h1>
+        <p className="mb-3 text-body text-st-blocked" role="alert">
+          This page must be opened in its own window. It is shown inside another page here, so
+          it cannot approve or decline anything.
+        </p>
+        <a href={here} target="_blank" rel="noreferrer" className="text-body text-accent hover:underline">
+          Open it in its own window
+        </a>
+      </div>
+    </div>
+  );
+}
+
+function ConsentForm() {
   const { search } = useLocation();
   const req = React.useMemo(() => readAuthorizeRequest(search), [search]);
   const consent = useOAuthConsent(req);
