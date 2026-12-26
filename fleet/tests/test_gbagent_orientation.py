@@ -190,6 +190,38 @@ def test_a_failed_graphban_call_names_the_report_skill_and_says_nothing_was_file
     assert "graphban-report" not in ok.content
 
 
+def test_a_hook_that_raises_leaves_the_failed_result_as_it_was(monkeypatch):
+    """GRPH-P87 Hook: fail-open. A stop hook that raises, or cannot be loaded, adds no
+    note and the model still reads the tool's own error — the turn goes on."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        ack = telemetry_ack(request)
+        if ack is not None:
+            return ack
+        body = json.loads(request.content)
+        if body["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
+                                             "result": {"tools": _manifest(ORIENTATION_TOOLS)}})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+            "isError": True,
+            "structuredContent": {"error": {"code": "bad_request", "message": "no such node"}}}})
+
+    class _Raising:
+        @staticmethod
+        def report_message(tool=""):
+            raise RuntimeError("hook blew up")
+
+    def _broken_loader(name):
+        raise SyntaxError("unreadable hook")
+
+    for loader in (lambda name: (_Raising, None), _broken_loader):
+        monkeypatch.setattr(orient, "_load_hook", loader)
+        result = orient.build(_server(handler)).execute(
+            ToolCall(id="c", name="code_neighbors", input={"query": "x"}))
+        assert result.is_error is True
+        assert "no such node" in result.content
+        assert "graphban-report" not in result.content
+
+
 def test_an_outage_mid_run_is_a_result_not_a_crash():
     calls = {"n": 0}
 

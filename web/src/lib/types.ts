@@ -1981,6 +1981,12 @@ export interface ProviderConfigUpdate {
   embed_model?: string;
 }
 
+/** The two files the auditor export comes in (GRPH-P97 §4). */
+export type AuditExportFormat = "json" | "csv";
+
+/** Project roles that may download the auditor export (GRPH-3131). */
+export const AUDIT_EXPORT_ROLES: readonly string[] = ["owner", "admin"];
+
 export interface Member {
   user: User;
   role: string;

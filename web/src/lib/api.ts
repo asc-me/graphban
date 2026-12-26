@@ -1,4 +1,4 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState } from "@/lib/types";
+import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -1043,6 +1043,13 @@ export const api = {
     request<UsageAggregate>(`/usage?range_days=${rangeDays}`),
   usageCsv: (rangeDays = 30) =>
     requestText(`/usage?range_days=${rangeDays}&format=csv`),
+  /** The auditor export (GRPH-P97 §4) for `[start, end)` by merge time, as the file's text.
+   *  Owner or admin only (GRPH-3131); anyone else gets a 403. */
+  auditExport: (projectId: string, start: string, end: string, format: AuditExportFormat) =>
+    requestText(
+      `/projects/${encodeURIComponent(projectId)}/audit-export?start=${encodeURIComponent(start)}` +
+        `&end=${encodeURIComponent(end)}&format=${format}`,
+    ),
   // Is this box paying to reload models between calls? The reading behind
   // OLLAMA_KEEP_ALIVE — see the panel for why the setting is not a field.
   modelLoads: (projectId: string) =>

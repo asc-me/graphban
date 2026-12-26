@@ -170,13 +170,27 @@ def handle(event):
 
 
 def main():
+    """Fail-open: whatever the input or the handler does, print JSON and exit 0.
+
+    A hook that raises (or is interrupted) or gets input it cannot read — not JSON, not
+    UTF-8, not an object — answers `{}` so the turn goes on; a closed stdout is ignored.
+    """
     try:
         event = json.loads(sys.stdin.read() or "{}")
         out = handle(event if isinstance(event, dict) else {})
-    except Exception:
-        out = {}
-    print(json.dumps(out))
+        text = json.dumps(out)
+    except BaseException:  # noqa: BLE001 — a nudge must never stop the turn
+        text = "{}"
+    try:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+    except BaseException:  # noqa: BLE001 — nobody is reading; do not fail at shutdown either
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except BaseException:  # noqa: BLE001
+            pass
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
