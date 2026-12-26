@@ -5894,6 +5894,14 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     # supervisor are not a reviewer, and a kind left over from an earlier review would read
     # back as their return's class.
     item.bounce_kind = kind
+    if items_svc.is_outside(item) and not unmerged:
+        # GRPH-3050. Back to the requester, never to a builder (`_is_claimable`). The count
+        # and the head that was sent back are what `ci_pull` reads: a push past that head
+        # returns the item to review, until the send-backs reach the limit.
+        pr = dict(item.pr or {})
+        pr["bounces"] = int(pr.get("bounces") or 0) + 1
+        pr["bounced_head"] = str(pr.get("head") or "")
+        item.pr = pr
     if _last_review_wait(item)[0]:
         item.evidence = items_svc.append_evidence(item.evidence, [{
             "kind": "note", "detail": f"{agent_id} requested changes. A fresh review is required."

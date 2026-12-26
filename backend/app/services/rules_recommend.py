@@ -89,11 +89,27 @@ def _source(name: str, state: str, reason: str = "") -> dict:
             "reason": reason or None}
 
 
-def _fetch_pr_titles(repo: str) -> list[str]:
+def _holder_token(db: Session, project_id: str, repo: str) -> tuple[str, str]:
+    """`(token, "")` from whoever holds the GitHub key for `repo` — the same holder `ci_pull`
+    asks — or `("", reason)` naming why there is none (GRPH-2877). There is no unauthenticated
+    fallback: that budget is shared, and on a private repo it reads as "no pull requests"."""
+    from app.services import ci_pull
+
+    owner, _, name = repo.partition("/")
+    if not owner or not name:
+        return "", f"{repo!r} is not an owner/repo slug"
+    holder = ci_pull._github_token(db, project_id, owner, name)
+    if holder.problem or not holder.token:
+        return "", holder.problem or ci_pull.NO_TOKEN
+    return holder.token, ""
+
+
+def _fetch_pr_titles(repo: str, token: str) -> list[str]:
     """Titles of the repo's recent pull requests. Raises on any failure; the caller reports it."""
     r = httpx.get(f"https://api.github.com/repos/{repo}/pulls",
                   params={"state": "all", "per_page": 50}, timeout=_PR_FETCH_TIMEOUT,
-                  headers={"Accept": "application/vnd.github+json"})
+                  headers={"Accept": "application/vnd.github+json",
+                           "Authorization": f"Bearer {token}"})
     r.raise_for_status()
     return [str(p.get("title", "")) for p in r.json()]
 
@@ -138,7 +154,15 @@ def _from_github(db: Session, project_id: str) -> tuple[list[dict], dict]:
     if not repo:
         return [], _source("github", "not_available", "not_connected")
     try:
-        titles = _fetch_pr_titles(repo)
+        token, problem = _holder_token(db, project_id, repo)
+    except Exception:  # noqa: BLE001 — an unreachable holder is a reason, not "no pattern"
+        logger.debug("github holder unreadable", exc_info=True)
+        return [], _source("github", "not_available", "holder_failed")
+    if problem:
+        # No token, no call: an empty title list would read as "no pattern" (GRPH-2877).
+        return [], _source("github", "not_available", problem)
+    try:
+        titles = _fetch_pr_titles(repo, token)
     except Exception:  # noqa: BLE001
         logger.debug("github PR titles unreadable", exc_info=True)
         return [], _source("github", "not_available", "fetch_failed")
