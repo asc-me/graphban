@@ -1,9 +1,10 @@
 """A draft PRD files across a project link, in either direction (GRPH-2914).
 
 `create_prd(project_id=<other>)` writes a draft on the other project with where it came
-from. The filing side reads it back, and edits or withdraws it until the receiving project
-grills, approves or decomposes it. The filing side does none of those, and reads no other
-PRD of the receiving project across the reverse direction.
+from. The filing side reads it back and withdraws it until the receiving project takes it
+up. It, or a project whose PRD is joined to it by an accepted PRD link, edits it until it
+is approved (GRPH-3115). Neither grills, approves, decomposes or rebaselines it, and the
+linked side reads no other PRD of the receiving project across the reverse direction.
 
 Every case that is about reach runs both ways round: `out` files along the link (A→B, from
 A), `back` files against it (from B).
@@ -137,6 +138,10 @@ def test_the_filing_side_reads_back_and_edits_until_it_is_taken_up(client, auth,
     assert edited["filed_from"]["project_id"] == s.home
     row = _rest(client, auth, prd_id)
     assert (row["title"], row["body"], row["status"]) == ("Renamed", whole, "draft")
+    for project_id in (s.home, s.target):
+        events = _events(project_id, "edit_through_link")
+        assert len(events) == 2, events
+        assert {e["meta"]["agent_id"] for e in events} == {s.agent}
 
 
 def _grilled(client, auth, s, prd_id):
@@ -175,23 +180,79 @@ def _decomposed(client, auth, s, prd_id):
     assert r.status_code == 201, r.text
 
 
-@pytest.mark.parametrize("take_up", [_grilled, _asked, _turned, _approved, _decomposed])
+def _rebaselined(client, auth, s, prd_id):
+    """Approved once (a baseline exists), then reopened by request_rebaseline: `review`."""
+    with SessionLocal() as db:
+        row = db.scalars(select(Prd).where(Prd.project_id == s.target)).one()
+        prd_svc.freeze_baseline(db, row)
+        row.status = "review"
+        db.commit()
+
+
+def _closed(client, auth, s, prd_id):
+    with SessionLocal() as db:
+        row = db.scalars(select(Prd).where(Prd.project_id == s.target)).one()
+        row.close_record = {"mode": "delivered", "closed_at": "2026-12-25T00:00:00"}
+        row.status = "closed"
+        db.commit()
+
+
+TAKEN_UP = [_grilled, _asked, _turned, _decomposed]
+
+
+@pytest.mark.parametrize("take_up", TAKEN_UP)
 @pytest.mark.parametrize("way", WAYS)
-def test_once_taken_up_the_filing_side_only_reads(client, auth, way, take_up):
+def test_once_taken_up_the_filing_side_edits_one_section_with_a_current_hash(
+        client, auth, way, take_up):
+    """GRPH-3115: taken up is not frozen. Until approval, one section with `base_hash`."""
     s = _side(client, auth, way)
     prd_id = _file_prd(client, s)["id"]
     take_up(client, auth, s, prd_id)
     before = _rest(client, auth, prd_id)
+    read = _get(client, s, prd_id)
+    for change, says in (
+        ({"body": "## Problem\nRewritten.\n", "base_hash": read["body_hash"]}, "whole-body"),
+        ({"section": "Goals", "body": "must not land"}, "base_hash"),
+        ({"withdraw": True}, "only the project that filed"),
+    ):
+        code, text = _err(client, s.key, "update_prd", {
+            "prd_id": prd_id, "agent_id": s.agent, **change})
+        assert code == "unauthorized", text
+        assert "project_links.reach" in text and says in text, text
+    code, text = _err(client, s.key, "update_prd", {
+        "prd_id": prd_id, "agent_id": s.agent, "section": "Goals", "body": "must not land",
+        "base_hash": "stale"})
+    assert code == "conflict" and "changed since you read it" in text, text
+    assert _rest(client, auth, prd_id) == before
+
+    edited = _ok(client, s.key, "update_prd", {
+        "prd_id": prd_id, "agent_id": s.agent, "section": "Goals",
+        "body": "Carry a whole spec.", "base_hash": read["body_hash"], "title": "Renamed"})
+    assert edited["title"] == "Renamed"
+    row = _rest(client, auth, prd_id)
+    assert row["body"].startswith("## Problem\nThe link carries only fixes.\n\n## Goals\n")
+    assert "Carry a whole spec." in row["body"] and "Carry a spec." not in row["body"]
+    assert row["status"] == before["status"]
+
+
+@pytest.mark.parametrize("freeze", [_approved, _closed, _rebaselined])
+@pytest.mark.parametrize("way", WAYS)
+def test_an_approved_closed_or_rebaselined_prd_refuses_the_edit(client, auth, way, freeze):
+    s = _side(client, auth, way)
+    prd_id = _file_prd(client, s)["id"]
+    freeze(client, auth, s, prd_id)
+    before = _rest(client, auth, prd_id)
+    read = _get(client, s, prd_id)
     for change in ({"title": "must not land"}, {"withdraw": True},
-                   {"section": "Goals", "body": "must not land"}):
+                   {"section": "Goals", "body": "must not land",
+                    "base_hash": read["body_hash"]}):
         code, text = _err(client, s.key, "update_prd", {
             "prd_id": prd_id, "agent_id": s.agent, **change})
         assert code == "unauthorized", text
         assert "project_links.reach" in text
-        assert "can only read it" in text
-    after = _rest(client, auth, prd_id)
-    assert after == before
-    assert _get(client, s, prd_id)["body"] == BODY
+        assert "until it is approved" in text and "fix" in text and "new PRD" in text, text
+    assert _rest(client, auth, prd_id) == before
+    assert _events(s.target, "edit_through_link") == []
 
 
 @pytest.mark.parametrize("way", WAYS)
@@ -215,7 +276,7 @@ def test_withdraw_closes_the_draft_and_writes_both_ledgers(client, auth, way):
     # Taken back is final: no second withdraw, no edit, and the grill cannot reopen it.
     code, text = _err(client, s.key, "update_prd", {
         "prd_id": prd_id, "agent_id": s.agent, "withdraw": True})
-    assert code == "unauthorized" and "it is withdrawn" in text, text
+    assert code == "unauthorized" and "withdrawn one" in text, text
     assert len(_events(s.target, "withdraw_through_link")) == 1
     _grilled(client, auth, s, prd_id)
     assert _rest(client, auth, prd_id)["status"] == "closed"
@@ -363,7 +424,8 @@ def test_a_refusal_across_a_live_link_says_a_prd_can_be_filed(client, auth, way)
     _code, _message, hint = _hint(client, s.key, "decompose_prd", {
         "project_id": s.target, "prd_id": _file_prd(client, s)["id"], "agent_id": s.agent})
     assert "create_prd" in hint
-    assert "grills, approves or decomposes" in hint
+    assert "until it is approved" in hint and "accepted PRD link" in hint
+    assert "request_rebaseline" in hint
 
 
 def test_a_feature_filed_back_is_told_to_send_a_prd(client, auth):
@@ -379,6 +441,7 @@ def test_the_reach_rule_names_prd_filing():
     from app.services.rules import RULES
     text = next(r for r in RULES if r.id == "project_links.reach")
     assert "PRD can be filed in either direction with create_prd" in str(text)
+    assert "accepted PRD link" in str(text) and "until it is approved" in str(text)
 
 
 def test_an_adopted_rule_that_excludes_filing_refuses_the_prd(client, auth):
@@ -417,3 +480,109 @@ def test_a_fix_still_files_back_beside_a_prd(client, auth):
         "project_id": s.target, "agent_id": s.agent,
         **_fix("Small one", "backend/app/security/authz.py")})
     assert fix["filed_from"]["project_id"] == s.home
+
+
+# ---- GRPH-3115: a PRD joined by an accepted PRD link is edited until approval ----------
+
+def _joined(client, auth, s, status="accepted", *, prd_status="review"):
+    """A PRD of the receiving project's own (no `filed_from`), joined to one of the filing
+    side's by a PRD link in `status`; `None` writes no PRD link at all."""
+    import uuid
+
+    from app.models import PrdLink
+
+    theirs = _prd(client, auth, s.target, status="draft", body=BODY)
+    ours = _ok(client, s.key, "create_prd", {"title": "Ours", "body": BODY, "agent_id": s.agent})
+    with SessionLocal() as db:
+        far = db.scalars(select(Prd).where(Prd.project_id == s.target)).one()
+        near = db.scalars(select(Prd).where(Prd.project_id == s.home)).one()
+        assert ours["id"] == near.key and far.filed_from_project_id is None
+        far.status = prd_status
+        if status is not None:
+            db.add(PrdLink(id="plk_" + uuid.uuid4().hex[:12], prd_a_id=far.id, prd_b_id=near.id,
+                           project_a_id=s.target, project_b_id=s.home, status=status))
+        db.commit()
+    return theirs
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_a_prd_joined_by_an_accepted_prd_link_is_edited_before_approval(client, auth, way):
+    s = _side(client, auth, way)
+    prd_id = _joined(client, auth, s)
+    read = _get(client, s, prd_id)
+    assert read["status"] == "review" and "filed_from" not in read
+    _ok(client, s.key, "update_prd", {
+        "prd_id": prd_id, "agent_id": s.agent, "section": "Goals",
+        "body": "Carry a joined spec.", "base_hash": read["body_hash"]})
+    row = _rest(client, auth, prd_id)
+    assert "Carry a joined spec." in row["body"] and row["status"] == "review"
+
+    # One event on each ledger naming both projects and this agent, with no `filed_from`.
+    with SessionLocal() as db:
+        stored = db.scalars(select(Prd).where(Prd.project_id == s.target)).one().id
+    for project_id in (s.home, s.target):
+        events = _events(project_id, "edit_through_link")
+        assert len(events) == 1, events
+        assert events[0]["target_type"] == "prd" and events[0]["target_id"] == stored
+        assert events[0]["actor_id"] == s.key_id
+        assert events[0]["meta"].items() >= {
+            "from_project_id": s.home, "to_project_id": s.target, "agent_id": s.agent}.items()
+
+    # Joined is not filed: no withdraw, and never a status or a body beside one.
+    for change, says in (({"withdraw": True}, "only the project that filed"),
+                         ({"status": "draft", "section": "Goals", "body": "must not land",
+                           "base_hash": read["body_hash"]}, "never sets status")):
+        code, text = _err(client, s.key, "update_prd", {
+            "prd_id": prd_id, "agent_id": s.agent, **change})
+        assert code == "unauthorized" and says in text, text
+    assert _rest(client, auth, prd_id)["body"] == row["body"]
+    assert len(_events(s.target, "edit_through_link")) == 1
+
+
+@pytest.mark.parametrize("status", ["pending", "declined", "unlinked", None])
+@pytest.mark.parametrize("way", WAYS)
+def test_a_prd_link_that_is_not_accepted_gives_no_edit(client, auth, way, status):
+    s = _side(client, auth, way)
+    prd_id = _joined(client, auth, s, status, prd_status="draft")
+    before = _rest(client, auth, prd_id)
+    code, text = _err(client, s.key, "update_prd", {
+        "prd_id": prd_id, "agent_id": s.agent, "title": "must not land"})
+    assert code == "unauthorized", text
+    assert "did not file" in text or SCOPE in text, text
+    assert _rest(client, auth, prd_id) == before
+    assert _events(s.target, "edit_through_link") == []
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_an_accepted_prd_link_without_the_project_link_gives_no_edit(client, auth, way):
+    s = _side(client, auth, way)
+    prd_id = _joined(client, auth, s)
+    _ok(client, s.w.planner_key, "remove_project_link", {
+        "to_project_id": s.w.target, "agent_id": s.w.planner})
+    before = _rest(client, auth, prd_id)
+    code, text = _err(client, s.key, "update_prd", {
+        "prd_id": prd_id, "agent_id": s.agent, "title": "must not land"})
+    assert code == "unauthorized" and SCOPE in text, text
+    assert _rest(client, auth, prd_id) == before
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_an_approved_prd_joined_by_a_prd_link_refuses_the_edit(client, auth, way):
+    s = _side(client, auth, way)
+    prd_id = _joined(client, auth, s, prd_status="approved")
+    code, text = _err(client, s.key, "update_prd", {
+        "prd_id": prd_id, "agent_id": s.agent, "title": "must not land"})
+    assert code == "unauthorized" and "until it is approved" in text, text
+    assert _rest(client, auth, prd_id)["title"] == "Teal gate"
+
+
+def test_an_adopted_rule_that_excludes_edit_refuses_a_joined_prd(client, auth):
+    s = _side(client, auth, "out")
+    prd_id = _joined(client, auth, s)
+    cite = _cite(client, s.w)
+    proposal = _propose(client, s.w, cite, slug="noedit", allow=["read", "file", "note"])
+    _adopt(client, auth, s.home, proposal["id"], "edits across this link go through a person")
+    code, text = _err(client, s.key, "update_prd", {
+        "prd_id": prd_id, "agent_id": s.agent, "title": "must not land"})
+    assert "custom.noedit" in text and "does not allow edit" in text, text
+    assert _rest(client, auth, prd_id)["title"] == "Teal gate"

@@ -3557,6 +3557,17 @@ def taken_up(db: Session, prd: Prd) -> bool:
         Item.project_id == prd.project_id, Item.prd_id == prd.id).limit(1)) is not None
 
 
+def intent_frozen(db: Session, prd: Prd) -> bool:
+    """Whether a PRD's intent is frozen against an edit from across a link (GRPH-3115).
+
+    True once it is approved or closed (a withdrawal included), or it has an approved
+    baseline — a PRD reopened by `request_rebaseline` is back in review with one. From
+    then another project only reads it: further intent is a fix or a new PRD."""
+    if prd.status in ("approved", "closed") or prd.close_record is not None:
+        return True
+    return baseline_of(db, prd.id, project_id=prd.project_id) is not None
+
+
 def withdraw_filed_prd(db: Session, prd: Prd, *, closed_by: str) -> Prd:
     """Take back a PRD filed through a link, before the receiving project took it up.
 
