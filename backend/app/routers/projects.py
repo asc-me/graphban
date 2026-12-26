@@ -343,6 +343,9 @@ class ArbiterTryIn(BaseModel):
     model: str = ""
     ended: str
     detail: str = ""
+    #: The version of the question the child ran on, from `wanted` (bounce of GRPH-3110).
+    #: Absent (an older watcher): the version the question has when the try is recorded.
+    question_version: str = ""
 
 
 def _bearer(authorization: str | None) -> str:
@@ -431,7 +434,8 @@ def record_arbiter_try(project_id: str, body: ArbiterTryIn, db: Session = Depend
         raise HTTPException(404, "project not found")
     try:
         return rulings_svc.record_try(db, project_id, body.wait, model=body.model,
-                                      ended=body.ended, detail=body.detail)
+                                      ended=body.ended, detail=body.detail,
+                                      question_version=body.question_version)
     except rulings_svc.ArbiterTryRefused as e:
         raise HTTPException(422, str(e)) from e
 

@@ -397,7 +397,7 @@ def test_the_whole_start_through_gbfleet_with_the_real_refusals(client, auth, db
     minter = watcher.Minter(gb, label="gbfleet until --on ruling-wanted")
     keys: list[str] = []
 
-    def start(wait_ref, n):
+    def start(wait_ref, n, version):
         code, seat_id = minter.arbiter_seat(wait_ref)
         key = gb.mint_arbiter_key(seat=seat_id, question=wait_ref,
                                   wave=f"{watcher.wave_tag(watcher.RULING_WANTED)}{wait_ref}")
@@ -425,11 +425,11 @@ def test_the_whole_start_through_gbfleet_with_the_real_refusals(client, auth, db
             [sys.executable, "-c", "import json, os, sys; json.dump({'env': dict(os.environ), "
              f"'argv': sys.argv}}, open({str(dump)!r}, 'w'))"],
             tmp_path, wait_ref, code=code, seat_id="", key=key, server="http://testserver",
-            watcher_key=watcher_key, model="opus", n=n)
+            watcher_key=watcher_key, model="opus", n=n, question_version=version)
 
     procs = []
     out = watcher.cycle_rulings(view, directory=tmp_path, log=lambda s: None,
-                                start=lambda w, n: procs.append(start(w, n)))
+                                start=lambda w, n, v: procs.append(start(w, n, v)))
     assert out == [wait.key] and len(keys) == 1 and keys[0] != watcher_key
     procs[0].wait(timeout=20)
     seen = _json.loads((tmp_path / "env.json").read_text())
@@ -439,10 +439,136 @@ def test_the_whole_start_through_gbfleet_with_the_real_refusals(client, auth, db
     # The next cycle records the try with the watcher's key; the server reads it recommended,
     # and nothing more is wanted.
     assert watcher.cycle_rulings(view, directory=tmp_path, log=lambda s: None,
-                                 start=lambda w, n: pytest.fail("no second child")) == []
+                                 start=lambda w, n, v: pytest.fail("no second child")) == []
     db.refresh(wait)
     [tried] = wait.decision["arbiter_tries"]
     assert (tried["ended"], tried["model"], tried["asker_model"], tried["same_model"]) == (
         "recommended", "opus", "opus", True)
+    assert tried["question_version"] == rulings.question_version(wait)
     assert set(paths) <= {"/api/mcp", "/api/projects/core/arbiter",
                           "/api/projects/core/arbiter/tries", "/api/fleet/keys"}, paths
+
+
+# ---- bounce of GRPH-3110: a try never erases an answer, and counts on its own version ---------
+
+
+def test_a_try_recorded_after_an_answer_from_another_session_keeps_the_answer(client, auth, db):
+    """record_try re-reads the wait under a lock: an answer a second session committed after
+    this session read the wait is kept, and the question does not end up done with no answer."""
+    from app.models import Item
+
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    assert "answer" not in wait.decision  # this session now holds the unanswered decision
+    other = SessionLocal()
+    try:
+        waits.answer_wait(other, wait.key, choice="postgres")
+    finally:
+        other.close()
+    rulings.record_try(db, "core", wait.key, model="opus", ended="timed_out")
+    fresh = SessionLocal()
+    try:
+        row = fresh.get(Item, wait.id)
+        assert row.decision["answer"]["choice"] == "postgres"
+        assert [t["ended"] for t in row.decision["arbiter_tries"]] == ["timed_out"]
+    finally:
+        fresh.close()
+
+
+def test_an_answer_recorded_after_a_try_from_another_session_keeps_the_try(client, auth, db):
+    """answer_wait writes from the row it re-reads under a lock, not from its earlier read: a
+    try a second session recorded meanwhile is kept beside the answer."""
+    from app.models import Item
+
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    assert "arbiter_tries" not in wait.decision
+    other = SessionLocal()
+    try:
+        rulings.record_try(other, "core", wait.key, model="opus", ended="timed_out")
+    finally:
+        other.close()
+    waits.answer_wait(db, wait.key, choice="redis")
+    fresh = SessionLocal()
+    try:
+        row = fresh.get(Item, wait.id)
+        assert row.decision["answer"]["choice"] == "redis"
+        assert [t["ended"] for t in row.decision["arbiter_tries"]] == ["timed_out"]
+    finally:
+        fresh.close()
+
+
+def test_an_answer_already_recorded_by_another_session_refuses_a_second(client, auth, db):
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    assert "answer" not in wait.decision
+    other = SessionLocal()
+    try:
+        waits.answer_wait(other, wait.key, choice="postgres")
+    finally:
+        other.close()
+    with pytest.raises(waits.ActionRefused):
+        waits.answer_wait(db, wait.key, choice="redis")
+
+
+def test_a_try_counts_on_the_version_the_child_ran_on(client, auth, db):
+    """The question edited while the child ran: the try counts on the version it was started
+    for, so the new version keeps both its tries, and a recommendation made on the old one is
+    recorded as `recommended`, not `no_recommendation`."""
+    key = {"X-API-Key": _key(client, auth)}
+    _arbiter_on(client, auth)
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    first = client.get("/api/projects/core/arbiter", headers=key).json()["wanted"][0]
+    old = first["question_version"]
+    db.add(Agent(id="GRPH-A9", project_id="core", number=9, capabilities={"model": "opus"}))
+    db.commit()
+    rulings.recommend(db, wait.key, agent="GRPH-A9", option="postgres", reason="one store",
+                      nothing_recorded=True)
+    db.refresh(wait)
+    wait.decision = {**wait.decision, "question": "Which store, now?"}
+    db.commit()
+    out = client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "opus", "ended": "exited",
+        "question_version": old}).json()
+    assert (out["try"]["question_version"], out["try"]["ended"]) == (old, "recommended")
+    again = client.get("/api/projects/core/arbiter", headers=key).json()["wanted"]
+    assert [w["id"] for w in again] == [wait.key] and again[0]["tries"] == []
+    assert again[0]["question_version"] != old
+
+
+def test_two_empty_tries_on_an_old_version_leave_only_that_version_to_the_person(
+        client, auth, db):
+    key = {"X-API-Key": _key(client, auth)}
+    _arbiter_on(client, auth)
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    old = client.get("/api/projects/core/arbiter", headers=key).json()["wanted"][0][
+        "question_version"]
+    client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "opus", "ended": "timed_out", "question_version": old})
+    db.refresh(wait)
+    wait.decision = {**wait.decision, "options": ["redis", "postgres", "sqlite"]}
+    db.commit()
+    out = client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "opus", "ended": "exited", "question_version": old}).json()
+    assert out["try"]["n"] == 2
+    assert out["left_to_person"]["question_version"] == old
+    again = client.get("/api/projects/core/arbiter", headers=key).json()["wanted"]
+    assert [w["id"] for w in again] == [wait.key] and again[0]["tries"] == []
+
+
+def test_the_default_arbiter_grant_is_exactly_the_arbiter_keys_tools():
+    """The default child is granted the Graphban tools its key may call, no more and no fewer
+    (bounce of GRPH-3110: a headless child with no grant is refused every call)."""
+    import sys
+    from pathlib import Path
+
+    from app.security import authz
+
+    src = Path(__file__).resolve().parents[2] / "fleet" / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from gbfleet import watcher
+
+    assert set(watcher.ARBITER_GRAPHBAN_TOOLS) == set(authz.ARBITER_KEY_TOOLS)

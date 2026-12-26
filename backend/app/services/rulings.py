@@ -95,6 +95,10 @@ def question_version(item: Item) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+#: `record_try` takes a `question_version` argument, which shadows the function there.
+_version_of = question_version
+
+
 def _model_of(db: Session, agent_id: str) -> str:
     agent = db.get(Agent, agent_id) if agent_id else None
     caps = (agent.capabilities or {}) if agent is not None else {}
@@ -286,10 +290,17 @@ def arbiter_state(db: Session, project, *, can_change: bool) -> dict:
 
 
 def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended: str,
-               detail: str = "") -> dict:
+               detail: str = "", question_version: str = "") -> dict:
     """Record one arbiter child on the question it ran for: its model, the asker's model beside
     it, and how it ended. The last try on a version that left no recommendation also records
-    `decision.arbiter_left_to_person` with why. Touches nothing but `decision`."""
+    `decision.arbiter_left_to_person` with why. Touches nothing but `decision`.
+
+    The try counts on `question_version`, the version the child was started for, so an edit
+    while it ran neither costs the new version a try nor turns a recommendation made on the old
+    one into `no_recommendation`. Absent (an older watcher), the question's version now.
+
+    The wait is re-read under a row lock and written in the same transaction, as
+    `waits.hand_to_person` does, so an answer committed meanwhile is kept, never overwritten."""
     from sqlalchemy.orm.attributes import flag_modified
 
     from app.models import utcnow
@@ -298,33 +309,40 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     if ended not in TRY_ENDINGS:
         raise ArbiterTryRefused(f"`ended` is one of {', '.join(TRY_ENDINGS)}")
     try:
-        wait = waits_svc._get(db, wait_ref)
+        found = waits_svc._get(db, wait_ref)
     except Exception as e:  # noqa: BLE001 - the router answers 404 the same way for both
         raise ArbiterTryRefused(f"no such question {wait_ref!r}") from e
-    if wait.project_id != project_id:
+    if found.project_id != project_id:
         raise ArbiterTryRefused(f"no such question {wait_ref!r} in this project")
-    if not waits_svc.is_decision_wait(wait):
-        raise ArbiterTryRefused(f"{wait.key} is not a decision wait")
-    version = question_version(wait)
-    recommended = _has_ruling(db, wait, version)
-    if ended == "exited":
-        ended = "recommended" if recommended else "no_recommendation"
-    d = dict(_decision(wait))
-    tries = list(d.get("arbiter_tries") or [])
+    if not waits_svc.is_decision_wait(found):
+        raise ArbiterTryRefused(f"{found.key} is not a decision wait")
     model = (model or "").strip()
-    asker = _asker_model(db, wait)
-    entry = {"n": len(_tries(wait, version)) + 1, "question_version": version, "model": model,
-             "asker_model": asker, "same_model": bool(model and asker and model == asker),
-             "ended": ended, "recommended": recommended, "detail": (detail or "").strip()[:500], "at": utcnow().isoformat()}
-    tries.append(entry)
-    d["arbiter_tries"] = tries
-    if not recommended and entry["n"] >= MAX_TRIES:
-        d["arbiter_left_to_person"] = {"question_version": version, "at": entry["at"],
-                                       "reason": LEFT_TO_PERSON.format(n=entry["n"])}
-    wait.decision = d
-    flag_modified(wait, "decision")
-    db.commit()
+    detail = (detail or "").strip()[:500]
+    asker = _asker_model(db, found)
+    try:
+        wait = db.execute(select(Item).where(Item.id == found.id).with_for_update()
+                          .execution_options(populate_existing=True)).scalar_one()
+        version = (question_version or "").strip()[:64] or _version_of(wait)
+        recommended = _has_ruling(db, wait, version)
+        if ended == "exited":
+            ended = "recommended" if recommended else "no_recommendation"
+        d = dict(_decision(wait))
+        tries = list(d.get("arbiter_tries") or [])
+        entry = {"n": len(_tries(wait, version)) + 1, "question_version": version,
+                 "model": model, "asker_model": asker,
+                 "same_model": bool(model and asker and model == asker), "ended": ended,
+                 "recommended": recommended, "detail": detail, "at": utcnow().isoformat()}
+        tries.append(entry)
+        d["arbiter_tries"] = tries
+        if not recommended and entry["n"] >= MAX_TRIES:
+            d["arbiter_left_to_person"] = {"question_version": version, "at": entry["at"],
+                                           "reason": LEFT_TO_PERSON.format(n=entry["n"])}
+        wait.decision = d
+        flag_modified(wait, "decision")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    left = d.get("arbiter_left_to_person") or {}
     return {"wait": wait.key, "try": entry,
-            "left_to_person": d.get("arbiter_left_to_person")
-            if (d.get("arbiter_left_to_person") or {}).get("question_version") == version
-            else None}
+            "left_to_person": left if left.get("question_version") == version else None}

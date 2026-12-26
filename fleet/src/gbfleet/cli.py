@@ -1450,6 +1450,14 @@ def _watch(args, api_key: str) -> int:
                                                  args.request or watcher_mod.UNSTICK_TIER))
         model = lane.partition(":")[2] or lane
         acommand: list[str] | None = None
+        if not template and lane.partition(":")[0] not in watcher_mod.ARBITER_GRANT_VENDORS:
+            client.close()
+            print(f"gbfleet until --on {args.on}: adapter {lane.partition(':')[0]!r} has no "
+                  "default arbiter command that can be limited to the arbiter's tools (it "
+                  f"knows {', '.join(sorted(watcher_mod.ARBITER_GRANT_VENDORS))}); pass the "
+                  "command after `--`, with {prompt}, {mcp_config} and {seat_file}",
+                  file=sys.stderr)
+            return 2
         if not template:
             try:
                 acommand = watcher_mod.answer_command(lane, args.binary, event=args.on)
@@ -1460,7 +1468,7 @@ def _watch(args, api_key: str) -> int:
         aminter = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({lane})",
                                      worktree=str(args.repo))
 
-        def start(wait: str, n: int):
+        def start(wait: str, n: int, version: str = ""):
             # The seat and the key limited to this one question are minted with the watcher's
             # own key, here; the child gets only the question's key (GRPH-3109's refusals keep
             # `gbfleet up` and its start-up reads off that key, so the child is a bare run).
@@ -1469,7 +1477,8 @@ def _watch(args, api_key: str) -> int:
                                           wave=f"{tag}{wait}", project_id=args.project)
             return watcher_mod.spawn_arbiter(
                 template, directory, wait, acommand, code=code, seat_id=seat_id, key=key,
-                server=args.server, watcher_key=api_key, adapter=lane, model=model, n=n)
+                server=args.server, watcher_key=api_key, adapter=lane, model=model, n=n,
+                question_version=version)
         view = watcher_mod.ArbiterServerView(client, project=args.project)
     else:
         # GRPH-2729. One drain record the watcher owns, and one `until --drain` child for every

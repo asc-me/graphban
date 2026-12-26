@@ -768,6 +768,15 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     else:
         answer = {"choice": choice, "text": text, "by": {"user": user},
                   "at": int(utcnow().timestamp())}
+    # Re-read under a row lock and write from THAT row (GRPH-3110): a field another session
+    # committed since the read above (an arbiter try, `needs_person_at`) is kept, and an answer
+    # recorded meanwhile refuses this one instead of being overwritten.
+    locked = db.execute(select(Item).where(Item.id == wait.id).with_for_update()
+                        .execution_options(populate_existing=True)).scalar_one()
+    decision = locked.decision if isinstance(locked.decision, dict) else {}
+    if locked.status == "done" or decision.get("answer"):
+        db.rollback()
+        raise ActionRefused(f"{wait.key} is already answered")
     wait.decision = {**decision, "answer": answer, "notify": notify, "notified": []}
     # Through `update_item`, the one gated writer of `done`: it clears a typed wait without an
     # attestation and releases its dependents (`release_waiters`).

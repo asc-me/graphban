@@ -18,6 +18,7 @@ import time
 import pytest
 
 from gbfleet import client as client_mod
+from gbfleet import hostos
 from gbfleet import watcher
 from gbfleet.client import ArbiterKeyUnsupported, ObservationRefused
 
@@ -41,7 +42,7 @@ class FakeServer:
                 if not q["recommended"] and len(q["tries"]) < 2]
         return {"on": self.on, "wanted": rows if self.on else []}
 
-    def record(self, *, wait, model, ended, detail):
+    def record(self, *, wait, model, ended, detail, question_version=""):
         q = self.questions[wait]
         if ended == "exited":
             ended = "recommended" if q["recommended"] else "no_recommendation"
@@ -55,10 +56,10 @@ class FakeServer:
 
 
 def _quick(directory, *, code="print('ok')"):
-    """A `start(wait, n)` that runs a real short child through `spawn_arbiter`."""
+    """A `start(wait, n, version)` that runs a real short child through `spawn_arbiter`."""
     procs = []
 
-    def start(wait, n):
+    def start(wait, n, version=""):
         p = watcher.spawn_arbiter([sys.executable, "-c", code], directory, wait, code="SEAT-1",
                                   seat_id="", key=ARBITER_KEY, server="http://gb.invalid",
                                   watcher_key=WATCHER_KEY, model="opus", n=n)
@@ -76,7 +77,7 @@ def test_with_the_arbiter_off_the_watcher_starts_no_child(tmp_path):
     """Acceptance: With the arbiter off, the watcher starts no child."""
     server, lines, started = FakeServer(on=False), [], []
     out = watcher.cycle_rulings(server, directory=tmp_path, log=lines.append,
-                                start=lambda w, n: started.append(w))
+                                start=lambda w, n, v: started.append(w))
     assert out == [] and started == []
     assert any("arbiter is off" in line for line in lines)
 
@@ -89,13 +90,14 @@ def test_only_the_questions_the_server_says_are_handed_get_a_child(tmp_path):
     started = []
     procs = []
 
-    def start(wait, n):
+    def start(wait, n, version=""):
         started.append((wait, n))
         p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                              start_new_session=True)
         procs.append(p)
         watcher._arbiter_files(tmp_path, wait)[0].write_text(json.dumps(
-            {"pid": p.pid, "started": time.time(), "n": n, "model": "opus"}))
+            {"pid": p.pid, "token": hostos.process_start_token(p.pid), "started": time.time(),
+             "n": n, "model": "opus"}))
         return p
     try:
         assert watcher.cycle_rulings(server, directory=tmp_path, start=start,
@@ -213,7 +215,7 @@ def test_a_box_that_does_not_know_the_setting_starts_nothing_and_says_so_once(tm
     server, lines, started = FakeServer(known=False), [], []
     for _ in range(3):
         watcher.cycle_rulings(server, directory=tmp_path, log=lines.append,
-                              start=lambda w, n: started.append(w))
+                              start=lambda w, n, v: started.append(w))
     assert started == []
     assert sum("does not know the arbiter setting" in line for line in lines) == 1
 
@@ -223,7 +225,7 @@ def test_a_box_that_will_not_mint_a_question_key_starts_nothing_and_says_so_once
     lines: list[str] = []
     calls: list[str] = []
 
-    def start(wait, n):
+    def start(wait, n, version=""):
         calls.append(wait)
         raise ArbiterKeyUnsupported("not bound")
     for _ in range(2):
@@ -300,3 +302,150 @@ def test_mint_arbiter_key_drops_a_key_not_bound_to_the_seat(monkeypatch):
     assert gb.mint_arbiter_key(seat="seat-1", question="GRPH-9", wave="w") == ARBITER_KEY
     assert sent[0]["arbiter_seat"] == "seat-1" and sent[0]["question"] == "GRPH-9"
     assert "also" not in sent[0]
+
+
+# ---- bounce of GRPH-3110 --------------------------------------------------------------------
+
+
+def test_the_default_command_grants_only_the_arbiters_tools_and_never_skips_permissions(tmp_path):
+    """A headless child cannot ask for approval: the default command grants exactly the Graphban
+    tools the arbiter's key may call and Read of its own seat file, denies shell, writes and
+    web, and never skips permissions."""
+    seat = tmp_path / "GRPH-9.arbiter-seat"
+    argv = watcher.arbiter_argv([], "GRPH-9", ["claude", "--model", "opus"],
+                                seat_file=str(seat), mcp_config="/c.json")
+    allowed = argv[argv.index("--allowedTools") + 1].split(",")
+    assert allowed == [
+        "mcp__graphban__register_agent", "mcp__graphban__get_context",
+        "mcp__graphban__get_item_details", "mcp__graphban__related_work",
+        "mcp__graphban__search_items", "mcp__graphban__search_memory",
+        "mcp__graphban__get_prd", "mcp__graphban__recommend_ruling",
+        "mcp__graphban__heartbeat", "mcp__graphban__report_entitlement_event",
+        f"Read(//{seat.resolve().as_posix().lstrip('/')})"]
+    assert allowed[-1].startswith("Read(//") and not allowed[-1].startswith("Read(///")
+    denied = argv[argv.index("--disallowedTools") + 1].split(",")
+    assert set(denied) == {"Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch"}
+    assert not [a for a in argv if "skip-permissions" in a or "bypassPermissions" in a]
+    assert argv[-2] == "-p" and argv.index("--disallowedTools") < argv.index("-p")
+
+
+def test_a_template_is_the_operators_and_gets_no_grant_added():
+    argv = watcher.arbiter_argv(["mytool", "{prompt}"], "GRPH-9", None, seat_file="/s",
+                                mcp_config="/c.json")
+    assert argv[0] == "mytool" and "--allowedTools" not in argv
+
+
+def test_a_vendor_whose_arbiter_cannot_be_limited_is_refused_by_name(tmp_path, capsys):
+    from gbfleet import cli
+
+    rc = cli.main(["until", "--on", "ruling-wanted", "--project", "core", "--adapter",
+                   "codex:gpt-5", "--server", "http://gb.invalid", "--repo", str(tmp_path)])
+    assert rc == 2
+    assert "'codex' has no default arbiter command" in capsys.readouterr().err
+
+
+def test_a_bystander_on_a_reused_pid_is_never_signalled(tmp_path):
+    """A record whose pid now belongs to somebody else (a reboot, a reused pid): an old
+    `started`, the bystander's pid in its own session, and a token that is not its own. One
+    cycle never signals it, and the try is recorded as ended."""
+    server = FakeServer()
+    bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                 start_new_session=True)
+    killed: list[int] = []
+    try:
+        for token in ("Thu Jan  1 00:00:00 1970", None):
+            watcher._arbiter_files(tmp_path, "GRPH-9")[0].write_text(json.dumps(
+                {"pid": bystander.pid, "token": token, "started": 0, "n": 1,
+                 "model": "opus"}))
+            watcher.cycle_rulings(server, directory=tmp_path, start=lambda w, n, v: None,
+                                  log=lambda s: None,
+                                  kill=lambda pid, tok: (killed.append(pid),
+                                                         watcher.stop_arbiter(pid, tok)))
+            assert bystander.poll() is None, "the bystander was signalled"
+        # The real stopper refuses on its own too, before TERM and before KILL.
+        watcher.stop_arbiter(bystander.pid, "not its token")
+        watcher.stop_arbiter(bystander.pid, None)
+        assert bystander.poll() is None
+        assert killed == []
+        assert [(r["n"], r["ended"]) for r in server.recorded] == [
+            (1, "no_recommendation"), (2, "no_recommendation")]
+    finally:
+        bystander.kill()
+        bystander.wait()
+
+
+def test_the_stopper_checks_the_token_again_before_the_kill(tmp_path, monkeypatch):
+    """TERM is sent, the child ignores it, and by the KILL its pid carries another token: no
+    KILL is sent."""
+    sent: list[int] = []
+    tokens = iter(["ours", "ours"] + ["someone else"] * 1000)
+    monkeypatch.setattr(watcher, "_alive", lambda pid: True)
+    monkeypatch.setattr(hostos, "process_start_token", lambda pid: next(tokens))
+    monkeypatch.setattr(hostos, "_signal_group_posix", lambda pid, sig: sent.append(sig))
+    monkeypatch.setattr(hostos, "WINDOWS", False)
+    watcher.stop_arbiter(4242, "ours")
+    import signal
+    assert sent == [signal.SIGTERM]
+
+
+def test_the_record_carries_the_start_token_and_the_version(tmp_path):
+    p = watcher.spawn_arbiter([sys.executable, "-c", "import time; time.sleep(5)"], tmp_path,
+                              "GRPH-9", code="S", seat_id="", key=ARBITER_KEY,
+                              server="http://x", watcher_key=WATCHER_KEY, model="opus",
+                              question_version="v1")
+    try:
+        rec = json.loads(watcher._arbiter_files(tmp_path, "GRPH-9")[0].read_text())
+        assert rec["token"] == hostos.process_start_token(p.pid) and rec["token"]
+        assert rec["question_version"] == "v1"
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_a_try_is_recorded_on_the_version_the_child_was_started_for(tmp_path):
+    """The question edited while the child ran: the watcher sends the version the server listed
+    when it started the child, not whatever the question is now."""
+
+    class Versioned(FakeServer):
+        version = "v1"
+        sent: list[str] = []
+
+        def arbiter(self):
+            got = super().arbiter()
+            for row in got["wanted"]:
+                row["question_version"] = self.version
+            return got
+
+        def record(self, *, question_version="", **kw):
+            self.sent.append(question_version)
+            return super().record(**kw)
+
+    server = Versioned()
+    seen: list[str] = []
+    procs: list = []
+
+    def start(wait, n, version):
+        seen.append(version)
+        p = watcher.spawn_arbiter([sys.executable, "-c", "pass"], tmp_path, wait, code="S",
+                                  seat_id="", key=ARBITER_KEY, server="http://x",
+                                  watcher_key=WATCHER_KEY, model="opus", n=n,
+                                  question_version=version)
+        procs.append(p)
+        return p
+    watcher.cycle_rulings(server, directory=tmp_path, start=start, log=lambda s: None)
+    _drain(procs)
+    server.version = "v2"  # edited while the child ran
+    watcher.reap_arbiters(server, tmp_path, log=lambda s: None)
+    assert seen == ["v1"] and server.sent == ["v1"]
+
+
+def test_the_server_view_sends_the_version_with_the_try():
+    sent: dict = {}
+
+    class C:
+        def post_arbiter_try(self, **kw):
+            sent.update(kw)
+            return {"try": {}}
+    watcher.ArbiterServerView(C(), project="core").record(
+        wait="GRPH-9", model="opus", ended="exited", detail="", question_version="v1")
+    assert sent["question_version"] == "v1" and sent["project_id"] == "core"
