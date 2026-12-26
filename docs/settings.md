@@ -206,8 +206,8 @@ interface, so a native Drive-API backend can be added without touching the recon
 
 ```
 <SYNC_DIR>/<folder>/
-└── PRDs/    Each PRD as "<PRD-id> — Title.md" with a front-matter block
-              (graphban_id / title / status / version)
+└── PRDs/    Each PRD as "<key> — Title.md" with a front-matter block
+              (graphban_id / key / title / status / version)
 ```
 
 (`Digests/`, `Exports/`, `Attachments/` are reserved for future sync of those artifacts.)

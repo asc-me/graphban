@@ -188,6 +188,17 @@ project's root the store holds `PRDs/<name>.md` (two-way), and export-only `prea
 `references/<title>.md`, `contracts/<link id>.md` and `manifest.json`. Document blobs live
 under `blobs/<sha256>`; changing the setting copies nothing by itself, and
 `python -m app.spec_store copy --from <adapter> --to <adapter>` copies blobs between stores.
+
+A PRD's file is named `<key> — <title>.md`, where the key is the one the app shows. The front
+matter and the PRD's `manifest.json` entry carry it as `key`, next to the stored id
+(`graphban_id` and `id`), which is what a sync matches on. When the key changes, or the file
+was written under an older id such as `AL-P14` or `PRD-2`, the next sync takes in any edit
+made in the old file, writes the file under the current key and deletes the old one. A PRD in
+conflict keeps its file as it is until the conflict is settled. If an old file and a current
+one both exist and the old one holds text the ledger does not, that is a conflict too, and
+neither is deleted. A file whose name a person chose keeps that name. A file that is not moved
+but lacks its current `key` line is rewritten at the next sync, as any stale front matter is.
+
 The Specs storage panel names the adapter and, for `s3`, the endpoint and bucket.
 
 ## How it works

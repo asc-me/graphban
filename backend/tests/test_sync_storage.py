@@ -1084,7 +1084,7 @@ def test_corrupt_manifest_is_replaced_from_the_ledger_and_not_read(client, auth)
     assert set(docs) == {a, b}
     for d in docs.values():
         assert d["kind"] == "prd" and d["path"] in mem.objects
-        assert set(d) == {"id", "kind", "title", "version", "content_hash", "path"}
+        assert set(d) == {"id", "key", "kind", "title", "version", "content_hash", "path"}
 
 
 def test_interrupted_run_keeps_what_it_wrote_and_the_next_run_writes_the_rest(client, auth):

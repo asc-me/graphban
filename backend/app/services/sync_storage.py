@@ -251,7 +251,7 @@ def _scan(db: Session, project_id: str, root: str,
     store = store if store is not None else drive_sync.LocalFolderBackend(root)
     files = drive_sync.read_folder(store, drive_sync.PRDS_SUBDIR,
                                    known=drive_sync.known_hashes(states.values()))
-    by_id, _unmatched, unreadable = drive_sync.split_files(files, states)
+    by_id, _unmatched, unreadable = drive_sync.split_files(files, states, prds)
     report = _empty_report(root)
     report["read_failures"] = [
         {"file_name": n, "path": f"{drive_sync.PRDS_SUBDIR}/{n}", "error": f.get("error") or "",
