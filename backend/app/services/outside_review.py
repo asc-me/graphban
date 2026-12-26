@@ -433,7 +433,6 @@ def settle_not_checked(db: Session, item_id: str, *, actor: object, point: str,
     """A person settles a point a reviewer marked not checked (GRPH-3052). Only a signed-in
     person with write access to the item's project: an API key is refused naming
     `rules.person_adopts`, like every other person-only write."""
-    from app.models import User
     from app.security import authz
     from app.services import events as events_svc
     from app.services import rule_toggles
@@ -450,7 +449,6 @@ def settle_not_checked(db: Session, item_id: str, *, actor: object, point: str,
         raise errors.Validation(
             f"{item.key} has no point marked not checked as {want!r}",
             hint=("marked: " + "; ".join(marked)) if marked else "nothing is marked not checked")
-    assert isinstance(user, User)
     item.evidence = list(item.evidence or []) + [{
         "kind": "note", "settled": want, "settled_by": user.id,
         "detail": f"settled by {user.name or user.id}: {want} — {why}"}]
