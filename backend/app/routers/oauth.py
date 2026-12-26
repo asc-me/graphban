@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import get_db
+from app.errors import Refused
 from app.models import Project, User, utcnow
 from app.security import authz
 from app.security.apikey import is_api_key
@@ -126,6 +127,8 @@ async def token(request: Request, db: Session = Depends(get_db)):
 CONSENT_PAGE = "/oauth/authorize"
 NOT_VERIFIED = ("This name was supplied by the client and is not verified. Check the return "
                 "address before you approve.")
+#: The registry rule (`services/rules.py`) every approval refusal names.
+APPROVAL_RULE = "keys.signin_approval"
 API_KEY_CANNOT_APPROVE = ("approving an MCP client needs a signed-in session; "
                           "an API key cannot approve")
 
@@ -138,9 +141,11 @@ def _signed_in_person(request: Request, authorization: str | None = Header(defau
         (authorization or "").lower().startswith("bearer ")) else ""
     if request.headers.get("x-api-key") and not oauth_tokens.is_oauth_token(
             request.headers.get("x-api-key")):
-        raise HTTPException(403, API_KEY_CANNOT_APPROVE)
+        raise Refused(403, API_KEY_CANNOT_APPROVE, rule_id=APPROVAL_RULE,
+                      hint="sign in to the web app and approve the client there")
     if bearer and is_api_key(bearer):
-        raise HTTPException(403, API_KEY_CANNOT_APPROVE)
+        raise Refused(403, API_KEY_CANNOT_APPROVE, rule_id=APPROVAL_RULE,
+                      hint="sign in to the web app and approve the client there")
     return get_current_user(request=request, authorization=authorization, db=db)
 
 
@@ -247,8 +252,9 @@ def approve(body: ApproveIn, request: Request, db: Session = Depends(get_db),
         if not _offers_write(body.scope):
             raise HTTPException(400, "the client did not ask for write access")
         if not authz.can_write(db, user.id, body.project_id):
-            raise HTTPException(403, "you cannot write to this project, so you cannot "
-                                     "give a client write access to it")
+            raise Refused(403, "you cannot write to this project, so you cannot "
+                               "give a client write access to it", rule_id=APPROVAL_RULE,
+                          hint="approve it read-only, or ask a project owner for write access")
     if client.approved_at is None:
         client.approved_at = utcnow()
     scope = "mcp:read mcp:write" if body.access == "write" else "mcp:read"

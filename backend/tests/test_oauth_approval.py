@@ -112,6 +112,7 @@ def test_a_person_without_write_access_is_not_offered_write_on_that_project(clie
     # And the server holds the line, not only the page.
     r = _approve(client, person["headers"], person["reads"], access="write")
     assert r.status_code == 403
+    assert r.json()["rule_id"] == "keys.signin_approval"
     with SessionLocal() as db:
         assert db.query(OAuthConnection).count() == 0
 
@@ -152,6 +153,7 @@ def test_an_approval_authenticated_by_an_api_key_is_refused(client, person):
         r = _approve(client, headers, person["writes"])
         assert r.status_code == 403, r.text
         assert "an API key cannot approve" in r.json()["detail"]
+        assert r.json()["rule_id"] == "keys.signin_approval"
         assert _describe(client, {"headers": headers}).status_code == 403
     with SessionLocal() as db:
         assert db.query(OAuthConnection).count() == 0
