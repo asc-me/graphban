@@ -389,6 +389,9 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: graphban_test
+          # GRPH-3039: FILE_COPY checkpoints accounted for 23,880 of 24,525
+          # lines in job 160207772283. Keep warnings, errors and failed SQL.
+          POSTGRES_INITDB_ARGS: --set=log_checkpoints=off
         # A random host port: several of these run at once on one self-hosted machine, and
         # ubuntu-srv's own Postgres (the ledger) already holds 5432.
         ports:
@@ -418,6 +421,13 @@ jobs:
       # The host OOM window, as in backend-sqlite (GRPH-2921).
       - id: oom_window
         run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - name: Verify checkpoint logging on the disposable Postgres service
+        env:
+          DB_CONTAINER: ${{ job.services.db.id }}
+        run: |
+          checkpoints=$(docker exec "$DB_CONTAINER" psql -XAt -U postgres -d graphban_test -c 'SHOW log_checkpoints')
+          echo "Postgres log_checkpoints=$checkpoints"
+          test "$checkpoints" = off
       # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
       - name: Temp files in this job's own directory
         shell: bash
