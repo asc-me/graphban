@@ -234,6 +234,31 @@ export interface ArbiterState {
   max_tries: number;
   wanted: { id: string; question_version: string; tries: ArbiterTry[]; asker_model: string }[];
 }
+/** GRPH-3112: what was done with the arbiter's recommendations on one kind of question. Counts only.
+ * `agreement` is accepted / (accepted + answered_differently); passed_on is in neither; null with no such answers. */
+export interface RulingOutcomes {
+  accepted: number;
+  answered_differently: number;
+  passed_on: number;
+  agreement: number | null;
+}
+export interface RulingKindSummary extends RulingOutcomes {
+  kind: string;
+  recommendations: number;
+  declined: number;
+  open: number;
+  out_of_date: number;
+  not_recorded: number;
+  /** Median seconds from the question's creation to its answer; null with none answered. */
+  middle_seconds: number | null;
+  /** Those the person answered before seeing the recommendation (also in the totals). */
+  answer_first: RulingOutcomes;
+}
+export interface RulingsSummary {
+  project_id: string;
+  kinds: RulingKindSummary[];
+  decides_nothing: string;
+}
 export interface HttpsName { name: string; source: string; origin: string }
 export interface HttpsCustom {
   kind: "upload" | "letsencrypt"; state: "active" | "expiring-soon" | "expired" | "pending" | "failed";
@@ -2104,6 +2129,9 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ on }),
     }),
+  /** GRPH-3112: the agreement numbers, per question kind. */
+  rulingsSummary: (id: string) =>
+    request<RulingsSummary>(`/projects/${encodeURIComponent(id)}/rulings/summary`),
   members: (id: string) => request<Member[]>(`/projects/${id}/members`),
 
   chat: (message: string, projectId?: string) =>
