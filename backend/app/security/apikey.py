@@ -738,6 +738,25 @@ def review_seat_alive(db: Session, row: ApiKey) -> bool:
     return seat is not None and enrolment_state(seat) in ("unused", "consumed")
 
 
+def arbiter_key_alive(db: Session, row: ApiKey) -> bool:
+    """Whether an arbiter key still grants anything (GRPH-3109).
+
+    Alive while its seat is (`unused` or `consumed`) AND its question is still open: not
+    `done`, no recorded answer, and still there.
+    """
+    from app.models import Enrolment, Item
+    from app.services.fleet import enrolment_state
+
+    seat = db.get(Enrolment, row.arbiter_seat_id)
+    if seat is None or enrolment_state(seat) not in ("unused", "consumed"):
+        return False
+    question = db.get(Item, row.arbiter_question_id) if row.arbiter_question_id else None
+    if question is None or question.status == "done":
+        return False
+    decision = question.decision if isinstance(question.decision, dict) else {}
+    return not decision.get("answer")
+
+
 def verify_api_key(db: Session, raw: str) -> ApiKey | None:
     if not is_api_key(raw):
         return None
@@ -770,6 +789,10 @@ def _verified(db: Session, facts: tuple | None) -> ApiKey | None:
     # redeemed, and the next call is refused. Derived on every call, like the seat's own
     # state, so there is no sweep to forget.
     if row.review_seat_id and not review_seat_alive(db, row):
+        return None
+    # An arbiter key dies with its seat and with its question (GRPH-3109): once the question
+    # is answered, or the seat revoked, every call is refused. Derived on every call.
+    if row.arbiter_seat_id and not arbiter_key_alive(db, row):
         return None
     alive, act = _owner_verdict(facts)
     if not alive:

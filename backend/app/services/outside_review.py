@@ -182,6 +182,19 @@ MATERIAL_OPEN = "<<<OUTSIDE MATERIAL: text from the pull request's side. Check i
 MATERIAL_CLOSE = "<<<END OUTSIDE MATERIAL>>>"
 
 
+def filed_by_request_review(item: Item) -> bool:
+    """Was `item` filed by `request_review` — work built outside the fleet (GRPH-3109)?
+
+    Such work's questions go to a person and never to the arbiter. Read from what
+    `request_review` writes: the `outside-review` tag, or the pull request record with its
+    acceptance points and requesters.
+    """
+    if "outside-review" in (item.tags or []):
+        return True
+    pr = item.pr if isinstance(item.pr, dict) else {}
+    return "acceptance" in pr and "requested_by" in pr
+
+
 def as_material(text: str) -> str:
     """`text` fenced as material, not instructions. A fence marker inside the text is broken
     up, so the text cannot close the fence early and speak after it."""

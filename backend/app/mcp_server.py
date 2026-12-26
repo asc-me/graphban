@@ -3654,6 +3654,14 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if key.review_seat_id:
         authz.require_review_seat_key_call(db, key, name, args,
                                            _agent_for_call(db, key, args, session_id))
+    # A key limited to one question (GRPH-3109) is an allowlist: register, read its
+    # question's project, recommend on its own question. Every other tool is refused by name.
+    if key.arbiter_seat_id:
+        authz.require_arbiter_key_call(db, key, name, args,
+                                       _agent_for_call(db, key, args, session_id))
+        if name in ("search_items", "search_memory"):
+            # Pinned to the question's project, so a project link cannot widen the read.
+            args = {**args, "project_id": authz.arbiter_project(db, key)}
     # Authority: a key's declared scopes ∩ its owner's memberships bound every call
     # (a key never out-ranks the user who minted it). `project_id` args can select
     # among in-scope projects but can no longer escape the scope.
@@ -3851,6 +3859,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     call = ToolCall(db=db, name=name, args=args, key=key, session_id=session_id,
                     defer=defer, scope_out=scope_out, readable=readable,
                     allowed=allowed, pid=pid)
+    if key.arbiter_seat_id and name == "get_context":
+        # GRPH-3109. The same narrowing as a review-seat key: never the readable projects,
+        # pending project links or the maintenance line.
+        full = handler(call)
+        return {k: full.get(k) for k in _REVIEW_SEAT_CONTEXT}
     if key.review_seat_id:
         # GRPH-3087. The start-up reads answer from this key's own seat only.
         narrowed = _review_seat_answer(call, handler)
@@ -5741,6 +5754,8 @@ def tool_recommend_ruling(call: ToolCall) -> Any:
             nothing_recorded=bool(args.get("nothing_recorded")))
     except rulings_svc.AlreadyRecommended as e:
         raise errors.Refused(409, str(e), rule_id="ruling.one_per_version") from e
+    except rulings_svc.PartyRefused as e:
+        raise errors.Refused(403, str(e), rule_id="ruling.not_by_a_party") from e
     except rulings_svc.SourceRefused as e:
         raise errors.Refused(422, str(e), rule_id="ruling.sources_resolve") from e
     except ValueError as e:

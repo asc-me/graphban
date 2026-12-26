@@ -44,6 +44,30 @@ class AlreadyRecommended(RulingRefused):
     """This version of the question already carries a recommendation (rule `ruling.one_per_version`)."""
 
 
+class PartyRefused(RulingRefused):
+    """The agent asked the question, or built or reviewed the item that waits on it
+    (rule `ruling.not_by_a_party`, GRPH-3109)."""
+
+
+def parties(db: Session, wait: Item) -> set[str]:
+    """The agents who may not recommend on `wait`: whoever asked it, and whoever built or
+    reviewed the item waiting on it (GRPH-3109).
+
+    The asker is read as `answer_wait` reads it — the holder or builder of an item that
+    depends on the wait — plus the agent that filed it through a project link. A wait that
+    carries its own work counts as waiting on itself.
+    """
+    from app.models import Link
+
+    waiting = [wait] + list(db.scalars(select(Item).join(Link, Link.a == Item.id).where(
+        Link.type == "dependency", Link.b == wait.id)).all())
+    out = {wait.filed_by_agent_id} if wait.filed_by_agent_id else set()
+    for it in waiting:
+        out |= {who for who in (it.claimed_by, it.built_by, it.reviewed_by,
+                                it.review_claimed_by) if who}
+    return out
+
+
 def _question(item: Item) -> tuple[str, list[str]]:
     d = item.decision if isinstance(item.decision, dict) else {}
     return str(d.get("question") or ""), [str(o) for o in (d.get("options") or [])]
@@ -99,6 +123,10 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
     decision = wait.decision if isinstance(wait.decision, dict) else {}
     if wait.status == "done" or decision.get("answer"):
         raise RulingRefused(f"{wait.key} is already answered")
+    if agent and agent in parties(db, wait):
+        raise PartyRefused(
+            f"{agent} asked the question on {wait.key}, or built or reviewed the work waiting "
+            "on it, and cannot recommend an answer; another agent must")
     kind = (kind or "recommend").strip().lower()
     if kind not in KINDS:
         raise RulingRefused(f"kind is one of {', '.join(KINDS)}")

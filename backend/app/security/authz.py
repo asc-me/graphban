@@ -908,3 +908,119 @@ def require_review_seat_key_call(db: Session, key: ApiKey, tool: str, args: dict
     if item is None or stored != item.id:
         _review_refused(key, f"{tool} acts only on the item this key reviews"
                         + (f" ({item.key})" if item is not None else ""))
+
+
+# ── Arbiter keys (GRPH-3109, P153 "The arbiter's key") ─────────────────────────────────
+#
+# Each arbiter child holds a key limited to ONE question (a decision wait). The key is an
+# ALLOWLIST: it registers on its own seat, reads items, PRDs, published memory and related
+# work in the question's project, and recommends an answer to its own question. Every other
+# tool — including one added to the manifest later — is refused here by one named rule.
+# Once the question is answered or the seat is revoked, the key authenticates no one
+# (`apikey.arbiter_key_alive`).
+
+ARBITER_KEY_RULE = "keys.arbiter_limited"
+
+#: Reads, each limited to the question's project.
+ARBITER_KEY_READS = frozenset({"get_item_details", "related_work", "search_items",
+                               "search_memory", "get_prd"})
+#: Acts. Each needs the agent this key registered on its seat.
+ARBITER_KEY_ACTS = frozenset({"recommend_ruling", "heartbeat", "report_entitlement_event"})
+ARBITER_KEY_TOOLS = (ARBITER_KEY_READS | ARBITER_KEY_ACTS
+                     | {"register_agent", "get_context"})
+
+
+def _arbiter_refused(key: ApiKey, why: str, hint: str | None = None) -> NoReturn:
+    raise Refused(403, f"api key {key.name!r} is limited to one question; {why}",
+                  rule_id=ARBITER_KEY_RULE,
+                  hint=hint or "this key reads its question's project and recommends an "
+                               "answer to its own question only")
+
+
+def arbiter_agent(db: Session, key: ApiKey, agent_id: str | None) -> Agent | None:
+    """The agent this arbiter key registered on its own seat, if `agent_id` names it."""
+    if not agent_id:
+        return None
+    agent = db.get(Agent, agent_id)
+    if (agent is None or agent.api_key_id != key.id
+            or agent.enrolment_id != key.arbiter_seat_id):
+        return None
+    return agent
+
+
+def arbiter_project(db: Session, key: ApiKey) -> str | None:
+    """The project of the question this arbiter key is bound to."""
+    question = db.get(Item, key.arbiter_question_id) if key.arbiter_question_id else None
+    return question.project_id if question is not None else None
+
+
+def require_arbiter_key_call(db: Session, key: ApiKey, tool: str, args: dict,
+                             agent_id: str | None) -> None:
+    """Refuse any MCP call an arbiter key may not make. An ordinary key returns at once.
+
+    `agent_id` is the caller as the dispatcher resolved it. An explicit `agent_id` naming
+    any other agent is refused, so the key cannot act as an agent registered elsewhere.
+    """
+    if not key.arbiter_seat_id:
+        return
+    from app.services import keys as keys_svc
+
+    if tool not in ARBITER_KEY_TOOLS:
+        _arbiter_refused(key, f"{tool} is not an arbiter's call")
+    named = args.get("agent_id")
+    if isinstance(named, str) and named and arbiter_agent(db, key, named) is None:
+        _arbiter_refused(key, f"agent {named!r} is not the agent this key registered on "
+                         "its seat", hint="pass the agent_id register_agent returned")
+    if tool == "register_agent":
+        code = args.get("enrolment_code")
+        if not isinstance(code, str) or not code.strip():
+            _arbiter_refused(key, "register_agent needs this key's enrolment_code",
+                             hint="register_agent with the seat this key was minted for")
+        from app.models import Enrolment
+        from app.services.fleet import _hash_code
+
+        seat = db.scalar(select(Enrolment).where(Enrolment.code_hash == _hash_code(code)))
+        if seat is None or seat.id != key.arbiter_seat_id:
+            _arbiter_refused(key, "that enrolment code is not this key's seat",
+                             hint="register_agent with the seat this key was minted for")
+        return
+    if tool == "get_context":
+        return
+    project = arbiter_project(db, key)
+    if project is None:
+        _arbiter_refused(key, "its question no longer exists")
+    if tool in ("get_item_details", "related_work"):
+        ref = args.get("id")
+        stored = keys_svc.resolve_item(db, ref) or ref if isinstance(ref, str) and ref else None
+        item = db.get(Item, stored) if stored else None
+        if item is None or item.project_id != project:
+            _arbiter_refused(key, f"{tool} reads only items in project {project}")
+        return
+    if tool == "get_prd":
+        ref = args.get("prd_id")
+        if not (isinstance(ref, str) and ref and keys_svc.resolve_prd_in(db, ref, project)):
+            _arbiter_refused(key, f"get_prd reads only PRDs in project {project}")
+        return
+    if tool in ("search_items", "search_memory"):
+        asked = args.get("project_id")
+        if asked not in (None, "", project):
+            _arbiter_refused(key, f"{tool} reads only project {project}")
+        if tool == "search_memory" and args.get("include_candidates"):
+            _arbiter_refused(key, "search_memory reads only published memory",
+                             hint="call search_memory without include_candidates")
+        return
+    # An act: it needs the agent this key registered on its seat.
+    if arbiter_agent(db, key, agent_id) is None:
+        _arbiter_refused(key, f"{tool} needs the agent this key registered on its seat",
+                         hint="register_agent with this key's seat and pass the agent_id it "
+                              "returns")
+    if tool == "report_entitlement_event":
+        return
+    if tool == "heartbeat":
+        if args.get("id"):
+            _arbiter_refused(key, "an arbiter holds no item; heartbeat without `id`")
+        return
+    ref = args.get("wait")
+    stored = keys_svc.resolve_item(db, ref) or ref if isinstance(ref, str) and ref else None
+    if stored != key.arbiter_question_id:
+        _arbiter_refused(key, "recommend_ruling recommends only on this key's own question")

@@ -7476,10 +7476,69 @@ def _review_seat_binding(db: Session, *, project_id: str, seat_ref: str, item_re
     return seat, item
 
 
+#: The rule that keeps a question about work built outside the fleet with a person (GRPH-3109).
+ARBITER_OUTSIDE_WORK_RULE = "arbiter.outside_work_goes_to_person"
+
+
+def _arbiter_binding(db: Session, *, project_id: str, seat_ref: str, question_ref: str,
+                     role: str, also: Sequence[str], user_id: str, asking_key) -> tuple:
+    """Check an arbiter key's binding before anything is minted (GRPH-3109).
+
+    Returns `(seat, question)`. A malformed binding is a ValueError (422); asking for a seat
+    this credential did not mint is `FleetMintRefused` (403); a question about work filed by
+    `request_review` is refused (`arbiter.outside_work_goes_to_person`): it goes to a person.
+    """
+    from app.errors import Refused
+    from app.models import Link
+    from app.services import outside_review, waits as waits_svc
+
+    if role != "worker" or any(r != "worker" for r in also):
+        raise ValueError("an arbiter key is a worker key: role is 'worker', with no `also`")
+    seat = db.get(Enrolment, (seat_ref or "").strip()) if (seat_ref or "").strip() else None
+    if seat is None or seat.project_id != project_id:
+        raise ValueError("no such seat in this project")
+    if not seat.review_only:
+        raise ValueError("an arbiter key binds only a review-only seat; this seat may take "
+                         "build work")
+    state = enrolment_state(seat)
+    if state != "unused":
+        raise ValueError(f"that seat is already {state}; an arbiter key needs a seat nobody "
+                         "has registered on")
+    if asking_key is not None:
+        minter = db.get(Agent, seat.minted_by) if seat.minted_by else None
+        mine = minter is not None and minter.api_key_id == asking_key.id
+    else:
+        mine = bool(seat.issued_by) and seat.issued_by == user_id
+    if not mine:
+        raise FleetMintRefused("an arbiter key is minted only by the credential that minted "
+                               "its seat")
+    ref = (question_ref or "").strip()
+    stored = keys_svc.resolve_item(db, ref) if ref else None
+    question = db.get(Item, stored) if stored else None
+    if question is None or question.project_id != project_id:
+        raise ValueError("an arbiter key names the one question it recommends on: no such "
+                         "item in this project")
+    if not waits_svc.is_decision_wait(question):
+        raise ValueError(f"{question.key} is not a decision wait")
+    decision = question.decision if isinstance(question.decision, dict) else {}
+    if question.status == "done" or decision.get("answer"):
+        raise ValueError(f"{question.key} is already answered")
+    about = [question] + list(db.scalars(select(Item).join(Link, Link.a == Item.id).where(
+        Link.type == "dependency", Link.b == question.id)).all())
+    outside = next((it for it in about if outside_review.filed_by_request_review(it)), None)
+    if outside is not None:
+        raise Refused(403, f"{question.key} is about {outside.key}, work built outside the "
+                      "fleet (request_review); its question goes to a person, never to the "
+                      "arbiter", rule_id=ARBITER_OUTSIDE_WORK_RULE,
+                      hint="leave the question for a person to answer")
+    return seat, question
+
+
 def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
                    wave: str, label: str = "", also: Sequence[str] = (),
                    session_id: str | None = None, asking_key=None,
-                   review_seat: str = "", review_item: str = "") -> tuple:
+                   review_seat: str = "", review_item: str = "",
+                   arbiter_seat: str = "", question: str = "") -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
 
     `session_id` is the signed-in session that asked and becomes the key's owner.
@@ -7562,6 +7621,14 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
         seat, bound_item = _review_seat_binding(
             db, project_id=project_id, seat_ref=review_seat, item_ref=review_item,
             role=role, also=also, user_id=user_id, asking_key=asking_key)
+    # GRPH-3109. A key bound to one seat and one question: the arbiter's key.
+    arbiter = bound_question = None
+    if (arbiter_seat or "").strip() or (question or "").strip():
+        if seat is not None:
+            raise ValueError("a key binds a review seat or an arbiter seat, not both")
+        arbiter, bound_question = _arbiter_binding(
+            db, project_id=project_id, seat_ref=arbiter_seat, question_ref=question,
+            role=role, also=also, user_id=user_id, asking_key=asking_key)
     if asking_key is not None:
         # Every refusal comes before anything is minted. The owner first: a key from before
         # owners is told to sign in whatever else it asked for.
@@ -7595,6 +7662,9 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     if seat is not None:
         row.review_seat_id = seat.id
         row.review_item_id = bound_item.id
+    if arbiter is not None:
+        row.arbiter_seat_id = arbiter.id
+        row.arbiter_question_id = bound_question.id
     db.commit()
     db.refresh(row)
     return row, plaintext
