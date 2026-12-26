@@ -6124,6 +6124,14 @@ def claim_next(
     # Caller-supplied rather than remembered server-side: a decline is a fact about this
     # agent's turn, not about the item, and storing it would mean deciding when it expires.
     declined = {s for s in (skip or [])}
+    # GRPH-3109. Defense in depth behind the MCP dispatcher: an arbiter key is limited to one
+    # question and takes no work, whatever route reached this service.
+    from app.models import ApiKey
+    _agent = db.get(Agent, agent_id)
+    _key = db.get(ApiKey, _agent.api_key_id) if _agent is not None and _agent.api_key_id else None
+    if _key is not None and _key.arbiter_seat_id:
+        raise Refused(403, "an arbiter key is limited to one question and cannot claim work",
+                      rule_id="keys.arbiter_limited")
     # GRPH-1955. An archived project takes no claims. Refused, not filtered to None, for the
     # reason GRPH-988 gives below: "nothing was ready" would be the reassuring wrong answer.
     from app.services import projects as projects_svc

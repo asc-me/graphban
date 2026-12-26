@@ -5245,6 +5245,13 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     instead of on authorship, and the failure would be silent: work signing itself off while
     every test about roles still passed.
     """
+    # GRPH-3109. Defense in depth behind the MCP dispatcher: an arbiter key is limited to one
+    # question and signs nothing off, whatever route reached this service.
+    _agent = db.get(Agent, agent_id)
+    _key = db.get(ApiKey, _agent.api_key_id) if _agent is not None and _agent.api_key_id else None
+    if _key is not None and _key.arbiter_seat_id:
+        raise Refused(403, "an arbiter key is limited to one question and cannot sign off",
+                      rule_id="keys.arbiter_limited")
     item = db.get(Item, item_id)
     if item is None:
         raise ValueError(f"item not found: {item_id}")
