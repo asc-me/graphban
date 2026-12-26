@@ -401,6 +401,20 @@ def test_superseded_chunks_only_with_include_drafts(db, pid):
     assert any(h["status"] == "superseded" for h in r["results"])
 
 
+def test_named_draft_kind_does_not_let_in_superseded_chunks(db, pid):
+    """GRPH-3148: `draft` under `kinds` is draft PRDs, not retired baselines. A superseded
+    chunk is searched under `kinds` only when `status` names it."""
+    from app.models import DocumentChunk
+    prd = _baselined(db, pid)
+    for c in db.scalars(select(DocumentChunk).where(DocumentChunk.prd_id == prd.id)):
+        c.governing = False
+    db.commit()
+    r = docs.search_docs(db, pid, "teal", kinds=docs.DEFAULT_SEARCH_KINDS)
+    assert not any(h["status"] == "superseded" for h in r["results"])
+    r = docs.search_docs(db, pid, "teal", kinds=docs.DEFAULT_SEARCH_KINDS, status="superseded")
+    assert r["results"] and all(h["status"] == "superseded" for h in r["results"])
+
+
 # ---- GRPH-2804: a chunk without a vector is findable by its words ----
 
 def _embedded_and_not(db, pid, monkeypatch, *, plain: int = 1):
