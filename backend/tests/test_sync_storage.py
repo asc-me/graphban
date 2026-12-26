@@ -1499,3 +1499,30 @@ def test_a_store_with_an_earlier_prds_folder_keeps_working(client, auth, tmp_pat
     assert (tmp_path / "sync" / "manifest.json").exists()
     out = _run(client, auth)
     assert out["run"]["imported"] == [] and out["run"]["store_changed"] == []
+
+
+def test_a_second_run_reads_and_writes_no_unchanged_document_of_any_kind(client, auth):
+    # GRPH-3154: the second run with nothing changed reads no body and rewrites no file, for
+    # the preamble, a reference document and an owned contract as for a PRD.
+    _project(client, auth)
+    client.post("/api/projects", json={"name": "Other"}, headers=auth)  # id: other
+    _prd("Alpha", "# Alpha\n\nbody\n")
+    db = SessionLocal()
+    docs_svc.put_document(db, project_id="sync", kind="preamble", body="The preamble.\n",
+                          prd_id=None, created_by="user:u")
+    db.close()
+    _ref("Audit", "what we found\n")
+    _link("pjl_owned", "other", "sync", "What sync promises other.\n")
+    mem = MemoryStore()
+    db = SessionLocal()
+    drive_sync.sync(db, "sync", backend=mem)
+    files = {p for p in mem.objects if p != "manifest.json"}
+    assert {"preamble.md", "references/Audit.md", "contracts/pjl_owned.md"} <= files
+    assert any(p.startswith("PRDs/") for p in files)
+    mem.gets.clear()
+    mem.puts.clear()
+    rep = drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    assert rep["export_status"] == "ok" and rep["store_changed"] == []
+    assert mem.gets == []
+    assert not files & set(mem.puts)
