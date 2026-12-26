@@ -1,7 +1,7 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type GitLabConsentBody, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type SpecSearchKind } from "./api";
+import { api, type GitLabConsentBody, type OAuthAccess, type OAuthAuthorizeRequest, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type SpecSearchKind } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
@@ -2785,6 +2785,27 @@ export function useHttpsSignin() {
     mutationFn: (address: string) => api.httpsSignin(address),
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.https }),
   });
+}
+
+/** GRPH-3070: what the MCP client approval page shows for one authorization request. */
+export function useOAuthConsent(req: OAuthAuthorizeRequest) {
+  return useQuery({
+    queryKey: ["oauth-consent", req],
+    queryFn: () => api.oauthDescribe(req),
+    staleTime: Infinity,
+    retry: false,
+  });
+}
+
+/** Approve or decline; each answers where to send the browser next (the client's address). */
+export function useOAuthDecision(req: OAuthAuthorizeRequest) {
+  return {
+    approve: useMutation({
+      mutationFn: (v: { projectId: string; access: OAuthAccess }) =>
+        api.oauthApprove(req, v.projectId, v.access),
+    }),
+    deny: useMutation({ mutationFn: () => api.oauthDeny(req) }),
+  };
 }
 
 /** Tier 2/3: upload, Let's Encrypt, stop using, and the redirect switch. Each returns the new status. */

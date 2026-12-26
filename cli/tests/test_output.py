@@ -158,4 +158,55 @@ def test_standard_library_only():
              if isinstance(n, ast.ImportFrom)}
     roots |= {a.name.split(".")[0] for n in ast.walk(ast.parse(src))
               if isinstance(n, ast.Import) for a in n.names}
-    assert roots <= {"__future__", "re", "dataclasses"}
+    assert roots <= {"__future__", "os", "re", "shutil", "sys", "textwrap", "dataclasses"}
+
+
+class _Tty:
+    def __init__(self, tty): self._tty = tty
+    def isatty(self): return self._tty
+
+
+def _sample():
+    long_cmd = "gban adopt --project " + "x" * 120
+    return Output(
+        result="Adopt will change " + "many files " * 20,
+        problems=[Problem("The key is missing " + "badly " * 20, Step(long_cmd, "set it"))],
+        details=[Detail("Projects", items=["a", "b"])], next=[Step("gban doctor", "check")]), long_cmd
+
+
+def test_piped_output_has_no_escape_codes_and_is_not_wrapped():
+    out, _ = _sample()
+    text = render(out)
+    assert "\x1b" not in text
+    assert not output.use_color(_Tty(False), env={})
+
+
+def test_no_color_is_respected_even_on_a_terminal():
+    assert output.use_color(_Tty(True), env={})
+    assert not output.use_color(_Tty(True), env={"NO_COLOR": "1"})
+    assert not output.use_color(_Tty(True), env={"TERM": "dumb"})
+
+
+def test_color_styles_headings_only_and_words_stay_the_same():
+    out, _ = _sample()
+    colored = render(out, color=True)
+    assert "\x1b[" in colored
+    import re as _re
+    assert _re.sub(r"\x1b\[[0-9;]*m", "", colored) == render(out)
+
+
+def test_wrap_to_width_never_wraps_a_command():
+    out, long_cmd = _sample()
+    text = render(out, width=60)
+    assert f"  {long_cmd}" in text.splitlines()[-4:] or any(l.strip().startswith(long_cmd) for l in text.splitlines())
+    for line in text.splitlines():
+        if not line.strip().startswith("gban "):
+            assert len(line) <= 60
+
+
+def test_not_checked_is_wrapped_and_its_heading_styled_like_the_other_parts():
+    out = output.Output(not_checked=[output.NotChecked("the server " * 8, "no network")])
+    plain = output.render(out, width=30)
+    assert all(len(line) <= 30 for line in plain.splitlines())
+    assert "\x1b[" not in plain
+    assert f"\x1b[1;36m{output.NOT_CHECKED}:\x1b[0m" in output.render(out, color=True)

@@ -261,6 +261,24 @@ reviewed, while the same call on a fleet key was refused.
   recommendation; it cannot flip the switch (agents only tighten, GRPH-P91). A person turns it
   off per project or org, or applies a strictness profile that pins it off (`exploratory`).
 
+## `review.no_ci_run_recorded` and `review.not_checked_settled` — a repository with no CI (GRPH-3052)
+
+Stage Review, enforced in `fleet.sign_off` (`_no_ci_gate`). Not pack templates: the setting
+names a command that runs on the reviewer's machine, so it lives on the project
+(`Project.no_ci`) and only a signed-in project owner or admin sets it
+(`PUT /api/projects/{id}/no-ci`). An API key is refused naming `rules.person_adopts`.
+
+- **`review.no_ci_run_recorded`.** With the setting on, a sign-off is refused `409` unless its
+  evidence records the reviewer's run of the named command at the attested commit: a
+  `{kind: test}` receipt whose `detail` holds the command verbatim and whose `failed` is `0`.
+  A run with failures is refused as a bounce. The run is stored as the reviewer's own
+  `fleet.no_ci_run` attestation, never as `suite_green`, and the CI cooldown accepts it only
+  while the setting is on. With the setting off, `suite_green` is required exactly as before.
+- **`review.not_checked_settled`.** A point the reviewer marks `{"not_checked": "<point>"}` in
+  its sign-off evidence is stored on the item, and the sign-off is refused `409` until a
+  signed-in person settles each marked point (`POST /api/items/{id}/settle-not-checked`). A mark names the sign-off's commit (a mark without one is refused), and a settlement counts only for a mark at the commit it settled, so a new head needs a new settlement. No
+  caller's evidence can carry a settlement. This holds with or without CI.
+
 ## `gitops.merge_method` — how the supervisor merges (GRPH-1428)
 
 `squash` (default when unset), `merge` or `rebase`. Set it on the gitops PATCH like the other

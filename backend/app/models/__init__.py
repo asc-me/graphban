@@ -325,6 +325,11 @@ class Project(Base):
     # `cluster_ceiling`, which caps `claim_cluster` (GRPH-948); the rest travels in
     # `fleet_status` and the brief for the supervisor that holds the matrix.
     fleet_policy: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # GRPH-3052. The repository has no CI, so `suite_green` would never arrive: a reviewer runs
+    # `test_command` itself and records the run. `{test_command, set_by, set_at, reason}`;
+    # NULL is a repository WITH CI. Written only by `rule_toggles.set_no_ci`, a signed-in
+    # project admin's call — never an API key, never the pull request.
+    no_ci: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # May an agent operate this project's QUALITY gates (AL-282 / PRD-14 D2)? Off by
     # default: it moves the AL-49 boundary, so it is the owner's decision, not a default.
     # It never reaches an AUTHORITY gate — credential minting, retag, org/tenant — which

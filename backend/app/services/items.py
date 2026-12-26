@@ -2940,6 +2940,13 @@ def refuse_if_pr_cooling_down(db, item, incoming_evidence=None, *,
     # external run at the head is the CI answer the cooldown was waiting for.
     if external_ci_green(db, item, merged, commits):
         return []
+    # GRPH-3052: the project's repository has no CI, so `suite_green` never arrives. The
+    # reviewer's recorded run of the project's test command at the head answers instead —
+    # read only while a person has the setting on, so the receipt alone lets nothing through.
+    from app.services import outside_review, rule_toggles as _toggles
+    if (_toggles.no_ci_command(db, item.project_id) is not None
+            and outside_review.no_ci_attested(merged, commits)):
+        return []
     # GRPH-1404: `agent_full` says the builder's full suites are the proof and the PR's CI is
     # not required, so silence from CI does not block when full receipts exist on BOTH engines.
     # CI saying NO at the item's commit still does.
