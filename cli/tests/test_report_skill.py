@@ -33,3 +33,21 @@ def test_the_report_skill_says_when_to_file_which_types_and_what_not_to_file():
     assert "the user asks for a change to one of those" in body
     assert "`bug`" in body and "`feature`" in body
     assert "A bug in the project being built is not a Graphban bug. Do not file that here" in body
+
+
+def test_the_report_skill_is_in_the_generated_playbook_file_and_the_check_passes():
+    """GRPH-3135: the playbook manifest carries the skill's exact body, and the
+    generator's own --check (the one CI runs) agrees the manifest is current."""
+    import hashlib
+    import subprocess
+    import sys
+
+    body = setup_mod.skill_source("graphban-report").read_text()
+    files = json.loads((ROOT / "backend/scripts/gban_playbooks.json").read_text())["files"]
+    entry = next(f for f in files if f["path"] == ".claude/skills/graphban-report/SKILL.md")
+    assert entry["kind"] == "skill"
+    assert entry["body"] == body
+    assert entry["sha256"] == hashlib.sha256(body.encode("utf-8")).hexdigest()
+    check = subprocess.run([sys.executable, str(ROOT / "scripts/gen_playbooks.py"), "--check"],
+                           capture_output=True, text=True)
+    assert check.returncode == 0, check.stdout + check.stderr
