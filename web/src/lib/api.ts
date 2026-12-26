@@ -213,6 +213,27 @@ export function hasSession(): boolean {
 
 /** GET /me/push. `subscription_origins` (the origins this user has push subscriptions at) is read when present. */
 export type PushStatusWithOrigins = PushStatus & { subscription_origins?: string[] };
+/** GRPH-3110: one arbiter try on a question, as the ruling-wanted watcher recorded it. */
+export interface ArbiterTry {
+  n: number;
+  question_version: string;
+  model: string;
+  asker_model: string;
+  same_model: boolean;
+  ended: string;
+  recommended: boolean;
+  detail: string;
+  at: string;
+}
+/** GRPH-3110: the project's arbiter switch (off by default) and, while on, the questions it is started for. */
+export interface ArbiterState {
+  project_id: string;
+  on: boolean;
+  /** Only a signed-in project owner or admin may turn it on or off. */
+  can_change: boolean;
+  max_tries: number;
+  wanted: { id: string; question_version: string; tries: ArbiterTry[]; asker_model: string }[];
+}
 export interface HttpsName { name: string; source: string; origin: string }
 export interface HttpsCustom {
   kind: "upload" | "letsencrypt"; state: "active" | "expiring-soon" | "expired" | "pending" | "failed";
@@ -2047,6 +2068,14 @@ export const api = {
    * true, false, or null to inherit the org default. Owner or admin; changes no existing PRD. */
   setWatcherOptInOnApproval: (id: string, on: boolean | null) =>
     request<Project>(`/projects/${encodeURIComponent(id)}/watcher-opt-in-on-approval`, {
+      method: "PUT",
+      body: JSON.stringify({ on }),
+    }),
+  /** GRPH-3110: the arbiter switch and the questions it is started for. */
+  arbiter: (id: string) => request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`),
+  /** GRPH-3110: turn the arbiter on or off. Owner or admin, signed in; an API key is refused. */
+  setArbiter: (id: string, on: boolean) =>
+    request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`, {
       method: "PUT",
       body: JSON.stringify({ on }),
     }),
