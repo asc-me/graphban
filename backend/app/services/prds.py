@@ -6483,6 +6483,12 @@ _DECISION_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\*\*D-?\d+\b")
 _LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 
 
+def _only_in_table_rows(text: str, token: str) -> bool:
+    """Every backticked `token` in the text is in a markdown table row (GRPH-3160)."""
+    lines = [line for line in (text or "").splitlines() if f"`{token}`" in line]
+    return bool(lines) and all(_AC_TABLE_ROW.match(line) for line in lines)
+
+
 def _is_decisions_list(body: str) -> bool:
     """Whether a section is nothing but bold `Dn —` decision bullets.
 
@@ -8369,6 +8375,10 @@ def _resolve_named_things(nodes, text: str, edges=None,
                 continue
             if tier == 1 and "." in token and _passing_mention(text, token):
                 # GRPH-2105: a file name in a noun phrase says which thing, not a change.
+                continue
+            if tier == 1 and _PLAIN_WORD.fullmatch(token) and _only_in_table_rows(text, token):
+                # GRPH-3160: P152's table lists a scan category called `secrets`. That is
+                # a row's value, not `security/secrets.py`.
                 continue
             placed_in = set(listed.get(low, []))
             if tier == 0 and (len(placed_in) != 1 or best(hits) not in placed_in):
@@ -11462,6 +11472,95 @@ def _top_bullets(text: str) -> list[str]:
     return out if len(out) >= 2 else []
 
 
+#: A bullet that leads with its own backticked name (or names) and a colon.
+_NAMED_BULLET = re.compile(r"^[-*+]\s+`[^`]+`(?:(?:,| and|, and| or)\s+`[^`]+`)*\s*:\s")
+
+
+def named_list_split(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """`(intro, pieces)` of a section that is prose, then a list of named bodies of work;
+    `("", [])` for any other section (GRPH-3160).
+
+    GRPH-P152 "Scanner scripts" is two paragraphs, then one long bullet per scanner, each
+    led by its own name (`` `secrets`: … ``). Kept whole, the list was one piece with 14
+    clauses for four scanners. Each bullet is a piece and the prose is every piece's
+    context, never a piece of its own.
+
+    A list its paragraph introduces with a colon stays with it (GRPH-2402), and so does a
+    list whose bullets are a line each: `` `shelf`: one of three values `` is a field, not
+    a body of work, so every bullet has to say at least two sentences.
+    """
+    if any(_INLINE_ACCEPTANCE.match(line) for line in (text or "").splitlines()):
+        return "", []
+    paras = _paragraphs(text)
+    if not paras:
+        return "", []
+    lines = paras[-1].splitlines()
+    start = next((i for i, line in enumerate(lines) if _BULLET.match(line)), len(lines))
+    head = "\n".join(lines[:start]).strip()
+    if "```" in head or head.endswith(":"):
+        return "", []
+    intro = "\n\n".join(part for part in (*paras[:-1], head) if part)
+    bullets = _top_bullets("\n".join(lines[start:]))
+    if not intro or not all(
+            _NAMED_BULLET.match(b) and len([s for s in _SENTENCE_BREAK.split(b) if s.strip()]) >= 2
+            for b in bullets):
+        return "", []
+    names = [name for b in bullets for name in _command_names(b)]
+    if len(names) != len(set(names)):
+        return "", []
+    return intro, [(_paragraph_label(i, b), b) for i, b in enumerate(bullets, 1)]
+
+
+#: "each script", "In every category", "no script", "all four scripts": what the clause is
+#: about, read at its opening.
+_QUANTIFIED = re.compile(
+    r"^\s*(?:(?:in|for|on|with|from)\s+)?(?:each|every|all|no)\s+(?:of\s+)?(?:(?:the|these)\s+)?"
+    r"(?:(?:two|three|four|five|six|seven|eight)\s+)?([a-z]+)", re.IGNORECASE)
+
+#: "For each, …" with no noun: each of the clauses beside it (GRPH-3160).
+_FOR_EACH = re.compile(
+    r"^[\s*_]*(?:for|in|on)\s+each(?:\s+of\s+(?:these|them|the\s+above))?\s*,", re.IGNORECASE)
+
+
+def place_on_named_list(clauses: list[str], pieces: list[tuple[str, str]], intro: str,
+                        ) -> tuple[dict[str, list[str]], list[str], list[str]]:
+    """`(per piece, unplaced, unnamed)` for the clauses of a `named_list_split`.
+
+    A clause naming a bullet in backticks is that bullet's (`place_by_command`). One that
+    opens on each, every or no of something the intro says ("No script writes …") is about
+    all of them and goes on every piece. Otherwise it goes to the bullet with the most
+    words of the clause that no other bullet and not the intro says: "inventory" is one
+    scanner's word. A clause none of these decides is `unnamed`, placed as any
+    section-level clause is.
+    """
+    placed, unplaced, rest = place_by_command(clauses, pieces)
+    shared_words = _content_words(intro)
+    words = {heading: _content_words(body) - shared_words for heading, body in pieces}
+    own = {heading: mine.difference(*(w for h, w in words.items() if h != heading))
+           for heading, mine in words.items()}
+    unnamed: list[str] = []
+    for clause in rest:
+        lead = _PRECONDITION.match(clause)
+        about = [m.group(1).lower() for text in (clause, clause[lead.end():] if lead else "")
+                 if (m := _QUANTIFIED.match(text))]
+        if any(_content_words(word) & shared_words for word in about):
+            for heading, _body in pieces:
+                placed.setdefault(heading, []).append(clause)
+            continue
+        said = _content_words(clause)
+        hits = {heading: len(said & mine) for heading, mine in own.items()}
+        top = max(hits.values(), default=0)
+        best = [heading for heading, n in hits.items() if n == top]
+        if top and len(best) == 1:
+            placed.setdefault(best[0], []).append(clause)
+        else:
+            unnamed.append(clause)
+    order = {clause: i for i, clause in enumerate(clauses)}
+    for mine in placed.values():
+        mine.sort(key=order.__getitem__)
+    return placed, unplaced, unnamed
+
+
 def split_per_bullet(text: str) -> bool:
     """`section_pieces` cuts this section into its plain bullets (GRPH-3060).
 
@@ -11567,12 +11666,16 @@ def section_pieces(text: str) -> tuple[str, list[tuple[str, str]]]:
     """`(preamble, pieces)` an oversized section is split into.
 
     The section's own sub-headings and bold pieces when it has any (`split_pieces`);
-    otherwise its paragraphs (`paragraph_pieces`, GRPH-2402), so a frozen section written
-    as prose still gets a proposed split instead of a refusal nothing can answer.
+    otherwise the named bullets its prose introduces (`named_list_split`, GRPH-3160), or
+    its paragraphs (`paragraph_pieces`, GRPH-2402), so a frozen section written as prose
+    still gets a proposed split instead of a refusal nothing can answer.
     """
     preamble, real = split_pieces(section_groups(text))
     if real:
         return preamble, real
+    intro, named = named_list_split(text)
+    if named:
+        return intro, named
     paras = paragraph_pieces(text)
     if len(paras) >= 2:
         return "", paras
@@ -14839,6 +14942,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             # GRPH-2268. Pieces that list their own `Acceptance:` already say what the
             # `## Acceptance` list restates: a near-copy is not added again, and a clause
             # whose sentences belong to different pieces is not routed whole to one.
+            # GRPH-3160. "For each, a test is broken on purpose" is about the clauses
+            # beside it, so it goes wherever they go and is never a piece of its own.
+            for_each = [c for c in level if _FOR_EACH.match(c)]
+            level = [c for c in level if c not in for_each]
             inline_of = {heading: list(parse_acceptance(gbody)[0]) for heading, gbody in real}
             inline_rows = [(h, c) for h, cs in inline_of.items() for c in cs]
             level_split: dict[str, list[str]] = {}
@@ -14849,6 +14956,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             shared: list[str] = []
             if split_per_bullet(split_body):
                 by_command, shared, level = place_by_command(level, real)
+            elif real == named_list_split(split_body)[1]:
+                by_command, shared, level = place_on_named_list(level, real, preamble)
             placed = place_level_clauses(level, real, preamble)
             unplaced = [*shared, *placed.pop("", [])]
             for heading, mine in by_command.items():
@@ -14993,6 +15102,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             # remainder that carries them (its text and its paths are work); otherwise
             # it is framing like the rest.
             kept = [d for d in drafts if d["acceptance"]]
+            for d in kept:
+                d["own"] = [*d["own"], *for_each]
+                d["acceptance"] = [*d["acceptance"], *for_each]
+            if unplaced or not kept:
+                unplaced = [*unplaced, *for_each]
             to_remainder = [d for d in drafts
                             if unplaced and not d["acceptance"] and d["own_tp"]]
             folded = [d["heading"] for d in drafts
