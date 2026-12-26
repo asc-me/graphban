@@ -1,11 +1,5 @@
 {
-  "exceptions": [
-    {
-      "section": "Categories and the controls they evidence",
-      "rule": "5",
-      "reason": "The dry-run places only backend/app/security/secrets.py and does not set thin: the table backticks the category value `secrets`, and the closing note backticks `security`, which reads as that file's home directory. The file is the box's credential module, not a scanner. Listed until GRPH-3169 is fixed."
-    }
-  ],
+  "exceptions": [],
   "expected_links": [
     {
       "section": "S2. Scanner scripts",
