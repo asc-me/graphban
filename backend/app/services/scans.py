@@ -30,6 +30,7 @@ newest first, each naming what cleared and what is new against the row before it
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -45,7 +46,12 @@ from app.services.clustering import _match
 logger = logging.getLogger("graphban.scans")
 
 # Overlay categories — match docs/design/Stack.dc.html CAT list.
-CATEGORIES = ("security", "refactor", "stub", "deadcode", "coverage", "tests", "work")
+# The last four (GRPH-3159, P152 S1) evidence compliance controls; they are repo-wide, so
+# their cell is the repository root (scan_topology.REPO_CELL_CATEGORIES).
+CATEGORIES = (
+    "security", "refactor", "stub", "deadcode", "coverage", "tests", "work",
+    "secrets", "inventory", "config", "branch_protection",
+)
 CATEGORY_LABELS = {
     "security": "Security",
     "refactor": "Refactoring · complexity",
@@ -54,6 +60,10 @@ CATEGORY_LABELS = {
     "coverage": "Coverage · graph staleness",
     "tests": "Tests",
     "work": "Open work",
+    "secrets": "Secrets",
+    "inventory": "Dependency inventory",
+    "config": "Configuration · encryption · logging",
+    "branch_protection": "Branch protection",
 }
 
 SEVERITIES = ("crit", "critical", "high", "med", "medium", "low", "info")
@@ -88,6 +98,19 @@ _TEST_SCANNERS = frozenset({"pytest", "vitest", "jest", "junit", "tests"})
 _REFACTOR_SCANNERS = frozenset({"radon", "complexity", "eslint-complexity", "refactor"})
 _STUB_SCANNERS = frozenset({"stubscan", "stub", "partial"})
 _COVERAGE_SCANNERS = frozenset({"graphcheck", "coverage", "code-graph"})
+# Compliance categories (GRPH-3159). Each id names one established tool, or the category.
+_SECRETS_SCANNERS = frozenset({"secrets", "gitleaks", "trufflehog", "detect-secrets"})
+_INVENTORY_SCANNERS = frozenset({"inventory", "syft", "cdxgen", "cyclonedx"})
+_CONFIG_SCANNERS = frozenset({"config", "checkov", "kics"})
+_BRANCH_PROTECTION_SCANNERS = frozenset({"branch_protection", "branch-protection"})
+
+# A `config` record reads three things at once, each with its own state (GRPH-3159): a
+# control mapped to `encryption` is never evidenced by a clean `settings`.
+CONFIG = "config"
+CONFIG_SUB_RESULTS = ("settings", "encryption", "logging")
+# A sub-result the record did not name and has no finding in. Never clean.
+NOT_READ = "not_read"
+_SUB_PRODUCER_RESULTS = frozenset({"complete", "not_applicable", "incomplete", "tool_missing"})
 
 # scanner_id → category when `category` is omitted. There is no fallback: an unknown
 # scanner with no category is refused, because any default category lets one empty row
@@ -99,6 +122,10 @@ _INFERRED_CATEGORY: tuple[tuple[str, frozenset[str]], ...] = (
     ("deadcode", _DEADCODE_SCANNERS),
     ("coverage", _COVERAGE_SCANNERS),
     ("tests", _TEST_SCANNERS),
+    ("secrets", _SECRETS_SCANNERS),
+    ("inventory", _INVENTORY_SCANNERS),
+    ("config", _CONFIG_SCANNERS),
+    ("branch_protection", _BRANCH_PROTECTION_SCANNERS),
 )
 _TEST_COUNTS = ("passed", "failed", "skipped")
 
@@ -213,6 +240,7 @@ def _finding_row(
         fixed_version=fixed,
         kind=kind,
         count=count,
+        sub_result=_optional_str(raw.get("sub_result")),
     )
 
 
@@ -234,6 +262,8 @@ def _finding_dict(f: ScanFinding) -> dict:
         out["kind"] = f.kind
     if f.count is not None:
         out["count"] = f.count
+    if f.sub_result:
+        out["sub_result"] = f.sub_result
     return out
 
 
@@ -307,6 +337,71 @@ def _test_counts(raw: object) -> dict[str, int]:
     return out
 
 
+def _config_sub_results(
+    raw: object, rows: list[dict], result: str | None,
+) -> tuple[dict[str, str], str]:
+    """`(sub_results, outcome)` for a `config` record (GRPH-3159, P152 S1).
+
+    Each of settings / encryption / logging carries its own producer result. One the caller
+    did not name is `complete` when it has a finding (it was read) and `not_read` otherwise —
+    never clean. With no `sub_results` at all, `result='tool_missing'|'not_applicable'`
+    applies to all three (no tool; no recognised file). The record's own result is derived
+    from the three, and a `result` that disagrees with them is refused.
+    """
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"sub_results must be an object naming {list(CONFIG_SUB_RESULTS)}; nothing was stored"
+        )
+    unknown = sorted(set(raw) - set(CONFIG_SUB_RESULTS))
+    if unknown:
+        raise ValueError(
+            f"sub_results names {unknown}; a config record has only "
+            f"{list(CONFIG_SUB_RESULTS)}; nothing was stored"
+        )
+    given = (result or "").strip()
+    with_findings = {str(r.get("sub_result") or "").strip() for r in rows}
+    subs: dict[str, str] = {}
+    for name in CONFIG_SUB_RESULTS:
+        v = raw.get(name)
+        if v is None:
+            if not raw and given in ("tool_missing", "not_applicable"):
+                v = given
+            elif name in with_findings:
+                v = "complete"
+            else:
+                v = NOT_READ
+        else:
+            v = str(v).strip()
+            if v not in _SUB_PRODUCER_RESULTS:
+                raise ValueError(
+                    f"sub_results.{name} must be one of {sorted(_SUB_PRODUCER_RESULTS)} "
+                    f"(got {v!r}); nothing was stored"
+                )
+        if v in ("tool_missing", "not_applicable") and name in with_findings:
+            raise ValueError(
+                f"sub_results.{name} is {v!r} but findings name it; nothing was stored"
+            )
+        subs[name] = v
+    vals = set(subs.values())
+    if vals == {"not_applicable"}:
+        derived = "not_applicable"
+    elif vals == {"tool_missing"}:
+        derived = "tool_missing"
+    elif vals & {NOT_READ, "incomplete", "tool_missing"}:
+        derived = "incomplete"
+    else:
+        derived = "complete"
+    if given and given != derived:
+        raise ValueError(
+            f"result {given!r} disagrees with the config sub-results {subs}, which read "
+            f"{derived!r} — a sub-result that was not read is never clean. Name each of "
+            f"{list(CONFIG_SUB_RESULTS)} in sub_results; nothing was stored"
+        )
+    return subs, derived
+
+
 def record_scan(
     db: Session,
     *,
@@ -321,6 +416,7 @@ def record_scan(
     reported_by: str = "",
     tests: dict | None = None,
     result: str | None = None,
+    sub_results: dict | None = None,
 ) -> dict:
     """Record a scanner's report for `path` at `scanned_sha`.
 
@@ -329,6 +425,8 @@ def record_scan(
     Prior rows for the same (project, scanner_id, path) are kept: the newest is the
     cell, the older ones are its history (GRPH-1128).
     A tests-category scan also needs `tests` counts (see the module docstring).
+    A `config` scan carries `sub_results` and each finding names its `sub_result`
+    (see `_config_sub_results`).
     """
     sid = (scanner_id or "").strip()
     if not sid:
@@ -359,6 +457,16 @@ def record_scan(
                 f"(got keys {sorted(raw.keys())})"
             )
         _validate_finding_extra(i, raw)
+        sub = str(raw.get("sub_result") or "").strip()
+        if cat == CONFIG and sub not in CONFIG_SUB_RESULTS:
+            raise ValueError(
+                f"findings[{i}].sub_result must be one of {list(CONFIG_SUB_RESULTS)} on a "
+                f"config record (got {sub!r}); nothing was stored"
+            )
+        if cat != CONFIG and sub:
+            raise ValueError(
+                f"findings[{i}].sub_result is only for the config category, not {cat}"
+            )
 
     counts: dict[str, int] | None = None
     default_sev = "medium"
@@ -390,8 +498,16 @@ def record_scan(
     elif tests is not None:
         raise ValueError(f"tests counts are only for the tests category, not {cat}")
 
-    outcome = (result or "").strip()
-    if not rows:
+    subs: dict[str, str] | None = None
+    if cat == CONFIG:
+        subs, outcome = _config_sub_results(sub_results, rows, result)
+    elif sub_results is not None:
+        raise ValueError(f"sub_results are only for the config category, not {cat}")
+    else:
+        outcome = (result or "").strip()
+    if subs is not None:
+        pass  # derived from the three sub-results above, already checked against rows
+    elif not rows:
         if not outcome:
             raise ValueError(_EMPTY_FINDINGS_REFUSAL)
         if outcome == "incomplete":
@@ -430,6 +546,7 @@ def record_scan(
         reported_by=(reported_by or "").strip(),
         note=(note or "").strip(),
         result=outcome,
+        sub_results=json.dumps(subs, sort_keys=True) if subs is not None else "",
     )
     db.add(scan)
     stored = 0
@@ -457,6 +574,10 @@ def record_scan(
         "tests": counts,
         "reported_by": scan.reported_by,
         "scanned_at": scan.scanned_at.isoformat(),
+        **({"sub_results": _sub_states(scan, [
+            {"severity": _norm_sev(str(r.get("severity") or default_sev)),
+             "sub_result": str(r.get("sub_result") or "").strip()} for r in rows
+        ], sha)} if subs is not None else {}),
     }
 
 
@@ -539,8 +660,79 @@ def _newest_per_scanner_path(scans: list[CodeScan]) -> list[CodeScan]:
     return out
 
 
+def _stored_sub_results(scan: CodeScan) -> dict[str, str]:
+    """A config row's sub-results; one that is missing or unreadable is `not_read`."""
+    try:
+        raw = json.loads(getattr(scan, "sub_results", "") or "{}")
+    except (TypeError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    out = {}
+    for name in CONFIG_SUB_RESULTS:
+        v = raw.get(name)
+        out[name] = v if v in _SUB_PRODUCER_RESULTS else NOT_READ
+    return out
+
+
+def _sub_states(scan: CodeScan, findings: list[dict], head_sha: str) -> dict[str, dict]:
+    """Each config sub-result's own state and counts by severity (GRPH-3159).
+
+    Same states as a cell; `not_read` for one the record did not read. A clean `settings`
+    never stands in for `encryption` or `logging`.
+    """
+    head = (head_sha or "").strip()
+    stale = bool(head and scan.scanned_sha != head)
+    out: dict[str, dict] = {}
+    for name, result in _stored_sub_results(scan).items():
+        mine = [f for f in findings if f.get("sub_result") == name]
+        counts = {sev: 0 for sev in _SEV_ORDER}
+        for f in mine:
+            sev = _norm_sev(str(f.get("severity") or ""))
+            counts[sev] += 1
+        if result == NOT_READ:
+            state = NOT_READ
+        elif stale or (result == "complete" and not mine and not head):
+            state = "stale"
+        elif result != "complete":
+            state = result
+        else:
+            state = "has_findings" if mine else "clean_at_sha"
+        out[name] = {"state": state, "result": result, "findings": len(mine), "counts": counts}
+    return out
+
+
+# Worst first: how several config rows in one cell roll into one sub-result state.
+_SUB_STATE_ORDER = (
+    NOT_READ, "incomplete", "tool_missing", "stale", "has_findings", "not_applicable",
+    "clean_at_sha",
+)
+
+
+def _merge_sub_states(per_row: list[dict[str, dict]]) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for name in CONFIG_SUB_RESULTS:
+        cells = [r[name] for r in per_row if name in r]
+        if not cells:
+            continue
+        worst = min(cells, key=lambda c: _SUB_STATE_ORDER.index(c["state"]))
+        counts = {sev: sum(c["counts"][sev] for c in cells) for sev in _SEV_ORDER}
+        out[name] = {
+            "state": worst["state"], "result": worst["result"],
+            "findings": sum(c["findings"] for c in cells), "counts": counts,
+        }
+    return out
+
+
 def _state_for_scan(scan: CodeScan | None, findings: list[dict], head_sha: str) -> dict:
-    """Overlay cell state. Never defaults to clean."""
+    """Overlay cell state. Never defaults to clean. A config row also names its sub-results."""
+    out = _scan_state(scan, findings, head_sha)
+    if scan is not None and scan.category == CONFIG:
+        out["sub_results"] = _sub_states(scan, findings, head_sha)
+    return out
+
+
+def _scan_state(scan: CodeScan | None, findings: list[dict], head_sha: str) -> dict:
     if scan is None:
         return {
             "state": "never_scanned",
@@ -1066,6 +1258,21 @@ def scans_due(db: Session, project_id: str, *, head_sha: str = "") -> dict:
 
 
 def _merge_category_scans(
+    db: Session, scans: list[CodeScan], category: str, head_sha: str,
+    *, prefix: str, found: dict[str, list[dict]] | None = None,
+) -> dict:
+    """One overlay cell for a category; a config cell also carries its sub-results."""
+    mine = [s for s in scans if s.category == category]
+    if found is None:
+        found = _findings_by_scan(db, [s.id for s in mine])
+    cell = _merge_rows(db, mine, category, head_sha, prefix=prefix, found=found)
+    if category == CONFIG and mine:
+        cell["sub_results"] = _merge_sub_states(
+            [_sub_states(s, found.get(s.id, []), head_sha) for s in mine])
+    return cell
+
+
+def _merge_rows(
     db: Session, scans: list[CodeScan], category: str, head_sha: str,
     *, prefix: str, found: dict[str, list[dict]] | None = None,
 ) -> dict:

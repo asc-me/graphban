@@ -420,6 +420,7 @@ CORE_TOKENS = 9834  # GRPH-3113: -5, search_items also matches a question subjec
 # codegraph 1795 -> 1808 (GRPH-1819): describe_code gains `stale` and the omitted-summary rule.
 # Same +13 as MEASURED_TOKENS 18141 -> 18154; CORE_TOKENS does not move.
 # codegraph 1808 -> 1811 (GRPH-1845): describe_code gains `producer`; its description is trimmed.
+# codegraph 1811 -> 1819 (GRPH-3159): record_scan category enum gains four compliance categories; its description is trimmed.
 # fleet 1733 -> 1877 (GRPH-1856, P98 S3): `bench`. The whole bill is this tier.
 # fleet 1877 -> 1881 (GRPH-1857, P98 S4): `bench` suite actions.
 # prd 3863 -> 3864 (GRPH-1895): `decompose_prd` names `split_refused`. The whole bill is
@@ -449,7 +450,7 @@ CORE_TOKENS = 9834  # GRPH-3113: -5, search_items also matches a question subjec
 # is this tier; CORE_TOKENS does not move. MEASURED_TOKENS 21163 -> 21173 with it.
 # misc 3327 -> 3329 (GRPH-3156): `recommend_ruling` gains `purpose_conflict`, partly paid by
 # trimming its own description. CORE_TOKENS does not move. MEASURED_TOKENS 21168 -> 21169.
-TIER_TOKENS = {"prd": 3890, "codegraph": 1811, "fleet": 2302, "misc": 3329}
+TIER_TOKENS = {"prd": 3890, "codegraph": 1819, "fleet": 2302, "misc": 3329}
 # misc 3113 -> 3317 (GRPH-3107): `recommend_ruling`, the arbiter's recommendation.
 # misc 2975 -> 3114 (GRPH-3048): `request_review`. 3114 -> 3113 (GRPH-3049): `summary`, a
 # shorter description.
