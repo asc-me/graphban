@@ -28,7 +28,8 @@ It reads as `lost`, never as still running, and a resend then claims the call ag
 `create=true` that is the rerun GRPH-1995 already makes safe.
 
 A finished job answers one resend, within `RESUME_SECONDS` of finishing; the next identical
-call is a new decompose. A resend that finds the job already finished gets
+call is a new decompose. Reading the finished job through the GET collects it the same way:
+a result the caller has already read is not handed to its next identical call (GRPH-3172). A resend that finds the job already finished gets
 `computed_seconds_ago` with the result, because nothing was read again for it. The row
 stays readable by the GET for `RESULT_TTL_SECONDS`.
 """
@@ -465,11 +466,18 @@ def get_job(job_id: str) -> Job | None:
 
 def read_job(job: Job, prd_key: str) -> dict:
     """What the job has to say now, without waiting: its result when `done`, else a reply
-    whose `status` is `running` (with `pending: true`), `failed` (with `error`) or `lost`."""
+    whose `status` is `running` (with `pending: true`), `failed` (with `error`) or `lost`.
+
+    Reading a finished job collects it, as a resend that returns it does (GRPH-3172): the
+    caller has its outcome, so the next identical call is a new decompose and not this
+    result handed again — after a `create=true` in between, that result is out of date.
+    The row stays readable here by its id."""
     if job.state == "done":
+        _consume(job.id)
         return _public_result(job.result) | {"job": job.id}
     if job.state == "running":
         return _pending(job, prd_key)
     if job.state == "failed":
+        _consume(job.id)
         return _failed(job, prd_key)
     return _lost(job, prd_key)

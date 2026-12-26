@@ -202,6 +202,47 @@ def test_a_decompose_past_the_inline_wait_answers_pending_and_resumes(
                       headers=auth).status_code == 404
 
 
+def test_a_result_read_through_the_job_route_is_not_handed_to_the_next_call(
+        client, auth, monkeypatch):
+    """GRPH-3172: a dry run read by the GET is collected. After a `create=true` files the
+    sections, the same dry run again is a new decompose, not the proposals from before."""
+    prd = _prd(client, auth, "# S\n\n## Ingest\nread the feed\n\n## Transform\nnormalize\n")
+    approve_id(prd["id"])
+    gate, calls = threading.Event(), []
+    _slow_decompose(monkeypatch, gate, calls)
+    url = f"/api/prds/{prd['id']}/decompose"
+
+    first = client.post(url, headers=auth).json()
+    assert first["pending"] is True
+    job = first["job"]
+    gate.set()
+    read = _until(lambda: (lambda r: r if not r.get("pending") else None)(
+        client.get(f"{url}/jobs/{job}", headers=auth).json()))
+    assert read["job"] == job and len(read["proposals"]) == 2, read
+    assert _job_row(job).live_key is None
+
+    # A finished job nobody read still answers one resend, and says it is stored.
+    gate.clear()
+    unread = client.post(url, headers=auth).json()
+    assert unread["pending"] is True and unread["job"] != job
+    gate.set()
+    _await_job(unread["job"], "the unread dry run")
+    resent = client.post(url, headers=auth).json()
+    assert resent["job"] == unread["job"] and resent["computed_seconds_ago"] >= 0, resent
+
+    filed = _until(lambda: (lambda r: r if not r.get("pending") else None)(
+        client.post(url + "?create=true", headers=auth).json()))
+    assert len(filed["created"]) == 2, filed
+
+    again = _until(lambda: (lambda r: r if not r.get("pending") else None)(
+        client.post(url, headers=auth).json()))
+    assert again["job"] != job and "computed_seconds_ago" not in again, again
+    assert again["proposals"] == [], again  # both sections are covered now
+    assert calls == [False, False, True, False]
+    # The collected job is still readable by its id.
+    assert client.get(f"{url}/jobs/{job}", headers=auth).json()["job"] == job
+
+
 def test_mcp_decompose_past_the_inline_wait_answers_pending(client, auth, monkeypatch):
     """Through MCP the client gets an answer it can act on before its own timeout."""
     prd = _prd(client, auth, "# S\n\n## Ingest\nread the feed\n")
@@ -353,16 +394,16 @@ def test_a_resend_and_a_poll_on_another_worker_find_the_job(client, auth, monkey
     read = _until(lambda: (r := client.get(job_url + job, headers=auth).json())
                   and not r.get("pending") and r)
     assert len(read["created"]) == 2 and read["job"] == job
-
-    # The resend collects the result the other worker stored, and is told it is stored.
-    done = client.post(url, headers=auth).json()
-    assert done["job"] == job and len(done["created"]) == 2
-    assert done["computed_seconds_ago"] >= 0
-    assert calls == [True]
+    # Read through the GET is collected (GRPH-3172): the next identical call is a new
+    # decompose, and that create finds both sections filed and files nothing more.
+    assert _job_row(job).live_key is None
+    done = _until(lambda: (r := client.post(url, headers=auth).json())
+                  and not r.get("pending") and r)
+    assert done["job"] != job and done["created"] == [], done
+    assert "computed_seconds_ago" not in done
+    assert calls == [True, True]
     items = client.get("/api/items?project_id=core", headers=auth).json()
     assert len([i for i in items if i.get("prd_id") == prd["id"]]) == 2
-    # Handed out once: the next identical call is a new decompose.
-    assert _job_row(job).live_key is None
 
 
 def test_a_job_whose_worker_died_reads_lost_and_a_resend_claims_the_call(
