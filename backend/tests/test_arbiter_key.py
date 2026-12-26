@@ -402,3 +402,54 @@ def test_searches_and_related_work_come_back_as_material(client, bound):
     assert all(_OPEN not in r["id"] and _OPEN not in r["status"] for r in found)
     related = _ok(client, bound["key"], "related_work", {"id": bound["item"]})
     assert _OPEN in str(related) or "title" not in str(related)
+
+
+# ---- the app's purpose (GRPH-3156) -----------------------------------------------------------
+
+
+def _put_preamble(db, proj, body):
+    from app.services import design_sets
+
+    return design_sets.put_preamble(db, proj, body, None, created_by="user:test")[
+        "preamble_version"]
+
+
+def test_get_context_returns_the_questions_preamble_or_null(client, bound, proj, other_proj, db):
+    """An arbiter key's get_context returns the governing preamble of its question's project with its version, and null when that project has none."""
+    assert _ok(client, bound["key"], "get_context", {})["preamble"] is None
+    _put_preamble(db, other_proj, "## Purpose\nNOT THIS PROJECT")
+    assert _ok(client, bound["key"], "get_context", {})["preamble"] is None
+    v = _put_preamble(db, proj, "## Purpose\nA tracker for agent fleets.")
+    got = _ok(client, bound["key"], "get_context", {})["preamble"]
+    assert got["version"] == v and got["cut"] is False and "note" not in got
+    assert got["text"] == "## Purpose\nA tracker for agent fleets."
+    v2 = _put_preamble(db, proj, "## Purpose\nA newer statement.")
+    got = _ok(client, bound["key"], "get_context", {})["preamble"]
+    assert got["version"] == v2 and "newer" in got["text"]
+    # A person's own statement for this project: not fenced as somebody else's material.
+    from app.services import outside_review
+    assert outside_review.NEUTRAL_MATERIAL[0] not in str(got)
+
+
+def test_a_long_preamble_is_cut_and_the_reply_says_so(client, bound, proj, db):
+    """A preamble longer than the cap is cut, and the reply says that it was cut."""
+    from app.services import rulings
+
+    _put_preamble(db, proj, "## Purpose\n" + "x" * (rulings.PREAMBLE_CAP + 500))
+    got = _ok(client, bound["key"], "get_context", {})["preamble"]
+    assert len(got["text"]) == rulings.PREAMBLE_CAP and got["cut"] is True
+    assert f"cut at {rulings.PREAMBLE_CAP}" in got["note"]
+
+
+def test_other_keys_get_context_carries_no_preamble(client, watcher_key, proj, db):
+    """Any other key's get_context reply carries no preamble field."""
+    _put_preamble(db, proj, "## Purpose\nA tracker for agent fleets.")
+    assert "preamble" not in _ok(client, watcher_key, "get_context", {})
+    seat_key = client.post("/api/fleet/keys", json={"project_id": proj, "role": "worker"},
+                           headers={"X-API-Key": watcher_key}).json()["plaintext"]
+    assert "preamble" not in _ok(client, seat_key, "get_context", {})
+
+
+def test_the_arbiter_key_still_cannot_read_documents(client, bound):
+    _refused(client, bound["key"], "get_document", {"id": "x"})
+    _refused(client, bound["key"], "search_docs", {"query": "x"})

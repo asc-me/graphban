@@ -20,6 +20,12 @@ Your key is limited to this one question. Every other call is refused by a named
 
 `register_agent` with the enrolment code in the seat file you were given. Read the file; never print the code. Do not set `parent_agent_id`.
 
+## What the app is for
+
+Read this first. `get_context` returns `preamble`: the project's own statement of what the app is for, written by a person, with its `version`. It is `null` when the project has none. When `cut` is true the text was cut to fit, and `note` says where.
+
+Use it as a limit, never as proof. It is not a source kind: do not cite it in `sources`. A recommendation that rests only on it still says `nothing_recorded=true`. If the PRD leaves something open, the preamble does not settle it.
+
 ## What you read
 
 Read these, and nothing else:
@@ -64,6 +70,7 @@ One `recommend_ruling` call on your question, on its current version:
 - `would_change`: what fact or decision would change this recommendation.
 - `sources`: `[{kind, ref, quote}]`, the kinds `answer_wait` accepts. `kind` is `prd`, `memory` or `decision`; `ref` is the PRD key, shard id or decision key and must resolve; `quote` is the sentence you rely on. A reference that does not resolve refuses the whole recommendation.
 - `nothing_recorded=true` when no recorded sentence decides the question and the recommendation is your own judgement. Send it with no `sources`. The person sees that nothing recorded decides it.
+- `purpose_conflict`: one sentence on how your recommendation goes against what the app is for, when it does. Name a conflict rather than hide it. Leave it out when there is none. It is refused on a decline, and when the project has no preamble (`ruling.purpose_conflict_needs_preamble`). The server records which preamble version you read; you do not send it.
 
 There is one recommendation per version of a question. A second is refused (`ruling.one_per_version`). If the question changes, yours is no longer shown, and a new recommendation may be made on the new version.
 

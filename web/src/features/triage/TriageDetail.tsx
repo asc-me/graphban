@@ -382,6 +382,16 @@ function RulingCard({ r }: { r: TriageRuling }) {
       <p className="mt-1 text-small text-fg-2">{r.reason}</p>
       {r.would_change && <p className="mt-1 text-small text-muted">What would change it: {r.would_change}</p>}
       {r.nothing_recorded && <p className="mt-1 text-small text-muted">{r.nothing_recorded}</p>}
+      {r.purpose_conflict && (
+        <p data-testid="ruling-purpose-conflict" className="mt-1 text-small text-fg-2">
+          Goes against what the app is for: {r.purpose_conflict}
+        </p>
+      )}
+      {r.preamble_version === 0 && (
+        <p data-testid="ruling-no-preamble" className="mt-1 text-small text-muted">
+          {r.no_preamble || "The arbiter had no statement of what the app is for: this project has no preamble."}
+        </p>
+      )}
       {!!r.sources?.length && (
         <ul className="mt-1 space-y-0.5 text-small">
           {r.sources.map((s, i) => {

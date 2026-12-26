@@ -1461,6 +1461,13 @@ export interface TriageRuling {
   sources?: { kind: string; ref?: string; quote?: string }[];
   nothing_recorded?: string;
   model?: string;
+  /** GRPH-3156. The preamble version in force when made: 0 = the project had none; null =
+   *  made before the arbiter read the preamble (say neither). */
+  preamble_version?: number | null;
+  /** The arbiter's sentence on how this goes against what the app is for; "" when none. */
+  purpose_conflict?: string;
+  /** The sentence to show when the project had no preamble; "" otherwise. */
+  no_preamble?: string;
 }
 
 /** One arbiter child on the current version of a question. `same_model` is false when either model is blank. */

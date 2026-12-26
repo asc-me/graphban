@@ -1168,6 +1168,20 @@ def test_the_arbiter_skill_recommends_on_merge_order_send_back_and_release():
         assert kind not in decline
 
 
+def test_the_arbiter_skill_reads_the_apps_purpose_first_as_a_limit():
+    """GRPH-3156: the skill tells the arbiter to read the app's purpose first, to use it as a
+    limit and not as proof, and to name a conflict."""
+    body = " ".join(setup_mod.skill_source("graphban-arbiter").read_text(encoding="utf-8").split())
+    assert body.index("## What the app is for") < body.index("## What you read")
+    purpose = body[body.index("## What the app is for"):body.index("## What you read")]
+    assert "Read this first." in purpose and "`preamble`" in purpose
+    assert "Use it as a limit, never as proof." in purpose
+    assert "It is not a source kind" in purpose
+    rec = body[body.index("## The recommendation"):]
+    assert "`purpose_conflict`" in rec and "Name a conflict rather than hide it." in rec
+    assert "ruling.purpose_conflict_needs_preamble" in rec
+
+
 # ---- installing the supervisor -------------------------------------------------------------------
 
 def test_setup_installs_the_supervisor_without_asking(tmp_path, wired, monkeypatch):
