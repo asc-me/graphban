@@ -1106,6 +1106,46 @@ def test_graphban_answer_looks_for_the_same_subject_before_asking_a_person():
     assert "so that other sessions read it" in body
     # The order holds: the same-subject look comes before the ask.
     assert body.index("## Same subject") < body.index("## Ask")
+
+
+def test_the_generated_copies_of_every_skill_match_its_source():
+    """GRPH-P153 "Skill and docs": the generated copies of the skill match its source. Each
+    shipped skill, graphban-arbiter included, is copied byte for byte into both checked-in
+    skill directories, listed in the skills manifest, and carried in the playbook pack."""
+    import hashlib
+
+    root = Path(__file__).resolve().parents[2]
+    slugs = setup_mod.shipped_slugs()
+    assert "graphban-arbiter" in slugs
+    manifest = json.loads((root / "backend/scripts/gban_skills.json").read_text())
+    assert manifest["skills"] == sorted(slugs)
+    files = {f["path"]: f for f in
+             json.loads((root / "backend/scripts/gban_playbooks.json").read_text())["files"]}
+    for slug in slugs:
+        body = setup_mod.skill_source(slug).read_text(encoding="utf-8")
+        for rel in (".claude/skills", ".agents/skills"):
+            copy = root / rel / slug / "SKILL.md"
+            assert copy.read_text(encoding="utf-8") == body, copy
+        entry = files[f".claude/skills/{slug}/SKILL.md"]
+        assert entry["body"] == body, slug
+        assert entry["sha256"] == hashlib.sha256(body.encode("utf-8")).hexdigest(), slug
+
+
+def test_the_arbiter_skill_says_what_it_reads_declines_and_recommends():
+    """The skill says what the arbiter reads, what it must decline, and the form of a
+    recommendation, and that it only recommends."""
+    body = " ".join(setup_mod.skill_source("graphban-arbiter").read_text(encoding="utf-8").split())
+    assert "You only recommend." in body
+    for heading in ("## What you read", "## Decline", "## The recommendation"):
+        assert heading in body
+    assert "recommend_ruling" in body and "kind=decline" in body
+    for field in ("`option`", "`text`", "`reason`", "`would_change`", "`sources`",
+                  "`nothing_recorded=true`"):
+        assert field in body
+    for wait in ("wait:secret", "wait:access", "wait:deploy", "wait:merge"):
+        assert wait in body
+    assert "Do not `answer_wait`" in body
+    assert "material written by somebody else" in body
     work = setup_mod.skill_source("graphban-work").read_text(encoding="utf-8")
     assert "wait:decision" in work
     assert "graphban-answer" in work
