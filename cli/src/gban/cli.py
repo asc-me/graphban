@@ -3374,6 +3374,7 @@ def _resolve_named_project(args) -> None:
     """
     args.project_flag = bool(args.project)
     args.project_rows = []
+    args.project_unmatched = None
     named = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
     if not named or args.command in _NO_PROJECT_LOOKUP:
         return
@@ -3389,6 +3390,10 @@ def _resolve_named_project(args) -> None:
     if found is not None and found.get("id"):
         args.project = str(found["id"])
         args.project_rows = rows
+    elif found is None and isinstance(rows, list):
+        # Kept for the refusal: the server says only "project not found" (GRPH-3103).
+        source = "--project" if args.project else f"${config.PROJECT_ENV}"
+        args.project_unmatched = (named, source, rows)
 
 
 def _project_flag(args) -> bool:
@@ -3432,10 +3437,23 @@ def main(argv: list[str] | None = None) -> int:
     except Refused as exc:
         # The server's own words, unedited (D8). Its `hint` is already the machine-readable
         # next step, and re-wording it here would be a second definition of the rule.
-        out_mod.fail(f"{_name(args)} was refused by the server.", str(exc.detail),
-                     str(exc.hint) if exc.hint else
-                     "change what the server names, then run the same command again")
+        why, fix = str(exc.detail), (str(exc.hint) if exc.hint else
+                                     "change what the server names, then run the same command again")
+        unmatched = getattr(args, "project_unmatched", None)
+        if unmatched and exc.status == 404 and why == "project not found":
+            why, fix = _unmatched_project(*unmatched)
+        out_mod.fail(f"{_name(args)} was refused by the server.", why, fix)
         return EXIT_REFUSED
+
+
+def _unmatched_project(value: str, source: str, rows: list) -> tuple[str, str]:
+    """`(why, fix)` for a named project that is no readable project's id or tag."""
+    known = sorted(setup_mod.label(p) for p in rows if isinstance(p, dict))
+    listed = ", ".join(known[:output_mod.LIST_LIMIT])
+    if len(known) > output_mod.LIST_LIMIT:
+        listed += f", and {len(known) - output_mod.LIST_LIMIT} more"
+    return (f"project not found: {value!r}, from {source}, is no project you can read",
+            f"set {source} to a project's id or tag. You can read: {listed or 'none'}")
 
 
 def _no_session_why(exc: NoSession) -> str:

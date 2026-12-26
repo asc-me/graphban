@@ -265,3 +265,38 @@ def test_a_failure_with_no_reason_still_prints(capsys, why):
     """A server can refuse with an empty list of reasons; that was a LayoutError traceback."""
     output.fail("gban: the server refused the app map (HTTP 422).", why, "try again")
     assert "no reason was given" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("source", ["--project", "$GRAPHBAN_PROJECT"])
+def test_an_unmatched_project_names_the_value_its_source_and_what_could_be_meant(
+        monkeypatch, capsys, source):
+    """GRPH-3103: "project not found" alone did not say which value, or what to type instead."""
+    from gban import cli as cli_mod
+    from gban.client import Refused
+
+    rows = [{"id": f"p{i:02d}", "tag": f"T{i:02d}"} for i in range(12)]
+
+    class Client:
+        def call(self, method, path, body=None):
+            if path == "/api/projects":
+                return rows
+            raise Refused(404, "project not found")
+
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, **kw: Client())
+    monkeypatch.setattr(cli_mod, "_poll", lambda a: None)
+    monkeypatch.setattr(cli_mod, "_adopt_keys", lambda a: None)
+    argv = ["--server", "http://x", "seats"]
+    if source == "--project":
+        monkeypatch.delenv("GRAPHBAN_PROJECT", raising=False)
+        argv = ["--project", "nosuch", *argv]
+    else:
+        monkeypatch.setenv("GRAPHBAN_PROJECT", "nosuch")
+    for extra in ([], ["--json"]):
+        assert cli_mod.main([*argv, *extra]) == cli_mod.EXIT_REFUSED
+        got = capsys.readouterr()
+        assert got.out == ""
+        attention = got.err.split("Needs attention:")[1]
+        assert f"'nosuch', from {source}," in attention
+        assert f"set {source} to a project's id or tag" in attention
+        assert "p00 (T00)" in attention and "p09 (T09), and 2 more" in attention
+        assert "p10" not in attention
