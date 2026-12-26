@@ -207,16 +207,28 @@ def _link_notes_only(evidence) -> bool:
     )
 
 
+#: What may edit a PRD through a link, and how (GRPH-2914, GRPH-3115).
+LINKED_PRD_EDIT_HINT = (
+    f"{LINK_REACH_RULE}: over a live project link, in either direction, the project that "
+    "filed a PRD, or a project whose own PRD is joined to it by an accepted PRD link, may "
+    "edit its title and body until it is approved. Once the receiving project has taken it "
+    "up (left draft, a grill started, or an item filed), a body edit names one `section` "
+    "and carries the current `base_hash` from get_prd. Only the filing project withdraws, "
+    "and only before it is taken up. Nobody across the link sets status, grills, approves, "
+    "decomposes, closes or calls request_rebaseline: the receiving project does"
+)
+
+
 #: The hint a call back across a link carries (GRPH-2806, GRPH-2914). A link A→B lets B
 #: file a fix or a draft PRD on A; nothing else of A's is reached from B.
 REVERSE_FIX_HINT = (
     f"{LINK_REACH_RULE}: a project link lets either side file a fix (kind=fix) or a "
     "draft PRD (create_prd) on the other. The linked side may read back and add a note to "
     "a fix it filed, and edit or withdraw it until the linking project claims it. It may "
-    "read back a PRD it filed, and edit or withdraw it until the linking project grills, "
-    "approves or decomposes it, which only that project does. It does not read the linking "
-    "project's other items, PRDs or specs, and does not file a feature or a chore there: "
-    "work bigger than a fix is a PRD"
+    "read back a PRD it filed or one its own PRD is joined to by an accepted PRD link, and "
+    "edit it until it is approved. It does not read the linking project's other items, "
+    "PRDs or specs, and does not file a feature or a chore there: work bigger than a fix "
+    "is a PRD. " + LINKED_PRD_EDIT_HINT
 )
 
 
@@ -333,8 +345,7 @@ def through_link(db: Session, key: ApiKey, tool: str,
         "description, acceptance and touchpoints, withdrawing it, or adding a note. "
         "A fix can be filed in either direction: the linked project may file a "
         "fix back on the linking project. A draft PRD can be filed in either direction "
-        "too (create_prd): the side that filed it edits or withdraws it until the "
-        "receiving project grills, approves or decomposes it, which only that project does",
+        "too (create_prd). " + LINKED_PRD_EDIT_HINT,
     )
 
 
@@ -373,7 +384,8 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
             return (
                 f"{LINK_REACH_RULE}: the project link from {target} to {home} lets "
                 f"{home} file a fix or a draft PRD on {target} and read back or edit only "
-                f"what {home} filed there; {tool} on anything else of {target} needs a "
+                f"what {home} filed there, or a PRD joined to one of {home}'s by an "
+                f"accepted PRD link; {tool} on anything else of {target} needs a "
                 f"link from {home} to {target}, which a planner on {home} creates with "
                 f"create_project_link(to_project_id={target!r})"
             )
@@ -486,38 +498,80 @@ def linked_item_write(db: Session, key: ApiKey, item: Item, args: dict) -> str:
     return "note"
 
 
-def linked_prd_write(db: Session, key: ApiKey, prd: Prd, args: dict) -> str:
-    """What this `update_prd` may do to a PRD reached through a live link (GRPH-2914).
+#: Why a PRD edit through a link is refused once the PRD has frozen intent (GRPH-3115).
+LINKED_PRD_FROZEN_HINT = (
+    f"{LINK_REACH_RULE}: through a project link, a PRD is edited only until it is "
+    "approved. An approved or closed PRD, a withdrawn one, or one reopened by "
+    "request_rebaseline is read only from the other project: file a fix (kind=fix) or a "
+    "new PRD (create_prd) for further intent"
+)
 
-    ``text`` — title and body, on a PRD this project filed that the receiving project has
-    not taken up (`prds.taken_up`). ``withdraw`` — taking it back in that same window.
-    Never a status: the receiving project grills, approves and decomposes it. The whole
-    call is refused, so a body sent beside a status is not applied.
+def linked_prd_editor(db: Session, home: str, prd: Prd) -> str | None:
+    """Why `home` may edit `prd` across a link: ``filed`` or ``prd_link``, else ``None``.
+
+    ``filed`` — `home` filed it through the link. ``prd_link`` — a PRD of `home`'s own is
+    joined to it by an accepted PRD link (GRPH-3115). A pending, declined or unlinked PRD
+    link gives nothing. Whether a live project link joins the two is `through_link`'s.
+    """
+    if not home:
+        return None
+    if prd.filed_from_project_id == home:
+        return "filed"
+    from app.services import links as links_svc
+
+    if links_svc.accepted_prd_link_with(db, prd.id, home) is not None:
+        return "prd_link"
+    return None
+
+
+def linked_prd_write(db: Session, key: ApiKey, prd: Prd, args: dict) -> str:
+    """What this `update_prd` may do to a PRD reached through a live link.
+
+    Who (`linked_prd_editor`): the project that filed it, or a project whose PRD is joined
+    to it by an accepted PRD link. When: until it is approved — an approved or closed PRD,
+    or one with a baseline (reopened by `request_rebaseline`), is refused naming a fix or
+    a new PRD. What: ``text`` — title and body. Once the receiving project has taken it up
+    (`prds.taken_up`) a body edit names one `section` and carries `base_hash`.
+    ``withdraw`` — the filing project only, before it is taken up. Never a status, grill,
+    approval, decompose or close. The whole call is refused, so a body sent beside a
+    status is not applied (GRPH-2914, GRPH-3115).
     """
     from app.services import prds as prd_svc
     from app.services import project_links as project_links_svc
 
     home = key.project_id or ""
     target = prd.project_id
-    if prd.filed_from_project_id != home:
+    editor = linked_prd_editor(db, home, prd)
+    if editor is None:
         _refuse_link(
             home, target, "update_prd",
-            f"{LINK_REACH_RULE}: a link does not allow editing a PRD this project did not file",
+            f"{LINK_REACH_RULE}: a link does not allow editing a PRD this project did not "
+            "file and is not joined to by an accepted PRD link",
         )
     sent = _link_args_sent(args) - {"prd_id", "base_hash"}
     if sent - {"title", "body", "section", "withdraw"}:
         _refuse_link(
             home, target, "update_prd",
-            f"{LINK_REACH_RULE}: the filing project may edit the title and body of a PRD it "
-            "filed, or withdraw it. It never sets status: the receiving project grills, "
-            "approves and decomposes it",
+            f"{LINK_REACH_RULE}: through a link a PRD's title and body may be edited, and "
+            "a PRD this project filed withdrawn. It never sets status: the receiving project "
+            "grills, approves, decomposes and closes it, and only it calls request_rebaseline",
         )
-    if prd_svc.taken_up(db, prd):
+    if prd_svc.intent_frozen(db, prd):
+        _refuse_link(home, target, "update_prd", LINKED_PRD_FROZEN_HINT)
+    taken = prd_svc.taken_up(db, prd)
+    if "withdraw" in sent and (editor != "filed" or taken):
         _refuse_link(
             home, target, "update_prd",
-            f"{LINK_REACH_RULE}: once the receiving project grills, approves or decomposes a "
-            "PRD, or it is withdrawn, the filing project can only read it. Further intent is a "
-            "new PRD",
+            f"{LINK_REACH_RULE}: only the project that filed a PRD withdraws it, and only "
+            "before the receiving project takes it up (leaves draft, starts a grill or "
+            "files an item on it)",
+        )
+    if taken and "body" in sent and ("section" not in sent or not args.get("base_hash")):
+        _refuse_link(
+            home, target, "update_prd",
+            f"{LINK_REACH_RULE}: the receiving project has taken this PRD up, so a body "
+            "edit through the link names one `section` and carries the current `base_hash` "
+            "from get_prd. A whole-body replace is refused",
         )
     act = "withdraw" if "withdraw" in sent else "edit"
     row = project_links_svc.find(db, home, target)
