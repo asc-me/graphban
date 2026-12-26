@@ -119,3 +119,47 @@ def test_a_drain_that_used_an_org_gitlab_token_names_the_org_as_the_holder(_cloc
         "holder": "org", "identity": "the GitLab service account on acme (held by the org)"})
     assert "connector gitlab" in line
     assert "holder the org" in line
+
+
+# ---- GRPH-2878, P136 "Drains and CI": the drain's pull request opens on the holder's token ----
+
+_BOX_TOKEN = "ghs_the_holders_installation_token"
+
+
+def test_the_drains_pull_request_opens_with_the_holders_token(_clock, monkeypatch, tmp_path):
+    """Acceptance: the drain's pull-request path asks the holder for its token and the PR
+    opens on it. This host has no gh login of its own — like GitHub, the fake `gh` answers
+    only a process that carries the holder's token — so dropping the token call from that
+    path (`github_token.env()` in `propose._gh`, or `github_token.bind` before it) leaves the
+    pull request unopened and this test red."""
+    import subprocess
+
+    from gbfleet import propose
+
+    github_token.bind(_Box({
+        "token": _BOX_TOKEN, "expires_at": _EXPIRES, "repository": "acme/widgets",
+        "kind": "app", "connector": "github", "holder": "org",
+        "identity": "the GitHub App installation on acme (held by the org)"}),
+        agent_id="GRPH-A1", drain="main", host="box-a")
+    url = "https://github.com/acme/widgets/pull/42"
+    created: list[list[str]] = []
+
+    def fake_run(argv, **kw):
+        argv = list(argv)
+        if argv[:1] != ["gh"]:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        env = kw.get("env") or {}
+        if env.get("GH_TOKEN") != _BOX_TOKEN:
+            return subprocess.CompletedProcess(
+                argv, 4, "", "To get started with GitHub CLI, please run:  gh auth login\n")
+        if argv[1:3] == ["pr", "create"]:
+            created.append(argv)
+            return subprocess.CompletedProcess(argv, 0, url + "\n", "")
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(propose, "find", lambda: "/usr/bin/gh")
+    out = propose.propose(tmp_path, "gb/feature", "origin/main", title="t", body="b")
+
+    assert out.ok and out.url == url, out.reason
+    assert len(created) == 1
