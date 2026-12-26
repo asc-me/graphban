@@ -3981,14 +3981,18 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     from . import github_budget, github_rate, github_token, observe
 
     observe.touch_loop()
-    # GRPH-2633. While any budget is held the probe is not asked: its only consumer is the
-    # prune's "no credential vs unread" choice, and both answers read the same there. Unread
-    # is not "not logged in": the credential is fine; the allowance is what waits.
-    if github_rate.gate(repo) is not None:
-        return None
     if github_token.gh_refusal():
         # GRPH-2874. The holder gave no token and the person's login is not its stand-in:
         # unread, not "not logged in" — `gh auth login` is not the remedy.
+        return None
+    # GRPH-2633. While any budget is held the probe is not asked. Unread is not "not logged
+    # in": the credential is fine; the allowance is what waits. GRPH-3143: a login this run
+    # already confirmed is still that login, so the uncovered-head opener may try the
+    # budget that is not spent.
+    if github_rate.gate(repo) is not None:
+        if (github_budget.has_auth()
+                and github_budget.cached_auth(github_budget.host_of(repo)) is True):
+            return True
         return None
     host = github_budget.host_of(repo)
     if github_budget.cached_auth(host) is True:
@@ -4009,6 +4013,22 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     github_budget.store_auth(host, result)
     github_budget.note_call(("auth", "status"))
     return result
+
+
+def gh_hold(repo: Path | str, *, limit: str | None = None) -> str:
+    """The rate limit this host's `gh` waits on, with its reset, or "" (GRPH-3143).
+
+    Empty when no budget is held, and when a wait is not what stops `gh` here: it is not
+    installed, or the GitHub holder gave no token. `limit` names one budget ("rest" or
+    "graphql"); None is either.
+    """
+    from . import github_rate, github_token, propose
+
+    held = github_rate.gate(repo, limit=limit)
+    if held is None or not propose.find() or github_token.gh_refusal():
+        return ""
+    line = (held.stderr or "").splitlines()[0].removeprefix("rest create failed: ")
+    return f"GitHub {line}"
 
 
 #: How long a capability probe may block the until loop. A real push or a `gh`
@@ -4080,6 +4100,10 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
     if gh_not_authenticated(text):
         return False
     low = text.lower()
+    if "rate limit" in low:
+        # GRPH-3143. GitHub answers a spent allowance with a 403. That is not the 403 of a
+        # repo this login may not read, and reading it as one dropped a working `gh`.
+        return None
     if any(mark in low for mark in ("403", "404", "forbidden", "not found")):
         return False
     return None
