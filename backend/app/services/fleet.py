@@ -2119,7 +2119,10 @@ def _signin_refused(tool: str, why: str = "") -> NoReturn:
     """Refuse a signed-in client `tool`, naming `SIGNIN_RULE` (the one raise for the rule)."""
     from app.errors import Refused
 
-    raise Refused(403, f"{tool} is not available to a signed-in client{why}",
+    # GRPH-3074: the refusal itself says what CAN make the call, not only the hint — a
+    # client that renders the detail and drops the hint still tells its person the way on.
+    raise Refused(403, f"{tool} is not available to a signed-in client{why}; an API key "
+                       "or a fleet seat can make this call",
                   rule_id=SIGNIN_RULE,
                   hint="a signed-in client has no planner or worker role; use an API key "
                        "or a fleet seat for fleet work")

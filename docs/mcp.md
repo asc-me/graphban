@@ -366,13 +366,16 @@ enforcement point — a manifest can only fail to mention a tool, while the gate
 
 **A signed-in client holds no role** (GRPH-3073, GRPH-P148). The credential an MCP sign-in
 mints (`origin: oauth`) reports `eligible_roles: []` in `get_context`; on every other key an
-empty role list still means every role. It gets the core tools and the tool that asks for an
-outside review. It cannot join a fleet, claim work, sign off work or send work back, so an app
+empty role list still means every role. It gets the core tools only; the tool that asks for an
+outside review joins them when GRPH-P149 ships it. It cannot join a fleet, claim work, sign off work or send work back, so an app
 can never approve work it asked to have reviewed: `register_agent`, `claim_next`,
 `next_cluster`, `claim_cluster`, `claim_review`, `sign_off`, `bounce`, `release_item` and
 `delegate`, and every tool a role gates (`mint_enrolment`, `assign_role`, `retire_wave` among
 them), are left out of its tool list and refused when called, whatever `agent_id` it names.
-`update_item` may not write `done` or the branch for it.
+`update_item` may not write `done` or the branch for it. Each refusal names the rule
+`keys.signin_core_tools` and says that a signed-in client cannot make the call and that an API
+key or a fleet seat can (GRPH-3074). A connection approved read-only (`mcp:read`) lists only
+read tools, and a write tool it calls gets the same refusal a read-only API key gets.
 
 | Tool | Params | Does |
 | --- | --- | --- |
