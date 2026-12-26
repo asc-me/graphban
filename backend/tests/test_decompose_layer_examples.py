@@ -15,6 +15,7 @@ fails.
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 # GRPH-P140, approved v1.0. Embedded; a live fetch would test a different document.
 _P140 = """## Problem
@@ -197,7 +198,7 @@ def test_p140_quotes_layers_and_does_not_place_the_prd_page(client, auth, monkey
     prd = client.post("/api/prds", json={"title": "CI corpus", "body": _P140},
                       headers=auth).json()
     _describe(prd["id"], _NODES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     for proposal in dry["proposals"]:
         bare = [t for t in _paths(proposal) if _bare_root(t)]

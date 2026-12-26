@@ -25,6 +25,7 @@ from app.db import SessionLocal
 from app.models import Item
 from app.services import items as items_svc
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 BODY = ("# Sync Spec\n\n"
         "## Ingest\n\nread the feed\n\n"
@@ -38,7 +39,7 @@ def _prd(client, auth, body=BODY, title="Sync Spec"):
 def _decompose(client, auth, prd):
     from tests.prd_approve import approve_id
     approve_id(prd["id"])
-    return client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    return decompose(client, auth, prd["id"], create=True)
 
 
 def _edit(client, auth, prd, section, text):

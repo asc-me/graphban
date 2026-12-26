@@ -16,6 +16,7 @@ from app.services import code_graph
 from app.services import decompose as decompose_svc
 from app.services import items as items_svc
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 from tests.prd_approve import approve_id
 
 #: The fixture decompose's budget is a call count, not a duration (GRPH-2587).
@@ -582,7 +583,7 @@ def _consent_dry(client, auth, monkeypatch, sync=""):
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
     prd = client.post("/api/prds", json={
         "title": "Connectors", "body": _CONSENT_PRD.format(sync=sync)}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return dry, {p["section"]: p["depends_on"] for p in dry["proposals"]}
 
 
@@ -782,7 +783,7 @@ def test_a_project_without_backend_or_web_is_not_given_those_directories(
         code_graph.describe_code(db, project_id=pid, nodes=_SERVER_NODES)
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert "Test" in by and "The web page" in by, list(by)
     nodes = [n["path"] for n in _SERVER_NODES]
@@ -836,15 +837,14 @@ def test_a_ui_item_in_a_project_without_a_web_tree_reserves_no_directory(
     """
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
     prd = _designed_prd(client, auth, _SERVER_NODES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert len(dry["ui_items"]) == 1, dry["ui_items"]
     row = dry["ui_items"][0]
     assert row["touchpoints"] == []
     assert row["blocked"] is True and row["blocker"] == prd_svc._NO_TP_PROPOSED
 
     approve_id(prd["id"])
-    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true",
-                       headers=auth).json()
+    made = decompose(client, auth, prd["id"], create=True)
     db = SessionLocal()
     try:
         items = {it.title: it for it in
@@ -868,7 +868,7 @@ def test_a_ui_item_is_given_the_directory_the_projects_frontend_files_share(
          "summary": "Settings panel."},
     ]
     prd = _designed_prd(client, auth, nodes)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert len(dry["ui_items"]) == 1, dry["ui_items"]
     row = dry["ui_items"][0]
     assert row["touchpoints"] == ["client/app/pages/"]

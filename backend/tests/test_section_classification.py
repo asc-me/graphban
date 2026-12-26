@@ -34,6 +34,7 @@ from app.services.prds import (
     parse_sections,
     section_bodies,
 )
+from tests.decompose_call import decompose
 
 DOCS = pathlib.Path(__file__).resolve().parents[2] / "docs"
 
@@ -195,7 +196,7 @@ def test_decompose_does_not_propose_work_for_a_marked_section(client, auth):
                  "## Ingest\n\nread the feed\n\n"
                  "## Ground rules\n\n<!-- framing -->\n\nvocabulary only.\n"),
     }, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert [p["section"] for p in dry["proposals"]] == ["Ingest"]
 
 
@@ -273,7 +274,7 @@ def test_the_proposal_names_the_terms_that_drove_high(client, auth):
             "## The line\n\n" + _THE_LINE
         ),
     }, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert by["Onboarding flow layout"]["fidelity"] == "high"
     assert by["Onboarding flow layout"]["fidelity_terms"] == ["onboarding flow", "layout"]
@@ -294,7 +295,7 @@ def test_inline_design_pages_keep_the_section_low(client, auth):
             "Pages: Welcome, First project\n"
         ),
     }, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     prop = next(p for p in dry["proposals"] if p["section"] == "Onboarding flow layout")
     assert prop["fidelity"] == "low"
     assert prop["fidelity_terms"] == []
