@@ -195,16 +195,18 @@ def test_engine_evidence_already_on_is_refused_not_misfiled(engine_rule, client)
 
 
 # ---- End to end: `gban rules import` on a fixture repo (P92 D2 acceptance) -------------------
-# The CLI's half (cli/src/gban/rules.py, stdlib only) is loaded from its file, so the body this
-# test posts is exactly what `gban rules import` builds from a real git repo.
+# The CLI's half (cli/src/gban/rules.py, stdlib and gban.output only) is imported from the
+# checkout, so the body this test posts is exactly what `gban rules import` builds from a real
+# git repo. The backend's environment has no gban, so cli/src goes on the path.
 
-import importlib.util
+import importlib
 import pathlib
 import subprocess
+import sys
 
 import pytest
 
-_CLI_RULES = pathlib.Path(__file__).resolve().parents[2] / "cli/src/gban/rules.py"
+_CLI_SRC = pathlib.Path(__file__).resolve().parents[2] / "cli/src"
 OWNER = "alex@ascme-labs.com"
 
 FIXTURE = {
@@ -233,10 +235,9 @@ TWO_REVIEWS = {"required_pull_request_reviews": {"required_approving_review_coun
 
 
 def _cli_rules():
-    spec = importlib.util.spec_from_file_location("gban_cli_rules", _CLI_RULES)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    if str(_CLI_SRC) not in sys.path:
+        sys.path.insert(0, str(_CLI_SRC))
+    return importlib.import_module("gban.rules")
 
 
 def _git_repo(root, files):
