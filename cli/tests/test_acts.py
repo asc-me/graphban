@@ -261,9 +261,9 @@ def test_the_needs_a_project_refusal_quotes_a_command_the_parser_accepts(home, c
     with pytest.raises(SystemExit):
         main(["seats", "issue", "worker"])
     err = capsys.readouterr().err
-    quoted = re.search(r"run `(gban [^`]+)`", err)
+    quoted = re.search(r"--project to `(gban [^`]+)`", err)
     assert quoted, err
-    argv = shlex.split(quoted.group(1).replace("…", "core"))
+    argv = shlex.split(quoted.group(1)) + ["--project", "core"]
     ns = cli_mod._parser().parse_args(argv[1:])  # SystemExit(2) on the old text
     assert ns.command == "login" and ns.project == "core"
 

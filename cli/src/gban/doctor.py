@@ -22,6 +22,7 @@ from pathlib import Path
 
 from gban import config, gitignore
 from gban.client import Client, NoSession, Refused, Unreachable, authenticated
+from gban import output
 from gban.output import Detail, LayoutError, NotChecked, Output, Problem, Step, passes
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "UNKNOWN"
@@ -262,18 +263,18 @@ def offer_to_install(stream=None) -> bool:
         return False
     if not shutil.which("uv"):
         return False
-    print(f"gban: gbfleet is not installed here.", file=out)
+    output.progress("gban: gbfleet is not installed here.", out)
     try:
         answer = input(f"       run `{INSTALL_SUPERVISOR}` now? [y/N] ").strip().lower()
     except (EOFError, KeyboardInterrupt):
-        print("", file=out)
+        output.progress("", out)
         return False
     if answer not in ("y", "yes"):
         return False
     done = subprocess.run(INSTALL_SUPERVISOR.split())
     if done.returncode != 0:
-        print(f"gban: that install failed ({done.returncode}); nothing changed here.",
-              file=out)
+        output.progress(f"gban: that install failed ({done.returncode}); nothing changed here.",
+                        out)
         return False
     return bool(find_supervisor())
 

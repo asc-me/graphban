@@ -490,7 +490,7 @@ def test_a_partial_undo_prints_what_remains_and_how_to_finish(world, capsys, mon
 
     out = capsys.readouterr().out
     assert "did not finish" in out and "FAILED service harness bridge" in out
-    assert f"manifest kept: {path.parent}" in out and "adopt --undo` again" in out
+    assert f"manifest kept: {path.parent}" in out and "gban adopt --undo  # again" in out
 
 
 def test_a_failed_project_archive_keeps_the_manifest(world, capsys, monkeypatch):
@@ -1391,8 +1391,8 @@ def test_the_plan_prints_one_line_for_the_skills_and_verbose_every_file(world, c
 def test_the_first_lines_name_the_server_the_project_and_how_it_matched(world, capsys):
     assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines[1].strip() == f"server: {URL}"
-    assert lines[2].strip() == "project: core — named"
+    assert lines[3].strip() == f"server: {URL}"
+    assert lines[4].strip() == "project: core — named"
 
     assert _adopt() == 0
     out = json.loads(capsys.readouterr().out)
@@ -1402,14 +1402,14 @@ def test_the_first_lines_name_the_server_the_project_and_how_it_matched(world, c
 def test_a_matched_or_created_project_says_how(fresh, capsys):
     assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines[1].strip() == f"server: {URL}"
-    assert lines[2].strip().startswith("project: create repo (repo_url github.com/acme/repo) — will be created")
+    assert lines[3].strip() == f"server: {URL}"
+    assert lines[4].strip().startswith("project: create repo (repo_url github.com/acme/repo) — will be created")
 
     fresh["server"].listing = [{"id": "core", "name": "Core",
                                 "repo_url": "github.com/acme/repo"}]
     assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines[2].strip() == "project: core — matched the git remote 'github.com/acme/repo'"
+    assert lines[4].strip() == "project: core — matched the git remote 'github.com/acme/repo'"
 
 
 def test_a_grok_entry_another_repo_uses_is_named(world, capsys):

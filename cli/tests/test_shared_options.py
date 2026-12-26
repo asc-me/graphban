@@ -176,7 +176,7 @@ FILLED_IN = {c for c in PRINTED if c.startswith("gban {")}
 
 
 def test_the_sweep_finds_the_commands_that_failed():
-    assert {"gban setup --project <id>", "gban setup --project {value}",
+    assert {"gban setup --project {value}",
             "gban adopt --project <id>", "gban adopt --project {project}",
             "gban --project {project} setup", "gban swamp setup",
             "gban adopt --undo", "gban fleet -- --help"} <= set(PRINTED)

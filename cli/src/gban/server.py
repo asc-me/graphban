@@ -702,7 +702,7 @@ def pair(url: str, say) -> object:
 # ---- 10/11. setup and the harness bridge -------------------------------------------------------
 
 
-NEXT_STEP = "`cd <your repo> && gban adopt`"
+NEXT_STEP = "run `gban adopt` in your repository"
 
 
 def setup_here(client, url: str, repo: Path | None = None) -> tuple[list[dict], int, str]:

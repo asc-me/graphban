@@ -1,0 +1,14 @@
+exit 3
+--- stdout
+--- stderr
+gban whoami stopped: the sign-in is not valid.
+
+Needs attention:
+  - no stored session
+    gban login  # sign in again
+
+Details:
+  Stopped at: contacting the server for `gban whoami`
+
+Next:
+  gban login  # sign in again

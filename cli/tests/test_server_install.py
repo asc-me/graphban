@@ -616,7 +616,7 @@ def test_outside_a_checkout_the_next_step_names_gban_adopt(world, monkeypatch, c
     out, err = capsys.readouterr()
     assert code == 0, err
     assert world.setup_clients == ["R-paired"], "one project, outside a checkout: setup as before"
-    assert "next: `cd <your repo> && gban adopt`" in out
+    assert "next: run `gban adopt` in your repository" in out
 
 
 def test_several_projects_outside_a_checkout_point_at_gban_adopt_not_setup(tmp_path, monkeypatch):
@@ -630,7 +630,7 @@ def test_several_projects_outside_a_checkout_point_at_gban_adopt_not_setup(tmp_p
     monkeypatch.setattr(machine_mod, "send", lambda url, project, lines: [])
     lines, code, project = server_mod.setup_here(Two(), "http://gb.invalid")
     [line] = [l for l in lines if l["name"] == "project"]
-    assert "cd <your repo> && gban adopt" in line["detail"] and "gban setup" not in line["detail"]
+    assert "run `gban adopt` in your repository" in line["detail"] and "gban setup" not in line["detail"]
 
 
 @POSIX
@@ -645,7 +645,7 @@ def test_outside_a_checkout_install_names_adopt_all_for_the_folder(world, monkey
     out, err = capsys.readouterr()
     assert code == 0, err
     assert f"all 2 git checkouts in {folder}" in out
-    assert f"cd {folder} && gban adopt --all" in out
+    assert "run `gban adopt --all` there" in out
 
 
 @POSIX

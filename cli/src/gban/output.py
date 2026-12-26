@@ -155,6 +155,8 @@ class Detail:
     value: str = ""
     items: tuple[str, ...] = ()
     more: Step | None = None
+    #: A row another module already laid out (a table, a report): never re-wrapped.
+    verbatim: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.items, (list, set, frozenset)):
@@ -330,7 +332,7 @@ def render(out: Output, *, limit: int = LIST_LIMIT, width: int | None = None,
         lines += ["", heading(DETAILS, _CYAN)]
         for d in out.details:
             first, *command = _detail(d, limit)
-            lines += _wrap(first, width) + command
+            lines += _wrap(first, None if d.verbatim else width) + command
     if out.next:
         lines += ["", heading(NEXT, _CYAN)] + _steps(out.next)
     return "\n".join(lines)
@@ -357,3 +359,48 @@ def live_first(entries, *, live, recency, show_all: bool = False,
         return alive + [e for e in by_recency if not live(e)], 0
     shown = alive[:limit]
     return shown, len(entries) - len(shown)
+
+
+# ---- the only writers (PRD-151: every command's human output goes through this module) -------
+#
+# `test_output_guard.py` fails when another gban module prints. A command says what happened
+# with `say` or `fail`; the rest are for the few lines that are not a command's result.
+
+
+def say(result: str, *, problems=(), details=(), not_checked=(), next=(),
+        stream=None) -> None:
+    """Build one :class:`Output` and print it: the result line first, then the parts."""
+    emit(Output(result=result, problems=list(problems), details=list(details),
+                not_checked=list(not_checked), next=list(next)), stream)
+
+
+def fail(result: str, why: str, fix, *, details=(), next=(), stream=None) -> None:
+    """A command that did not do what was asked, on stderr: the outcome on the first line,
+    why under Needs attention, and the fix (a :class:`Step`, or a sentence) on its own line."""
+    emit(Output(result=result, problems=[Problem(why, fix)], details=list(details),
+                next=list(next)), stream if stream is not None else sys.stderr)
+
+
+def rows(lines) -> list[Detail]:
+    """Already laid out rows (a table, a report) as Details, one per line, blanks left out.
+    Leading spaces are kept, so columns and nesting survive."""
+    out = []
+    for block in lines:
+        out += [Detail(row.rstrip(), verbatim=True)
+                for row in str(block).splitlines() if row.strip()]
+    return out
+
+
+def progress(text: str, stream=None) -> None:
+    """One line saying what a command is doing while it runs; never its result."""
+    print(text, file=stream if stream is not None else sys.stderr, flush=True)
+
+
+def ask(question: str) -> None:
+    """A question on stderr, the cursor left after it for the answer."""
+    print(question, end="", file=sys.stderr, flush=True)
+
+
+def machine(text: str, stream=None, *, end: str = "\n") -> None:
+    """Output a program reads (JSON, a file's content), exactly as given: no layout."""
+    print(text, end=end, file=stream if stream is not None else sys.stdout, flush=True)
