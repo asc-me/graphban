@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from app import errors, spec_store
 from app.config import settings
-from app.models import DocumentChunk, Organization, Project, SyncState, SyncStorageConfig, utcnow
+from app.models import DocumentChunk, Organization, Project, SyncStorageConfig, utcnow
 from app.services import drive_sync
 from app.services import prds as prd_svc
 
@@ -226,8 +226,7 @@ def _scan(db: Session, project_id: str, root: str,
     """(rows, preview report) — what a run would do, computed read-only. A body is read only
     for an object whose hash differs from the one recorded at the last sync."""
     prds = prd_svc.list_prds(db, project_id=project_id)
-    states = {s.prd_id: s for s in db.scalars(
-        select(SyncState).where(SyncState.prd_id.in_([p.id for p in prds])))}
+    states = drive_sync.sync_states(db, project_id)
     store = store if store is not None else drive_sync.LocalFolderBackend(root)
     files = drive_sync.read_folder(store, drive_sync.PRDS_SUBDIR,
                                    known=drive_sync.known_hashes(states.values()))

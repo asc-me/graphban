@@ -185,7 +185,7 @@ export function SpecsLibraryView() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col" data-testid="specs-library">
+    <div className="flex h-full min-h-0 flex-col overflow-y-auto" data-testid="specs-library">
       <PlaceHeader
         viewName="Specs"
         purpose="PRDs, the preamble, design-set documents, reference documents and contracts. The filter narrows this list by id and title; the status chips narrow the PRDs; the search box searches their text."
@@ -219,7 +219,7 @@ export function SpecsLibraryView() {
           </div>
         )}
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-[24rem] flex-1 overflow-y-auto">
         {body}
         {activeId && !lib.isLoading && (
           <SyncStoragePanel

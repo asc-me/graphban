@@ -31,6 +31,7 @@ from app.models import (
     SyncLink,
     SyncOutbox,
     SyncProject,
+    SyncState,
     Verdict,
 )
 from app.security import secrets
@@ -311,6 +312,26 @@ def test_a_renumber_rewrites_every_reference_and_keeps_the_map(client, auth, db,
     status = client.get("/api/sync/status", headers=auth).json()
     still = [n for n in status["renumbers"] if n["project_id"] == home["id"]]
     assert [(n["old_id"], n["new_id"]) for n in still] == [("PRD-1", "PRD-9")]
+
+
+def test_a_renumber_moves_only_its_own_projects_sync_state(client, auth, db, monkeypatch):
+    """Both projects hold PRD-1 and both have synced (GRPH-3149)."""
+    _fake(monkeypatch)
+    _link(db)
+    home = _project(client, auth, "Sync Home")
+    other = _project(client, auth, "Sync Other")
+    for project in (home, other):
+        db.add(Prd(id="PRD-1", project_id=project["id"], number=1, title="Shared", body="b"))
+        db.add(SyncState(project_id=project["id"], prd_id="PRD-1", file_name="PRD-1.md",
+                         last_hash="h", object_hash="o"))
+    db.commit()
+    spec_ids.rewrite_prd_id(db, home["id"], "PRD-1", "PRD-9")
+    db.commit()
+    rows = {(s.project_id, s.prd_id): (s.file_name, s.last_hash, s.object_hash)
+            for s in db.scalars(select(SyncState))}
+    # The moved row forgets the object's hash: the file still names PRD-1 and is written again.
+    assert rows == {(home["id"], "PRD-9"): ("PRD-1.md", "h", ""),
+                    (other["id"], "PRD-1"): ("PRD-1.md", "h", "o")}
 
 
 def test_an_unlinked_box_never_rewrites_a_prd_id(client, auth, db):

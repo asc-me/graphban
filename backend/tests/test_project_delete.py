@@ -421,7 +421,7 @@ def test_a_project_recreated_under_the_same_name_finds_nothing_of_the_old_one(cl
                              every_seconds=60))
         db.add(CodeSyncState(project_id=pid, manifest={"a.py": "hash"}))
         db.add(SyncProject(local_project_id=pid, cloud_project_id="cloud-doomed"))
-        db.add(SyncState(prd_id=prd_id, file_name="spec.md", last_hash="h"))
+        db.add(SyncState(project_id=pid, prd_id=prd_id, file_name="spec.md", last_hash="h"))
         db.commit()
         harness.mark_card(db, user_id="u1", scope="project", scope_id=pid, card_key="card",
                           evidence_hash="e", action="dismiss")
@@ -451,7 +451,7 @@ def test_a_project_recreated_under_the_same_name_finds_nothing_of_the_old_one(cl
         assert db.get(WatcherReport, (pid, "GRPH-stuck")) is None
         assert db.get(CodeSyncState, pid) is None  # else: "your code graph is already pushed"
         assert db.get(SyncProject, pid) is None  # else: mapped to a cloud project it never chose
-        assert db.get(SyncState, prd_id) is None
+        assert db.get(SyncState, (pid, prd_id)) is None
         assert not list(db.scalars(select(Prd.id).where(Prd.project_id == pid)))
         marks = {m.scope_id for m in db.scalars(select(RecommendationMark))}
         assert pid not in marks and "core" in marks
