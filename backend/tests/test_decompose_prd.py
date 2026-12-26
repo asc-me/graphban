@@ -2635,6 +2635,13 @@ def test_a_rerun_after_a_cut_off_create_writes_every_previewed_link(
     with pytest.raises(TimeoutError):
         prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), create=True)
     monkeypatch.setattr(items_svc, "create_item", real)
+    # GRPH-3139. A create is one transaction: the cut-off call filed nothing, so a retry
+    # cannot file anything twice.
+    assert list(db.scalars(select(Item).where(Item.prd_id == prd["id"]))) == []
+    # S1 covered by an earlier call, or a person, before the rerun (GRPH-1995).
+    s1_body = next(p for p in preview["proposals"] if p["section"] == s1)
+    real(db, title=s1_body["title"], description=s1_body["description"],
+         project_id=prd["project_id"], prd_id=prd["id"], prd_section=s1, kind="feature")
     first = list(db.scalars(select(Item).where(Item.prd_id == prd["id"])))
     assert [it.prd_section for it in first] == [s1]
 
@@ -3573,6 +3580,127 @@ def test_a_refused_section_that_gains_pieces_is_split_and_supersedes_its_item(cl
         _assert_resplit(db, prd_id, blocked, report, out)
     finally:
         db.close()
+
+
+def test_a_refused_link_move_keeps_the_tasks_the_call_filed(client, auth):
+    """GRPH-3139. A link the re-split cannot move is refused; the call's tasks stay filed.
+
+    Report depends on the refused item, and the caller makes the section depend on Report,
+    so moving Report's link onto the pieces would be a cycle. `_supersede_refused` rolled
+    the session back on that refusal. Create is one transaction, so the rollback dropped
+    every task the call had filed, and the reply still named them as created. The rows
+    are read from a second session: the first one's identity map would answer for rows
+    that were never committed.
+    """
+    from app.db import SessionLocal
+    from app.models import Item, Link
+    from sqlalchemy import select
+
+    db, prd_id, blocked, report = _refused_then_reshaped(client, auth)
+    try:
+        out = prd_svc.decompose(
+            db, prd_svc.get_prd(db, prd_id), create=True, touchpoints=_RESPLIT_TPS,
+            add_links=[{"section": "Savings measure", "depends_on": "Report"}])
+        blocked_id, report_id = blocked.id, report.id
+    finally:
+        db.close()
+    assert len(out["created"]) == 2
+    other = SessionLocal()
+    try:
+        pieces = [other.get(Item, i) for i in out["created"]]
+        assert all(p is not None for p in pieces), out["created"]
+        assert {p.prd_section for p in pieces} == {"Savings measure"}
+        old = other.get(Item, blocked_id)
+        assert old.status == "done" and old.resolution["kind"] == "superseded"
+        [entry] = out["superseded"]
+        assert entry["resolved"] is True and entry["refused"] == ""
+        assert sorted(entry["pieces"]) == sorted(p.key for p in pieces)
+        # Both moves were cycles: refused and named, and nothing was written for them.
+        assert entry["links_moved"] == []
+        assert {(r["a"], r["b"]) for r in entry["links_refused"]} == {
+            (report_id, p.id) for p in pieces}
+        for piece in pieces:
+            assert other.scalars(select(Link).where(
+                Link.a == report_id, Link.b == piece.id)).first() is None
+            # The link the caller asked for is written.
+            assert other.scalars(select(Link).where(
+                Link.a == piece.id, Link.b == report_id,
+                Link.type == "dependency")).first() is not None
+        # Every link the reply names exists.
+        keys = {r.key: r.id for r in other.scalars(select(Item).where(Item.prd_id == prd_id))}
+        for row in out["links"]:
+            assert other.scalars(select(Link).where(
+                Link.a == keys[row["a"]], Link.b == keys[row["b"]],
+                Link.type == "dependency")).first() is not None, row
+    finally:
+        other.close()
+
+
+def test_a_superseded_item_is_enriched_after_the_create_commits(client, auth, monkeypatch):
+    """GRPH-3139. Closing the refused item schedules its enrichment (the judge and the
+    lesson extractor), which runs on a session of its own. Run inline, inside the create's
+    one transaction, that session read the item as still blocked, and on Postgres its
+    first write waited on the project row the create had locked while the create waited
+    for it: CI's Postgres shards timed out with no failing test. It runs after the commit.
+
+    The fake reads through a second session, as the real one does, and writes nothing, so
+    this fails on both engines without hanging. Sabotage: drop `defer=defer` from
+    `_supersede_refused`'s `resolve_item` call and it sees a blocked item and no pieces.
+    """
+    from app.db import SessionLocal
+    from app.models import Item
+    from app.services import items as items_svc
+    from sqlalchemy import select
+
+    db, prd_id, blocked, _report = _refused_then_reshaped(client, auth)
+    seen: list[tuple] = []
+
+    def enrich(item_id):
+        own = SessionLocal()
+        try:
+            row = own.get(Item, item_id)
+            pieces = [r for r in own.scalars(select(Item).where(Item.prd_id == prd_id))
+                      if r.prd_section == "Savings measure" and r.id != item_id]
+            seen.append((item_id, row.status, len(pieces)))
+        finally:
+            own.close()
+
+    monkeypatch.setattr(items_svc, "enrich_completed_item", enrich)
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), create=True,
+                                touchpoints=_RESPLIT_TPS)
+        assert len(out["created"]) == 2
+        assert seen == [(blocked.id, "done", 2)]
+        assert "create.after_commit" in out["timings"]["phases"]
+    finally:
+        db.close()
+
+
+def test_a_failed_job_after_the_commit_does_not_unfile_the_tasks(client, auth, monkeypatch):
+    """The tasks are committed before the deferred jobs run; one that raises is logged."""
+    from app.db import SessionLocal
+    from app.models import Item
+    from app.services import items as items_svc
+
+    db, prd_id, blocked, _report = _refused_then_reshaped(client, auth)
+
+    def enrich(item_id):
+        raise RuntimeError("the judge is down")
+
+    monkeypatch.setattr(items_svc, "enrich_completed_item", enrich)
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), create=True,
+                                touchpoints=_RESPLIT_TPS)
+        blocked_id = blocked.id
+    finally:
+        db.close()
+    other = SessionLocal()
+    try:
+        assert len(out["created"]) == 2
+        assert all(other.get(Item, i) is not None for i in out["created"])
+        assert other.get(Item, blocked_id).status == "done"
+    finally:
+        other.close()
 
 
 def test_splits_on_a_reshaped_refused_section_files_the_named_pieces(client, auth):
