@@ -3115,17 +3115,21 @@ def _poll(args) -> None:
         # the top of the repository.
         repo = playbooks.checkout(Path.cwd())
         if repo is None:  # not in a checkout: there is nowhere the agent files belong
+            # Not a failure, so only `update`, which asked for the poll, says it.
             result = {"note": "not inside a git checkout; nothing to refresh"}
         else:
             project = config.resolve(args.project, config.PROJECT_ENV, "project")
             result = playbooks.poll(url, repo, force=args.command == "update", project=project)
     except Exception as exc:  # a poll must not break the verb the person typed
-        result = {"note": f"poll skipped: {exc}"}
+        result = {"failed": True, "note": f"poll skipped: {exc}"}
     args.poll_result = result
     if args.command == "doctor":
         return  # doctor reports it as its own line, saying whether it looked just now
-    if "polled" not in result and args.command != "update":
-        return  # nothing was checked; a non-update verb stays quiet about it
+    if args.command != "update":
+        # The poll line is shown only when the poll failed or changed something (PRD-151).
+        changed = bool(result.get("written") or result.get("kept") or result.get("gone"))
+        if not (result.get("failed") or changed):
+            return
     if args.command == "update" or not args.as_json:
         print(f"{PROG}: {result['note']}",
               file=sys.stdout if args.command == "update" else sys.stderr)

@@ -1761,6 +1761,93 @@ def test_the_default_plan_is_at_most_25_lines_names_the_project_and_verbose_list
     assert ".gitignore" in verbose and "/SKILL.md" in verbose
 
 
+# ---- GRPH-3100: the 25-line limit covers the whole plan; problems are never cut to fit --------
+
+PLAN_LINES = 25
+
+
+def _plan_text(capsys, *extra: str) -> str:
+    """The plan as a person reads it: `gban adopt` with no --json, through `cli.main`."""
+    capsys.readouterr()
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report",
+                         *extra]) == 0
+    return capsys.readouterr().out
+
+
+def test_a_large_repository_does_not_make_the_default_plan_longer(world, capsys):
+    """Each list that grows with the repository is a count in the default plan: the files the
+    adopt writes, the pack paths left as they are, the repo's own config, what stays outside."""
+    repo, server = world["repo"], world["server"]
+    server.pack = {"git_sha": "abc", "files": []}
+    small = _plan_text(capsys).splitlines()
+
+    n = 40
+    own = {f".cursor/rules/own{i:02}.mdc": f"---\nalwaysApply: true\n---\nmine {i}\n"
+           for i in range(n)}
+    _commit(repo, own)
+    server.pack = {"git_sha": "abc", "files": [
+        {"kind": "loop", "path": rel, "body": "pack rule\n"} for rel in own]}
+    server.recommendation["kept_outside"] = [
+        {"path": f"docs/guide{i:02}.md", "lines": "1-4", "label": f"guidance {i}",
+         "bucket": "guidance"} for i in range(n)]
+
+    text = _plan_text(capsys)
+    lines = text.splitlines()
+    assert _adopt() == 0
+    plan = json.loads(capsys.readouterr().out)["plan"]
+    # The repository really is large: each of these lists alone is longer than the limit.
+    assert len(plan["repo_files"]) > PLAN_LINES and len(plan["kept"]) == n
+    assert len(plan["detected"]) >= n and len(plan["outside"]) >= n
+    assert len(lines) <= PLAN_LINES, text
+    assert len(lines) == len(small), "a larger repository made the default plan longer"
+    # Counted, not listed.
+    new = sum(1 for f in plan["repo_files"] if f["state"] == "new")
+    assert any(l.strip().startswith(
+        f"Repository: {len(plan['repo_files'])} files ({new} new, "
+        f"{len(plan['repo_files']) - new} edited)") and f"{n} of yours left as they are" in l
+        for l in lines), text
+    assert f"  Stays outside Graphban: {len(plan['outside'])} items" in lines
+    assert "own00.mdc" not in text and "docs/guide00.md" not in text
+    # --verbose is where each one is listed, and it is not held to the limit.
+    verbose = _plan_text(capsys, "--verbose")
+    assert len(verbose.splitlines()) > PLAN_LINES
+    assert ".cursor/rules/own00.mdc  kept: yours" in verbose and "docs/guide00.md" in verbose
+
+
+def test_problems_are_never_cut_to_fit_so_a_plan_with_many_runs_over(world, capsys):
+    repo = world["repo"]
+    world["server"].pack = {"git_sha": "abc", "files": []}
+    (repo / ".cursor" / "rules").mkdir(parents=True)
+    drafts = [f".cursor/rules/draft{i:02}.mdc" for i in range(30)]
+    for rel in drafts:
+        (repo / rel).write_text("---\nglobs: *.ts\n---\n", encoding="utf-8")
+
+    text = _plan_text(capsys)
+
+    lines = text.splitlines()
+    assert len(lines) > PLAN_LINES
+    attention = text[text.index("Needs attention:"):text.index("Details:")]
+    for rel in drafts:
+        assert f"{rel} is in the working tree only" in attention, rel
+    assert attention.count("commit it before --apply") == len(drafts)
+    # The problem that was there before the thirty is still printed too.
+    assert "replaces the entry" in attention
+    # Only the problems run over: the details and the commands stay the short summary.
+    rest = lines[lines.index("Details:"):]
+    assert len(rest) <= 12, rest
+
+
+def test_a_server_url_with_shell_characters_prints_as_one_quoted_command(world, capsys):
+    """Building the plan used to stop on LayoutError: the `&` inside the quoted URL was read
+    as shell syntax."""
+    url = "http://h/?a=1&b=2;c=3"
+    capsys.readouterr()
+    assert cli_mod.main(["--server", url, "--project", "core", "adopt", "--no-report"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    apply = f"  gban adopt --server '{url}' --project core --no-report --apply  # "
+    assert [l for l in lines if l.startswith(apply)], lines[-3:]
+
+
 def test_an_adopt_that_fails_after_the_project_is_created_names_the_step_and_the_commands(
         fresh, capsys, monkeypatch):
     monkeypatch.setattr(cli_mod.rules_mod, "import_body", lambda repo: (

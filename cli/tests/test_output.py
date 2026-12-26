@@ -204,6 +204,34 @@ def test_wrap_to_width_never_wraps_a_command():
             assert len(line) <= 60
 
 
+def test_step_refuses_pipes_and_shell_syntax():
+    import pytest
+    from gban.output import LayoutError, Step
+    for bad in ("gban seats | head", "gban doctor > out.txt", "echo `id`", "echo $(id)",
+                "gban doctor &"):
+        with pytest.raises(LayoutError):
+            Step(bad, "does a thing")
+    assert Step("gban doctor", "checks").command == "gban doctor"
+
+
+def test_step_reads_shell_syntax_as_a_shell_does_quoted_text_is_one_word():
+    """A shell-quoted word is not syntax: `shlex.quote` output for a URL with `&` or `;` in it
+    is one plain command. What a shell still runs inside double quotes is still refused."""
+    import shlex
+    for word in ("http://h/?a=1&b=2", "http://h/?a=1;b=2", "a|b", "a>b", "it's & more",
+                 "a && b", "say `hi`", "cost $(1)"):
+        cmd = f"gban adopt --server {shlex.quote(word)} --apply"
+        assert Step(cmd, "make these changes").command == cmd
+    assert Step('gban adopt --server "http://h/?a=1&b=2"', "plans").command
+    assert Step("gban adopt --server http://h/?a=1\\&b=2", "plans").command
+    for bad in ('echo "$(id)"', 'echo "`id`"', "gban doctor 'a' | head", "echo 'a' && echo b",
+                "gban doctor '&' &", "echo 'a' ; echo b", "echo 'a\nb'",
+                # A quote never closed quotes nothing: the rest is still read.
+                "echo 'a | sh", 'echo "a | sh', "echo it's | sh"):
+        with pytest.raises(LayoutError):
+            Step(bad, "does a thing")
+
+
 def test_not_checked_is_wrapped_and_its_heading_styled_like_the_other_parts():
     out = output.Output(not_checked=[output.NotChecked("the server " * 8, "no network")])
     plain = output.render(out, width=30)
