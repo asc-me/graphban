@@ -1,0 +1,10 @@
+exit 0
+--- stdout
+gban: pat@example.invalid at http://gb.invalid
+
+Details:
+  Project: project core (the stored default; this directory matches no project)
+
+Next:
+  gban doctor  # check that everything is wired up
+--- stderr

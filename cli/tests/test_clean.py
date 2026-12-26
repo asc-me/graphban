@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 from pathlib import Path
 
 import pytest
-from gban import clean, cli
+from gban import clean, cli, output
 from gban import clean_branches as cb
 from gban import clean_worktrees as cw
 
@@ -105,7 +106,7 @@ def test_dry_run_changes_nothing_and_lists_candidates_with_reasons(world):
     assert kept["open-pr"] == cb.R_OPEN_PR
     assert [b["name"] for b in data["kept"]["local_only"]] == ["mine"]
     assert data["totals"]["branches"] == 3 and data["totals"]["worktrees"] == 2
-    text = "\n".join(clean.render(data))
+    text = output.render(clean.layout(data))
     assert "dry run: nothing changed" in text and "totals:" in text
 
 
@@ -160,7 +161,7 @@ def test_apply_writes_the_backup_before_the_first_removal(world, monkeypatch, tm
     refs = git(world["repo"], "for-each-ref", "--format=%(refname:short)", "refs/heads")
     assert set(refs.split()) == {"main", "open-pr", "mine"}
     assert (world["tmp"] / "wt-dirty" / "scratch").exists()
-    text = "\n".join(clean.render(data))
+    text = output.render(clean.layout(data))
     assert data["backup"] in text and "git branch <name> <sha>" in text
 
     # Restoring is `git branch <name> <sha>`; the worktree is re-made from it.
@@ -258,4 +259,31 @@ def test_forge_failure_is_named_and_only_ancestors_are_candidates(world):
         raise cb.ForgeError("gh pr list exited 1: auth")
     data = clean.run(world["repo"], fetch=down, live_paths=list)
     assert [b["name"] for b in data["candidates"]["branches"]] == ["merged"]
-    assert "auth" in "\n".join(clean.render(data))
+    assert "auth" in output.render(clean.layout(data))
+
+
+def test_the_first_line_is_the_outcome_and_the_apply_is_a_next_step(world, monkeypatch, capsys):
+    """The base was the first line, and the outcome the last (GRPH-3096)."""
+    monkeypatch.setattr(cli.clean_mod, "run", lambda start, **k: _run(start, world, **k))
+    repo = str(world["repo"])
+    assert cli.main(["clean", "--repo", repo]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == ("gban clean: dry run: nothing changed; would remove 2 worktree(s) and "
+                        "3 branch(es)")
+    # The same repository: without --repo the printed command would clean another one.
+    assert lines[-2:] == ["Next:", f"  {shlex.join(['gban', 'clean', '--repo', repo, '--apply'])}"
+                                   "  # remove the candidates"]
+    assert cli.main(["clean", "--repo", repo, "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert out.splitlines()[0] == "gban clean: removed 2 worktree(s) and 3 branch(es)"
+    assert "Next:" not in out
+
+
+def test_a_forge_failure_needs_attention_and_nothing_to_remove_has_no_next(world):
+    def down(_repo):
+        raise cb.ForgeError("gh pr list exited 1: auth")
+    data = clean.run(world["repo"], fetch=down, live_paths=list)
+    [problem] = clean.layout(data).problems
+    assert "auth" in problem.text
+    data["totals"].update(worktrees=0, branches=0)
+    assert clean.layout(data).next == []

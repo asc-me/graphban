@@ -1,0 +1,22 @@
+exit 0
+--- stdout
+Adopt TMP/repo: project core will be used. Nothing is written until --apply.
+
+Needs attention:
+  - TMP/home/.grok/config.toml: replaces the entry elsewhere uses (/somewhere/else/repo); that repo's Grok will point here until it is re-adopted
+    fix: run the adopt again in that repo when it should have its entry back
+  - pack paths: unknown: the server's pack could not be read, so it is not known which of your files the pack leaves as they are
+    gban doctor  # check the server and its pack
+
+Details:
+  Server: http://gb.invalid
+  Repository: N files (N new, 2 edited), 9 .gitignore lines
+  Home config: 4 entries added or replaced
+  Services: supervisor (install), harness bridge (not here), code map service (install)
+  Rules: level Standard, applied observing
+  Stays outside Graphban: 4 items
+
+Next:
+  gban adopt --server http://gb.invalid --project core --no-report --verbose  # step 1 of 2; optional: list every file it will change
+  gban adopt --server http://gb.invalid --project core --no-report --apply  # step 2 of 2; make these changes
+--- stderr

@@ -126,7 +126,7 @@ def test_a_no_to_apply_writes_nothing(guided, capsys):
     out = capsys.readouterr()
     assert "nothing was applied and nothing written" in out.err
     # The command it names is the one that applies the plan just shown (GRPH-3094).
-    assert "`gban adopt --no-report --apply` applies this plan" in out.err
+    assert "  gban adopt --no-report --apply  # apply this plan" in out.err
 
 
 def test_a_no_to_install_runs_nothing_and_prints_the_command(guided, capsys):
@@ -138,7 +138,7 @@ def test_a_no_to_install_runs_nothing_and_prints_the_command(guided, capsys):
 
     assert state["installs"] == [] and state["pairs"] == []
     assert _tree(repo, home) == before
-    assert "`gban server install`" in capsys.readouterr().err
+    assert "  gban server install  # " in capsys.readouterr().err
     assert config.settings().get("url") is None
 
 
@@ -156,7 +156,7 @@ def test_an_install_that_does_not_finish_stops_with_its_message_and_writes_nothi
     assert _gban("adopt") != 0
 
     err = capsys.readouterr().err
-    assert str(failure) in err and "adopt stopped" in err and "`gban adopt` again" in err
+    assert str(failure) in err and "adopt stopped" in err and "  gban adopt  # again" in err
     assert len(state["asked"]) == 1 and state["pairs"] == []
     assert server.writes == [] and adopt.manifests(repo) == []
     assert _tree(repo, home) == before
@@ -252,8 +252,8 @@ def test_yes_answers_every_question_without_a_terminal(guided, capsys, monkeypat
 
 def test_the_install_summary_from_adopt_names_no_next_step():
     res = server_mod.Result(web_url=URL, version="v1", root="/x", bind="127.0.0.1")
-    assert "next:" in server_mod.summary(res, server_mod.Options())
-    assert "next:" not in server_mod.summary(res, server_mod.Options(), next_step=False)
+    assert server_mod.summary(res, server_mod.Options()).next
+    assert not server_mod.summary(res, server_mod.Options(), next_step=False).next
 
 
 # ---- a default port is taken (GRPH-2693) -------------------------------------------------------

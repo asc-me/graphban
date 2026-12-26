@@ -1,0 +1,14 @@
+exit 1
+--- stdout
+1 problem needs attention.
+
+Needs attention:
+  - session: expired
+    gban login  # fixes this
+
+Details:
+  Checks: 0 passed, 1 failed
+
+Next:
+  gban doctor --no-report --verbose  # list every check
+--- stderr

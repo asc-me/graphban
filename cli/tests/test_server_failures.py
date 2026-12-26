@@ -247,7 +247,7 @@ def test_a_bridge_that_will_not_bind_does_not_fail_the_install_but_is_named_with
     out = capsys.readouterr().out
     assert "is running at" in out, "the server install still counts as done"
     assert "harness bridge: FAIL" in out and "squid (pid 7)" in out
-    assert "re-run `gban server install` to retry" in out
+    assert "    gban server install  # run again to retry" in out
     assert "local harness is NOT available to the server until harness bridge is fixed" in out
     assert "harness claude: PASS" not in out, "the harness must not look available"
 

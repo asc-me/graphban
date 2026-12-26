@@ -76,7 +76,7 @@ def test_a_reply_prints_available_the_reply_and_the_time(home, monkeypatch, caps
     code = main(["harness", "test", "claude"])
     line = capsys.readouterr().out.splitlines()[0]
     assert code == 0
-    assert line.startswith("available  pong from the fake  ")
+    assert line.startswith("available pong from the fake ")
     assert _TIME.search(line)
     assert "second line" not in line
     assert reply.homes and reply.homes[0].is_dir() is False  # the fresh home is gone
@@ -91,7 +91,7 @@ def test_no_reply_prints_error_after_the_time_limit(home, monkeypatch, capsys):
     code = main(["harness", "test", "claude"])
     line = capsys.readouterr().out.splitlines()[0]
     assert code == 1
-    assert line.startswith("error  ")
+    assert line.startswith("error ")
     assert "no reply in 0.2 s" in line
     assert hang.entered.is_set()
     assert not hang.finished.is_set()  # the limit won while the adapter was still running
@@ -112,7 +112,7 @@ def test_a_spawn_refusal_is_could_not_start_not_a_harness_failure(home, monkeypa
     code = main(["harness", "test", "claude"])
     line = capsys.readouterr().out.splitlines()[0]
     assert code == 1
-    assert line == "error  test could not start: spawn refused"
+    assert line == "error test could not start: spawn refused"
 
 
 def test_a_missing_home_is_could_not_start(home, monkeypatch):
@@ -494,7 +494,7 @@ def test_a_reachable_box_is_sent_the_test_and_not_probed_again(home, monkeypatch
     code = main(["harness", "test", "claude"])
     out = capsys.readouterr().out
     assert code == 0
-    assert out.splitlines()[0].startswith("available  pong  ")
+    assert out.splitlines()[0].startswith("available pong ")
     assert "UNKNOWN" not in out
     assert probed == []
     assert posted["method"] == "POST" and posted["path"] == "/api/machines/report"
@@ -527,7 +527,7 @@ def test_an_older_server_is_not_sent_an_empty_doctor_report(home, monkeypatch, c
     code = main(["harness", "test", "claude"])
     out = capsys.readouterr().out
     assert code == 0
-    assert out.splitlines()[0].startswith("available  pong  ")
+    assert out.splitlines()[0].startswith("available pong ")
     assert "UNKNOWN" in out
     assert "replace the doctor report" in out
     assert len(posted) == 1
@@ -547,7 +547,7 @@ def test_an_unreachable_box_names_the_server_and_the_next_report_still_has_the_r
     code = main(["harness", "test", "claude"])
     out = capsys.readouterr().out
     assert code == 0
-    assert "available  pong  " in out
+    assert "available pong " in out
     assert "UNKNOWN" in out
     assert "http://box.example" in out
     assert "no stored session" in out

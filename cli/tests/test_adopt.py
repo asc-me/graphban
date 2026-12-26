@@ -490,7 +490,7 @@ def test_a_partial_undo_prints_what_remains_and_how_to_finish(world, capsys, mon
 
     out = capsys.readouterr().out
     assert "did not finish" in out and "FAILED service harness bridge" in out
-    assert f"manifest kept: {path.parent}" in out and "adopt --undo` again" in out
+    assert f"manifest kept: {path.parent}" in out and "gban adopt --undo  # again" in out
 
 
 def test_a_failed_project_archive_keeps_the_manifest(world, capsys, monkeypatch):
@@ -1390,26 +1390,33 @@ def test_the_plan_prints_one_line_for_the_skills_and_verbose_every_file(world, c
 
 def test_the_first_lines_name_the_server_the_project_and_how_it_matched(world, capsys):
     assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[1].strip() == f"server: {URL}"
-    assert lines[2].strip() == "project: core — named"
+    lines = capsys.readouterr().out.split("Details:\n")[1].splitlines()
+    assert lines[0].strip() == f"server: {URL}"
+    assert lines[1].strip() == "project: core — named"
 
     assert _adopt() == 0
     out = json.loads(capsys.readouterr().out)
     assert out["server"] == URL and out["project_how"] == "named"
 
 
+def test_the_verbose_plan_ends_with_the_apply_as_its_next_step(world, capsys):
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
+    assert capsys.readouterr().out.splitlines()[-2:] == [
+        "Next:", f"  gban adopt --server {URL} --project core --no-report --apply"
+                 "  # make these changes"]
+
+
 def test_a_matched_or_created_project_says_how(fresh, capsys):
     assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[1].strip() == f"server: {URL}"
-    assert lines[2].strip().startswith("project: create repo (repo_url github.com/acme/repo) — will be created")
+    lines = capsys.readouterr().out.split("Details:\n")[1].splitlines()
+    assert lines[0].strip() == f"server: {URL}"
+    assert lines[1].strip().startswith("project: create repo (repo_url github.com/acme/repo) — will be created")
 
     fresh["server"].listing = [{"id": "core", "name": "Core",
                                 "repo_url": "github.com/acme/repo"}]
     assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[2].strip() == "project: core — matched the git remote 'github.com/acme/repo'"
+    lines = capsys.readouterr().out.split("Details:\n")[1].splitlines()
+    assert lines[1].strip() == "project: core — matched the git remote 'github.com/acme/repo'"
 
 
 def test_a_grok_entry_another_repo_uses_is_named(world, capsys):
@@ -1698,7 +1705,7 @@ def test_an_unmatched_adopt_with_no_project_named_offers_to_join_one(unmatched, 
     assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0
     text = capsys.readouterr().out
     assert "project: create repo" in text
-    assert "gban adopt --project <id>` (core)" in text
+    assert "could join instead, named with --project: core" in text
 
 
 # ---- `--project` by tag, and a value naming nothing (GRPH-3047) ---------------------------------

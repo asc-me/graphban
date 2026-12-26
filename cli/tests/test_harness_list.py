@@ -56,15 +56,20 @@ def _binaries(monkeypatch):
                         lambda exe: "9.9.9" if exe == "/bin/claude" else "")
 
 
+def _rows(out: str) -> list[str]:
+    """The lines under Details, without the layout's indent (PRD-151)."""
+    return [line[2:] if line.startswith("  ") else line for line in out.splitlines()]
+
+
 def _line(out: str, name: str) -> str:
-    hits = [line for line in out.splitlines() if line.startswith(name + "  ")]
+    hits = [line for line in _rows(out) if line.startswith(name + "  ")]
     assert len(hits) == 1, out
     return hits[0]
 
 
 def _names(out: str) -> list[str]:
-    skip = ("list from ", "UNKNOWN", " ")
-    return [line.split()[0] for line in out.splitlines()
+    skip = ("list from ", "UNKNOWN", " ", "Details:")
+    return [line.split()[0] for line in _rows(out)
             if line and not line.startswith(skip)]
 
 
