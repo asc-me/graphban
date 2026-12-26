@@ -617,3 +617,128 @@ def test_php_missing_in_repo_class_is_counted_unresolved(tmp_path):
         "x.php": "<?php\nuse A\\Ghost;\nuse Vendor\\Thing;\n"})
     built = codemap.build(repo)
     assert built["edges"] == [] and built["unresolved"] == {"x.php": 1}
+
+
+# ── GRPH-3141: what a function calls, and which files read a setting ──────────
+
+_APP = {
+    "backend/app/__init__.py": "",
+    "backend/app/config.py": (
+        "class Settings:\n"
+        "    upstream_feedback_url: str = ''\n"
+        "    other: int = 1\n"
+        "    _hidden: int = 2\n"
+        "def get_settings() -> Settings:\n"
+        "    return Settings()\n"
+        "settings = get_settings()\n"),
+    "backend/app/services/__init__.py": "",
+    "backend/app/services/upstream.py": (
+        "from pathlib import Path\n"
+        "from app.config import settings\n"
+        "def submit_upstream():\n"
+        "    return settings.upstream_feedback_url\n"
+        "class Report:\n"
+        "    @classmethod\n"
+        "    def make(cls):\n"
+        "        return cls()\n"),
+    "backend/app/mcp_server.py": (
+        "from .services import upstream as upstream_svc\n"
+        "def _local():\n"
+        "    return 1\n"
+        "def tool_report_graphban_issue(call):\n"
+        "    _local()\n"
+        "    return upstream_svc.submit_upstream()\n"),
+}
+
+
+def _typed(built: dict, kind: str) -> set[tuple[str, str]]:
+    return {(e["src"], e["dst"]) for e in built["edges"] if e["type"] == kind}
+
+
+def _app_with(tmp_path: Path, body: str) -> dict:
+    return codemap.build(_commit(tmp_path, {**_APP, "backend/app/x.py": body}))
+
+
+def _from_x(built: dict, kind: str) -> set[tuple[str, str]]:
+    return {(s.removeprefix("backend/app/x.py"), d.removeprefix("backend/app/"))
+            for s, d in _typed(built, kind) if s.startswith("backend/app/x.py")}
+
+
+def test_a_handler_calls_the_service_function_through_its_import_alias(tmp_path):
+    built = codemap.build(_commit(tmp_path, _APP))
+    # The whole set: `_local()` is in the handler's own file, and makes no edge.
+    assert _typed(built, "calls") == {
+        ("backend/app/mcp_server.py::tool_report_graphban_issue",
+         "backend/app/services/upstream.py::submit_upstream")}
+
+
+def test_a_file_references_the_settings_field_it_reads(tmp_path):
+    built = codemap.build(_commit(tmp_path, _APP))
+    assert _typed(built, "references") == {
+        ("backend/app/services/upstream.py",
+         "backend/app/config.py::Settings.upstream_feedback_url")}
+
+
+def test_calls_follow_every_import_form_to_the_defining_file(tmp_path):
+    built = _app_with(tmp_path, (
+        "import app.services.upstream\n"
+        "import app.services.upstream as up\n"
+        "from app.services.upstream import submit_upstream as send, Report\n"
+        "from app.mcp_server import upstream_svc\n"
+        "def dotted():\n    app.services.upstream.submit_upstream()\n"
+        "def aliased():\n    up.submit_upstream()\n"
+        "def named():\n    def inner():\n        send()\n    return inner\n"
+        "def method():\n    Report.make()\n"
+        "async def reexported():\n    upstream_svc.submit_upstream()\n"
+        "def inside():\n    from .services import upstream\n    upstream.submit_upstream()\n"))
+    sent = "services/upstream.py::submit_upstream"
+    assert _from_x(built, "calls") == {
+        ("::dotted", sent), ("::aliased", sent), ("::named", sent), ("::reexported", sent),
+        ("::inside", sent), ("::method", "services/upstream.py::Report.make")}
+
+
+def test_a_name_that_is_not_the_import_makes_no_edge(tmp_path):
+    built = _app_with(tmp_path, (
+        "import json\n"
+        "from app.config import settings\n"
+        "from app.services import upstream\n"
+        "from app.services.upstream import submit_upstream\n"
+        "def param(upstream, settings):\n    upstream.submit_upstream()\n    settings.other\n"
+        "def local():\n    submit_upstream = print\n    submit_upstream()\n"
+        "def outside():\n    json.dumps(1)\n    upstream.Path('x')\n"
+        "def writes():\n    settings.other = 2\n    settings._hidden\n    settings.absent\n"))
+    assert _from_x(built, "calls") == set()
+    assert _from_x(built, "references") == set()
+
+
+def test_references_read_the_class_an_instance_and_a_typed_call(tmp_path):
+    for i, body in enumerate((
+            "from app.config import Settings\nx = Settings.other\n",
+            "from app import config\nclass K:\n    def m(self):\n        return config.settings.other\n",
+            "from app.config import get_settings\nx = get_settings().other\n")):
+        root = tmp_path / str(i)
+        root.mkdir()
+        assert _from_x(_app_with(root, body), "references") == {("", "config.py::Settings.other")}, body
+
+
+def test_an_import_cycle_ends(tmp_path):
+    built = codemap.build(_commit(tmp_path, {
+        "p/__init__.py": "", "p/a.py": "from p.b import f\n", "p/b.py": "from p.a import f\n",
+        "p/c.py": "from p.a import f\ndef g():\n    f()\n"}))
+    assert _typed(built, "calls") == set()
+
+
+def test_since_plan_sends_calls_and_references_for_a_changed_file(tmp_path):
+    repo = _commit(tmp_path, _APP)
+    pinned = codemap.head(repo)
+    (repo / "backend/app/x.py").write_bytes(
+        b"from app.config import settings\nfrom app.services import upstream\n"
+        b"def go():\n    return upstream.submit_upstream(settings.other)\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "x")
+    planned = codemap.plan_since(repo, pinned, codemap.head(repo), {})
+    # config.py and upstream.py did not change, and are read to say what the names are.
+    assert _typed(planned, "calls") == {
+        ("backend/app/x.py::go", "backend/app/services/upstream.py::submit_upstream")}
+    assert _typed(planned, "references") == {
+        ("backend/app/x.py", "backend/app/config.py::Settings.other")}

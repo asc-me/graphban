@@ -387,6 +387,42 @@ def test_redescribing_a_changed_file_replaces_its_import_edges(client, auth):
     assert not {e for e in _edge_set() if e[0] == A}
 
 
+def test_the_code_map_replaces_a_changed_files_symbol_calls_and_references(client, auth):
+    """GRPH-3141: `calls` and `references` between names are read off the file by `gban code
+    map`, so one the file no longer makes goes when the file changes. A file-to-file edge is
+    a hand-made claim, and a batch without the producer marker removes neither."""
+    fn, field = f"{A}::handler", f"{B}::Settings.url"
+    old = [{"src": A, "dst": fn, "type": "owns"},
+           {"src": fn, "dst": f"{B}::gone", "type": "calls"},
+           {"src": fn, "dst": f"{B}::kept", "type": "calls"},
+           {"src": A, "dst": field, "type": "references"},
+           {"src": A, "dst": B, "type": "calls"},
+           {"src": A, "dst": C, "type": "references"},
+           {"src": f"{C}::other", "dst": f"{B}::gone", "type": "calls"}]
+    by_hand = {(A, B, "calls"), (A, C, "references"), (f"{C}::other", f"{B}::gone", "calls")}
+    _describe(nodes=[{"path": A, "content_hash": "h1"}], edges=old, revision="r1")
+    _describe(nodes=[{"path": A, "content_hash": "h2"}], edges=old[:1], revision="r2")
+    assert (fn, f"{B}::gone", "calls") in _edge_set()
+
+    prod = "gban-codemap/1"
+    _describe(nodes=[{"path": A, "content_hash": "h3"}], edges=[old[0], old[2]],
+              revision="r3", producer=prod)
+    assert {e for e in _edge_set() if e[2] in ("calls", "references")} == {
+        *by_hand, (fn, f"{B}::kept", "calls")}
+    _describe(stale=[A], revision="r4", producer=prod)
+    assert {e for e in _edge_set() if e[2] in ("calls", "references")} == by_hand
+
+
+def test_a_mention_is_placed_on_a_file_and_never_on_a_name_in_it():
+    """GRPH-3141: the code map's edges to `config.py::Settings.url` are not files."""
+    from app.services.prds import _definition_of_mention
+    reader = "app/feedback_reader.py"
+    depends = {reader: {"app/feedback.py::Feedback.url", "app/feedback.py"}}
+    assert _definition_of_mention("feedback_url", [reader], depends) == ("app/feedback.py", reader)
+    assert _definition_of_mention("feedback_url", [reader],
+                                  {reader: {"app/feedback.py::Feedback.url"}}) is None
+
+
 def test_a_changed_file_replaces_its_symbol_list_but_not_hand_made_owns_edges(client, auth):
     """GRPH-2514: `owns` edges `file -> file::name` are the producer's symbol list, derived
     from content like imports. A renamed function leaves the list; an `owns` edge to another
