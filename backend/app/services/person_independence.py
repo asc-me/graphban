@@ -31,6 +31,7 @@ from typing import Iterable
 from sqlalchemy.orm import Session
 
 from app.models import Agent, ApiKey, Item, User
+from app.services import handles
 from app.services import items as items_svc
 
 SECOND_PERSON = "second_person"
@@ -92,8 +93,9 @@ def _owner_closers(item: Item) -> list[str]:
     return out
 
 
-def _person(user: User) -> dict:
-    return {"user_id": user.id, "handle": user.handle, "name": user.name}
+def _person(db: Session, user: User, project_id: str | None) -> dict:
+    return {"user_id": user.id, "handle": handles.project_handle(db, user, project_id),
+            "name": user.name}
 
 
 def agent_independence(item: Item) -> dict:
@@ -159,16 +161,19 @@ def person_independence(db: Session, item: Item,
     notes = [] if recorded else [PR_APPROVALS_UNRECORDED_NOTE]
     if seconds:
         user, acted = seconds[0]
-        return {"result": SECOND_PERSON, "passed": True, "person": _person(user),
+        person = _person(db, user, item.project_id)
+        return {"result": SECOND_PERSON, "passed": True, "person": person,
                 "acted": acted, "builder_user_id": builder.id, "notes": notes,
-                "detail": f"{user.handle} {acted}; the builder's person is {builder.handle}"}
+                "detail": f"{person['handle']} {acted}; the builder's person is "
+                          f"{handles.project_handle(db, builder, item.project_id)}"}
     if unresolved:
         return {"result": PERSON_UNRESOLVABLE, "passed": False, "person": None,
                 "acted": None, "builder_user_id": builder.id, "notes": notes,
                 "detail": "; ".join(unresolved)}
     return {"result": NO_SECOND_PERSON, "passed": False, "person": None, "acted": None,
             "builder_user_id": builder.id, "notes": notes,
-            "detail": f"every recorded actor resolves to {builder.handle}"}
+            "detail": "every recorded actor resolves to "
+                      f"{handles.project_handle(db, builder, item.project_id)}"}
 
 
 def participation(db: Session, item: Item, pr_approvals: Iterable[dict] | None = None) -> dict:
