@@ -30,7 +30,7 @@ from dataclasses import dataclass
 #: version, and `check-fleet-tag` refuses a `fleet-v*` tag while it is older than that CalVer
 #: (GRPH-2526). `tests/test_server_compat.py` fails if this is ever AHEAD of the box source in
 #: the same tree — a fleet cannot require a box nobody has built.
-RELEASED_WITH = "2026.12.79"
+RELEASED_WITH = "2026.12.80"
 
 COMPATIBLE = "compatible"
 TOO_OLD = "too_old"
