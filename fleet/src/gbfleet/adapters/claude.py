@@ -15,7 +15,9 @@ from pathlib import Path
 from ..seat import Seat
 from ..spawn import Launch
 from ..worktree import Worktree
-from . import Adapter, AdapterError, Support, Tuning, result_record, usage_facts
+from . import (
+    Adapter, AdapterError, Support, Tuning, home_dir, result_record, stored_under, usage_facts,
+)
 
 #: What `claude --effort` accepts (GRPH-2338): `low|medium|high|xhigh|max`.
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -159,6 +161,15 @@ class ClaudeCode(Adapter):
         if not argv or argv[-1] != POINTER or "--resume" in argv:
             return None
         return replace(launch, argv=[*argv[:-1], "--resume", session_id, POINTER])
+
+    def holds_session(self, session_id: str, env: dict[str, str]) -> bool | None:
+        """Is the transcript `projects/<directory>/<session_id>.jsonl` on this host? (GRPH-3101)
+
+        Under `CLAUDE_CONFIG_DIR`, else `~/.claude`. Any project directory counts: claude
+        finds a session from another directory (`resume`).
+        """
+        return stored_under(home_dir(env, "CLAUDE_CONFIG_DIR", ".claude") / "projects",
+                            "*/{id}.jsonl", session_id)
 
     def context_full(self, stdout: str, stderr: str) -> str:
         """What claude said when its context was full, or "" (GRPH-2450).

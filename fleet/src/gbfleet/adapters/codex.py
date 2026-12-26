@@ -101,7 +101,9 @@ from pathlib import Path
 from ..seat import Seat, UnrenderableSeat, _toml_key, _toml_string
 from ..spawn import Launch
 from ..worktree import Worktree
-from . import Adapter, AdapterError, ModelUnsupported, Support, Tuning
+from . import (
+    Adapter, AdapterError, ModelUnsupported, Support, Tuning, home_dir, stored_under,
+)
 
 #: The levels the API's own `invalid_enum_value` error lists (measured 2026-12-08). An effort
 #: runs only when it is in this list AND in the model's catalog levels; `ultra` is in the
@@ -413,6 +415,15 @@ class Codex(Adapter):
             del options[at:at + 2]
         return replace(launch, argv=[argv[0], "exec", "--cd", str(cwd), "resume",
                                      *options, session_id, "-"])
+
+    def holds_session(self, session_id: str, env: dict[str, str]) -> bool | None:
+        """Is the thread's rollout file on this host? (GRPH-3101)
+
+        `sessions/<yyyy>/<mm>/<dd>/rollout-<time>-<thread_id>.jsonl` under `CODEX_HOME`,
+        else `~/.codex`. The suffix is not matched, so a compressed rollout still counts.
+        """
+        return stored_under(home_dir(env, "CODEX_HOME", ".codex") / "sessions",
+                            "*/*/*/rollout-*-{id}.*", session_id)
 
     def context_full(self, stdout: str, stderr: str) -> str:
         """What codex said when its context was full, or "" (GRPH-2450).

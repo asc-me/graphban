@@ -972,6 +972,9 @@ def session_for(db: Session, item_id: str) -> dict | None:
         "adapter": row.adapter_launched,
         "last_turn_at": (_aware(row.last_turn_at).isoformat()
                          if row.last_turn_at is not None else None),
+        # GRPH-3101: the machine that ran it, or None when not recorded. A drain on another
+        # host starts fresh: the adapter kept the session on that machine only.
+        "host": row.session_host,
         # GRPH-2447 (part 6): how many of this item's attempts resumed a session, counted
         # from its attempt records so a drain restart does not reset it. The drain starts a
         # fresh child once this reaches its cap.
@@ -1089,6 +1092,7 @@ def row_dict(row: AttemptTelemetry) -> dict:
         "session_id": row.session_id,
         "last_turn_at": (_aware(row.last_turn_at).isoformat()
                          if row.last_turn_at is not None else None),
+        "session_host": row.session_host,
         "resumed_session": row.resumed_session,
         "context_full": row.context_full,
         "derived": row.derived_at is not None,
