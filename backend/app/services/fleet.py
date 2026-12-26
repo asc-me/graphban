@@ -5161,6 +5161,77 @@ def _recheck_predicate(item: Item, commit: str, review_evidence: list) -> dict |
     return {"name": RECHECK_PREDICATE, "passed": True, "detail": detail}
 
 
+#: GRPH-3052: the refusals of `_no_ci_gate`, the same values as `rule_toggles.NO_CI_RULE` and
+#: `rule_toggles.NOT_CHECKED_RULE` (module-level here so the registry ties each to its raise).
+NO_CI_RULE = "review.no_ci_run_recorded"
+NOT_CHECKED_RULE = "review.not_checked_settled"
+
+
+def _no_ci_gate(db: Session, item: Item, agent_id: str, commit: str | None,
+                raw_evidence: list | None) -> list[dict]:
+    """GRPH-3052: the not-checked and no-CI gates of a sign-off. Returns the receipts to store.
+
+    1. A point the reviewer marks not checked (`{"not_checked": "<point>", "detail": why}` in
+       the sign-off's evidence) is stored on the item at once, so the mark outlives this call,
+       and the sign-off is refused while any marked point has no person's settlement
+       (`outside_review.settle_not_checked`). This holds with or without CI.
+    2. On a project whose repository has no CI (`rule_toggles.no_ci_command`), the sign-off
+       needs the reviewer's run of that command at the attested commit: a `{kind: test}`
+       receipt whose detail holds the command verbatim and whose `failed` is 0. It becomes
+       the reviewer's own `fleet.no_ci_run` attestation, which the cooldown accepts in place
+       of `suite_green` only while the setting is on. With the setting off this returns
+       nothing and `suite_green` is required exactly as before.
+    """
+    from app.errors import Refused
+    from app.services import outside_review, rule_toggles
+    marks = outside_review.not_checked_marks(raw_evidence if isinstance(raw_evidence, list)
+                                             else [raw_evidence] if raw_evidence else [])
+    if marks:
+        if not commit or not items_svc._COMMIT.match(commit.strip()):
+            raise Refused(
+                409, f"{item.key} cannot be signed off: it marks a point not checked and names "
+                "no commit. A mark, and the person's settlement of it, is about one head",
+                rule_id=NOT_CHECKED_RULE, hint="pass commit=<the head you reviewed>")
+        outside_review.mark_not_checked(item, marks, agent_id, commit.strip())
+    open_points = outside_review.unsettled(item)
+    if open_points:
+        if marks:
+            db.commit()
+        raise Refused(
+            409, f"{item.key} cannot be signed off: {len(open_points)} point(s) are marked not "
+            "checked and no person has settled them: " + "; ".join(open_points),
+            rule_id=NOT_CHECKED_RULE,
+            hint=("a person settles each point at POST /api/items/<id>/settle-not-checked "
+                  "{point, reason}; then sign off again. The marks are stored on the item"))
+    command = rule_toggles.no_ci_command(db, item.project_id)
+    if command is None:
+        return []
+    run = outside_review.no_ci_run(raw_evidence if isinstance(raw_evidence, list) else [],
+                                   command)
+    if run is None:
+        raise Refused(
+            409, f"{item.key} cannot be signed off: this project's repository has no CI, so no "
+            f"suite_green will arrive, and this sign-off records no run of its test command "
+            f"`{command}`",
+            rule_id=NO_CI_RULE,
+            hint=(f"run `{command}` on the head you reviewed and send it in evidence: "
+                  '{"kind": "test", "detail": "' + command + ': <summary>", "passed": <n>, '
+                  '"failed": 0}, with commit=<head>'))
+    if run["failed"] > 0:
+        raise Refused(
+            409, f"{item.key} cannot be signed off: the reviewer's run of `{command}` failed "
+            f"{run['failed']} test(s). That is a bounce, not a sign-off",
+            rule_id=NO_CI_RULE,
+            hint="bounce the item with the failing tests as the reason")
+    if not commit or not items_svc._COMMIT.match(commit.strip()):
+        raise Refused(
+            409, f"{item.key} cannot be signed off: a run of `{command}` vouches for one commit, "
+            "and this sign-off names none",
+            rule_id=NO_CI_RULE, hint="pass commit=<the head you ran it on>")
+    return items_svc.normalize_evidence(
+        [outside_review.no_ci_receipt(command, run, commit.strip(), agent_id)])
+
+
 def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None = None,
              api_key=None, commit: str | None = None,
              waive: dict | None = None, external_ci: dict | None = None) -> Item:
@@ -5592,6 +5663,12 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
         fresh, merged = fresh + cited, merged + cited
     else:
         cited = []
+    # GRPH-3052. A repository with no CI: the reviewer's recorded run of the project's named
+    # test command stands where `suite_green` would, and a point marked not checked holds the
+    # sign-off until a person settles it. With the setting off nothing here applies.
+    no_ci = _no_ci_gate(db, item, agent_id, commit, evidence)
+    if no_ci:
+        fresh, merged, cited = fresh + no_ci, merged + no_ci, cited + no_ci
     # THE CALL (GRPH-567). `update_item` already refuses `done` inside the cooldown;
     # this path used to write the status directly, so a reviewer who linked a PR and
     # signed it off in the same minute — the defect the cooldown tests name — sailed
@@ -7871,6 +7948,10 @@ def list_credentials(db: Session, project_id: str | None = None) -> list[dict]:
     `wave` distinguishes a wave artifact from somebody's long-lived credential — the same
     distinction End wave makes, surfaced so a human can see it before pressing anything.
     Never returns key material: `prefix` is the display fragment already stored.
+
+    `last_used` is None for a key nothing has authenticated with yet; `created_at` is what a
+    reader ranks such a key by. `gban keys` shows the 20 most recently active from the pair
+    (GRPH-3092): without them every key tied and the list was the 20 newest, used or not.
     """
     from app.models import ApiKey
 
@@ -7896,7 +7977,20 @@ def list_credentials(db: Session, project_id: str | None = None) -> list[dict]:
         "roles": list(r.roles or []),
         "agents": agents_by_key.get(r.id, 0),
         "expires_at": r.expires_at.isoformat() if r.expires_at else None,
+        "created_at": _utc_stamp(r.created_at),
+        "last_used": _utc_stamp(r.last_used),
     } for r in rows]
+
+
+def _utc_stamp(when: datetime | None) -> str | None:
+    """An ISO timestamp with the UTC offset written out, whichever engine read the column.
+
+    SQLite hands a timezone column back naive and Postgres hands it back aware. Two stamps
+    of one list are ranked as text by the reader, so they are written in one form.
+    """
+    if when is None:
+        return None
+    return _aware(when).astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
 def live_waves(db: Session, project_id: str | None = None) -> list[str]:

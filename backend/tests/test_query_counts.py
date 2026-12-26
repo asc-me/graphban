@@ -403,7 +403,7 @@ def test_cluster_board_item_and_link_reads_are_flat_in_items(client, auth, db, s
 # ---- before/after identity ---------------------------------------------------------------
 
 _VOLATILE = {"last_seen_at", "registered_at", "expires_at", "credential", "claimed_at",
-             "lease_expires_at", "created_at", "updated_at"}
+             "lease_expires_at", "created_at", "updated_at", "last_used"}
 
 
 def _normalise(obj, names):

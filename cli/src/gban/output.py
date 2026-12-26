@@ -30,7 +30,11 @@ Standard library only: gban has no dependencies.
 """
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import sys
+import textwrap
 from dataclasses import dataclass, field
 
 #: No default output lists more items than this in one detail; past it, the count and the
@@ -203,18 +207,83 @@ def _default_result(problems: int, not_checked: int = 0) -> str:
     return f"{base}; {not_checked} not checked." if not_checked else f"{base}."
 
 
-def render(out: Output, *, limit: int = LIST_LIMIT) -> str:
-    """Lay ``out`` out in the four parts, leaving out each empty one."""
+_ESC = "\x1b["
+_BOLD, _RED, _CYAN = "1", "31", "36"
+
+
+def is_terminal(stream=None) -> bool:
+    """True when ``stream`` (default stdout) is a terminal."""
+    stream = stream if stream is not None else sys.stdout
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def use_color(stream=None, env=None) -> bool:
+    """Colour only on a terminal, and never when ``NO_COLOR`` is set (non-empty)."""
+    env = os.environ if env is None else env
+    if env.get("NO_COLOR") or env.get("TERM") == "dumb":
+        return False
+    return is_terminal(stream)
+
+
+def terminal_width(stream=None) -> int | None:
+    """The terminal's width in columns, or ``None`` when output is not a terminal."""
+    if not is_terminal(stream):
+        return None
+    return max(20, shutil.get_terminal_size((80, 24)).columns)
+
+
+def _paint(text: str, code: str, color: bool) -> str:
+    return f"{_ESC}{code}m{text}{_ESC}0m" if color else text
+
+
+def _wrap(line: str, width: int | None) -> list[str]:
+    """Wrap one prose line to ``width``, keeping its indent and hanging a ``- `` bullet."""
+    if not width or len(line) <= width:
+        return [line]
+    body = line.lstrip(" ")
+    indent = line[: len(line) - len(body)]
+    hang = indent + ("  " if body.startswith("- ") else "")
+    return textwrap.wrap(
+        body, width=width, initial_indent=indent, subsequent_indent=hang,
+        break_long_words=False, break_on_hyphens=False) or [line]
+
+
+def emit(out: Output, stream=None, *, limit: int = LIST_LIMIT) -> None:
+    """Print ``out`` to ``stream`` (default stdout), styled and wrapped only for a terminal."""
+    stream = stream if stream is not None else sys.stdout
+    print(render(out, limit=limit, width=terminal_width(stream),
+                 color=use_color(stream)), file=stream)
+
+
+def render(out: Output, *, limit: int = LIST_LIMIT, width: int | None = None,
+           color: bool = False) -> str:
+    """Lay ``out`` out in the four parts, leaving out each empty one.
+
+    ``width`` wraps prose to that many columns; a command line is never wrapped, so it can
+    be copied as printed. ``color`` styles the part headings only — every word stands
+    without it. The default (piped, or ``NO_COLOR``) prints no escape codes; :func:`emit`
+    picks both from the stream.
+    """
+    def heading(name: str, code: str) -> str:
+        return _paint(f"{name}:", f"{_BOLD};{code}", color)
+
     # The Result line always comes first. A command that gave none still gets one: that
     # everything is fine, or how many problems follow.
+<<<<<<< HEAD
     lines = [" ".join(out.result.split()) or _default_result(
         len(out.problems), len(out.not_checked))]
+=======
+    lines = _wrap(" ".join(out.result.split()) or _default_result(len(out.problems)), width)
+>>>>>>> origin/main
     if out.problems:
-        lines += ["", f"{ATTENTION}:"]
+        lines += ["", heading(ATTENTION, _RED)]
         for p in out.problems:
-            lines.append(f"{INDENT}- {' '.join(p.text.split())}")
+            lines += _wrap(f"{INDENT}- {' '.join(p.text.split())}", width)
             if isinstance(p.fix, str):
-                lines.append(f"{INDENT}{INDENT}fix: {' '.join(p.fix.split())}")
+                lines += _wrap(f"{INDENT}{INDENT}fix: {' '.join(p.fix.split())}", width)
             else:
                 lines += [f"{INDENT}{l}" for l in _steps(p.fix)]
     if out.not_checked:
@@ -223,9 +292,33 @@ def render(out: Output, *, limit: int = LIST_LIMIT) -> str:
             why = " ".join(n.why.split())
             lines.append(f"{INDENT}- {' '.join(n.text.split())}" + (f" ({why})" if why else ""))
     if out.details:
-        lines += ["", f"{DETAILS}:"]
+        lines += ["", heading(DETAILS, _CYAN)]
         for d in out.details:
-            lines += _detail(d, limit)
+            first, *command = _detail(d, limit)
+            lines += _wrap(first, width) + command
     if out.next:
-        lines += ["", f"{NEXT}:"] + _steps(out.next)
+        lines += ["", heading(NEXT, _CYAN)] + _steps(out.next)
     return "\n".join(lines)
+
+
+#: A list of live entries (`seats`, `agents`, `keys`) shows this many by default, the most
+#: recently active first; the rest are counted, with the flag that shows them.
+LIVE_LIMIT = 20
+
+
+def live_first(entries, *, live, recency, show_all: bool = False,
+               limit: int = LIVE_LIMIT) -> tuple[list, int]:
+    """The entries a default list shows, and how many it leaves out.
+
+    By default: only the entries ``live`` accepts, the ``limit`` most recent by ``recency``
+    (an ISO timestamp, or blank when not known). ``show_all`` returns every entry, live ones
+    first, each group most recent first. Entries with the same recency keep the order they
+    came in, which for the server's lists is newest first.
+    """
+    entries = list(entries)
+    by_recency = sorted(entries, key=lambda e: recency(e) or "", reverse=True)
+    alive = [e for e in by_recency if live(e)]
+    if show_all:
+        return alive + [e for e in by_recency if not live(e)], 0
+    shown = alive[:limit]
+    return shown, len(entries) - len(shown)
