@@ -2123,13 +2123,13 @@ def job_killed(log: str, verdict: str = "") -> str:
     m = _TIMEOUT_LINE.search(log or "")
     if m:
         return (f"timed out — the job hit its {m.group(1)}-minute timeout-minutes and was "
-                "cancelled before pytest finished; no test failed, the job ran out of time")
+                "cancelled before pytest finished; the job ran out of time")
     if verdict.upper() == "TIMED_OUT":
         return ("timed out — the job hit its timeout-minutes and was cancelled before pytest "
-                "finished; no test failed, the job ran out of time")
+                "finished; the job ran out of time")
     if _CANCELED_LINE.search(log or "") or verdict.upper() == "CANCELLED":
         return ("cancelled before pytest finished (`The operation was canceled.`) — a "
-                "timeout-minutes kill or a manual/superseding cancel, not a test failure")
+                "timeout-minutes kill or a manual/superseding cancel, not a step that failed")
     return ""
 
 
@@ -2312,6 +2312,176 @@ def _failed_step_from_log(log: str, tail: int = _STEP_TAIL_LINES,
     return _render().encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
 
 
+#: What the runner prints when a STEP, not the job, hits its own `timeout-minutes` (GRPH-3177).
+_STEP_TIMEOUT_LINE = re.compile(
+    r"^##\[error\]The action '(.*)' has timed out after (\d+) minutes?")
+#: One line of `pytest -q` progress: outcome letters, then the percentage unless the line was
+#: still being filled when the run was stopped.
+_PROGRESS_LINE = re.compile(r"^([.FEsxX]*)\s*\[\s*(\d{1,3})%\]$|^([.FEsxX]+)$")
+#: Progress letters pytest had printed on the line the watchdog then wrote to. Both share one
+#: stream, so a dump's header can start mid-line: `....F::group::stackdump at 540s: ...`.
+_PROGRESS_PREFIX = re.compile(
+    r"^([.FEsxX]+)(?=::|##\[|=== pid |Stack \(most|--- all threads|Thread 0x|Current thread 0x"
+    r"|  File \")")
+#: pytest's own report sections, where an `E` starts a line of an assertion, not a progress line.
+_PYTEST_REPORT = re.compile(r"^=+ (?:FAILURES|ERRORS) =+$")
+#: The format backend/scripts/stackdump_watchdog.sh and backend/tests/stackdump.py print.
+_DUMP_START = re.compile(r"^(?:##\[group\]|::group::)stackdump at (\d+)s:")
+_DUMP_END = re.compile(r"^(?:##\[endgroup\]|::endgroup::|##\[error\])")
+_DUMP_PID = re.compile(r"^=== pid (\d+) running: (.+?)\s*$")
+_DUMP_ANSWER = "Stack (most recent call first):"
+_DUMP_THREAD = re.compile(r"^(?:Current thread|Thread) 0x[0-9a-f]+.*\(most recent call first\):")
+_DUMP_FRAME = re.compile(r'^\s*File "(.+?)", line (\d+) in (.+?)\s*$')
+_TEST_PATH = re.compile(r"(?:^|/)((?:backend|fleet)/tests/.+\.py)$")
+#: The dump's own signal handler: the top frame of every main thread, and never the test.
+_DUMPER = "backend/tests/stackdump.py"
+_DUMP_MAX_PIDS = 8
+_DUMP_MAX_THREADS = 4
+
+
+def _dump_threads(answer: list[str]) -> list[str]:
+    """The first test frame of each thread in one process's answer to one dump, "" for a
+    thread with none.
+
+    An answer is the interrupted thread's stack, then every thread's. The second part covers
+    the first, and is missing when the interpreter was stuck in C code.
+    """
+    threads: list[list[str]] = [[]]
+    for ln in answer:
+        if _DUMP_THREAD.match(ln):
+            threads.append([])
+        else:
+            threads[-1].append(ln)
+    found: list[str] = []
+    for frames in threads[1:] or threads:
+        at = ""
+        for ln in frames:
+            m = _DUMP_FRAME.match(ln)
+            path = _TEST_PATH.search(m.group(1)) if m else None
+            if path and path.group(1) != _DUMPER:
+                at = f"{path.group(1)}:{m.group(2)} in {m.group(3)}"
+                break
+        found.append(at)
+    return found
+
+
+def _dump_report(lines: list[str], seen: dict[str, int]) -> list[str]:
+    """What each process in one stack dump was doing, one line each (GRPH-3177).
+
+    `seen` carries how many answers each pid had at the dumps before this one. The watchdog
+    prints a process's whole file every time, so a later dump repeats the earlier answers: only
+    the last is this dump's, and a pid with no more than before did not answer this one.
+    """
+    pids: list[tuple[str, str, list[list[str]]]] = []
+    for ln in lines:
+        m = _DUMP_PID.match(ln)
+        if m:
+            pids.append((m.group(1), m.group(2), []))
+        elif pids and ln.strip() == _DUMP_ANSWER:
+            pids[-1][2].append([])
+        elif pids and pids[-1][2]:
+            pids[-1][2][-1].append(ln)
+    named: list[str] = []
+    silent: list[str] = []
+    unnamed: list[str] = []
+    for pid, running, answers in pids:
+        before, seen[pid] = seen.get(pid, 0), len(answers)
+        if len(answers) <= before:
+            silent.append(pid)
+            continue
+        threads = _dump_threads(answers[-1])
+        frames = [t for t in threads if t]
+        if frames:
+            more = len(frames) - _DUMP_MAX_THREADS
+            text = "; ".join(frames[:_DUMP_MAX_THREADS]) + (f"; +{more} more" if more > 0 else "")
+            bare = len(threads) - len(frames)
+            named.append(f"  pid {pid} running {running}: {text}"
+                         + (f" ({bare} other thread(s) with no test frame)" if bare else ""))
+        elif any("/xdist/dsession.py" in ln for ln in answers[-1]):
+            # The controller's "running" is the last test any worker STARTED, not its own.
+            unnamed.append(f"{pid} (the xdist controller)")
+        else:
+            unnamed.append(f"{pid} (running {running})")
+    out = [ln[:2 * _STEP_LINE_WIDTH] for ln in named[:_DUMP_MAX_PIDS]]
+    if len(named) > _DUMP_MAX_PIDS:
+        out.append(f"  +{len(named) - _DUMP_MAX_PIDS} more process(es) in a test")
+    if not named:
+        out.append("  the dump holds no test frame")
+    for label, rows in (("no test frame in pid", unnamed), ("no new stack from pid", silent)):
+        if rows:
+            out.append(f"  {label} {', '.join(rows[:_DUMP_MAX_PIDS])}"[:2 * _STEP_LINE_WIDTH])
+    return out
+
+
+def _unfinished_run_from_log(log: str) -> str:
+    """How far a pytest run got before a time bound stopped it, and what it was in (GRPH-3177).
+
+    A run killed at its bound never prints the summary that names a failed test, and the end of
+    its log is the bottom of a stack dump: xdist and pytest frames, not the test. This reads
+    the killed step's progress lines and every dump the stack-dump watchdog left in it.
+    """
+    lines = [_LOG_STAMP.sub("", ln) for ln in _ANSI.sub("", log or "").replace("\r", "")
+             .splitlines()]
+    stop = next((i for i, ln in enumerate(lines) if _STEP_TIMEOUT_LINE.match(ln)
+                 or _TIMEOUT_LINE.search(ln) or _CANCELED_LINE.search(ln)), len(lines))
+    start = max((i for i, ln in enumerate(lines[:stop]) if _STEP_START.match(ln.strip())),
+                default=0)
+    percent = ""
+    letters = ""
+    reporting = False
+    dump: list[str] | None = None
+    dumps: list[tuple[str, str, list[str]]] = []
+    for ln in lines[start:stop]:
+        glued = _PROGRESS_PREFIX.match(ln)
+        if glued:
+            letters += glued.group(1)
+            ln = ln[glued.end():]
+        reporting = reporting or bool(_PYTEST_REPORT.match(ln))
+        m = None if reporting else _PROGRESS_LINE.match(ln.rstrip())
+        if m:
+            letters += m.group(1) or m.group(3) or ""
+            percent = m.group(2) or percent
+            continue
+        m = _DUMP_START.match(ln)
+        if m:
+            dump = []
+            dumps.append((m.group(1), percent, dump))
+        elif _DUMP_END.match(ln):
+            dump = None
+        elif dump is not None:
+            dump.append(ln)
+    if not (percent or letters or dumps):
+        return "no pytest progress line and no stack dump in the step's output"
+    if not (percent or letters):
+        out = ["progress: no pytest progress line in the step's output"]
+    else:
+        failed, errored = letters.count("F"), letters.count("E")
+        got = f"last at {percent}%" if percent else "stopped before the first percentage"
+        out = [f"progress: {got}; " + (
+            f"the progress lines hold {failed} F and {errored} E, so a test did fail; the "
+            "summary that names it was never printed" if failed or errored else
+            "the progress lines hold no F or E, so no finished test had failed")]
+    if not dumps:
+        out.append("no stack dump in the step's output")
+    seen: dict[str, int] = {}
+    for at, reached, body in dumps:
+        out.append(f"stack dump at {at}s, progress "
+                   + (f"{reached}%:" if reached else "before the first percentage:"))
+        out += _dump_report(body, seen)
+    return "\n".join(out)
+
+
+def _step_timed_out(log: str) -> str:
+    """The opening of the note for a step stopped at its own `timeout-minutes`, or ""."""
+    for ln in _ANSI.sub("", log or "").splitlines():
+        m = _STEP_TIMEOUT_LINE.match(_LOG_STAMP.sub("", ln))
+        if m:
+            return (f"timed out — the step '{m.group(1)[:_STEP_LINE_WIDTH]}' hit its "
+                    f"{m.group(2)}-minute timeout-minutes and was stopped; no pytest FAILED or "
+                    "ERROR lines, which are printed only when a run ends")
+    return ""
+
+
 def failed_test_summary(repo: Path, branch: str) -> str:
     """The failing tests of `branch`'s red CI jobs, or why they could not be read (GRPH-1458).
 
@@ -2350,10 +2520,16 @@ def failed_test_summary(repo: Path, branch: str) -> str:
             continue
         body = _failed_tests_from_log(got.stdout or "")
         killed = job_killed(_ANSI.sub("", got.stdout or ""), verdict)
+        bounded = _step_timed_out(got.stdout or "")
         if body:
             parts.append(f"{name}:\n{body}")
+        elif bounded:
+            # GRPH-3177: where the run was stuck comes before the tail, which seldom says.
+            step = _failed_step_from_log(got.stdout or "")
+            parts.append(f"{name}: {bounded}\n{_unfinished_run_from_log(got.stdout or '')}"
+                         + (f"\n{step}" if step else ""))
         elif killed:
-            parts.append(f"{name}: {killed}")
+            parts.append(f"{name}: {killed}\n{_unfinished_run_from_log(got.stdout or '')}")
         else:
             # GRPH-2483: the step failed for a reason the log states but no test line names;
             # carry what the log says, since the builder cannot read it.

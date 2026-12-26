@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from gbfleet import propose, until
+from gbfleet import propose, until, until_merge
 from gbfleet.until import _block_ci_red, ci_red_blocker, failed_test_summary
 
 HEAD = "abcdef1234567890"
@@ -306,3 +306,130 @@ def test_an_error_line_is_a_test_outcome_not_a_transport_flake(monkeypatch):
            "===== 3 passed, 1 error in 1s =====\n")
     _forge(monkeypatch, log)
     assert until.transport_flake_jobs(Path("."), "gb/x") == []
+
+
+# GRPH-3177: a shard stopped at its STEP's bound. The shape is the one
+# backend/scripts/stackdump_watchdog.sh really prints: each process's whole stack file at every
+# dump (so the second repeats the first), the dump handler's own frame on top of the main
+# thread, a header glued to a progress line, the xdist controller among the pids, and one
+# process that has stopped answering.
+_BE = "/home/runner/_work/graphban/graphban/backend"
+_SITE = f"{_BE}/.venv/lib/python3.12/site-packages"
+_BOTTOM = (f'  File "{_SITE}/xdist/remote.py", line 427 in <module>\n'
+           f'  File "{_SITE}/_pytest/main.py", line 333 in wrap_session\n') * 20
+
+
+def _answer(test: str, line: int, func: str, held: str = "") -> str:
+    frame = f'  File "{_BE}/tests/{test}", line {line} in {func}\n'
+    other = (f'Thread 0x000000016f42f000 (most recent call first):\n{held}\n' if held else "")
+    return (f"Stack (most recent call first):\n{frame}{_BOTTOM}"
+            f"--- all threads, taken holding the GIL:\n{other}"
+            'Thread 0x000000016e423000 (most recent call first):\n'
+            f'  File "{_SITE}/execnet/gateway_base.py", line 534 in read\n\n'
+            'Current thread 0x00000002048cd9c0 (most recent call first):\n'
+            f'  File "{_BE}/tests/stackdump.py", line 86 in _dump_all_threads\n'
+            f'  File "/usr/lib/python3.12/threading.py", line 359 in wait\n{frame}{_BOTTOM}')
+
+
+_CONTROLLER = ("Stack (most recent call first):\n"
+               f'  File "{_SITE}/xdist/dsession.py", line 161 in loop_once\n')
+_HELD = f'  File "{_BE}/tests/test_lock.py", line 12 in _hold\n'
+_FIRST = _answer("test_lock.py", 40, "test_waits", _HELD)
+_GONE = _answer("test_early.py", 9, "test_early")
+
+
+def _step_timeout_log(progress: str = "..F.", dumps: bool = True) -> str:
+    body = "##[group]Run scripts/stackdump_watchdog.sh 540,690 -- pytest\n##[endgroup]\n" \
+           f"bringing up nodes...\n{progress}........ [ 80%]\n............ [ 86%]\n"
+    if dumps:
+        body += (
+            "....##[group]stackdump at 540s: running test and every thread's stack\n"
+            f"=== pid 10 running: tests/test_other.py::test_last_started\n{_CONTROLLER}"
+            f"=== pid 11 running: tests/test_lock.py::test_waits\n{_FIRST}"
+            f"=== pid 12 running: tests/test_early.py::test_early\n{_GONE}"
+            "##[endgroup]\n........ [ 92%]\n"
+            "##[group]stackdump at 690s: running test and every thread's stack\n"
+            "pid 12: gone\n"
+            f"=== pid 10 running: tests/test_other.py::test_last_started\n{_CONTROLLER * 2}"
+            "=== pid 11 running: tests/test_slow.py::test_moved_on\n"
+            f"{_FIRST}{_answer('test_slow.py', 77, 'test_moved_on')}"
+            f"=== pid 12 running: tests/test_early.py::test_early\n{_GONE}"
+            "##[endgroup]\n")
+    body += ("............ [ 99%]\n...\n"
+             "##[error]The action 'pytest (this shard)' has timed out after 15 minutes.\n"
+             "##[group]Run scripts/host_oom.sh\n##[endgroup]\nE\nFFFF [ 12%]\n")
+    return "".join(f"2026-12-26T10:00:00.0000000Z {ln}\n" for ln in body.splitlines())
+
+
+def test_a_step_timeout_names_the_test_each_dumped_thread_was_in(monkeypatch):
+    """Sabotage: drop the `_unfinished_run_from_log` call in `failed_test_summary` and the note
+    is the bottom of the stack again."""
+    _forge(monkeypatch, _step_timeout_log())
+    out = failed_test_summary(Path("."), "gb/x")
+    assert "fleet: timed out — the step 'pytest (this shard)' hit its 15-minute" in out
+    first, second = out.split("stack dump at 690s")
+    assert "running tests/test_lock.py::test_waits: " in first
+    assert "backend/tests/test_lock.py:12 in _hold; backend/tests/test_lock.py:40 in test_waits" \
+        in first
+    assert "backend/tests/test_early.py:9 in test_early" in first
+    # The later dump repeats the earlier stacks; only its own answer is this dump's.
+    second = second.split("failed step:")[0]
+    assert "backend/tests/test_slow.py:77 in test_moved_on" in second
+    assert "test_lock.py" not in second
+    assert "no new stack from pid 12" in second and "test_early" not in second
+    # Neither the dump's own handler nor the controller's last-started test is a stalled test.
+    digest = out.split("failed step:")[0]
+    assert "_dump_all_threads" not in digest and "test_last_started" not in digest
+
+
+def test_a_step_timeout_says_how_far_the_run_got_and_that_a_test_failed(monkeypatch):
+    _forge(monkeypatch, _step_timeout_log())
+    out = failed_test_summary(Path("."), "gb/x")
+    assert "progress: last at 99%" in out
+    assert "stack dump at 540s, progress 86%:" in out
+    assert "stack dump at 690s, progress 92%:" in out
+    # The next step's letters are not this run's.
+    assert "hold 1 F and 0 E, so a test did fail" in out
+
+
+@pytest.mark.parametrize("progress, says", [
+    ("....", "hold no F or E"),
+    (".E..", "hold 0 F and 1 E"),
+])
+def test_a_step_timeout_reads_the_progress_letters(monkeypatch, progress, says):
+    _forge(monkeypatch, _step_timeout_log(progress))
+    assert says in failed_test_summary(Path("."), "gb/x")
+
+
+def test_a_letter_on_the_line_a_dump_interrupted_is_counted():
+    log = _step_timeout_log("....").replace("....##[group]", "..F.##[group]")
+    assert "hold 1 F and 0 E" in until_merge._unfinished_run_from_log(log)
+
+
+def test_a_dump_with_no_test_frame_and_a_log_with_no_dump_say_so(monkeypatch):
+    log = ("....... [  7%]\n::group::stackdump at 540s: x\n"
+           f"=== pid 10 running: ?\n{_CONTROLLER}::endgroup::\n"
+           "##[error]The action 'pytest' has timed out after 15 minutes.\n")
+    _forge(monkeypatch, log)
+    assert "the dump holds no test frame" in failed_test_summary(Path("."), "gb/x")
+    _forge(monkeypatch, _step_timeout_log(dumps=False))
+    assert "no stack dump in the step's output" in failed_test_summary(Path("."), "gb/x")
+
+
+def test_a_job_timeout_carries_the_same_reading(monkeypatch):
+    log = _step_timeout_log().replace(
+        "The action 'pytest (this shard)' has timed out after 15 minutes.",
+        "The job running on runner x has exceeded the maximum execution time of 30 minutes.")
+    _forge(monkeypatch, log)
+    out = failed_test_summary(Path("."), "gb/x")
+    assert "30-minute timeout-minutes" in out and "no test failed" not in out
+    assert "backend/tests/test_slow.py:77 in test_moved_on" in out
+
+
+def test_a_log_with_pytests_summary_reads_as_before(monkeypatch):
+    """The dump and the timeout add nothing once the summary has named the tests."""
+    _forge(monkeypatch, _step_timeout_log() + LOG)
+    assert failed_test_summary(Path("."), "gb/x") == (
+        "fleet:\nFAILED tests/x.py::t1 - AssertionError: one\n"
+        "FAILED tests/y.py::t2 - ResumeFailed: Committer identity unknown\n"
+        "2 failed, 40 passed in 3.2s")
