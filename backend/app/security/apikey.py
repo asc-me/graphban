@@ -57,7 +57,7 @@ SESSION_ORIGINS = ("gban_setup", "gban_swamp_setup", "fleet")
 SETUP_ORIGINS = ("gban_setup", "gban_swamp_setup")
 OWNER_KINDS = ("session", "person", "org")
 REVOKE_ACTS = ("sign_out", "idle", "adoption", "owner_ending", "person",
-               "wave_ending", "bench_ending", "expiry")
+               "wave_ending", "bench_ending", "expiry", "refresh_replay")
 
 #: A key minted before owners lapses after this many days unused — the same window a
 #: person-owned key gets (GRPH-2722 owner decision 2026-12-21). One in use never lapses.
@@ -76,6 +76,9 @@ OWNER_NOTICE_DAYS = 7
 #: The alert kind the 7-day notice writes; `item_id` is the key's id. Dedup is per idle
 #: period (`created_at >= idle_since`), so a later unused stretch can notify again.
 IDLE_NOTICE_KIND = "key_idle_notice"
+#: `origin` of the person-owned key an MCP sign-in resolves to (GRPH-3072, P148 Tokens). It
+#: has no plaintext: only `services/oauth_tokens` reaches it, by id.
+OAUTH_ORIGIN = "oauth"
 
 
 def is_api_key(raw: str) -> bool:
@@ -350,11 +353,18 @@ def _notice_idle(db: Session, row: ApiKey, lapses: datetime) -> int:
             OrgMembership.org_id == row.owner_id, OrgMembership.role == "owner")))
     else:
         recipients = [row.owner_id or row.user_id]
-    title = (f"API key {row.name or row.prefix} lapses on {lapses.date().isoformat()} "
-             f"unless it is used")
-    body = (f"{row.prefix}… has not been used since {idle_since(row).date().isoformat()}. "
-            f"A key nobody uses for {OWNER_IDLE_DAYS} days is revoked; use it, or mint a "
-            "new one when you need it again.")
+    if row.origin == OAUTH_ORIGIN:
+        # An MCP sign-in's credential (GRPH-3072): the person approved a client, not a key.
+        title = (f"{row.name} ends on {lapses.date().isoformat()} unless the client is used")
+        body = (f"The client has not called Graphban since {idle_since(row).date().isoformat()}. "
+                f"A connection nobody uses for {OWNER_IDLE_DAYS} days ends; use the client, "
+                "or sign in from it again when you need it.")
+    else:
+        title = (f"API key {row.name or row.prefix} lapses on {lapses.date().isoformat()} "
+                 f"unless it is used")
+        body = (f"{row.prefix}… has not been used since {idle_since(row).date().isoformat()}. "
+                f"A key nobody uses for {OWNER_IDLE_DAYS} days is revoked; use it, or mint a "
+                "new one when you need it again.")
     n = 0
     for uid in dict.fromkeys(r for r in recipients if r):
         db.add(Alert(id="al_" + uuid.uuid4().hex[:12], user_id=uid,
@@ -720,7 +730,18 @@ def verify_api_key(db: Session, raw: str) -> ApiKey | None:
     # One joined read: the key row with every fact its owner's validity needs, so a
     # revoked or idle-expired owner refuses the key on this lookup rather than a later
     # round-trip (GRPH-P137 "one join", GRPH-2781).
-    facts = _key_with_owner_facts(db, ApiKey.hashed_key == _hash_key(raw))
+    return _verified(db, _key_with_owner_facts(db, ApiKey.hashed_key == _hash_key(raw)))
+
+
+def verify_key_id(db: Session, key_id: str) -> ApiKey | None:
+    """`verify_api_key` for a key reached by id rather than by plaintext: the credential an
+    MCP sign-in resolves to (GRPH-3072, P148 Tokens). The same gates apply — revoked,
+    expired, the owner's membership, the idle window — so a connection's ownership,
+    project reach and idle expiry follow exactly the rules a person's API key follows."""
+    return _verified(db, _key_with_owner_facts(db, ApiKey.id == key_id))
+
+
+def _verified(db: Session, facts: tuple | None) -> ApiKey | None:
     if facts is None:
         return None
     row = facts[0]
