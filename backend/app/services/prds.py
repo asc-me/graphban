@@ -7451,7 +7451,9 @@ def _definition_of_mention(token: str, mentioners: list[str],
     for m in mentioners:
         words = _path_words(m) | token_words
         for dst in depends.get(m, ()):
-            if _definition_rank(dst) or _node_stem(dst) == "__init__":
+            # GRPH-3141. The code map also points at names (`config.py::Settings.url`). What
+            # is placed here is a file, and the file has an `imports` edge of its own.
+            if "::" in dst or _definition_rank(dst) or _node_stem(dst) == "__init__":
                 continue
             if _path_words(dst) & words:
                 votes.setdefault(dst, set()).add(m)
