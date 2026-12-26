@@ -3657,6 +3657,12 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if key.review_seat_id:
         authz.require_review_seat_key_call(db, key, name, args,
                                            _agent_for_call(db, key, args, session_id))
+    # A key limited to one question (GRPH-3109) is an allowlist: register, read its
+    # question's project, recommend on its own question. Every other tool is refused by name.
+    if key.arbiter_seat_id:
+        authz.require_arbiter_key_call(db, key, name, args,
+                                       _agent_for_call(db, key, args, session_id))
+        args = authz.arbiter_key_args(db, key, name, args)
     # Authority: a key's declared scopes ∩ its owner's memberships bound every call
     # (a key never out-ranks the user who minted it). `project_id` args can select
     # among in-scope projects but can no longer escape the scope.
@@ -3854,6 +3860,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     call = ToolCall(db=db, name=name, args=args, key=key, session_id=session_id,
                     defer=defer, scope_out=scope_out, readable=readable,
                     allowed=allowed, pid=pid)
+    if key.arbiter_seat_id:
+        # GRPH-3109. Its start-up read is narrowed as a review-seat key's is.
+        narrowed = _arbiter_answer(call, handler)
+        if narrowed is not None:
+            return narrowed
     if key.review_seat_id:
         # GRPH-3087. The start-up reads answer from this key's own seat only.
         narrowed = _review_seat_answer(call, handler)
@@ -3866,6 +3877,44 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
 #: Never the readable projects, pending cross-project links or the maintenance line.
 _REVIEW_SEAT_CONTEXT = ("project_id", "project_name", "repo_url", "key_project_id",
                         "eligible_roles", "scopes", "gitops", "release_channel")
+
+
+#: Keys whose string values are free text somebody wrote. An arbiter key reads each one as
+#: material (GRPH-3109). Ids, status, keys and the `options` list are not among them: a
+#: recommended option must match one exactly.
+_ARBITER_MATERIAL_KEYS = frozenset({
+    "title", "description", "question", "text", "detail", "blocker", "summary", "body",
+    "reason", "claim", "mutation", "note", "bounce_reason", "answer"})
+
+
+def _as_arbiter_material(value: Any, under: str | None = None) -> Any:
+    """`value` with every free-text string fenced by `outside_review.as_material`."""
+    from app.services import outside_review
+
+    if isinstance(value, dict):
+        return {k: (v if k == "options" else _as_arbiter_material(v, k))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_as_arbiter_material(v, under) for v in value]
+    if isinstance(value, str) and value and under in _ARBITER_MATERIAL_KEYS:
+        return outside_review.as_material(value, outside_review.NEUTRAL_MATERIAL)
+    return value
+
+
+def _arbiter_answer(call: ToolCall, handler) -> Any:
+    """An arbiter key's narrowed reads (GRPH-3109), or None for any other tool.
+
+    `get_context` keeps the fields a review-seat key gets — never the readable projects,
+    pending project links or the maintenance line. Every other read hands back the text of a
+    question, its evidence and what it reads beside them as material, marked as written by
+    somebody else.
+    """
+    if call.name == "get_context":
+        full = handler(call)
+        return {k: full.get(k) for k in _REVIEW_SEAT_CONTEXT}
+    if call.name in authz.ARBITER_KEY_READS:
+        return _as_arbiter_material(handler(call))
+    return None
 
 
 def _review_seat_answer(call: ToolCall, handler) -> dict | None:
@@ -5744,6 +5793,8 @@ def tool_recommend_ruling(call: ToolCall) -> Any:
             nothing_recorded=bool(args.get("nothing_recorded")))
     except rulings_svc.AlreadyRecommended as e:
         raise errors.Refused(409, str(e), rule_id="ruling.one_per_version") from e
+    except rulings_svc.PartyRefused as e:
+        raise errors.Refused(403, str(e), rule_id="ruling.not_by_a_party") from e
     except rulings_svc.SourceRefused as e:
         raise errors.Refused(422, str(e), rule_id="ruling.sources_resolve") from e
     except ValueError as e:

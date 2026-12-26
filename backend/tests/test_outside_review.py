@@ -426,3 +426,56 @@ def test_the_watcher_mints_a_key_for_the_one_seat_and_it_dies_with_the_seat(clie
     assert dead.status_code == 401 or dead.json()["result"].get("isError") is True, dead.text
     # The watcher's own key was never the one handed over, and still works.
     assert _mcp(client, watcher_key, "get_item_details", {"id": item["id"]})["id"] == item["id"]
+
+
+# ---- a question about outside work never gets an arbiter's key (GRPH-3109) -------------------
+
+def test_no_arbiter_key_for_a_question_about_an_item_request_review_filed(client, auth, alpha):
+    """An item `request_review` filed carries the `outside-review` tag and its pull request
+    record, so a decision wait that item depends on is refused an arbiter key
+    (`arbiter.outside_work_goes_to_person`): outside work's questions go to a person. A
+    question about ordinary work mints, so the refusal is not a gate that refuses everything.
+    Sabotage: drop the tag and the `requested_by` record in `request_review` and the 201 and
+    the 403 swap."""
+    from app.db import SessionLocal
+    from app.models import Item
+    from app.services import items as items_svc
+    from app.services import links as links_svc
+
+    out = _mcp(client, alpha, "request_review", {"pr": PR, "acceptance": ["it adds a"]})
+    # A second request for the same PR (the existing-item path) keeps the marker.
+    _mcp(client, alpha, "request_review", {"pr": PR, "acceptance": ["tests pass"]})
+    db = SessionLocal()
+    try:
+        item = db.get(Item, out["id"])
+        assert "outside-review" in (item.tags or [])
+        wait = items_svc.create_item(db, title="Merge the outside PR?", project_id="alpha",
+                                     question="Merge the outside PR?",
+                                     options=["yes", "no"], agent_create=True)
+        links_svc.create_link(db, a=item.id, b=wait.id, type_="dependency",
+                              project_id="alpha")
+        control = items_svc.create_item(db, title="Which cache?", project_id="alpha",
+                                        question="Which cache?", options=["redis", "pg"],
+                                        agent_create=True)
+        db.commit()
+        wait_id, control_id = wait.id, control.id
+    finally:
+        db.close()
+
+    watcher = client.post("/api/api-keys", json={"name": "watcher", "project_id": "alpha",
+                                                 "scopes": ["read", "write", "gate"]},
+                          headers=auth).json()["plaintext"]
+    planner = _mcp(client, watcher, "register_agent",
+                   {"label": "planner", "role_hint": "planner"})["agent_id"]
+    seat = _mcp(client, watcher, "mint_enrolment",
+                {"agent_id": planner, "role": "worker", "review_only": True})["seat_id"]
+
+    def mint(question):
+        return client.post("/api/fleet/keys", headers={"X-API-Key": watcher}, json={
+            "project_id": "alpha", "role": "worker", "wave": "arbiter-1",
+            "arbiter_seat": seat, "question": question})
+
+    r = mint(wait_id)
+    assert r.status_code == 403, r.text
+    assert "arbiter.outside_work_goes_to_person" in r.text
+    assert mint(control_id).status_code == 201
