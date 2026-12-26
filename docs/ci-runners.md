@@ -10,7 +10,7 @@ CI runs on our own machines. Only three workflows still use GitHub-hosted runner
 | Label | Runners | Used by |
 | --- | --- | --- |
 | `graphban-ledger` | `ubuntu-srv-ledger` | `ci` (attests to the ledger at `127.0.0.1:8080` on ubuntu-srv), `security-scans` |
-| `graphban-ci` | `ubuntu-srv-ci-1..3`, `rog-om-01-ci-1..3`, `ms-s1-ubt-ci-1..12` | every other job in `ci.yml`, and `stale-base.yml` |
+| `graphban-ci` | `ubuntu-srv-ci-1..3`, `rog-om-01-ci-1..3`, `ms-s1-ubt-ci-1..5`, `ms-s1-ubt-ci-7..11` | every other job in `ci.yml`, and `stale-base.yml` |
 
 ## Rules for jobs on these runners
 
@@ -37,12 +37,13 @@ CI runs on our own machines. Only three workflows still use GitHub-hosted runner
 - **rog-om-01** (Omarchy/Arch, 16 cores, 38 GB). Runners are user services with linger:
   `systemctl --user status actions-runner-<name>`.
 
-- **ms-s1-ubt** (Ubuntu, 32 cores, 59 GiB RAM, 8 GiB swap). Twelve `graphban-ci` runners,
-  `ms-s1-ubt-ci-1..12`, run as system services:
-  `actions.runner.asc-me-graphban.ms-s1-ubt-ci-<n>.service`. The same host also runs two
+- **ms-s1-ubt** (Ubuntu, 32 cores, 59 GiB RAM, 8 GiB swap). Ten `graphban-ci` runners,
+  `ms-s1-ubt-ci-1..5` and `ms-s1-ubt-ci-7..11`, run as system services:
+  `actions.runner.asc-me-graphban.ms-s1-ubt-ci-<n>.service`. `ci-6` and `ci-12` are stopped
+  and are not in the budget. The same host also runs two
   `graphban-control` runners (`ms-s1-ubt-gbc-1..2`), two `super-arc` runners, ad-hoc
-  Postgres containers and a RAM-backed `/tmp`, so the twelve CI runners do not get the whole
-  machine. See the memory budget below.
+  Postgres containers, ollama and a RAM-backed `/tmp`, so the ten CI runners do not get the
+  whole machine. See the memory budget below.
 
 ### Memory budget per runner (ms-s1-ubt)
 
@@ -54,30 +55,40 @@ runner could take, so one heavy job could take the host down for every other.
 
 The budget below is what each runner may use. `backend/tests/test_ci_shape.py` reads this
 table: it checks that runners times budget plus the reserve fits in the host's memory, that
-the drop-in below sets the stated ceiling, and that every backend test job in
+the drop-in below sets the stated limits on that many runners, and that every backend test job in
 `.github/workflows/ci.yml` runs no more pytest workers than the budget was sized for.
 Change a number here and in `ci.yml` together, or that test goes red.
 
 | Budget | Value |
 | --- | --- |
 | host memory | 59 GiB |
-| graphban-ci runners | 12 |
-| memory budget per runner | 3.5 GiB |
-| runner unit MemoryMax | 3 GiB |
+| graphban-ci runners | 10 |
+| memory budget per runner | 4.5 GiB |
+| runner unit MemoryHigh | 3.5 GiB |
+| runner unit MemoryMax | 4 GiB |
 | service container allowance | 0.5 GiB |
 | pytest workers per job | 4 |
-| reserved for the rest of the host | 17 GiB |
+| reserved for the rest of the host | 14 GiB |
 
-- **Per runner, 3.5 GiB**: the runner's own service is capped at 3 GiB (`MemoryMax`), and
+- **Per runner, 4.5 GiB**: the runner's own service is capped at 4 GiB (`MemoryMax`) and
+  throttled from 3.5 GiB (`MemoryHigh=3584M`), and
   0.5 GiB is left for the job's Docker service container, which runs in Docker's cgroup and
   not the runner's. The Postgres service container measured ~440 MiB mid-run.
 - **What a job uses**: a backend shard at 4 pytest workers measured 1.7–1.9 GiB of anonymous
   memory for its whole process tree (controller, 4 workers, watchdog), and at most 3.6 GiB
   for the cgroup including page cache, which the kernel reclaims before it kills anything.
   One worker per core (`-n auto` on 32 cores) is 8 times the workers and does not fit.
-- **The reserve, 17 GiB**: the two `graphban-control` runners (peaked at 5.5 GiB each), the
+- **The largest job is the frontend one**: it peaked at 2660 MiB of anonymous memory. Four runs
+  on 2026-12-25 measured 2660, 2234, 2194 and 2090 MiB, sampled every 5 to 10 seconds, so the
+  true peak may be higher. The kernel cannot reclaim that memory (`MemorySwapMax=0`), so
+  `MemoryHigh` has to stay well above it. The test refuses a `MemoryHigh` below 3 GiB.
+- **The reserve, 14 GiB**: the two `graphban-control` runners (peaked at 5.5 GiB each), the
   `super-arc` runners, other containers, the OS and the RAM-backed `/tmp`.
-  12 x 3.5 GiB + 17 GiB = 59 GiB. Swap is not counted: it was full when the kills happened.
+  10 x 4.5 GiB + 14 GiB = 59 GiB. Swap is not counted: it was full when the kills happened.
+- **The reserve does not cover ollama**: the AI model ollama loads on this host takes about
+  26 GB. The table adds up to the whole host without it. Before you add a runner or raise a
+  limit, load the model and check `MemAvailable` (`grep MemAvailable /proc/meminfo`) while it
+  is loaded and CI is busy. A table that adds up is not enough.
 - **Workers**: the backend jobs set `PYTEST_XDIST_AUTO_NUM_WORKERS: "4"`, and every runner's
   `.env` sets `PYTEST_XDIST_AUTO_NUM_WORKERS=4` too, so a job that runs `pytest -n auto`
   without its own bound (the fleet job, for one) gets 4 workers on this host and not 32.
@@ -88,14 +99,16 @@ Each CI runner gets a systemd drop-in, so an out-of-memory kill ends one job and
 comes back. Write it once per runner and reload:
 
 ```sh
-for n in $(seq 1 12); do
+# The ten runners that run. ci-6 and ci-12 are stopped.
+for n in 1 2 3 4 5 7 8 9 10 11; do
   unit=actions.runner.asc-me-graphban.ms-s1-ubt-ci-$n.service
   sudo mkdir -p /etc/systemd/system/$unit.d
   sudo tee /etc/systemd/system/$unit.d/memory.conf >/dev/null <<'UNIT'
 [Service]
-# The ceiling for this runner and everything its job starts (GRPH-2961).
-MemoryHigh=2560M
-MemoryMax=3G
+# The limits for this runner and everything its job starts (GRPH-2961). MemoryHigh stays
+# above the frontend job's 2660 MiB peak, or that job freezes (GRPH-3102).
+MemoryHigh=3584M
+MemoryMax=4G
 MemorySwapMax=0
 # A kernel OOM kill of one process (a pytest worker) fails that job; the runner keeps running.
 OOMPolicy=continue
@@ -126,7 +139,9 @@ That warning means the host needs this section applied, not that the code needs 
   in another runner. xdist then reports the crashed worker and its test, so the job is red
   with a name instead of losing contact with GitHub.
 - `MemoryHigh` makes the kernel reclaim page cache and throttle the runner before the
-  ceiling, so a job near its budget slows down instead of being killed.
+  ceiling. That helps only when there is page cache to reclaim. A job whose anonymous memory
+  alone is above `MemoryHigh` is throttled until it barely runs, and it is not killed. See
+  [A runner frozen at MemoryHigh](#a-runner-frozen-at-memoryhigh).
 - `OOMPolicy=continue` is the line that keeps the runner up. systemd's default (`stop`)
   stops the whole unit when the kernel kills one of its processes, which is how ci-6 went
   offline. `Restart=always` covers the listener itself dying.
@@ -134,12 +149,39 @@ That warning means the host needs this section applied, not that the code needs 
   of the host into swap.
 
 The `graphban-control` runners on the same host belong to the reserve. Give them the same
-drop-in with `MemoryMax=6G`, or the 17 GiB reserve does not hold.
+drop-in with `MemoryMax=6G`, or the 14 GiB reserve does not hold.
 
 To add a runner, get a registration token
 (`gh api -X POST repos/asc-me/graphban/actions/runners/registration-token`) and run
 `config.sh --unattended --labels graphban-ci` in a fresh `~/actions-runner-<name>`. On
 rog-om-01, copy `bin/runsvc.sh` to the runner root before you start its user unit.
+
+### A runner frozen at MemoryHigh
+
+On 2026-12-25 the drop-in above said `MemoryHigh=2560M` and `MemoryMax=3G`, below the frontend job's
+peak. After it was applied, 0 of 5 frontend jobs passed on this host, against 29 passes earlier
+that day at a median of 4.4 minutes. Three runners stayed at 2.5 GiB for 1.5 to 2.5 hours, still
+holding the processes of jobs GitHub had already cancelled, while the host had over 30 GB
+available (GRPH-3102).
+
+A check for kills or offline runners does not find this. Look for all of these together:
+
+- No out-of-memory kill, and the runner is still online on GitHub.
+- The `high` count in the runner's `memory.events` keeps climbing (it reached millions), while
+  `oom_kill` does not. `memory.current` sits at `MemoryHigh`.
+- Dozens of threads in state `D`, and a high load average (near 135 that day).
+
+```sh
+n=4   # the runner's number
+unit=actions.runner.asc-me-graphban.ms-s1-ubt-ci-$n.service
+cat /sys/fs/cgroup/system.slice/$unit/memory.{current,high,events}   # run twice, compare `high`
+ps -eLo stat,pid,comm,cgroup:200 | grep '^D' | grep -F "$unit"
+```
+
+To free it, raise `MemoryHigh` (and `MemoryMax` above it) in the runner's `memory.conf`, then
+run `sudo systemctl daemon-reload`. The new limit applies to the running service without a
+restart. That day all three runners were free within a minute. Check `MemAvailable` first, as
+the budget above says, and change the table and the drop-in here to match.
 
 ## A ledger box behind NAT
 

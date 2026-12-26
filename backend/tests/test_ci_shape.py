@@ -623,6 +623,12 @@ def test_the_runner_memory_budget_fits_the_host_and_ci_runs_the_workers_it_was_s
     text = RUNNER_DOC.read_text(encoding="utf-8")
     unit = _drop_in(text.split("### Runner setup on ms-s1-ubt", 1)[1])
     assert unit.get("MemoryMax") == f"{budget['runner unit MemoryMax']:g}G", unit
+    loop = re.search(r"^for n in ([0-9 ]+); do$", text, re.M)
+    assert loop, "the runner setup loop no longer lists its runners by number"
+    assert len(set(loop[1].split())) == budget["graphban-ci runners"], (
+        f"the setup loop writes the drop-in for runners {loop[1]}; the budget counts "
+        f"{budget['graphban-ci runners']:g} (GRPH-3102)"
+    )
     assert unit.get("OOMPolicy") == "continue", (
         "without OOMPolicy=continue systemd stops the runner when the kernel kills one of "
         f"its processes, which is how ms-s1-ubt-ci-6 went offline: {unit}"
@@ -650,6 +656,39 @@ def test_the_runner_memory_budget_fits_the_host_and_ci_runs_the_workers_it_was_s
                 )
             else:
                 assert int(n) <= workers, f"{name} runs `-n {n}`; the budget is {workers}"
+
+
+def _mib(size: str) -> float:
+    """A systemd memory size in MiB. Only the M and G suffixes: `infinity` is not a limit."""
+    m = re.fullmatch(r"([0-9]+)([MG])", size)
+    assert m, f"{size!r} is not a size in M or G"
+    return int(m[1]) * {"M": 1, "G": 1024}[m[2]]
+
+
+def test_the_runner_memory_high_leaves_room_for_the_frontend_job():
+    """GRPH-3102: MemoryHigh=2560M froze every frontend job on ms-s1-ubt.
+
+    The job peaks at 2660 MiB of anonymous memory (measured 2026-12-25). With no swap the
+    kernel cannot reclaim it, so above MemoryHigh the job is throttled to a stop and never
+    killed: no OOM kill, no offline runner, no log. 3 GiB is that peak plus room for a sample
+    that missed the top. At or above MemoryMax, MemoryHigh would never act.
+
+    Sabotage: set the drop-in's MemoryHigh to 2560M, or to 4G.
+    """
+    text = RUNNER_DOC.read_text(encoding="utf-8")
+    unit = _drop_in(text.split("### Runner setup on ms-s1-ubt", 1)[1])
+    high, ceiling = _mib(unit["MemoryHigh"]), _mib(unit["MemoryMax"])
+    assert high >= 3 * 1024, (
+        f"MemoryHigh={unit['MemoryHigh']} is below 3 GiB. The frontend job peaked at 2660 MiB "
+        "of anonymous memory; a runner held near that freezes instead of failing (GRPH-3102)."
+    )
+    assert high < ceiling, (
+        f"MemoryHigh={unit['MemoryHigh']} is not below MemoryMax={unit['MemoryMax']}: the "
+        "kernel kills before it reclaims (GRPH-3102)."
+    )
+    assert high == _runner_budget()["runner unit MemoryHigh"] * 1024, (
+        f"the drop-in sets MemoryHigh={unit['MemoryHigh']}; the budget table says otherwise"
+    )
 
 
 def test_ci_gate_covers_every_job():
