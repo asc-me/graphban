@@ -7,10 +7,11 @@ section that "is missing", and the error never says the decompose had not finish
 A `pending` reply is followed by sending the same call again, which is the resume the reply
 itself names: the resend joins the running job, files nothing twice, and collects the
 result, so the next identical call in the test is a new decompose, as it is after an inline
-reply. Reading the job with `GET .../decompose/jobs/{job}` does not collect it: the job
-then answers the next identical call with the result it already has, and a test that
-decomposes, files, and decomposes again reads the proposals from before the filing
-(GRPH-3171).
+reply. Reading the job with `GET .../decompose/jobs/{job}` did not collect it when this
+helper was written: the job then answered the next identical call with the result it
+already had, and a test that decomposed, filed, and decomposed again read the proposals
+from before the filing (GRPH-3171). A finished job read through the GET is collected now
+(GRPH-3172); the helper still resends, because that is the resume the reply names.
 """
 import time
 
