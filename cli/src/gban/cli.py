@@ -1629,6 +1629,10 @@ def _would_words(would: list[dict]) -> list[str]:
     return out
 
 
+#: The `adopt` plan prints at most this many lines (PRD-151, When things go wrong).
+PLAN_LINE_LIMIT = 25
+
+
 def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
                       verbose: bool = False, shown: str = "") -> list[str]:
     """`gban adopt` without --apply: every item --apply would touch, and what stays outside.
@@ -1668,13 +1672,18 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
     if rec.get("governed"):
         # Said up front (GRPH-2439): a trial never changes the rules of a governed project.
         human.append(f"     rules: {_governed_words(rec)}; the adopt will not change them")
+    groups: list[tuple[int, int, str]] = []
     human.append("     repo files (snapshotted in the manifest before any change):")
     skills = planned.get("skills") or {}
+    start = len(human)
     human += [f"       {f['path']}  ({f['state']})" for f in planned["repo_files"]
               if verbose or not f.get("skill")]
+    groups.append((start, len(human), "repo files"))
     if skills.get("files") and not verbose:
         human.append(f"       {adopt_mod.skills_line(skills)} — --verbose lists each file")
+    start = len(human)
     human += [f"       .gitignore + {line}" for line in planned["gitignore_lines"]]
+    groups.append((start, len(human), ".gitignore lines"))
     human.append("     home-config entries added or replaced:")
     named: set[str] = set()
     for e in planned["home_entries"]:
@@ -1692,11 +1701,15 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
     if not planned["home_entries"]:
         human.append("       none")
     human.append("     services:")
+    start = len(human)
     human += [f"       {s['name']}: {s['action']} — {s['detail']}" for s in planned["services"]]
+    groups.append((start, len(human), "services"))
     human.append("     the repo's own agent and quality config (the rules import reads it):")
+    start = len(human)
     human += [f"       {d['path']}" + ("" if d["head"] else "  (working tree only: "
                                                               "commit it to be cited)")
               for d in planned["detected"]] or ["       none found"]
+    groups.append((start, len(human), "config files"))
     human.append("     pack paths left as they are:")
     human += [f"       {k['path']}  kept: yours — leaves off {k['leaves_off']}"
               for k in planned["kept"]] or (
@@ -1709,9 +1722,22 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
     else:
         human += _adopt_level_lines(rec)
     human.append("     stays outside Graphban:")
+    start = len(human)
     human += [f"       {o}" for o in planned["outside"]]
+    groups.append((start, len(human), "items"))
     human.append(f"     `{PROG} adopt --apply` does it, in this order: "
                  + ", ".join(planned["steps"]))
+    if not verbose and len(human) > PLAN_LINE_LIMIT:
+        # The limit covers the whole output: grouped lists become a count, largest first.
+        # Problems (a replaced entry, an unreadable pack) are never cut to fit, so a plan
+        # with several can still run over.
+        for start, end, noun in sorted(groups, key=lambda g: g[0] - g[1]):
+            if len(human) - sum(h is None for h in human) <= PLAN_LINE_LIMIT:
+                break
+            if end - start > 1:
+                human[start:end] = [None] * (end - start)
+                human[start] = f"       {end - start} {noun} — --verbose lists each"
+        human = [h for h in human if h is not None]
     return human
 
 
@@ -2861,8 +2887,11 @@ def _poll(args) -> None:
     args.poll_result = result
     if args.command == "doctor":
         return  # doctor reports it as its own line, saying whether it looked just now
-    if "polled" not in result and args.command != "update":
-        return  # nothing was checked; a non-update verb stays quiet about it
+    if args.command != "update":
+        # The poll line is shown only when the poll failed or changed something (PRD-151).
+        changed = bool(result.get("written") or result.get("kept") or result.get("gone"))
+        if not (result.get("failed") or changed):
+            return
     if args.command == "update" or not args.as_json:
         print(f"{PROG}: {result['note']}",
               file=sys.stdout if args.command == "update" else sys.stderr)

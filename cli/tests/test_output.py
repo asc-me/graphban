@@ -142,3 +142,25 @@ def test_standard_library_only():
     roots |= {a.name.split(".")[0] for n in ast.walk(ast.parse(src))
               if isinstance(n, ast.Import) for a in n.names}
     assert roots <= {"__future__", "re", "dataclasses"}
+
+
+def test_step_refuses_pipes_and_shell_syntax():
+    import pytest
+    from gban.output import LayoutError, Step
+    for bad in ("gban seats | head", "gban doctor > out.txt", "echo `id`", "echo $(id)",
+                "gban doctor &"):
+        with pytest.raises(LayoutError):
+            Step(bad, "does a thing")
+    assert Step("gban doctor", "checks").command == "gban doctor"
+
+
+def test_adopt_plan_is_capped_at_25_lines_with_groups_counted():
+    from gban import cli
+    planned = {"project": {"action": "use", "how": "named"},
+               "repo_files": [{"path": f"f{i}", "state": "new"} for i in range(40)],
+               "gitignore_lines": [], "home_entries": [], "services": [], "detected": [],
+               "kept": [], "pack_read": True, "outside": [], "steps": ["a"],
+               "recommendation": {"level": None}}
+    lines = cli._adopt_plan_lines(Path("/r"), "p", "http://x", planned)
+    assert len(lines) <= cli.PLAN_LINE_LIMIT
+    assert any("40 repo files" in l for l in lines)

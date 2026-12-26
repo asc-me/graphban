@@ -41,6 +41,9 @@ INDENT = "  "
 _BLANK = re.compile(r"<[^<>\s][^<>]*>|\{[^{}\s]*\}|\.\.\.|…|_{3,}|\bXXX+\b")
 # Several steps joined into one command line.
 _COMPOSITE = re.compile(r"&&|\|\||;|\n")
+# Shell syntax: a pipe, background `&`, redirect, command substitution or backtick. A printed
+# command is one plain command.
+_SHELL = re.compile(r"[|&<>`]|\$\(")
 
 
 class LayoutError(ValueError):
@@ -66,6 +69,8 @@ class Step:
         if _COMPOSITE.search(cmd):
             raise LayoutError(
                 f"one command per step, never several joined into one: {cmd!r}")
+        if _SHELL.search(cmd):
+            raise LayoutError(f"a printed command has no pipes or shell syntax: {cmd!r}")
         object.__setattr__(self, "command", cmd)
         object.__setattr__(self, "does", does)
 

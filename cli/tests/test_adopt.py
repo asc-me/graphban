@@ -916,7 +916,7 @@ def test_the_plan_changes_nothing_anywhere_and_names_every_item(world, capsys):
     assert any(".pre-commit-config.yaml:1-4: ruff on commit" in o for o in plan["outside"])
     assert plan["steps"] == list(adopt.STEPS)
 
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--verbose", "--no-report"]) == 0
     human = capsys.readouterr().out
     for want in (".gitignore  (edited)", ".graphban/playbooks.json  (new)",
                  "code map service: ", "level: Standard previewed at abc123def456",
@@ -1197,7 +1197,7 @@ def test_a_refused_preview_prints_unknown_with_the_servers_reason_and_the_rest_o
         world, capsys):
     world["server"].preview_refusal = Refused(403, "read-only access to this project's project")
 
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--verbose", "--no-report"]) == 0
 
     human = capsys.readouterr().out
     assert "rules: unknown — read-only access to this project's project" in human
