@@ -168,6 +168,17 @@ def issue_code(db: Session, conn: OAuthConnection, *, addr: str, redirect_uri: s
                resource_param: str | None = None) -> str:
     """The authorization code for an approved request. A request without an S256 PKCE
     challenge is refused (`invalid_request`), as is one naming another resource."""
+    check_request(addr, code_challenge, code_challenge_method, resource_param)
+    raw = _store(db, conn, "code", CODE_PREFIX, CODE_TTL, resource(addr),
+                 redirect_uri=redirect_uri, code_challenge=code_challenge)
+    db.commit()
+    return raw
+
+
+def check_request(addr: str, code_challenge: str | None, code_challenge_method: str | None,
+                  resource_param: str | None = None) -> None:
+    """What `issue_code` refuses, checked on its own: the approval page asks this before the
+    person approves, so a request that could never get a code opens no connection."""
     if not code_challenge:
         raise TokenRefused("invalid_request", "a PKCE code_challenge is required (S256)")
     if (code_challenge_method or "") != "S256":
@@ -175,10 +186,6 @@ def issue_code(db: Session, conn: OAuthConnection, *, addr: str, redirect_uri: s
     if not _CHALLENGE.match(code_challenge):
         raise TokenRefused("invalid_request", "code_challenge is not an S256 challenge")
     _check_resource(addr, resource_param)
-    raw = _store(db, conn, "code", CODE_PREFIX, CODE_TTL, resource(addr),
-                 redirect_uri=redirect_uri, code_challenge=code_challenge)
-    db.commit()
-    return raw
 
 
 def _check_resource(addr: str, resource_param: str | None) -> None:

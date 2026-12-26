@@ -71,6 +71,21 @@
 	import security_headers
 	import access_log
 
+	# GRPH-3070: the MCP client approval page may not be framed by anyone, so no site can
+	# lay it under its own content and trick a click on Approve. Every other page keeps the
+	# `frame-ancestors 'self' https:` the roadmap embed needs. `defer` applies it as the
+	# response is written, after the shared block, so it wins over that block's policy.
+	# The web app's router sends `/OAuth/Authorize`, `/oauth/authorize//` and
+	# `/oauth/authoriz%65` to this page too. These two spellings cover all of them: `path`
+	# ignores case, merges repeated slashes and matches the decoded path (checked against a
+	# running Caddy 2.11). The API's own mount does the same in `main.unframed`.
+	@oauth_consent path /oauth/authorize /oauth/authorize/
+	header @oauth_consent {
+		defer
+		Content-Security-Policy "frame-ancestors 'none'"
+		X-Frame-Options "DENY"
+	}
+
 	# PRD-43 D8: org subdomains serve public surfaces only; the API resolves the org from Host.
 	# `cloud.graphban.dev` is the hosted SPA and must not be proxied.
 	@org {
