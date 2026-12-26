@@ -13,15 +13,19 @@ the `owns` edges `gban codemap` sends.
 
 A service or a setting's reader is placed only on evidence that it is one: a `calls` or
 `references` edge out of the handler or into the setting's field, or a graph entry that
-names the exact tool or setting. `gban codemap` sends `imports` and `owns` edges only, and
-this repository's entry for `upstream.py` names the tool by its old name, so on today's
-code map the handler and `config.py` are placed alone and their evidence says the rest is
-not known. `_USES` holds the two edges that settle it; GRPH-3141 is the producer work
-that would send them. A file is never placed because its name or its entry shares words
+names the exact tool or setting. Over a map that holds `imports` and `owns` edges only,
+with `upstream.py`'s entry naming the tool by its old name, the handler and `config.py`
+are placed alone and their evidence says the rest is not known. `_USES` holds the two
+edges that settle it. `gban code map` sends both since GRPH-3141, and the last tests here
+run decompose over the map that command builds from a small repository, with no edge
+written by hand. A file is never placed because its name or its entry shares words
 with the tool or the setting: that put `prds.py` on `link_items` (GRPH-P104) and
 `github_app.py` on `GITHUB_TOKEN` (GRPH-P136).
 """
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -624,3 +628,202 @@ def test_shared_file_links_follow_the_final_lists(client, auth, monkeypatch):
         assert _paths(intake) <= set(given[_INTAKE]) | {_DIALOG}, intake["touchpoints"]
     else:
         assert intake["touchpoints_given"]["kept_proposed"], intake["touchpoints_given"]
+
+
+# ---- over the map `gban code map` builds (GRPH-3141) ----------------------------------------
+
+_ERRORS = "backend/app/errors.py"
+_DELEGATION_TEST = "backend/tests/test_delegation_brief.py"
+
+#: A repository shaped like this one where P87 reaches it. The handler reaches its service
+#: through an import alias and raises an error from `errors.py`, as the real one does. The
+#: service's own text never names the tool. `delegation.py` and its test quote the tool in
+#: guidance text; the handler's file imports them and never calls them from this handler.
+_REPO = {
+    "backend/app/__init__.py": "",
+    _ERRORS: (
+        '"""Errors a service raises."""\n'
+        "class Conflict(Exception):\n"
+        "    pass\n"),
+    _CONFIG: (
+        '"""Settings read from the environment."""\n'
+        "class Settings:\n"
+        "    upstream_feedback_url: str = ''\n"
+        "    database_url: str = ''\n"
+        "settings = Settings()\n"),
+    "backend/app/services/__init__.py": "",
+    _UPSTREAM: (
+        '"""Forwards a report to the maintainer intake."""\n'
+        "from app.config import settings\n"
+        "def target_host():\n"
+        "    return settings.upstream_feedback_url\n"
+        "def submit_upstream(title):\n"
+        "    if not settings.upstream_feedback_url:\n"
+        "        return {}\n"
+        "    return {'request': {'id': title}}\n"),
+    _DELEGATION: (
+        '"""Delegation and the item brief."""\n'
+        "from app.config import settings\n"
+        "_FOUND_BUG_TEXT = 'a problem in Graphban goes upstream with report_graphban_issue'\n"
+        "def brief():\n"
+        "    return _FOUND_BUG_TEXT + settings.database_url\n"),
+    _FLEET: (
+        '"""Agents and the fleet clock."""\n'
+        "from app.config import settings\n"
+        "def claim():\n"
+        "    return settings.database_url\n"),
+    "backend/app/routers/__init__.py": "",
+    _REPORTS: (
+        '"""The in-app report route."""\n'
+        "from app.services import upstream\n"
+        "def report_issue(body):\n"
+        "    return upstream.submit_upstream(body)\n"),
+    _MCP: (
+        '"""The MCP server: tool schemas and handlers."""\n'
+        "from app import errors\n"
+        "from app.services import delegation as delegation_svc\n"
+        "from app.services import fleet as fleet_svc\n"
+        "from app.services import upstream as up_svc\n"
+        "def tool_claim_next(call):\n"
+        "    return fleet_svc.claim()\n"
+        "def tool_delegate(call):\n"
+        "    return delegation_svc.brief()\n"
+        "def tool_report_graphban_issue(call):\n"
+        "    result = up_svc.submit_upstream(call['title'])\n"
+        "    if not result:\n"
+        "        raise errors.Conflict('upstream is not configured')\n"
+        "    return {'ok': True, 'target': up_svc.target_host()}\n"),
+    _DELEGATION_TEST: (
+        '"""The brief says a problem in Graphban goes upstream with report_graphban_issue."""\n'
+        "from app.services import delegation\n"
+        "def test_the_brief_names_the_tool():\n"
+        "    assert 'report_graphban_issue' in delegation.brief()\n"),
+    "backend/tests/test_upstream.py": (
+        '"""A report reaches the maintainer intake."""\n'
+        "from app.services import upstream\n"
+        "def test_a_blank_url_sends_nothing():\n"
+        "    assert upstream.submit_upstream('t') == {}\n"),
+}
+
+_GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+
+
+def _codemap():
+    """`gban.codemap` from this checkout's `cli/`: the module the command runs."""
+    cli_src = Path(__file__).resolve().parents[2] / "cli" / "src"
+    if str(cli_src) not in sys.path:
+        sys.path.insert(0, str(cli_src))
+    from gban import codemap
+    return codemap
+
+
+def _built(tmp_path, files=None):
+    """What `gban code map` reads from a repository holding `files` at HEAD."""
+    for name, text in (files or _REPO).items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(text.encode("utf-8"))
+    for args in (("init", "-b", "main"), ("config", "core.autocrlf", "false"),
+                 ("add", "-A"), ("commit", "-m", "init")):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "commit.gpgsign=false", *args],
+                       check=True, capture_output=True, env={**os.environ, **_GIT_ENV})
+    return _codemap().build(tmp_path)
+
+
+class _Server:
+    """The `client.call` that `gban` posts through, pointed at the test app."""
+
+    def __init__(self, client, key):
+        self.client, self.headers = client, {"X-API-Key": key}
+
+    def call(self, method, path, body, timeout=None):
+        reply = self.client.request(method, path, json=body, headers=self.headers)
+        assert reply.status_code == 200, reply.text
+        return reply.json()
+
+
+def _dry_over(client, auth, body, built):
+    """A dry run of decompose over the map the command sends: `plan` then `apply`, through
+    the real `describe_code` tool. No node and no edge is written here by hand."""
+    codemap = _codemap()
+    prd = client.post("/api/prds", json={"title": "File Graphban bugs", "body": body},
+                      headers=auth).json()
+    key = client.post("/api/api-keys", headers=auth, json={
+        "name": "gban-code-map", "project_id": prd["project_id"],
+        "tool_tiers": ["codegraph"]}).json()["plaintext"]
+    call = codemap.mcp_caller(_Server(client, key), prd["project_id"])
+    sent = codemap.apply(call, built, codemap.plan(built, {}))
+    assert sent["edges"] == len(built["edges"]), sent
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return {p["section"]: p for p in dry["proposals"]}
+
+
+def test_p87_over_the_map_gban_builds_places_the_service_for_the_tool_and_the_setting(
+        client, auth, monkeypatch, tmp_path):
+    """GRPH-3141 acceptance 3. `gban code map` sends the handler's `calls` edge and the
+    service's `references` edge itself, so "Maintainer intake" gets `upstream.py` for
+    `report_graphban_issue` and for `UPSTREAM_FEEDBACK_URL` with nothing written by hand.
+
+    A file placed for two reasons shows the first, so `upstream.py` carries the tool's. The
+    setting's is read from `config.py`, which no longer says its readers are not known, and
+    from the next test, where the setting is the only thing named.
+
+    Sabotage: drop the `py_refs.edges` call in `codemap.build` and `upstream.py` is gone
+    from the intake.
+    """
+    _quiet_search(monkeypatch)
+    built = _built(tmp_path)
+    typed = {(e["src"], e["dst"], e["type"]) for e in built["edges"]}
+    assert (f"{_MCP}::tool_report_graphban_issue", f"{_UPSTREAM}::submit_upstream",
+            "calls") in typed
+    field = f"{_CONFIG}::Settings.upstream_feedback_url"
+    assert {src for src, dst, kind in typed if dst == field and kind != "owns"} == {_UPSTREAM}
+
+    by = _dry_over(client, auth, _P87, built)
+
+    intake = _paths(by[_INTAKE])
+    evidence = by[_INTAKE]["touchpoint_evidence"]
+    assert {_MCP, _UPSTREAM, _CONFIG} <= intake, evidence
+    assert "`calls` edge from its handler `tool_report_graphban_issue`" in _why(
+        by[_INTAKE], _UPSTREAM), evidence
+    assert "`UPSTREAM_FEEDBACK_URL`" in _why(by[_INTAKE], _CONFIG), evidence
+    assert "not known" not in _why(by[_INTAKE], _CONFIG), evidence
+    assert "not known" not in _why(by[_INTAKE], _MCP), evidence
+    assert not intake & {_DELEGATION, _DELEGATION_TEST, _FLEET}, evidence
+    for section in (_SKILL, _HOOK):
+        assert not _paths(by[section]) & {_MCP, _UPSTREAM, _DELEGATION, _DELEGATION_TEST}, (
+            section, by[section]["touchpoint_evidence"])
+
+
+def test_the_setting_alone_over_the_map_gban_builds_places_the_file_that_reads_it(
+        client, auth, monkeypatch, tmp_path):
+    """P87's blank-URL clause on its own, so the setting is the only reason a file is
+    placed: `upstream.py` is there on the `references` edge the command sent."""
+    _quiet_search(monkeypatch)
+    by = _dry_over(client, auth, _SETTING_ONLY, _built(tmp_path))
+
+    proposal = by["Blank URL"]
+    paths = _paths(proposal)
+    assert {_CONFIG, _UPSTREAM} <= paths, proposal["touchpoint_evidence"]
+    assert ("the setting `UPSTREAM_FEEDBACK_URL`; the code graph holds a `references` edge "
+            "from this file") in _why(proposal, _UPSTREAM), proposal["touchpoint_evidence"]
+    assert not paths & {_DELEGATION, _FLEET, _MCP}, proposal["touchpoint_evidence"]
+
+
+def test_p87_over_a_map_with_imports_and_owns_only_does_not_place_the_service(
+        client, auth, monkeypatch, tmp_path):
+    """The same repository as `gban code map` sent it before GRPH-3141: the handler and
+    `config.py` are placed alone, and each says what is not known."""
+    _quiet_search(monkeypatch)
+    built = _built(tmp_path)
+    built["edges"] = [e for e in built["edges"] if e["type"] in ("imports", "owns")]
+
+    by = _dry_over(client, auth, _P87, built)
+
+    intake = _paths(by[_INTAKE])
+    evidence = by[_INTAKE]["touchpoint_evidence"]
+    assert {_MCP, _CONFIG} <= intake, evidence
+    assert _UPSTREAM not in intake, evidence
+    assert "the service it calls is not known" in _why(by[_INTAKE], _MCP), evidence
+    assert "the files that read it are not known" in _why(by[_INTAKE], _CONFIG), evidence
