@@ -811,3 +811,97 @@ def test_an_answered_row_carries_only_the_recommendation_on_the_answered_version
     rows = client.get("/api/projects/core/triage", headers=auth).json()["rows"]
     done = [r for r in rows if r["kind"] == "answered" and r["id"] == wait.key][0]
     assert done["rulings"] == []
+
+
+# ---- the app's purpose (GRPH-3156) -----------------------------------------------------------
+
+
+def _preamble(db, body="## Purpose\nA tracker for agent fleets.", project="core"):
+    from app.services import design_sets
+
+    return design_sets.put_preamble(db, project, body, None, created_by="user:test")[
+        "preamble_version"]
+
+
+def test_a_recommendation_stores_the_preamble_version_in_force_and_keeps_it(db):
+    """A recommendation stores the version of the preamble in force when it was made, and keeps it after the preamble changes."""
+    _, none_wait = _pair(db)
+    assert _rec(db, none_wait)["preamble_version"] == 0
+    v1 = _preamble(db)
+    _, wait = _pair(db)
+    r = _rec(db, wait)
+    assert r["preamble_version"] == v1 and r["no_preamble"] == "" and r["purpose_conflict"] == ""
+    v2 = _preamble(db, "## Purpose\nSomething else entirely.")
+    assert v2 != v1
+    db.expire_all()
+    [kept] = rulings.for_item(db, db.get(Item, wait.id))
+    assert kept["preamble_version"] == v1
+    [none_kept] = rulings.for_item(db, db.get(Item, none_wait.id))
+    assert none_kept["preamble_version"] == 0 and none_kept["no_preamble"] == rulings.NO_PREAMBLE
+
+
+def test_a_purpose_conflict_is_stored_and_refused_without_a_preamble_or_on_a_decline(db):
+    """A `purpose_conflict` is stored with the recommendation, and is refused by a named rule when the project has no preamble or the kind is decline."""
+    _, wait = _pair(db)
+    with pytest.raises(rulings.PurposeConflictRefused, match="no preamble"):
+        _rec(db, wait, purpose_conflict="pulls against the app")
+    _preamble(db)
+    with pytest.raises(rulings.PurposeConflictRefused, match="decline"):
+        rulings.recommend(db, wait.id, agent="GRPH-A9", kind="decline", reason="person's",
+                          purpose_conflict="pulls against the app")
+    r = _rec(db, wait, purpose_conflict="  It widens scope past what the app is for.  ")
+    assert r["purpose_conflict"] == "It widens scope past what the app is for."
+    assert db.get(Ruling, r["id"]).purpose_conflict == r["purpose_conflict"]
+
+
+def test_the_preamble_is_refused_as_a_source_kind(db):
+    """The preamble is refused as a source kind."""
+    _preamble(db)
+    _, wait = _pair(db)
+    assert "preamble" not in waits.SOURCE_KINDS
+    with pytest.raises(rulings.SourceRefused):
+        rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
+                          sources=[{"kind": "preamble", "ref": "1", "quote": "a tracker"}])
+
+
+def test_a_ruling_made_before_this_change_says_neither(db):
+    _, wait = _pair(db)
+    row = db.get(Ruling, _rec(db, wait)["id"])
+    row.preamble_version = None
+    db.commit()
+    [shown] = rulings.for_item(db, db.get(Item, wait.id))
+    assert shown["preamble_version"] is None
+    assert shown["no_preamble"] == "" and shown["purpose_conflict"] == ""
+
+
+def test_an_answer_first_conflict_is_read_by_nobody_until_the_person_answers(
+        client, auth, db, monkeypatch):
+    """On a question to be answered first, no reply and no page shows the conflict before the person has answered."""
+    _preamble(db)
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    out = _rec(db, wait, answer_first=True, monkeypatch=monkeypatch,
+               purpose_conflict="SECRETCONFLICT")
+    seen = [out, _mcp(client, auth, "get_item_details", {"id": wait.key}),
+            client.get("/api/projects/core/triage", headers=auth).json(),
+            rulings.for_item(db, db.get(Item, wait.id))]
+    for read in seen:
+        assert "SECRETCONFLICT" not in str(read)
+        assert "purpose_conflict" not in str(read)
+    assert _answer(client, auth, wait, option="redis").status_code == 200
+    db.expire_all()
+    assert rulings.for_item(db, db.get(Item, wait.id))[0]["purpose_conflict"] == "SECRETCONFLICT"
+
+
+def test_mcp_purpose_conflict_names_its_rule(client, auth, db):
+    _, wait = _pair(db)
+    bad = _mcp(client, auth, "recommend_ruling", {
+        "wait": wait.key, "option": "redis", "reason": "r", "nothing_recorded": True,
+        "purpose_conflict": "against it"})
+    assert "ruling.purpose_conflict_needs_preamble" in str(bad)
+    _preamble(db)
+    ok = _mcp(client, auth, "recommend_ruling", {
+        "wait": wait.key, "option": "redis", "reason": "r", "nothing_recorded": True,
+        "purpose_conflict": "against it"})["result"]
+    assert not ok.get("isError"), ok
+    assert ok["structuredContent"]["ruling"]["purpose_conflict"] == "against it"

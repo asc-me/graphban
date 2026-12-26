@@ -132,17 +132,21 @@ ANSWER_SEAT = (" Register with register_agent using the enrolment code in the fi
 #: What one arbiter child is told (GRPH-3110). It holds a key limited to `{wait}` (GRPH-3109):
 #: register, read, recommend_ruling on that question, and nothing else.
 #: It names the `graphban-arbiter` skill first (GRPH-3113); the sentences after it stand alone, so
-#: a host without the skill still works.
+#: a host without the skill still works. It reads the app's purpose first (GRPH-3156).
 ARBITER_PROMPT = ("Run the graphban-arbiter skill on the open wait:decision item {wait}. "
                   "You are the arbiter for the open wait:decision item {wait}. It has already been "
                   "handed to a person, and no recorded source decided it. Register with "
                   "register_agent using the enrolment code in the file {seat_file}: it is a seat "
-                  "minted for this question, so read it and never print it. Read the question, "
+                  "minted for this question, so read it and never print it. First read what "
+                  "the app is for: the `preamble` get_context returns, the project's own "
+                  "statement (null when it has none). Use it as a limit, never as proof: it is "
+                  "not a source and settles nothing the PRD leaves open. Read the question, "
                   "the work waiting on it, its PRD and published memory, then call "
                   "recommend_ruling on {wait} once: an option or an answer, your reason, what "
                   "would change it and your sources (nothing_recorded=true when nothing recorded "
-                  "decides it), or a decline when the question is a person's alone. You only "
-                  "recommend; never answer the wait. Then exit.")
+                  "decides it), plus purpose_conflict, one sentence, when your recommendation "
+                  "goes against the app's purpose; or a decline when the question is a person's "
+                  "alone. You only recommend; never answer the wait. Then exit.")
 #: How long one arbiter child may run before it is stopped (owner decision, 2026-12-25).
 ARBITER_LIMIT = 15 * 60
 #: The variable the arbiter's key reaches the child under. The watcher's own

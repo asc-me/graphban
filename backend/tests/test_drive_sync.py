@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 from sqlalchemy import create_engine, text
 
 from app.db import SessionLocal, engine
@@ -26,7 +27,7 @@ def test_export_writes_files_with_front_matter(client, auth, tmp_path):
     files = list((tmp_path / "PRDs").glob("*.md"))
     assert len(files) == 1
     content = files[0].read_text()
-    assert f"graphban_id: {prd.id}" in content and "## Goals" in content
+    assert drive_sync.parse_front_matter_id(content) == prd.id and "## Goals" in content
     # Second sync with no changes is a no-op.
     assert drive_sync.sync(db, "sync", root_dir=tmp_path)["in_sync"] == 1
     db.close()
@@ -58,7 +59,7 @@ def test_new_file_imports_as_draft_prd_no_duplicate(client, auth, tmp_path):
     p = db.get(Prd, new_id)
     assert p.title == "Manual Idea" and "drafted in the folder" in p.body
     # The file now carries the id, so a re-sync doesn't create a duplicate.
-    assert f"graphban_id: {new_id}" in (d / "manual-note.md").read_text()
+    assert drive_sync.parse_front_matter_id((d / "manual-note.md").read_text()) == new_id
     assert drive_sync.sync(db, "sync", root_dir=tmp_path)["imported"] == []
     db.close()
 
@@ -98,8 +99,12 @@ class _RecordingFolder(drive_sync.LocalFolderBackend):
         return super().put(path, data, if_hash=if_hash)
 
 
-def _front_matter(fp) -> list[str]:
-    return fp.read_text().split("---\n")[1].splitlines()
+def _front_matter(fp) -> dict:
+    """The file's front matter as a YAML reader sees it."""
+    content = fp.read_text(encoding="utf-8")
+    m = drive_sync._FM_RE.match(content)
+    assert m, content
+    return yaml.safe_load(m.group(1))
 
 
 def test_a_status_version_or_title_change_alone_rewrites_the_file(client, auth, tmp_path):
@@ -110,7 +115,7 @@ def test_a_status_version_or_title_change_alone_rewrites_the_file(client, auth, 
     prd = prd_svc.create_prd(db, title="Old title", project_id="sync", body=body)
     drive_sync.sync(db, "sync", root_dir=tmp_path)
     fp = next((tmp_path / "PRDs").glob("*.md"))
-    assert "status: draft" in _front_matter(fp)
+    assert _front_matter(fp)["status"] == "draft"
 
     # One field at a time: each is enough on its own.
     for field, value in (("status", "closed"), ("version", "v2.0"), ("title", "New title")):
@@ -122,10 +127,10 @@ def test_a_status_version_or_title_change_alone_rewrites_the_file(client, auth, 
         rep = drive_sync.sync(db, "sync", backend=store)
         assert rep["updated_file"] == [prd.id] and rep["in_sync"] == 0, field
         assert store.reads == [], "a stale front matter is seen from the listed hash"
-        assert f"{field}: {value}" in _front_matter(fp)
+        assert _front_matter(fp)[field] == value
 
-    assert _front_matter(fp) == [f"graphban_id: {prd.id}", f"key: {prd.key}", "title: New title",
-                                 "status: closed", "version: v2.0"]
+    assert _front_matter(fp) == {"graphban_id": prd.id, "key": prd.key, "title": "New title",
+                                 "status": "closed", "version": "v2.0"}
     assert drive_sync.strip_front_matter(fp.read_text()) == body
     assert list((tmp_path / "PRDs").glob("*.md")) == [fp]  # rewritten in place, not a second file
     assert drive_sync.sync(db, "sync", root_dir=tmp_path)["in_sync"] == 1
@@ -161,7 +166,7 @@ def test_a_front_matter_refresh_does_not_overwrite_an_edited_body(client, auth, 
     db.expire_all()
     assert "folder edit" in db.get(Prd, draft.id).body
     assert "folder edit" in files[draft.id].read_text()
-    assert "title: Draft renamed" in _front_matter(files[draft.id])
+    assert _front_matter(files[draft.id])["title"] == "Draft renamed"
     assert "base" in db.get(Prd, approved.id).body
     assert files[approved.id].read_bytes() == edited
     db.close()
@@ -235,8 +240,8 @@ def test_the_file_the_front_matter_and_the_manifest_carry_the_rendered_key(clien
         prd = _legacy_prd(db)
         drive_sync.sync(db, "sync", root_dir=tmp_path)
         assert _names(tmp_path) == [f"{prd.key} — Gates.md"]
-        text = (tmp_path / "PRDs" / f"{prd.key} — Gates.md").read_text()
-        assert "graphban_id: AL-P14\n" in text and f"\nkey: {prd.key}\n" in text
+        fm = _front_matter(tmp_path / "PRDs" / f"{prd.key} — Gates.md")
+        assert fm["graphban_id"] == "AL-P14" and fm["key"] == prd.key
         entry = _entry(tmp_path, prd)
         assert entry["id"] == "AL-P14" and entry["key"] == prd.key
         assert entry["path"] == f"PRDs/{prd.key} — Gates.md"
@@ -249,11 +254,11 @@ def test_a_file_without_its_key_line_gets_it_at_the_next_sync(client, auth, tmp_
         prd = _legacy_prd(db)
         drive_sync.sync(db, "sync", root_dir=tmp_path)
         fp = tmp_path / "PRDs" / f"{prd.key} — Gates.md"
-        fp.write_text(fp.read_text().replace(f"key: {prd.key}\n", ""))
-        assert f"key: {prd.key}" not in fp.read_text()
+        fp.write_text(fp.read_text().replace(f'key: "{prd.key}"\n', ""))
+        assert "key" not in _front_matter(fp)
         rep = drive_sync.sync(db, "sync", root_dir=tmp_path)
         assert rep["updated_file"] == [prd.id] and rep["conflicts"] == []
-        assert f"\nkey: {prd.key}\n" in fp.read_text()
+        assert _front_matter(fp)["key"] == prd.key
         assert _names(tmp_path) == [fp.name]
 
 
@@ -416,6 +421,62 @@ def test_an_edit_made_during_the_run_is_not_deleted(client, auth, tmp_path, monk
 
         drive_sync.sync(db, "sync", backend=Racing(tmp_path))
         assert "typed just now" in old.read_text()
+
+
+@pytest.mark.parametrize("title", [
+    "Old name: with colon",
+    'A "quoted" title and \'single\' quotes',
+    "Issue #42 # not a comment",
+    "- leading dash",
+    "Spécification — naïve 日本語 ✓",
+    "true",
+    "123",
+])
+def test_front_matter_parses_as_yaml_with_the_exact_title(client, auth, tmp_path, title):
+    """GRPH-3152: the exported block is YAML, and every field reads back as a string."""
+    _project(client, auth)
+    db = SessionLocal()
+    prd = prd_svc.create_prd(db, title=title, project_id="sync", body="# Body\n\ntext\n")
+    prd.version = "1.0"  # bare, YAML would read this as a float
+    db.commit()
+    drive_sync.sync(db, "sync", root_dir=tmp_path)
+    fp = next((tmp_path / "PRDs").glob("*.md"))
+    fm = _front_matter(fp)
+    assert fm["title"] == title
+    for key, want in (("graphban_id", prd.id), ("key", prd.key), ("status", prd.status),
+                      ("version", str(prd.version))):
+        assert isinstance(fm[key], str) and fm[key] == want
+    assert drive_sync.parse_front_matter_id(fp.read_text(encoding="utf-8")) == prd.id
+    assert drive_sync.sync(db, "sync", root_dir=tmp_path)["in_sync"] == 1
+    db.close()
+
+
+def test_a_file_in_the_earlier_unquoted_format_is_the_same_prd(client, auth, tmp_path):
+    """GRPH-3152: a file written before quoting still names its PRD: no import, no conflict.
+    The next sync writes it again in the quoted format (GRPH-3151), and the one after is a no-op."""
+    _project(client, auth)
+    db = SessionLocal()
+    prd = prd_svc.create_prd(db, title="Old name: with colon", project_id="sync",
+                             body="# Old\n\nbody\n")
+    drive_sync.sync(db, "sync", root_dir=tmp_path)
+    fp = next((tmp_path / "PRDs").glob("*.md"))
+    legacy = ("---\n"
+              f"graphban_id: {prd.id}\n"
+              f"title: {prd.title}\n"
+              f"status: {prd.status}\n"
+              f"version: {prd.version}\n"
+              "---\n") + prd.body
+    fp.write_text(legacy, encoding="utf-8")
+    assert drive_sync.parse_front_matter_id(legacy) == prd.id
+    rep = drive_sync.sync(db, "sync", root_dir=tmp_path)
+    assert rep["imported"] == [] and rep["conflicts"] == []
+    assert rep["updated_file"] == [prd.id]
+    assert _front_matter(fp)["title"] == prd.title
+    assert drive_sync.strip_front_matter(fp.read_text(encoding="utf-8")) == prd.body
+    assert drive_sync.sync(db, "sync", root_dir=tmp_path)["in_sync"] == 1
+    assert len(list((tmp_path / "PRDs").glob("*.md"))) == 1
+    assert db.query(Prd).filter(Prd.project_id == "sync").count() == 1
+    db.close()
 
 
 # ---- two projects that hold the same PRD id (GRPH-3149) ----

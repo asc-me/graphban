@@ -59,6 +59,18 @@ alone. One child runs at most 15 minutes; if it leaves nothing the watcher tries
 then leaves the question to you and records why. The page says when the arbiter and the agent
 that asked used the same model.
 
+**What the app is for.** Before it reads the question, the arbiter reads the project's
+preamble: the statement of what the app is for that a person writes for the project (an agent
+cannot write it). It uses it as a limit, never as proof: the preamble is not a source, and it
+does not settle anything the PRD leaves open. When the arbiter's recommendation goes against
+the preamble, the recommendation says so in one sentence ("Goes against what the app is for:
+…"). When the project had no preamble, the recommendation says that the arbiter had no
+statement of what the app is for. When there was a preamble and no conflict, nothing is added.
+Each recommendation records the preamble version it was made under, so a later edit does not
+change what an earlier one was weighed against. On a question to be answered first, the
+conflict stays hidden with the rest of the recommendation until you answer. Recommendations
+made before the arbiter read the preamble say neither.
+
 **What it cannot do.** It reads its question, the items, PRDs, published memory and related
 work in this project, and nothing else. It cannot build, review, sign off, send back, merge,
 release, spend or mint credentials. It is never asked about `wait:secret`, `wait:access`,

@@ -538,6 +538,12 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "An agent that asked a question, or built or reviewed the item that waits on it, "
          "cannot recommend an answer to it (GRPH-3109).",
          "enforced", _src("app/services/rulings.py", "PartyRefused"), "code", risk="standard"),
+    Rule("ruling.purpose_conflict_needs_preamble", "build",
+         "A purpose conflict needs a stated purpose",
+         "An arbiter's recommendation may say how it goes against the project's preamble; that "
+         "is refused on a decline and when the project has no preamble (GRPH-3156).",
+         "enforced", _src("app/services/rulings.py", "PurposeConflictRefused"), "code",
+         risk="standard"),
     Rule("ruling.accept_by_person", "build", "Only a signed-in person accepts a recommendation",
          "Accept on an arbiter's recommendation records it as the person's own answer; an agent "
          "or an API key cannot accept one, and an answer an agent passes on is stored as "

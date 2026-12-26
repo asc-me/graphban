@@ -517,6 +517,9 @@ once: it only recommends, and the person decides on the Triage page
 - Each child holds a key limited to its one question: it can register, read its question, the
   items, PRDs, published memory and related work in that project, and recommend on that
   question. The watcher's own key is removed from the child's environment.
+- The child reads the project's preamble first, from `get_context` (GRPH-3156): what the app is
+  for, as a limit and never as a source. When its recommendation goes against it, it says so
+  with `purpose_conflict`; the server records the preamble version in force.
 - A child is stopped after 15 minutes. If it leaves no recommendation the watcher tries once
   more; after two tries it leaves the question to the person and records why. Each try is
   recorded on the question with its model and how it ended.

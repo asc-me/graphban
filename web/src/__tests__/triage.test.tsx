@@ -1193,6 +1193,50 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     expect(screen.queryByRole("button", { name: /Accept recommendation/ })).not.toBeInTheDocument();
   });
 
+  // ---- the app's purpose (GRPH-3156) ----------------------------------------------------------
+
+  it("shows how the recommendation goes against the app's purpose in one sentence", async () => {
+    const r = { ...ruling, preamble_version: 3, purpose_conflict: "It widens scope past a tracker.", no_preamble: "" };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [r] })]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(within(card).getByTestId("ruling-purpose-conflict"))
+      .toHaveTextContent("Goes against what the app is for: It widens scope past a tracker.");
+    expect(within(card).queryByTestId("ruling-no-preamble")).not.toBeInTheDocument();
+  });
+
+  it("says the arbiter had no statement of what the app is for when the project had no preamble", async () => {
+    const r = { ...ruling, preamble_version: 0, purpose_conflict: "",
+      no_preamble: "The arbiter had no statement of what the app is for: this project has no preamble." };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [r] })]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(within(card).getByTestId("ruling-no-preamble")).toHaveTextContent(/no statement of what the app is for/);
+    expect(within(card).queryByTestId("ruling-purpose-conflict")).not.toBeInTheDocument();
+  });
+
+  it("a preamble and no conflict adds nothing, and a ruling made before the preamble was read shows neither", async () => {
+    for (const r of [{ ...ruling, preamble_version: 2, purpose_conflict: "", no_preamble: "" },
+      { ...ruling, preamble_version: null, purpose_conflict: "", no_preamble: "" }, ruling]) {
+      m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [r] })]));
+      const view = renderTriage();
+      const card = await screen.findByTestId("recommendation");
+      expect(within(card).queryByTestId("ruling-no-preamble")).not.toBeInTheDocument();
+      expect(within(card).queryByTestId("ruling-purpose-conflict")).not.toBeInTheDocument();
+      view.unmount?.();
+    }
+  });
+
+  it("a question to be answered first shows nothing of the conflict", async () => {
+    const hidden = { ...ruling, answer_first: true, hidden: true, option: undefined, reason: undefined,
+      would_change: undefined, sources: undefined, model: undefined };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [hidden] })]));
+    renderTriage();
+    expect(await screen.findByTestId("ruling-hidden")).toBeInTheDocument();
+    expect(screen.queryByTestId("ruling-purpose-conflict")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("ruling-no-preamble")).not.toBeInTheDocument();
+  });
+
   it("asks whether the answer says the same when the server needs to know, then sends it", async () => {
     m.projectTriage.mockResolvedValue(feed([{ ...withRuling(), decision: {
       question: "Which store?", options: [], question_version: "v1", rulings: [] } } as TriageFeedRow]));

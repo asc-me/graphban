@@ -1167,9 +1167,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "recommend_ruling",
         "description": (
-            "Recommend an answer to an open decision wait, or `kind=decline` when only a person "
-            "may decide. Needs `reason`; `sources` as answer_wait, or `nothing_recorded=true`. "
-            "Changes nothing else."
+            "Recommend an answer to a decision wait, or kind=decline if only a person "
+            "may decide. Needs `reason`, and `sources` as answer_wait or `nothing_recorded`."
         ),
         "inputSchema": {
             "type": "object",
@@ -1182,6 +1181,7 @@ TOOLS: list[dict[str, Any]] = [
                 "would_change": {"type": "string"},
                 "sources": {"type": "array", "items": {"type": "object"}},
                 "nothing_recorded": {"type": "boolean"},
+                "purpose_conflict": {"type": "string"},
                 "agent_id": {"type": "string"},
             },
             "required": ["wait", "reason"],
@@ -3910,8 +3910,13 @@ def _arbiter_answer(call: ToolCall, handler) -> Any:
     somebody else.
     """
     if call.name == "get_context":
+        from app.services import rulings as rulings_svc
+
         full = handler(call)
-        return {k: full.get(k) for k in _REVIEW_SEAT_CONTEXT}
+        # GRPH-3156. What the app is for, as a limit: reply-only, like `repo_url`.
+        preamble = rulings_svc.preamble_for_arbiter(
+            call.db, authz.arbiter_project(call.db, call.key))
+        return {**{k: full.get(k) for k in _REVIEW_SEAT_CONTEXT}, "preamble": preamble}
     if call.name in authz.ARBITER_KEY_READS:
         return _as_arbiter_material(handler(call))
     return None
@@ -5790,7 +5795,10 @@ def tool_recommend_ruling(call: ToolCall) -> Any:
             db, args["wait"], agent=agent, kind=args.get("kind") or "recommend",
             option=args.get("option"), text=args.get("text"), reason=args.get("reason"),
             would_change=args.get("would_change"), sources=args.get("sources"),
-            nothing_recorded=bool(args.get("nothing_recorded")))
+            nothing_recorded=bool(args.get("nothing_recorded")),
+            purpose_conflict=args.get("purpose_conflict"))
+    except rulings_svc.PurposeConflictRefused as e:
+        raise errors.Refused(422, str(e), rule_id="ruling.purpose_conflict_needs_preamble") from e
     except rulings_svc.AlreadyRecommended as e:
         raise errors.Refused(409, str(e), rule_id="ruling.one_per_version") from e
     except rulings_svc.PartyRefused as e:
