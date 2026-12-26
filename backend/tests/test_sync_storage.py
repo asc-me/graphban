@@ -1,5 +1,6 @@
 """GRPH-1320: sync storage on Specs — folder path, blob directory, index; row sync states."""
 import hashlib
+import os
 
 from app.config import settings
 from app.db import SessionLocal
@@ -75,6 +76,59 @@ def test_unreadable_folder_is_a_failure_on_that_fact_and_keeps_rows(client, auth
     assert str(missing) in ran["last_run"]["error"]
     assert _rows(ran)[pid]["title"] == "Kept"
     assert not missing.exists()
+
+
+def _blob_fact(client, auth):
+    r = client.get(f"{URL}?project_id=sync", headers=auth)
+    assert r.status_code == 200, r.text
+    return r.json()["blob_dir"]
+
+
+def test_default_blob_directory_not_created_yet_is_not_a_failure(client, auth, tmp_path,
+                                                                 monkeypatch):
+    """GRPH-3155: a healthy box that has stored no file has no default blob directory."""
+    monkeypatch.setattr(settings, "sync_dir", str(tmp_path))
+    _project(client, auth)
+    assert _blob_fact(client, auth) == {
+        "path": str(tmp_path / "blobs"), "configured": False, "ok": True, "writable": True,
+        "error": "", "created_on_first_store": True}
+    assert not (tmp_path / "blobs").exists()  # the read created nothing
+
+    # What the fact promises: the first stored file creates it, and the fact then says readable.
+    db = SessionLocal()
+    docs_svc.put_blob(db, project_id="sync", kind="canvas", data=b"first", mime="image/png",
+                      set_id="S1", screen="home")
+    db.close()
+    fact = _blob_fact(client, auth)
+    assert fact["ok"] is True and fact["created_on_first_store"] is False
+
+
+def test_configured_blob_directory_that_is_missing_is_a_failure(client, auth, tmp_path,
+                                                                monkeypatch):
+    monkeypatch.setattr(settings, "sync_dir", str(tmp_path))
+    _project(client, auth)
+    # Its parent is writable, and it is even the default's own path: configured is what decides.
+    fact = _configure(client, auth, tmp_path, tmp_path / "blobs")["blob_dir"]
+    assert fact["configured"] is True and fact["ok"] is False
+    assert fact["error"] == "does not exist on this box"
+    assert fact["created_on_first_store"] is False
+
+
+def test_default_blob_directory_the_box_cannot_create_is_a_failure(client, auth, tmp_path,
+                                                                   monkeypatch):
+    monkeypatch.setattr(settings, "sync_dir", str(tmp_path))
+    _project(client, auth)
+    real = os.access  # patched, not chmod: root passes every permission bit
+    monkeypatch.setattr(os, "access", lambda p, mode, **kw: (
+        not (str(p) == str(tmp_path) and mode & os.W_OK) and real(p, mode, **kw)))
+    fact = _blob_fact(client, auth)
+    assert fact["ok"] is False and fact["created_on_first_store"] is False
+    assert fact["error"] == (
+        f"does not exist on this box, and the box cannot create it in {tmp_path}")
+
+    # A parent that is not there at all is the same failure.
+    monkeypatch.setattr(settings, "sync_dir", str(tmp_path / "gone"))
+    assert _blob_fact(client, auth)["ok"] is False
 
 
 def test_run_exports_then_in_sync_and_approved_file_edit_is_a_conflict(client, auth, tmp_path):
