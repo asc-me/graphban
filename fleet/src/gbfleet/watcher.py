@@ -1381,7 +1381,9 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
 
 #: A running arbiter child's record: `{pid, token, started, n, model, question_version,
 #: stopped}`. `token` is `hostos.process_start_token(pid)` at spawn: a live pid whose token is
-#: missing or different is not our child (a reboot, a reused pid) and is never signalled.
+#: missing or different is not our child (a reboot, a reused pid) and is never signalled. It is
+#: null for a child that had already exited when it was read (GRPH-3146): the next cycle records
+#: that try as ended.
 ARBITER = ".arbiter"
 
 
@@ -1482,7 +1484,11 @@ def spawn_arbiter(template: list[str], directory: Path, wait: str,
     proc = _start_child(argv, directory, f"arbiter-{wait}", seat_id=seat_id, adapter=adapter,
                         subject=wait, env=arbiter_environment(key, watcher_key))
     token = _start_token(proc.pid)
-    if not token:
+    # No token has two causes. A child that has already exited is not listed any more (on Windows
+    # the read outlasts a short child): that was a try, so its record is kept, without a token,
+    # and the next cycle counts it (GRPH-3146). Only a child still running means the host cannot
+    # tell. `poll` asks our own handle, never the pid.
+    if not token and proc.poll() is None:
         # Without it the child could never be told from a stranger on a reused pid, so it could
         # neither be stopped at its time limit nor be known to be running. Ours for certain
         # now (we hold its handle and have not reaped it): stop it and start none.

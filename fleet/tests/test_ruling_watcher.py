@@ -6,7 +6,10 @@ real app with GRPH-3109's refusals in place. Here: what the watcher does with wh
 
 Sabotage: make `cycle_rulings` skip its `if not state.get("on")` return, and
 `test_with_the_arbiter_off_the_watcher_starts_no_child` fails; drop the filter in
-`arbiter_environment`, and `test_the_child_holds_the_question_key_and_never_the_watchers` fails.
+`arbiter_environment`, and `test_the_child_holds_the_question_key_and_never_the_watchers` fails;
+drop `and proc.poll() is None` in `spawn_arbiter`, and
+`test_a_child_that_exited_before_its_token_was_read_is_a_try` and the `exited_first` case of
+`test_after_two_empty_tries_no_third_child_and_the_reason_is_recorded` fail.
 """
 from __future__ import annotations
 
@@ -86,6 +89,25 @@ def _drain(procs):
         p.wait(timeout=20)
 
 
+def _read_tokens_after_exit(monkeypatch):
+    """Force what Windows does now and then (GRPH-3146): `spawn_arbiter` reads the child's start
+    token only once the child has exited, so there is none to read."""
+    real, children = watcher._start_child, {}
+
+    def start_child(*a, **kw):
+        proc = real(*a, **kw)
+        children[proc.pid] = proc
+        return proc
+
+    def start_token(pid):
+        children[pid].wait(timeout=20)
+        return None
+    monkeypatch.setattr(watcher, "_start_child", start_child)
+    monkeypatch.setattr(watcher, "_start_token", start_token)
+    # An exited child's pid is free again; a stranger that takes it must not matter here.
+    monkeypatch.setattr(watcher, "_alive", lambda pid: True)
+
+
 def test_with_the_arbiter_off_the_watcher_starts_no_child(tmp_path):
     """Acceptance: With the arbiter off, the watcher starts no child."""
     server, lines, started = FakeServer(on=False), [], []
@@ -153,9 +175,32 @@ def test_a_child_past_fifteen_minutes_is_stopped_and_the_try_recorded(tmp_path):
     assert not list(tmp_path.glob("GRPH-9*")), "the seat, config and record go with the child"
 
 
-def test_after_two_empty_tries_no_third_child_and_the_reason_is_recorded(tmp_path):
+def test_a_child_that_exited_before_its_token_was_read_is_a_try(tmp_path, monkeypatch):
+    """GRPH-3146: no token because the child is already gone is not a host that cannot read
+    one. The try is kept and the next cycle records it as ended on the question."""
+    _read_tokens_after_exit(monkeypatch)
+    server = FakeServer()
+    start, procs = _quick(tmp_path, code="raise SystemExit(3)")
+    lines: list[str] = []
+    assert watcher.cycle_rulings(server, directory=tmp_path, start=start,
+                                 log=lines.append) == ["GRPH-9"]
+    rec = json.loads(watcher._arbiter_files(tmp_path, "GRPH-9")[0].read_text())
+    assert (rec["pid"], rec["token"], rec["n"]) == (procs[0].pid, None, 1)
+    assert not any("could not start" in line for line in lines)
+    assert watcher.reap_arbiters(server, tmp_path, log=lines.append) == ["GRPH-9"]
+    assert server.recorded == [{"wait": "GRPH-9", "n": 1, "model": "opus",
+                                "ended": "no_recommendation", "detail": "the child exited"}]
+    assert not list(tmp_path.glob("GRPH-9*")), "the seat, config and record go with the try"
+
+
+@pytest.mark.parametrize("exited_first", [False, True], ids=["as_it_falls", "exited_first"])
+def test_after_two_empty_tries_no_third_child_and_the_reason_is_recorded(
+        tmp_path, monkeypatch, exited_first):
     """Acceptance: After two children end without a recommendation, no third is started and the
-    reason is recorded."""
+    reason is recorded. `exited_first`: also when each was gone before its start token was read
+    (GRPH-3146)."""
+    if exited_first:
+        _read_tokens_after_exit(monkeypatch)
     server = FakeServer()
     start, procs = _quick(tmp_path)
     lines: list[str] = []
@@ -396,6 +441,24 @@ def test_a_bystander_on_a_reused_pid_is_never_signalled(tmp_path):
     finally:
         bystander.kill()
         bystander.wait()
+
+
+def test_a_record_without_a_token_never_signals_any_pid(tmp_path, monkeypatch):
+    """GRPH-3146 keeps records without a token. Even past the time limit, with the pid alive and
+    a host that reads no token for it either (nothing equals nothing), no signal is sent."""
+    sent: list[int] = []
+    monkeypatch.setattr(watcher, "_alive", lambda pid: True)
+    monkeypatch.setattr(watcher, "_start_token", lambda pid: None)
+    monkeypatch.setattr(hostos, "_signal_group_posix", lambda pid, sig: sent.append(pid))
+    monkeypatch.setattr(hostos, "WINDOWS", False)
+    server = FakeServer()
+    for rec in ({"token": None}, {}):
+        watcher._arbiter_files(tmp_path, "GRPH-9")[0].write_text(json.dumps(
+            {"pid": 4242, "started": 0, "n": 1, "model": "opus", **rec}))
+        assert watcher.reap_arbiters(server, tmp_path, log=lambda s: None) == ["GRPH-9"]
+    watcher.stop_arbiter(4242, None)
+    assert sent == []
+    assert [r["detail"] for r in server.recorded] == ["the child exited"] * 2
 
 
 def test_the_stopper_checks_the_token_again_before_the_kill(tmp_path, monkeypatch):
