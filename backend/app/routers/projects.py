@@ -13,14 +13,14 @@ from app import tagging
 from app.config import settings
 from app.db import get_db
 from app.errors import NotFound, Refused, Validation
-from app.models import Membership, Project, ProjectLink, User
+from app.models import ApiKey, Membership, Project, ProjectLink, User
 from app.schemas import (
     GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
     ProjectSummaryOut, ProjectUpdate, UserOut,
 )
 from app.security import authz
 from app.security.apikey import is_api_key
-from app.security.deps import get_current_user
+from app.security.deps import get_agent_key, get_current_user
 from app.services import audit_export as audit_export_svc
 from app.services import code_sync
 from app.services import events as events_svc
@@ -30,6 +30,7 @@ from app.services import memory as memory_svc
 from app.services import project_links as project_links_svc
 from app.services import projects as projects_svc
 from app.services import quotas
+from app.services import rulings as rulings_svc
 from app.services import setup as setup_svc
 from app.services import triage as triage_svc
 
@@ -327,6 +328,112 @@ def set_watcher_opt_in_on_approval(
     projects_svc.set_watcher_opt_in_on_approval(db, project, body.on, actor=user)
     db.refresh(project)
     return project
+
+
+#: GRPH-3110. Turning the arbiter on or off is a signed-in owner's or admin's act.
+ARBITER_PERSON_RULE = "project.arbiter_person_only"
+
+
+class ArbiterWrite(BaseModel):
+    on: bool
+
+
+class ArbiterTryIn(BaseModel):
+    wait: str
+    model: str = ""
+    ended: str
+    detail: str = ""
+
+
+def _bearer(authorization: str | None) -> str:
+    return authorization.split(" ", 1)[1] if authorization and \
+        authorization.lower().startswith("bearer ") else ""
+
+
+def _arbiter_person(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> User:
+    """A signed-in person; an API key is refused by name, before any project is looked up."""
+    bearer = _bearer(authorization)
+    if x_api_key or (bearer and is_api_key(bearer)):
+        raise Refused(403, "turning the arbiter on or off is a person's act: an API key cannot "
+                      "do it", rule_id=ARBITER_PERSON_RULE,
+                      hint="a project owner or admin does it from the project's Triage page")
+    return get_current_user(request=request, authorization=authorization, db=db)
+
+
+def _arbiter_reader(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """A person's session (the Triage page) or an agent key (the `ruling-wanted` watcher).
+    An arbiter key is refused here by `get_agent_key`: it reaches `/api/mcp` only."""
+    bearer = _bearer(authorization)
+    if bearer and not is_api_key(bearer) and not x_api_key:
+        return get_current_user(request=request, authorization=authorization, db=db)
+    return get_agent_key(request=request, authorization=authorization, x_api_key=x_api_key,
+                         db=db)
+
+
+def _arbiter_project(db: Session, project_id: str) -> Project:
+    project = db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(404, "project not found")
+    return project
+
+
+@router.get("/{project_id}/arbiter")
+def get_arbiter(project_id: str, db: Session = Depends(get_db), who=Depends(_arbiter_reader)):
+    """The arbiter switch (GRPH-3110) and, while on, the questions an arbiter may be started
+    for now (`rulings.wanted`). `can_change` is true only for a signed-in owner or admin."""
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+        can_change = authz.project_role(db, who.id, project_id) in ("owner", "admin")
+    else:
+        if project_id not in authz.key_readable_ids(db, who):
+            raise HTTPException(404, "project not found")
+        can_change = False
+    return rulings_svc.arbiter_state(db, _arbiter_project(db, project_id), can_change=can_change)
+
+
+@router.put("/{project_id}/arbiter")
+def set_arbiter(project_id: str, body: ArbiterWrite, db: Session = Depends(get_db),
+                user: User = Depends(_arbiter_person)):
+    """Turn the arbiter on or off (GRPH-3110). Owner or admin of the project; an API key and
+    any other member are refused (`project.arbiter_person_only`). Off is the default."""
+    authz.require_writable(db, user.id, project_id)
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(403, "turning the arbiter on or off requires the project owner or an admin",
+                      rule_id=ARBITER_PERSON_RULE)
+    project = _arbiter_project(db, project_id)
+    was = bool(project.arbiter_on)
+    project.arbiter_on = bool(body.on)
+    db.commit()
+    if was != bool(body.on):
+        events_svc.record_user(db, user, action="set_arbiter", target_type="project",
+                               target_id=project_id, project_id=project_id,
+                               meta={"from": was, "to": bool(body.on)})
+    return rulings_svc.arbiter_state(db, project, can_change=True)
+
+
+@router.post("/{project_id}/arbiter/tries", status_code=201)
+def record_arbiter_try(project_id: str, body: ArbiterTryIn, db: Session = Depends(get_db),
+                       key: ApiKey = Depends(get_agent_key)):
+    """The `ruling-wanted` watcher records one arbiter child on its question (GRPH-3110): the
+    model, how it ended, and — after the last try left nothing — why it is left to the person.
+    With the watcher's own key; a project this key cannot write answers 404."""
+    if project_id not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "project not found")
+    try:
+        return rulings_svc.record_try(db, project_id, body.wait, model=body.model,
+                                      ended=body.ended, detail=body.detail)
+    except rulings_svc.ArbiterTryRefused as e:
+        raise HTTPException(422, str(e)) from e
 
 
 @router.post("/{project_id}/retag", response_model=ProjectOut)

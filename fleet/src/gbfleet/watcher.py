@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from .client import (
+    ArbiterKeyUnsupported,
     Graphban,
     ObservationRefused,
     ProtocolError,
@@ -74,7 +75,10 @@ OPT_IN_SOURCE_PERSON = "person"
 WAIT_DECISION = "wait-decision"
 STUCK = "stuck"
 REVIEW_READY = "review-ready"
-EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY)
+#: GRPH-3110 (P153 "Starting the arbiter"): one arbiter child per question already handed to a
+#: person, while the project's arbiter switch is on.
+RULING_WANTED = "ruling-wanted"
+EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY, RULING_WANTED)
 
 #: Stuck reasons. `stuck` is `gbfleet service status` reporting `stuck:` and counts at once;
 #: the others must hold for two cycles in a row (`IDLE_CYCLES`). Two cycles of the service's
@@ -115,6 +119,24 @@ ANSWER_PROMPT = ("Run the graphban-answer skill on the open wait:decision item {
 #: attempt, and so its spend, reaches the watcher's cap.
 ANSWER_SEAT = (" Register with register_agent using the enrolment code in the file {seat_file}: "
                "it is a seat minted for this wait, so read it and never print it.")
+
+#: What one arbiter child is told (GRPH-3110). It holds a key limited to `{wait}` (GRPH-3109):
+#: register, read, recommend_ruling on that question, and nothing else.
+ARBITER_PROMPT = ("You are the arbiter for the open wait:decision item {wait}. It has already been "
+                  "handed to a person, and no recorded source decided it. Register with "
+                  "register_agent using the enrolment code in the file {seat_file}: it is a seat "
+                  "minted for this question, so read it and never print it. Read the question, "
+                  "the work waiting on it, its PRD and published memory, then call "
+                  "recommend_ruling on {wait} once: an option or an answer, your reason, what "
+                  "would change it and your sources (nothing_recorded=true when nothing recorded "
+                  "decides it), or a decline when the question is a person's alone. You only "
+                  "recommend; never answer the wait. Then exit.")
+#: How long one arbiter child may run before it is stopped (owner decision, 2026-12-25).
+ARBITER_LIMIT = 15 * 60
+#: The variable the arbiter's key reaches the child under. The watcher's own
+#: (`GBFLEET_API_KEY`) is removed from the child's environment, as is any variable holding it.
+ARBITER_KEY_ENV = "GRAPHBAN_API_KEY"  # nosec B105 - a variable name, not its value
+WATCHER_KEY_ENV = "GBFLEET_API_KEY"  # nosec B105 - a variable name, not its value
 
 #: The tools a watcher calls, and nothing else. The prd-approved watcher also writes its one
 #: drain record (GRPH-2729): `add_to_drain` / `remove_from_drain` are planner-gated, so it
@@ -1042,15 +1064,17 @@ def _child_stdout(directory: Path, key: str):
 
 
 def _start_child(argv: list[str], directory: Path, key: str, *, seat_id: str = "",
-                 adapter: str = "", subject: str = "") -> subprocess.Popen:
+                 adapter: str = "", subject: str = "",
+                 env: dict[str, str] | None = None) -> subprocess.Popen:
     """Start one watcher child with stdout captured, and record the attempt the watcher owes
-    the server for it (GRPH-2309). Without a seat there is nowhere to post, so no record."""
+    the server for it (GRPH-2309). Without a seat there is nowhere to post, so no record.
+    `env` replaces `child_environment()` (the arbiter's, GRPH-3110)."""
+    env = child_environment() if env is None else env
     if not seat_id:
-        return Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
-                     env=child_environment())
+        return Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, env=env)
     with _child_stdout(directory, key) as out:
         proc = Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, stdout=out,
-                     env=child_environment())
+                     env=env)
     (directory / f"{key}{ATTEMPT}").write_text(json.dumps({
         "seat_id": seat_id, "pid": proc.pid, "out": f"{key}.out",
         "adapter": adapter, "subject": subject or key}))
@@ -1194,6 +1218,259 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
             log(f"watcher: {wait} could not start an answer child: {exc}")
             continue
         log(f"watcher: {wait} started an answer child")
+        started.append(wait)
+    return started
+
+
+# ---- the arbiter (GRPH-3110, P153 "Starting the arbiter") ---------------------------------------
+#
+# The order is today's: the wait-decision child looks for a source first, and the server hands
+# what that leaves to a person (alert written, `needs_person_at` stamped) before this watcher
+# ever sees it. So a recommendation never delays the alert; it appears on the question when it
+# is ready. The watcher reads which questions want one, mints a seat and a key limited to the
+# question with its OWN key, and gives the child only that key. One child per question at a
+# time, stopped at `ARBITER_LIMIT`; each try is recorded on the question with its model and how
+# it ended, and after the server's `max_tries` without a recommendation it leaves the question
+# to the person and says why.
+
+#: A running arbiter child's record: `{pid, started, n, model, stopped}`.
+ARBITER = ".arbiter"
+
+
+class ArbiterView(Protocol):
+    def arbiter(self) -> dict | None:
+        """`{on, wanted: [{id, tries}]}`, or None when the box does not know the setting."""
+
+    def record(self, *, wait: str, model: str, ended: str, detail: str) -> dict:
+        """Record one try; raises ObservationRefused when it did not land."""
+
+
+class ArbiterServerView:
+    """The arbiter switch and the questions wanted, read with the watcher's own key."""
+
+    #: A box from before GRPH-3110 has no such route.
+    UNKNOWN = (404, 405)
+
+    def __init__(self, client: Graphban, *, project: str = "") -> None:
+        self.client, self.project = client, project
+
+    def arbiter(self) -> dict | None:
+        try:
+            got = self.client.get_arbiter(self.project)
+        except ObservationRefused as exc:
+            if exc.status in self.UNKNOWN:
+                return None
+            raise
+        return got if "on" in got and "wanted" in got else None
+
+    def record(self, *, wait: str, model: str, ended: str, detail: str) -> dict:
+        got = self.client.post_arbiter_try(wait=wait, model=model, ended=ended, detail=detail,
+                                           project_id=self.project, strict=True)
+        return got or {}
+
+
+def arbiter_environment(arbiter_key: str, watcher_key: str,
+                        base: dict[str, str] | None = None) -> dict[str, str]:
+    """The arbiter child's environment: `child_environment()` without the watcher's key —
+    neither its variable nor any variable whose value holds it — plus the arbiter's key."""
+    env = child_environment() if base is None else dict(base)
+    out = {k: v for k, v in env.items()
+           if k != WATCHER_KEY_ENV and not (watcher_key and watcher_key in v)}
+    out[ARBITER_KEY_ENV] = arbiter_key
+    return out
+
+
+def arbiter_argv(template: list[str], wait: str, command: list[str] | None, *,
+                 seat_file: str, mcp_config: str) -> list[str]:
+    """The arbiter child's command: the operator's template with `{wait}`, `{seat_file}`,
+    `{mcp_config}` and `{prompt}` filled in, or `COMMAND --strict-mcp-config --mcp-config FILE
+    -p PROMPT` (`answer_command`), so the question's key is the only Graphban it reaches."""
+    prompt = ARBITER_PROMPT.format(wait=wait, seat_file=seat_file)
+    if not template:
+        return [*(command or ["claude"]), "--strict-mcp-config", "--mcp-config", mcp_config,
+                "-p", prompt]
+    return [a.replace("{wait}", wait).replace("{seat_file}", seat_file)
+            .replace("{mcp_config}", mcp_config).replace("{prompt}", prompt) for a in template]
+
+
+def _arbiter_files(directory: Path, wait: str) -> tuple[Path, Path, Path]:
+    return (directory / f"{wait}{ARBITER}", directory / f"{wait}.arbiter-seat",
+            directory / f"{wait}.mcp.json")
+
+
+def spawn_arbiter(template: list[str], directory: Path, wait: str,
+                  command: list[str] | None = None, *, code: str, seat_id: str, key: str,
+                  server: str, watcher_key: str, adapter: str = "", model: str = "", n: int = 1,
+                  now: Callable[[], float] = time.time) -> subprocess.Popen:
+    """Start one arbiter child on the key limited to `wait`. The seat code and an MCP config
+    naming only that key go in 0600 files; the watcher's key is in neither, nor in argv or the
+    environment (refused as an OSError if a template put it there)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    record, seat, config = _arbiter_files(directory, wait)
+    _write_secret(seat, code + "\n")
+    _write_secret(config, json.dumps({"mcpServers": {"graphban": {
+        "type": "http", "url": server.rstrip("/") + "/api/mcp",
+        "headers": {"X-API-Key": key}}}}))
+    argv = arbiter_argv(template, wait, command, seat_file=str(seat), mcp_config=str(config))
+    if watcher_key and any(watcher_key in a for a in argv):
+        seat.unlink(missing_ok=True)
+        config.unlink(missing_ok=True)
+        raise OSError("the arbiter's command line would carry the watcher's own key; not started")
+    proc = _start_child(argv, directory, f"arbiter-{wait}", seat_id=seat_id, adapter=adapter,
+                        subject=wait, env=arbiter_environment(key, watcher_key))
+    record.write_text(json.dumps({"pid": proc.pid, "started": now(), "n": n, "model": model,
+                                  "stopped": False}))
+    return proc
+
+
+def stop_arbiter(pid: int) -> None:
+    """Stop an arbiter child and what it started: TERM to its session, KILL after 5 s."""
+    import signal
+
+    from . import hostos
+
+    if hostos.WINDOWS:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       check=False)
+        return
+    try:
+        hostos._signal_group_posix(pid, signal.SIGTERM)
+    except (OSError, hostos.WouldSignalOurselves):
+        return
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and _alive(pid):
+        time.sleep(0.1)
+    if _alive(pid):
+        try:
+            hostos._signal_group_posix(pid, signal.SIGKILL)
+        except (OSError, hostos.WouldSignalOurselves):
+            return
+
+
+def _log_once(directory: Path, name: str, text: str, log: Callable[[str], None]) -> None:
+    """Say `text` once, across the restarts a service makes, until it changes."""
+    mark = directory / f".said-{name}"
+    try:
+        if mark.read_text() == text:
+            return
+    except OSError:
+        pass
+    log(text)
+    try:
+        mark.write_text(text)
+    except OSError:
+        pass
+
+
+def _unsay(directory: Path, name: str) -> None:
+    (directory / f".said-{name}").unlink(missing_ok=True)
+
+
+def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float] = time.time,
+                  limit: int = ARBITER_LIMIT, kill: Callable[[int], None] = stop_arbiter,
+                  log: Callable[[str], None] = print) -> list[str]:
+    """Stop every arbiter child past `limit`, and record each one that has ended on its
+    question: `timed_out` when this watcher stopped it, else `exited` (the server reads whether
+    it recommended). A record that did not land is kept and posted next cycle; one the server
+    refused (4xx) is dropped with a log line. Returns the questions recorded."""
+    done: list[str] = []
+    try:
+        paths = sorted(directory.glob(f"*{ARBITER}"))
+    except OSError:
+        return done
+    for path in paths:
+        wait = path.name[:-len(ARBITER)]
+        try:
+            rec = json.loads(path.read_text())
+            pid = int(rec.get("pid") or 0)
+        except (OSError, ValueError, AttributeError):
+            rec, pid = {}, 0
+        if not isinstance(rec, dict):
+            rec = {}
+        if _alive(pid):
+            if now() - float(rec.get("started") or 0) < limit:
+                continue
+            kill(pid)
+            rec["stopped"] = True
+            path.write_text(json.dumps(rec))
+            log(f"watcher: {wait}'s arbiter was stopped at its {limit // 60} min time limit")
+            if _alive(pid):
+                continue
+        stopped = bool(rec.get("stopped"))
+        detail = (f"stopped at its {limit // 60} min time limit" if stopped
+                  else "the child exited")
+        try:
+            got = view.record(wait=wait, model=str(rec.get("model") or ""),
+                              ended="timed_out" if stopped else "exited", detail=detail)
+        except ObservationRefused as exc:
+            if exc.status is not None and 400 <= exc.status < 500:
+                log(f"watcher: {wait}'s arbiter try was refused by the server and dropped: {exc}")
+            else:
+                log(f"watcher: {wait}'s arbiter try could not be recorded; tried again next "
+                    f"cycle ({exc})")
+                continue
+        else:
+            tried = got.get("try") or {}
+            log(f"watcher: {wait}'s arbiter try {tried.get('n', rec.get('n', '?'))} ended: "
+                f"{tried.get('ended', 'timed_out' if stopped else 'exited')}")
+            left = got.get("left_to_person") or {}
+            if left.get("reason"):
+                log(f"watcher: {wait}: {left['reason']}")
+        for f in _arbiter_files(directory, wait):
+            f.unlink(missing_ok=True)
+        done.append(wait)
+    return done
+
+
+def cycle_rulings(view: ArbiterView, *, directory: Path,
+                  start: Callable[[str, int], object], log: Callable[[str], None] = print,
+                  gate: Callable[[], str] = lambda: "", now: Callable[[], float] = time.time,
+                  limit: int = ARBITER_LIMIT,
+                  kill: Callable[[int], None] = stop_arbiter) -> list[str]:
+    """One poll for `--on ruling-wanted`: reap and record finished arbiter children, then start
+    one for each question the server says wants one (handed to a person, no recommendation on
+    its current version, tries left), none while one runs for it.
+
+    Off, the watcher starts no child. A box that does not know the setting, or that will not
+    mint a key limited to one question, starts none either, and says so once."""
+    directory.mkdir(parents=True, exist_ok=True)
+    reap_arbiters(view, directory, now=now, limit=limit, kill=kill, log=log)
+    state = view.arbiter()
+    if state is None:
+        _log_once(directory, "unknown-setting",
+                  "watcher: this box does not know the arbiter setting (GRPH-3110); starting "
+                  "no arbiter until it does", log)
+        return []
+    _unsay(directory, "unknown-setting")
+    if not state.get("on"):
+        log("watcher: the arbiter is off for this project; starting no child")
+        return []
+    started: list[str] = []
+    for row in state.get("wanted") or []:
+        wait = str((row or {}).get("id") or "")
+        if not wait:
+            continue
+        if _arbiter_files(directory, wait)[0].exists():
+            log(f"watcher: {wait} skipped: its arbiter is still running")
+            continue
+        if (stop := gate()):
+            log(f"watcher: {wait} waiting: {stop}")
+            break
+        n = len(row.get("tries") or []) + 1
+        try:
+            start(wait, n)
+        except ArbiterKeyUnsupported as exc:
+            _log_once(directory, "unknown-key",
+                      f"watcher: this box will not mint a key limited to one question ({exc}); "
+                      "the watcher's own key is never handed to a child, so no arbiter starts",
+                      log)
+            break
+        except (OSError, ToolFailed, ObservationRefused) as exc:
+            # One bad start is logged and tried again next cycle, never a crash loop.
+            log(f"watcher: {wait} could not start an arbiter: {exc}")
+            continue
+        _unsay(directory, "unknown-key")
+        log(f"watcher: {wait} started arbiter try {n}")
         started.append(wait)
     return started
 
@@ -1620,6 +1897,9 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
         elif event == WAIT_DECISION:
             cycle_waits(view, directory=directory, log=log, gate=gate,
                         start=lambda wait: begin(wait, start(wait)))
+        elif event == RULING_WANTED:
+            cycle_rulings(view, directory=directory, log=log, gate=gate,
+                          start=lambda wait, n: begin(wait, start(wait, n)))
         else:
             # GRPH-2729. One shared drain for every eligible PRD. The child re-reads each
             # PRD's merge choice; the watcher does not freeze it into the spawn.
@@ -2539,6 +2819,17 @@ class Minter:
         while len(self.seat_ids) > self.SEATS_REMEMBERED:  # a watcher runs for weeks
             self.seat_ids.pop(next(iter(self.seat_ids)))
         return str(code)
+
+    def arbiter_seat(self, wait: str) -> tuple[str, str]:
+        """`(code, seat_id)` of the review-only seat one arbiter child registers on (GRPH-3110),
+        on this watcher's tag so its attempt reaches the spend cap. The key bound to it is
+        minted next, on this same credential (`Graphban.mint_arbiter_key`)."""
+        got = self.client.call("mint_enrolment", agent_id=self.register(), role="worker",
+                               review_only=True, wave=f"{wave_tag(RULING_WANTED)}{wait}")
+        code = got.get("enrolment_code")
+        if not code or not got.get("seat_id"):
+            raise ToolFailed("mint_enrolment", "error", "no enrolment_code or seat_id returned")
+        return str(code), str(got["seat_id"])
 
     def answer_seat(self, wait: str) -> tuple[str, str]:
         """`(code, seat_id)` of the seat one answer child runs on (GRPH-2309).

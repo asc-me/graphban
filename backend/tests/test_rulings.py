@@ -180,3 +180,269 @@ def test_mcp_recommend_ruling_records_and_names_its_rules(client, auth, db):
     assert shown["option"] == "redis" and shown["out_of_date"] is False
     db.refresh(original)
     assert original.status == "blocked"
+
+
+# ---- starting the arbiter (GRPH-3110, P153 "Starting the arbiter") ---------------------------
+
+
+def _key(client, auth, scopes=("read", "write")):
+    return client.post("/api/api-keys", json={"name": "watcher", "project_id": "core",
+                                             "scopes": list(scopes)},
+                       headers=auth).json()["plaintext"]
+
+
+def _member(client, db, uid="u_arb_member"):
+    from app.models import Membership, User
+    from app.security.passwords import hash_password
+
+    db.add(User(id=uid, name=uid, handle=uid, email=f"{uid}@example.com", initials="X",
+                password_hash=hash_password("graphban")))
+    db.flush()
+    db.add(Membership(user_id=uid, project_id="core", role="member", access="write"))
+    db.commit()
+    t = client.post("/api/auth/login", json={"email": f"{uid}@example.com",
+                                             "password": "graphban"}).json()["access_token"]
+    return {"Authorization": f"Bearer {t}"}
+
+
+def _arbiter_on(client, auth, on=True):
+    r = client.put("/api/projects/core/arbiter", json={"on": on}, headers=auth)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_an_api_key_cannot_turn_the_arbiter_on(client, auth, db):
+    """Acceptance: An API key's attempt to turn the arbiter on is refused."""
+    from app.models import Project
+
+    key = _key(client, auth)
+    for headers in ({"X-API-Key": key}, {"Authorization": f"Bearer {key}"}):
+        r = client.put("/api/projects/core/arbiter", json={"on": True}, headers=headers)
+        assert r.status_code == 403, r.text
+        assert "project.arbiter_person_only" in r.text
+    db.expire_all()
+    assert db.get(Project, "core").arbiter_on is False
+
+
+def test_the_arbiter_is_off_until_an_owner_or_admin_turns_it_on(client, auth, db):
+    assert client.get("/api/projects/core/arbiter", headers=auth).json()["on"] is False
+    member = _member(client, db)
+    r = client.put("/api/projects/core/arbiter", json={"on": True}, headers=member)
+    assert r.status_code == 403 and "project.arbiter_person_only" in r.text
+    seen = client.get("/api/projects/core/arbiter", headers=member).json()
+    assert (seen["on"], seen["can_change"]) == (False, False)
+    out = _arbiter_on(client, auth)
+    assert (out["on"], out["can_change"]) == (True, True)
+    assert _arbiter_on(client, auth, False)["on"] is False
+
+
+def test_the_watcher_reads_the_switch_and_only_handed_questions(client, auth, db):
+    """Acceptance: The watcher starts no child for a question that has not been handed to a
+    person — the server lists only handed, unrecommended questions, and none while off."""
+    key = {"X-API-Key": _key(client, auth)}
+    _, handed = _pair(db)
+    _, fresh = _pair(db)
+    waits.hand_to_person(db, handed)
+    off = client.get("/api/projects/core/arbiter", headers=key).json()
+    assert (off["on"], off["wanted"], off["can_change"]) == (False, [], False)
+    _arbiter_on(client, auth)
+    on = client.get("/api/projects/core/arbiter", headers=key).json()
+    assert [w["id"] for w in on["wanted"]] == [handed.key]
+    assert fresh.key not in str(on["wanted"])
+    rulings.recommend(db, handed.key, agent="GRPH-A9", option="redis", reason="r",
+                      nothing_recorded=True)
+    assert client.get("/api/projects/core/arbiter", headers=key).json()["wanted"] == []
+
+
+def test_the_alert_is_written_at_the_same_point_with_the_arbiter_on(client, auth, db):
+    """Acceptance: The person's alert is written at the same point with the arbiter on as with
+    it off — the hand-off writes it in its own commit and reads no arbiter setting."""
+    from app.models import Alert
+
+    counts = []
+    for on in (False, True):
+        _arbiter_on(client, auth, on)
+        _, wait = _pair(db)
+        before = db.query(Alert).filter(Alert.item_id == wait.id).count()
+        out = waits.hand_to_person(db, wait)
+        db.refresh(wait)
+        after = db.query(Alert).filter(Alert.item_id == wait.id).count()
+        assert before == 0 and out["handed"] is True and wait.decision["needs_person_at"]
+        counts.append(after)
+    assert counts[0] == counts[1] and counts[0] >= 1
+
+
+def test_each_try_is_recorded_with_its_model_and_how_it_ended(client, auth, db):
+    """Acceptance: A child that runs for 15 minutes is stopped, and that try is recorded with
+    its model and how it ended (the server half: the record)."""
+    key = {"X-API-Key": _key(client, auth)}
+    _, wait = _pair(db)
+    wait.decision = {**wait.decision, "asked_by": "GRPH-A7"}
+    db.add(Agent(id="GRPH-A7", project_id="core", number=7, capabilities={"model": "opus"}))
+    db.commit()
+    waits.hand_to_person(db, wait)
+    r = client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "opus", "ended": "timed_out",
+        "detail": "stopped at its 15 min time limit"})
+    assert r.status_code == 201, r.text
+    t = r.json()["try"]
+    assert (t["n"], t["model"], t["asker_model"], t["same_model"], t["ended"]) == (
+        1, "opus", "opus", True, "timed_out")
+    assert r.json()["left_to_person"] is None
+    db.refresh(wait)
+    assert wait.decision["arbiter_tries"][0]["detail"] == "stopped at its 15 min time limit"
+    # Whether it recommended is read from the rulings table, never taken on the watcher's word.
+    lie = client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "opus", "ended": "recommended"})
+    assert lie.status_code == 422
+    exited = client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "opus", "ended": "exited"}).json()
+    assert (exited["try"]["ended"], exited["try"]["recommended"]) == ("no_recommendation", False)
+    assert "left to the person" in exited["left_to_person"]["reason"]
+
+
+def test_after_two_tries_without_a_recommendation_no_third_and_why(client, auth, db):
+    """Acceptance: After two children end without a recommendation, no third is started and
+    the reason is recorded."""
+    key = {"X-API-Key": _key(client, auth)}
+    _arbiter_on(client, auth)
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    for ended in ("exited", "timed_out"):
+        out = client.post("/api/projects/core/arbiter/tries", headers=key, json={
+            "wait": wait.key, "model": "sonnet", "ended": ended}).json()
+    assert out["try"]["n"] == 2
+    assert "left to the person" in out["left_to_person"]["reason"]
+    assert client.get("/api/projects/core/arbiter", headers=key).json()["wanted"] == []
+    db.refresh(wait)
+    assert wait.decision["arbiter_left_to_person"]["reason"] == out["left_to_person"]["reason"]
+    # The question edited is a new version: the arbiter may try again on it.
+    wait.decision = {**wait.decision, "question": "Which store, now?"}
+    db.commit()
+    again = client.get("/api/projects/core/arbiter", headers=key).json()["wanted"]
+    assert [w["id"] for w in again] == [wait.key] and again[0]["tries"] == []
+
+
+def test_a_key_outside_the_project_cannot_read_or_record(client, auth, db):
+    other = client.post("/api/projects", json={"name": "Elsewhere"}, headers=auth).json()["id"]
+    key = client.post("/api/api-keys", json={"name": "w", "project_id": other,
+                                             "scopes": ["read", "write"]},
+                      headers=auth).json()["plaintext"]
+    _, wait = _pair(db)
+    assert client.get("/api/projects/core/arbiter",
+                      headers={"X-API-Key": key}).status_code == 404
+    assert client.post("/api/projects/core/arbiter/tries", headers={"X-API-Key": key},
+                       json={"wait": wait.key, "ended": "timed_out"}).status_code == 404
+
+
+def _rpc(client, key, tool, args):
+    r = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": tool, "arguments": args}},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    return r.json()["result"]
+
+
+def test_the_whole_start_through_gbfleet_with_the_real_refusals(client, auth, db, tmp_path):
+    """The `ruling-wanted` watcher's start, through the real gbfleet client and watcher against
+    this app (planner note, GRPH-3110): the watcher's own key reads the switch, mints the seat
+    and the key limited to the question, and records the try; the child's key registers and
+    recommends, and is refused on everything `gbfleet up` would need — so the child is a bare
+    run and the watcher's key never reaches it.
+
+    Acceptance: The child's environment holds the key limited to its question and not the
+    watcher's key."""
+    import json as _json
+    import sys
+    from pathlib import Path
+
+    import httpx
+
+    src = Path(__file__).resolve().parents[2] / "fleet" / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from gbfleet import watcher
+    from gbfleet.client import Graphban
+
+    paths: list[str] = []
+
+    class _Bridge(httpx.BaseTransport):
+        def handle_request(self, request):
+            paths.append(request.url.path)
+            headers = {k: v for k, v in request.headers.items()
+                       if k.lower() not in {"host", "content-length"}}
+            sent = client.request(request.method, request.url.path, content=request.content,
+                                  headers=headers)
+            return httpx.Response(sent.status_code, content=sent.content, headers={
+                "content-type": sent.headers.get("content-type", "application/json")})
+
+    watcher_key = client.post("/api/api-keys", json={
+        "name": "watcher", "project_id": "core", "scopes": ["read", "write", "gate"]},
+        headers=auth).json()["plaintext"]
+    asker = _rpc(client, watcher_key, "register_agent",
+                 {"label": "asker", "role_hint": "worker", "branch": "gb/x",
+                  "capabilities": {"vendor": "anthropic", "model": "opus"}})[
+        "structuredContent"]["agent_id"]
+    wait_id = _rpc(client, watcher_key, "create_item", {
+        "title": "Which store?", "agent_id": asker, "question": "Which store?",
+        "options": ["redis", "postgres"]})["structuredContent"]["id"]
+    from app.models import Item
+    wait = db.get(Item, wait_id) or db.query(Item).filter(Item.key == wait_id).one()
+    waits.hand_to_person(db, wait)
+    _arbiter_on(client, auth)
+
+    gb = Graphban(base_url="http://testserver", api_key=watcher_key,
+                  allowed=watcher.WATCHER_TOOLS, project_id="core", transport=_Bridge())
+    view = watcher.ArbiterServerView(gb, project="core")
+    minter = watcher.Minter(gb, label="gbfleet until --on ruling-wanted")
+    keys: list[str] = []
+
+    def start(wait_ref, n):
+        code, seat_id = minter.arbiter_seat(wait_ref)
+        key = gb.mint_arbiter_key(seat=seat_id, question=wait_ref,
+                                  wave=f"{watcher.wave_tag(watcher.RULING_WANTED)}{wait_ref}")
+        keys.append(key)
+        # The child's own calls, on the question's key only.
+        me = _rpc(client, key, "register_agent", {
+            "label": "arbiter", "enrolment_code": code,
+            "capabilities": {"vendor": "anthropic", "model": "opus"}})["structuredContent"][
+            "agent_id"]
+        rec = _rpc(client, key, "recommend_ruling", {
+            "wait": wait_ref, "agent_id": me, "option": "postgres",
+            "reason": "one store to run", "nothing_recorded": True})
+        assert not rec.get("isError"), rec
+        for tool in ("fleet_status", "propose_allocation"):
+            assert "keys.arbiter_limited" in str(_rpc(client, key, tool, {}))
+        for method, path in (("GET", "/api/projects/core/arbiter"),
+                             ("POST", "/api/projects/core/arbiter/tries"),
+                             ("POST", "/api/fleet/observations"),
+                             ("POST", "/api/fleet/attempts")):
+            r = client.request(method, path, json={"wait": wait_ref, "ended": "exited"},
+                               headers={"X-API-Key": key})
+            assert r.status_code == 403 and "keys.arbiter_limited" in r.text, (path, r.text)
+        dump = tmp_path / "env.json"
+        return watcher.spawn_arbiter(
+            [sys.executable, "-c", "import json, os, sys; json.dump({'env': dict(os.environ), "
+             f"'argv': sys.argv}}, open({str(dump)!r}, 'w'))"],
+            tmp_path, wait_ref, code=code, seat_id="", key=key, server="http://testserver",
+            watcher_key=watcher_key, model="opus", n=n)
+
+    procs = []
+    out = watcher.cycle_rulings(view, directory=tmp_path, log=lambda s: None,
+                                start=lambda w, n: procs.append(start(w, n)))
+    assert out == [wait.key] and len(keys) == 1 and keys[0] != watcher_key
+    procs[0].wait(timeout=20)
+    seen = _json.loads((tmp_path / "env.json").read_text())
+    assert seen["env"]["GRAPHBAN_API_KEY"] == keys[0]
+    assert not [k for k, v in seen["env"].items() if watcher_key in v]
+    assert not [a for a in seen["argv"] if watcher_key in a]
+    # The next cycle records the try with the watcher's key; the server reads it recommended,
+    # and nothing more is wanted.
+    assert watcher.cycle_rulings(view, directory=tmp_path, log=lambda s: None,
+                                 start=lambda w, n: pytest.fail("no second child")) == []
+    db.refresh(wait)
+    [tried] = wait.decision["arbiter_tries"]
+    assert (tried["ended"], tried["model"], tried["asker_model"], tried["same_model"]) == (
+        "recommended", "opus", "opus", True)
+    assert set(paths) <= {"/api/mcp", "/api/projects/core/arbiter",
+                          "/api/projects/core/arbiter/tries", "/api/fleet/keys"}, paths

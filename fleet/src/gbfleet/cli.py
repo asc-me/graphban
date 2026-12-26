@@ -516,7 +516,9 @@ def build_parser() -> argparse.ArgumentParser:
              "and no drain running; `wait-decision` runs the answer skill on each open "
              "wait:decision, leaving it open when the sources do not decide; `stuck` starts one "
              "unstick child per stuck drain and reason; review-ready starts a review-only child "
-             "for a review item nothing else owns (GRPH-P115 D1)")
+             "for a review item nothing else owns (GRPH-P115 D1); ruling-wanted starts an "
+             "arbiter, on a key limited to the question, for each question already handed to "
+             "a person while the project's arbiter switch is on (GRPH-3110)")
     until.add_argument(
         "--include-unopted", action="store_true",
         help="with --on prd-approved: also take approved PRDs with open work that have not "
@@ -1434,6 +1436,41 @@ def _watch(args, api_key: str) -> int:
             code, seat_id = minter.answer_seat(wait)
             return watcher_mod.spawn_answer(template, directory, wait, command, code=code,
                                             seat_id=seat_id, adapter=args.adapter)
+    elif args.on == watcher_mod.RULING_WANTED:
+        if not args.project:
+            client.close()
+            print(f"gbfleet until --on {args.on}: --project is required: the arbiter switch and "
+                  "the questions it is started for are per project", file=sys.stderr)
+            return 2
+        # GRPH-3110. The same model, tier and cap options as the other watchers: an
+        # `--adapter vendor:model` is used as given; otherwise `--request TIER` (frontier by
+        # default) through a `--tier` lane or the vendor's model for it. Both tries use it.
+        lane = (args.adapter if ":" in args.adapter and not args.request
+                else watcher_mod.unstick_adapter(args.adapter, args.tier,
+                                                 args.request or watcher_mod.UNSTICK_TIER))
+        model = lane.partition(":")[2] or lane
+        acommand: list[str] | None = None
+        if not template:
+            try:
+                acommand = watcher_mod.answer_command(lane, args.binary, event=args.on)
+            except AdapterError as exc:
+                client.close()
+                print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+                return 2
+        aminter = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({lane})",
+                                     worktree=str(args.repo))
+
+        def start(wait: str, n: int):
+            # The seat and the key limited to this one question are minted with the watcher's
+            # own key, here; the child gets only the question's key (GRPH-3109's refusals keep
+            # `gbfleet up` and its start-up reads off that key, so the child is a bare run).
+            code, seat_id = aminter.arbiter_seat(wait)
+            key = client.mint_arbiter_key(seat=seat_id, question=wait,
+                                          wave=f"{tag}{wait}", project_id=args.project)
+            return watcher_mod.spawn_arbiter(
+                template, directory, wait, acommand, code=code, seat_id=seat_id, key=key,
+                server=args.server, watcher_key=api_key, adapter=lane, model=model, n=n)
+        view = watcher_mod.ArbiterServerView(client, project=args.project)
     else:
         # GRPH-2729. One drain record the watcher owns, and one `until --drain` child for every
         # eligible PRD on it. The child re-reads each PRD's watcher_merge every cycle.
@@ -1442,7 +1479,7 @@ def _watch(args, api_key: str) -> int:
             label=f"gbfleet until --on {args.on} ({args.adapter})")
         start = lambda rec: watcher_mod.spawn_drain(  # noqa: E731
             argv, directory, rec, args.on)
-    if args.on != watcher_mod.STUCK:
+    if args.on not in (watcher_mod.STUCK, watcher_mod.RULING_WANTED):
         view = watcher_mod.ServerView(client)
     try:
         watcher_mod.watch(
