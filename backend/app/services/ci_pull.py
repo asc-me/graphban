@@ -39,6 +39,12 @@ often when `ci_pull_seconds` is higher, and not at all once a pass is on the
 item. A failure is not that answer: GitHub re-runs the same head, and the
 later attempt is polled on the same gap until one of them passes.
 
+A pull request GitHub refuses (a 403 that is not a rate limit, or a 404) is asked about less
+often each time (GRPH-3144): an hour after the first refusal, then twice as long after each
+one, at most a day (`_Waits`). A new head, pull request or branch on the item, or a changed
+token or installation for the repository, makes it due again at once. The stored sentence
+stays while it waits.
+
 A pull request merged outside the drain (GRPH-3035) is learned here too: `_poll_merges`
 asks `GET /pulls/{n}` for done items whose `waiting_to_merge` row is still open, at most
 `MERGE_READS_PER_PASS` requests a pass, under the same token and the same rate-limit
@@ -58,6 +64,7 @@ from a fresh clock.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
@@ -136,6 +143,17 @@ TIMING_KEY_PREFIX = "timing:"
 #: Timing keys read to a finished run that left nothing to store (no jobs at all). This
 #: process only: they are not asked again until a restart.
 _timing_settled: set[str] = set()
+#: GRPH-3144. Seconds before a pull request GitHub refused is asked about again, doubled by
+#: each further refusal up to the day. The first wait is an hour because one look costs two
+#: requests (the pull request, then its branch's workflow runs).
+REFUSED_FIRST_SECONDS = 3600.0
+REFUSED_MAX_SECONDS = 86400.0
+#: Poll key -> its standing refusal. This process only, like the poll clock: a restart asks
+#: each refused pull request once more.
+_refused: dict[str, "_Refusal"] = {}
+#: Poll key -> when it last read. One stray 404 on a pull request that was just readable is
+#: retried on the poll gap first, not after an hour.
+_read_at: dict[str, float] = {}
 
 
 def last_error() -> str | None:
@@ -240,6 +258,8 @@ def reset_state() -> None:
         _app_tokens.clear()
         _rate_recorded.clear()
         _timing_settled.clear()
+        _refused.clear()
+        _read_at.clear()
     from app.db import SessionLocal
 
     db = SessionLocal()
@@ -346,6 +366,9 @@ def _poll(db: Session, clock: float) -> None:
         return
 
     problems: list[str] = []
+    #: Sentences of what is refused and not asked about this pass: `/health` keeps naming them.
+    standing: list[str] = []
+    waits = _Waits(db, clock)
     looked = False
     # A PR the server was never told the head of is asked about first, so the
     # head it answers is polled in the same pass rather than the next one. Two
@@ -360,9 +383,28 @@ def _poll(db: Session, clock: float) -> None:
             by_pull[key] = []
             pull_order.append(key)
         by_pull[key].append(row)
+
+    def pull_held(key: str) -> str:
+        rows = by_pull[key]
+        return waits.held(key, [row[0] for row in rows], rows[0][1], rows[0][2])
+
+    def behind(index: int) -> list[tuple]:
+        # A refused pull request that is waiting keeps its own reason: nothing would put it
+        # back until it is asked again.
+        return [row for later in pull_order[index + 1:] if not pull_held(later)
+                for row in by_pull[later]]
+
+    #: The runs listings this pass has read, so pull requests that need the same one share it.
+    listings: dict[tuple[str, str], tuple] = {}
+    #: `owner/repo@sha` -> the pull requests whose lookup answered that head.
+    via: dict[str, list[str]] = {}
     for index, key in enumerate(pull_order):
         rows = by_pull[key]
         item, owner, repo, number, url = rows[0]
+        held = pull_held(key)
+        if held:
+            standing.append(held)
+            continue
         if not _due(key, clock):
             continue
         looked = True
@@ -373,14 +415,15 @@ def _poll(db: Session, clock: float) -> None:
             _blame_pulls(db, rows, holder.problem)
             problems.append(holder.problem)
             if holder.backoff:
-                waiting = [row for later in pull_order[index + 1:] for row in by_pull[later]]
-                _blame_pulls(db, waiting, holder.problem)
+                _blame_pulls(db, behind(index), holder.problem)
                 _set_last_error(db, problems[0])
                 return
             continue
         sha, fault = _lookup_head(owner, repo, number, (item.branch or "").strip(), url,
-                                  holder.token)
+                                  holder.token, listings)
         if sha:
+            waits.read(key)
+            via.setdefault(f"{owner.lower()}/{repo.lower()}@{sha.lower()}", []).append(key)
             # The reason it once had is stale, and a head already answered stays
             # answered whatever it took to find it.
             _clear_observation(db, key)
@@ -394,14 +437,16 @@ def _poll(db: Session, clock: float) -> None:
         if fault.backoff:
             _set_backoff(clock + fault.backoff)
             _record_rate_limit(db, holder.key or _LEGACY, fault.rate, fault.backoff)
+        if fault.refused:
+            waits.refuse(key, [row[0] for row in rows], owner, repo, problem,
+                         soon=fault.unlisted and any(_just_linked(row[0]) for row in rows))
         _blame_pulls(db, rows, problem)
         problems.append(problem)
         if fault.backoff or (fault.stop and holder.key == _LEGACY):
             # A spent budget, or the one box-wide token rejected, answers the same for every
             # PR still waiting: they get the sentence, and none of them the call. A holder's
             # 401 is that repository's token, so other repositories are still asked.
-            waiting = [row for later in pull_order[index + 1:] for row in by_pull[later]]
-            _blame_pulls(db, waiting, problem)
+            _blame_pulls(db, behind(index), problem)
             _set_last_error(db, problems[0])
             return
     candidates = candidates + found
@@ -417,10 +462,25 @@ def _poll(db: Session, clock: float) -> None:
             repos[key] = (owner, repo, exact.lower())
         groups[key].append((item, exact))
 
+    def head_held(key: str) -> str:
+        return waits.held(key, [item for item, _ in groups[key]], *repos[key][:2])
+
+    def hold_lookups(key: str, problem: str) -> None:
+        # Looking the head up again is a request too, and it only leads back to this head.
+        for pull in via.get(key, ()):
+            waits.follow(pull, key, [row[0] for row in by_pull[pull]], *repos[key][:2])
+            _blame_pulls(db, by_pull[pull], problem)
+
     stopped: set[str] = set()
     #: Base branch -> its required checks, read once per pass whatever the number of heads.
     required: dict[tuple[str, str, str], tuple[list[str] | None, _Fetched | None]] = {}
     for key in order:
+        held = head_held(key)
+        if held:
+            standing.append(held)
+            _note_read(db, [item for item, _ in groups[key]], held)
+            hold_lookups(key, held)
+            continue
         if not _due(key, clock):
             continue
         looked = True
@@ -439,7 +499,11 @@ def _poll(db: Session, clock: float) -> None:
         fetched = _fetch(owner, repo, sha, holder.token)
         _mark_polled(key, clock)
         verdict = None
+        if fetched.refused:
+            waits.refuse(key, [item for item, _ in groups[key]], owner, repo, fetched.problem)
+            hold_lookups(key, fetched.problem)
         if not fetched.problem:
+            waits.read(key)
             verdict = judge(fetched.runs or [], noun=fetched.noun, one=fetched.one,
                             run_ref=fetched.run_ref)
             if verdict.kind == "pass":
@@ -464,7 +528,7 @@ def _poll(db: Session, clock: float) -> None:
                 for later in order:
                     if later == key:
                         seen = True
-                    if seen and holder_for(groups[later][0][0], *repos[later][:2]).key \
+                    if seen and not head_held(later) and holder_for(groups[later][0][0], *repos[later][:2]).key \
                             == holder.key:
                         targets[later] = groups[later]
             else:
@@ -485,7 +549,7 @@ def _poll(db: Session, clock: float) -> None:
         else:
             _blame_groups(db, {key: groups[key]}, verdict.sentence)
     if looked:
-        _set_last_error(db, problems[0] if problems else "")
+        _set_last_error(db, next(iter(problems + standing), ""))
     _poll_timings(db, clock, holder_for, stopped)
 
 
@@ -562,15 +626,22 @@ def _poll_timings(db: Session, clock: float, holder_for, stopped: set) -> None:
             repos[key] = (owner, repo, exact.lower())
         groups[key].append((item, exact))
     reads = 0
+    waits = _Waits(db, clock)
     for key, members in groups.items():
         if reads >= TIMING_PER_PASS:
             break
         with _lock:
             settled = key in _timing_settled
-        if settled or not _due(key, clock):
+        if settled:
             continue
         owner, repo, sha = repos[key]
         items = [item for item, _ in members]
+        held = waits.held(key, items, owner, repo)
+        if held:
+            _note_read(db, items, held)
+            continue
+        if not _due(key, clock):
+            continue
         holder = holder_for(items[0], owner, repo)
         if holder.key in stopped:
             continue
@@ -587,12 +658,15 @@ def _poll_timings(db: Session, clock: float, holder_for, stopped: set) -> None:
             _record_rate_limit(db, holder.key or _LEGACY, fetched.rate, fetched.backoff)
         if fetched.problem:
             _note_read(db, items, fetched.problem)
+            if fetched.refused:
+                waits.refuse(key, items, owner, repo, fetched.problem)
             if fetched.stop:
                 _forget_holder_token(db, holder)
                 stopped.add(holder.key)
             if fetched.backoff:
                 return
             continue
+        waits.read(key)
         _note_read(db, items, "")
         verdict = judge(fetched.runs or [], noun=fetched.noun, one=fetched.one)
         if verdict.kind == "wait":
@@ -613,7 +687,8 @@ MERGE_READS_PER_PASS = 25
 #: request that is not on GitHub) is noted without spending a read, so this is what bounds
 #: the pass's own writes.
 MERGE_LOOKS_PER_PASS = 500
-#: Seconds before the same item is asked again: an open PR, or one GitHub would not show.
+#: Seconds before the same item is asked again while its PR is open. One GitHub refuses waits
+#: longer each time (`_Waits`).
 MERGE_POLL_SECONDS = 600
 MERGE_PREFIX = "the box could not read the pull request on GitHub"
 NOT_ON_GITHUB = f"{MERGE_PREFIX}: its recorded pull request is not a GitHub pull request"
@@ -708,6 +783,19 @@ def _poll_merges(db: Session, clock: float) -> None:
     if stale:
         db.execute(delete(CiPullNote).where(CiPullNote.key.in_(stale)))
         db.commit()
+    waits = _Waits(db, clock)
+    for item_id in waiting:
+        note_key = fs.merge_note_key(item_id)
+        with _lock:
+            standing = note_key in _refused
+        item = db.get(Item, item_id) if standing else None
+        if item is None:
+            continue
+        match = _GH_PR.search(fs.waited_pr_url(item) or "")
+        if match is None:
+            _forget_refusal(note_key)
+        else:
+            waits.held(note_key, [item], match.group(1), match.group(2))  # drops a stale one
     queue = _merge_queue(waiting, noted, clock)[:MERGE_LOOKS_PER_PASS]
     origin: dict[str, bool] = {}
     holders: dict[tuple[str, str, str], _Holder] = {}
@@ -773,10 +861,13 @@ def _poll_merges(db: Session, clock: float) -> None:
                 _forget_holder_token(db, holder)
             reason = (f"{MERGE_PREFIX}: GitHub answered {fault.status}" if fault.status
                       else _merge_reason(fault.problem))
+            if _cannot_read(fault):
+                waits.refuse(key, [item], owner, repo, reason)
             _upsert(db, key, reason)
             db.commit()
             continue
         asked(key)
+        waits.read(key)
         _clear_observation(db, key)
         seen = pull_outcome(got[0])
         if seen is None:
@@ -942,13 +1033,14 @@ def _read_outside(db: Session, clock: float, committed: list) -> None:
         return
     holders: dict[tuple[str, str, str], _Holder] = {}
     reads = 0
+    waits = _Waits(db, clock)
     for item in _outside_candidates(db):
         key = f"{OUTSIDE_NOTE_PREFIX}{item.id}"
-        if not _due(key, clock):
+        owner, repo, number = _GH_PR.search(item.github_url or "").groups()
+        if waits.held(key, [item], owner, repo) or not _due(key, clock):
             continue
         if reads >= OUTSIDE_READS_PER_PASS:
             break
-        owner, repo, number = _GH_PR.search(item.github_url or "").groups()
         hk = (str(item.project_id or ""), owner.lower(), repo.lower())
         if hk not in holders:
             holders[hk] = _github_token(db, hk[0], owner, repo)
@@ -972,10 +1064,14 @@ def _read_outside(db: Session, clock: float, committed: list) -> None:
                 return
             if fault.status == 401:
                 _forget_holder_token(db, holder)
-            _upsert(db, key, f"outside review: GitHub answered {fault.status}"
-                    if fault.status else fault.problem)
+            reason = (f"outside review: GitHub answered {fault.status}"
+                      if fault.status else fault.problem)
+            if _cannot_read(fault):
+                waits.refuse(key, [item], owner, repo, reason)
+            _upsert(db, key, reason)
             db.commit()
             continue
+        waits.read(key)
         _clear_observation(db, key)
         body = got[0] if isinstance(got[0], dict) else {}
         head = _nested_sha(body.get("head"))
@@ -1207,8 +1303,15 @@ class _Fetched:
                  backoff: float = 0.0, stop: bool = False, forbidden: bool = False,
                  noun: str = "check-runs", one: str = "check", run_ref: str = "",
                  status: int = 0, rate: dict | None = None,
-                 workflows: list | None = None, spent_out: bool = False):
+                 workflows: list | None = None, spent_out: bool = False,
+                 refused: bool = False, unlisted: bool = False):
         self.runs = runs
+        #: GRPH-3144. GitHub will not show this to the token on any route (403 or 404, never a
+        #: rate limit), so asking again soon spends the allowance on the same answer.
+        self.refused = refused
+        #: Refused, but the token does read the repository's workflow runs, and none of them
+        #: named the pull request.
+        self.unlisted = unlisted
         #: The request budget ran out mid redirect chain: nothing was learned (GRPH-3083).
         self.spent_out = spent_out
         #: The head's workflow runs when this route read them, so `_owed` need not again.
@@ -1266,7 +1369,7 @@ def _fetch(owner: str, repo: str, sha: str, token: str) -> _Fetched:
     actions = _fetch_actions(owner, repo, sha, token)
     if actions.problem:
         return _Fetched(problem=_BOTH_REFUSED if actions.forbidden else actions.problem,
-                        backoff=actions.backoff, stop=actions.stop)
+                        backoff=actions.backoff, stop=actions.stop, refused=actions.refused)
     return actions
 
 
@@ -1287,7 +1390,8 @@ def _fetch_check_runs(owner: str, repo: str, sha: str, token: str) -> _Fetched:
             return _Fetched(problem="the box could not read GitHub checks: GitHub answered 401",
                             stop=True)
         if status == 404:
-            return _Fetched(problem="the box could not read GitHub checks: GitHub answered 404")
+            return _Fetched(problem="the box could not read GitHub checks: GitHub answered 404",
+                            refused=True)
         if status in (403, 429):
             if _rate_limited(status, headers, resp):
                 return _Fetched(
@@ -1467,6 +1571,7 @@ def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
     base = f"https://api.github.com/repos/{owner}/{repo}/actions"
     runs, fault = _fetch_workflow_runs(owner, repo, sha, token)
     if fault is not None:
+        fault.refused = _cannot_read(fault)
         return fault
     if not runs:
         # Not "no jobs": nothing ran at this head at all. The owner reads this
@@ -1701,7 +1806,7 @@ def _status(run) -> str:
 
 
 def _lookup_head(owner: str, repo: str, number: str, branch: str, url: str,
-                 token: str) -> tuple[str, _Fetched | None]:
+                 token: str, listings: dict) -> tuple[str, _Fetched | None]:
     """The head of pull request `number`, over whichever route this token reads.
 
     `GET /pulls/{n}` is one call and answers `head.sha`, but it wants Pull
@@ -1715,6 +1820,8 @@ def _lookup_head(owner: str, repo: str, number: str, branch: str, url: str,
     first, so a PR whose run is not among the newest hundred is old enough that
     recording its head is the fix, and ten calls a minute to find out is not.
     The sentence says how much was searched rather than claiming there is none.
+    `listings` holds the pages this pass has read: every PR without a branch in one
+    repository needs the same page (GRPH-3144).
 
     Returns `("", fault)` when there is no head to poll, and `fault.problem` is
     then the sentence for the done refusal and `/health`. It names the PR: a head
@@ -1726,22 +1833,29 @@ def _lookup_head(owner: str, repo: str, number: str, branch: str, url: str,
         sha = _nested_sha(body.get("head"))
         if sha:
             return sha, None
+        unshown = False
         refused = f"GET /pulls/{number} answered no head sha"
     elif fault.stop or fault.backoff or fault.status not in (403, 404):
         # A rejected token or a spent budget is the answer, not a wrong route:
         # Actions would spend the same budget and report nothing it had read.
         return "", fault
     else:
+        unshown = True
         refused = f"GitHub answered {fault.status} on GET /pulls/{number}"
     query = f"event=pull_request&per_page={_PAGE_SIZE}"
     if branch:
         # A branch name may carry `#` or `&`, which would end the query early.
         query += f"&branch={quote(branch, safe='/')}"
-    got, fault = _send(
-        f"https://api.github.com/repos/{owner}/{repo}/actions/runs?{query}", token)
+    page = f"https://api.github.com/repos/{owner}/{repo}/actions/runs?{query}"
+    if (page, token) not in listings:
+        listings[page, token] = _send(page, token)
+    got, fault = listings[page, token]
     if fault is not None:
+        refusal = unshown and _cannot_read(fault)
         if fault.status == 403 and not fault.backoff:
-            return "", _Fetched(problem=_NO_ACTIONS_FOR_HEAD, status=403)
+            return "", _Fetched(problem=_NO_ACTIONS_FOR_HEAD, status=403, refused=refusal)
+        if refusal:
+            return "", _Fetched(problem=fault.problem, status=fault.status, refused=True)
         return "", fault
     body, _ = got
     runs = body.get("workflow_runs")
@@ -1759,7 +1873,8 @@ def _lookup_head(owner: str, repo: str, number: str, branch: str, url: str,
         tail = f"the newest {len(runs)} pull_request Actions runs{scope} did not list it"
     else:
         tail = f"no pull_request Actions run{scope} listed it"
-    return "", _Fetched(problem=f"{HEAD_NOT_FOUND}: {refused} and {tail} ({url})", status=200)
+    return "", _Fetched(problem=f"{HEAD_NOT_FOUND}: {refused} and {tail} ({url})", status=200,
+                        refused=unshown, unlisted=unshown)
 
 
 def _pr_run_head(run, wanted: int | None) -> str:
@@ -2153,6 +2268,127 @@ def _due(key: str, clock: float) -> bool:
 def _mark_polled(key: str, clock: float) -> None:
     with _lock:
         _next_poll[key] = clock + _poll_gap()
+
+
+# ---- pull requests GitHub refuses (GRPH-3144) ----------------------------------------------
+
+class _Refusal:
+    """One poll key GitHub refused: how long it waits, and what was known when it was asked."""
+
+    def __init__(self, *, wait: float, until: float, known: frozenset, problem: str):
+        self.wait = wait
+        self.until = until
+        self.known = known
+        self.problem = problem
+
+
+def _forget_refusal(key: str) -> None:
+    """Drop the refusal of `key` and its poll time: it is due now."""
+    with _lock:
+        _refused.pop(key, None)
+        _next_poll.pop(key, None)
+
+
+def _just_linked(item) -> bool:
+    """The item's pull request was linked within the first wait. Its workflow run may not have
+    registered yet, and for a token with Actions: Read only that run is what names the head."""
+    at = fs._aware(item.pr_linked_at)
+    return at is not None and utcnow() - at < timedelta(seconds=REFUSED_FIRST_SECONDS)
+
+
+class _Waits:
+    """The refusals of one pass. It reads the database and never asks GitHub."""
+
+    def __init__(self, db: Session, clock: float):
+        self.db = db
+        self.clock = clock
+        self._access: dict[tuple[str, str, str], str] = {}
+
+    def held(self, key: str, items: list, owner: str, repo: str) -> str:
+        """Why `key` is not asked about in this pass, or "" when no refusal holds it.
+
+        A fact that was not there when GitHub refused (see `_facts`) ends the wait at once.
+        """
+        with _lock:
+            refusal = _refused.get(key)
+        if refusal is None:
+            return ""
+        if not self._facts(items, owner, repo) <= refusal.known:
+            _forget_refusal(key)
+            return ""
+        return refusal.problem if self.clock < refusal.until else ""
+
+    def refuse(self, key: str, items: list, owner: str, repo: str, problem: str, *,
+               soon: bool = False) -> None:
+        """GitHub refused `key`: wait twice as long as last time. The first wait is
+        `REFUSED_FIRST_SECONDS`, or the poll gap when an answer may be about to appear
+        (`soon`) or was there within that time."""
+        known = self._facts(items, owner, repo)
+        gap = _poll_gap()
+        with _lock:
+            read = _read_at.get(key)
+            soon = soon or (read is not None and self.clock - read < REFUSED_FIRST_SECONDS)
+            last = _refused.get(key)
+            wait = max(gap, 0.0 if soon else REFUSED_FIRST_SECONDS,
+                       last.wait * 2 if last is not None else 0.0)
+            wait = min(wait, max(gap, REFUSED_MAX_SECONDS))
+            _refused[key] = _Refusal(wait=wait, until=self.clock + wait, known=known,
+                                     problem=problem)
+            _next_poll[key] = self.clock + wait
+
+    def follow(self, key: str, other: str, items: list, owner: str, repo: str) -> None:
+        """Hold `key` for exactly as long as `other` is held."""
+        known = self._facts(items, owner, repo)
+        with _lock:
+            lead = _refused.get(other)
+            if lead is None:
+                return
+            _refused[key] = _Refusal(wait=lead.wait, until=lead.until, known=known,
+                                     problem=lead.problem)
+            _next_poll[key] = lead.until
+
+    def read(self, key: str) -> None:
+        """GitHub answered for `key`: the next refusal starts from the first wait."""
+        with _lock:
+            _refused.pop(key, None)
+            _read_at[key] = self.clock
+
+    def _facts(self, items: list, owner: str, repo: str) -> frozenset:
+        """What could change GitHub's answer: each item's head, branch and pull requests, and
+        the access its project has to the repository."""
+        facts: set[tuple] = set()
+        for item in items:
+            facts.add(("head", item.id, _head(item)))
+            facts.add(("branch", item.id, (item.branch or "").strip()))
+            facts.update(("pull", item.id, pull) for pull in _carried_pull_keys(item))
+            facts.add(("access", item.id, self._access_of(str(item.project_id or ""),
+                                                          owner, repo)))
+        return frozenset(facts)
+
+    def _access_of(self, project_id: str, owner: str, repo: str) -> str:
+        """A digest of where the repository's token comes from (`_github_token`), never of a
+        minted token: those rotate every hour and read the same repositories."""
+        k = (project_id, owner.lower(), repo.lower())
+        if k not in self._access:
+            from app.services import github_app
+            url = f"{GITHUB_HOST}/{k[1]}/{k[2]}"
+            row = github_app.get_row(self.db)
+            granted = [(i.id, i.holder, i.holder_deployment_id, i.key_fingerprint,
+                        sorted(str(p) for p in i.permissions or []), i.base_hash)
+                       for i in _github_grants(self.db, project_id, url)]
+            # The last measured reach too: "Check" on the settings page after the App was
+            # installed on the repository is the one sign of that this box is given.
+            reach = [(name.lower(), answer.get("state"), answer.get("installation_id"))
+                     for name, answer in ((row.reach if row is not None else None) or {}).items()
+                     if name.lower() == f"{k[1]}/{k[2]}" and isinstance(answer, dict)]
+            app = (row.app_id, row.key_fingerprint, str(row.key_updated_at),
+                   github_app.connected(row), reach) if row is not None else None
+            installed = self.db.scalar(select(Installation.id).where(
+                Installation.connector == "github").limit(1)) is not None
+            self._access[k] = hashlib.sha256(repr(
+                (granted, app, installed, (settings.github_token or "").strip())
+            ).encode()).hexdigest()
+        return self._access[k]
 
 
 # ---- Cursor Origin (GRPH-2871, GRPH-P136 "Origin") -------------------------------------------
