@@ -253,5 +253,5 @@ def test_outside_a_checkout_the_stored_default_is_said_to_be_one(home, monkeypat
     code, server = _login(monkeypatch, rows=ROWS)
 
     assert code == 0
-    assert ", the stored default" in capsys.readouterr().out
+    assert "Project: agentledger, the stored default" in capsys.readouterr().out
     assert server.calls == []

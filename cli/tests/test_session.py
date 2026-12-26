@@ -340,7 +340,7 @@ def test_whoami_is_silent_when_cwd_matches_configured_project(
     assert main(["whoami"]) == 0
     out = capsys.readouterr().out
     assert "WARNING" not in out
-    assert "agentledger" in out and "project agentledger" not in out
+    assert "Project: agentledger, from this directory" in out
     assert "not used" not in out
 
 
