@@ -7,6 +7,9 @@ from app.services import platform as platform_svc
 from app.services import rules_recommend as rr
 
 PID = "core"
+#: Captured before any autouse fixture replaces them.
+_ORIGINAL_HOLDER_TOKEN = rr._holder_token
+_ORIGINAL_FETCH = rr._fetch_pr_titles
 
 
 @pytest.fixture(autouse=True)
@@ -14,10 +17,11 @@ def _no_github(monkeypatch):
     """The seeded project is connected to GitHub, so every read of its recommendations asked
     api.github.com for pull requests (GRPH-2387). Here GitHub does not answer, which the
     engine reports as `fetch_failed`; a test about the GitHub source replaces this."""
-    def unreachable(repo):
+    def unreachable(repo, token):
         raise ConnectionError("api.github.com is not reachable from the test suite")
 
     monkeypatch.setattr(rr, "_fetch_pr_titles", unreachable)
+    monkeypatch.setattr(rr, "_holder_token", lambda db, project_id, repo: ("t0ken", ""))
 
 
 @pytest.fixture(autouse=True)
@@ -63,7 +67,7 @@ def _grant_github(db):
 
 def _connect_github(db, monkeypatch, titles):
     _grant_github(db)
-    monkeypatch.setattr(rr, "_fetch_pr_titles", lambda repo: titles)
+    monkeypatch.setattr(rr, "_fetch_pr_titles", lambda repo, token: titles)
     rr.clear_cache()
 
 
@@ -96,12 +100,78 @@ def test_github_connected_produces_pr_title_suggestion(client, auth, db, monkeyp
 def test_github_fetch_failure_is_reported(client, auth, db, monkeypatch):
     _grant_github(db)
 
-    def boom(repo):
+    def boom(repo, token):
         raise RuntimeError("down")
 
     monkeypatch.setattr(rr, "_fetch_pr_titles", boom)
     gh = _state(_rec(client, auth), "github")
     assert gh["state"] == "not_available" and gh["reason"] == "fetch_failed"
+
+
+def test_github_without_a_token_is_not_available_and_proposes_nothing(
+        client, auth, db, monkeypatch):
+    """GRPH-2877: no holder token means no call to GitHub — not an empty title list that
+    reads as "no pattern" — and the reason is the holder's own sentence."""
+    from app.config import settings
+    from app.services import ci_pull
+    _grant_github(db)
+    monkeypatch.setattr(settings, "github_token", "")
+    calls = []
+    monkeypatch.setattr(rr, "_fetch_pr_titles", lambda repo, token: calls.append(repo) or [])
+    monkeypatch.setattr(rr, "_holder_token", _ORIGINAL_HOLDER_TOKEN)
+    rr.clear_cache()
+    body = _rec(client, auth)
+    gh = _state(body, "github")
+    assert gh["state"] == "not_available", gh
+    assert gh["reason"] and gh["reason"].startswith(ci_pull.PREFIX), gh
+    assert calls == []
+    assert "suggest.pr_title_pattern" not in _ids(body)
+
+
+def test_github_titles_are_read_with_the_holder_token(client, auth, db, monkeypatch):
+    _grant_github(db)
+    seen = {}
+
+    def fetch(repo, token):
+        seen["repo"], seen["token"] = repo, token
+        return []
+
+    monkeypatch.setattr(rr, "_fetch_pr_titles", fetch)
+    monkeypatch.setattr(rr, "_holder_token", lambda db, project_id, repo: ("held-token", ""))
+    rr.clear_cache()
+    assert _state(_rec(client, auth), "github")["state"] == "read"
+    assert seen == {"repo": "acme/app", "token": "held-token"}
+
+
+def test_github_holder_failure_is_reported(client, auth, db, monkeypatch):
+    _grant_github(db)
+
+    def boom(db, project_id, repo):
+        raise RuntimeError("holder down")
+
+    monkeypatch.setattr(rr, "_holder_token", boom)
+    rr.clear_cache()
+    gh = _state(_rec(client, auth), "github")
+    assert gh["state"] == "not_available" and gh["reason"] == "holder_failed"
+
+
+def test_fetch_sends_the_token_as_bearer(monkeypatch):
+    sent = {}
+
+    class _R:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return [{"title": "GRPH-1: a"}]
+
+    def get(url, **kw):
+        sent.update(url=url, **kw)
+        return _R()
+
+    monkeypatch.setattr(rr.httpx, "get", get)
+    assert _ORIGINAL_FETCH("acme/app", "tok") == ["GRPH-1: a"]
+    assert sent["headers"]["Authorization"] == "Bearer tok"
 
 
 def test_empty_code_map_is_reported_not_silent(client, auth, db):
