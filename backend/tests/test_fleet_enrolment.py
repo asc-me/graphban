@@ -826,6 +826,37 @@ def test_the_roster_lists_credentials_without_key_material(client, auth, proj, k
     assert key not in body.text
 
 
+def test_the_roster_says_when_each_credential_was_last_used(client, auth, proj, key):
+    """GRPH-3092: `gban keys` lists the 20 most recently ACTIVE keys, and this is where it
+    reads activity from. Without `last_used` every key tied and the list was the 20 newest
+    made, so one old key in daily use was hidden behind 20 that nothing had ever used.
+
+    Sabotage: drop `last_used` from `list_credentials` and this fails.
+    """
+    client.post("/api/api-keys", json={"name": "newer", "project_id": proj,
+                                       "scopes": ["read"]}, headers=auth)
+
+    def rows():
+        body = client.get(f"/api/fleet?project_id={proj}", headers=auth).json()
+        return {c["name"]: c for c in body["credentials"]}
+
+    before = rows()
+    assert before["shared"]["last_used"] is None and before["newer"]["last_used"] is None
+    assert before["shared"]["created_at"] < before["newer"]["created_at"]
+
+    _ok(client, key, "get_context")
+    after = rows()
+    assert after["newer"]["last_used"] is None, "a key nothing used has no last use"
+    used = after["shared"]["last_used"]
+    assert used and used > after["newer"]["created_at"], "the old key is the most recent"
+    # One written form on both engines, so a reader can rank the two stamps as text.
+    for stamp in (used, after["shared"]["created_at"], after["newer"]["created_at"]):
+        assert datetime.fromisoformat(stamp).utcoffset() == timedelta(0) and "." in stamp
+    ranked = sorted(after.values(), key=lambda c: c["last_used"] or c["created_at"],
+                    reverse=True)
+    assert [c["name"] for c in ranked] == ["shared", "newer"]
+
+
 # ---- the wave selector offers only what is live (GRPH-379) --------------------------------------
 
 def test_only_waves_that_still_own_something_are_offered(client, auth, proj, key, db):

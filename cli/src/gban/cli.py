@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, flow as flow_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, prd as prd_mod, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import output as out_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
                        Refused, Unreachable, authenticated, login, pair_poll,
@@ -408,6 +409,9 @@ def _parser() -> argparse.ArgumentParser:
         description=("A SEAT is an enrolment code: one agent's right to register once, for "
                      "half an hour. It is not a credential — the credential is the API key "
                      "the child authenticates with, and `gban keys` is where those live."))
+    seats.add_argument("--all", action="store_true", dest="show_all",
+                       help="list every seat, expired ones included, not only the 20 most "
+                            "recent unused ones")
     seats_do = seats.add_subparsers(dest="act")
     issue = seats_do.add_parser("issue", help="issue seats, one role per agent")
     issue.add_argument("roles", nargs="+", metavar="ROLE",
@@ -439,6 +443,9 @@ def _parser() -> argparse.ArgumentParser:
         "agents", help="the roster, and re-tasking one",
         description=("Who is live, what each is doing, and — the reason this verb exists — "
                      "what any of them was last refused and why."))
+    agents.add_argument("--all", action="store_true", dest="show_all",
+                        help="list every agent, offline ones included, not only the 20 most "
+                             "recently seen live ones")
     agents_do = agents.add_subparsers(dest="act")
     role = agents_do.add_parser(
         "role", help="re-task a live agent, as the human who owns its credential",
@@ -451,6 +458,9 @@ def _parser() -> argparse.ArgumentParser:
     role.add_argument("--reason", default="", help="recorded on the event, and told to the agent")
 
     keys = sub.add_parser("keys", help="the credentials this project's agents authenticate with")
+    keys.add_argument("--all", action="store_true", dest="show_all",
+                      help="list every credential, revoked and expired ones included, not "
+                           "only the 20 most recent live ones")
     keys_do = keys.add_subparsers(dest="act")
     mint = keys_do.add_parser(
         "mint", help="mint a credential narrowed to a role, or to several",
@@ -2512,14 +2522,38 @@ def cmd_seats(args) -> int:
                   f"\n     consumed seats are untouched: they record which agent took what.",
              args.as_json)
         return 0
-    fleet, _ = _fleet_read(args, "seats")
+    fleet, project = _fleet_read(args, "seats")
     seats = fleet.get("seats", [])
-    human = [f"{PROG}: {len(seats)} seats"] + [
-        f"     {s.get('wave', ''):<10} {s.get('role', ''):<8} {s.get('state', '')}"
-        + (f"  taken by {s['consumed_by']}" if s.get("consumed_by") else "")
-        for s in seats] or [f"{PROG}: no seats"]
-    _out({"seats": seats}, "\n".join(human), args.as_json)
+    shown, hidden = out_mod.live_first(
+        seats, live=lambda s: s.get("state") == "unused",
+        recency=lambda s: s.get("expires_at"), show_all=args.show_all)
+    live = sum(1 for s in seats if s.get("state") == "unused")
+    rows = [f"{s.get('wave', ''):<10} {s.get('role', ''):<8} {s.get('state', '')}"
+            + (f"  taken by {s['consumed_by']}" if s.get("consumed_by") else "")
+            for s in shown]
+    # Consumed and revoked seats are records the server only counts; no list shows them.
+    records = (fleet.get("seats_collapsed") or {}).get("count") or 0
+    noted = [out_mod.Detail("consumed or revoked, kept as records", str(records))] if records else []
+    _out({"seats": seats},
+         _live_list(args, project, "seats", f"{live} unused seats", rows, hidden,
+                    hidden_words="expired or older", noted=noted),
+         args.as_json)
     return 0
+
+
+def _live_list(args, project: str, verb: str, result: str, rows: list[str], hidden: int, *,
+               hidden_words: str, noted: list | None = None) -> str:
+    """`seats`, `agents` and `keys`: the rows shown, then a count of the rest and the flag
+    that lists them (PRD-151, Output layout)."""
+    head = f"{out_mod.project_label(project)}: {result}"
+    if hidden:
+        head += f", {len(rows)} shown"
+    details = [out_mod.Detail(r.rstrip()) for r in rows] + list(noted or [])
+    nxt = []
+    if hidden:
+        cmd = f"{PROG} {verb} --all" + (f" --project {args.project}" if args.project else "")
+        nxt.append(out_mod.Step(cmd, f"list the {hidden} hidden ({hidden_words}) too"))
+    return out_mod.render(out_mod.Output(result=head + ".", details=details, next=nxt))
 
 
 def cmd_flow(args) -> int:
@@ -2542,25 +2576,57 @@ def cmd_agents(args) -> int:
         _out(out, f"{PROG}: {out.get('agent_id')} is now {out.get('active_role')}"
                   f"\n     {out.get("takes_effect") or "on the agent's next poll"}", args.as_json)
         return 0
-    fleet, _ = _fleet_read(args, "agents")
-    agents = fleet.get("agents", [])
-    human = [f"{PROG}: {len(agents)} agents"]
-    for a in agents:
+    fleet, project = _fleet_read(args, "agents")
+    agents = list(fleet.get("agents", []))
+    # The server folds old offline agents into a count; --all reads them back page by page.
+    folded = (fleet.get("collapsed") or {}).get("count") or 0
+    if args.show_all and folded:
+        agents += _collapsed_agents(args, project, folded)
+    shown, hidden = out_mod.live_first(
+        agents, live=lambda a: a.get("state") != "offline",
+        recency=lambda a: a.get("last_seen_at"), show_all=args.show_all)
+    if not args.show_all:
+        hidden += folded
+    live = sum(1 for a in agents if a.get("state") != "offline")
+    rows = []
+    for a in shown:
         # WHAT IT COULD BE MOVED TO, next to what it is. Without the ceiling on the row,
         # `agents role` is a coin flip against a bound nothing shows (GRPH-780).
         ceiling = a.get("credential_roles") or []
-        human.append(f"     {a.get('key') or a.get('id'):<12} {a.get('active_role', ''):<8} "
-                     f"{a.get('state', ''):<10} {a.get('credential') or ''}"
-                     + (f"  [{'|'.join(ceiling)}]" if len(ceiling) > 1 else ""))
+        row = (f"{a.get('key') or a.get('id'):<12} {a.get('active_role', ''):<8} "
+               f"{a.get('state', ''):<10} {a.get('credential') or ''}"
+               + (f"  [{'|'.join(ceiling)}]" if len(ceiling) > 1 else ""))
         # THE LINE THIS VERB EXISTS FOR (criterion 8). A roster that says "idle worker" for an
         # agent being refused every call it makes is the thing that cost an afternoon and a
         # database query on Super-Arc.
         refusal = a.get("last_refusal") or {}
         if refusal.get("tool"):
-            human.append(f"       last refused {refusal['tool']} x{refusal.get('count', 1)}: "
-                         f"{refusal.get('reason', '')}")
-    _out({"agents": agents}, "\n".join(human) if agents else f"{PROG}: no agents", args.as_json)
+            row += (f" — last refused {refusal['tool']} x{refusal.get('count', 1)}: "
+                    f"{refusal.get('reason', '')}")
+        rows.append(row)
+    _out({"agents": agents},
+         _live_list(args, project, "agents", f"{live} live agents", rows, hidden,
+                    hidden_words="offline or older"),
+         args.as_json)
     return 0
+
+
+def _collapsed_agents(args, project: str, total: int) -> list[dict]:
+    """Every agent `/api/fleet` folded into `collapsed.count`, read 500 at a time."""
+    client = authenticated(_server(args), act="agents")
+    got: list[dict] = []
+    while len(got) < total:
+        page = client.call("GET", f"/api/fleet/agents/collapsed?project_id={project}"
+                                  f"&offset={len(got)}&limit=500")
+        rows = page.get("agents") or []
+        if not rows:
+            break
+        got += rows
+    return got
+
+
+#: What the server sends with each credential so `keys` can rank by use (GRPH-3092).
+_KEY_RANK_FIELDS = ("created_at", "last_used")
 
 
 def cmd_keys(args) -> int:
@@ -2579,16 +2645,45 @@ def cmd_keys(args) -> int:
                      else "\n     one role only: an agent on this key cannot be re-tasked"),
              args.as_json)
         return 0
-    fleet, _ = _fleet_read(args, "keys")
+    fleet, project = _fleet_read(args, "keys")
     creds = fleet.get("credentials", [])
-    human = [f"{PROG}: {len(creds)} credentials"] + [
-        f"     {c.get('prefix', ''):<14} {c.get('name', ''):<20} {c.get('wave') or '-':<10}"
-        + ("  REVOKED" if c.get("revoked") else "")
-        + ("  all-in-one" if c.get("posture") == "single" else "")
-        for c in creds]
-    _out({"credentials": creds}, "\n".join(human) if creds else f"{PROG}: no credentials",
+    now = datetime.now().astimezone().isoformat()
+
+    def live(c: dict) -> bool:
+        exp = c.get("expires_at")
+        return not c.get("revoked") and (not exp or _iso_after(exp, now))
+
+    # Most recently USED first. A key nothing has used yet ranks by when it was made, so one
+    # minted a minute ago is listed and one made last month and never used is not. A server
+    # that sends neither stamp leaves its own order, newest made first.
+    shown, hidden = out_mod.live_first(
+        creds, live=live, recency=lambda c: c.get("last_used") or c.get("created_at"),
+        show_all=args.show_all)
+    rows = [f"{c.get('prefix', ''):<14} {c.get('name', ''):<20} {c.get('wave') or '-':<10}"
+            + ("  REVOKED" if c.get("revoked") else "")
+            + ("  EXPIRED" if not c.get("revoked") and not live(c) else "")
+            + ("  all-in-one" if c.get("posture") == "single" else "")
+            for c in shown]
+    # `--json` keeps the fields it had: the two stamps were added to rank this list, and the
+    # content of existing --json output is not this change's to alter (PRD-151 non-goals).
+    _out({"credentials": [{k: v for k, v in c.items() if k not in _KEY_RANK_FIELDS}
+                          for c in creds]},
+         _live_list(args, project, "keys", f"{sum(1 for c in creds if live(c))} live credentials",
+                    rows, hidden, hidden_words="revoked, expired or older"),
          args.as_json)
     return 0
+
+
+def _iso_after(stamp: str, now: str) -> bool:
+    """Whether ISO timestamp ``stamp`` is later than ``now``; an unreadable one counts as live."""
+    try:
+        a = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        b = datetime.fromisoformat(now)
+        if a.tzinfo is None:
+            a = a.replace(tzinfo=b.tzinfo)
+        return a > b
+    except ValueError:
+        return True
 
 
 def cmd_prd(args) -> int:

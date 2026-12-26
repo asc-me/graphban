@@ -7948,6 +7948,10 @@ def list_credentials(db: Session, project_id: str | None = None) -> list[dict]:
     `wave` distinguishes a wave artifact from somebody's long-lived credential — the same
     distinction End wave makes, surfaced so a human can see it before pressing anything.
     Never returns key material: `prefix` is the display fragment already stored.
+
+    `last_used` is None for a key nothing has authenticated with yet; `created_at` is what a
+    reader ranks such a key by. `gban keys` shows the 20 most recently active from the pair
+    (GRPH-3092): without them every key tied and the list was the 20 newest, used or not.
     """
     from app.models import ApiKey
 
@@ -7973,7 +7977,20 @@ def list_credentials(db: Session, project_id: str | None = None) -> list[dict]:
         "roles": list(r.roles or []),
         "agents": agents_by_key.get(r.id, 0),
         "expires_at": r.expires_at.isoformat() if r.expires_at else None,
+        "created_at": _utc_stamp(r.created_at),
+        "last_used": _utc_stamp(r.last_used),
     } for r in rows]
+
+
+def _utc_stamp(when: datetime | None) -> str | None:
+    """An ISO timestamp with the UTC offset written out, whichever engine read the column.
+
+    SQLite hands a timezone column back naive and Postgres hands it back aware. Two stamps
+    of one list are ranked as text by the reader, so they are written in one form.
+    """
+    if when is None:
+        return None
+    return _aware(when).astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
 def live_waves(db: Session, project_id: str | None = None) -> list[str]:
