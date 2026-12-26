@@ -1,10 +1,14 @@
 """AL-01: two-way PRD <-> markdown-folder sync (filesystem backend)."""
+import importlib.util
+from pathlib import Path
+
 import pytest
 import yaml
+from sqlalchemy import create_engine, text
 
-from app.db import SessionLocal
-from app.models import Prd
-from app.services import drive_sync
+from app.db import SessionLocal, engine
+from app.models import Prd, SyncState
+from app.services import drive_sync, sync_storage
 from app.services import prds as prd_svc
 
 
@@ -142,4 +146,218 @@ def test_a_file_in_the_earlier_unquoted_format_is_the_same_prd(client, auth, tmp
     assert rep["in_sync"] == 1
     assert len(list((tmp_path / "PRDs").glob("*.md"))) == 1
     assert db.query(Prd).filter(Prd.project_id == "sync").count() == 1
+    db.close()
+
+
+# ---- two projects that hold the same PRD id (GRPH-3149) ----
+
+SHARED = "PRD-2"
+
+
+def _two_projects(client, auth):
+    """`alpha` and `beta`, each holding PRD-2, as a linked box can (GRPH-2537)."""
+    for name in ("Alpha", "Beta"):
+        client.post("/api/projects", json={"name": name}, headers=auth)
+    db = SessionLocal()
+    for pid in ("alpha", "beta"):
+        title = f"{pid.capitalize()} doc"
+        db.add(Prd(id=SHARED, project_id=pid, number=2, title=title,
+                   body=f"# {title}\n\n{pid} text\n"))
+    db.commit()
+    return db
+
+
+def _sync(db, tmp_path, pid):
+    return drive_sync.sync(db, pid, root_dir=tmp_path / pid)
+
+
+def _only_file(tmp_path, pid):
+    [fp] = (tmp_path / pid / "PRDs").glob("*.md")
+    return fp
+
+
+def _set_body(db, pid, body):
+    prd = db.get(Prd, (pid, SHARED))
+    prd_svc.update_prd(db, SHARED, row=prd, body=body)
+
+
+def test_two_projects_sharing_a_prd_id_each_write_their_own_title(client, auth, tmp_path):
+    db = _two_projects(client, auth)
+    for pid in ("alpha", "beta"):
+        assert _sync(db, tmp_path, pid)["exported"] == [SHARED]
+    for pid, title in (("alpha", "Alpha doc"), ("beta", "Beta doc")):
+        fp = _only_file(tmp_path, pid)
+        assert fp.name == f"PRD-2 — {title}.md"
+        assert f"# {title}" in fp.read_text()
+    rows = {(s.project_id, s.prd_id): s.file_name for s in db.query(SyncState).all()}
+    assert rows == {("alpha", SHARED): "PRD-2 — Alpha doc.md",
+                    ("beta", SHARED): "PRD-2 — Beta doc.md"}
+    db.close()
+
+
+def test_an_app_edit_to_a_shared_prd_id_is_exported_not_a_conflict(client, auth, tmp_path):
+    db = _two_projects(client, auth)
+    _sync(db, tmp_path, "alpha")
+    _sync(db, tmp_path, "beta")
+    _set_body(db, "alpha", "# Alpha doc\n\nedited in the app\n")
+    preview, _ = sync_storage._scan(db, "alpha", str(tmp_path / "alpha"))
+    assert [r["sync_state"] for r in preview] == ["ledger_changed"]
+    rep = _sync(db, tmp_path, "alpha")
+    assert rep["conflicts"] == [] and rep["updated_file"] == [SHARED]
+    assert "edited in the app" in _only_file(tmp_path, "alpha").read_text()
+    rep = _sync(db, tmp_path, "beta")
+    assert rep["in_sync"] == 1 and rep["conflicts"] == []
+    assert "beta text" in _only_file(tmp_path, "beta").read_text()
+    db.close()
+
+
+def test_a_folder_edit_to_a_shared_prd_id_reaches_its_own_project(client, auth, tmp_path):
+    db = _two_projects(client, auth)
+    _sync(db, tmp_path, "alpha")
+    _sync(db, tmp_path, "beta")
+    fp = _only_file(tmp_path, "beta")
+    fp.write_text(fp.read_text().replace("beta text", "edited in the folder"))
+    assert _sync(db, tmp_path, "beta")["updated_db"] == [SHARED]
+    db.expire_all()
+    assert "edited in the folder" in db.get(Prd, ("beta", SHARED)).body
+    assert "alpha text" in db.get(Prd, ("alpha", SHARED)).body
+    db.close()
+
+
+def test_deleting_a_project_keeps_the_other_projects_sync_history(client, auth, tmp_path):
+    db = _two_projects(client, auth)
+    _sync(db, tmp_path, "alpha")
+    _sync(db, tmp_path, "beta")
+    r = client.delete("/api/projects/alpha", headers=auth)
+    assert r.status_code == 200, r.text
+    db.expire_all()
+    assert [(s.project_id, s.prd_id) for s in db.query(SyncState).all()] == [("beta", SHARED)]
+    db.close()
+
+
+# ---- migration 0329, on whichever engine the suite runs ----
+
+OLD_TABLES = (
+    "CREATE TABLE projects (id VARCHAR PRIMARY KEY)",
+    "CREATE TABLE prds (project_id VARCHAR, id VARCHAR, title VARCHAR, body TEXT,"
+    " PRIMARY KEY (project_id, id))",
+    "CREATE TABLE prd_versions (id INTEGER PRIMARY KEY, project_id VARCHAR, prd_id VARCHAR,"
+    " body TEXT)",
+    "CREATE TABLE sync_state (prd_id VARCHAR PRIMARY KEY, file_name VARCHAR, last_hash VARCHAR,"
+    " object_hash VARCHAR NOT NULL DEFAULT '', updated_at {ts})",
+)
+
+
+@pytest.fixture()
+def migration():
+    """(connection, run) over the tables 0329 reads, at their 0328 shape. `run(name)` calls the
+    migration's `upgrade` or `downgrade`. SQLite: a database in memory. Postgres: a schema of
+    its own, never the suite's tables. Everything is rolled back."""
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    path = Path(__file__).parents[1] / "alembic/versions/0329_sync_state_project.py"
+    spec = importlib.util.spec_from_file_location("migration_0329", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    is_pg = engine.dialect.name == "postgresql"
+    eng = engine if is_pg else create_engine("sqlite://")
+    with eng.connect() as conn:
+        trans = conn.begin()
+        if is_pg:
+            conn.execute(text("CREATE SCHEMA mig_0329"))
+            conn.execute(text("SET LOCAL search_path TO mig_0329"))
+        for ddl in OLD_TABLES:
+            conn.execute(text(ddl.format(ts="TIMESTAMPTZ" if is_pg else "DATETIME")))
+        conn.execute(text("INSERT INTO projects VALUES ('alpha'), ('beta')"))
+
+        def run(name):
+            with Operations.context(MigrationContext.configure(conn)):
+                getattr(module, name)()
+
+        try:
+            yield conn, run
+        finally:
+            trans.rollback()
+    if not is_pg:
+        eng.dispose()
+
+
+def _old_prd(conn, project, prd_id, title, body):
+    conn.execute(text("INSERT INTO prds VALUES (:p, :i, :t, :b)"),
+                 {"p": project, "i": prd_id, "t": title, "b": body})
+
+
+def _old_state(conn, prd_id, file_name, body):
+    conn.execute(text("INSERT INTO sync_state (prd_id, file_name, last_hash, object_hash,"
+                      " updated_at) VALUES (:i, :f, :h, 'obj', '2026-12-26 10:00:00')"),
+                 {"i": prd_id, "f": file_name, "h": drive_sync._hash(body)})
+
+
+def _new_states(conn):
+    return {(r.project_id, r.prd_id): (r.file_name, r.last_hash, r.object_hash)
+            for r in conn.execute(text("SELECT * FROM sync_state"))}
+
+
+def test_migration_gives_each_row_to_the_project_that_wrote_it(migration):
+    conn, run = migration
+    # One project holds the id.
+    _old_prd(conn, "alpha", "PRD-1", "Solo", "now")
+    _old_state(conn, "PRD-1", "any name.md", "then")
+    # Two do, and the row's hash is beta's body although the file is named for alpha: beta's
+    # sync ran last over alpha's row.
+    _old_prd(conn, "alpha", "PRD-2", "Alpha doc", "a")
+    _old_prd(conn, "beta", "PRD-2", "Beta doc", "b\n")
+    _old_state(conn, "PRD-2", "PRD-2 — Alpha doc.md", "b")
+    # Beta's body moved on after its sync; a version still holds what was synced.
+    _old_prd(conn, "alpha", "PRD-3", "Same", "a")
+    _old_prd(conn, "beta", "PRD-3", "Same", "b2")
+    conn.execute(text("INSERT INTO prd_versions VALUES (1, 'beta', 'PRD-3', 'b1')"))
+    _old_state(conn, "PRD-3", "PRD-3 — Same.md", "b1")
+    # No body matches; the file name is alpha's title.
+    _old_prd(conn, "alpha", "PRD-4", "Alpha: four", "a2")
+    _old_prd(conn, "beta", "PRD-4", "Beta four", "b")
+    _old_state(conn, "PRD-4", "PRD-4 — Alpha four.md", "a1")
+    run("upgrade")
+    h = drive_sync._hash
+    assert _new_states(conn) == {
+        ("alpha", "PRD-1"): ("any name.md", h("then"), "obj"),
+        ("beta", "PRD-2"): ("PRD-2 — Alpha doc.md", h("b"), "obj"),
+        ("beta", "PRD-3"): ("PRD-3 — Same.md", h("b1"), "obj"),
+        ("alpha", "PRD-4"): ("PRD-4 — Alpha four.md", h("a1"), "obj"),
+    }
+    # The key is the pair: the other project can now hold its own row.
+    conn.execute(text("INSERT INTO sync_state (project_id, prd_id, file_name, last_hash,"
+                      " updated_at) VALUES ('alpha', 'PRD-2', 'f', 'h', '2026-12-26 10:00:00')"))
+    # Back down: an id with one row keeps it, an id with two keeps neither.
+    run("downgrade")
+    assert set(conn.scalars(text("SELECT prd_id FROM sync_state"))) == {"PRD-1", "PRD-3", "PRD-4"}
+
+
+def test_migration_drops_a_row_no_project_can_be_named_for(migration):
+    conn, run = migration
+    # Same title, same body: nothing tells the two apart.
+    for pid in ("alpha", "beta"):
+        _old_prd(conn, pid, "PRD-2", "Same", "same")
+    _old_state(conn, "PRD-2", "PRD-2 — Same.md", "same")
+    # Neither body and neither title.
+    _old_prd(conn, "alpha", "PRD-3", "A", "a")
+    _old_prd(conn, "beta", "PRD-3", "B", "b")
+    _old_state(conn, "PRD-3", "PRD-3 — Old title.md", "gone")
+    _old_state(conn, "PRD-9", "PRD-9 — No PRD.md", "gone")
+    run("upgrade")
+    assert _new_states(conn) == {}
+
+
+def test_a_dropped_row_is_adopted_from_an_identical_file(client, auth, tmp_path):
+    db = _two_projects(client, auth)
+    _sync(db, tmp_path, "alpha")
+    before = _only_file(tmp_path, "alpha").read_bytes()
+    db.query(SyncState).delete()  # what 0329 leaves when it cannot name the project
+    db.commit()
+    rep = _sync(db, tmp_path, "alpha")
+    assert rep["conflicts"] == [] and rep["exported"] == [] and rep["in_sync"] == 1
+    assert _only_file(tmp_path, "alpha").read_bytes() == before
+    st = db.get(SyncState, ("alpha", SHARED))
+    assert st.file_name == "PRD-2 — Alpha doc.md" and st.last_hash
     db.close()
