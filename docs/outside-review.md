@@ -82,6 +82,42 @@ A reviewer on Linux can check only the parts of a change that run on Linux. For 
 Unbound change to its Apple targets needs a Mac with a recent Xcode for its tests. A point
 the reviewer could not check is reported as not checked. It is never reported as passing.
 
+### Repositories with no CI
+
+A repository with no GitHub Actions never reports `suite_green`, so a sign-off would wait for
+it forever. A signed-in owner or admin of the project marks the repository as having no CI
+and names the command a reviewer runs instead:
+
+```bash
+curl -X PUT https://<your-box>/api/projects/<project-id>/no-ci \
+  -H "Authorization: Bearer <your sign-in>" -H "Content-Type: application/json" \
+  -d '{"test_command": "cargo test --workspace && npm test", "reason": "no Actions"}'
+```
+
+Only a person sets it. An API key, an agent's or an MCP sign-in's, is refused, and so is
+anything the pull request says. The command runs inside the reviewer's container, without
+root. The review-only seat limits what the reviewer can do in Graphban. It does not protect
+the machine, so set a command you would run yourself. Send `"test_command": null` once the
+repository has CI again.
+
+With the setting on, the reviewer runs the command on the head it reviewed and records the run
+on `sign_off`, with `commit` set to that head:
+
+```json
+{"kind": "test", "detail": "cargo test --workspace && npm test: 41 passed",
+ "passed": 41, "failed": 0}
+```
+
+A sign-off without that run is refused, and a run with failures is a bounce. The approving
+review on the pull request says that no CI ran and names the command. With the setting off,
+`suite_green` is required as it always was, and a run sent on `sign_off` lets nothing through.
+
+A point the reviewer could not check, such as an Apple test on a Linux reviewer, goes in the
+sign-off evidence as `{"kind": "note", "not_checked": "<the point>", "detail": "<why>"}`.
+The mark is stored on the item, and the sign-off is refused until a person settles the point
+at `POST /api/items/<id>/settle-not-checked` with `{"point": "<the point>", "reason": "..."}`.
+The reviewer then signs off again, and the verdict names who settled the point.
+
 ## 4. Connect the MCP client
 
 `request_review` is in an opt-in tool tier, **`misc`**. Tiers decide which tools a key

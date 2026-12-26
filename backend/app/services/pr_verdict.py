@@ -263,10 +263,34 @@ def approval_body(item: Item, commit: str, agent_id: str, *, as_author: bool = F
         lines += ["Graphban's verdict is posted as a comment: GitHub does not let the App that "
                   "opened this pull request approve it.", ""]
     lines += [f"Graphban signed this off at commit {commit}, reviewed by {agent_id} ({item.key}).",
-              "", "## Acceptance"]
+              ""]
+    lines += _no_ci_lines(item)
+    lines += ["## Acceptance"]
+    settled = _settled(item)
     for p in _points(item):
-        lines.append(f"- {p} — proved by: {_proof(p, item.evidence or [])}")
+        if p in settled:
+            lines.append(f"- {p} — not checked by the reviewer; settled by a person: {settled[p]}")
+        else:
+            lines.append(f"- {p} — proved by: {_proof(p, item.evidence or [])}")
+    extra = [p for p in settled if p not in _points(item)]
+    if extra:
+        lines += ["", "## Not checked by the reviewer, settled by a person"]
+        lines += [f"- {p}: {settled[p]}" for p in extra]
     return "\n".join(lines)
+
+
+def _no_ci_lines(item: Item) -> list[str]:
+    """GRPH-3052: a verdict on a repository with no CI says so and names the command run."""
+    from app.services import outside_review
+    command = outside_review.no_ci_command_of(item.evidence or [])
+    if command is None:
+        return []
+    return [f"No CI ran: this repository has none. The reviewer ran `{command}` itself.", ""]
+
+
+def _settled(item: Item) -> dict[str, str]:
+    from app.services import outside_review
+    return {p: str(e.get("detail") or "") for p, e in outside_review.settled(item).items()}
 
 
 def changes_body(item: Item, reason: str, agent_id: str, *, as_author: bool = False,

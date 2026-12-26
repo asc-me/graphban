@@ -312,3 +312,151 @@ def request_review(
     db.commit()
     return item, {"created": True, "added": deduped, "reopened": False,
                   "reviewer": reviewer_status(db, item, submitted_by)}
+
+
+# ---- repositories with no CI (GRPH-3052) ------------------------------------------------------
+#
+# A project whose repository has no CI names a test command (`rule_toggles.set_no_ci`, a
+# person's call). The reviewer runs it and records the run on `sign_off`; the sign-off stores
+# that run as the reviewer's own attestation under `NO_CI_ADAPTER`, never as `suite_green`,
+# which only CI may attest. A point the reviewer could not check (an Apple test on a Linux
+# reviewer) is marked not checked and holds the sign-off until a person settles it.
+
+#: The adapter of the attestation a no-CI sign-off writes, and its one predicate.
+NO_CI_ADAPTER = "fleet.no_ci_run"
+NO_CI_PREDICATE = "no_ci_test_run"
+
+
+def no_ci_run(evidence: list | None, command: str) -> dict | None:
+    """The newest `{kind: test}` receipt in `evidence` that ran `command`: its `detail` holds
+    the command verbatim and it says how many tests failed (`failed`, an int). None when no
+    receipt records a run of that command. A receipt that does not say `failed` records
+    nothing a gate can read, so it is not a run."""
+    want = (command or "").strip()
+    for e in reversed(list(evidence or [])):
+        if (isinstance(e, dict) and e.get("kind") == "test" and want
+                and want in str(e.get("detail") or "")
+                and isinstance(e.get("failed"), int) and not isinstance(e.get("failed"), bool)):
+            return e
+    return None
+
+
+def no_ci_receipt(command: str, run: dict, commit: str, agent_id: str) -> dict:
+    """The attestation a passing no-CI run becomes on the sign-off."""
+    passed = run.get("passed")
+    counts = f"{passed} passed, 0 failed" if isinstance(passed, int) else "0 failed"
+    return {
+        "kind": "attestation",
+        "adapter": NO_CI_ADAPTER,
+        "commit": commit,
+        "predicates": [{
+            "name": NO_CI_PREDICATE,
+            "passed": True,
+            "detail": (f"no CI ran: the repository has none. Reviewer {agent_id} ran `{command}` "
+                       f"at {commit[:12]}: {counts}. Not suite_green"),
+        }],
+    }
+
+
+def no_ci_attested(evidence: list | None, commits: list[str]) -> dict | None:
+    """The newest no-CI attestation at one of `commits`, or None."""
+    from app.services import items as items_svc
+    for a in reversed(items_svc.valid_attestations(evidence or [])):
+        if a.get("adapter") != NO_CI_ADAPTER:
+            continue
+        if any(isinstance(q, dict) and q.get("name") == NO_CI_PREDICATE and q.get("passed") is True
+               for q in a.get("predicates") or []) and any(
+                items_svc.same_commit(str(a.get("commit") or ""), c) for c in commits if c):
+            return a
+    return None
+
+
+def no_ci_command_of(evidence: list | None) -> str | None:
+    """The command the newest no-CI attestation says the reviewer ran, for the verdict."""
+    from app.services import items as items_svc
+    for a in reversed(items_svc.attestation_receipts(evidence or [])):
+        if a.get("adapter") == NO_CI_ADAPTER:
+            for q in a.get("predicates") or []:
+                m = re.search(r"ran `([^`]*)`", str(q.get("detail") or ""))
+                if m:
+                    return m.group(1)
+    return None
+
+
+def not_checked_marks(raw_evidence: list | None) -> list[tuple[str, str]]:
+    """`(point, why)` for each receipt a reviewer sent with `not_checked: "<point>"`."""
+    out: list[tuple[str, str]] = []
+    for e in raw_evidence or []:
+        if isinstance(e, dict) and isinstance(e.get("not_checked"), str) and e["not_checked"].strip():
+            point = e["not_checked"].strip()
+            if point not in [p for p, _ in out]:
+                out.append((point, str(e.get("detail") or "").strip()))
+    return out
+
+
+def marked_not_checked(item: Item) -> list[str]:
+    """Every point a reviewer marked not checked on this item, in order."""
+    out: list[str] = []
+    for e in item.evidence or []:
+        if isinstance(e, dict) and isinstance(e.get("not_checked"), str):
+            if e["not_checked"] not in out:
+                out.append(e["not_checked"])
+    return out
+
+
+def settled(item: Item) -> dict[str, dict]:
+    """point -> the person's settlement `{settled, settled_by, detail}`. Written only by
+    `settle_not_checked`; `normalize_evidence` keeps neither field from any caller."""
+    return {e["settled"]: e for e in item.evidence or []
+            if isinstance(e, dict) and isinstance(e.get("settled"), str) and e.get("settled_by")}
+
+
+def unsettled(item: Item) -> list[str]:
+    done = settled(item)
+    return [p for p in marked_not_checked(item) if p not in done]
+
+
+def mark_not_checked(item: Item, marks: list[tuple[str, str]], agent_id: str) -> list[str]:
+    """Store the reviewer's not-checked marks on the item; returns the points newly marked.
+    Written straight onto the stored record, so the mark survives a refused sign-off."""
+    have = marked_not_checked(item)
+    rows = [{"kind": "note", "not_checked": p, "by": agent_id,
+             "detail": f"not checked by {agent_id}: {p}" + (f" — {why}" if why else "")}
+            for p, why in marks if p not in have]
+    if rows:
+        item.evidence = list(item.evidence or []) + rows
+    return [r["not_checked"] for r in rows]
+
+
+def settle_not_checked(db: Session, item_id: str, *, actor: object, point: str,
+                       reason: str | None) -> Item:
+    """A person settles a point a reviewer marked not checked (GRPH-3052). Only a signed-in
+    person with write access to the item's project: an API key is refused naming
+    `rules.person_adopts`, like every other person-only write."""
+    from app.models import User
+    from app.security import authz
+    from app.services import events as events_svc
+    from app.services import rule_toggles
+
+    user = rule_toggles._require_person(db, actor)
+    item = db.get(Item, item_id)
+    if item is None:
+        raise errors.NotFound(f"item {item_id!r} not found")
+    authz.require_writable(db, user.id, item.project_id)
+    why = rule_toggles._reason(reason)
+    want = (point or "").strip()
+    marked = marked_not_checked(item)
+    if want not in marked:
+        raise errors.Validation(
+            f"{item.key} has no point marked not checked as {want!r}",
+            hint=("marked: " + "; ".join(marked)) if marked else "nothing is marked not checked")
+    assert isinstance(user, User)
+    item.evidence = list(item.evidence or []) + [{
+        "kind": "note", "settled": want, "settled_by": user.id,
+        "detail": f"settled by {user.name or user.id}: {want} — {why}"}]
+    events_svc.record_user(db, user, action="settle_not_checked", target_type="item",
+                           target_id=item.id, project_id=item.project_id,
+                           meta={"point": want, "reason": why})
+    db.commit()
+    db.refresh(item)
+    return item

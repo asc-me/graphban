@@ -175,6 +175,20 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "which (GRPH-3048, GRPH-3049).",
          "enforced", _src("app/services/outside_review.py", "request_review"), "code",
          risk="standard"),
+    Rule("review.no_ci_run_recorded", "review",
+         "No CI: the sign-off records a run of the named test command",
+         "On a project a person marked as having no CI, a sign-off is refused without the "
+         "reviewer's run of the project's test command at the attested commit (a test receipt "
+         "naming the command, 0 failed). The run is stored as the reviewer's own "
+         "attestation, never as suite_green; with the setting off, suite_green is required "
+         "as before (GRPH-3052).",
+         "enforced", _src("app/services/fleet.py", "_no_ci_gate"), "code", risk="high"),
+    Rule("review.not_checked_settled", "review",
+         "A point marked not checked waits for a person",
+         "A reviewer marks a point it could not check (an Apple test on a Linux reviewer) as "
+         "not checked; the sign-off is refused until a signed-in person settles each such "
+         "point (GRPH-3052).",
+         "enforced", _src("app/services/fleet.py", "_no_ci_gate"), "code", risk="high"),
     Rule("spec.remote_is_read_only", "plan", "Another deployment's spec is read-only",
          "A spec whose home is another deployment is shown here but cannot be decomposed; "
          "the refusal names its home box.",
