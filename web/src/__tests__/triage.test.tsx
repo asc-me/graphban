@@ -1125,6 +1125,45 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     await waitFor(() => expect(m.acceptRuling).toHaveBeenCalledWith("GRPH-920", 7, "v1"));
   });
 
+  const summary = { project_id: "prj_core", decides_nothing: "These numbers decide nothing.", kinds: [] };
+
+  it("with the agreement numbers open, Accept re-reads them (GRPH-3112)", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    m.rulingsSummary.mockResolvedValue(summary);
+    renderTriage();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Agreement numbers/ }));
+    await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(1));
+    await user.click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    await waitFor(() => expect(m.acceptRuling).toHaveBeenCalled());
+    await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(2));
+  });
+
+  it("with the agreement numbers closed, Accept fetches no numbers (GRPH-3112)", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    m.rulingsSummary.mockResolvedValue(summary);
+    renderTriage();
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    await waitFor(() => expect(m.acceptRuling).toHaveBeenCalled());
+    await waitFor(() => expect(m.projectTriage.mock.calls.length).toBeGreaterThan(1));
+    expect(m.rulingsSummary).not.toHaveBeenCalled();
+  });
+
+  it("with the agreement numbers open, undoing an answer re-reads them (GRPH-3112)", async () => {
+    m.rulingsSummary.mockResolvedValue(summary);
+    renderTriage();
+    await screen.findByText("Crash on empty project");
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Agreement numbers/ }));
+    await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(1));
+    await user.keyboard("u");
+    await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(3));
+    await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(2));
+    await user.keyboard("{Backspace}");
+    await waitFor(() => expect(m.undoBlocker).toHaveBeenCalledWith("GRPH-905"));
+    await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(3));
+  });
+
   it("Accept is not the primary action: Enter does not answer for the person", async () => {
     m.projectTriage.mockResolvedValue(feed([withRuling()]));
     renderTriage();

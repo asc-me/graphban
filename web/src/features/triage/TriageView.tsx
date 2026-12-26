@@ -9,7 +9,7 @@ import { FETCH_FAILED, PlannerError, TriageQueueSkeleton } from "@/components/pl
 import { useProjectCtx } from "@/features/ProjectContext";
 import { tagFromPath } from "@/lib/routes";
 import { errorDetail } from "@/lib/errors";
-import { useArbiter, useMaintenanceLine, useSetArbiter, useTriageFeed } from "@/lib/queries";
+import { keys, useArbiter, useMaintenanceLine, useSetArbiter, useTriageFeed } from "@/lib/queries";
 import type { DrainNote as DrainNoteData, TriageFeedRow } from "@/lib/types";
 
 import { SaysSameNeeded, TABS, actionsFor, answerTextAction, answeredMetaCopy, duplicateHintCopy, formatAge, inTab, rowTitle, type TriageAction, type Undo } from "./actions";
@@ -163,8 +163,13 @@ export function TriageView() {
   useEffect(() => { setNotice(null); setAsking(null); }, [selRowId]);
   const actions = useMemo(() => (sel ? actionsFor(sel, projectId, line) : []), [sel, projectId, line]);
 
+  // An answer or an undo moves the agreement numbers too; a closed panel has no
+  // query, so invalidating its key fetches nothing (GRPH-3112).
   const refresh = useCallback(
-    () => qc.invalidateQueries({ queryKey: ["triage-feed", projectId] }),
+    () => Promise.all([
+      qc.invalidateQueries({ queryKey: ["triage-feed", projectId] }),
+      qc.invalidateQueries({ queryKey: keys.rulingsSummary(projectId) }),
+    ]),
     [qc, projectId],
   );
 
