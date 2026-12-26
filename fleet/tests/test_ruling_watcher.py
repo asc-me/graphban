@@ -22,6 +22,19 @@ from gbfleet import hostos
 from gbfleet import watcher
 from gbfleet.client import ArbiterKeyUnsupported, ObservationRefused
 
+@pytest.fixture(autouse=True)
+def _start_tokens(monkeypatch):
+    """A host that refuses `ps` and has no /proc (some CI runners) cannot read a start token,
+    and the watcher then starts no arbiter at all. There, stand in a token that is stable for
+    a live pid, so these tests still exercise the watcher; the refusal itself is pinned in
+    test_a_host_that_cannot_read_a_start_token_starts_no_arbiter."""
+    import os
+
+    if watcher._start_token(os.getpid()) is None:
+        monkeypatch.setattr(watcher, "_start_token",
+                            lambda pid: f"fake-{pid}" if watcher._alive(pid) else None)
+
+
 WATCHER_KEY = "gbk_watcher_SECRET_0123456789"
 ARBITER_KEY = "gbk_arbiter_question_only_9876"
 
@@ -96,7 +109,7 @@ def test_only_the_questions_the_server_says_are_handed_get_a_child(tmp_path):
                              start_new_session=True)
         procs.append(p)
         watcher._arbiter_files(tmp_path, wait)[0].write_text(json.dumps(
-            {"pid": p.pid, "token": hostos.process_start_token(p.pid), "started": time.time(),
+            {"pid": p.pid, "token": watcher._start_token(p.pid), "started": time.time(),
              "n": n, "model": "opus"}))
         return p
     try:
@@ -335,9 +348,11 @@ def test_a_template_is_the_operators_and_gets_no_grant_added():
     assert argv[0] == "mytool" and "--allowedTools" not in argv
 
 
-def test_a_vendor_whose_arbiter_cannot_be_limited_is_refused_by_name(tmp_path, capsys):
+def test_a_vendor_whose_arbiter_cannot_be_limited_is_refused_by_name(tmp_path, capsys,
+                                                                    monkeypatch):
     from gbfleet import cli
 
+    monkeypatch.setenv(watcher.WATCHER_KEY_ENV, WATCHER_KEY)
     rc = cli.main(["until", "--on", "ruling-wanted", "--project", "core", "--adapter",
                    "codex:gpt-5", "--server", "http://gb.invalid", "--repo", str(tmp_path)])
     assert rc == 2
@@ -380,7 +395,7 @@ def test_the_stopper_checks_the_token_again_before_the_kill(tmp_path, monkeypatc
     sent: list[int] = []
     tokens = iter(["ours", "ours"] + ["someone else"] * 1000)
     monkeypatch.setattr(watcher, "_alive", lambda pid: True)
-    monkeypatch.setattr(hostos, "process_start_token", lambda pid: next(tokens))
+    monkeypatch.setattr(watcher, "_start_token", lambda pid: next(tokens))
     monkeypatch.setattr(hostos, "_signal_group_posix", lambda pid, sig: sent.append(sig))
     monkeypatch.setattr(hostos, "WINDOWS", False)
     watcher.stop_arbiter(4242, "ours")
@@ -395,7 +410,7 @@ def test_the_record_carries_the_start_token_and_the_version(tmp_path):
                               question_version="v1")
     try:
         rec = json.loads(watcher._arbiter_files(tmp_path, "GRPH-9")[0].read_text())
-        assert rec["token"] == hostos.process_start_token(p.pid) and rec["token"]
+        assert rec["token"] == watcher._start_token(p.pid) and rec["token"]
         assert rec["question_version"] == "v1"
     finally:
         p.kill()
@@ -449,3 +464,22 @@ def test_the_server_view_sends_the_version_with_the_try():
     watcher.ArbiterServerView(C(), project="core").record(
         wait="GRPH-9", model="opus", ended="exited", detail="", question_version="v1")
     assert sent["question_version"] == "v1" and sent["project_id"] == "core"
+
+
+def test_a_host_that_cannot_read_a_start_token_starts_no_arbiter(tmp_path, monkeypatch):
+    monkeypatch.setattr(watcher, "_start_token", lambda pid: None)
+    with pytest.raises(OSError, match="start token"):
+        watcher.spawn_arbiter([sys.executable, "-c", "import time; time.sleep(30)"], tmp_path,
+                              "GRPH-9", code="S", seat_id="", key=ARBITER_KEY,
+                              server="http://x", watcher_key=WATCHER_KEY, model="opus")
+    assert not list(tmp_path.glob("GRPH-9*")), "no record, seat or config is left behind"
+
+
+def test_the_linux_fallback_reads_the_start_time_from_proc(monkeypatch):
+    import os
+
+    monkeypatch.setattr(hostos, "process_start_token", lambda pid: None)
+    if not os.path.exists(f"/proc/{os.getpid()}/stat"):
+        pytest.skip("no /proc on this host")
+    mine = watcher._start_token(os.getpid())
+    assert mine and mine.startswith("proc:") and mine == watcher._start_token(os.getpid())

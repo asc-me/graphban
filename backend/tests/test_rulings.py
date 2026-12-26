@@ -343,7 +343,8 @@ def _rpc(client, key, tool, args):
     return r.json()["result"]
 
 
-def test_the_whole_start_through_gbfleet_with_the_real_refusals(client, auth, db, tmp_path):
+def test_the_whole_start_through_gbfleet_with_the_real_refusals(client, auth, db, tmp_path,
+                                                               monkeypatch):
     """The `ruling-wanted` watcher's start, through the real gbfleet client and watcher against
     this app (planner note, GRPH-3110): the watcher's own key reads the switch, mints the seat
     and the key limited to the question, and records the try; the child's key registers and
@@ -353,6 +354,7 @@ def test_the_whole_start_through_gbfleet_with_the_real_refusals(client, auth, db
     Acceptance: The child's environment holds the key limited to its question and not the
     watcher's key."""
     import json as _json
+    import os
     import sys
     from pathlib import Path
 
@@ -364,6 +366,9 @@ def test_the_whole_start_through_gbfleet_with_the_real_refusals(client, auth, db
     from gbfleet import watcher
     from gbfleet.client import Graphban
 
+    if watcher._start_token(os.getpid()) is None:  # a runner with no `ps` and no /proc
+        monkeypatch.setattr(watcher, "_start_token",
+                            lambda pid: f"fake-{pid}" if watcher._alive(pid) else None)
     paths: list[str] = []
 
     class _Bridge(httpx.BaseTransport):

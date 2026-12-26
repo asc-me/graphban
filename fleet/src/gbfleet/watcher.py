@@ -1349,20 +1349,42 @@ def spawn_arbiter(template: list[str], directory: Path, wait: str,
         raise OSError("the arbiter's command line would carry the watcher's own key; not started")
     proc = _start_child(argv, directory, f"arbiter-{wait}", seat_id=seat_id, adapter=adapter,
                         subject=wait, env=arbiter_environment(key, watcher_key))
-    from . import hostos
-
-    record.write_text(json.dumps({"pid": proc.pid, "token": hostos.process_start_token(proc.pid),
+    token = _start_token(proc.pid)
+    if not token:
+        # Without it the child could never be told from a stranger on a reused pid, so it could
+        # neither be stopped at its time limit nor be known to be running. Ours for certain
+        # now (we hold its handle and have not reaped it): stop it and start none.
+        proc.kill()
+        proc.wait()
+        for f in (seat, config):
+            f.unlink(missing_ok=True)
+        raise OSError("this host cannot read a process start token (no `ps`, no /proc), so an "
+                      "arbiter child could not be stopped safely; not started")
+    record.write_text(json.dumps({"pid": proc.pid, "token": token,
                                   "started": now(), "n": n, "model": model,
                                   "question_version": question_version, "stopped": False}))
     return proc
 
 
+def _start_token(pid: int) -> str | None:
+    """`hostos.process_start_token(pid)`, or on Linux the start time in `/proc/PID/stat` when
+    `ps` is refused or missing. None when this host cannot tell."""
+    from . import hostos
+
+    token = hostos.process_start_token(pid)
+    if token:
+        return token
+    try:
+        # Field 22 (starttime); fields after the `)` closing the command name start at 3.
+        return "proc:" + Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def _ours(pid: int, token: str | None) -> bool:
     """Is `pid` still the arbiter child we started? Only when it is alive AND its start token
     equals the one recorded at spawn: a missing or different token is somebody else's process."""
-    from . import hostos
-
-    return bool(token) and _alive(pid) and hostos.process_start_token(pid) == token
+    return bool(token) and _alive(pid) and _start_token(pid) == token
 
 
 def stop_arbiter(pid: int, token: str | None) -> None:
