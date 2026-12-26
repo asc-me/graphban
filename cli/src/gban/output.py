@@ -377,6 +377,7 @@ def say(result: str, *, problems=(), details=(), not_checked=(), next=(),
 def fail(result: str, why: str, fix, *, details=(), next=(), stream=None) -> None:
     """A command that did not do what was asked, on stderr: the outcome on the first line,
     why under Needs attention, and the fix (a :class:`Step`, or a sentence) on its own line."""
+    why = why if why.strip() else "no reason was given"
     emit(Output(result=result, problems=[Problem(why, fix)], details=list(details),
                 next=list(next)), stream if stream is not None else sys.stderr)
 

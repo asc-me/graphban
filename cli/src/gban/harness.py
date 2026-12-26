@@ -755,6 +755,7 @@ def installed(kind: str = "", platform: str | None = None) -> bool:
 #: (GRPH-2120, GRPH-2125): one wording, so the terminal and the browser agree.
 NO_HARNESS = "No locally installed harness detected"
 #: How to add one after the install, in the summary beside NO_HARNESS.
+ADD_LATER_WORDS = "none to offer yet"
 ADD_LATER = ("install Claude Code or Grok on this computer and sign in, then run "
              "`gban harness install` (or `gban setup` again) — the server offers it from then on")
 #: The command that fixes a harness that is installed but not signed in. Taken from what

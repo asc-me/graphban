@@ -932,6 +932,16 @@ def _fix(text: str, remedy: str) -> tuple[str, Step | str]:
     return text, remedy or Step("gban doctor --verbose", "read the full report")
 
 
+def layout(lines: list[dict]) -> tuple[list[Problem], list[NotChecked], list[Detail]]:
+    """Check lines as the parts of the shared layout, each line in one part only: a failure
+    is a problem with its fix, one that could not be checked says why, a pass is a detail."""
+    problems = [Problem(*_fix(f"{l['name']}: {l['detail']}", ""))
+                for l in lines if l["status"] == FAIL]
+    unchecked = [NotChecked(l["name"], l["detail"]) for l in lines if l["status"] == UNKNOWN]
+    passed = [l for l in lines if l["status"] not in (FAIL, UNKNOWN)]
+    return problems, unchecked, output.rows([render(passed)])
+
+
 def _short(text: str) -> str:
     text = " ".join(text.split())
     return text if len(text) <= UNCHECKED_WIDTH else text[:UNCHECKED_WIDTH - 1].rstrip() + "…"

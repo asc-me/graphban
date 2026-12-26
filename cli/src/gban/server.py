@@ -48,6 +48,7 @@ from pathlib import Path
 from gban import config, doctor as doctor_mod, harness as harness_mod, machine as machine_mod, playbooks, setup as setup_mod
 from gban.client import NoSession, Refused, Unreachable, authenticated, pair_poll, pair_start
 from gban.doctor import PASS, UNKNOWN, _line
+from gban.output import Detail, Output, Problem, Step
 
 ROOT_ENV = "GBAN_SERVER_HOME"
 REPO = "asc-me/graphban"
@@ -702,7 +703,8 @@ def pair(url: str, say) -> object:
 # ---- 10/11. setup and the harness bridge -------------------------------------------------------
 
 
-NEXT_STEP = "run `gban adopt` in your repository"
+NEXT_STEP = "`cd <your repo> && gban adopt`"
+ADOPT_NEXT = "`gban adopt` plans it next, inside a manifest; no `gban setup` ran on it"
 
 
 def setup_here(client, url: str, repo: Path | None = None) -> tuple[list[dict], int, str]:
@@ -714,8 +716,7 @@ def setup_here(client, url: str, repo: Path | None = None) -> tuple[list[dict], 
     lines, code, project = [], 0, ""
     if repo is not None:
         lines.append(_line("setup", PASS, "project",
-                           f"{repo} is a git checkout: `gban adopt` plans it next, inside a "
-                           "manifest; no `gban setup` ran on it"))
+                           f"{repo} is a git checkout: {ADOPT_NEXT}"))
         lines += setup_mod.harness_step(url, install=True)
         lines += machine_mod.send(url, config.settings().get("project", ""), lines)
         return lines, code, project
@@ -824,10 +825,20 @@ def install(opts: Options, say=lambda text: None, hand_off: bool = True) -> Resu
     return res
 
 
-def summary(res: Result, opts: Options, next_step: bool = True, more: str = "") -> str:
-    """`more` is extra next-step text (the `gban adopt --all` line, GRPH-2691), printed after it."""
+def _said_apart(text: str) -> str:
+    """A check's words without the next step written into them: the layout prints that on a
+    line of its own. The words themselves stay whole in `--json`."""
+    for step in (ADOPT_NEXT, NEXT_STEP):
+        text = text.split(step)[0]
+    return text.replace(f"; {RETRY}", "").rstrip(" —:")
+
+
+def summary(res: Result, opts: Options, next_step: bool = True,
+            more: Step | None = None) -> Output:
+    """`server install`'s report. `more` is one more next step (`gban adopt --all`,
+    GRPH-2691), printed after the first."""
     home = Path(res.root)
-    out = [doctor_mod.render(res.lines)] if res.lines else []
+    retry = Step("gban server install" + (" --lan" if opts.lan else ""), "run again to retry")
     harness = [l for l in res.lines if l["name"].startswith("harness") or l["name"] == "report"]
     # A harness step that failed (bridge will not bind, report refused) never fails the install,
     # but it is named with its retry command and the harness is said NOT to be offered.
@@ -837,27 +848,40 @@ def summary(res: Result, opts: Options, next_step: bool = True, more: str = "") 
     bridge_up = any(l["status"] == PASS for l in bridge)
     failed = [l for l in harness if l["status"] != PASS
               and (l["name"] == "report" or (l["name"] == "harness bridge" and not bridge_up))]
-    out += ["", f"gban: Graphban {res.version} is running at {res.web_url}",
-            f"     compose directory {compose_dir(home)}",
-            f"     source directory  {src_dir(home)}",
-            f"     web {res.bind}:{res.web_port}, HTTPS {res.bind}:{res.https_port}, "
-            f"API {res.bind}:{res.api_port}"
-            + (" — reachable from your local network" if opts.lan else " — this computer only"),
-            f"     update helper: {res.helper}"]
+    problems, unchecked, checked = doctor_mod.layout(
+        [{**l, "detail": _said_apart(l["detail"]).replace(harness_mod.ADD_LATER,
+                                                          harness_mod.ADD_LATER_WORDS)}
+         for l in res.lines if l not in failed])
+    problems += [Problem(f"{l['name']}: {l['status']} — {l['detail']}", retry) for l in failed]
+    if RETRY in res.helper:
+        problems.append(Problem(f"update helper: {_said_apart(res.helper)}", retry))
+    details = [
+        Detail("compose directory", str(compose_dir(home))),
+        Detail("source directory", str(src_dir(home))),
+        Detail(f"web {res.bind}:{res.web_port}, HTTPS {res.bind}:{res.https_port}, "
+               f"API {res.bind}:{res.api_port}"
+               + (" — reachable from your local network" if opts.lan
+                  else " — this computer only"))]
+    if RETRY not in res.helper:
+        details.append(Detail("update helper", res.helper))
     if not harness:
-        out.append("     harness: none checked")
-    for line in harness:
-        out.append(f"     {line['name']}: {line['status']} — {line['detail']}"
-                   + (f" ({RETRY})" if line in failed else ""))
+        details.append(Detail("harness", "none checked"))
     if failed:
-        out.append("     the local harness is NOT available to the server until "
-                   f"{', '.join(dict.fromkeys(l['name'] for l in failed))} is fixed; {RETRY}")
+        details.append(Detail(
+            "the local harness is NOT available to the server until "
+            f"{', '.join(dict.fromkeys(l['name'] for l in failed))} is fixed"))
+    steps = []
     if next_step:
-        out.append(f"     next: `gban adopt` plans {res.adopt}" if res.adopt
-                   else f"     next: {NEXT_STEP}")
+        steps.append(Step("gban adopt", f"plan {res.adopt}" if res.adopt else
+                          "run in your repository, plan it"))
         if more:
-            out.append(more)
-    return "\n".join(out)
+            steps.append(more)
+        if any(harness_mod.ADD_LATER in l["detail"] for l in res.lines):
+            steps.append(Step("gban harness install",
+                              "once Claude Code or Grok is installed and signed in, offer it"))
+    return Output(result=f"gban: Graphban {res.version} is running at {res.web_url}",
+                  problems=problems, not_checked=unchecked, details=details + checked,
+                  next=steps)
 
 
 # ---- lifecycle: status / stop / start / uninstall (GRPH-2126) ----------------------------------
@@ -921,11 +945,15 @@ def containers(home: Path) -> list[dict]:
     return rows
 
 
+#: How `--json` says what adds the helper; the printed status gives it as a command instead.
+HELPER_ADDS = "; `gban server install` adds it"
+
+
 def helper_state(home: Path) -> str:
     kind = helper_kind()
     unit = helper_unit_path(kind)
     if not unit.exists():
-        return "not installed — Settings → Updates cannot install; `gban server install` adds it"
+        return f"not installed — Settings → Updates cannot install{HELPER_ADDS}"
     if kind == "launchd":
         code, _ = _svc_run(["launchctl", "print", f"{harness_mod._gui_domain()}/{HELPER_LABEL}"])
     else:
@@ -981,23 +1009,31 @@ def status() -> dict:
             "bridge": bridge_state()}
 
 
-def render_status(st: dict) -> str:
-    out = [f"gban: Graphban {st['version']} — {'healthy' if st['healthy'] else 'NOT healthy'} "
-           f"at {st['url']}",
-           f"     compose directory {st['compose_dir']}",
-           f"     source directory  {st['source_dir']}",
-           f"     web {st['web']}, HTTPS {st['https']}, API {st['api']}"
-           + (" — reachable from your local network" if st["bind"] == "0.0.0.0"  # nosec B104
-              else " — this computer only"),
-           f"     update helper: {st['helper']}",
-           f"     harness bridge: {st['bridge']}"]
+def status_layout(st: dict) -> Output:
+    """What `gban server status` prints. No container, or no update helper, is a problem with
+    the command that fixes it."""
+    problems = []
+    details = [
+        Detail("compose directory", st["compose_dir"]),
+        Detail("source directory", st["source_dir"]),
+        Detail(f"web {st['web']}, HTTPS {st['https']}, API {st['api']}"
+               + (" — reachable from your local network" if st["bind"] == "0.0.0.0"  # nosec B104
+                  else " — this computer only"))]
     if not st["containers"]:
-        out.append("     containers: none (stopped and removed, or never started) — "
-                   "`gban server start`")
-    for c in st["containers"]:
-        out.append(f"     container {c['service'] or c['name']}: {c['state']}"
-                   + (f" ({c['health']})" if c["health"] else ""))
-    return "\n".join(out)
+        problems.append(Problem("no containers (stopped and removed, or never started)",
+                                Step("gban server start", "start the stack")))
+    if HELPER_ADDS in st["helper"]:
+        problems.append(Problem(f"update helper: {st['helper'].replace(HELPER_ADDS, '')}",
+                                Step("gban server install", "add it")))
+    else:
+        details.append(Detail("update helper", st["helper"]))
+    details.append(Detail("harness bridge", st["bridge"]))
+    details += [Detail(f"container {c['service'] or c['name']}",
+                       c["state"] + (f" ({c['health']})" if c["health"] else ""))
+                for c in st["containers"]]
+    return Output(result=f"gban: Graphban {st['version']} — "
+                         f"{'healthy' if st['healthy'] else 'NOT healthy'} at {st['url']}",
+                  problems=problems, details=details)
 
 
 def stop() -> None:

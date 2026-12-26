@@ -3,13 +3,12 @@ exit 0
 gban setup: delegation is enabled on core (named by --project or $GRAPHBAN_PROJECT).
 
 Not checked:
-  - replaced
-  - supervisor
+  - replaced (TMP/home/.grok/config.toml pointed gbfleet at repo /somewhere/else/repo project elsewhere; it now resolves the repository and project from the directory the harness starts in. The old file is saved as TMP/home/.grok/config.toml.bak-STAMP)
+  - supervisor (uv is not here. Delegation records fine without it; the supervisor is what runs the child on this machine)
 
 Details:
   PASS    config gitignore           added to TMP/repo/.gitignore: .mcp.json, .cursor/mcp.json, .grok/config.toml, .grok/mcp.json, .gbfleet-*, .swamp/, graphban-swamp/, .graphban/playbooks.json, .graphban/adopt/
   PASS    config written             graphban and gbfleet in TMP/home/.claude.json (claude user)
-  UNKNOWN config replaced            TMP/home/.grok/config.toml pointed gbfleet at repo /somewhere/else/repo project elsewhere; it now resolves the repository and project from the directory the harness starts in. The old file is saved as TMP/home/.grok/config.toml.bak-STAMP
   PASS    config written             graphban and gbfleet in TMP/home/.grok/config.toml (grok user) workspace TMP/home/.grok/gbfleet-wt/repo
   PASS    ledger write               core is writable
   PASS    ledger fleet tools         delegate and mint_enrolment are in the manifest
@@ -17,7 +16,6 @@ Details:
   PASS    claude effective gbfleet   gb_sk_new1… sha256:HASH from the local project entry in TMP/home/.claude.json
   PASS    claude effective scope     graphban's key gb_sk_new1… sha256:HASH from the local project entry in TMP/home/.claude.json: scoped to core and holds planner; the observations route accepts it
   PASS    local  skill  (each)
-  UNKNOWN local  supervisor          uv is not here. Delegation records fine without it; the supervisor is what runs the child on this machine
   PASS    local  stale drain         no installed drain for core is on an old key
   PASS    config permission          Bash(gban fleet:*) granted in TMP/repo/.claude/settings.local.json; restart the Claude Code session to pick it up
   PASS    local  harness bridge      installed /tmp/gban-test-units/com.graphban.harness.plist; running on port 18765, token accepted

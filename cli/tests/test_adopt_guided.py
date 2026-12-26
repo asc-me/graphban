@@ -252,8 +252,8 @@ def test_yes_answers_every_question_without_a_terminal(guided, capsys, monkeypat
 
 def test_the_install_summary_from_adopt_names_no_next_step():
     res = server_mod.Result(web_url=URL, version="v1", root="/x", bind="127.0.0.1")
-    assert "next:" in server_mod.summary(res, server_mod.Options())
-    assert "next:" not in server_mod.summary(res, server_mod.Options(), next_step=False)
+    assert server_mod.summary(res, server_mod.Options()).next
+    assert not server_mod.summary(res, server_mod.Options(), next_step=False).next
 
 
 # ---- a default port is taken (GRPH-2693) -------------------------------------------------------

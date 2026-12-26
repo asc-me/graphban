@@ -673,13 +673,15 @@ def _finish_login(args, url: str, email: str, pair: dict) -> int:
                 "Note", f"the stored default {stored!r} is not used in this directory"))
         nxt.append(_step(f"{PROG} setup", "enable delegation on it"))
     elif len(projects) > 1:
-        details.append(output_mod.Detail("Projects", f"{len(projects)} projects, none set as default"))
+        details.append(output_mod.Detail("Projects", str(len(projects))))
+        problems.append(output_mod.Problem(
+            f"{len(projects)} projects — none set as default",
+            "pick one: name it with --project on `gban setup`"))
         details += out_mod.rows(f"  {p.get('id', ''):<20} {p.get('name', '')}"
                                 for p in projects[:output_mod.LIST_LIMIT])
         if len(projects) > output_mod.LIST_LIMIT:
             details.append(output_mod.Detail(
                 "  more", f"{len(projects) - output_mod.LIST_LIMIT}; `--json` lists them all"))
-        details.append(output_mod.Detail("Pick one", "name it with --project on `gban setup`"))
     elif why:
         # Discovery failed, the login did not. Reporting this as a failed login would send
         # somebody to re-enter a password that was already accepted.
@@ -993,13 +995,10 @@ def cmd_setup(args) -> int:
 
 def _checks_output(result: str, lines: list[dict]) -> "output_mod.Output":
     """Check lines in the shared layout: failures first, then what could not be checked,
-    then every line as it was checked."""
-    problems = [output_mod.Problem(*doctor_mod._fix(f"{l['name']}: {l['detail']}", ""))
-                for l in lines if l["status"] == doctor_mod.FAIL]
-    unchecked = [output_mod.NotChecked(l["name"]) for l in lines
-                 if l["status"] == doctor_mod.UNKNOWN]
+    then what passed."""
+    problems, unchecked, details = doctor_mod.layout(lines)
     return output_mod.Output(result=result, problems=problems, not_checked=unchecked,
-                             details=out_mod.rows([doctor_mod.render(lines)]))
+                             details=details)
 
 
 def _setup_auto(args, url: str, client) -> int:
@@ -1143,16 +1142,13 @@ def _folder_checkouts(folder: Path) -> list[Path]:
     return [p for p in kids if p.is_dir() and setup_mod.is_repo(p) and adopt_mod.current(p) is None]
 
 
-def _adopt_all_next(folder: Path) -> str:
+def _adopt_all_next(folder: Path) -> "output_mod.Step":
     """The multi-repository next step for an install run outside a checkout (GRPH-2691): name
     the folder that holds your repositories; `gban adopt --all` plans them in one table."""
     n = len(_folder_checkouts(folder))
-    if n:
-        return (f"     or all {n} git checkout{'s' if n != 1 else ''} in {folder}: "
-                f"run `{PROG} adopt --all` there to plan them in one table, then "
-                f"`{PROG} adopt --all --apply` to adopt them with one confirmation")
-    return (f"     or every repository in a folder: run `{PROG} adopt --all` in the folder "
-            "that holds your repositories")
+    return _step(f"{PROG} adopt --all",
+                 f"or plan all {n} git checkout{'s' if n != 1 else ''} in {folder} in one table"
+                 if n else "or, run in the folder that holds your repositories, plan them all")
 
 
 def _adopt_all_plan(client, here: Path) -> list[dict]:
@@ -1264,18 +1260,23 @@ def cmd_adopt_all(args) -> int:
         if not row["adopted"]:
             row["error"] = doc.get("error") or "the adopt stopped"
         if human:
-            blocks.append(output_mod.render(human))
+            blocks.append(human)
     done = sum(1 for r in todo if r["adopted"])
     failed = [r for r in todo if not r["adopted"]] + refused
     total = len(todo) + len(refused)
     said = (f"{PROG}: adopt --all from {here} at {url}: {done} of {total} adopted"
             + (f", {len(failed)} not adopted." if failed else "."))
+    # Each repo's own adopt, its parts in the batch's: a problem in one is a problem here.
     human = output_mod.Output(
         result=said,
-        problems=[output_mod.Problem(
+        not_checked=[n for b in blocks for n in b.not_checked],
+        problems=[p for b in blocks for p in b.problems] + [output_mod.Problem(
             f"not adopted: {r['path']} ({r.get('error') or r.get('reason')})",
             "fix what it names, then run adopt in that repo") for r in failed],
-        details=out_mod.rows(blocks) + out_mod.rows(_adopt_all_row_line(r) for r in rows))
+        details=out_mod.rows(_adopt_all_row_line(r) for r in rows)
+        + [d for b in blocks for d in (output_mod.Detail(b.result), *b.details)]
+        + ([output_mod.Detail("Undo", "each repo has its own manifest; undoing the adopt inside "
+                                      "one puts back that repo alone")] if done else []))
     for r in rows:
         r.pop("_resolved", None)
     _out({"ok": not failed, "applied": True, "server": url, "adopted": done, "of": total,
@@ -1656,7 +1657,7 @@ def _adopt_server(args, guided: bool) -> tuple[str | None, int]:
     if not _adopt_ask(args, "Install a Graphban server on this computer now? [y/N] "):
         out_mod.say(f"{PROG}: nothing was installed and nothing written.",
                     details=[output_mod.Detail(
-                        "A server you already run", "name it with --server on `gban adopt`")],
+                        "A server you already run", "adopt uses it when you name it with --server")],
                     next=[_step(f"{PROG} server install", "install one here")],
                     stream=sys.stderr)
         return None, 0
@@ -1685,8 +1686,7 @@ def _adopt_server(args, guided: bool) -> tuple[str | None, int]:
     except Exception as exc:  # a crash inside the install: the same stop, with its words
         stopped(f"the install failed: {type(exc).__name__}: {exc}")
         return None, 1
-    out_mod.emit(_summary_output(res, server_mod.summary(res, opts, next_step=False)),
-                 sys.stderr)
+    out_mod.emit(server_mod.summary(res, opts, next_step=False), sys.stderr)
     if res.code:
         stopped("the install reported a failed step")
         return None, res.code
@@ -1756,9 +1756,11 @@ def _adopt_plan_text(args, repo: Path, project: str, url: str,
     """The plan a person reads: the short summary, or with `--verbose` every file as well."""
     shown = _project_label(args, project)
     if getattr(args, "verbose", False):
-        return _text_output("\n".join(_adopt_plan_lines(
-            repo, project, url, planned, verbose=True, shown=shown,
-            apply_cmd=_adopt_command(args, "--apply"))))
+        full = _text_output("\n".join(_adopt_plan_lines(
+            repo, project, url, planned, verbose=True, shown=shown)))
+        full.problems = _adopt_plan_problems(planned, args)
+        full.next = [_step(_adopt_command(args, "--apply"), "make these changes")]
+        return full
     return _adopt_plan_summary(repo, project, url, planned, shown, args)
 
 
@@ -1930,7 +1932,7 @@ def _would_words(would: list[dict]) -> list[str]:
 
 
 def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
-                      verbose: bool = False, shown: str = "", apply_cmd: str = "") -> list[str]:
+                      verbose: bool = False, shown: str = "") -> list[str]:
     """`gban adopt` without --apply: every item --apply would touch, and what stays outside.
     The first lines name the server, the project and how it was matched (GRPH-2442); the
     skills are one line unless `verbose`. `shown` is the project as a person reads it, id and
@@ -1945,16 +1947,16 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
                     " (no git remote, so no repo_url)")
                  + " — will be created: no project here matches this directory; a name taken by a project "
                  "you cannot read stops the apply (name one with --project). "
-                 f"`{PROG} adopt --undo` asks on a terminal whether to archive it (default no)"]
+                 "undoing the adopt asks on a terminal whether to archive it (default no)"]
         if target.get("could_join"):
-            human.append(f"     or add this repository to an existing project instead: "
-                         f"`{PROG} adopt --project <id>` ({', '.join(target['could_join'])})")
+            human.append("     existing projects it could join instead, named with --project: "
+                         + ", ".join(target["could_join"]))
     elif target.get("action") == "add_repo":
         human = [f"{PROG}: adopt {repo} onto {shown} at {url} — dry run, nothing written",
                  f"     server: {url}",
                  f"     project: add to project {shown} — named; no project lists "
                  f"{target['repo_url']}, so `--apply` appends it to {project}'s repositories "
-                 f"(no new project, no new key); `{PROG} adopt --undo` removes it again"]
+                 "(no new project, no new key); undoing the adopt removes it again"]
     elif target.get("action") == "unarchive":
         human = [f"{PROG}: adopt {repo} onto {shown} at {url} — dry run, nothing written",
                  f"     server: {url}",
@@ -1976,14 +1978,9 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
         human.append(f"       {adopt_mod.skills_line(skills)} — --verbose lists each file")
     human += [f"       .gitignore + {line}" for line in planned["gitignore_lines"]]
     human.append("     home-config entries added or replaced:")
-    named: set[str] = set()
-    for e in planned["home_entries"]:
-        human.append(f"       {e['config']}: {'.'.join(e['key'])} ({e['action']})")
-        clash = e.get("replaces")
-        if clash and e["config"] not in named:
-            # Said once per file: Grok and Codex keep one entry per machine (GRPH-2442).
-            named.add(e["config"])
-            human.append(f"         {_adopt_clash_words(e)}")
+    # An entry another repo uses is said once, as a problem (`_adopt_plan_problems`).
+    human += [f"       {e['config']}: {'.'.join(e['key'])} ({e['action']})"
+              for e in planned["home_entries"]]
     if not planned["home_entries"]:
         human.append("       none")
     human.append("     services:")
@@ -2004,9 +2001,8 @@ def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,
     else:
         human += _adopt_level_lines(rec)
     human.append("     stays outside Graphban:")
-    human += [f"       {o}" for o in planned["outside"]]
-    human.append(f"     `{apply_cmd or f'{PROG} adopt --apply'}` does it, in this order: "
-                 + ", ".join(planned["steps"]))
+    human += [f"       {_undo_words(o)}" for o in planned["outside"]]
+    human.append("     applied in this order: " + ", ".join(planned["steps"]))
     return human
 
 
@@ -2072,6 +2068,13 @@ def _ask_archive_created(project: str) -> bool:
     except EOFError:
         return False
     return answer.strip().lower() in ("y", "yes")
+
+
+def _undo_words(text: str) -> str:
+    """What an undo does to the project, without its commands: `--json` carries `text` as it
+    always was, and a person reads a command only on a line of its own."""
+    return (text.replace(f"`{PROG} adopt --undo --delete-project`", "undoing with --delete-project")
+            .replace(f"`{PROG} adopt` here again", "adopting here again"))
 
 
 def _undo_project_fate(args, project: str, url: str, created: bool) -> str:
@@ -2146,7 +2149,10 @@ def cmd_adopt_undo(args, repo: Path) -> int:
     fate = _undo_project_fate(args, project, url, created)
     go = args.apply or args.yes
     if not go:
-        lines = _undo_preview_lines(repo, manifest, shown, fate, args.export)
+        # `fate` is in --json as it always was; the words a person reads carry no command.
+        lines = _undo_preview_lines(
+            repo, manifest, shown,
+            _undo_words(fate), args.export)
         if args.as_json or not sys.stdin.isatty():
             human = _text_output("\n".join(lines))
             if not args.as_json:
@@ -2226,28 +2232,30 @@ def cmd_adopt_undo(args, repo: Path) -> int:
         what = left.get("path") or left.get("entry")
         human.append(f"     LEFT {what}: written {left.get('sha256_written')}, now "
                      f"{left.get('sha256_now')} — {left['note']}")
-    for f in result["failed"]:
-        human.append(f"     FAILED {f['step']}: {f['error']}")
     if project:
         human.append(f"     project {project} on {url} "
-                     + ("archived; `" + PROG + " adopt` here again brings it back"
+                     + ("archived; adopting here again brings it back"
                         if result["project"]["archived"] else
                         "kept, with its rules and history"))
     else:
         human.append(f"     no project was created on {url}")
     if result["manifest_removed"]:
         human.append(f"     manifest folder removed ({manifest.dir})")
-    elif any(f["step"] == "manifest folder" for f in result["failed"]):
-        # Every other step finished and the manifest is marked undone; only the folder is left.
-        human.append(f"     the undo is complete, but its manifest folder {manifest.dir} could "
-                     "not be removed; delete it by hand")
-    else:
+    elif not any(f["step"] == "manifest folder" for f in result["failed"]):
         # What remains: the failed steps above, and the manifest that records the rest.
         human.append(f"     manifest kept: {result['manifest_kept']} — it still records "
                      "everything not yet put back")
     said = _text_output("\n".join(human))
-    if not ok and not result["manifest_removed"]:
-        said.next.append(_step(f"{PROG} adopt --undo", "again, once the failure is fixed"))
+    for f in result["failed"]:
+        if f["step"] == "manifest folder":
+            # Every other step finished and the manifest is marked undone; only the folder is left.
+            said.problems.append(output_mod.Problem(
+                f"FAILED {f['step']}: {f['error']}. The undo is complete, but its manifest "
+                f"folder {manifest.dir} could not be removed", "delete it by hand"))
+        else:
+            said.problems.append(output_mod.Problem(
+                f"FAILED {f['step']}: {f['error']}",
+                _step(f"{PROG} adopt --undo", "again, once the failure is fixed")))
     _out({"ok": ok, **result}, said, args.as_json)
     return 0 if ok else 1
 
@@ -2820,8 +2828,8 @@ def cmd_seats(args) -> int:
         human = output_mod.Output(
             result=f"{PROG}: {len(out.get('seats', []))} seats on {out.get('wave')}.",
             details=[output_mod.Detail(
-                "Codes", "each code is shown once and is not stored anywhere; feed them to "
-                         "`gban fleet up --seats-file`, one per line")]
+                "Codes", "each code is shown once and is not stored anywhere; a file of them, one "
+                         "per line, is what fleet up reads with --seats-file")]
             + out_mod.rows(f"  {s['code']}  {s['role']}" for s in out.get("seats", [])))
         _out(out, human, args.as_json)
         return 0
@@ -3053,7 +3061,7 @@ def cmd_rules(args) -> int:
         run = authenticated(url, act="rules import").call(
             "POST", f"/api/projects/{project}/rules/import-runs", body)
         _out(dict(run, invocation=rules_mod.invocation(run)),
-             _text_output(rules_mod.summary(run, PROG)), args.as_json)
+             rules_mod.summary(run, PROG), args.as_json)
         return 0
     if args.branch:
         body["branch"] = args.branch
@@ -3061,7 +3069,7 @@ def cmd_rules(args) -> int:
     run = authenticated(url, act="rules import").call(
         "POST", f"/api/projects/{project}/rules/import-runs/scan", body)
     _out(dict(run, invocation=rules_mod.invocation(run)),
-         _text_output(rules_mod.import_summary(run, PROG)), args.as_json)
+         rules_mod.import_summary(run, PROG), args.as_json)
     return EXIT_REFUSED if rules_mod.failed(run) else 0
 
 
@@ -3128,7 +3136,10 @@ def _server_say(text: str) -> None:
 
 
 def _server_stopped(args, exc) -> int:
-    return _refuse(args, str(exc), "fix what it names, then run the same command again",
+    again = re.search(r"\brun `(gban server install)`", str(exc), re.IGNORECASE)
+    return _refuse(args, str(exc),
+                   _step(again.group(1), "install, or finish the install") if again else
+                   "fix what it names, then run the same command again",
                    result=f"{PROG} server {args.server_act} stopped.", code=exc.code)
 
 
@@ -3139,7 +3150,7 @@ def cmd_server_lifecycle(args) -> int:
     try:
         if act == "status":
             st = server_mod.status()
-            _out(st, _text_output(server_mod.render_status(st)), args.as_json)
+            _out(st, server_mod.status_layout(st), args.as_json)
             return 0 if st["healthy"] else 1
         if act == "stop":
             server_mod.stop()
@@ -3186,26 +3197,19 @@ def cmd_server(args) -> int:
     if not res.adopt:
         folder = Path.cwd()
         payload["adopt_all"] = {"folder": str(folder), "unadopted": len(_folder_checkouts(folder))}
-        _out(payload, _summary_output(res, server_mod.summary(res, opts,
-                                                             more=_adopt_all_next(folder))),
+        _out(payload, server_mod.summary(res, opts, more=_adopt_all_next(folder)),
              args.as_json)
         return res.code
     if not args.as_json:
-        out_mod.emit(_summary_output(res, server_mod.summary(
-            res, opts, more=_adopt_siblings_hint(Path(res.adopt)))))
+        beside = _sibling_words(Path(res.adopt))
+        out_mod.emit(server_mod.summary(res, opts, more=_step(
+            f"{PROG} adopt --all", f"or plan them all: {beside}") if beside else None))
     code, adopted = _install_hands_off_to_adopt(args, res)
     if args.as_json:
         payload["adopt"] = adopted
         payload["ok"] = payload["ok"] and code == 0
         _out(payload, None, True)
     return res.code or code
-
-
-def _summary_output(res, text: str) -> "output_mod.Output":
-    """`server install`'s report: the running (or not) line first, then everything it did."""
-    lines = text.splitlines()
-    first = next((l for l in lines if l.startswith(f"{PROG}: Graphban ")), f"{PROG}: installed.")
-    return output_mod.Output(result=first, details=out_mod.rows(l for l in lines if l != first))
 
 
 def _install_hands_off_to_adopt(args, res) -> tuple[int, dict | None]:
@@ -3252,7 +3256,10 @@ def cmd_clean(args) -> int:
     if args.as_json:
         out_mod.machine(json.dumps(data, indent=2))
     else:
-        out_mod.emit(_text_output("\n".join(clean_mod.render(data))))
+        flags = [w for flag, value in (("--repo", args.repo), ("--base", args.base),
+                                       ("--backup-dir", args.backup_dir)) if value
+                 for w in (flag, str(value))]
+        out_mod.emit(clean_mod.layout(data, shlex.join([PROG, "clean", *flags, "--apply"])))
     return 0
 
 
@@ -3444,7 +3451,7 @@ def _stopped(args, reason: str, why: str, step) -> None:
     out = output_mod.Output(
         result=f"{PROG} {cmd} stopped: {reason}.",
         problems=[output_mod.Problem(why, step)],
-        details=[output_mod.Detail("Stopped at", f"contacting the server for `{PROG} {cmd}`")],
+        details=[output_mod.Detail("Stopped at", f"contacting the server for {PROG} {cmd}")],
         next=[step])
     output_mod.emit(out, sys.stderr)
 

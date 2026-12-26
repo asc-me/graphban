@@ -258,3 +258,10 @@ def test_unreachable_and_expired_signin_use_shared_layout(monkeypatch, capsys):
         for part in ("Needs attention:", "Details:", "Next:", f"  {fix}"):
             assert part in err
         assert "Traceback" not in err
+
+
+@pytest.mark.parametrize("why", ["", "  "])
+def test_a_failure_with_no_reason_still_prints(capsys, why):
+    """A server can refuse with an empty list of reasons; that was a LayoutError traceback."""
+    output.fail("gban: the server refused the app map (HTTP 422).", why, "try again")
+    assert "no reason was given" in capsys.readouterr().err
