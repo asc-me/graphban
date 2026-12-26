@@ -16,6 +16,7 @@ Two rules, each with its own sabotage:
   check in `_view_homes`; the deleted file is re-proposed and the test fails.
 """
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 _PROJECT_PAGE = "web/src/features/projecthome/ProjectHome.tsx"
 _REPOS_PANEL = "web/src/features/settings/ProjectReposPanel.tsx"
@@ -56,7 +57,7 @@ def _make(client, auth, body):
 
 
 def _section(client, auth, prd, section):
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return dry, {p["section"]: p for p in dry["proposals"]}[section]
 
 

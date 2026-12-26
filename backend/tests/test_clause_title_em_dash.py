@@ -6,6 +6,7 @@ A flat clause that wrote "S1 — Per-job decider resolution" verbatim matched on
 shorter "Decider resolution" heading, so it landed on the wrong section.
 """
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 _S1 = "7. S1 — Per-job decider resolution"
 _S2 = "8. S2 — Decider resolution cache"
@@ -39,7 +40,7 @@ def test_a_one_word_title_still_has_no_length_floor():
 def test_decompose_attributes_an_em_dash_clause_to_its_section(client, auth):
     prd = client.post("/api/prds", json={"title": "Decider", "body": _BODY},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert _CLAUSE in by[_S1]["acceptance"]
     assert _CLAUSE not in by.get(_S3, {}).get("acceptance", [])

@@ -6,6 +6,7 @@ words on spaces, hyphens, underscores and slashes only, so the em dash between "
 "Per" stopped the match and both came back with `depends_on: []`.
 """
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 _S1 = "7. S1 — Per-job decider resolution"
 _S2 = "8. S2 — Grill grading on the decider"
@@ -25,7 +26,7 @@ def _body(s2_text: str) -> str:
 def _dry(client, auth, body):
     prd = client.post("/api/prds", json={"title": "Decider", "body": body},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}
 
 
@@ -134,7 +135,7 @@ def test_p106_shape_bridge_owns_the_harness_create_and_nothing_waits_on_scope(
         code_graph.describe_code(db, project_id=pid, nodes=_P106_GRAPH, edges=[])
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     # GRPH-2433: carried as framing, not filed blocked.
     assert _SCOPE not in by and dry["framing_carried"] == [_SCOPE]
@@ -230,7 +231,7 @@ def test_decompose_reports_an_unowned_create_rather_than_assigning_it(
     monkeypatch.setattr(prd_svc, "propose_touchpoints", fake)
     prd = client.post("/api/prds", json={"title": "Widgets", "body": _UNOWNED_PRD},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert {"Scope and decisions", "Notes"} <= set(dry["no_acceptance"])
     assert [(u["path"], sorted(u["sections"])) for u in dry["unowned_creates"]] == [
         ("cli/src/gban/widget.py", ["Notes", "Scope and decisions"])]
@@ -279,7 +280,7 @@ def test_a_clauseless_section_stating_the_path_still_never_owns_the_create(
         code_graph.describe_code(db, project_id=pid, nodes=_P106_GRAPH[:1], edges=[])
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     # GRPH-2433: a clause-less decisions list the other sections build is carried as
     # framing, never filed, so it cannot own the create either.
@@ -342,7 +343,7 @@ def test_a_section_whose_clauses_were_all_built_is_clauseless_for_links(
 
     prd = client.post("/api/prds", json={"title": "Widgets", "body": _BUILT_PRD},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert set(by) == {_STORE, "Reader"}
     assert by[_STORE]["blocked"] is True
@@ -386,7 +387,7 @@ def _p107_s3(client, auth, monkeypatch, s3_text):
         ], edges=[{"src": _TIER_TEST, "dst": _DELEGATION, "type": "imports"}])
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}[_SCORER]
 
 
@@ -547,7 +548,7 @@ def test_p2_every_later_section_depends_on_diagram_blocks(client, auth, monkeypa
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
     prd = client.post("/api/prds", json={"title": "Diagrams in specs", "body": _P2_BODY},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert "Diagram blocks" in by
     assert by["Diagram blocks"]["depends_on"] == []
@@ -596,7 +597,7 @@ def test_a_first_section_introducing_a_name_links_every_later_section(client, au
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
     prd = client.post("/api/prds", json={"title": "Diagrams", "body": _INTRO_PRD},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert by["Diagram blocks"]["depends_on"] == []
     for section in ("Citations", "Visual editor"):
@@ -783,7 +784,7 @@ def _p136(client, auth, monkeypatch, edit=lambda body: body):
     path = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P136.md"
     body = edit(path.read_text(encoding="utf-8").split("\n\n", 1)[1])
     prd = client.post("/api/prds", json={"title": "P136", "body": body}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return dry, {p["section"]: {d["section"]: d["why"] for d in p["depends_on"]}
                  for p in dry["proposals"]}
 
@@ -913,7 +914,7 @@ def test_p142_contracts_does_not_wait_on_citations(client, auth, monkeypatch):
     path = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P142.md"
     body = path.read_text(encoding="utf-8").split("\n\n", 1)[1]
     prd = client.post("/api/prds", json={"title": "P142", "body": body}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     deps = [d["section"] for d in by["Contracts for people"]["depends_on"]]
     assert "Citations in every body" not in deps, by["Contracts for people"]["depends_on"]

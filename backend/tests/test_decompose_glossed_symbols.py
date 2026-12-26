@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 # GRPH-P143, approved v1.0: the corpus export, header removed.
 _P143_FILE = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P143.md"
@@ -98,7 +99,7 @@ def _dry(client, auth):
     prd = client.post("/api/prds", json={"title": "Build through review", "body": _P143},
                       headers=auth).json()
     _describe(prd["id"])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return dry, {p["section"]: p for p in dry["proposals"]}
 
 

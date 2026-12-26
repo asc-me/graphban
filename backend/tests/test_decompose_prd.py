@@ -2241,18 +2241,19 @@ def test_a_dry_run_slower_than_the_inline_wait_is_read_when_finished(
     """GRPH-3170: past `INLINE_SECONDS` the POST answers `pending` with no proposals, and
     `_p104_dry` handed that to its tests as the result."""
     gate = _hold_decompose(monkeypatch)
-    polled = []
-    real_read = decompose_svc.read_job
+    replies = []
+    real_run = decompose_svc.run
 
-    def read(job, prd_key):
-        out = real_read(job, prd_key)
-        polled.append(out.get("pending"))
-        gate.set()  # only a caller that follows the pending reply lets the work run
+    def run(*args, **kwargs):
+        if replies:
+            gate.set()  # only a caller that sends the call again lets the work run
+        out = real_run(*args, **kwargs)
+        replies.append(out.get("pending"))
         return out
 
-    monkeypatch.setattr(decompose_svc, "read_job", read)
+    monkeypatch.setattr(decompose_svc, "run", run)
     _prd, dry = _p104_dry(client, auth, monkeypatch)
-    assert polled[:1] == [True], polled
+    assert replies[0] is True and replies[-1] is not True, replies
     assert {_P104_S1_T, _P104_S3_T} <= {p["section"] for p in dry["proposals"]}
 
 

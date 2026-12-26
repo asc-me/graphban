@@ -41,6 +41,7 @@ from app.services import project_sync_client as psc
 from app.services import project_sync_outbox as outbox
 from app.services import spec_publish, spec_pull
 from tests.project_sync_fake import FakeConsole
+from tests.decompose_call import decompose_mcp
 
 URL = "https://console.example"
 TOKEN = "gb_sync_PINNED_KEY_2537"
@@ -539,7 +540,7 @@ def test_a_console_allocated_prd_2_is_found_by_every_prd_tool(
             "prd_id": asked, "view": "completeness"}))
         assert acceptance["prd_id"] == display and acceptance["view"] == "completeness"
 
-        decomposed = _ok(_mcp(client, scoped, "decompose_prd", {
+        decomposed = _ok(decompose_mcp(client, scoped, {
             "prd_id": asked, "create": False}))
         assert decomposed.get("pending") is not True, decomposed
         assert decomposed["prd_id"] == display
