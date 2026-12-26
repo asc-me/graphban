@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from gbfleet import block as block_mod, mcp, observe
+from gbfleet import block as block_mod, mcp, observe, piece_report
 from gbfleet import pieces as pieces_mod, propose as propose_mod, supervisor as sup
 from gbfleet.block import block_of, bounced_pieces, done_pieces, reopen, with_bounce
 from gbfleet.client import ToolFailed
@@ -324,6 +325,26 @@ def test_a_half_reworked_block_with_green_ci_is_not_moved_to_review_at_exit(
     reopen(tree.path, ITEM, with_bounce(BLOCK, _bounced("Pieces: P2")))
     _finish(tree.path, *last)
     assert sup._exit_to_review(Wave(), child, tree, ledger) == moved
+
+
+def test_a_block_whose_parent_kept_a_piece_still_moves_to_review(
+        pushed, monkeypatch, ledger):  # noqa: F811
+    """GRPH-3091: the event is a report, not a gate."""
+    child, _bare, _head, tree = pushed
+    child.agent_id = "GRPH-A1"
+    ledger.details = {**DESCRIBED, "claimed_by": "GRPH-A1"}
+    monkeypatch.setattr(propose_mod, "ci_green", lambda *a: True)
+    meant = replace(BLOCK, pieces=tuple(replace(p, owner="subagent", check="test t.py")
+                                        for p in BLOCK.pieces))
+    pieces_mod.write(tree.path, ITEM, meant, (("cheap", "fake", "small", ""),))
+    _finish(tree.path, "P1", "P2", "P3")
+    kept: list = []
+    wave = Wave()
+    with observe.listening(lambda event, f: kept.append(f.get("piece"))
+                           if event == "block_piece_kept" else None):
+        piece_report.final(wave, child, None)
+    assert kept == ["P1", "P2", "P3"] and wave.failures == []
+    assert sup._exit_to_review(wave, child, tree, ledger) == {ITEM}
 
 
 # ---- the drain's own look at a review row ------------------------------------------------

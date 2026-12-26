@@ -26,6 +26,9 @@ A bounce names the pieces it sends back on a `Pieces: P2, P4` line of its reason
 (GRPH-2839). Before the next parent starts, `reopen` puts an empty commit on the branch with
 one `Block-Reopen: <item>/<piece>` line per named piece, and `done_pieces` reads the newest
 of a piece's two kinds of line. Every other finished piece stays done.
+
+A parent that builds a piece meant for a subagent says why on a `Block-Piece-Kept:
+<item>/<piece> <reason>` line (GRPH-3091). It is reported, and decides nothing.
 """
 from __future__ import annotations
 
@@ -41,6 +44,8 @@ PARENT_TIERS = ("frontier", "s")
 #: The tier a piece's subagent runs at when nothing marks it higher (GRPH-2838).
 PIECE_TIER = "cheap"
 TRAILER = "Block-Piece"
+#: The line on which a parent says why it built a piece meant for a subagent (GRPH-3091).
+KEPT_TRAILER = "Block-Piece-Kept"
 #: The line that takes a finished piece back to unfinished, and the one naming the bounce that
 #: did it, so a parent resumed on the same bounce does not reopen what the last one reworked.
 REOPEN_TRAILER = "Block-Reopen"
@@ -330,16 +335,53 @@ def reopen(tree: Path | str, item: str, block: Block) -> str:
     return ""
 
 
-def _hand_out(lanes: tuple) -> str:
-    """How the parent hands a piece out, for the lanes this run has."""
+def offered(block: Block, tiers, subagents: int | None) -> tuple[Piece, ...]:
+    """The pieces this run can give a subagent: the record says so, the run allows subagents,
+    and one of its lanes' `tiers` is the piece's. The parent is told to hand these out, and
+    `piece_report` compares the same ones with what ran (GRPH-3091)."""
+    if subagents == 0:
+        return ()
+    return tuple(p for p in block.pieces
+                 if p.owner == "subagent" and (p.tier or PIECE_TIER) in tiers)
+
+
+def kept_reasons(tree: Path | str, item: str, ref: str = "HEAD") -> dict[str, str] | None:
+    """Why the parent built each piece it kept, from its newest `Block-Piece-Kept` line on
+    `ref`. None when git did not answer, which is not "no reason was given"."""
+    try:
+        got = subprocess.run(
+            ["git", "log", "--topo-order", "--format=%B%x00", "--fixed-strings",
+             f"--grep={KEPT_TRAILER}: {item}/", ref, "--"],
+            cwd=str(tree), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if got.returncode != 0:
+        return None
+    line = re.compile(rf"^{KEPT_TRAILER}: {re.escape(item)}/([\w.-]+):?[ \t]+(\S.*)$",
+                      re.MULTILINE)
+    out: dict[str, str] = {}
+    for pid, why in line.findall(got.stdout):
+        out.setdefault(pid, why.strip())
+    return out
+
+
+def _hand_out(item: str, lanes: tuple) -> str:
+    """The parent's step for the pieces it does not build, for the lanes this run has."""
     said = "; ".join(f"{t}={a}" + (f":{m}" if m else "") + (f"@{e}" if e else "")
                      for t, a, m, e in lanes)
-    if not said:
-        return ("This run mapped no lane for a subagent, so `gbfleet piece run` starts "
-                "none and those pieces are yours too.")
     return (
-        "Hand pieces out with `gbfleet piece run` (every piece that may go, or the ids you "
-        "name), typed in this worktree; `gbfleet piece plan` shows the order first. It "
+        "The pieces marked `goes to a subagent` are not yours to build first: run "
+        "`gbfleet piece run` for them, typed in this worktree, before you build any of them "
+        "yourself. When one needs a piece of yours, finish and commit that piece, then run "
+        "it. Build a marked piece yourself only when its subagent ran and the piece came "
+        "back, or when you have a reason to keep it (it was not started, or its job turned "
+        f"out to need yours). State that reason on one line, `{KEPT_TRAILER}: {item}/<piece "
+        "id> <reason>`, in the message of the commit that finishes the piece. The drain "
+        "logs every marked piece you built with no subagent run, with that reason or that "
+        "none was given.\n"
+        "`gbfleet piece run` takes every marked piece still to do, or the ids you name; "
+        "`gbfleet piece plan` shows the order first. It "
         "starts one subagent per piece, at tier cheap unless the piece is marked higher "
         "(`--tier <piece>=frontier` marks one), runs pieces whose paths do not collide at "
         "the same time and the others one after another, commits each finished piece "
@@ -347,7 +389,8 @@ def _hand_out(lanes: tuple) -> str:
         "puts your notes in that subagent's brief. Wait for it, and edit nothing while it "
         "runs: a file changed outside the running pieces' paths stops those subagents and "
         "returns their pieces to you, to widen (`--widen <piece>=<path>`, and declare the "
-        "path on the item) or to build yourself. Its subagents are not the vendor "
+        "path on the item) or to build yourself. A subagent works in this worktree and does "
+        "not register or claim. Its subagents are not the vendor "
         f"subagents of your own harness. Lanes on this run: {said}.")
 
 
@@ -356,29 +399,31 @@ def clause(block: Block, item: str, done: tuple[str, ...] | None,
     """The block parent's paragraph of the instruction.
 
     `lanes` are the `(tier, adapter, model, effort)` this run can start a piece's subagent
-    on (GRPH-2838). With none, the parent is told so: `gbfleet piece run` would refuse.
+    on (GRPH-2838). A piece with no lane at its tier is the parent's: `gbfleet piece run`
+    would refuse it.
     """
-    hand_out = subagents != 0
+    theirs = {p.id for p in offered(block, {lane[0] for lane in lanes}, subagents)}
+    to_hand_out = theirs - set(done or ())
     lines = []
     for p in block.pieces:
         state = "DONE" if p.id in (done or ()) else "to do"
-        whose = ("may go to a subagent" if p.owner == "subagent" and hand_out else "yours")
+        whose = "goes to a subagent" if p.id in theirs else "yours"
         where = f" [{', '.join(p.touchpoints)}]" if p.touchpoints else " [no path placed]"
-        if p.tier and p.owner == "subagent" and hand_out:
+        if p.tier and p.id in theirs:
             whose += f", at tier {p.tier}"
         check = f" Check: {p.check}." if p.check else ""
         lines.append(f"- {p.id} ({state}; {whose}): {p.job}{where}{check}")
     text = (
         f"{item} is a BLOCK of {len(block.pieces)} pieces and you are its block parent: you "
         "hold the whole block, its branch and its worktree, and it ships as one branch and "
-        "one review. You decide the order. Build the cross-cutting pieces yourself")
-    if hand_out:
-        text += ("; a piece marked `may go to a subagent` may be handed to a subagent of "
-                 "yours, and you may take back one it failed. A subagent works in this "
-                 "worktree and does not register or claim")
-        text += ".\n" + _hand_out(lanes).rstrip(".")
+        "one review. You decide the order. Build the pieces marked `yours` yourself.\n")
+    if to_hand_out:
+        text += _hand_out(item, lanes) + "\n"
+    elif subagents != 0 and not lanes:
+        text += ("This run mapped no lane for a subagent, so `gbfleet piece run` starts "
+                 "none and every piece is yours.\n")
     text += (
-        ".\nWhen a piece is finished and its check passes, commit it, and end that commit's "
+        "When a piece is finished and its check passes, commit it, and end that commit's "
         f"message with the line `{TRAILER}: {item}/<piece id>`. That line is the only record "
         "of finished pieces: if you are stopped, the next parent starts from it. Never write "
         "it for a piece that is not finished. Move the item to review only when every piece "
@@ -396,10 +441,10 @@ def clause(block: Block, item: str, done: tuple[str, ...] | None,
         text += (f"The last bounce sent back {', '.join(block.bounced)}, and this branch "
                  "records no finished piece, so every piece below is yours to finish.\n")
     elif block.bounced:
-        text += (f"The last bounce sent back {', '.join(block.bounced)}. Rework only those, "
-                 "yourself or by handing them out again (put what the bounce says in the "
-                 "subagent's `--note`), and finish each with its line as "
-                 "before. Do not redo a piece marked DONE: CI and the reviewer judge the "
+        text += (f"The last bounce sent back {', '.join(block.bounced)}. Rework only those"
+                 + (" (for one that goes to a subagent, put what the bounce says in its "
+                    "`--note`)" if to_hand_out & set(block.bounced) else "")
+                 + ", and finish each with its line as before. Do not redo a piece marked DONE: CI and the reviewer judge the "
                  "block's final head, and a piece that breaks there is named in a bounce.\n")
     elif block.bounce_key:
         text += ("The item was sent back and the reason names no piece, so no finished piece "

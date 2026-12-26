@@ -311,7 +311,9 @@ piece (red CI, a conflict with the trunk) reopens none.
 
 #### Subagents
 
-The parent hands pieces out from its worktree with `gbfleet piece run [PIECE ...]`; `gbfleet
+A piece whose `owner` is `subagent` goes to one when the run has a lane at its tier; the parent
+is told to run those before it builds any of them itself, and is told nothing about handing out
+when there are none. It hands pieces out from its worktree with `gbfleet piece run [PIECE ...]`; `gbfleet
 piece plan` prints the order first and starts nothing. With no ids it takes every piece whose
 `owner` is `subagent` and that the branch does not record as done. Each piece gets one subagent:
 a vendor process of its own, in the block's worktree, with no seat, so it cannot register, claim
@@ -344,6 +346,12 @@ or sign anything.
 
 `gbfleet piece run` exits 0 when every piece it was asked for is done, 1 when any was returned
 or not started, and 2 when it could not run (no block in this checkout, an unreadable branch).
+
+**Pieces the parent keeps.** It may build one of those itself when its subagent came back, or for
+a reason it states as `Block-Piece-Kept: <item>/<piece> <reason>` in the commit that finishes the
+piece. When the parent exits, each such piece it built with no subagent run in this checkout is
+one `block_piece_kept` event, for example `GRPH-7: its parent built P2 with no subagent run; no
+reason was given`. It is a report: the block goes to review either way.
 
 **What is recorded.** Each start and end of a subagent is one line in the checkout's git
 directory (`gbfleet-pieces/attempts.jsonl`), with its tier, lane, tokens and, when it came back,
