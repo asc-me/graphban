@@ -8,6 +8,7 @@ Acceptance:
 - `delegate` is refused for a signed-in client and is not in its tool list.
 - `get_context` on a sign-in token reports no eligible role.
 - An ordinary API key with an empty role list still resolves to every role.
+- A read and write connection can create an item (GRPH-3075).
 """
 import json
 
@@ -162,3 +163,23 @@ def test_a_read_only_connection_calling_a_write_tool_gets_the_read_only_key_refu
     # The same refusal, but for the key's own name.
     assert json.dumps(signin).replace(json.dumps(signin_name)[1:-1], "<key>") == \
         json.dumps(plain).replace("plain-read", "<key>")
+
+
+# ---- GRPH-3075: remainder — a read and write connection does write work -------------------
+
+
+def test_a_read_and_write_connection_can_create_an_item(client, person):
+    from app.models import Item
+
+    conn_id, tok = _signin(client, person, scope="mcp:read mcp:write")
+    names = _tool_names(client, tok["access_token"])
+    assert {"create_item", "update_item"} <= names
+    assert not names & set(EIGHT)
+    body = _call(client, tok["access_token"], "create_item", {"title": "from a signed-in client"})
+    assert "error" not in body and not body["result"].get("isError"), body
+    created = json.loads(body["result"]["content"][0]["text"])
+    uid, pid = person
+    with SessionLocal() as db:
+        item = db.get(Item, created["id"])
+        assert item is not None and item.title == "from a signed-in client"
+        assert item.project_id == pid
