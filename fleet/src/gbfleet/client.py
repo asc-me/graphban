@@ -30,6 +30,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import ssl
 import threading
 import time
@@ -145,6 +146,26 @@ def _is_review_seat_key_mint(path: str, payload: dict) -> bool:
             and bool(str(payload.get("item") or "").strip()))
 
 
+def _is_arbiter_key_mint(path: str, payload: dict) -> bool:
+    """A POST to the key route that can only yield an arbiter key (GRPH-3109, GRPH-3110): a
+    `worker` key naming its review-only seat and its one question, with no extra role."""
+    return (path == FLEET_KEYS_PATH and payload.get("role") == "worker"
+            and not payload.get("also") and not payload.get("review_seat")
+            and bool(str(payload.get("arbiter_seat") or "").strip())
+            and bool(str(payload.get("question") or "").strip()))
+
+
+#: Where the `ruling-wanted` watcher reads the arbiter switch and the questions wanted, and
+#: records each arbiter child it ran (GRPH-3110). The project id is part of the path.
+ARBITER_PATH = "/api/projects/{project}/arbiter"
+ARBITER_TRIES_PATH = ARBITER_PATH + "/tries"
+_ARBITER_TRIES_RE = re.compile(r"^/api/projects/[^/]+/arbiter/tries$")
+
+
+def _is_arbiter_try(path: str) -> bool:
+    return bool(_ARBITER_TRIES_RE.match(path))
+
+
 def _is_bench_request_act(path: str) -> bool:
     """`/api/bench/requests/<id>/heartbeat|progress`: the id is part of the path (GRPH-2090)."""
     head, _, rest = path.partition(BENCH_REQUESTS_PATH + "/")
@@ -228,6 +249,12 @@ class ObservationRefused(RuntimeError):
 class ReviewSeatKeyUnsupported(ObservationRefused):
     """The server answered the review-seat key mint with a key that is NOT bound to the seat
     (GRPH-3053): it is from before GRPH-3087 and ignored the binding. The key is dropped."""
+
+
+class ArbiterKeyUnsupported(ObservationRefused):
+    """The server answered the arbiter key mint with a key that is NOT bound to the seat and
+    the question (GRPH-3110): it is from before GRPH-3109 and ignored the binding. The key is
+    dropped and no arbiter child starts."""
 
 
 class ServerUnreachable(RuntimeError):
@@ -1148,6 +1175,68 @@ class Graphban:
                 "is not used")
         return key
 
+    def mint_arbiter_key(self, *, seat: str, question: str, wave: str,
+                         project_id: str = "", timeout: float = 20.0) -> str:
+        """Mint the key one arbiter child holds (GRPH-3110): bound to the review-only seat
+        `seat` (its id) and to the decision wait `question` (GRPH-3109), so it registers on that
+        seat, reads in the question's project and recommends on that question only. Asked on
+        the credential whose agent minted the seat — the watcher's.
+
+        Returns the key: it goes to the child's environment and its MCP config, never a log or
+        a command line. Raises ObservationRefused when the server refused, and
+        ArbiterKeyUnsupported when the reply is not bound to this seat and question."""
+        project = project_id or self.project_id
+        if not (seat and question and project):
+            raise ObservationRefused(
+                f"{FLEET_KEYS_PATH}: an arbiter key needs its seat, its question and the "
+                "project; nothing was asked")
+        payload = {"project_id": project, "role": "worker", "wave": wave,
+                   "label": f"arbiter for {question}", "arbiter_seat": seat,
+                   "question": question}
+        got = self._post(FLEET_KEYS_PATH, payload, timeout=timeout, strict=True)
+        key = str((got or {}).get("plaintext") or "")
+        bound = (isinstance(got, dict) and got.get("arbiter_seat") == seat
+                 and got.get("role") == "worker"
+                 and set(got.get("roles") or []) <= {"worker"})
+        if not key or not bound:
+            raise ArbiterKeyUnsupported(
+                f"{FLEET_KEYS_PATH}: the reply is not a key bound to seat {seat} and its "
+                "question — this server does not mint arbiter keys (GRPH-3109); the key it "
+                "returned is not used")
+        return key
+
+    def get_arbiter(self, project_id: str = "", *, timeout: float = 20.0) -> dict:
+        """The project's arbiter switch and the questions an arbiter may start for (GRPH-3110).
+        Raises ObservationRefused on any failure; `status` 404 or 405 is a box without it."""
+        project = project_id or self.project_id
+        path = ARBITER_PATH.format(project=project)
+        try:
+            reply = self._client().get(self.base_url.rstrip("/") + path, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict):
+            raise ObservationRefused(f"{path}: reply was not an object")
+        return parsed
+
+    def post_arbiter_try(self, *, wait: str, model: str, ended: str, detail: str = "",
+                         question_version: str = "", project_id: str = "", timeout: float = 20.0,
+                         strict: bool = False) -> dict | None:
+        """Record one arbiter child on its question (GRPH-3110), with the watcher's own key.
+        None when it did not land, or with `strict` an ObservationRefused naming the status:
+        the watcher keeps the record and posts it next cycle unless the server refused it."""
+        project = project_id or self.project_id
+        return self._post(ARBITER_TRIES_PATH.format(project=project),
+                          {"wait": wait, "model": model, "ended": ended, "detail": detail,
+                           "question_version": question_version},
+                          timeout=timeout, strict=strict)
+
     def post_gitlab_token(self, *, agent_id: str, drain: str = "", scope: str = "",
                           host: str, host_id: str | None = None,
                           timeout: float = 15.0) -> dict:
@@ -1191,7 +1280,8 @@ class Graphban:
     def _post(self, path: str, payload: dict, *, timeout: float,
               strict: bool = False) -> dict | None:
         if (path not in ALLOWED_PATHS and not _is_bench_request_act(path)
-                and not _is_review_seat_key_mint(path, payload)):
+                and not _is_review_seat_key_mint(path, payload)
+                and not _is_arbiter_key_mint(path, payload) and not _is_arbiter_try(path)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "
                 "A REST surface on a credential with authority is widened deliberately or "

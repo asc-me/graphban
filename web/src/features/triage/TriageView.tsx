@@ -8,7 +8,8 @@ import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { FETCH_FAILED, PlannerError, TriageQueueSkeleton } from "@/components/planner/PlannerStates";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { tagFromPath } from "@/lib/routes";
-import { useMaintenanceLine, useTriageFeed } from "@/lib/queries";
+import { errorDetail } from "@/lib/errors";
+import { useArbiter, useMaintenanceLine, useSetArbiter, useTriageFeed } from "@/lib/queries";
 import type { DrainNote as DrainNoteData, TriageFeedRow } from "@/lib/types";
 
 import { TABS, actionsFor, answerTextAction, answeredMetaCopy, duplicateHintCopy, formatAge, inTab, rowTitle, type TriageAction, type Undo } from "./actions";
@@ -49,6 +50,33 @@ const kindText = (r: TriageFeedRow) => KIND_TEXT[r.kind] ?? "text-muted";
 const kindDot = (r: TriageFeedRow) => KIND_DOT[r.kind] ?? "bg-faint-2";
 const kindWord = (r: TriageFeedRow) =>
   r.kind === "prd_link" ? "PRD link" : r.kind[0].toUpperCase() + r.kind.slice(1);
+
+/** The arbiter switch (GRPH-3110): off until a project owner or admin turns it on, and shown only to them.
+ * While on, a question that reaches a person gets an agent's recommended answer beside it; the alert is not
+ * delayed, and the person still decides. */
+export function ArbiterSwitch({ projectId }: { projectId: string }) {
+  const q = useArbiter(projectId);
+  const set = useSetArbiter(projectId);
+  if (!q.data?.can_change) return null;
+  const on = q.data.on;
+  return (
+    <span className="flex items-center gap-2" data-testid="arbiter-switch">
+      <button
+        type="button"
+        role="switch"
+        aria-checked={on}
+        aria-label="Arbiter recommends answers to questions handed to a person"
+        title="While on, an agent recommends an answer to each question handed to a person. The person still decides."
+        disabled={set.isPending}
+        onClick={() => set.mutate(!on)}
+        className="h-7 rounded-[6px] border border-control bg-surface-2 px-2 text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
+      >
+        Arbiter: <strong>{on ? "on" : "off"}</strong>
+      </button>
+      {set.isError && <span className="text-small text-red-500">{errorDetail(set.error, "Could not save")}</span>}
+    </span>
+  );
+}
 
 /** The tag and left edge a row wears. A question wears its state, not "Blocker". */
 function tagOf(r: TriageFeedRow): { word: string; text: string; edge: string } {
@@ -334,6 +362,7 @@ export function TriageView() {
           />
         </div>
         <span className="flex-1" />
+        {projectId && <ArbiterSwitch projectId={projectId} />}
         <span className="flex items-center gap-1.5 font-mono text-meta text-faint-2">
           <Kbd>J</Kbd><Kbd>K</Kbd> move · <Kbd>1–5</Kbd> tabs · <Kbd>A…H</Kbd> answer · <Kbd>C</Kbd> type an answer · <Kbd>⌫</Kbd> undo
         </span>

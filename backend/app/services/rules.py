@@ -460,6 +460,13 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "request_review (or that is one): that question goes to a person (GRPH-3109).",
          "enforced", _src("app/services/fleet.py", "_arbiter_binding"), "code",
          risk="standard"),
+    Rule("project.arbiter_person_only", "build",
+         "The arbiter is turned on by a signed-in project owner or admin",
+         "A project's arbiter switch is off until a signed-in owner or admin turns it on "
+         "(PUT /api/projects/{id}/arbiter). An API key is refused by name and so is any other "
+         "member; while it is off a ruling-wanted watcher starts no child (GRPH-3110).",
+         "enforced", _src("app/routers/projects.py", "_arbiter_person"), "code",
+         risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
          "agent, through the same gates as claim_item, or is refused. It never leaves an "

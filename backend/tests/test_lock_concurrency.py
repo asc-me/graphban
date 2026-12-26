@@ -38,6 +38,7 @@ RACED = {
     "services/waits.py": "test_hand_to_person_locks_the_wait_it_hands_off",
     "services/bench.py": "test_a_task_outcome_locks_the_request_it_settles",
     "services/items.py": "test_sign_off_and_receipt_delivery_lock_the_same_review",
+    "services/rulings.py": "test_recording_an_arbiter_try_locks_the_wait_it_writes",
 }
 
 postgres_only = pytest.mark.skipif(
@@ -324,6 +325,32 @@ def test_hand_to_person_locks_the_wait_it_hands_off(org):
         f"SELECT id FROM items WHERE id = '{wait_id}' FOR KEY SHARE",
         lambda v: waits.hand_to_person(v, v.get(Item, wait_id)),
     ), "the hand-off never contended for the wait row — the lock is absent"
+
+
+@postgres_only
+def test_recording_an_arbiter_try_locks_the_wait_it_writes(org):
+    """`rulings.record_try` re-reads the wait FOR UPDATE and writes `decision` from that row,
+    so an answer committing meanwhile is kept rather than overwritten by the try (GRPH-3110).
+
+    `FOR KEY SHARE` is the discriminator: it conflicts with the explicit `FOR UPDATE`, but not
+    with the plain non-key UPDATE of `decision` the try would do without the lock.
+    """
+    from app.services import items as items_svc
+    from app.services import rulings
+
+    s = SessionLocal()
+    try:
+        wait = items_svc.create_item(s, project_id=org["project"], title="which?",
+                                     status="blocked", question="Which?", options=["a"])
+        wait_id, wait_key = wait.id, wait.key
+    finally:
+        s.close()
+
+    assert _blocks_while_row_is_locked(
+        f"SELECT id FROM items WHERE id = '{wait_id}' FOR KEY SHARE",
+        lambda v: rulings.record_try(v, org["project"], wait_key, model="opus",
+                                     ended="timed_out"),
+    ), "recording a try never contended for the wait row — the lock is absent"
 
 
 @postgres_only

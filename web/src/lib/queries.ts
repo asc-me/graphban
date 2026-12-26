@@ -11,6 +11,7 @@ export const keys = {
   onboarding: ["onboarding"] as const,
   setup: (projectId: string) => ["setup", projectId] as const,
   waitingOnYou: (projectId: string) => ["waiting-on-you", projectId] as const,
+  arbiter: (projectId: string) => ["arbiter", projectId] as const,
   config: ["config"] as const,
   projects: ["projects"] as const,
   projectSummaries: ["projects", "summaries"] as const,
@@ -1740,6 +1741,20 @@ export function useSetWatcherOptInOnApproval(projectId: string) {
   return useMutation({
     mutationFn: (on: boolean | null) => api.setWatcherOptInOnApproval(projectId, on),
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.projects }),
+  });
+}
+
+/** GRPH-3110: the project's arbiter switch, and whether this person may change it. */
+export function useArbiter(projectId: string) {
+  return useQuery({ queryKey: keys.arbiter(projectId), queryFn: () => api.arbiter(projectId), enabled: !!projectId });
+}
+
+/** GRPH-3110: turn the arbiter on or off (owner or admin). */
+export function useSetArbiter(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (on: boolean) => api.setArbiter(projectId, on),
+    onSuccess: (state) => qc.setQueryData(keys.arbiter(projectId), state),
   });
 }
 

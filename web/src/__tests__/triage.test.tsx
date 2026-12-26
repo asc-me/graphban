@@ -90,6 +90,8 @@ const m = vi.hoisted(() => ({
   requestComments: vi.fn(),
   createRequestComment: vi.fn(async () => ({ id: "rcom_new", body: "", visibility: "public", created_at: "" })),
   me: vi.fn(async () => ({ id: "u1", name: "Alex Smith", handle: "alex", email: "", avatar: "", initials: "AS" })),
+  arbiter: vi.fn(),
+  setArbiter: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -116,6 +118,42 @@ beforeEach(() => {
   m.projectTriage.mockResolvedValue(feed([blocker, bug, dupBug, collisionBlocked]));
   m.requestComments.mockResolvedValue([]);
   m.line.mockResolvedValue({ id: "line1", title: "Maintenance" });
+  m.arbiter.mockResolvedValue(arbiterState({ can_change: false }));
+});
+
+const arbiterState = (over: Record<string, unknown> = {}) => ({
+  project_id: "prj_core", on: false, can_change: true, max_tries: 2, wanted: [], ...over,
+});
+
+describe("Arbiter switch (GRPH-3110)", () => {
+  it("is off by default and an owner or admin turns it on", async () => {
+    m.arbiter.mockResolvedValue(arbiterState());
+    m.setArbiter.mockResolvedValue(arbiterState({ on: true }));
+    renderTriage();
+    const sw = await screen.findByRole("switch", { name: /Arbiter recommends answers/ });
+    expect(sw).toHaveAttribute("aria-checked", "false");
+    expect(sw).toHaveTextContent("Arbiter: off");
+    await userEvent.click(sw);
+    await waitFor(() => expect(m.setArbiter).toHaveBeenCalledWith("prj_core", true));
+    await waitFor(() => expect(sw).toHaveAttribute("aria-checked", "true"));
+    expect(sw).toHaveTextContent("Arbiter: on");
+  });
+
+  it("is not shown to a member who cannot change it", async () => {
+    m.arbiter.mockResolvedValue(arbiterState({ can_change: false, on: true }));
+    renderTriage();
+    await screen.findByText("Decider falls back silently", { selector: "span" });
+    await waitFor(() => expect(m.arbiter).toHaveBeenCalled());
+    expect(screen.queryByTestId("arbiter-switch")).toBeNull();
+  });
+
+  it("says why when the server refuses the change", async () => {
+    m.arbiter.mockResolvedValue(arbiterState());
+    m.setArbiter.mockRejectedValue(new Error("turning the arbiter on or off requires the project owner or an admin"));
+    renderTriage();
+    await userEvent.click(await screen.findByRole("switch", { name: /Arbiter recommends answers/ }));
+    expect(await screen.findByText(/requires the project owner or an admin/)).toBeInTheDocument();
+  });
 });
 
 describe("Triage inbox", () => {
