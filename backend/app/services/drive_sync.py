@@ -102,6 +102,13 @@ def read_folder(store: SpecStore, subdir: str, known: dict[str, str] | None = No
     return out
 
 
+def sync_states(db: Session, project_id: str) -> dict[str, SyncState]:
+    """`{prd id: SyncState}` for this project. Never looked up by PRD id alone: another
+    project on the box can hold the same id (GRPH-3149)."""
+    return {s.prd_id: s for s in
+            db.query(SyncState).filter(SyncState.project_id == project_id).all()}
+
+
 def known_hashes(states) -> dict[str, str]:
     """`{path: object_hash}` from sync-state rows, for `read_folder(known=...)`."""
     return {f"{PRDS_SUBDIR}/{st.file_name}": st.object_hash
@@ -401,7 +408,7 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
               "error": "", "store_changed": []}
 
     prds = prd_svc.list_prds(db, project_id=project_id)
-    states = {s.prd_id: s for s in db.query(SyncState).filter(SyncState.prd_id.in_([p.id for p in prds])).all()}
+    states = sync_states(db, project_id)
     files = read_folder(backend, PRDS_SUBDIR, known=known_hashes(states.values()))
     present = {f"{PRDS_SUBDIR}/{f['name']}" for f in files}
     files_by_id, unmatched, unreadable = split_files(files, states)
@@ -412,7 +419,7 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
             "error": f.get("error") or "unreadable", "prd_id": None})
 
     def save_state(prd_id: str, name: str, h: str, object_hash: str | None) -> None:
-        st = states.get(prd_id) or SyncState(prd_id=prd_id)
+        st = states.get(prd_id) or SyncState(project_id=project_id, prd_id=prd_id)
         st.file_name, st.last_hash, st.updated_at = name, h, utcnow()
         st.object_hash = object_hash or ""
         db.add(st)
@@ -475,9 +482,11 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
         elif action == "import_file":
             # A person edited the Drive file: that mirrors a source held elsewhere, so on an
             # approved PRD it lands as measured drift, not as a refused edit (GRPH-2010).
-            prd_svc.update_prd(db, prd.id, body=strip_front_matter(f["content"]),
+            # `row`: the id alone names no PRD when another project holds it too (GRPH-3149).
+            prd_svc.update_prd(db, prd.id, row=prd, body=strip_front_matter(f["content"]),
                                outside_baseline=True)
-            prd_svc.create_version(db, prd.id, note="Body came from the Drive folder (file edit).")
+            prd_svc.create_version(db, prd.id, row=prd,
+                                   note="Body came from the Drive folder (file edit).")
             save_state(prd.id, f["name"], file_hash, f.get("hash"))
             report["updated_db"].append(prd.id)
         elif action == "in_sync":
