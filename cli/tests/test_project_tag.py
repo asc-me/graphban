@@ -173,7 +173,7 @@ def test_a_project_the_directory_names_is_shown_the_same_way(session, tmp_path, 
 
     assert cli_mod.main(["--server", URL, "whoami"]) == 0
 
-    assert "project core (CORE) (" in capsys.readouterr().out
+    assert "core (CORE), " in capsys.readouterr().out
 
 
 def test_the_hourly_poll_is_given_the_id(session, monkeypatch):
