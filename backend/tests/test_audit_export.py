@@ -224,3 +224,82 @@ def test_the_endpoint_serves_json_and_csv_and_refuses_a_bad_range(client, auth, 
                      headers=auth)
     assert bad.status_code == 422
     assert client.get(f"/api/projects/{PROJ}/audit-export?{q}").status_code == 401
+
+
+def test_three_merges_one_self_reviewed_all_exported_and_the_self_reviewed_one_marked(db):
+    """The export for a range includes every change merged in it; the self-reviewed one is
+    marked (GRPH-3127)."""
+    a, b = _agent(db, _user(db, "erin"), "ke"), _agent(db, _user(db, "finn"), "kf")
+    one = _merged(db, 1, built_by=a, reviewed_by=b, merged_at=T0 + timedelta(hours=1))
+    two = _merged(db, 2, built_by=a, reviewed_by=a, merged_at=T0 + timedelta(hours=2))
+    three = _merged(db, 3, built_by=b, reviewed_by=a, merged_at=T0 + timedelta(hours=3))
+    out = ax.build(db, PROJ, T0, T0 + timedelta(days=1))
+    assert [r["item"] for r in out["changes"]] == [one.key, two.key, three.key]
+    assert [r["self_reviewed"] for r in out["changes"]] == [False, True, False]
+    rows = _csv_rows(ax.to_csv(out))
+    assert [r["self_reviewed"] for r in rows] == ["false", "true", "false"]
+    unreviewed = _merged(db, 4, built_by=a, merged_at=T0 + timedelta(hours=4))
+    row = ax.build(db, PROJ, T0, T0 + timedelta(days=1))["changes"][-1]
+    assert row["item"] == unreviewed.key
+    assert row["self_reviewed"][ax.DATA_MISSING] is True
+
+
+def test_a_scan_recorded_after_its_change_merged_is_exported_with_after_merge(db):
+    merged_at = T0 + timedelta(hours=2)
+    item = _merged(db, 1, merged_at=merged_at)
+    commit = ax.merge_commit(item)
+    _scan(db, commit, at=T0 + timedelta(hours=1))
+    db.add(CodeScan(id="cs_late", project_id=PROJ, category="security", scanner_id="semgrep",
+                    path="backend/", scanned_sha=commit, scanned_at=T0 + timedelta(days=3),
+                    result="complete"))
+    db.commit()
+    # The range holds the merge, not the late scan: the scan is still exported, with its
+    # own time outside the range.
+    (row,) = ax.build(db, PROJ, T0, T0 + timedelta(days=1))["changes"]
+    by_scanner = {s["scanner"]: s for s in row["security_scans"]}
+    assert by_scanner["bandit"]["after_merge"] is False
+    assert by_scanner["semgrep"]["after_merge"] is True
+    assert by_scanner["semgrep"]["recorded_at"] == "2026-12-04T00:00:00Z"
+
+
+def test_each_attestation_carries_its_recorded_time_or_says_it_has_none(db):
+    """Attestation receipts are stored from a closed key set with no time today, so each one
+    says its recorded time is `data_missing` and is never read as "before the merge"."""
+    item = _merged(db, 1, merged_at=T0 + timedelta(hours=2))
+    (row,) = ax.build(db, PROJ, T0, T0 + timedelta(days=1))["changes"]
+    assert row["attestations"]
+    for a in row["attestations"]:
+        assert a["recorded_at"] == ax.missing("the attestation carries no recorded time")
+        assert a["after_merge"] == ax.missing("the box recorded no time for this evidence")
+    assert item.key == row["item"]
+
+
+def test_a_stamped_receipt_is_ordered_against_the_merge():
+    merged = T0 + timedelta(hours=2)
+    assert ax.recorded_at({"recorded_at": "2026-12-06T00:00:00Z"}) == T0 + timedelta(days=5)
+    assert ax.recorded_at({"at": (T0 + timedelta(hours=1)).isoformat()}) == T0 + timedelta(hours=1)
+    assert ax.recorded_at({"at": "not a time"}) is None
+    assert ax.after_merge(T0 + timedelta(days=5), merged) is True
+    assert ax.after_merge(T0 + timedelta(hours=1), merged) is False
+    assert ax.after_merge(merged, merged) is False
+    assert ax.after_merge(None, merged)[ax.DATA_MISSING] is True
+    assert ax.after_merge(T0, None)[ax.DATA_MISSING] is True
+
+
+def test_evidence_of_an_untimed_merge_cannot_be_ordered_against_it(db):
+    item = _merged(db, 1)
+    _scan(db, ax.merge_commit(item))
+    (row,) = ax.build(db, PROJ, T0, T0 + timedelta(days=1))[ax.MERGE_TIME_UNKNOWN]
+    (scan,) = row["security_scans"]
+    assert scan["after_merge"] == ax.missing("the box recorded no merge time for this change")
+
+
+def test_the_export_states_it_is_evidence_and_carries_no_verdict_total_or_percentage(db):
+    _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    out = ax.build(db, PROJ, T0, T0 + timedelta(days=1))
+    assert "not an attestation of compliance" in out["notice"]
+    assert set(out) == {"project_id", "range", "notice", "changes", ax.MERGE_TIME_UNKNOWN}
+    text = ax.to_csv(out)
+    assert text.splitlines()[0] == f"# {ax.NOTICE}"
+    for word in ("verdict\"", "total\"", "percent", "compliant\"", "score"):
+        assert word not in str(out).replace("verdict, total or percentage", "")
