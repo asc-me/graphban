@@ -1,5 +1,6 @@
 import asyncio
 import pathlib
+import re
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
@@ -1105,6 +1106,34 @@ SPA_SECURITY_HEADERS = {
     "Content-Security-Policy": "frame-ancestors 'self' https:",
 }
 
+#: The MCP client approval page (GRPH-3070) may not be framed by any site: a frame would let
+#: another page lay it under its own content and trick a click on Approve. Only that page;
+#: every other page keeps `SPA_SECURITY_HEADERS`, which the roadmap embed needs.
+UNFRAMED_PAGE = "/oauth/authorize"
+_SLASHES = re.compile(r"/{2,}")
+
+
+def unframed(path: str) -> bool:
+    """Is this address one the web app routes to the approval page?
+
+    The app's router matches without regard to case, with any number of trailing slashes,
+    and after percent-decoding, so an exact compare is bypassed by `/OAuth/Authorize`,
+    `/oauth/authorize//` or `/oauth/authoriz%65`: each rendered the page with the embed
+    policy. So decide on the normalised path. It also collapses repeated slashes and decodes
+    once more than the server already has, which covers more than the router matches: the
+    strict header on a page that turns out not to be the approval page costs nothing, and
+    the embed policy on one that is costs the click.
+    """
+    from urllib.parse import unquote
+
+    return _SLASHES.sub("/", unquote(path)).lower().rstrip("/") == UNFRAMED_PAGE
+
+
+UNFRAMED_HEADERS = {
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+}
+
 #: nginx `location /assets/` and `location /` — asserted against the template in tests.
 SPA_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
 SPA_SHELL_CACHE_CONTROL = "no-cache"
@@ -1162,9 +1191,12 @@ def _mount_spa(application: FastAPI, dist: pathlib.Path) -> None:
     @application.middleware("http")
     async def _security_headers(request, call_next):
         response = await call_next(request)
+        path = request.url.path
+        if unframed(path):
+            for name, value in UNFRAMED_HEADERS.items():
+                response.headers[name] = value
         for name, value in SPA_SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
-        path = request.url.path
         if path.startswith("/assets/"):
             response.headers.setdefault("Cache-Control", SPA_ASSET_CACHE_CONTROL)
         elif not path.startswith("/api/"):
