@@ -107,7 +107,7 @@ def _skip_exhausted(wave: Wave, check):
 
 
 def _live_lane(wave: Wave, chosen: tuple[str, str], factory, *, adapter: str,
-               tiers: TierTable | None, launch_for, launch_factory):
+               tiers: TierTable | None, launch_for, launch_factory, model: str = ""):
     """`(factory, chosen)` on an adapter this run has not called dead, or None (GRPH-2118).
 
     `chosen` itself when it is alive. Otherwise the first other configured lane that is:
@@ -123,7 +123,7 @@ def _live_lane(wave: Wave, chosen: tuple[str, str], factory, *, adapter: str,
                 return (launch_for(lane.adapter, lane.model, **lane.launch_kwargs()),
                         (lane.adapter, lane.model, lane.effort))
     if adapter and not wave.adapters.is_dead(adapter):
-        return launch_factory, (adapter, "")
+        return launch_factory, (adapter, model)
     return None
 
 

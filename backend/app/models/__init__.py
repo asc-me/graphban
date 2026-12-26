@@ -1435,6 +1435,10 @@ class Enrolment(Base):
     batch_of: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
     #: The run this seat belongs to (GRPH-2214). NULL on seats minted before runs.
     run_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    #: What the supervisor launched on this seat (GRPH-3117): some of `{vendor, model, tier,
+    #: effort}`, written by `fleet.record_seat_launch` before the child registers and laid
+    #: over what the child declares. NULL is "no supervisor said", never "no model".
+    launched: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     consumed_by: Mapped[str | None] = mapped_column(String, nullable=True)

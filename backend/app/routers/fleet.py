@@ -1177,6 +1177,37 @@ def post_observation(body: ObservationIn, db: Session = Depends(get_db),
     return out
 
 
+class SeatLaunchIn(BaseModel):
+    """What a supervisor is about to start on one seat (GRPH-3117)."""
+
+    enrolment_code: str
+    vendor: str | None = Field(default=None, max_length=64)
+    model: str | None = Field(default=None, max_length=128)
+    tier: str | None = Field(default=None, max_length=32)
+    effort: str | None = Field(default=None, max_length=32)
+
+
+@router.post("/seat-launches")
+def post_seat_launch(body: SeatLaunchIn, db: Session = Depends(get_db),
+                     key: ApiKey = Depends(get_agent_key)):
+    """The vendor, model and tier `gbfleet` launches on a seat, before its child registers.
+
+    Authenticated by the key, like `/attempts`, and only the key of the seat's minter: any
+    other caller gets the 404 an unknown code gets. A seat already registered on is 409.
+    """
+    if not authz.can_write(db, key.user_id, fleet_svc.project_of_enrolment_code(
+            db, body.enrolment_code)):
+        raise HTTPException(404, "no such seat")
+    try:
+        out = fleet_svc.record_seat_launch(
+            db, key, code=body.enrolment_code,
+            launched=body.model_dump(include=set(fleet_svc.LAUNCH_FIELDS)))
+    except fleet_svc.ObservationError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    db.commit()
+    return out
+
+
 class DrainOpenItem(BaseModel):
     item: str
     reason: str = ""
