@@ -792,10 +792,40 @@ def test_a_refused_box_in_one_call_stops_before_the_fleet(capsys):
     assert rc == 1 and f"{BETA_BOX} has been on Beta for 1.0h, shorter than" in err
 
 
-def _git(repo, *args, check=True):
-    return subprocess.run(
-        ["git", "-C", str(repo), "-c", "commit.gpgsign=false", *args],
-        check=check, capture_output=True, text=True)
+def _run_git(argv, *, check=True, env=None):
+    """Run real git; a failure says what git said, not only that it failed.
+
+    GRPH-2919: these five tests failed together in CI's backend-postgres leg on a
+    branch that did not touch them, and `check=True` raised CalledProcessError,
+    whose message carries the command and exit code but not stderr. The host was
+    in a global OOM at the time, which git reports on stderr ("Cannot allocate
+    memory", "Out of memory, malloc failed"). A test name alone could not say so.
+    """
+    proc = subprocess.run(argv, capture_output=True, text=True, env=env)
+    if check and proc.returncode != 0:
+        raise AssertionError(
+            f"{' '.join(map(str, argv))} exited {proc.returncode}\n"
+            f"stderr: {(proc.stderr or '').strip()}\nstdout: {(proc.stdout or '').strip()}")
+    return proc
+
+
+def _git(repo, *args, check=True, env=None):
+    return _run_git(["git", "-C", str(repo), "-c", "commit.gpgsign=false", *args],
+                    check=check, env=env)
+
+
+def _init(path, *, bare=False):
+    return _run_git(["git", "init", *(["--bare"] if bare else []), "-b", "main", str(path)])
+
+
+def test_a_real_git_failure_names_what_git_said(tmp_path):
+    """GRPH-2919: a CI failure of the real-git tests has to carry git's stderr."""
+    missing = tmp_path / "not-a-repo"
+    with pytest.raises(AssertionError) as caught:
+        _git(missing, "rev-parse", "HEAD")
+    message = str(caught.value)
+    assert "rev-parse HEAD exited" in message
+    assert str(missing) in message.split("stderr:", 1)[1], message
 
 
 def _write_version_files(work: pathlib.Path, version: str) -> None:
@@ -815,10 +845,8 @@ def _write_version_files(work: pathlib.Path, version: str) -> None:
 def _remote_repo(tmp_path: pathlib.Path) -> pathlib.Path:
     bare = tmp_path / "origin.git"
     work = tmp_path / "work"
-    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
-                   capture_output=True, text=True)
-    subprocess.run(["git", "init", "-b", "main", str(work)], check=True,
-                   capture_output=True, text=True)
+    _init(bare, bare=True)
+    _init(work)
     _git(work, "config", "user.email", "t@example.com")
     _git(work, "config", "user.name", "t")
     _git(work, "remote", "add", "origin", str(bare))
@@ -838,10 +866,8 @@ def test_moving_stable_on_a_real_repo_fast_forwards_and_refuses_a_patch_main_lac
     promoted commit."""
     bare = tmp_path / "origin.git"
     work = tmp_path / "work"
-    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
-                   capture_output=True, text=True)
-    subprocess.run(["git", "init", "-b", "main", str(work)], check=True,
-                   capture_output=True, text=True)
+    _init(bare, bare=True)
+    _init(work)
     _git(work, "config", "user.email", "t@example.com")
     _git(work, "config", "user.name", "t")
     (work / "f").write_text("a\n", encoding="utf-8")
@@ -912,10 +938,8 @@ def test_a_fix_that_lands_on_main_after_the_cut_is_not_dropped(tmp_path, capsys)
     """
     bare = tmp_path / "origin.git"
     work = tmp_path / "work"
-    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
-                   capture_output=True, text=True)
-    subprocess.run(["git", "init", "-b", "main", str(work)], check=True,
-                   capture_output=True, text=True)
+    _init(bare, bare=True)
+    _init(work)
     _git(work, "config", "user.email", "t@example.com")
     _git(work, "config", "user.name", "t")
     (work / "base").write_text("base\n", encoding="utf-8")
@@ -970,10 +994,8 @@ def test_a_backport_and_a_stamp_on_stable_still_resets(tmp_path, capsys):
     """
     bare = tmp_path / "origin.git"
     work = tmp_path / "work"
-    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True,
-                   capture_output=True, text=True)
-    subprocess.run(["git", "init", "-b", "main", str(work)], check=True,
-                   capture_output=True, text=True)
+    _init(bare, bare=True)
+    _init(work)
     _git(work, "config", "user.email", "t@example.com")
     _git(work, "config", "user.name", "t")
     _write_version_files(work, "2026.12.49")
@@ -1002,9 +1024,7 @@ def test_a_backport_and_a_stamp_on_stable_still_resets(tmp_path, capsys):
     picked = os.environ.copy()
     picked["GIT_AUTHOR_DATE"] = "2020-01-01T00:00:00 +0000"
     picked["GIT_COMMITTER_DATE"] = "2020-01-02T00:00:00 +0000"
-    subprocess.run(
-        ["git", "-C", str(work), "-c", "commit.gpgsign=false", "cherry-pick", sha_fix],
-        check=True, capture_output=True, text=True, env=picked)
+    _git(work, "cherry-pick", sha_fix, env=picked)
     backport = _git(work, "rev-parse", "HEAD").stdout.strip()
     assert backport != sha_fix
     rel.stamp(work, "2026.12.49.1")
