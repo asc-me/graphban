@@ -53,15 +53,21 @@ def parties(db: Session, wait: Item) -> set[str]:
     """The agents who may not recommend on `wait`: whoever asked it, and whoever built or
     reviewed the item waiting on it (GRPH-3109).
 
-    The asker is read as `answer_wait` reads it — the holder or builder of an item that
-    depends on the wait — plus the agent that filed it through a project link. A wait that
-    carries its own work counts as waiting on itself.
+    The asker is the agent stored as `decision.asked_by` when it was filed, plus, as
+    `answer_wait` reads it, the holder or builder of an item that depends on the wait, and the
+    agent that filed it through a project link. A wait that carries its own work counts as
+    waiting on itself.
     """
     from app.models import Link
 
     waiting = [wait] + list(db.scalars(select(Item).join(Link, Link.a == Item.id).where(
         Link.type == "dependency", Link.b == wait.id)).all())
     out = {wait.filed_by_agent_id} if wait.filed_by_agent_id else set()
+    decision = wait.decision if isinstance(wait.decision, dict) else {}
+    if decision.get("asked_by"):
+        # The agent that filed it (GRPH-3109). A question filed before this is recorded
+        # carries none, and keeps the check on the items waiting on it.
+        out.add(str(decision["asked_by"]))
     for it in waiting:
         out |= {who for who in (it.claimed_by, it.built_by, it.reviewed_by,
                                 it.review_claimed_by) if who}

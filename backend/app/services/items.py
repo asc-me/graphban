@@ -989,8 +989,12 @@ def create_item(
     if _tags_carry_backport(item.tags):
         item.backport = marked_backport_column()
     if question or options or question_kind or subject:
+        from app.services.fleet import is_credential
         from app.services.waits import set_decision
-        set_decision(item, question, options, question_kind=question_kind, subject=subject)
+        # GRPH-3109. Who asked, when an agent did: a bare credential (`key:<name>`) is no agent.
+        asker = submitted_by if submitted_by and not is_credential(submitted_by) else None
+        set_decision(item, question, options, question_kind=question_kind, subject=subject,
+                     asked_by=asker)
     db.add(item)
     if blocked is not None or waiter is not None:
         from app.models import Link

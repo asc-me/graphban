@@ -3876,14 +3876,42 @@ _REVIEW_SEAT_CONTEXT = ("project_id", "project_name", "repo_url", "key_project_i
                         "eligible_roles", "scopes", "gitops", "release_channel")
 
 
-def _arbiter_answer(call: ToolCall, handler) -> dict | None:
-    """`get_context` for an arbiter key (GRPH-3109), or None for any other tool: the same
-    fields a review-seat key gets — never the readable projects, pending project links or
-    the maintenance line."""
-    if call.name != "get_context":
-        return None
-    full = handler(call)
-    return {k: full.get(k) for k in _REVIEW_SEAT_CONTEXT}
+#: Keys whose string values are free text somebody wrote. An arbiter key reads each one as
+#: material (GRPH-3109). Ids, status, keys and the `options` list are not among them: a
+#: recommended option must match one exactly.
+_ARBITER_MATERIAL_KEYS = frozenset({
+    "title", "description", "question", "text", "detail", "blocker", "summary", "body",
+    "reason", "claim", "mutation", "note", "bounce_reason", "answer"})
+
+
+def _as_arbiter_material(value: Any, under: str | None = None) -> Any:
+    """`value` with every free-text string fenced by `outside_review.as_material`."""
+    from app.services import outside_review
+
+    if isinstance(value, dict):
+        return {k: (v if k == "options" else _as_arbiter_material(v, k))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_as_arbiter_material(v, under) for v in value]
+    if isinstance(value, str) and value and under in _ARBITER_MATERIAL_KEYS:
+        return outside_review.as_material(value, outside_review.NEUTRAL_MATERIAL)
+    return value
+
+
+def _arbiter_answer(call: ToolCall, handler) -> Any:
+    """An arbiter key's narrowed reads (GRPH-3109), or None for any other tool.
+
+    `get_context` keeps the fields a review-seat key gets — never the readable projects,
+    pending project links or the maintenance line. Every other read hands back the text of a
+    question, its evidence and what it reads beside them as material, marked as written by
+    somebody else.
+    """
+    if call.name == "get_context":
+        full = handler(call)
+        return {k: full.get(k) for k in _REVIEW_SEAT_CONTEXT}
+    if call.name in authz.ARBITER_KEY_READS:
+        return _as_arbiter_material(handler(call))
+    return None
 
 
 def _review_seat_answer(call: ToolCall, handler) -> dict | None:
