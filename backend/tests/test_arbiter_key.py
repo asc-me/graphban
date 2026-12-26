@@ -322,3 +322,18 @@ def test_ordinary_keys_are_unbound(client, watcher_key, proj, db):
     assert r.status_code == 201, r.text
     row = db.get(ApiKey, r.json()["id"])
     assert row.arbiter_seat_id is None and row.arbiter_question_id is None
+
+
+def test_the_services_refuse_the_key_whatever_route_reached_them(client, bound, db):
+    """Behind the dispatcher: `sign_off` and `claim_next` refuse an arbiter key's agent."""
+    from app.errors import Refused
+    from app.services import fleet as fleet_svc
+    from app.services import items as items_svc
+
+    me = _register(client, bound)
+    with pytest.raises(Refused) as e:
+        fleet_svc.sign_off(db, item_id=bound["item"], agent_id=me, evidence=[])
+    assert e.value.rule_id == RULE
+    with pytest.raises(Refused) as e:
+        items_svc.claim_next(db, agent_id=me)
+    assert e.value.rule_id == RULE

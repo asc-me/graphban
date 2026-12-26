@@ -5250,6 +5250,8 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     _agent = db.get(Agent, agent_id)
     _key = db.get(ApiKey, _agent.api_key_id) if _agent is not None and _agent.api_key_id else None
     if _key is not None and _key.arbiter_seat_id:
+        from app.errors import Refused
+
         raise Refused(403, "an arbiter key is limited to one question and cannot sign off",
                       rule_id="keys.arbiter_limited")
     item = db.get(Item, item_id)
