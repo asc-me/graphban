@@ -2770,6 +2770,14 @@ class ApiKey(Base):
     #: not ForeignKeys, for the reason `prd_id` gives.
     review_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
     review_item_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: An ARBITER key (GRPH-3109, P153 "The arbiter's key"): the one review-only enrolment
+    #: this key may register on, and the one decision wait (question) it may recommend an
+    #: answer to. Both set or both NULL; NULL is every other key. Set, the key registers only
+    #: on that seat, reads only in the question's project, recommends only on that question,
+    #: reaches only the MCP endpoint, and authenticates no one once the seat is revoked or
+    #: the question is answered (`authz.require_arbiter_key_call`, `verify_api_key`).
+    arbiter_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    arbiter_question_id: Mapped[str | None] = mapped_column(String, nullable=True)
     last_used: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Where the deployment using this credential says it can be reached (PRD-21 D6).
     #

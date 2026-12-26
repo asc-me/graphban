@@ -444,6 +444,22 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "it and an owner or admin of its project; ending it kills its access token, refresh "
          "token and any unused code at once (GRPH-3076).",
          "enforced", _src("app/routers/oauth.py", "end_connection"), "code", risk="standard"),
+    Rule("keys.arbiter_limited", "build",
+         "An arbiter key recommends only on its own question",
+         "A key minted with arbiter_seat and question (by the credential that minted that "
+         "review-only seat) registers only on that seat, reads items, PRDs, published memory "
+         "and related work in the question's project only, heartbeats, reports usage, and "
+         "calls recommend_ruling on its own question only. Every other tool — including one "
+         "added later — and every route but /api/mcp is refused by name, and the key "
+         "authenticates no one once its question is answered or its seat revoked (GRPH-3109).",
+         "enforced", _src("app/security/authz.py", "_arbiter_refused"), "code",
+         risk="standard"),
+    Rule("arbiter.outside_work_goes_to_person", "build",
+         "A question about work built outside the fleet is never given to the arbiter",
+         "An arbiter key cannot be minted for a decision wait about an item filed by "
+         "request_review (or that is one): that question goes to a person (GRPH-3109).",
+         "enforced", _src("app/services/fleet.py", "_arbiter_binding"), "code",
+         risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
          "agent, through the same gates as claim_item, or is refused. It never leaves an "
@@ -511,6 +527,10 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "options; a new one waits for the question to change.",
          "enforced", _src("app/services/rulings.py", "AlreadyRecommended"), "code",
          risk="standard"),
+    Rule("ruling.not_by_a_party", "build", "No recommendation from a party to the question",
+         "An agent that asked a question, or built or reviewed the item that waits on it, "
+         "cannot recommend an answer to it (GRPH-3109).",
+         "enforced", _src("app/services/rulings.py", "PartyRefused"), "code", risk="standard"),
     Rule("review.adversarial_evidence", "review", "Sign-off needs adversarial evidence",
          "Work above the effort threshold is signed off only with a sabotage receipt.",
          "enforced", _src("app/services/fleet.py", "MissingAdversarialEvidence"), "code",

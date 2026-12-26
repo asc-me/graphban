@@ -434,11 +434,14 @@ def earlier_answer(item: Item) -> dict:
 
 
 def set_decision(item: Item, question: str | None, options: list | None, *,
-                 question_kind: str | None = None, subject: str | None = None) -> None:
+                 question_kind: str | None = None, subject: str | None = None,
+                 asked_by: str | None = None) -> None:
     """Attach a question/options to a freshly filed wait. Tags it `wait:decision`.
 
     `question_kind` and `subject` are checked and stored by `create_item` first; here they ride
     the same dict. A kind or subject with no question is refused: they describe a question.
+    `asked_by` is the agent that filed it (GRPH-3109): stored for `rulings.parties`, and not
+    part of what `decision_dict` returns.
     """
     question = (question or "").strip()
     opts = [str(o).strip() for o in (options or []) if str(o).strip()]
@@ -455,6 +458,8 @@ def set_decision(item: Item, question: str | None, options: list | None, *,
         item.decision["question_kind"] = check_question_kind(question_kind)
     if subject:
         item.decision["subject"] = subject
+    if (asked_by or "").strip():
+        item.decision["asked_by"] = asked_by.strip()
     tags = list(item.tags or [])
     if "wait:decision" not in {str(t).lower() for t in tags}:
         tags.append("wait:decision")

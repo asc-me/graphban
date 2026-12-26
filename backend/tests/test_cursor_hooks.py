@@ -335,3 +335,111 @@ def test_the_failure_hook_is_wired_in_cursor_and_grok():
     assert any(g["hooks"][0]["command"].endswith("gb_stop.py") and "graphban" in g["matcher"]
                for g in grok["PostToolUse"])
     assert grok["Stop"][0]["hooks"][0]["command"].endswith("gb_stop.py")
+
+
+# --- GRPH-P87 Hook part 4: fail-open, and running it sends nothing ------------------------
+
+_NETWORK_STUB = '''
+import os, socket, sys
+
+_LOG = os.environ["GB_NETWORK_STUB_LOG"]
+
+
+def _refuse(what):
+    with open(_LOG, "a") as fh:
+        fh.write(what + "\\n")
+    raise OSError("network stub: no network call is allowed from this hook (" + what + ")")
+
+
+def _audit(event, args):
+    if event.startswith(("socket.", "http.client.")) or event in ("urllib.Request",):
+        _refuse(event)
+
+
+class _NoSocket(socket.socket):
+    def __init__(self, *a, **k):
+        _refuse("socket.socket")
+
+
+sys.addaudithook(_audit)
+socket.socket = _NoSocket
+socket.create_connection = lambda *a, **k: _refuse("socket.create_connection")
+socket.getaddrinfo = lambda *a, **k: _refuse("socket.getaddrinfo")
+'''
+
+
+def _run_stubbed(tmp_path, payload, env=None, raw=None):
+    """Run the stop hook with a network stub that fails, and logs, on any network call."""
+    stub = tmp_path / "stub"
+    stub.mkdir(exist_ok=True)
+    (stub / "sitecustomize.py").write_text(_NETWORK_STUB)
+    log = tmp_path / "network.log"
+    environ = dict(os.environ)
+    environ.update({"PYTHONPATH": str(stub), "GB_NETWORK_STUB_LOG": str(log),
+                    "GRAPHBAN_TOOL_FAILURE_FILE": str(tmp_path / "failure.json"),
+                    # A configured server and intake must still not be contacted.
+                    "GRAPHBAN_MCP_URL": "https://graphban.example/mcp",
+                    "UPSTREAM_FEEDBACK_URL": "https://feedback.example/api/public/requests"})
+    environ.update(env or {})
+    proc = subprocess.run(
+        [sys.executable, str(REPO / STOP)],
+        input=raw if raw is not None else json.dumps(payload),
+        capture_output=True, text=True, cwd=REPO, env=environ,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout), (log.read_text() if log.exists() else "")
+
+
+def test_the_network_stub_catches_a_call():
+    """The stub is live: a script that does reach for the network is caught and logged."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        (tmp / "stub").mkdir()
+        (tmp / "stub" / "sitecustomize.py").write_text(_NETWORK_STUB)
+        log = tmp / "network.log"
+        proc = subprocess.run(
+            [sys.executable, "-c",
+             "import urllib.request\n"
+             "try:\n urllib.request.urlopen('http://127.0.0.1:9/', timeout=1)\n"
+             "except Exception: pass\n"],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(tmp / "stub"), "GB_NETWORK_STUB_LOG": str(log)},
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert log.exists() and log.read_text().strip()
+
+
+def test_running_the_hook_sends_nothing(tmp_path):
+    """Every event the hook handles, including a failed Graphban call, makes no network call."""
+    events = [
+        _failed_mcp(),
+        {"hook_event_name": "postToolUseFailure", "tool_name": "claim_next",
+         "url": "https://graphban.example/mcp", "error_message": "timeout"},
+        {"hook_event_name": "PostToolUse", "tool_name": "graphban__get_item",
+         "session_id": "s", "tool_response": {"isError": True}},
+        {"hook_event_name": "stop", "status": "completed", "loop_count": 0,
+         "generation_id": "g1"},
+        {"hook_event_name": "Stop", "session_id": "s"},
+    ]
+    outs = []
+    for event in events:
+        out, sent = _run_stubbed(tmp_path, event)
+        assert sent == "", f"{event['hook_event_name']} reached the network: {sent}"
+        outs.append(out)
+    # The failure was recorded and the stop pointed at the skill — still without posting.
+    assert "graphban-report" in outs[3]["followup_message"]
+    assert "filed nothing" in outs[3]["followup_message"]
+
+
+def test_the_hook_is_fail_open(tmp_path):
+    """Bad input or an unwritable marker never raises: it exits 0 and prints JSON."""
+    for raw in ("not json", "[1, 2]", "", "null"):
+        out, sent = _run_stubbed(tmp_path, None, raw=raw)
+        assert isinstance(out, dict) and sent == ""
+    unwritable = {"GRAPHBAN_TOOL_FAILURE_FILE": str(tmp_path / "missing" / "dir" / "f.json")}
+    out, sent = _run_stubbed(tmp_path, _failed_mcp(), env=unwritable)
+    assert out == {} and sent == ""
+    out, sent = _run_stubbed(tmp_path, {"hook_event_name": "stop", "status": "completed",
+                                        "loop_count": 0}, env=unwritable)
+    assert "update_item" in out["followup_message"] and sent == ""
