@@ -826,7 +826,7 @@ def test_a_pack_path_holding_the_repos_own_file_is_kept_with_what_it_leaves_off(
     # The same bytes as the pack (adopted as is) and a path not on disk are not "yours".
     assert _tree(repo, world["home"]) == before
 
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
     out = capsys.readouterr().out
     assert ".cursor/hooks.json  kept: yours — leaves off Cursor's Graphban hooks" in out
 
@@ -848,7 +848,7 @@ def test_a_file_graphban_wrote_is_not_kept_as_yours(world):
 
 
 def test_a_server_with_no_pack_says_kept_is_unknown(world, capsys):
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
     assert "unknown: the server's pack could not be read" in capsys.readouterr().out
 
 
@@ -916,7 +916,7 @@ def test_the_plan_changes_nothing_anywhere_and_names_every_item(world, capsys):
     assert any(".pre-commit-config.yaml:1-4: ruff on commit" in o for o in plan["outside"])
     assert plan["steps"] == list(adopt.STEPS)
 
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
     human = capsys.readouterr().out
     for want in (".gitignore  (edited)", ".graphban/playbooks.json  (new)",
                  "code map service: ", "level: Standard previewed at abc123def456",
@@ -1032,7 +1032,7 @@ def test_the_plan_names_the_project_it_will_create_and_changes_nothing(fresh, ca
 
 
 def test_the_human_plan_says_create(fresh, capsys):
-    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0
     text = capsys.readouterr().out
     assert "project: create repo (repo_url github.com/acme/repo)" in text
 
@@ -1157,7 +1157,7 @@ def test_adopt_after_an_archiving_undo_plans_unarchive_and_apply_brings_it_back(
     before = [dict(p) for p in server.listing]
     writes = len(server.writes)
 
-    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0  # the plan, in words
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0  # the plan, in words
     assert "project: unarchive repo" in capsys.readouterr().out
     assert _adopt_unnamed() == 0
     plan = json.loads(capsys.readouterr().out)
@@ -1197,7 +1197,7 @@ def test_a_refused_preview_prints_unknown_with_the_servers_reason_and_the_rest_o
         world, capsys):
     world["server"].preview_refusal = Refused(403, "read-only access to this project's project")
 
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
 
     human = capsys.readouterr().out
     assert "rules: unknown — read-only access to this project's project" in human
@@ -1209,7 +1209,7 @@ def test_a_refused_preview_prints_unknown_with_the_servers_reason_and_the_rest_o
 
 
 def test_the_plan_for_a_project_it_will_create_says_previewed_once_it_exists(fresh, capsys):
-    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0
     human = capsys.readouterr().out
     assert "rules: previewed once the project exists" in human
     assert fresh["server"].previews == []  # nothing to preview against yet
@@ -1295,7 +1295,7 @@ def _govern(server):
 def test_the_plan_says_up_front_the_project_has_rules_in_force(world, capsys):
     _govern(world["server"])
 
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
 
     human = capsys.readouterr().out.splitlines()
     up_front = next(i for i, l in enumerate(human) if "already has rules in force" in l)
@@ -1329,7 +1329,7 @@ def test_apply_on_a_governed_project_completes_and_reports_what_it_would_have_se
 
 
 def test_a_project_with_no_rules_in_force_plans_as_before(world, capsys):
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
     human = capsys.readouterr().out
     assert "rules in force" not in human and "all applied observing" in human
 
@@ -1357,8 +1357,9 @@ def test_the_plan_prints_one_line_for_the_skills_and_verbose_every_file(world, c
     assert _skill_lines(text) == []
     want = (f"{len(slugs)} skills in .claude/skills and .agents/skills "
             f"({n} files: 1 edited, {n - 1} new)")
-    assert sum(1 for l in text.splitlines() if " skills in " in l) == 1
-    assert want in text, text
+    # The default plan counts files by group; the skills line itself is the verbose plan's.
+    assert "Repository: " in text and "Nothing is written until --apply" in text
+    assert want not in text and len(text.splitlines()) <= 25
 
     assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report",
                          "--verbose"]) == 0
@@ -1377,7 +1378,7 @@ def test_the_plan_prints_one_line_for_the_skills_and_verbose_every_file(world, c
 
 
 def test_the_first_lines_name_the_server_the_project_and_how_it_matched(world, capsys):
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[1].strip() == f"server: {URL}"
     assert lines[2].strip() == "project: core — named"
@@ -1388,20 +1389,20 @@ def test_the_first_lines_name_the_server_the_project_and_how_it_matched(world, c
 
 
 def test_a_matched_or_created_project_says_how(fresh, capsys):
-    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[1].strip() == f"server: {URL}"
     assert lines[2].strip().startswith("project: create repo (repo_url github.com/acme/repo) — will be created")
 
     fresh["server"].listing = [{"id": "core", "name": "Core",
                                 "repo_url": "github.com/acme/repo"}]
-    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[2].strip() == "project: core — matched the git remote 'github.com/acme/repo'"
 
 
 def test_a_grok_entry_another_repo_uses_is_named(world, capsys):
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
     text = capsys.readouterr().out
     want = ("replaces the entry elsewhere uses (" + OTHER + "); that repo's Grok will point "
             "here until it is re-adopted")
@@ -1419,7 +1420,7 @@ def test_a_grok_entry_for_this_repo_is_not_a_clash(world, capsys):
     world["grok"].write_text('[mcp_servers.gbfleet]\ncommand = "gbfleet"\n'
                              f'args = ["mcp", "--repo", "{world["repo"]}", "--project", "core"]\n',
                              encoding="utf-8")
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
     assert "replaces the entry" not in capsys.readouterr().out
 
 
@@ -1634,7 +1635,7 @@ def test_the_plan_says_add_to_project_and_writes_nothing(unmatched, capsys):
 
 
 def test_the_human_plan_names_add_to_project(unmatched, capsys):
-    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "--project", "core", "adopt", "--no-report", "--verbose"]) == 0
     assert "add to project core" in capsys.readouterr().out
 
 
@@ -1679,7 +1680,7 @@ def test_an_unmatched_adopt_with_no_project_named_offers_to_join_one(unmatched, 
     unmatched["server"].listing[0]["name"] = "Something Else"
     unmatched["server"].listing[0]["id"] = "core"
     monkeypatch.chdir(unmatched["repo"])
-    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0
     text = capsys.readouterr().out
     assert "project: create repo" in text
     assert "gban adopt --project <id>` (core)" in text
@@ -1691,7 +1692,7 @@ def test_an_unmatched_adopt_with_no_project_named_offers_to_join_one(unmatched, 
 def test_a_named_tag_plans_onto_the_project_it_names_by_id_and_tag(world, capsys, typed):
     world["server"].listing = [{"id": "core", "name": "Core", "tag": "CORE", "repo_url": None}]
 
-    code = cli_mod.main(["--server", URL, "--project", typed, "adopt", "--no-report"])
+    code = cli_mod.main(["--server", URL, "--project", typed, "adopt", "--no-report", "--verbose"])
 
     assert code == 0
     out = capsys.readouterr().out
@@ -1713,3 +1714,37 @@ def test_a_named_value_matching_no_project_is_refused_before_any_plan(world, cap
     assert "'nonsense-xyz'" in got.err and "core (CORE)" in got.err
     assert world["server"].writes == []
     assert adopt.current(world["repo"]) is None
+
+
+# ---- GRPH-3094: the default plan is short and says which project -----------------------------
+
+
+def test_the_default_plan_is_at_most_25_lines_names_the_project_and_verbose_lists_files(
+        fresh, capsys):
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report"]) == 0
+    text = capsys.readouterr().out
+    lines = text.splitlines()
+    assert len(lines) <= 25
+    assert "a new project" in lines[0] and "will be created" in lines[0]
+    for group in ("Repository:", "Home config:", "Services:", "Next:"):
+        assert any(l.lstrip().startswith(group) for l in lines), group
+    assert any(l.strip().startswith("gban adopt --apply") for l in lines)
+    assert any(l.strip().startswith("gban adopt --verbose") for l in lines)
+    assert "/SKILL.md" not in text
+
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--verbose"]) == 0
+    verbose = capsys.readouterr().out
+    assert ".gitignore" in verbose and "/SKILL.md" in verbose
+
+
+def test_an_adopt_that_fails_after_the_project_is_created_names_the_step_and_the_commands(
+        fresh, capsys, monkeypatch):
+    monkeypatch.setattr(cli_mod.rules_mod, "import_body", lambda repo: (
+        _ for _ in ()).throw(cli_mod.rules_mod.Unreadable("git show failed")))
+
+    assert cli_mod.main(["--server", URL, "adopt", "--no-report", "--apply"]) == 1
+
+    err = capsys.readouterr().err
+    assert err.splitlines()[0].startswith("gban adopt stopped at step `rules import`")
+    assert "Already done: " in err and "project" in err
+    assert "gban adopt --undo" in err and "gban adopt --apply" in err

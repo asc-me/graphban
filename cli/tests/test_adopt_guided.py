@@ -210,7 +210,7 @@ def test_without_a_terminal_nothing_is_asked(guided, capsys, monkeypatch):
     before = _tree(repo, home)
     monkeypatch.setattr(cli_mod, "_terminal", lambda: False)
 
-    assert _gban("--server", URL, "adopt") == 0  # the plan only, as before
+    assert _gban("--server", URL, "adopt", "--verbose") == 0  # the plan only, as before
 
     assert state["asked"] == [] and state["installs"] == []
     assert server.writes == [] and _tree(repo, home) == before

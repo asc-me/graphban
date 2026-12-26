@@ -12,6 +12,7 @@ import getpass
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1389,9 +1390,7 @@ def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre
             # Stop here, and record what was written so far: `--undo` reverses a partial
             # apply the same way as a complete one.
             manifest.settle("stopped", step=step, why=f"{type(exc).__name__}: {exc}")
-            print(f"{PROG}: adopt stopped at step `{step}`: {exc}. What it changed so far is "
-                  f"in {manifest.path}; run `{PROG} adopt --undo` to put it back",
-                  file=sys.stderr)
+            output_mod.emit(_adopt_stopped(step, exc, done, manifest.path), sys.stderr)
             return 1, {"ok": False, "applied": False, "project": project or None,
                        "stopped_at": step, "done": done, "error": str(exc),
                        "manifest": str(manifest.path), "undo": f"{PROG} adopt --undo"}, ""
@@ -1415,6 +1414,21 @@ def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre
                   "server": url, "project_how": "created by this adopt" if create else how,
                   "manifest": str(manifest.path), "done": done,
                   "import_run": (run or {}).get("id"), "rules": trial, **made}, "\n".join(human)
+
+
+def _adopt_stopped(step: str, exc: Exception, done: list[str], manifest_path) -> "output_mod.Output":
+    """An apply that stopped partway, in the shared layout: the step it stopped at first,
+    what was already done, and the commands to put it back or to start again."""
+    undo = output_mod.Step(f"{PROG} adopt --undo", "put back what the adopt changed so far")
+    again = output_mod.Step(f"{PROG} adopt --apply",
+                            "adopt again once the cause is fixed (after the undo)")
+    return output_mod.Output(
+        result=f"{PROG} adopt stopped at step `{step}`: {exc}",
+        problems=[output_mod.Problem(
+            f"the adopt did not finish; what it changed before `{step}` is recorded in "
+            f"{manifest_path}", (undo, again))],
+        details=[output_mod.Detail("Already done", ", ".join(done) or "nothing"),
+                 output_mod.Detail("Manifest", str(manifest_path))])
 
 
 def _adopt_guided(args) -> bool:
@@ -1582,11 +1596,75 @@ def _adopt_dry_run(args, repo: Path, client, project: str, how: str, url: str, c
                              recommendation=recommendation, project=target)
     _out({"ok": True, "applied": False, "project": project or None, "plan": planned,
           "server": url, "project_how": how},
-         "\n".join(_adopt_plan_lines(repo, project, url, planned,
-                                      verbose=getattr(args, "verbose", False),
-                                      shown=_project_label(args, project))),
+         _adopt_plan_text(args, repo, project, url, planned),
          args.as_json)
     return 0
+
+
+def _adopt_plan_text(args, repo: Path, project: str, url: str, planned: dict) -> str:
+    """The plan a person reads: the short summary, or with `--verbose` every file as well."""
+    shown = _project_label(args, project)
+    if getattr(args, "verbose", False):
+        return "\n".join(_adopt_plan_lines(repo, project, url, planned, verbose=True,
+                                           shown=shown))
+    return output_mod.render(_adopt_plan_summary(repo, project, url, planned, shown),
+                             width=output_mod.terminal_width(),
+                             color=output_mod.use_color())
+
+
+def _adopt_rules_words(rec: dict) -> str:
+    if rec.get("governed"):
+        return f"{_governed_words(rec)}; the adopt will not change them"
+    level = rec.get("level")
+    if rec.get("state") == "unknown":
+        return f"unknown — {rec.get('reason') or 'the preview failed'}"
+    if rec.get("state") == "after_create":
+        return "previewed once the project exists"
+    if level:
+        return f"level {level.get('title') or level['profile']}, applied observing"
+    return f"no level yet — {rec.get('reason') or 'no recommendation'}"
+
+
+def _adopt_plan_summary(repo: Path, project: str, url: str, planned: dict,
+                        shown: str) -> "output_mod.Output":
+    """`gban adopt` without --apply, summarised by group: which project, then what changes in
+    the repository, in home config and in services (GRPH-3094). Short by construction: the
+    longest lists are counts, and `--verbose` lists each file."""
+    target = planned.get("project") or {}
+    action = target.get("action")
+    if action == "create":
+        which = f"a new project {target['name']} will be created"
+    elif action == "add_repo":
+        which = f"project {shown} will be used, and this repository added to it"
+    elif action == "unarchive":
+        which = f"project {shown} will be brought back from the archive and used"
+    else:
+        which = f"project {shown} will be used"
+    files = planned["repo_files"]
+    new = sum(1 for f in files if f["state"] == "new")
+    kept = planned["kept"]
+    D = output_mod.Detail
+    details = [
+        D("Server", url),
+        D("Repository", f"{len(files)} files ({new} new, {len(files) - new} edited)"
+          + (f", {len(planned['gitignore_lines'])} .gitignore lines"
+             if planned["gitignore_lines"] else "")
+          + (f"; {len(kept)} of yours left as they are" if kept else "")),
+        D("Home config", f"{len(planned['home_entries'])} entries added or replaced"),
+        D("Services", ", ".join(f"{s['name']} ({s['action']})" for s in planned["services"])
+          or "none"),
+        D("Rules", _adopt_rules_words(planned.get("recommendation") or {})),
+        D("Stays outside Graphban", f"{len(planned['outside'])} items"),
+    ]
+    steps = [output_mod.Step(f"{PROG} adopt --apply", "make these changes"),
+             output_mod.Step(f"{PROG} adopt --verbose", "list every file it will change")]
+    could_join = [c for c in target.get("could_join") or [] if re.fullmatch(r"[\w.-]+", str(c))]
+    if action == "create" and could_join:
+        steps.append(output_mod.Step(f"{PROG} adopt --project {could_join[0]}",
+                                     "add this repository to an existing project instead"))
+    return output_mod.Output(
+        result=f"Adopt {repo}: {which}. Nothing is written until --apply.",
+        details=details, next=steps)
 
 
 def _adopt_preview(client, project: str, repo: Path) -> dict:
