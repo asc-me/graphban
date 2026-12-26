@@ -443,3 +443,70 @@ def test_the_hook_is_fail_open(tmp_path):
     out, sent = _run_stubbed(tmp_path, {"hook_event_name": "stop", "status": "completed",
                                         "loop_count": 0}, env=unwritable)
     assert "update_item" in out["followup_message"] and sent == ""
+
+
+# --- GRPH-P87 Hook remainder: a hook that raises or cannot read its input exits 0 --------
+
+_RAISING_HOOK = '''
+import runpy, sys
+mod = runpy.run_path(sys.argv[1], run_name="gb_stop_under_test")
+kind = sys.argv[2]
+def boom(event):
+    if kind == "interrupt":
+        raise KeyboardInterrupt
+    if kind == "exit":
+        raise SystemExit(3)
+    raise RuntimeError("handler blew up")
+mod["main"].__globals__["handle"] = boom
+sys.exit(mod["main"]())
+'''
+
+
+def test_a_hook_that_raises_exits_0_and_the_turn_goes_on(tmp_path):
+    """Whatever the handler raises — an error, an interrupt, an exit — the hook answers
+    `{}` with exit 0, so neither Cursor's `stop` nor Grok's `Stop` holds the turn."""
+    runner = tmp_path / "raising.py"
+    runner.write_text(_RAISING_HOOK)
+    for kind in ("error", "interrupt", "exit"):
+        for event in (_failed_mcp(), {"hook_event_name": "stop", "status": "completed"},
+                      {"hook_event_name": "Stop", "session_id": "s"}):
+            proc = subprocess.run(
+                [sys.executable, str(runner), str(REPO / STOP), kind],
+                input=json.dumps(event), capture_output=True, text=True, cwd=REPO,
+                env={**os.environ, "GRAPHBAN_TOOL_FAILURE_FILE": str(tmp_path / "f.json")},
+            )
+            assert proc.returncode == 0, (kind, proc.stderr)
+            assert json.loads(proc.stdout) == {}, (kind, proc.stdout)
+
+
+def test_input_it_cannot_read_exits_0(tmp_path):
+    """Bytes that are not UTF-8, and events whose fields have the wrong shape, exit 0."""
+    env = {**os.environ, "GRAPHBAN_TOOL_FAILURE_FILE": str(tmp_path / "f.json")}
+    for raw in (b"\xff\xfe\x00garbage", b'{"hook_event_name": "stop", "status": "compl\xe9ted"}',
+                b"[" * 100000):
+        proc = subprocess.run([sys.executable, str(REPO / STOP)], input=raw,
+                              capture_output=True, cwd=REPO, env=env)
+        assert proc.returncode == 0, proc.stderr
+        assert isinstance(json.loads(proc.stdout), dict)
+    env.pop("GRAPHBAN_TOOL_FAILURE_FILE")
+    for event in ({"hook_event_name": 7, "tool_name": ["x"]},
+                  {"hook_event_name": "stop", "workspace_roots": {"a": 1}, "status": {}},
+                  {"hook_event_name": "afterMCPExecution", "tool_name": "graphban",
+                   "result_json": 12, "workspace_roots": 5, "conversation_id": {"x": 1}},
+                  {"hook_event_name": "Stop", "generation_id": [1], "cwd": None}):
+        proc = subprocess.run([sys.executable, str(REPO / STOP)], input=json.dumps(event),
+                              capture_output=True, text=True, cwd=REPO, env=env)
+        assert proc.returncode == 0, (event, proc.stderr)
+        assert isinstance(json.loads(proc.stdout), dict)
+
+
+def test_a_closed_stdout_still_exits_0(tmp_path):
+    proc = subprocess.run(
+        [sys.executable, "-c",
+         "import os, runpy, sys\nos.close(1)\nsys.exit(runpy.run_path(sys.argv[1],"
+         " run_name='x')['main']())", str(REPO / STOP)],
+        input=json.dumps({"hook_event_name": "stop", "status": "completed"}),
+        capture_output=True, text=True, cwd=REPO,
+        env={**os.environ, "GRAPHBAN_TOOL_FAILURE_FILE": str(tmp_path / "f.json")},
+    )
+    assert proc.returncode == 0, proc.stderr
