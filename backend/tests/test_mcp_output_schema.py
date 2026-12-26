@@ -167,7 +167,8 @@ def test_report_graphban_issue_emits_every_key_it_declares(client, auth, monkeyp
     r = client.post("/api/mcp", headers={"X-API-Key": key["plaintext"]},
                     json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                           "params": {"name": "report_graphban_issue",
-                                     "arguments": {"title": "a tool refused a valid path",
+                                     "arguments": {"component": "grph",
+                                                   "title": "a tool refused a valid path",
                                                    "type": "bug", "detail": "steps here"}}})
 
     payload = r.json()["result"]["structuredContent"]

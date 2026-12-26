@@ -2155,6 +2155,9 @@ class CodeForRefRow(BaseModel):
 
 
 class UpstreamReportIn(BaseModel):
+    # Required, but checked by the service rather than here, so a missing one is refused
+    # with the three values named instead of a bare 422 "field required".
+    component: str | None = None
     type: str = "feedback"
     title: str
     detail: str = ""
