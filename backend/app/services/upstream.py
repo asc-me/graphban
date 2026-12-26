@@ -30,6 +30,37 @@ HOSTED_INTAKE_HOSTS = frozenset({"feedback.asc-me.dev"})
 UNCONFIGURED = "upstream_feedback_unconfigured"
 
 
+#: The three things a report can be about, and the only values `component` takes
+#: (GRPH-P87 Maintainer intake). Code -> what it names. A report names a component and
+#: never a project: the receiving console maps the component to its own project.
+COMPONENTS = {
+    "grph": "Graphban",
+    "gbc": "Graphban Control",
+    "gbr": "the rules pack",
+}
+
+
+def components_phrase() -> str:
+    """`grph` (Graphban), `gbc` (Graphban Control) or `gbr` (the rules pack)."""
+    parts = [f"`{code}` ({name})" for code, name in COMPONENTS.items()]
+    return ", ".join(parts[:-1]) + " or " + parts[-1]
+
+
+def check_component(component: object) -> str:
+    """The component, or a ValueError naming the three values.
+
+    Run before anything is sent: a missing or unknown component never leaves the box.
+    """
+    value = component.strip() if isinstance(component, str) else ""
+    if value in COMPONENTS:
+        return value
+    said = "is required" if component in (None, "") else f"{component!r} is not one of them"
+    raise ValueError(
+        f"component {said} — the report was not sent. Name what it is about: "
+        f"{components_phrase()}"
+    )
+
+
 class UpstreamUnconfigured(errors.Unavailable, ValueError):
     """The report was NOT sent: this server lacks what the upstream needs to accept it.
 
@@ -103,10 +134,15 @@ def explain_upstream_404() -> str:
     )
 
 
-def submit_upstream(*, type_: str, title: str, detail: str = "", source: str = "in-app") -> dict:
+def submit_upstream(*, component: object, type_: str, title: str, detail: str = "",
+                    source: str = "in-app") -> dict:
     """POST the report to the configured upstream intake. Returns the upstream's response
     ({request, duplicates}). Raises ValueError on config/validation problems and lets
-    httpx errors propagate for the caller to translate."""
+    httpx errors propagate for the caller to translate.
+
+    `component` is required and checked first: a missing or unknown one is refused with
+    the three values named, whatever the configuration, and nothing is sent."""
+    check_component(component)
     url = settings.upstream_feedback_url
     reason = unconfigured_reason()
     if reason:
