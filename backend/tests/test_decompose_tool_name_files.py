@@ -10,7 +10,19 @@ and that test depends on `delegation.py`. The Skill and Hook sections got the sa
 
 The graph here is the slice of this repository's code map those sections reach, with
 the `owns` edges `gban codemap` sends.
+
+A service or a setting's reader is placed only on evidence that it is one: a `calls` or
+`references` edge out of the handler or into the setting's field, or a graph entry that
+names the exact tool or setting. `gban codemap` sends `imports` and `owns` edges only, and
+this repository's entry for `upstream.py` names the tool by its old name, so on today's
+code map the handler and `config.py` are placed alone and their evidence says the rest is
+not known. `_USES` holds the two edges that settle it; GRPH-3141 is the producer work
+that would send them. A file is never placed because its name or its entry shares words
+with the tool or the setting: that put `prds.py` on `link_items` (GRPH-P104) and
+`github_app.py` on `GITHUB_TOKEN` (GRPH-P136).
 """
+import re
+from pathlib import Path
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
@@ -199,6 +211,15 @@ _EDGES = [
     {"src": _MCP, "dst": "backend/tests/test_mcp_server.py", "type": "tested_by"},
 ]
 
+#: What the code map does not hold today: the handler's call into the service, and the
+#: service's read of the setting's field.
+_USES = [
+    {"src": f"{_MCP}::tool_report_graphban_issue", "dst": f"{_UPSTREAM}::submit_upstream",
+     "type": "calls"},
+    {"src": _UPSTREAM, "dst": f"{_CONFIG}::Settings.upstream_feedback_url",
+     "type": "references"},
+]
+
 _INTAKE = "Maintainer intake"
 _SKILL = "Skill"
 _HOOK = "Hook"
@@ -208,23 +229,25 @@ def _quiet_search(monkeypatch):
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
 
 
-def _describe(prd_id):
+def _describe(prd_id, nodes=None, edges=None):
     from app.db import SessionLocal
     from app.services import code_graph
 
     db = SessionLocal()
     try:
         pid = db.get(prd_svc.Prd, prd_id).project_id
-        code_graph.describe_code(db, project_id=pid, nodes=_NODES, edges=_EDGES)
+        code_graph.describe_code(db, project_id=pid, nodes=nodes or _NODES,
+                                 edges=_EDGES if edges is None else edges)
     finally:
         db.close()
 
 
-def _prd(client, auth):
-    prd = client.post("/api/prds", json={"title": "File Graphban bugs", "body": _P87},
+def _dry(client, auth, body, nodes=None, edges=None):
+    prd = client.post("/api/prds", json={"title": "File Graphban bugs", "body": body},
                       headers=auth).json()
-    _describe(prd["id"])
-    return prd
+    _describe(prd["id"], nodes, edges)
+    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return prd, {p["section"]: p for p in dry["proposals"]}
 
 
 def _paths(proposal):
@@ -234,25 +257,205 @@ def _paths(proposal):
     return {p.split("::", 1)[0] for p in paths}
 
 
-def _by(dry):
-    return {p["section"]: p for p in dry["proposals"]}
+def _why(proposal, path):
+    return next(e["evidence"] for e in proposal["touchpoint_evidence"]
+                if e["path"].split("::", 1)[0] == path)
 
 
-def test_a_tool_name_places_its_handler_and_service_not_a_prose_mention(
-        client, auth, monkeypatch):
+def _ns(rows):
+    return [SimpleNamespace(**row) for row in rows]
+
+
+def _tool(token, nodes, edges):
+    """`_tool_handler_files` over a graph given as the dicts `describe_code` takes."""
+    edge_rows = _ns(edges)
+    defined: dict[str, list[str]] = {}
+    for file, name in prd_svc._edge_symbols(edge_rows):
+        defined.setdefault(name.lower(), []).append(file)
+    described = [(n["path"], f" {n.get('name', '')} {n.get('summary', '')} ".lower())
+                 for n in nodes]
+    return prd_svc._tool_handler_files(token, defined, described, edge_rows,
+                                       prd_svc._dependency_map(edge_rows))
+
+
+def test_a_tool_name_places_its_handler_and_the_service_it_calls(client, auth, monkeypatch):
     """Sabotage: drop the `_tool_handler_files` call in `_resolve_named_things` and the
     intake is back on `delegation.py` and its tests through the mention tier."""
     _quiet_search(monkeypatch)
-    prd = _prd(client, auth)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
-    by = _by(dry)
+    _prd, by = _dry(client, auth, _P87, edges=_EDGES + _USES)
 
     intake = _paths(by[_INTAKE])
     evidence = by[_INTAKE]["touchpoint_evidence"]
     assert _MCP in intake, evidence
     assert _UPSTREAM in intake, evidence
+    assert "`calls` edge from its handler `tool_report_graphban_issue`" in _why(
+        by[_INTAKE], _UPSTREAM), evidence
     assert _DELEGATION not in intake, evidence
     assert not intake & set(_DELEGATION_TESTS), evidence
+
+
+def test_with_no_calls_edge_the_handler_is_placed_alone_and_says_so(
+        client, auth, monkeypatch):
+    """Today's code map: `imports` and `owns` only, and `upstream.py`'s entry names the old
+    tool name. The handler's file imports six services; none is picked by its words."""
+    _quiet_search(monkeypatch)
+    _prd, by = _dry(client, auth, _P87)
+
+    intake = _paths(by[_INTAKE])
+    evidence = by[_INTAKE]["touchpoint_evidence"]
+    assert _MCP in intake, evidence
+    assert "the service it calls is not known" in _why(by[_INTAKE], _MCP), evidence
+    assert not intake & {_UPSTREAM, _DELEGATION, _FLEET, _TIERS, _PROXY}, evidence
+    assert not intake & set(_DELEGATION_TESTS), evidence
+
+
+def test_an_entry_that_names_the_exact_tool_places_that_file():
+    """No `calls` edge, and one file the handler's file depends on says in its own graph
+    entry that it backs the tool. Two such files settle nothing."""
+    renamed = [dict(n, summary=n["summary"].replace("report_agentledger_issue",
+                                                    "report_graphban_issue"))
+               if n["path"] == _UPSTREAM else n for n in _NODES]
+    handlers, services = _tool("report_graphban_issue", renamed, _EDGES)
+    assert [p for p, _w in handlers] == [_MCP]
+    assert [p for p, _w in services] == [_UPSTREAM], services
+    assert "entry names the tool" in services[0][1]
+
+    both = [dict(n, summary="Tells an agent to call report_graphban_issue.")
+            if n["path"] == _DELEGATION else n for n in renamed]
+    handlers, services = _tool("report_graphban_issue", both, _EDGES)
+    assert services == [], services
+    assert "2 files it depends on name the tool" in handlers[0][1], handlers
+
+
+_LINKS = "backend/app/services/links.py"
+_PRDS = "backend/app/services/prds.py"
+_SUGGESTIONS = "backend/app/services/suggestions.py"
+_ITEMS = "backend/app/services/items.py"
+_WAITS = "backend/app/services/waits.py"
+_ASSISTANT = "backend/app/routers/assistant.py"
+_DELIVERY = "backend/app/services/link_delivery.py"
+
+# The slice GRPH-P104 reaches. `prds.py` and `suggestions.py` share `link` and `item`
+# with `link_items` in their names' words and their entries; `tool_link_items` calls
+# `links.py`.
+_P104_NODES = [
+    {"path": _MCP, "kind": "file", "summary": "The MCP server: tool schemas and handlers."},
+    {"path": _LINKS, "kind": "file", "summary": "Typed relationships between two records."},
+    {"path": _PRDS, "kind": "file",
+     "summary": "PRDs: decompose a spec into items and link the items it files."},
+    {"path": _SUGGESTIONS, "kind": "file",
+     "summary": "Suggested items and suggested links between items."},
+    {"path": _ITEMS, "kind": "file", "summary": "Items."},
+    {"path": _WAITS, "kind": "file", "summary": "Typed waits and the directive on answer."},
+    {"path": _ASSISTANT, "kind": "file", "summary": "The in-app assistant's routes."},
+    {"path": _DELIVERY, "kind": "file", "summary": "Pending link requests per PRD."},
+    {"path": "backend/tests/test_links.py", "kind": "file",
+     "summary": "link_items makes a typed relationship between two items."},
+    {"path": "backend/tests/test_prds.py", "kind": "file", "summary": "PRDs."},
+]
+_P104_EDGES = [
+    *_owns(_MCP, "tool_link_items", "tool_get_context", "tool_decide_prd_link",
+           "tool_post_comment", "tool_file_suggested_item"),
+    *_owns(_LINKS, "link_endpoints", "request_prd_link"),
+    *_owns(_PRDS, "decompose", "prd_coverage"),
+    *_owns(_SUGGESTIONS, "file_suggestion"),
+    *_owns(_WAITS, "answer_directive"),
+    *_owns(_ASSISTANT, "list_threads"),
+    *_owns(_DELIVERY, "pending_for"),
+    *_imports(_MCP, _LINKS, _PRDS, _SUGGESTIONS, _ITEMS, _WAITS, _DELIVERY),
+    {"src": _LINKS, "dst": "backend/tests/test_links.py", "type": "tested_by"},
+    {"src": _PRDS, "dst": "backend/tests/test_prds.py", "type": "tested_by"},
+]
+
+
+def test_link_items_does_not_place_a_file_for_the_words_it_shares():
+    """`tool_link_items` calls `links.py`. With no edge saying so, neither `prds.py` nor
+    `suggestions.py` is the service; with the edge, `links.py` is."""
+    handlers, services = _tool("link_items", _P104_NODES, _P104_EDGES)
+    assert [p for p, _w in handlers] == [_MCP]
+    assert services == [], services
+    assert "the service it calls is not known" in handlers[0][1]
+
+    calls = [{"src": f"{_MCP}::tool_link_items", "dst": f"{_LINKS}::link_endpoints",
+              "type": "calls"}]
+    handlers, services = _tool("link_items", _P104_NODES, _P104_EDGES + calls)
+    assert [p for p, _w in services] == [_LINKS], services
+    assert "not known" not in handlers[0][1]
+
+
+def test_a_handler_that_calls_many_files_places_none_of_them():
+    """Four called files do not say which one the section changes."""
+    calls = [{"src": f"{_MCP}::tool_link_items", "dst": f"{dst}::x", "type": "calls"}
+             for dst in (_LINKS, _ITEMS, _PRDS, _SUGGESTIONS)]
+    handlers, services = _tool("link_items", _P104_NODES, _P104_EDGES + calls)
+    assert services == [], services
+    assert "using 4 files" in handlers[0][1], handlers
+
+
+def test_p104_sections_get_the_handler_and_not_prds_or_suggestions(client, auth, monkeypatch):
+    """GRPH-P104's S2 and S4 name `link_items`. On 1b41f87b both gained `prds.py` and its
+    test, a file neither is about, and so shared it."""
+    _quiet_search(monkeypatch)
+    _prd, by = _dry(client, auth, _p104(), _P104_NODES, _P104_EDGES)
+    for heading in ("S2. Proposals the other side decides", "S4. Cross-project dependencies"):
+        paths = _paths(by[heading])
+        assert _MCP in paths, (heading, by[heading]["touchpoint_evidence"])
+        assert not paths & {_PRDS, "backend/tests/test_prds.py"}, (
+            heading, by[heading]["touchpoint_evidence"])
+        # S2 is about suggested items, so the record's own home may be there; what must
+        # not be is any file placed FOR the tool other than its handler's.
+        for_tool = {e["path"] for e in by[heading]["touchpoint_evidence"]
+                    if "MCP tool `link_items`" in e["evidence"]}
+        assert for_tool == {_MCP}, (heading, by[heading]["touchpoint_evidence"])
+
+
+def _p104() -> str:
+    text = (Path(__file__).parent / "fixtures" / "prds" / "GRPH-P104.md").read_text(
+        encoding="utf-8")
+    return re.sub(r"\A<!--.*?-->\s*", "", text, count=1, flags=re.S)
+
+
+def test_a_service_never_pushes_out_a_file_the_section_placed_itself(
+        client, auth, monkeypatch):
+    """GRPH-P104's S3 names `waits.answer_directive`, and five tools. Here three of the
+    handlers have a `calls` edge to a service, so three files the section does not name
+    are placed on evidence. They take the room `_TP_MAX` leaves and no more: `waits.py`
+    stays, and so does the file the search matched, which arrives after them.
+
+    On 1b41f87b two services placed for shared words pushed `waits.py` out.
+
+    Sabotage: drop the reorder of `derived_paths` in `propose_touchpoints` and
+    `link_delivery.py` takes the last place from `items.py`; also give the services
+    order 0 in `_resolve_named_things` and `waits.py` falls out as well.
+    """
+    hit = SimpleNamespace(path=_ITEMS, kind="file", name="", summary="Items.")
+    monkeypatch.setattr("app.services.code_graph.search_code",
+                        lambda *a, **k: [(hit, 0.99)])
+    calls = [
+        {"src": f"{_MCP}::tool_get_context", "dst": f"{_DELIVERY}::pending_for",
+         "type": "calls"},
+        {"src": f"{_MCP}::tool_decide_prd_link", "dst": f"{_PRDS}::prd_coverage",
+         "type": "calls"},
+        {"src": f"{_MCP}::tool_file_suggested_item", "dst": f"{_SUGGESTIONS}::file_suggestion",
+         "type": "calls"},
+    ]
+    _prd, by = _dry(client, auth, _p104(), _P104_NODES, _P104_EDGES + calls)
+    section = by["S3. Delivery on the agent's normal loop"]
+    own = {p.split("::", 1)[0] for p in section["touchpoints"]}
+    assert {_MCP, _LINKS, _ASSISTANT, _WAITS, _ITEMS} <= own, section["touchpoint_evidence"]
+    assert not own & {_DELIVERY, _PRDS, _SUGGESTIONS}, section["touchpoint_evidence"]
+
+
+def test_a_service_is_placed_while_there_is_room(client, auth, monkeypatch):
+    """The same section and edges with nothing else arriving: one place is left, and the
+    first service takes it."""
+    _quiet_search(monkeypatch)
+    calls = [{"src": f"{_MCP}::tool_get_context", "dst": f"{_DELIVERY}::pending_for",
+              "type": "calls"}]
+    _prd, by = _dry(client, auth, _p104(), _P104_NODES, _P104_EDGES + calls)
+    section = by["S3. Delivery on the agent's normal loop"]
+    own = {p.split("::", 1)[0] for p in section["touchpoints"]}
+    assert {_WAITS, _DELIVERY} <= own, section["touchpoint_evidence"]
 
 
 _SETTING_ONLY = """# Blank upstream URL
@@ -270,56 +473,139 @@ different URL keeps the current token behaviour for that URL.
 """
 
 
-def test_a_setting_name_places_its_readers_as_well_as_the_settings_file(
-        client, auth, monkeypatch):
-    """`UPSTREAM_FEEDBACK_URL` is a field of `config.py`, read by `upstream.py`.
+def test_a_setting_name_places_the_file_that_reads_it(client, auth, monkeypatch):
+    """`UPSTREAM_FEEDBACK_URL` is a field of `config.py`, read by `upstream.py`: the graph
+    holds a `references` edge from one to the other's field.
 
     Sabotage: drop the `_setting_reader_files` call in `_resolve_named_things` and only
     `config.py` is proposed for the setting.
     """
     _quiet_search(monkeypatch)
-    prd = client.post("/api/prds", json={"title": "Blank URL", "body": _SETTING_ONLY},
-                      headers=auth).json()
-    _describe(prd["id"])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
-    proposal = _by(dry)["Blank URL"]
+    _prd, by = _dry(client, auth, _SETTING_ONLY, edges=_EDGES + _USES)
+    proposal = by["Blank URL"]
     paths = _paths(proposal)
     assert _CONFIG in paths, proposal["touchpoint_evidence"]
     assert _UPSTREAM in paths, proposal["touchpoint_evidence"]
-    assert _DELEGATION not in paths and _FLEET not in paths, proposal["touchpoint_evidence"]
+    assert "`references` edge from this file" in _why(proposal, _UPSTREAM)
+    assert not paths & {_DELEGATION, _FLEET, _REPORTS}, proposal["touchpoint_evidence"]
+
+
+def test_a_setting_with_no_known_reader_places_the_settings_file_and_says_so(
+        client, auth, monkeypatch):
+    """Every file here imports `config.py`. `upstream.py` shares a word with the setting,
+    which is not evidence that it reads it."""
+    _quiet_search(monkeypatch)
+    _prd, by = _dry(client, auth, _SETTING_ONLY)
+    proposal = by["Blank URL"]
+    paths = _paths(proposal)
+    assert _CONFIG in paths, proposal["touchpoint_evidence"]
+    assert "the files that read it are not known" in _why(proposal, _CONFIG)
+    assert not paths & {_UPSTREAM, _DELEGATION, _FLEET, _REPORTS}, proposal[
+        "touchpoint_evidence"]
+
+
+_GITHUB_APP = "backend/app/services/github_app.py"
+_CI_PULL = "backend/app/services/ci_pull.py"
+_READERS = [_CI_PULL, "backend/app/services/rule_proposals.py",
+            "backend/app/services/import_sources.py",
+            "backend/app/services/instance_update.py"]
+_P136_NODES = [
+    {"path": _CONFIG, "kind": "file", "summary": "Settings read from the environment."},
+    {"path": _GITHUB_APP, "kind": "file", "summary": "The GitHub App: installation tokens."},
+    {"path": "backend/tests/test_github_app.py", "kind": "file", "summary": "GitHub App."},
+    *({"path": r, "kind": "file", "summary": "Calls the forge."} for r in _READERS),
+]
+_P136_EDGES = [
+    *_owns(_CONFIG, "Settings", "Settings.github_token", "Settings.database_url"),
+    *_owns(_GITHUB_APP, "installation_token"),
+    *_imports(_GITHUB_APP, _CONFIG),
+    *(e for r in _READERS for e in _imports(r, _CONFIG)),
+    {"src": _GITHUB_APP, "dst": "backend/tests/test_github_app.py", "type": "tested_by"},
+]
+
+# GRPH-P136, "Drains and CI": the setting is named to say what the call does not do.
+_FALL_THROUGH = """# Forge credentials
+
+## Drains and CI
+
+<!-- buildable -->
+
+A failed token call names `holder_elsewhere` or `repo_not_granted` or the transport
+failure. It does not fall through to `GITHUB_TOKEN` or `gh`.
+
+### Acceptance
+
+- A failed token call names its reason and makes no call with `GITHUB_TOKEN`.
+"""
+
+
+def test_github_token_does_not_place_github_app(client, auth, monkeypatch):
+    """`github_app.py` imports `config.py` and shares `github` with `GITHUB_TOKEN`. It
+    holds no `github_token`. On 1b41f87b it and its test were placed as a reader."""
+    _quiet_search(monkeypatch)
+    _prd, by = _dry(client, auth, _FALL_THROUGH, _P136_NODES, _P136_EDGES)
+    proposal = by["Drains and CI"]
+    paths = _paths(proposal)
+    assert not paths & {_GITHUB_APP, "backend/tests/test_github_app.py"}, proposal[
+        "touchpoint_evidence"]
+    if _CONFIG in paths:
+        assert "the files that read it are not known" in _why(proposal, _CONFIG)
 
 
 def test_setting_readers_unit():
-    """The reader rule on its own: a file that depends on the settings file and shares a
-    word of the setting's name reads it; a file that only imports config does not."""
-    nodes = [SimpleNamespace(path=p, kind="file", name="", summary="")
-             for p in (_CONFIG, _UPSTREAM, _DELEGATION, _FLEET)]
-    edges = [SimpleNamespace(src=s["src"], dst=s["dst"], type=s["type"]) for s in _EDGES]
-    out = prd_svc._setting_reader_files("UPSTREAM_FEEDBACK_URL", _CONFIG, nodes, edges)
-    assert [p for p, _why in out] == [_UPSTREAM], out
+    """The reader rule on its own. An import of the settings file and a shared word place
+    nothing; an edge to the field places its source; more readers than a section can be
+    about place none and say how many."""
+    nodes = _ns([{"name": "", **n} for n in _P136_NODES])
+    readers, note = prd_svc._setting_reader_files(
+        "GITHUB_TOKEN", _CONFIG, nodes, _ns(_P136_EDGES))
+    assert readers == [] and "not known" in note, (readers, note)
+
+    def reads(paths):
+        return [{"src": p, "dst": f"{_CONFIG}::Settings.github_token", "type": "references"}
+                for p in paths]
+
+    readers, note = prd_svc._setting_reader_files(
+        "GITHUB_TOKEN", _CONFIG, nodes, _ns(_P136_EDGES + reads(_READERS[:2])))
+    assert [p for p, _w in readers] == sorted(_READERS[:2]) and note == "", (readers, note)
+
+    readers, note = prd_svc._setting_reader_files(
+        "GITHUB_TOKEN", _CONFIG, nodes, _ns(_P136_EDGES + reads(_READERS)))
+    assert readers == [] and "4 files reading it" in note, (readers, note)
+
+    # A graph entry that names the exact setting, on a file that depends on config.py.
+    named = _ns([{"name": "", **n, "summary": "Pulls CI runs with GITHUB_TOKEN."}
+                 if n["path"] == _CI_PULL else {"name": "", **n} for n in _P136_NODES])
+    readers, note = prd_svc._setting_reader_files(
+        "GITHUB_TOKEN", _CONFIG, named, _ns(_P136_EDGES))
+    assert [p for p, _w in readers] == [_CI_PULL], readers
+    assert "entry names the setting" in readers[0][1]
+
+    # A constant written in capitals that is no class field is not a setting.
+    assert prd_svc._setting_reader_files(
+        "TOOL_ALIASES", _MCP, _ns([{"name": "", **n} for n in _NODES]),
+        _ns(_EDGES)) == ([], "")
 
 
 def test_sections_that_only_call_the_tool_do_not_get_delegation(client, auth, monkeypatch):
     """Skill says "call `report_graphban_issue`"; Hook says it "does not call" it. Neither
     changes the tool, and neither is about `delegation.py`."""
     _quiet_search(monkeypatch)
-    prd = _prd(client, auth)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
-    by = _by(dry)
+    _prd, by = _dry(client, auth, _P87, edges=_EDGES + _USES)
     for section in (_SKILL, _HOOK):
         paths = _paths(by[section])
         assert _DELEGATION not in paths, (section, by[section]["touchpoint_evidence"])
         assert not paths & set(_DELEGATION_TESTS), (section, paths)
         assert _MCP not in paths, (section, by[section]["touchpoint_evidence"])
+        assert _UPSTREAM not in paths, (section, by[section]["touchpoint_evidence"])
 
 
 def test_shared_file_links_follow_the_final_lists(client, auth, monkeypatch):
     """No section shares `delegation.py` any more, so the three are not chained on it; and
     a caller list that replaces a section's files says so on the proposal."""
     _quiet_search(monkeypatch)
-    prd = _prd(client, auth)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
-    for proposal in dry["proposals"]:
+    prd, by = _dry(client, auth, _P87, edges=_EDGES + _USES)
+    for proposal in by.values():
         for dep in proposal["depends_on"]:
             assert "delegation.py" not in (dep.get("why") or ""), (proposal["section"], dep)
 
@@ -331,7 +617,7 @@ def test_shared_file_links_follow_the_final_lists(client, auth, monkeypatch):
         dry = prd_svc.decompose(db, db.get(prd_svc.Prd, prd["id"]), touchpoints=given)
     finally:
         db.close()
-    intake = _by(dry)[_INTAKE]
+    intake = {p["section"]: p for p in dry["proposals"]}[_INTAKE]
     assert intake["touchpoints_given"]["mode"] in ("replaced", "kept_both"), intake[
         "touchpoints_given"]
     if intake["touchpoints_given"]["mode"] == "replaced":
