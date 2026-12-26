@@ -14,19 +14,27 @@ for Client ID Metadata Documents (`services/oauth_clients`).
 Tokens (GRPH-3072, P148): `POST /api/oauth/token` exchanges an authorization code (PKCE S256)
 or a refresh token (`services/oauth_tokens`). Parameters come in the form body only: one in
 the web address is refused, so a secret never lands in a log line.
+
+Approval (GRPH-3070, P148): `GET /api/oauth/authorize` hands the client's request to the web
+app's approval page (`/oauth/authorize`). The page asks `POST /api/oauth/authorize/request`
+what to show and approves with `POST /api/oauth/authorize`. Both need a signed-in session:
+an API key cannot approve.
 """
 from __future__ import annotations
 
-from urllib.parse import parse_qs
+from typing import Literal
+from urllib.parse import parse_qs, urlencode, urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import get_db
-from app.models import User
+from app.models import Project, User, utcnow
+from app.security import authz
+from app.security.apikey import is_api_key
 from app.security.deps import get_current_user
 from app.security.net import client_ip
 from app.services import mcp_signin, oauth_clients, oauth_tokens, ratelimit
@@ -111,6 +119,157 @@ async def token(request: Request, db: Session = Depends(get_db)):
     except oauth_tokens.TokenRefused as e:
         return _token_error(e.error, e.description, e.status)
     return JSONResponse(out, headers=_NO_STORE)
+
+
+# ---------------------------------------------------------------- approval (GRPH-3070)
+
+CONSENT_PAGE = "/oauth/authorize"
+NOT_VERIFIED = ("This name was supplied by the client and is not verified. Check the return "
+                "address before you approve.")
+API_KEY_CANNOT_APPROVE = ("approving an MCP client needs a signed-in session; "
+                          "an API key cannot approve")
+
+
+def _signed_in_person(request: Request, authorization: str | None = Header(default=None),
+                      db: Session = Depends(get_db)) -> User:
+    """A person signed in to the web app, and nothing else. An API key — in `X-API-Key` or as
+    a Bearer — is refused by name: a key has no person present to approve anything."""
+    bearer = (authorization or "").split(" ", 1)[1].strip() if (
+        (authorization or "").lower().startswith("bearer ")) else ""
+    if request.headers.get("x-api-key") and not oauth_tokens.is_oauth_token(
+            request.headers.get("x-api-key")):
+        raise HTTPException(403, API_KEY_CANNOT_APPROVE)
+    if bearer and is_api_key(bearer):
+        raise HTTPException(403, API_KEY_CANNOT_APPROVE)
+    return get_current_user(request=request, authorization=authorization, db=db)
+
+
+class AuthorizeRequest(BaseModel):
+    """The client's authorization request (RFC 6749 §4.1.1 with PKCE), as the page read it
+    from the web address the client sent the person to."""
+    client_id: str = ""
+    redirect_uri: str = ""
+    response_type: str = "code"
+    scope: str = ""
+    state: str | None = None
+    code_challenge: str | None = None
+    code_challenge_method: str | None = None
+    resource: str | None = None
+
+
+class ApproveIn(AuthorizeRequest):
+    project_id: str
+    access: Literal["read", "write"] = "read"
+
+
+def _asked(scope: str) -> list[str]:
+    return [s for s in (scope or "").split() if s]
+
+
+def _offers_write(scope: str) -> bool:
+    """Write is offered when the client asks for it, or asks for nothing in particular."""
+    asked = _asked(scope)
+    return not asked or "mcp:write" in asked
+
+
+def _checked(db: Session, addr: str, req: AuthorizeRequest):
+    """The client, if the request is one this box would issue a code for; else 400 naming
+    why. Never a redirect: an unchecked return address is not one to send anybody to."""
+    if req.response_type != "code":
+        raise HTTPException(400, "response_type must be code")
+    try:
+        client = oauth_clients.client_for_signin(db, req.client_id, req.redirect_uri)
+    except oauth_clients.ClientRefused as e:
+        raise HTTPException(400, e.message())
+    try:
+        oauth_tokens.check_request(addr, req.code_challenge, req.code_challenge_method,
+                                   req.resource)
+    except oauth_tokens.TokenRefused as e:
+        raise HTTPException(400, e.description)
+    return client
+
+
+def _projects_for(db: Session, user_id: str) -> list[dict]:
+    readable = authz.readable_project_ids(db, user_id)
+    writable = set(authz.writable_project_ids(db, user_id))
+    rows = db.query(Project).filter(Project.id.in_(readable)).order_by(Project.name).all() \
+        if readable else []
+    return [{"id": p.id, "name": p.name, "tag": p.tag, "can_write": p.id in writable}
+            for p in rows]
+
+
+def _back_to_client(redirect_uri: str, params: dict) -> str:
+    sep = "&" if urlsplit(redirect_uri).query else "?"
+    return redirect_uri + sep + urlencode({k: v for k, v in params.items() if v is not None})
+
+
+@router.get("/api/oauth/authorize")
+def authorize(request: Request, db: Session = Depends(get_db)):
+    """The authorization endpoint the server metadata names. The person's browser lands here
+    from the client; the approval page is a web-app route, so hand the request on to it."""
+    _address(request, db)
+    query = request.url.query
+    return RedirectResponse(CONSENT_PAGE + (f"?{query}" if query else ""), status_code=302)
+
+
+@router.post("/api/oauth/authorize/request")
+def describe_request(body: AuthorizeRequest, request: Request, db: Session = Depends(get_db),
+                     user: User = Depends(_signed_in_person)):
+    """What the approval page shows: the client's name (as the client gave it, unverified),
+    the address it returns to, what it asks for, and the projects the person may grant it —
+    each saying whether write access can be offered. Read-only is the starting choice."""
+    addr = _address(request, db)
+    client = _checked(db, addr, body)
+    return {
+        "client_id": client.client_id,
+        "client_name": client.client_name or client.client_id,
+        "client_name_verified": False,
+        "client_name_note": NOT_VERIFIED,
+        "client_uri": client.client_uri or None,
+        "redirect_uri": body.redirect_uri,
+        "scopes_requested": _asked(body.scope),
+        "write_offered": _offers_write(body.scope),
+        "default_access": "read",
+        "projects": _projects_for(db, user.id),
+    }
+
+
+@router.post("/api/oauth/authorize")
+def approve(body: ApproveIn, request: Request, db: Session = Depends(get_db),
+            user: User = Depends(_signed_in_person)):
+    """The person approves one client for one project, read-only or read and write. Write is
+    refused on a project the person cannot write to, and when the client did not ask for it.
+    Returns where to send the browser: the client's return address with the code."""
+    addr = _address(request, db)
+    client = _checked(db, addr, body)
+    authz.require_readable(db, user.id, body.project_id)
+    if body.access == "write":
+        if not _offers_write(body.scope):
+            raise HTTPException(400, "the client did not ask for write access")
+        if not authz.can_write(db, user.id, body.project_id):
+            raise HTTPException(403, "you cannot write to this project, so you cannot "
+                                     "give a client write access to it")
+    if client.approved_at is None:
+        client.approved_at = utcnow()
+    scope = "mcp:read mcp:write" if body.access == "write" else "mcp:read"
+    conn = oauth_tokens.connect(db, client_id=client.client_id, user_id=user.id,
+                                project_id=body.project_id, scope=scope)
+    code = oauth_tokens.issue_code(db, conn, addr=addr, redirect_uri=body.redirect_uri,
+                                   code_challenge=body.code_challenge,
+                                   code_challenge_method=body.code_challenge_method,
+                                   resource_param=body.resource)
+    return JSONResponse({"redirect_to": _back_to_client(
+        body.redirect_uri, {"code": code, "state": body.state, "iss": addr})}, headers=_NO_STORE)
+
+
+@router.post("/api/oauth/authorize/deny")
+def deny(body: AuthorizeRequest, request: Request, db: Session = Depends(get_db),
+         user: User = Depends(_signed_in_person)):
+    """The person says no: back to the client with `access_denied` (RFC 6749 §4.1.2.1)."""
+    addr = _address(request, db)
+    _checked(db, addr, body)
+    return {"redirect_to": _back_to_client(
+        body.redirect_uri, {"error": "access_denied", "state": body.state, "iss": addr})}
 
 
 class MetadataDocumentsIn(BaseModel):
