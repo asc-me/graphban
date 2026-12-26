@@ -113,19 +113,76 @@ def test_seats_lists_unused_ones_and_counts_the_rest(home, monkeypatch, capsys):
     assert _next_commands(out) == ["gban seats --all"]
 
 
+def _keys(n: int) -> list[dict]:
+    """`n` live keys as the server lists them: newest made first, none used yet."""
+    return [{"id": f"k{i}", "name": f"key-{i}", "prefix": f"gb_sk_{i:04d}", "revoked": False,
+             "expires_at": None, "created_at": _stamp(n - i), "last_used": None}
+            for i in range(n)]
+
+
+def _key_rows(out: str) -> list[str]:
+    return [l.split()[1] for l in out.splitlines() if l.strip().startswith("gb_sk_")]
+
+
 def test_keys_lists_live_credentials_and_counts_revoked_and_expired(home, monkeypatch, capsys):
-    creds = [{"id": f"k{i}", "name": f"live-{i}", "prefix": f"gb_sk_{i:04d}",
-              "revoked": False, "expires_at": None} for i in range(22)]
-    creds += [{"id": "r", "name": "gone", "prefix": "gb_sk_rev", "revoked": True},
+    creds = _keys(22)
+    creds += [{"id": "r", "name": "gone", "prefix": "gb_sk_rev", "revoked": True,
+               "last_used": _stamp(900)},
               {"id": "e", "name": "old", "prefix": "gb_sk_exp", "revoked": False,
-               "expires_at": "2020-01-01T00:00:00+00:00"}]
+               "expires_at": "2020-01-01T00:00:00+00:00", "last_used": _stamp(901)}]
     _, out, _ = _run(monkeypatch, capsys, ["keys"], {"credentials": creds})
-    # Server order is newest first: the first 20 are shown.
-    assert "live-0 " in out and "live-19 " in out and "live-20 " not in out
-    assert "gb_sk_rev" not in out and "gb_sk_exp" not in out
+    assert _key_rows(out) == [f"key-{i}" for i in range(20)], "none used: newest made first"
+    assert "gb_sk_rev" not in out and "gb_sk_exp" not in out, "used recently, but not live"
+    assert out.splitlines()[0] == "core: 22 live credentials, 20 shown."
     assert "list the 4 hidden" in out
+    assert _next_commands(out) == ["gban keys --all"]
     _, out, _ = _run(monkeypatch, capsys, ["keys", "--all"], {"credentials": creds})
-    assert "REVOKED" in out and "EXPIRED" in out and "live-21 " in out
+    assert "REVOKED" in out and "EXPIRED" in out and "key-21 " in out
+
+
+def test_an_old_key_in_use_is_listed_before_newer_ones_nothing_has_used(home, monkeypatch,
+                                                                        capsys):
+    """The bounce on GRPH-3092: 25 live keys, only the oldest ever used. Ranked by when each
+    was made, the one key that is active was the one hidden.
+
+    Sabotage: rank `cmd_keys` by `created_at` alone, or by nothing, and this fails.
+    """
+    creds = _keys(25)
+    creds[-1]["last_used"] = _stamp(700)
+    _, out, _ = _run(monkeypatch, capsys, ["keys"], {"credentials": creds})
+    assert _key_rows(out) == ["key-24"] + [f"key-{i}" for i in range(19)]
+    assert "list the 5 hidden" in out
+
+
+def test_keys_rank_by_last_use_and_an_unused_key_by_when_it_was_made(home, monkeypatch, capsys):
+    """A key minted a minute ago is listed; the one used longest ago makes room for it."""
+    creds = _keys(22)
+    for i, c in enumerate(creds[1:], start=1):
+        # Made at stamp 22-i; used later, the OLDEST key most recently.
+        c["last_used"] = _stamp(100 + i)
+    creds[0]["created_at"] = _stamp(800)  # never used, made after every last use
+    _, out, _ = _run(monkeypatch, capsys, ["keys"], {"credentials": creds})
+    assert _key_rows(out) == ["key-0"] + [f"key-{i}" for i in range(21, 2, -1)]
+    assert "key-1 " not in out and "key-2 " not in out, "the two used longest ago"
+
+
+def test_keys_from_a_server_that_sends_no_stamps_keep_its_order(home, monkeypatch, capsys):
+    """A server older than GRPH-3092 lists newest made first and says nothing about use."""
+    creds = [{k: v for k, v in c.items() if k not in ("created_at", "last_used")}
+             for c in _keys(22)]
+    _, out, _ = _run(monkeypatch, capsys, ["keys"], {"credentials": creds})
+    assert _key_rows(out) == [f"key-{i}" for i in range(20)]
+
+
+def test_keys_json_keeps_the_fields_it_had(home, monkeypatch, capsys):
+    """Non-goal: the content of existing --json output. The stamps rank the list; they are
+    not added to the payload, and every key is still in it."""
+    creds = _keys(30)
+    creds[-1]["last_used"] = _stamp(700)
+    _, out, _ = _run(monkeypatch, capsys, ["--json", "keys"], {"credentials": creds})
+    had = [{k: v for k, v in c.items() if k not in ("created_at", "last_used")}
+           for c in creds]
+    assert json.loads(out) == {"credentials": had}
 
 
 def test_an_explicit_project_rides_on_the_printed_command(home, monkeypatch, capsys):

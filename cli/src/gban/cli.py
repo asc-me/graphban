@@ -2625,6 +2625,10 @@ def _collapsed_agents(args, project: str, total: int) -> list[dict]:
     return got
 
 
+#: What the server sends with each credential so `keys` can rank by use (GRPH-3092).
+_KEY_RANK_FIELDS = ("created_at", "last_used")
+
+
 def cmd_keys(args) -> int:
     if args.act == "mint":
         url, project = _server(args), _project(args, "keys mint")
@@ -2649,15 +2653,21 @@ def cmd_keys(args) -> int:
         exp = c.get("expires_at")
         return not c.get("revoked") and (not exp or _iso_after(exp, now))
 
-    # The server lists newest first; a `last_used` it starts returning would rank by use.
-    shown, hidden = out_mod.live_first(creds, live=live, recency=lambda c: c.get("last_used"),
-                                       show_all=args.show_all)
+    # Most recently USED first. A key nothing has used yet ranks by when it was made, so one
+    # minted a minute ago is listed and one made last month and never used is not. A server
+    # that sends neither stamp leaves its own order, newest made first.
+    shown, hidden = out_mod.live_first(
+        creds, live=live, recency=lambda c: c.get("last_used") or c.get("created_at"),
+        show_all=args.show_all)
     rows = [f"{c.get('prefix', ''):<14} {c.get('name', ''):<20} {c.get('wave') or '-':<10}"
             + ("  REVOKED" if c.get("revoked") else "")
             + ("  EXPIRED" if not c.get("revoked") and not live(c) else "")
             + ("  all-in-one" if c.get("posture") == "single" else "")
             for c in shown]
-    _out({"credentials": creds},
+    # `--json` keeps the fields it had: the two stamps were added to rank this list, and the
+    # content of existing --json output is not this change's to alter (PRD-151 non-goals).
+    _out({"credentials": [{k: v for k, v in c.items() if k not in _KEY_RANK_FIELDS}
+                          for c in creds]},
          _live_list(args, project, "keys", f"{sum(1 for c in creds if live(c))} live credentials",
                     rows, hidden, hidden_words="revoked, expired or older"),
          args.as_json)
