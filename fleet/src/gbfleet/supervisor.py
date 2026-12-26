@@ -2371,6 +2371,13 @@ def blocker_item_keys(text: str) -> list[str]:
 MERGE_BLOCKER_PREFIX = "needs a person: merge did not land"
 
 
+def _outside_item(row: object) -> bool:
+    """GRPH-3050 (`until_review.outside_item`), imported late: until_review imports this
+    module."""
+    from .until_review import outside_item
+    return outside_item(row)
+
+
 def merge_blocker(reason: str) -> str:
     """The blocker text for a done item whose merge did not land (GRPH-1965)."""
     reason = (reason or "").strip()
@@ -6457,6 +6464,13 @@ class Merger:
             item_id = str(row.get("id") or "")
             if not item_id or item_id in self._seen:
                 continue
+            if _outside_item(row):
+                # GRPH-3050: built somewhere else. Its owner merges it; this drain never
+                # marks it ready or merges it, whatever `--merge` says. Read from the row in
+                # hand, so it costs no call and is not asked about again.
+                self._seen.add(item_id)
+                self.watching.pop(item_id, None)
+                continue
             # Scope filter: if prd_id is set, skip items not belonging to it.
             # Hold deps bypass this (they were added explicitly via note_hold).
             if self.prd_id:
@@ -6738,6 +6752,11 @@ class Merger:
             self._skip_line(item_id, f"the item could not be read: {exc}")
             return None
         status = str(item.get("status") or "")
+        if _outside_item(item):
+            # GRPH-3050: never merged or marked ready by a drain (see the scan above).
+            self.watching.pop(item_id, None)
+            self._seen.add(item_id)
+            return None
         if status != "done":
             # Bounced, or still moving. Not a candidate — a bounce is a verdict, not a
             # merge miss (GRPH-880).

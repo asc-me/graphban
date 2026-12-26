@@ -425,8 +425,10 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
         # GRPH-886: include items in `review`. Reservations are released on the way to review,
         # so what an item there still holds is `_occupy_review_globs`' answer: the paths git
         # cannot merge. Every other shared file is said as an overlap (GRPH-2841).
+        # GRPH-3050: an outside item in review holds nothing. It was built somewhere else
+        # and no drain merges it, so its files never hold one of this project's builders.
         pool = [it for it in pool if items_svc.claimable(it, lease_seconds=lease_seconds)
-                or it.status == "review"]
+                or (it.status == "review" and not items_svc.is_outside(it))]
     if prd_id:
         # GRPH-797. `until` had no way to say which work a wave was for, so it drained the
         # project: a run meant for one PRD delegated an epic and three unrelated items. Parking

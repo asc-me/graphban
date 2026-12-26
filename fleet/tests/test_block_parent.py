@@ -271,6 +271,7 @@ def test_a_stopped_parent_is_salvaged_and_the_next_keeps_its_finished_pieces(
     server = _server(workspace)
     limits = Limits(max_workers=1)
     texts: list[str] = []
+    lanes = (("cheap", "fake", "small", ""),)
     saved: list[float | None] = []
     children: list = []
     wave = Wave()
@@ -283,7 +284,7 @@ def test_a_stopped_parent_is_salvaged_and_the_next_keeps_its_finished_pieces(
             return inner(seat, tree, instruction_file, debug_file)
 
         _start(wave, [Seat(code=code, server_url="http://gb.invalid", api_key=KEY,
-                           item="GRPH-7", block=BLOCK)],
+                           item="GRPH-7", block=BLOCK, lanes=lanes)],
                factory, git_repo, workspace, "w", server, limits, items=items,
                into=children, base="main" if "main" in _git(git_repo, "branch") else "HEAD",
                persist=lambda: saved.append(adopt.snapshot_of(children[-1]).wall_clock_cap))
@@ -291,7 +292,7 @@ def test_a_stopped_parent_is_salvaged_and_the_next_keeps_its_finished_pieces(
 
     first = start("parent", "C-1", {})
     try:
-        assert "P1 (to do; yours)" in texts[0] and "P2 (to do; may go to a subagent)" in texts[0]
+        assert "P1 (to do; yours)" in texts[0] and "P2 (to do; goes to a subagent)" in texts[0]
         until = time.monotonic() + 60
         while not (first.worktree / "half.py").exists():
             assert first.running and time.monotonic() < until, first.stdout_text()
@@ -340,7 +341,7 @@ def test_an_unread_branch_is_not_a_branch_with_nothing_done(tmp_path):
 def test_a_run_with_no_subagents_leaves_every_piece_with_the_parent():
     seat = Seat(code="C", server_url="u", api_key="k", item="GRPH-7", block=BLOCK)
     text = instruction_for(seat, Path("/w"), "gb/x", subagents=0)
-    assert "may go to a subagent" not in text and "Do not spawn vendor subagents" in text
+    assert "goes to a subagent" not in text and "Do not spawn vendor subagents" in text
 
 
 def test_a_spawn_by_hand_refuses_a_cheap_block_parent(monkeypatch):

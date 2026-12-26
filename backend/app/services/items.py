@@ -4946,6 +4946,28 @@ def suggest_next(db: Session, project_id: str | None = None) -> Item | None:
     return ranked[0]["item"] if ranked else None
 
 
+# ---- Outside items (GRPH-P149 "Outside items and the drains", GRPH-3050) ----
+#
+# An item `request_review` filed for a pull request built somewhere else. The marker is the
+# tag it is filed with, so every row a drain already reads carries it: no read is added to
+# tell one apart. No drain builds it, its files hold nobody back, and `gbfleet` never
+# pushes to, rebases, marks ready or merges its branch.
+
+#: The tag `outside_review.request_review` files an outside item with.
+OUTSIDE_TAG = "outside-review"
+#: `resolution.kind` of an outside item whose pull request merged or closed before a
+#: verdict: closed, and never counted as signed off. Not settable through `update_item`.
+NOT_REVIEWED = "not_reviewed"
+#: Send-backs after which a new push no longer returns the item to review by itself.
+OUTSIDE_BOUNCE_LIMIT = 3
+
+
+def is_outside(item) -> bool:
+    """Was this item built somewhere else and handed in for review only?"""
+    tags = getattr(item, "tags", None) if not isinstance(item, dict) else item.get("tags")
+    return OUTSIDE_TAG in (tags or [])
+
+
 # ---- Assignment / agent claiming (feature A) ----
 
 def _aware(dt):
@@ -4969,6 +4991,10 @@ def _is_claimable(it: Item, cutoff) -> bool:
     # GRPH-2578. The linking project took this filing back. The tag is the
     # fact; clearing the blocker sentence must not make the row claimable again.
     if LINK_WITHDRAWN_TAG in (it.tags or []):
+        return False
+    # GRPH-3050. Built somewhere else: no drain builds it, whatever its status. A bounce
+    # sends it to `next` for its requester to fix where it was built, not to a builder.
+    if is_outside(it):
         return False
     # GRPH-1650. A decision wait is a question for a person, never build work, whatever
     # status it was filed in: a `backlog` wait was claimable and a drain delegated the QUESTION.
