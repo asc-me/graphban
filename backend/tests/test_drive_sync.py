@@ -98,8 +98,12 @@ class _RecordingFolder(drive_sync.LocalFolderBackend):
         return super().put(path, data, if_hash=if_hash)
 
 
-def _front_matter(fp) -> list[str]:
-    return fp.read_text().split("---\n")[1].splitlines()
+def _front_matter(fp) -> dict:
+    """The file's front matter as a YAML reader sees it."""
+    content = fp.read_text(encoding="utf-8")
+    m = drive_sync._FM_RE.match(content)
+    assert m, content
+    return yaml.safe_load(m.group(1))
 
 
 def test_a_status_version_or_title_change_alone_rewrites_the_file(client, auth, tmp_path):
@@ -110,7 +114,7 @@ def test_a_status_version_or_title_change_alone_rewrites_the_file(client, auth, 
     prd = prd_svc.create_prd(db, title="Old title", project_id="sync", body=body)
     drive_sync.sync(db, "sync", root_dir=tmp_path)
     fp = next((tmp_path / "PRDs").glob("*.md"))
-    assert "status: draft" in _front_matter(fp)
+    assert _front_matter(fp)["status"] == "draft"
 
     # One field at a time: each is enough on its own.
     for field, value in (("status", "closed"), ("version", "v2.0"), ("title", "New title")):
@@ -122,10 +126,10 @@ def test_a_status_version_or_title_change_alone_rewrites_the_file(client, auth, 
         rep = drive_sync.sync(db, "sync", backend=store)
         assert rep["updated_file"] == [prd.id] and rep["in_sync"] == 0, field
         assert store.reads == [], "a stale front matter is seen from the listed hash"
-        assert f"{field}: {value}" in _front_matter(fp)
+        assert _front_matter(fp)[field] == value
 
-    assert _front_matter(fp) == [f"graphban_id: {prd.id}", "title: New title", "status: closed",
-                                 "version: v2.0"]
+    assert _front_matter(fp) == {"graphban_id": prd.id, "title": "New title", "status": "closed",
+                                 "version": "v2.0"}
     assert drive_sync.strip_front_matter(fp.read_text()) == body
     assert list((tmp_path / "PRDs").glob("*.md")) == [fp]  # rewritten in place, not a second file
     assert drive_sync.sync(db, "sync", root_dir=tmp_path)["in_sync"] == 1
@@ -161,7 +165,7 @@ def test_a_front_matter_refresh_does_not_overwrite_an_edited_body(client, auth, 
     db.expire_all()
     assert "folder edit" in db.get(Prd, draft.id).body
     assert "folder edit" in files[draft.id].read_text()
-    assert "title: Draft renamed" in _front_matter(files[draft.id])
+    assert _front_matter(files[draft.id])["title"] == "Draft renamed"
     assert "base" in db.get(Prd, approved.id).body
     assert files[approved.id].read_bytes() == edited
     db.close()
@@ -194,12 +198,6 @@ def test_sync_endpoint_requires_connection(client, auth, tmp_path, monkeypatch):
     assert r.json()["prds_dir"].endswith("specs/PRDs")
 
 
-def _front_matter(content: str) -> dict:
-    m = drive_sync._FM_RE.match(content)
-    assert m, content
-    return yaml.safe_load(m.group(1))
-
-
 @pytest.mark.parametrize("title", [
     "Old name: with colon",
     'A "quoted" title and \'single\' quotes',
@@ -217,18 +215,19 @@ def test_front_matter_parses_as_yaml_with_the_exact_title(client, auth, tmp_path
     prd.version = "1.0"  # bare, YAML would read this as a float
     db.commit()
     drive_sync.sync(db, "sync", root_dir=tmp_path)
-    content = next((tmp_path / "PRDs").glob("*.md")).read_text(encoding="utf-8")
-    fm = _front_matter(content)
+    fp = next((tmp_path / "PRDs").glob("*.md"))
+    fm = _front_matter(fp)
     assert fm["title"] == title
     for key, want in (("graphban_id", prd.id), ("status", prd.status), ("version", str(prd.version))):
         assert isinstance(fm[key], str) and fm[key] == want
-    assert drive_sync.parse_front_matter_id(content) == prd.id
+    assert drive_sync.parse_front_matter_id(fp.read_text(encoding="utf-8")) == prd.id
     assert drive_sync.sync(db, "sync", root_dir=tmp_path)["in_sync"] == 1
     db.close()
 
 
 def test_a_file_in_the_earlier_unquoted_format_is_the_same_prd(client, auth, tmp_path):
-    """GRPH-3152: a file written before quoting still names its PRD: no import, no conflict."""
+    """GRPH-3152: a file written before quoting still names its PRD: no import, no conflict.
+    The next sync writes it again in the quoted format (GRPH-3151), and the one after is a no-op."""
     _project(client, auth)
     db = SessionLocal()
     prd = prd_svc.create_prd(db, title="Old name: with colon", project_id="sync",
@@ -245,7 +244,10 @@ def test_a_file_in_the_earlier_unquoted_format_is_the_same_prd(client, auth, tmp
     assert drive_sync.parse_front_matter_id(legacy) == prd.id
     rep = drive_sync.sync(db, "sync", root_dir=tmp_path)
     assert rep["imported"] == [] and rep["conflicts"] == []
-    assert rep["in_sync"] == 1
+    assert rep["updated_file"] == [prd.id]
+    assert _front_matter(fp)["title"] == prd.title
+    assert drive_sync.strip_front_matter(fp.read_text(encoding="utf-8")) == prd.body
+    assert drive_sync.sync(db, "sync", root_dir=tmp_path)["in_sync"] == 1
     assert len(list((tmp_path / "PRDs").glob("*.md"))) == 1
     assert db.query(Prd).filter(Prd.project_id == "sync").count() == 1
     db.close()
