@@ -429,6 +429,12 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "Approving an MCP client read and write is refused on a project the approving person "
          "cannot write to; read-only is still open to them (GRPH-3070).",
          "enforced", _src("app/routers/oauth.py", "approve"), "code", risk="standard"),
+    Rule("keys.signin_end_connection", "build",
+         "Only its approver or a project admin ends an MCP sign-in connection",
+         "Ending an MCP client's connection is refused to anybody but the person who approved "
+         "it and an owner or admin of its project; ending it kills its access token, refresh "
+         "token and any unused code at once (GRPH-3076).",
+         "enforced", _src("app/routers/oauth.py", "end_connection"), "code", risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
          "agent, through the same gates as claim_item, or is refused. It never leaves an "
