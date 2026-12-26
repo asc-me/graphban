@@ -19,7 +19,7 @@ import { useSpecLibrary, useSyncStorage } from "@/lib/queries";
 
 import type { ConflictRecordState } from "./ConflictRecordView";
 import { PRD_STATUS_ORDER, prdStatusMeta } from "./meta";
-import { HashChip, PROMPT_WORD } from "./SpecReaderView";
+import { HashChip, PREAMBLE_PURPOSE, PROMPT_WORD, useCanWriteProject } from "./SpecReaderView";
 import { PublicationPanel } from "./PublicationPanel";
 import { SpecSearch } from "./SpecSearch";
 import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
@@ -262,6 +262,8 @@ function LibraryBody({
   onSort: (s: PrdSort) => void;
   onOpenConflict: (id: string) => void;
 }) {
+  const { activeId } = useProjectCtx();
+  const canWrite = useCanWriteProject(activeId);
   const q = filter.trim();
   const preambleHit = data.preamble != null && hit(q, data.preamble.title, [data.preamble.id]);
   const showPreambleAbsence = data.preamble == null && !q;
@@ -301,9 +303,18 @@ function LibraryBody({
         {(preambleHit || showPreambleAbsence) && (
           <Group heading="Preamble">
             {showPreambleAbsence ? (
-              <p className="text-body text-muted" data-testid="no-preamble">
-                No preamble in this project.
-              </p>
+              <div className="space-y-1.5" data-testid="no-preamble">
+                <p className="text-body text-muted">No preamble in this project.</p>
+                {/* Only a person who may write is offered the first one (GRPH-3157). */}
+                {canWrite && (
+                  <>
+                    <p className="text-small text-muted">{PREAMBLE_PURPOSE}</p>
+                    <Link to="/prds/preamble" className={buttonVariants({ variant: "outline", size: "sm" })} data-testid="preamble-write-link">
+                      Write the preamble
+                    </Link>
+                  </>
+                )}
+              </div>
             ) : data.preamble ? (
               <RowButton
                 testId="spec-row-preamble"
