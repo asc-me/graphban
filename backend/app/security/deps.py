@@ -88,7 +88,34 @@ def get_agent_key(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid api key")
     if request is not None:
         request.state.actor = ("apikey", key.id, key.name or key.id)
+    if key.review_seat_id:
+        # GRPH-3087. A review-seat key reaches the MCP endpoint and the routes `gbfleet up`
+        # calls to start a child, and no other route. A caller that did not pass the request
+        # cannot say which route it is, so it is refused too.
+        path = _route_path(request)
+        if path not in REVIEW_SEAT_KEY_ROUTES:
+            from app.errors import Refused
+            from app.security.authz import REVIEW_SEAT_KEY_RULE
+
+            raise Refused(403, f"api key {key.name!r} is limited to one review seat and "
+                          f"one item; it cannot call {path or 'this route'}",
+                          rule_id=REVIEW_SEAT_KEY_RULE,
+                          hint="this key reaches only " + ", ".join(sorted(REVIEW_SEAT_KEY_ROUTES)))
     return key
+
+
+#: The only routes a review-seat key reaches (GRPH-3087): the MCP endpoint, and what
+#: `gbfleet up` posts to start a child — the start-up seat check (`kind=seats`) and the
+#: child's attempt record. Each route narrows the key further to its own seat.
+REVIEW_SEAT_KEY_ROUTES = frozenset({"/api/mcp", "/api/fleet/observations", "/api/fleet/attempts"})
+
+
+def _route_path(request) -> str:
+    """The request's URL path; "" with no request. The routes in the allow-list take no
+    path parameters, so the concrete path is the whole comparison."""
+    if request is None:
+        return ""
+    return request.url.path
 
 
 def get_user_or_agent_key(

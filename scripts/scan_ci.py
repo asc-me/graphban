@@ -240,6 +240,10 @@ FLEET_READERS = {
     "fleet/src/gbfleet/until.py": ("runs", "runs_lifecycle"),
     "fleet/src/gbfleet/watcher.py": ("deploy_docs",),
     "fleet/src/gbagent/coord.py": ("agent_calls",),
+    # A review-seat key's start-up through the real supervisor, client and seat (GRPH-3087).
+    "fleet/src/gbfleet/supervisor.py": ("review_seat_key",),
+    "fleet/src/gbfleet/client.py": ("review_seat_key",),
+    "fleet/src/gbfleet/seat.py": ("review_seat_key",),
     # The box's mirrored matrix, release stamp, version and locked test dependencies.
     "fleet/src/gbfleet/matrix.toml": ("fleet_matrix", *_RUNTIME),
     "fleet/src/gbfleet/server_compat.py": ("graphban_release",),

@@ -385,6 +385,16 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "PRD, and it may not act as an agent registered on another key.",
          "enforced", _src("app/security/authz.py", "require_prd_key_caller"), "code",
          risk="standard"),
+    Rule("keys.review_seat_limited", "build",
+         "A review-seat key reviews only its own item, on its own seat",
+         "A key minted with review_seat and item (by the credential that minted that "
+         "review-only seat) registers only on that seat, then reads only that item and its "
+         "PRD, claims only that item's review, heartbeats, reports usage, and signs off or "
+         "bounces only that item. Every other tool and every route but /api/mcp and the "
+         "start-up routes of gbfleet up is refused by name, and the key dies with its seat "
+         "(GRPH-3087).",
+         "enforced", _src("app/security/authz.py", "_review_refused"), "code",
+         risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
          "agent, through the same gates as claim_item, or is refused. It never leaves an "
