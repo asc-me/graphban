@@ -159,7 +159,7 @@ function ConsentForm() {
                 </label>
                 <select
                   id="oauth-project"
-                  className="mb-4 w-full rounded border border-line bg-surface-2 p-1.5 text-body"
+                  className="mb-4 w-full rounded-md border border-control bg-surface-2 p-1.5 text-body focus:border-control-hover focus:outline-none"
                   value={projectId}
                   onChange={(e) => setProjectId(e.target.value)}
                 >
