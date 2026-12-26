@@ -281,6 +281,9 @@ class ScopeWatch:
     last_check: float | None = None
     posted: dict[str, str] = field(default_factory=dict)
     left: list[str] = field(default_factory=list)
+    #: The held set this run last posted (GRPH-3118), drain-wide: the server keeps one set
+    #: per drain, so any scope's post replaces it. None until a post with one landed.
+    held: list[dict] | None = None
 
     def due(self, now: float) -> bool:
         return self.last_check is None or now - self.last_check >= self.every
@@ -288,16 +291,27 @@ class ScopeWatch:
 
 def _scope_notice(planner: Graphban, drain: "DrainView", key: str,
                   found: "outcome_mod.Outcome", *,
-                  on_notice: Callable[[dict], None] | None = None) -> dict | None:
-    """Post one scope's outcome, naming the drain. The notice when the server took it as new."""
+                  on_notice: Callable[[dict], None] | None = None,
+                  held: list[dict] | None = None,
+                  watch: ScopeWatch | None = None) -> dict | None:
+    """Post one scope's outcome, naming the drain. The notice when the server took it as new.
+
+    `held` (GRPH-3118): the drain's held set, as `notify_outcome` sends it for a single-PRD
+    drain. None (a stand-in wave with no ledger) sends no field, which the server reads as
+    "not reported"; `[]` is a drain that held nothing. A post that landed records it on
+    `watch`, so an unchanged set is not posted again.
+    """
     open_items = [{"item": i, "reason": why} for i, why in sorted(found.reasons.items())]
     name = drain.name or drain.ref
+    extra = {"held": held} if held is not None else {}
     try:
         got = planner.post_drain_notice(prd=key, outcome=found.state, open_items=open_items,
-                                        drain=name)
+                                        drain=name, **extra)
     except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
         observe.emit("drain_notice_failed", detail=f"{key}: {exc}")
         return None
+    if watch is not None and held is not None:
+        watch.held = held
     if not got.get("changed") or found.state == outcome_mod.WORKING:
         return None
     notice = {"prd": key, "drain": name, "outcome": found.state, "open": open_items,
@@ -308,6 +322,20 @@ def _scope_notice(planner: Graphban, drain: "DrainView", key: str,
         except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
             observe.emit("drain_notice_hook_failed", detail=str(exc))
     return notice
+
+
+def _line_held_notice(planner: Graphban, drain: "DrainView", key: str,
+                      held: list[dict], watch: ScopeWatch) -> None:
+    """Report the drain's held set through a line scope (GRPH-3118). A line never finishes,
+    so this posts `working` only, which the server stores as the held set and nothing else:
+    no drained or stalled alert."""
+    try:
+        planner.post_drain_notice(line=key, outcome=outcome_mod.WORKING, open_items=[],
+                                  drain=drain.name or drain.ref, held=held)
+    except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+        observe.emit("drain_notice_failed", detail=f"{key}: {exc}")
+        return
+    watch.held = held
 
 
 def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: ScopeWatch, *,
@@ -337,6 +365,10 @@ def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: S
     ledger = ledger_mod.of(wave)
     if ledger is not None:
         ledger.keep_scopes(s.key for s in drain.scopes)
+    # GRPH-3118. The ready tickets this drain held back, sent with every scope notice; None
+    # for a stand-in wave that keeps no ledger ("not reported", never "none held"). Read at
+    # each post: a scope's read just above it tells the ledger which items are ready.
+    held: list[dict] | None = None
     for scope in list(drain.scopes):
         if scope.kind != "prd":
             continue
@@ -352,6 +384,7 @@ def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: S
             # with no rows at all is a read that said nothing, not a PRD with everything done.
             observe.emit("drain_scope_unread", detail=f"{key}: its item listing was empty")
             continue
+        held = ledger.held() if ledger is not None else None
         found = outcome_mod.scope_state(
             items, seated=key in seated, closed=_prd_status(planner, key) == "closed",
             dependency_holds=holds, review_waits=list(wave.review_waits),
@@ -376,13 +409,23 @@ def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: S
             observe.emit("drain_scope_left",
                          detail=f"{key} finished and left drain {name!r}; "
                                 f"{drain.sentence()}")
-            _scope_notice(planner, drain, key, found, on_notice=on_notice)
+            _scope_notice(planner, drain, key, found, on_notice=on_notice, held=held,
+                          watch=watch)
             watch.posted[key] = found.state
             continue
-        if found.state == outcome_mod.WORKING and watch.posted.get(key) == found.state:
+        # `working` again only when the held set moved: the server keeps the last one, so an
+        # unchanged set is not re-sent, and a changed one does not wait for a state change.
+        if found.state == outcome_mod.WORKING and watch.posted.get(key) == found.state \
+                and (held is None or held == watch.held):
             continue
-        _scope_notice(planner, drain, key, found, on_notice=on_notice)
+        _scope_notice(planner, drain, key, found, on_notice=on_notice, held=held, watch=watch)
         watch.posted[key] = found.state
+    # A line scope never leaves and has no outcome, but a drain whose only scope is a line
+    # still reports what it held back; with PRD scopes too it resends only a moved set.
+    held = ledger.held() if ledger is not None else None
+    for scope in drain.scopes:
+        if scope.kind == "line" and held is not None and held != watch.held:
+            _line_held_notice(planner, drain, scope.key, held, watch)
     return left
 
 
