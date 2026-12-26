@@ -906,14 +906,26 @@ def cmd_doctor(args) -> int:
         lines.append(poll_line)
     if not getattr(args, "no_report", False):
         lines += machine_mod.send(url, project, lines)  # UNKNOWN when undelivered: exit unchanged
+    unmatched = getattr(args, "project_unmatched", None)
+    if unmatched:
+        # The server says only "project not found" (GRPH-3105). Reworded after the report is
+        # sent, and the status is left alone, so the exit code does not change.
+        why, fix = _unmatched_project(*unmatched)
+        for line in lines:
+            if (line["side"], line["name"], line["status"]) == ("ledger", "project", doctor_mod.FAIL) \
+                    and line["detail"].startswith(f"{project}: project not found"):
+                line["detail"] = f"{why}; {fix}"
     checks = list(lines)
-    if project:
+    words = PROJECT_SOURCES.get(source, "")
+    if source == "named":
+        words = f"named by {_named_by(args)}"
+    if project and not unmatched:
         # Which project was checked, and why that one (GRPH-2687): a PASS for the stored
         # default while standing in another repository would certify the wrong thing. Shown
         # to the reader only; the machine report already carries the project it is about.
         lines.insert(0, doctor_mod._line("ledger", doctor_mod.PASS, "project",
                                          f"{_project_label(args, project)} "
-                                         f"({PROJECT_SOURCES[source]})"))
+                                         f"({words})"))
     if args.as_json:
         _out({"lines": lines, "ok": code == 0}, None, True)
         return code
@@ -921,7 +933,7 @@ def cmd_doctor(args) -> int:
     output_mod.emit(doctor_mod.summary(
         checks,
         project=_project_label(args, project) if project else "",
-        source=PROJECT_SOURCES[source] if project else "",
+        source=words if project else "",
         next_step=None if verbose else output_mod.Step(
             _doctor_verbose_command(args), "list every check")))
     if verbose:
