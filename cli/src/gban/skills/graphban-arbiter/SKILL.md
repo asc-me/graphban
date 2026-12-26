@@ -4,7 +4,7 @@ description: >
   Recommend an answer to one Graphban wait:decision question that has already
   been handed to a person, or decline it. The arbiter only recommends: the
   person decides on the Triage page. Use when you are an arbiter child started
-  by `gbfleet until --on ruling-wanted` on a key limited to one question.
+  by `gban fleet until --on ruling-wanted` on a key limited to one question.
 user-invocable: false
 ---
 
