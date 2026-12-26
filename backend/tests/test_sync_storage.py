@@ -1,5 +1,6 @@
 """GRPH-1320: sync storage on Specs — folder path, blob directory, index; row sync states."""
 import hashlib
+import os
 
 from app.config import settings
 from app.db import SessionLocal
@@ -75,6 +76,59 @@ def test_unreadable_folder_is_a_failure_on_that_fact_and_keeps_rows(client, auth
     assert str(missing) in ran["last_run"]["error"]
     assert _rows(ran)[pid]["title"] == "Kept"
     assert not missing.exists()
+
+
+def _blob_fact(client, auth):
+    r = client.get(f"{URL}?project_id=sync", headers=auth)
+    assert r.status_code == 200, r.text
+    return r.json()["blob_dir"]
+
+
+def test_default_blob_directory_not_created_yet_is_not_a_failure(client, auth, tmp_path,
+                                                                 monkeypatch):
+    """GRPH-3155: a healthy box that has stored no file has no default blob directory."""
+    monkeypatch.setattr(settings, "sync_dir", str(tmp_path))
+    _project(client, auth)
+    assert _blob_fact(client, auth) == {
+        "path": str(tmp_path / "blobs"), "configured": False, "ok": True, "writable": True,
+        "error": "", "created_on_first_store": True}
+    assert not (tmp_path / "blobs").exists()  # the read created nothing
+
+    # What the fact promises: the first stored file creates it, and the fact then says readable.
+    db = SessionLocal()
+    docs_svc.put_blob(db, project_id="sync", kind="canvas", data=b"first", mime="image/png",
+                      set_id="S1", screen="home")
+    db.close()
+    fact = _blob_fact(client, auth)
+    assert fact["ok"] is True and fact["created_on_first_store"] is False
+
+
+def test_configured_blob_directory_that_is_missing_is_a_failure(client, auth, tmp_path,
+                                                                monkeypatch):
+    monkeypatch.setattr(settings, "sync_dir", str(tmp_path))
+    _project(client, auth)
+    # Its parent is writable, and it is even the default's own path: configured is what decides.
+    fact = _configure(client, auth, tmp_path, tmp_path / "blobs")["blob_dir"]
+    assert fact["configured"] is True and fact["ok"] is False
+    assert fact["error"] == "does not exist on this box"
+    assert fact["created_on_first_store"] is False
+
+
+def test_default_blob_directory_the_box_cannot_create_is_a_failure(client, auth, tmp_path,
+                                                                   monkeypatch):
+    monkeypatch.setattr(settings, "sync_dir", str(tmp_path))
+    _project(client, auth)
+    real = os.access  # patched, not chmod: root passes every permission bit
+    monkeypatch.setattr(os, "access", lambda p, mode, **kw: (
+        not (str(p) == str(tmp_path) and mode & os.W_OK) and real(p, mode, **kw)))
+    fact = _blob_fact(client, auth)
+    assert fact["ok"] is False and fact["created_on_first_store"] is False
+    assert fact["error"] == (
+        f"does not exist on this box, and the box cannot create it in {tmp_path}")
+
+    # A parent that is not there at all is the same failure.
+    monkeypatch.setattr(settings, "sync_dir", str(tmp_path / "gone"))
+    assert _blob_fact(client, auth)["ok"] is False
 
 
 def test_run_exports_then_in_sync_and_approved_file_edit_is_a_conflict(client, auth, tmp_path):
@@ -1499,3 +1553,61 @@ def test_a_store_with_an_earlier_prds_folder_keeps_working(client, auth, tmp_pat
     assert (tmp_path / "sync" / "manifest.json").exists()
     out = _run(client, auth)
     assert out["run"]["imported"] == [] and out["run"]["store_changed"] == []
+
+
+def test_a_second_run_reads_and_writes_no_unchanged_document_of_any_kind(client, auth):
+    # GRPH-3154: the second run with nothing changed reads no body and rewrites no file, for
+    # the preamble, a reference document and an owned contract as for a PRD.
+    _project(client, auth)
+    client.post("/api/projects", json={"name": "Other"}, headers=auth)  # id: other
+    _prd("Alpha", "# Alpha\n\nbody\n")
+    db = SessionLocal()
+    docs_svc.put_document(db, project_id="sync", kind="preamble", body="The preamble.\n",
+                          prd_id=None, created_by="user:u")
+    db.close()
+    _ref("Audit", "what we found\n")
+    _link("pjl_owned", "other", "sync", "What sync promises other.\n")
+    mem = MemoryStore()
+    db = SessionLocal()
+    drive_sync.sync(db, "sync", backend=mem)
+    files = {p for p in mem.objects if p != "manifest.json"}
+    assert {"preamble.md", "references/Audit.md", "contracts/pjl_owned.md"} <= files
+    assert any(p.startswith("PRDs/") for p in files)
+    mem.gets.clear()
+    mem.puts.clear()
+    rep = drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    assert rep["export_status"] == "ok" and rep["store_changed"] == []
+    assert mem.gets == []
+    assert not files & set(mem.puts)
+
+
+def test_a_file_the_listing_leaves_out_is_still_read_and_not_overwritten(client, auth):
+    # GRPH-3154: a listing can leave out a file that is there (a person renamed it to another
+    # case in a case-insensitive folder, or its directory cannot be listed). The path is still
+    # asked for with `get`, so a person's edit is reported and kept, not written over.
+    class Unlisting(MemoryStore):
+        hidden = "references/Audit.md"
+
+        def list(self, prefix=""):
+            return [o for o in super().list(prefix) if o["path"] != self.hidden]
+
+    _project(client, auth)
+    ref = _ref("Audit", "what we found\n")
+    mem = Unlisting()
+    db = SessionLocal()
+    drive_sync.sync(db, "sync", backend=mem)
+    edited = mem.objects[mem.hidden].replace(b"what we found", b"a person's edit in the store")
+    assert edited != mem.objects[mem.hidden]
+    mem.objects[mem.hidden] = edited
+    mem.gets.clear()
+    mem.puts.clear()
+    rep = drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    assert mem.hidden in mem.gets
+    assert mem.hidden not in mem.puts
+    assert mem.objects[mem.hidden] == edited
+    assert rep["export_status"] == "ok"
+    changed = rep["store_changed"]
+    assert [(c["path"], c["id"], c["state"]) for c in changed] == [
+        (mem.hidden, ref["id"], "changed in the store, not imported")]
