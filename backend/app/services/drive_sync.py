@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.models import SyncState, utcnow
 from app.services import prds as prd_svc
-from app.spec_store import LocalFolderStore, SpecStore, Unreadable, content_hash
+from app.spec_store import LocalFolderStore, SpecStore, StoreError, Unreadable, content_hash
 
 PRDS_SUBDIR = "PRDs"
 
@@ -331,6 +331,24 @@ def _ours(db: Session, project_id: str, doc, text: str) -> bool:
     return False
 
 
+def _list_prefix(path: str) -> str:
+    """The prefix `document_plan` lists `path` under: its directory, or the path itself for a
+    file at the store's root."""
+    return path.rsplit("/", 1)[0] + "/" if "/" in path else path
+
+
+def _listed(store: SpecStore, paths: list[str]) -> dict[str, dict[str, dict]]:
+    """`{prefix: {path: object}}`, one listing per prefix the paths fall under. A prefix whose
+    listing failed is left out, so its bodies are read with `get`."""
+    out: dict[str, dict[str, dict]] = {}
+    for prefix in sorted({_list_prefix(p) for p in paths}):
+        try:
+            out[prefix] = {o["path"]: o for o in store.list(prefix)}
+        except (StoreError, OSError):
+            continue
+    return out
+
+
 def document_plan(db: Session, project_id: str, store: SpecStore) -> list[dict]:
     """One entry per export-only document: `{doc, path, data, state, file_hash, error}`.
 
@@ -339,12 +357,28 @@ def document_plan(db: Session, project_id: str, store: SpecStore) -> list[dict]:
     `changed` (the file no longer hashes to any ledger row: a person edited it in the store).
     A changed file is never imported, and is not overwritten unless a person exports it again.
     A file the store cannot read is `changed` too, with the reason: it is not written over.
+
+    A body is read only for an object whose listed hash is not this row's rendering
+    (GRPH-3154): an object listed with that hash is `in_sync` without a `get`. A path the
+    listing does not hold is still asked for with `get`, because a listing can leave out a
+    file that is there: one a person renamed to another case in a case-insensitive folder,
+    or one in a directory the store cannot read. That costs one `get` for each unlisted path,
+    normally a first export. When a listing fails, each body is read as well.
     """
     out = []
-    for doc, path in documents_to_store(db, project_id):
+    docs = documents_to_store(db, project_id)
+    listed = _listed(store, [path for _, path in docs])
+    for doc, path in docs:
         data = render_document(doc).encode("utf-8")
         entry = {"doc": doc, "path": path, "data": data, "state": "absent",
                  "file_hash": None, "error": ""}
+        prefix = _list_prefix(path)
+        if prefix in listed:
+            obj = listed[prefix].get(path)
+            if obj and not obj.get("error") and obj.get("hash") == content_hash(data):
+                entry.update(state="in_sync", file_hash=obj["hash"])
+                out.append(entry)
+                continue
         try:
             got = store.get(path)
         except Unreadable as e:
@@ -524,7 +558,7 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
             doc, path = e["doc"], e["path"]
             if e["state"] == "changed" and path not in export:
                 report["store_changed"].append(store_changed_entry(e))
-            else:
+            elif e["state"] != "in_sync":  # an object that is already this rendering is not rewritten
                 put(path, e["data"])
             exported_docs.append({"id": doc.id, "kind": doc.kind, "title": doc.title,
                                   "version": doc.version, "content_hash": doc.content_hash,
