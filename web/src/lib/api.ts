@@ -2545,7 +2545,7 @@ export interface SyncReadFailure {
   prd_id: string | null;
 }
 
-/** One sync-storage path fact. `ok` false means the box cannot read it; `error` says why. */
+/** One sync-storage path fact. `ok` false means the box cannot use it; `error` says why. */
 export interface SyncPathFact {
   path: string;
   /** False: the default under SYNC_DIR is in effect. */
@@ -2555,6 +2555,9 @@ export interface SyncPathFact {
   error: string;
   /** Folder only: where this project's files go, `<folder>/<project>`. */
   project_path?: string;
+  /** Blob directory only: the default does not exist yet, and the first stored file creates it.
+   *  `ok` is true then. Absent from a box older than GRPH-3155. */
+  created_on_first_store?: boolean;
 }
 
 export type RowSyncState =
