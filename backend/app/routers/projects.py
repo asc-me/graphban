@@ -608,8 +608,14 @@ def get_audit_export(project_id: str, start: str, end: str,
                      format: Literal["json", "csv"] = "json",
                      db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """Auditor export (GRPH-P97 §4): every change merged in `[start, end)`, by merge time,
-    plus the merged changes whose merge time the box never recorded. JSON or CSV."""
+    plus the merged changes whose merge time the box never recorded. JSON or CSV.
+
+    Owner or admin only (GRPH-3131): a member who is not is refused with an honest 403, and a
+    caller who cannot read the project gets the usual 404."""
     authz.require_readable(db, user.id, project_id)
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(403, "downloading the auditor export requires the project owner or an admin",
+                      rule_id="audit_export.needs_admin")
     _load_project(db, project_id)
     try:
         export = audit_export_svc.build(db, project_id, _export_time(start, "start"),

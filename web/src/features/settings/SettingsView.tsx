@@ -21,6 +21,7 @@ import { SyncLinkPanel } from "@/features/settings/SyncLinkPanel";
 import { PublishToOrgPanel } from "@/features/settings/PublishToOrgPanel";
 import { WatcherOptInOnApprovalPanel } from "@/features/settings/WatcherOptInOnApprovalPanel";
 import { ProjectArchivePanel } from "@/features/settings/ProjectArchivePanel";
+import { AuditExportPanel } from "@/features/settings/AuditExportPanel";
 import { ProjectLinksPanel } from "@/features/settings/ProjectLinksPanel";
 import { ProjectReposPanel } from "@/features/settings/ProjectReposPanel";
 import { CloudTag } from "@/components/shell/CloudTag";
@@ -1137,6 +1138,7 @@ function ProjectPanel() {
       <PublishToOrgPanel />
       <ProjectLinksPanel />
       <WatcherOptInOnApprovalPanel />
+      <AuditExportPanel />
       <ProjectArchivePanel />
       <div className="mb-4"><Label>Description</Label><Textarea rows={2} value={form.description ?? ""} onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))} /></div>
       {theme && (

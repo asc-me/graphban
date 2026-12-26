@@ -306,6 +306,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "its owner or an admin, not by any member.",
          "enforced", _src("app/routers/projects.py", "set_publish_to_org"), "code",
          risk="standard"),
+    Rule("audit_export.needs_admin", "build", "The auditor export needs a project admin",
+         "Downloading a project's auditor export (who built, reviewed and checked each merged "
+         "change) is done by its owner or an admin, not by any member.",
+         "enforced", _src("app/routers/projects.py", "get_audit_export"), "code",
+         risk="standard"),
     Rule("prd.watcher_opt_in_owner_or_admin", "build",
          "A PRD's watcher opt-in is set by its owner or a project admin",
          "Opting a PRD in to (or out of) standing watchers is done by a signed-in person who "

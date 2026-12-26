@@ -364,3 +364,67 @@ def test_an_unreadable_record_marks_its_field_and_never_fails_the_export(db, mon
         "the attestation record could not be read (KeyError)")
     assert second["item"] == good.key and isinstance(second["attestations"], list)
     assert [r["item"] for r in _csv_rows(ax.to_csv(out))] == [bad.key, good.key]
+
+
+# ---- who may download it, and what it shows of people (GRPH-3131) ------------------------
+
+Q = "start=2026-12-01T00:00:00Z&end=2026-12-02T00:00:00Z"
+
+
+def _seat(client, db, uid, role):
+    """A user with a seat of `role` on PROJ, logged in."""
+    from app.models import Membership
+    from app.security.passwords import hash_password
+
+    db.add(User(id=uid, name=uid.title(), handle=uid, email=f"{uid}@example.com",
+                password_hash=hash_password("graphban")))
+    db.add(Membership(user_id=uid, project_id=PROJ, role=role, access="write"))
+    db.commit()
+    r = client.post("/api/auth/login", json={"email": f"{uid}@example.com", "password": "graphban"})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def test_a_member_who_is_not_owner_or_admin_is_refused_by_the_route(client, db):
+    _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    member = _seat(client, db, "membera", "member")
+    for fmt in ("json", "csv"):
+        r = client.get(f"/api/projects/{PROJ}/audit-export?{Q}&format={fmt}", headers=member)
+        assert r.status_code == 403, r.text
+        assert "owner or an admin" in r.text
+        assert "change 1" not in r.text
+
+
+def test_an_admin_may_download_it(client, db):
+    item = _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    admin = _seat(client, db, "admina", "admin")
+    r = client.get(f"/api/projects/{PROJ}/audit-export?{Q}", headers=admin)
+    assert r.status_code == 200, r.text
+    assert [c["item"] for c in r.json()["changes"]] == [item.key]
+
+
+def test_no_email_address_appears_in_either_file(client, auth, db):
+    alex, dana = _user(db, "alexa"), _user(db, "danab")
+    # A name that IS an email address falls back to the handle.
+    db.get(User, dana).name = "danab@x.test"
+    db.commit()
+    builder, reviewer = _agent(db, alex, "kb"), _agent(db, dana, "kr")
+    item = _merged(db, 1, built_by=builder, reviewed_by=reviewer,
+                   merged_at=T0 + timedelta(hours=1))
+    item.title = "fix login for alexa@x.test"
+    db.commit()
+    _merged(db, 2, built_by=builder, reviewed_by=reviewer)  # merge time unknown section
+
+    js = client.get(f"/api/projects/{PROJ}/audit-export?{Q}", headers=auth)
+    csv_ = client.get(f"/api/projects/{PROJ}/audit-export?{Q}&format=csv", headers=auth)
+    assert js.status_code == csv_.status_code == 200
+    for text in (js.text, csv_.text):
+        assert "@x.test" not in text
+        assert "@" not in text.replace("[email withheld]", "")
+    row = js.json()["changes"][0]
+    assert row["builder"]["user"]["name"] == "Alexa"
+    assert row["reviewer"]["user"]["name"] == "danab"
+    assert row["title"] == "fix login for [email withheld]"
+    assert js.json()[ax.MERGE_TIME_UNKNOWN][0]["reviewer"]["user"]["name"] == "danab"
+    rows = _csv_rows(csv_.text)
+    assert rows[0]["builder_user"] == "Alexa" and rows[0]["reviewer_user"] == "danab"
