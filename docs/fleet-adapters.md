@@ -830,6 +830,8 @@ instruction, when any of these holds. The drain logs which one as `warm_fresh`.
 | the item was not sent back (no `bounce_reason`) | only a bounce or a red-CI reopen resumes |
 | the item's latest attempt recorded no session | nothing to resume; every item in flight when this shipped |
 | the adapter has no resume, or the session was recorded by another adapter | a session one CLI kept is not another's to continue |
+| the session belongs to another host | an adapter keeps its sessions on the machine that ran them. The exit post records that machine's saved host id beside the session (`session_host`, GRPH-3101), and a drain with another id does not try the resume |
+| the session is not on this host | asked only when no host was recorded (a session from an older `gbfleet`). `claude` looks for `projects/*/<id>.jsonl`, `codex` for `sessions/*/*/*/rollout-*-<id>.*`, `grok` for `sessions/*/<id>`, each under its own home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`). A store that cannot be read is "cannot tell", and the resume is tried |
 | the session's last turn is older than the window | default 2 hours; `GBFLEET_RESUME_WINDOW` (seconds) overrides it, and a non-positive or unparseable value is ignored |
 | the item was already resumed 2 times | counted per item from its attempt records, so a drain restart does not reset it |
 | the adapter reported its context full | the adapter's own signal, read by its module (the table below); the drain computes no token heuristic, and an adapter with no such signal relies on the cap of 2 |

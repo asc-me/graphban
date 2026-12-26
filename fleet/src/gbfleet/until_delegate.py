@@ -700,7 +700,7 @@ def _spawn_one(
     warm = warm_mod.Applied()
     if rework is not None and rework.item == seat.item:
         launch_factory = warm_mod.factory(launch_factory, rework, post=planner.post_attempt,
-                                          applied=warm)
+                                          applied=warm, host=host)
     # GRPH-2453 (P125 Batched hotspots). A batch seat's items each get a branch of their own,
     # cut from the trunk when the worktree exists. Outside the warm wrapper, so a resume turn
     # that quotes the instruction quotes the one that names those branches.
