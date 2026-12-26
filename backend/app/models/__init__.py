@@ -6205,6 +6205,11 @@ class Ruling(Base):
     agent_id: Mapped[str] = mapped_column(String, default="", server_default="")
     model: Mapped[str] = mapped_column(String, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # GRPH-3111: chosen at random when recorded; the text is read by nobody until the question
+    # is answered. `outcome` is accepted | answered_differently | passed_on once it is.
+    answer_first: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    outcome: Mapped[str] = mapped_column(String, default="", server_default="")
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("item_id", "question_version", name="uq_ruling_item_version"),

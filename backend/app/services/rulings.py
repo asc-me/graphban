@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -25,6 +26,11 @@ from app.models import Agent, Item, Ruling
 from app.services import waits as waits_svc
 
 KINDS = ("recommend", "decline")
+
+#: One question in this many is answered by the person before its recommendation is shown
+#: (owner decision 2026-12-25). Drawn once, when the recommendation is recorded.
+ANSWER_FIRST_ONE_IN = 5
+OUTCOMES = ("accepted", "answered_differently", "passed_on")
 
 #: What the person reads on a recommendation that cites nothing.
 NOTHING_RECORDED = ("Nothing recorded decides this question: this recommendation is the "
@@ -47,6 +53,25 @@ class AlreadyRecommended(RulingRefused):
 class PartyRefused(RulingRefused):
     """The agent asked the question, or built or reviewed the item that waits on it
     (rule `ruling.not_by_a_party`, GRPH-3109)."""
+
+
+class AcceptNeedsPerson(RulingRefused):
+    """Accepting a recommendation is a signed-in person's act: an agent or an API key cannot
+    (rule `ruling.accept_by_person`, GRPH-3111)."""
+
+
+class QuestionChanged(RulingRefused):
+    """The question or its options changed since the page loaded, so Accept is refused and the
+    page shows the new version (rule `ruling.accept_current_version`)."""
+
+    def __init__(self, message: str, version: str):
+        super().__init__(message)
+        self.version = version
+
+
+class SaysSameNeeded(RulingRefused):
+    """The person answered first and the two answers are not both one of the options: nothing
+    is recorded until they say whether they mean the same."""
 
 
 def parties(db: Session, wait: Item) -> set[str]:
@@ -105,27 +130,71 @@ def _model_of(db: Session, agent_id: str) -> str:
     return str(caps.get("model") or "")
 
 
-def to_dict(row: Ruling, current_version: str | None = None) -> dict:
+def to_dict(row: Ruling, current_version: str | None = None, *, answered: bool = False) -> dict:
+    """One recommendation as a read returns it. A row chosen to be answered first is a bare
+    stub until the question is answered (`answered`): no read returns its text before then, to
+    anybody, the arbiter that wrote it included (GRPH-3111)."""
     out = {
         "id": row.id, "kind": row.kind, "question_version": row.question_version,
-        "question": row.question, "options": list(row.options or []),
-        "option": row.option, "text": row.text, "reason": row.reason,
-        "would_change": row.would_change, "sources": list(row.sources or []),
-        "nothing_recorded": row.nothing_recorded, "agent_id": row.agent_id,
-        "model": row.model,
+        "answer_first": bool(row.answer_first), "outcome": row.outcome or "",
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
+    if row.answer_first and not answered:
+        out["hidden"] = True
+    else:
+        out.update({
+            "hidden": False, "question": row.question, "options": list(row.options or []),
+            "option": row.option, "text": row.text, "reason": row.reason,
+            "would_change": row.would_change, "sources": list(row.sources or []),
+            "nothing_recorded": row.nothing_recorded, "agent_id": row.agent_id,
+            "model": row.model,
+        })
     if current_version is not None:
         out["out_of_date"] = row.question_version != current_version
     return out
 
 
-def for_item(db: Session, item: Item) -> list[dict]:
-    """Every recommendation on this wait, oldest first, each saying whether it is out of date."""
-    rows = db.scalars(select(Ruling).where(Ruling.item_id == item.id)
-                      .order_by(Ruling.id)).all()
+def _answered(item: Item) -> bool:
+    return item.status == "done" or bool(_decision(item).get("answer"))
+
+
+def _draw_answer_first() -> bool:
+    """One question in `ANSWER_FIRST_ONE_IN`, at random, when the recommendation is recorded."""
+    return secrets.randbelow(ANSWER_FIRST_ONE_IN) == 0
+
+
+def rows_for(db: Session, items: list[Item]) -> dict[str, list[Ruling]]:
+    """Every wait's recommendations in one statement, for a list that renders many."""
+    out: dict[str, list[Ruling]] = {it.id: [] for it in items}
+    if out:
+        for r in db.scalars(select(Ruling).where(Ruling.item_id.in_(list(out)))
+                            .order_by(Ruling.id)).all():
+            out[r.item_id].append(r)
+    return out
+
+
+def for_item(db: Session, item: Item, rows: list[Ruling] | None = None) -> list[dict]:
+    """Every recommendation on this wait, oldest first, each saying whether it is out of date.
+    One chosen to be answered first is hidden until the wait is answered."""
+    if rows is None:
+        rows = db.scalars(select(Ruling).where(Ruling.item_id == item.id)
+                          .order_by(Ruling.id)).all()
     current = question_version(item)
-    return [to_dict(r, current) for r in rows]
+    answered = _answered(item)
+    return [to_dict(r, current, answered=answered) for r in rows]
+
+
+def current_for_person(db: Session, item: Item, rows: list[Ruling] | None = None) -> dict:
+    """What the Triage row shows beside the question: this version's recommendation (hidden when
+    answer-first and still open), the arbiter's tries and why it left the question to the
+    person. Only the current version of the question is shown."""
+    version = question_version(item)
+    out = [r for r in for_item(db, item, rows) if r["question_version"] == version]
+    d = _decision(item)
+    left = d.get("arbiter_left_to_person")
+    return {"question_version": version, "rulings": out, "arbiter_tries": _tries(item, version),
+            "arbiter_left_to_person": left if isinstance(left, dict)
+            and left.get("question_version") == version else None}
 
 
 def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
@@ -194,6 +263,7 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
         question=question, options=options, kind=kind, option=option, text=text,
         reason=reason, would_change=would_change, sources=resolved, nothing_recorded=note,
         agent_id=agent or "", model=_model_of(db, agent),
+        answer_first=kind == "recommend" and _draw_answer_first(),
     )
     try:
         with db.begin_nested():
@@ -346,3 +416,93 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     left = d.get("arbiter_left_to_person") or {}
     return {"wait": wait.key, "try": entry,
             "left_to_person": left if left.get("question_version") == version else None}
+
+
+# ---- the person's answer (GRPH-P153 "The person's answer", GRPH-3111) --------------------------
+#
+# `waits.answer_wait` calls these inside the transaction that holds the wait's row lock, so the
+# version check on Accept and the write of the outcome are made against the question as it is
+# at that moment, never as the page last saw it.
+
+def accept_target(db: Session, wait: Item, ruling_id: int, *, agent: str | None) -> Ruling:
+    """The recommendation a person presses Accept on. An agent cannot; a decline or another
+    wait's recommendation is not acceptable; one still hidden cannot be accepted unread."""
+    if agent:
+        raise AcceptNeedsPerson(
+            "accepting a recommendation is a signed-in person's act; an agent or an API key "
+            "cannot accept one")
+    row = db.get(Ruling, ruling_id)
+    if row is None or row.item_id != wait.id or row.kind != "recommend":
+        raise RulingRefused(f"{ruling_id} is not a recommendation on {wait.key}")
+    if row.answer_first and not _answered(wait):
+        raise RulingRefused("this question is answered first: give an answer, then the "
+                            "recommendation is shown")
+    return row
+
+
+def check_version(locked: Item, row: Ruling, shown_version: str | None) -> None:
+    """On Accept, under the lock: the recommendation and the page must both be on the question
+    as it stands now."""
+    now = question_version(locked)
+    if row.question_version != now or (shown_version and shown_version != now):
+        raise QuestionChanged(
+            f"the question on {locked.key} changed since this page loaded; the new version is "
+            "shown", now)
+
+
+def settle(db: Session, wait: Item, answer: dict, *, accepted: Ruling | None, agent: str | None,
+           says_same: bool | None, can_ask: bool = True) -> Ruling | None:
+    """Store what was done with this version's recommendation, in the answer's transaction:
+    `passed_on` for an agent passing on a session's answer, `accepted` for Accept or an answer
+    that says the same, `answered_differently` otherwise. `can_ask` is false where the person cannot
+    be asked whether they say the same (a console sync): such an answer is `passed_on`.
+    Nothing when there is none."""
+    from app.models import utcnow
+
+    row = accepted
+    if row is None:
+        version = question_version(wait)
+        row = db.scalars(select(Ruling).where(
+            Ruling.item_id == wait.id, Ruling.question_version == version,
+            Ruling.kind == "recommend")).first()
+    if row is None:
+        return None
+    if agent:
+        outcome = "passed_on"
+    elif accepted is not None:
+        outcome = "accepted"
+    else:
+        choice = str(answer.get("choice") or "")
+        both_options = bool(row.options and row.option and choice)
+        if both_options:
+            outcome = "accepted" if choice == row.option else "answered_differently"
+        elif row.answer_first and says_same is None and not can_ask:
+            # A linked console cannot show the recommendation or ask: the answer is kept and
+            # counts as neither (GRPH-3111).
+            outcome = "passed_on"
+        elif row.answer_first:
+            if says_same is None:
+                raise SaysSameNeeded(
+                    "your answer and the recommendation are not both one of the question's "
+                    "options: say whether they mean the same")
+            outcome = "accepted" if says_same else "answered_differently"
+        else:
+            outcome = "answered_differently"
+    row.outcome = outcome
+    row.settled_at = utcnow()
+    return row
+
+
+def unsettle(db: Session, ruling_id: int | None) -> None:
+    """An answer was undone: the recommendation it settled is unsettled again. If it was to be
+    answered first, the person has now seen its text, so it is shown from here on and their next
+    answer is not counted as given before seeing it. Other versions' rows are never touched."""
+    row = db.get(Ruling, ruling_id) if ruling_id else None
+    if row is not None:
+        row.outcome, row.settled_at, row.answer_first = "", None, False
+
+
+def for_answered(db: Session, wait: Item) -> list[dict]:
+    """The recommendations on the version of the question that was answered, never an older one."""
+    version = question_version(wait)
+    return [r for r in for_item(db, wait) if r["question_version"] == version]

@@ -1444,12 +1444,48 @@ export interface TriageRequestRow extends TriageFeedBase {
   suggested_prd?: { id: string; score: number };
 }
 
+/** An arbiter's recommendation on a decision wait (GRPH-3111). `hidden` means it is to be
+ *  answered first: nothing but its existence is sent until the person has answered. */
+export interface TriageRuling {
+  id: number;
+  kind: "recommend" | "decline";
+  question_version: string;
+  answer_first: boolean;
+  hidden: boolean;
+  outcome: "" | "accepted" | "answered_differently" | "passed_on";
+  out_of_date?: boolean;
+  option?: string;
+  text?: string;
+  reason?: string;
+  would_change?: string;
+  sources?: { kind: string; ref?: string; quote?: string }[];
+  nothing_recorded?: string;
+  model?: string;
+}
+
+/** One arbiter child on the current version of a question. `same_model` is false when either model is blank. */
+export interface TriageArbiterTry {
+  n: number;
+  model: string;
+  asker_model: string;
+  same_model: boolean;
+  ended: string;
+}
+
 export interface TriageBlockerRow extends TriageFeedBase {
   kind: "blocker";
   owner: string | null;
   blocked_seconds: number;
   reason: string;
-  decision?: { question: string; options: string[] };
+  decision?: {
+    question: string;
+    options: string[];
+    /** Present on a feed from a server with the arbiter (GRPH-3111): only the current version's. */
+    question_version?: string;
+    rulings?: TriageRuling[];
+    arbiter_tries?: TriageArbiterTry[];
+    arbiter_left_to_person?: { reason: string } | null;
+  };
   question_state?: QuestionState;
   /** Handed to a person but no one with access could be alerted (P75 D6). */
   nobody_alerted?: boolean;
@@ -1492,6 +1528,8 @@ export interface TriageAnsweredRow extends TriageFeedBase {
   /** "answered by <person>" or "answered from <source> by <agent>". */
   answered_by: string;
   drain: DrainNote;
+  /** The recommendation made on the question, shown now it is answered (GRPH-3111). */
+  rulings?: TriageRuling[];
   /** The ticket the answered question blocked, so an alert's ticket key still finds the row (GRPH-1655). */
   blocks?: { id: string; title: string };
 }

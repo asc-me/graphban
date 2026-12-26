@@ -698,7 +698,9 @@ def carries_own_work(db: Session, item: Item) -> bool:
 def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: str | None = None,
                 actor=None, surface: str = "rest", agent: str | None = None,
                 source: dict | None = None, needs_person: bool = False,
-                proposal_id: str | None = None, defer=None) -> dict:
+                proposal_id: str | None = None, defer=None,
+                accept_ruling: int | None = None, shown_version: str | None = None,
+                says_same: bool | None = None) -> dict:
     """Record the answer on a decision wait, mark it done, and release what waited on it.
 
     An item that asks its own question (`carries_own_work`) is not marked done: the answer is
@@ -733,6 +735,14 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
         handed = hand_to_person(db, wait)
         return {"wait": wait.key, "needs_person": True, "released": [], "handed": handed["handed"]}
     src = _resolve_source(db, source) if agent else None
+    accepted = None
+    if accept_ruling is not None:
+        # Accept answers with the recommendation's own words (GRPH-3111). The version check is
+        # made below, under the row lock; this only reads which answer is being accepted.
+        from app.services import rulings as rulings_svc
+
+        accepted = rulings_svc.accept_target(db, wait, accept_ruling, agent=agent)
+        choice, text = accepted.option, accepted.text
     choice, text = (choice or "").strip(), (text or "").strip()
     if not choice and not text:
         raise ValueError("an answer needs a chosen `option` or free `text`")
@@ -777,6 +787,18 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     if locked.status == "done" or decision.get("answer"):
         db.rollback()
         raise ActionRefused(f"{wait.key} is already answered")
+    from app.services import rulings as rulings_svc
+
+    try:
+        if accepted is not None:
+            rulings_svc.check_version(locked, accepted, shown_version)
+            answer["recommendation"] = {"id": accepted.id,
+                                        "question_version": accepted.question_version}
+        settled = rulings_svc.settle(db, locked, answer, accepted=accepted, agent=agent,
+                                     says_same=says_same, can_ask=surface != "sync")
+    except rulings_svc.RulingRefused:
+        db.rollback()
+        raise
     wait.decision = {**decision, "answer": answer, "notify": notify, "notified": []}
     # Through `update_item`, the one gated writer of `done`: it clears a typed wait without an
     # attestation and releases its dependents (`release_waiters`).
@@ -800,6 +822,8 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     released = [d.key for d, b in touched.values()
                 if d is not wait and b["status"] == "blocked" and d.status != "blocked"]
     answer_meta = {"released": released}
+    if settled is not None:
+        answer_meta["ruling"] = settled.id
     if proposal_id:
         # The cloud proposal that answered this wait. The actor type is cloud
         # only for that path; a person answering from the box stays `user`.
@@ -1015,6 +1039,10 @@ def undo(db: Session, item_id: str, *, actor=None, surface: str = "rest") -> dic
                 f"{item.key} changed after `{last.action}`; undo is only for the latest change")
     for i, row in rows.items():
         _restore(row, snaps[i]["before"])
+    if last.action == "blocker.answer":
+        from app.services import rulings as rulings_svc
+
+        rulings_svc.unsettle(db, (last.meta or {}).get("ruling"))
     ev = Event(
         actor_type="user", actor_id=getattr(actor, "id", "") or "",
         actor_label=getattr(actor, "handle", "") or getattr(actor, "name", "") or "",
