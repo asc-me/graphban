@@ -42,6 +42,7 @@ export const keys = {
   events: (q: EventsQuery) => ["events", q.projectId ?? "", q] as const,
   requests: ["requests"] as const,
   apiKeys: ["api-keys"] as const,
+  oauthConnections: ["oauth-connections"] as const,
   prds: ["prds"] as const,
   prd: (id: string) => ["prd", id] as const,
   prdWatcherOptIn: (id: string) => ["prd-watcher-opt-in", id] as const,
@@ -2806,6 +2807,23 @@ export function useOAuthDecision(req: OAuthAuthorizeRequest) {
     }),
     deny: useMutation({ mutationFn: () => api.oauthDeny(req) }),
   };
+}
+
+/** GRPH-3076: connected MCP clients beside the API keys. */
+export function useOAuthConnections() {
+  return useQuery({ queryKey: keys.oauthConnections, queryFn: async () => (await api.oauthConnections()).connections });
+}
+
+/** End one connection; its tokens stop working at once, and its key leaves the key list. */
+export function useEndOAuthConnection() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.endOAuthConnection(id),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.oauthConnections });
+      void qc.invalidateQueries({ queryKey: keys.apiKeys });
+    },
+  });
 }
 
 /** Tier 2/3: upload, Let's Encrypt, stop using, and the redirect switch. Each returns the new status. */

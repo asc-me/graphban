@@ -19,6 +19,12 @@ Approval (GRPH-3070, P148): `GET /api/oauth/authorize` hands the client's reques
 app's approval page (`/oauth/authorize`). The page asks `POST /api/oauth/authorize/request`
 what to show and approves with `POST /api/oauth/authorize`. Both need a signed-in session:
 an API key cannot approve.
+
+Managing connections (GRPH-3076, P148): `GET /api/oauth/connections` lists the live
+connections a signed-in person may manage — the ones they approved and every one on a project
+they administer — and `DELETE /api/oauth/connections/{id}` ends one: its access token, refresh
+token and any unused code stop working at once. Both need a signed-in session; an API key and
+an MCP sign-in token are refused.
 """
 from __future__ import annotations
 
@@ -33,7 +39,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db import get_db
 from app.errors import Refused
-from app.models import Project, User, utcnow
+from app.models import OAuthConnection, Project, User, utcnow
 from app.security import authz
 from app.security.apikey import is_api_key
 from app.security.deps import get_current_user
@@ -277,6 +283,34 @@ def deny(body: AuthorizeRequest, request: Request, db: Session = Depends(get_db)
     _checked(db, addr, body)
     return {"redirect_to": _back_to_client(
         body.redirect_uri, {"error": "access_denied", "state": body.state, "iss": addr})}
+
+
+#: The registry rule (`services/rules.py`) a refused ending names.
+END_RULE = "keys.signin_end_connection"
+
+
+@router.get("/api/oauth/connections")
+def list_connections(db: Session = Depends(get_db), user: User = Depends(_signed_in_person)):
+    """Connected MCP clients beside the person's API keys: client, person, project, access
+    and last use. Each row says whether the caller approved it; every row listed they can end."""
+    return {"connections": oauth_tokens.list_connections(db, user.id)}
+
+
+@router.delete("/api/oauth/connections/{connection_id}")
+def end_connection(connection_id: str, db: Session = Depends(get_db),
+                   user: User = Depends(_signed_in_person)):
+    """End one connection. Only its approver or an owner/admin of its project may; anybody
+    else who can see the project gets 403, and a connection they cannot see is 404."""
+    conn = db.get(OAuthConnection, connection_id)
+    if conn is None or conn.revoked_at is not None or not (
+            conn.user_id == user.id or authz.can_read(db, user.id, conn.project_id)):
+        raise HTTPException(404, "connection not found")
+    if not oauth_tokens.can_end(db, user.id, conn):
+        raise Refused(403, "only the person who approved this connection, or an admin of its "
+                           "project, can end it", rule_id=END_RULE,
+                      hint="ask the person who approved it or a project admin")
+    oauth_tokens.end_connection(db, conn, "person", user_id=user.id)
+    return {"ended": connection_id}
 
 
 class MetadataDocumentsIn(BaseModel):

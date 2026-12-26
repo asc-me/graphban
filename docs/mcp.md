@@ -120,8 +120,53 @@ mcp_servers:
 }
 ```
 
-Every client authenticates the same way: the key in an `X-API-Key` header (or
+Every client above authenticates the same way: the key in an `X-API-Key` header (or
 `Authorization: Bearer`), against a URL reachable **from where the agent runs**.
+
+### Connecting by address and signing in (GRPH-P148)
+
+A client that has no place for a header — one whose "Add MCP server" form takes only a name
+and an address, and offers **Sign In** — connects by address instead:
+
+1. Give the client the box's MCP sign-in address with `/api/mcp` on the end, for example
+   `https://graphban.local:8443/api/mcp`. It must be `https://` and carry nothing in the query
+   string. The address is the one under **Settings → This box → HTTPS → MCP sign-in address**
+   ([https.md](https.md#the-mcp-sign-in-address)); over plain HTTP there is no sign-in.
+2. The client finds the sign-in documents from the 401 and opens the approval page in your
+   browser. Sign in to Graphban there if you are not already.
+3. Check the client's name (it is the client's own, not verified) and its return address, pick
+   **one** project, and choose read-only (the default) or read and write. Write is offered only
+   on a project you can write to.
+4. The client gets a 30-minute access token and renews it by itself. A connection unused for 30
+   days ends, and you are told 7 days before.
+
+A signed-in client acts as you, in the one project you picked, with the access you chose. It
+holds no planner, worker or reviewer role ([below](#tool-tiers)). Fleet supervisors, seats and CI
+keep using API keys.
+
+**Trusting a box with its own certificate authority.** A self-hosted box on its own
+certificate (tier 1 in [https.md](https.md#the-three-tiers)) is trusted by nothing until you
+install its authority, `graphban-box-ca.crt` from **Settings → This box → HTTPS** or
+`/api/https/ca.crt`. Install it on every device that takes part in the sign-in, following
+[https.md](https.md#trusting-the-box-on-each-device-tier-1):
+
+- **the machine that runs the client** — it calls `/api/mcp` and the token endpoint, and fails
+  with a certificate error until it trusts the box. A client that bundles its own certificate
+  store (Node-based clients, for example) may ignore the system store: point it at the file,
+  e.g. `NODE_EXTRA_CA_CERTS=/path/to/graphban-box-ca.crt` for a Node client;
+- **the device whose browser shows the approval page** — if you open the sign-in link on a
+  phone, the phone must trust the box too.
+
+A box on an uploaded or Let's Encrypt certificate (tiers 2 and 3) needs none of this.
+
+**Managing connections.** **Settings → API Keys → Connected clients** lists each connection
+beside your keys: the client, the person who approved it, the project, its access (read, or
+read and write) and when it was last used. You see the connections you approved and, on a
+project you own or administer, everybody's. **End** stops it at once: its access token fails on
+the client's next call, and its refresh token and any unused code stop working too. Only the
+person who approved a connection, or an owner or admin of its project, can end it
+(`keys.signin_end_connection`). The endpoints are `GET /api/oauth/connections` and
+`DELETE /api/oauth/connections/{id}`, signed-in session only ([api-reference.md](api-reference.md)).
 
 ## Tool tiers
 
