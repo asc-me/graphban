@@ -9,6 +9,7 @@ read the event JSON on stdin, and write a JSON decision on stdout.
 | `sessionStart`  | `gb_session_start.py`  | Injects the operating-loop primer as `additional_context` (+ a live `get_context` snapshot when `GRAPHBAN_MCP_URL`/`GRAPHBAN_API_KEY` are set). |
 | `afterFileEdit` | `gb_after_file_edit.py`| **Warns** when an edited file is outside the claimed item's touchpoints. |
 | `stop`          | `gb_stop.py`           | Best-effort `followup_message` nudging `update_item(review)` + `extract_lessons`. |
+| `afterMCPExecution`, `postToolUseFailure` | `gb_stop.py` | Records a failed **Graphban** tool call for this turn. The next `stop` names the `graphban-report` skill and says the hook filed nothing. A failed command or test in the project being built, or another MCP server's tool, records nothing. The hook never posts. |
 
 ## Honest limits (why these hooks and not others)
 
@@ -22,6 +23,17 @@ read the event JSON on stdin, and write a JSON decision on stdout.
 - **Context injection lives at `sessionStart`, not `beforeSubmitPrompt`.**
   `beforeSubmitPrompt` can only allow/block; only `sessionStart` returns
   `additional_context`.
+
+## The report pointer (GRPH-P87)
+
+`gb_stop.py` keeps a small marker per conversation in the temp dir (override with
+`GRAPHBAN_TOOL_FAILURE_FILE`) when a Graphban tool call failed. Every stop clears it; a marker
+from an earlier turn (another `generation_id`) is dropped unread. The message only points at
+the skill: the agent files with `graphban-report`, or not at all. The hook does not read what
+the user wrote. Grok runs the same script on `PostToolUse` (matcher `graphban|agentledger`)
+and `Stop`, where it answers `{"decision": "block", "reason": ...}` and stays quiet when
+`stop_hook_active` is set. gbagent has no stop event, so `orient.py` appends the same message
+to a failed Graphban call's result. Best-effort, like the rest of this hook.
 
 ## The claim manifest
 

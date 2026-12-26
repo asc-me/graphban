@@ -252,3 +252,86 @@ def test_after_file_edit_handler_stays_local():
     src = (REPO / ".cursor/hooks/gb_after_file_edit.py").read_text().lower()
     for banned in ("http", "urllib", "requests", "graphban_mcp_url"):
         assert banned not in src
+
+
+# --- GRPH-P87 Hook: a failed Graphban tool call points at the report skill ---------------
+
+STOP = ".cursor/hooks/gb_stop.py"
+
+
+def _turn(tmp_path, *calls, stop=None):
+    """Run the recording events then the stop event of one turn; return the stop's answer."""
+    env = {"GRAPHBAN_TOOL_FAILURE_FILE": str(tmp_path / "failure.json"),
+           "GRAPHBAN_MCP_URL": "", "AGENTLEDGER_MCP_URL": ""}
+    for call in calls:
+        assert _run(STOP, call, env=env) == {}
+    return _run(STOP, stop or {"hook_event_name": "stop", "status": "completed",
+                               "loop_count": 0, "generation_id": "g1"}, env=env)
+
+
+def _failed_mcp(tool="mcp__graphban__claim_next", gen="g1"):
+    return {"hook_event_name": "afterMCPExecution", "tool_name": tool, "generation_id": gen,
+            "result_json": json.dumps({"isError": True, "content": [
+                {"type": "text", "text": json.dumps({"error": "lease expired"})}]})}
+
+
+def test_a_failed_graphban_call_names_the_skill_and_says_nothing_was_filed(tmp_path):
+    out = _turn(tmp_path, _failed_mcp())
+    msg = out["followup_message"]
+    assert "graphban-report" in msg and "filed nothing" in msg
+    assert "update_item" in msg  # the review nudge still rides a completed stop
+    # Cursor's postToolUseFailure, a server named by url, and Grok's Stop all reach it too.
+    fail = {"hook_event_name": "postToolUseFailure", "tool_name": "claim_next",
+            "url": "https://graphban.example/mcp", "error_message": "timeout"}
+    assert "graphban-report" in _turn(tmp_path, fail, stop={"status": "error"})["followup_message"]
+    grok = _turn(tmp_path, {"hook_event_name": "PostToolUse", "tool_name": "graphban__get_item",
+                            "session_id": "s", "tool_response": {"isError": True}},
+                 stop={"hook_event_name": "Stop", "session_id": "s"})
+    assert grok["decision"] == "block" and "graphban-report" in grok["reason"]
+
+
+def test_a_project_failure_or_a_successful_call_produces_no_message(tmp_path):
+    shell = {"hook_event_name": "postToolUseFailure", "tool_name": "Shell",
+             "command": "pytest -q", "error_message": "1 failed"}
+    other = _failed_mcp(tool="mcp__github__create_issue")
+    ok = {"hook_event_name": "afterMCPExecution", "tool_name": "mcp__graphban__claim_next",
+          "result_json": json.dumps({"claimed": False, "item": None})}
+    out = _turn(tmp_path, shell, other, ok)
+    assert "graphban-report" not in out["followup_message"]
+    assert _turn(tmp_path, shell, stop={"status": "error"}) == {}
+
+
+def test_a_user_describing_a_defect_with_no_failed_tool_produces_no_message(tmp_path):
+    prompt = {"hook_event_name": "beforeSubmitPrompt",
+              "prompt": "graphban is broken, claim_next keeps failing"}
+    out = _turn(tmp_path, stop={"hook_event_name": "stop", "status": "completed",
+                                "loop_count": 0, "prompt": prompt["prompt"]})
+    assert "graphban-report" not in out["followup_message"]
+
+
+def test_the_message_is_for_this_turn_and_cleared_at_stop(tmp_path):
+    stale = _turn(tmp_path, _failed_mcp(gen="g0"))
+    assert "graphban-report" not in stale["followup_message"]
+    assert "graphban-report" in _turn(tmp_path, _failed_mcp())["followup_message"]
+    again = _turn(tmp_path)  # the next turn, nothing failed
+    assert "graphban-report" not in again["followup_message"]
+    grok_loop = _turn(tmp_path, _failed_mcp(), stop={"hook_event_name": "Stop",
+                                                     "stop_hook_active": True})
+    assert grok_loop == {}
+
+
+def test_the_hook_never_posts():
+    src = (REPO / STOP).read_text().lower()
+    for banned in ("import urllib", "import requests", "http.client", "import socket",
+                   "report_graphban_issue("):
+        assert banned not in src
+
+
+def test_the_failure_hook_is_wired_in_cursor_and_grok():
+    cfg = json.loads(HOOKS_JSON.read_text())
+    for event in ("afterMCPExecution", "postToolUseFailure", "stop"):
+        assert f"python3 {STOP}" in [e["command"] for e in cfg["hooks"][event]], event
+    grok = json.loads((REPO / ".grok/hooks/graphban-claim-manifest.json").read_text())["hooks"]
+    assert any(g["hooks"][0]["command"].endswith("gb_stop.py") and "graphban" in g["matcher"]
+               for g in grok["PostToolUse"])
+    assert grok["Stop"][0]["hooks"][0]["command"].endswith("gb_stop.py")
