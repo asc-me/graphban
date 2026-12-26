@@ -744,17 +744,14 @@ def arbiter_key_alive(db: Session, row: ApiKey) -> bool:
     Alive while its seat is (`unused` or `consumed`) AND its question is still open: not
     `done`, no recorded answer, and still there.
     """
-    from app.models import Enrolment, Item
+    from app.models import Enrolment
     from app.services.fleet import enrolment_state
+    from app.services.rulings import question_open
 
     seat = db.get(Enrolment, row.arbiter_seat_id)
     if seat is None or enrolment_state(seat) not in ("unused", "consumed"):
         return False
-    question = db.get(Item, row.arbiter_question_id) if row.arbiter_question_id else None
-    if question is None or question.status == "done":
-        return False
-    decision = question.decision if isinstance(question.decision, dict) else {}
-    return not decision.get("answer")
+    return question_open(db, row.arbiter_question_id)
 
 
 def verify_api_key(db: Session, raw: str) -> ApiKey | None:

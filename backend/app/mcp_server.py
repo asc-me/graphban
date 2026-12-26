@@ -3659,9 +3659,7 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if key.arbiter_seat_id:
         authz.require_arbiter_key_call(db, key, name, args,
                                        _agent_for_call(db, key, args, session_id))
-        if name in ("search_items", "search_memory"):
-            # Pinned to the question's project, so a project link cannot widen the read.
-            args = {**args, "project_id": authz.arbiter_project(db, key)}
+        args = authz.arbiter_key_args(db, key, name, args)
     # Authority: a key's declared scopes ∩ its owner's memberships bound every call
     # (a key never out-ranks the user who minted it). `project_id` args can select
     # among in-scope projects but can no longer escape the scope.
@@ -3859,11 +3857,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     call = ToolCall(db=db, name=name, args=args, key=key, session_id=session_id,
                     defer=defer, scope_out=scope_out, readable=readable,
                     allowed=allowed, pid=pid)
-    if key.arbiter_seat_id and name == "get_context":
-        # GRPH-3109. The same narrowing as a review-seat key: never the readable projects,
-        # pending project links or the maintenance line.
-        full = handler(call)
-        return {k: full.get(k) for k in _REVIEW_SEAT_CONTEXT}
+    if key.arbiter_seat_id:
+        # GRPH-3109. Its start-up read is narrowed as a review-seat key's is.
+        narrowed = _arbiter_answer(call, handler)
+        if narrowed is not None:
+            return narrowed
     if key.review_seat_id:
         # GRPH-3087. The start-up reads answer from this key's own seat only.
         narrowed = _review_seat_answer(call, handler)
@@ -3876,6 +3874,16 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
 #: Never the readable projects, pending cross-project links or the maintenance line.
 _REVIEW_SEAT_CONTEXT = ("project_id", "project_name", "repo_url", "key_project_id",
                         "eligible_roles", "scopes", "gitops", "release_channel")
+
+
+def _arbiter_answer(call: ToolCall, handler) -> dict | None:
+    """`get_context` for an arbiter key (GRPH-3109), or None for any other tool: the same
+    fields a review-seat key gets — never the readable projects, pending project links or
+    the maintenance line."""
+    if call.name != "get_context":
+        return None
+    full = handler(call)
+    return {k: full.get(k) for k in _REVIEW_SEAT_CONTEXT}
 
 
 def _review_seat_answer(call: ToolCall, handler) -> dict | None:

@@ -68,6 +68,15 @@ def parties(db: Session, wait: Item) -> set[str]:
     return out
 
 
+def question_open(db: Session, item_id: str | None) -> bool:
+    """Is this decision wait still there and unanswered: not `done`, no recorded answer?"""
+    question = db.get(Item, item_id) if item_id else None
+    if question is None or question.status == "done":
+        return False
+    decision = question.decision if isinstance(question.decision, dict) else {}
+    return not decision.get("answer")
+
+
 def _question(item: Item) -> tuple[str, list[str]]:
     d = item.decision if isinstance(item.decision, dict) else {}
     return str(d.get("question") or ""), [str(o) for o in (d.get("options") or [])]

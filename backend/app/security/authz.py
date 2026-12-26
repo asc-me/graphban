@@ -1024,3 +1024,15 @@ def require_arbiter_key_call(db: Session, key: ApiKey, tool: str, args: dict,
     stored = keys_svc.resolve_item(db, ref) or ref if isinstance(ref, str) and ref else None
     if stored != key.arbiter_question_id:
         _arbiter_refused(key, "recommend_ruling recommends only on this key's own question")
+
+
+#: Searches an arbiter key makes, pinned to its question's project.
+ARBITER_KEY_PINNED = frozenset({"search_items", "search_memory"})
+
+
+def arbiter_key_args(db: Session, key: ApiKey, tool: str, args: dict) -> dict:
+    """The arguments an arbiter key's call runs with (GRPH-3109): a search is pinned to the
+    question's project, so a project link cannot widen the read. Others are unchanged."""
+    if not key.arbiter_seat_id or tool not in ARBITER_KEY_PINNED:
+        return args
+    return {**args, "project_id": arbiter_project(db, key)}
