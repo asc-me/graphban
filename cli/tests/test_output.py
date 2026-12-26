@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -285,6 +286,40 @@ def test_an_unmatched_project_names_the_value_its_source_and_what_could_be_meant
     got = capsys.readouterr()
     assert got.out == ""
     _names_the_value(got.err, source)
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_doctor_names_an_unmatched_project_its_source_and_keeps_checking(
+        unmatched, monkeypatch, capsys, source):
+    """GRPH-3105: doctor's project check said only `nosuch: project not found`."""
+    from gban import cli as cli_mod
+
+    run = unmatched(source)
+
+    class Server:
+        def call(self, method, path, body=None, **kw):
+            if path.startswith("/api/fleet?"):
+                raise cli_mod.doctor_mod.Refused(404, "project not found")
+            return {"email": "t@example.com"}
+
+    monkeypatch.setattr(cli_mod.doctor_mod, "authenticated", lambda url, **kw: Server())
+    monkeypatch.setattr(cli_mod.doctor_mod, "local", lambda *a: [
+        cli_mod.doctor_mod._line("local", cli_mod.doctor_mod.PASS, "ran anyway", "yes")])
+    code = run(["doctor", "--no-report", "--json"])
+    lines = json.loads(capsys.readouterr().out)["lines"]
+    checks = [l for l in lines if l["name"] == "project"]
+    assert [l["status"] for l in checks] == [cli_mod.doctor_mod.FAIL]
+    detail = checks[0]["detail"]
+    assert f"'nosuch', from {source}," in detail
+    assert "p00 (T00)" in detail and "p09 (T09)" in detail
+    assert "p10" not in detail and "and 2 more" in detail
+    assert any(l["name"] == "ran anyway" for l in lines)
+    assert code == 1
+
+    assert run(["doctor", "--no-report"]) == 1
+    text = " ".join("".join(capsys.readouterr()).split())
+    assert f"named by {source})" in text
+    assert "and 2 more" in text
 
 
 @pytest.mark.parametrize("source", SOURCES)
