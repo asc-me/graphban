@@ -642,6 +642,11 @@ def search_docs(
             ("reference",) if include_reference else ())
     include_baselines = "prd" in search
     statuses = {x.strip() for x in (status or "").split(",") if x.strip()}
+    # A retired baseline is history, not the spec, and its text may not be in the document a
+    # hit opens (GRPH-3148). Under `kinds` it is searched only when `status` names
+    # `superseded`; `draft` does not let it in. The older `include_drafts` flag keeps its
+    # coupling when no kinds are named.
+    include_superseded = "superseded" in statuses if named is not None else include_drafts
 
     def lexical(hit: dict) -> tuple[int, int]:
         """(distinct query terms present, total occurrences). Distinct terms come first, so a
@@ -682,7 +687,7 @@ def search_docs(
     for c, doc in rows:
         if doc is None:  # PRD baseline chunk
             st = "baseline" if c.governing else "superseded"
-            if st == "superseded" and not include_drafts:
+            if st == "superseded" and not include_superseded:
                 continue
             if st == "baseline" and not include_baselines:
                 continue
@@ -709,7 +714,7 @@ def search_docs(
                 verdicts[doc.id] = spec_alignment.approved(db, doc)
             st = _doc_status(doc, c, verdicts[doc.id])
             if st in ("draft", "superseded"):
-                if not include_drafts:
+                if not include_drafts or (st == "superseded" and not include_superseded):
                     continue
             elif not include_design:
                 continue
