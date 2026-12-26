@@ -2663,6 +2663,11 @@ def review_block_reason(db: Session, *, agent_id: str, project_id: str | None = 
     stmt = select(Item).where(Item.status == "review")
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
+    # GRPH-3087. The same narrowing as `claim_review`: a review-seat key's reason is about
+    # its own item, never the queue it may not read.
+    seat_item = review_seat_item(db, me)
+    if seat_item is not None:
+        stmt = stmt.where(Item.id == seat_item)
     taken = []
     unmet: list[tuple[str, frozenset[str]]] = []
     for it in db.scalars(stmt).all():
@@ -3161,6 +3166,11 @@ def review_withheld(db: Session, *, agent_id: str, project_id: str | None = None
     stmt = select(Item).where(Item.status == "review")
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
+    # GRPH-3087. A review-seat key is told about its own item only: naming the rest of the
+    # queue would read items it may not read.
+    seat_item = review_seat_item(db, me)
+    if seat_item is not None:
+        stmt = stmt.where(Item.id == seat_item)
     declined = set(skip or [])
     out: list[dict] = []
     for it in db.scalars(stmt.order_by(Item.sort_order, Item.number)).all():
@@ -3172,6 +3182,20 @@ def review_withheld(db: Session, *, agent_id: str, project_id: str | None = None
             out.append({"item": it.key or it.id, "title": it.title or "",
                         "rule": why[0], "reason": why[1]})
     return out
+
+
+def review_seat_item(db: Session, agent: Agent | None) -> str | None:
+    """The one item `agent`'s credential may review, when it is a review-seat key (GRPH-3087).
+
+    None for every other agent: an ordinary key, or no agent at all.
+    """
+    if agent is None or not agent.api_key_id:
+        return None
+    key = db.get(ApiKey, agent.api_key_id)
+    if key is None or not key.review_seat_id:
+        return None
+    # A bound key with no item reviews nothing; a sentinel no item id equals.
+    return key.review_item_id or ""
 
 
 def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
@@ -3208,6 +3232,11 @@ def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
     bench_only = bench_svc.review_restriction(db, agent_id)
     if bench_only is not None:
         stmt = stmt.where(Item.id.in_(bench_only)) if bench_only else stmt.where(False)
+    # GRPH-3087. An agent on a review-seat key is handed its own item or nothing, never the
+    # head of the queue.
+    seat_item = review_seat_item(db, me)
+    if seat_item is not None:
+        stmt = stmt.where(Item.id == seat_item)
     candidates = [
         it for it in db.scalars(stmt.order_by(Item.sort_order, Item.number)).all()
         # Declined this round — see `claim_next`. A reviewer that must refuse the top item
@@ -4770,6 +4799,22 @@ def _red_at(arrived: list, head: str) -> tuple[dict, list[str]] | None:
     return None
 
 
+#: What `scripts/attest_ci.py` writes in a failed receipt when it names the failing tests, says
+#: why it could not, or says a job was killed and so has none (GRPH-3088).
+CI_RED_CAUSE_MARKS = ("first failing tests: ", "no failing test named: ", "timed out: ")
+
+
+def _red_cause(why: list[str]) -> str:
+    """The failure details CI wrote, plus a plain statement when they name no failing test and
+    give no reason. A job name alone reads as complete and is not (GRPH-3088)."""
+    if not why:
+        return "CI named no failing job and no failing test, and did not say why"
+    text = "; ".join(why)
+    if any(mark in text for mark in CI_RED_CAUSE_MARKS):
+        return text
+    return f"{text}; CI's receipt names no failing test and does not say why"
+
+
 def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str | None,
                        lease_seconds: int = DEFAULT_LEASE_SECONDS) -> bool:
     """Bounce a row parked `not_yet_unchanged` when CI answers red on the held head (GRPH-2025).
@@ -4803,7 +4848,7 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
         return False
     att, why = red
     run = str(att.get("run_ref") or "") or "no run url recorded"
-    jobs = "; ".join(why) if why else "CI named no failing job"
+    jobs = _red_cause(why)
     hold = WITHHELD_REVIEW_WAIT if saved.get("head") == held_head else WITHHELD_NOT_YET
     reason = (f"{CI_RED_BOUNCE_PREFIX} {items_svc.CI_PREDICATE} failed at {held_head[:12]}, "
               f"the head reviewers held for CI ({hold}) — failing: {jobs}; "
@@ -5125,6 +5170,12 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
             "with extra steps. Redeem your own enrolment seat at register_agent, or declare "
             "a distinct capabilities.instance, or use a per-role credential"
         )
+    # GRPH-3051. An outside review whose pull request moved on during the review: the verdict
+    # is saved on the item, nothing is posted, and the item waits for a review of the new head.
+    from app.services import pr_verdict
+    if pr_verdict.hold_if_stale(db, item, kind=pr_verdict.APPROVE, agent_id=agent_id,
+                                commit=commit, evidence=evidence):
+        return item
     # The adversarial gate (PRD-17 D9). Reviewer and adversary are different jobs and must not
     # become one habit: a reviewer CONVERGES — the queue is three deep and an agent that blocks
     # everything is a bad reviewer — while an adversary DIVERGES, where finding nothing is
@@ -5569,6 +5620,10 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     remember_gate_work(db, item.id, work_before)
     observations_svc.on_sign_off(db, item, fresh)
     observations_svc.on_rules_passed(db, item, SIGN_OFF_RULES, work=rule_work)
+    # GRPH-3051. The approving review on the pull request, after the verdict is committed:
+    # a post that fails is recorded on the item and retried, and never undoes the sign-off.
+    pr_verdict.post_verdict(db, item, kind=pr_verdict.APPROVE, agent_id=agent_id,
+                            commit=commit)
     return item
 
 
@@ -5808,6 +5863,12 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
         refusal = blocks_svc.bounce_refusal(item.description or "", reason)
         if refusal:
             raise ValueError(refusal)
+    # GRPH-3051. The head of an outside review's pull request moved during the review: the
+    # findings are saved on the item, nothing is posted, and it stays in review for the new head.
+    from app.services import pr_verdict
+    if not unmerged and pr_verdict.hold_if_stale(
+            db, item, kind=pr_verdict.REQUEST_CHANGES, agent_id=agent_id, reason=reason):
+        return item
     release_reservations(db, item_id=item.id)
     author = None if needs_tier else item.built_by
     item.status = "next"
@@ -5853,6 +5914,11 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     db.refresh(item)
     from app.services import observations as observations_svc
     observations_svc.on_bounce(db, item)
+    if not unmerged:
+        # GRPH-3051. The review requesting changes, one thread per finding naming a file and
+        # line. Posted after the bounce is committed; a failed post is recorded and retried.
+        pr_verdict.post_verdict(db, item, kind=pr_verdict.REQUEST_CHANGES,
+                                agent_id=agent_id, reason=reason)
     return item
 
 
@@ -7206,9 +7272,48 @@ def _check_fleet_mint_within(asking_key, wanted: Sequence[str], scopes: Sequence
             f"would; a key never out-ranks the key that minted it")
 
 
+def _review_seat_binding(db: Session, *, project_id: str, seat_ref: str, item_ref: str,
+                         role: str, also: Sequence[str], user_id: str,
+                         asking_key) -> tuple:
+    """Check a review-seat key's binding before anything is minted (GRPH-3087).
+
+    Returns `(seat, item)`. A malformed binding is a ValueError (422); asking for a seat
+    this credential did not mint is `FleetMintRefused` (403). The minter is the credential
+    that minted the seat: the API key its minting agent registered on, or the person who
+    issued it from the Fleet view, signed in.
+    """
+    if role != "worker" or any(r != "worker" for r in also):
+        raise ValueError("a review-seat key is a worker key: role is 'worker', with no `also`")
+    seat = db.get(Enrolment, (seat_ref or "").strip()) if (seat_ref or "").strip() else None
+    if seat is None or seat.project_id != project_id:
+        raise ValueError("no such seat in this project")
+    if not seat.review_only:
+        raise ValueError("a review-seat key binds only a review-only seat; this seat may "
+                         "take build work")
+    state = enrolment_state(seat)
+    if state != "unused":
+        raise ValueError(f"that seat is already {state}; a review-seat key needs a seat "
+                         "nobody has registered on")
+    if asking_key is not None:
+        minter = db.get(Agent, seat.minted_by) if seat.minted_by else None
+        mine = minter is not None and minter.api_key_id == asking_key.id
+    else:
+        mine = bool(seat.issued_by) and seat.issued_by == user_id
+    if not mine:
+        raise FleetMintRefused("a review-seat key is minted only by the credential that "
+                               "minted its seat")
+    stored = keys_svc.resolve_item(db, (item_ref or "").strip()) if (item_ref or "").strip() else None
+    item = db.get(Item, stored) if stored else None
+    if item is None or item.project_id != project_id:
+        raise ValueError("a review-seat key names the one item it reviews: no such item in "
+                         "this project")
+    return seat, item
+
+
 def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
                    wave: str, label: str = "", also: Sequence[str] = (),
-                   session_id: str | None = None, asking_key=None) -> tuple:
+                   session_id: str | None = None, asking_key=None,
+                   review_seat: str = "", review_item: str = "") -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
 
     `session_id` is the signed-in session that asked and becomes the key's owner.
@@ -7284,6 +7389,13 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     # which reads as them not existing rather than as a missing grant — the same argument the
     # single-role case makes, applied to the ceiling instead of to the role.
     tiers = ["fleet", "prd"] if any(r in ("planner", ALL_IN_ONE) for r in wanted) else []
+    # GRPH-3087. A key bound to one review-only seat and one item. Checked before the owner
+    # and the bounds so a malformed binding is named whatever else the caller asked for.
+    seat = bound_item = None
+    if (review_seat or "").strip() or (review_item or "").strip():
+        seat, bound_item = _review_seat_binding(
+            db, project_id=project_id, seat_ref=review_seat, item_ref=review_item,
+            role=role, also=also, user_id=user_id, asking_key=asking_key)
     if asking_key is not None:
         # Every refusal comes before anything is minted. The owner first: a key from before
         # owners is told to sign in whatever else it asked for.
@@ -7314,6 +7426,9 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     # a client config silently narrows the posture picked in the UI.
     row.posture = POSTURE_SINGLE if role == ALL_IN_ONE else None
     row.fleet_wave = wave
+    if seat is not None:
+        row.review_seat_id = seat.id
+        row.review_item_id = bound_item.id
     db.commit()
     db.refresh(row)
     return row, plaintext
@@ -8707,6 +8822,20 @@ def check_seats(db: Session, api_key, codes: Sequence[str]) -> dict:
     return {"kind": "seats", "checked": out, "ok": all(r["ok"] for r in out)}
 
 
+def _review_seat_check(db: Session, api_key, codes: Sequence[str]) -> dict:
+    """`check_seats` for a review-seat key (GRPH-3087): its own seat is ok, any other
+    code answers `unknown seat`, the same as a code nobody minted."""
+    out: list[dict] = []
+    for index, code in enumerate(c.strip() for c in codes if (c or "").strip()):
+        seat = db.scalar(select(Enrolment).where(Enrolment.code_hash == _hash_code(code)))
+        if seat is not None and seat.id == api_key.review_seat_id:
+            out.append({"index": index, "seat": seat.code_prefix, "ok": True,
+                        "minted_by": seat.minted_by})
+        else:
+            out.append({"index": index, "seat": "", "ok": False, "reason": "unknown seat"})
+    return {"kind": "seats", "checked": out, "ok": all(r["ok"] for r in out)}
+
+
 def seat_supervision_warning(api_key) -> str | None:
     """Why no supervisor will be able to record this key's seats, or None (GRPH-1648).
 
@@ -9117,6 +9246,14 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
     """
     from app.security import authz
 
+    if getattr(api_key, "review_seat_id", None):
+        # GRPH-3087. A review-seat key posts here only the start-up seat check `gbfleet up`
+        # runs before it starts its child, and only its own seat answers ok.
+        if kind != "seats":
+            raise ObservationError(
+                403, "this credential is limited to one review seat and one item; it "
+                "records no supervisor fact")
+        return _review_seat_check(db, api_key, seats or [])
     if not _supervisor_wave_key(api_key):
         raise ObservationError(
             403,

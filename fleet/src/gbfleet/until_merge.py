@@ -2355,6 +2355,11 @@ def failed_test_summary(repo: Path, branch: str) -> str:
 #: The prefix `merge.reopen_on_red` writes on `bounce_reason` (backend/app/services/fleet.py).
 REOPEN_ON_RED = "merge.reopen_on_red"
 _REOPEN_HEAD = re.compile(r"signed-off head ([0-9a-f]{7,40})")
+#: The server's own bounce of a head reviewers held for CI (`fleet.bounce_on_red_hold`). It is
+#: written from CI's receipt, never from the job logs, so the drain reads those (GRPH-3088).
+#: The drain's bounce opens with the same prefix but not these words, and names its tests.
+_RED_HOLD_HEAD = re.compile(
+    r"^gbfleet CI red: suite_green failed at ([0-9a-f]{7,40}), the head reviewers held for CI")
 
 
 def red_tests_note_marker(head: str) -> str:
@@ -2362,7 +2367,8 @@ def red_tests_note_marker(head: str) -> str:
 
 
 def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = "") -> str | None:
-    """Name the failing tests on an item `merge.reopen_on_red` sent back (GRPH-1458).
+    """Name the failing tests on an item the SERVER sent back for red CI: a signed-off head
+    `merge.reopen_on_red` reopened (GRPH-1458), or a head reviewers held for CI (GRPH-3088).
 
     The server reopens with the failing JOB names only ("failing jobs: fleet, windows"), and
     the resumed child cannot read the log — its sandbox refuses `gh`, and should. `until`
@@ -2378,9 +2384,12 @@ def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = 
     if not isinstance(details, dict):
         return None
     reason = str(details.get("bounce_reason") or "")
-    if not reason.startswith(REOPEN_ON_RED):
+    held = _RED_HOLD_HEAD.match(reason)
+    if not held and not reason.startswith(REOPEN_ON_RED):
         return None
-    m = _REOPEN_HEAD.search(reason)
+    if held and "first failing tests: " in reason:
+        return None  # CI's receipt already named them
+    m = held or _REOPEN_HEAD.search(reason)
     marker = red_tests_note_marker(m.group(1) if m else "")
     for ev in details.get("evidence") or []:
         if isinstance(ev, dict) and str(ev.get("detail") or "").startswith(marker):

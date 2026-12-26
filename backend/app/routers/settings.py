@@ -184,8 +184,11 @@ class AppManifestIn(BaseModel):
     that could widen it would defeat the point of the App being the least drains need.
     """
 
-    org: str
+    #: Blank when `account` is "user": the App is created under the signed-in personal account.
+    org: str = ""
     name: str
+    #: "org" (default) or "user" — a personal account (GRPH-3051).
+    account: str = "org"
 
 
 class AppKeyIn(BaseModel):
@@ -215,11 +218,12 @@ def start_github_app_manifest(body: AppManifestIn, db: Session = Depends(get_db)
     box prepared. That is what keeps a self-hosted box from holding a key someone else owns.
     """
     try:
-        out = github_app.manifest(db, org=body.org, name=body.name, started_by=user.id)
+        out = github_app.manifest(db, org=body.org, name=body.name, started_by=user.id,
+                                  account=body.account)
     except github_app.GitHubAppError as exc:
         raise HTTPException(422, str(exc)) from None
     events_svc.record_user(db, user, action="github_app_manifest", target_type="deployment",
-                           target_id=github_app.SINGLETON_ID, meta={"org": body.org})
+                           target_id=github_app.SINGLETON_ID, meta={"org": body.org, "account": body.account})
     db.commit()
     return out
 

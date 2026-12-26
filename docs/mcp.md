@@ -576,7 +576,9 @@ the `ci` gate job) attests every item a green run's PR names, and needs no secon
 Without them it skips loudly rather than failing the build, and items must be signed off
 by hand.
 A **failed** run is recorded too (GRPH-1410): a `suite_green` attestation with `passed: false`
-naming the failing jobs and first failing tests. `sign_off`/`done` then refuses with "CI failed
+naming the failing jobs and first failing tests. A red job with no test to name says why instead
+(`no failing test named: …`): its log could not be read, or it was read and has no pytest `FAILED`
+line, with the failed step and the runner's error. `sign_off`/`done` then refuses with "CI failed
 at <sha>: …" and says to **bounce** with that failure as the reason, whereas "no CI run has
 reported suite_green" still means CI has not answered yet and is a wait. Fleet keys minted for the **worker** or
 **all-in-one** role carry `gate` for that reason; a planner key does not, because
@@ -603,6 +605,10 @@ flood the corpus it exists to improve.
 > gate keys — and JWT sessions carry no scopes, so a signed-in user may attest through
 > `PATCH /api/items/{id}`. That is deliberate for now rather than decided; it is recorded
 > here so it is not mistaken for an oversight.
+
+### A key limited to one review seat (GRPH-3087)
+
+A reviewer running beside outside code holds a REVIEW-SEAT key, minted with `POST /api/fleet/keys` `review_seat` + `item` by the credential that minted that review-only seat. On `/api/mcp` it may call only `register_agent` (with its own seat's `enrolment_code`, and no other), `get_item_details` (its own item), `get_prd` (that item's PRD), `claim_review`, `heartbeat`, `report_entitlement_event`, `sign_off` and `bounce` (its own item, as the agent it registered on its seat), plus the reads `gbfleet up` makes before a child exists, each narrowed: `get_context` returns only `project_id`, `project_name`, `repo_url`, `key_project_id`, `eligible_roles`, `scopes`, `gitops` and `release_channel` (never the readable projects, pending project links or the maintenance line), and `fleet_status` / `propose_allocation` answer with its own seat only. `claim_review` hands it its own item or nothing, and never names the rest of the queue. Every other tool is refused by name with `keys.review_seat_limited`, whether or not the manifest advertises it. Once its seat is revoked, or expires unredeemed, the key authenticates no one.
 
 ### What a project link allows
 

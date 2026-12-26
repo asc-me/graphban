@@ -622,3 +622,77 @@ def test_every_gh_process_a_drain_spawns_is_gated_on_the_holders_refusal():
                     if "gh_refusal(" not in text and "refused_gh(" not in text:
                         ungated.append(f"{name}:{line} {fn.name}")
     assert ungated == [], f"gh spawned with no holder gate: {ungated}"
+
+
+# ---- GRPH-2876: a holder that cannot be reached is not replaced by the person's login ------
+#
+# Sabotage: make `_note_holder` return on any non-422 without setting `unreached` (the
+# GRPH-2874 behaviour), and the 403 and no-reply cases below spawn `gh` as the person.
+
+
+@pytest.mark.parametrize("status", [403, 401, 502, None])
+def test_a_drain_whose_holder_returns_403_does_not_shell_out_to_gh(
+        monkeypatch, tmp_path: Path, status):
+    """Acceptance: a drain whose holder returns 403 does not shell out to `gh`. The box never
+    said there is no holder, so the person's login is not the fallback; the refusal names the
+    unreached holder and the last error, and no process is spawned."""
+    from gbfleet import teardown
+
+    _bind(FakeBox(refuse=ObservationRefused("the box answered 403: forbidden", status=status)))
+    spawned = _no_gh(monkeypatch)
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: f"/usr/bin/{name}")
+    done = propose._gh(tmp_path, "pr", "create", "--draft")
+    assert done.returncode == 1
+    assert done.stderr.startswith(github_token.HOLDER_REFUSED)
+    assert "holder could not be reached" in done.stderr
+    assert "could not ask the box for an App token: the box answered 403" in done.stderr
+    teardown.gh_open_prs(tmp_path)
+    assert spawned == [], f"gh ran on the person's login: {spawned}"
+    assert github_token.env() is None
+    line = github_token.start_line()
+    assert "the person's gh login" not in line
+    assert "holder could not be reached" in line
+
+
+def test_work_that_needs_no_forge_call_continues_while_the_holder_is_unreached(
+        monkeypatch, tmp_path: Path):
+    """The refusal is an answer, not a raise: git calls that talk to no forge still run."""
+    _bind(FakeBox(refuse=ObservationRefused("timed out", status=None)))
+    assert github_token.gh_refusal()
+    env = wt_mod.git_env(tmp_path) or {}
+    assert not any("x-access-token" in str(v) for v in env.values())
+    done = subprocess.run(["git", "init", "-q", str(tmp_path / "local")], env=env or None,
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+def test_an_unreached_holder_clears_once_the_box_answers(monkeypatch, tmp_path: Path):
+    """The box answering — a token, or `holder: null` — ends the unreached state; a box that
+    predates the token route (404) never started it."""
+    box = FakeBox(refuse=ObservationRefused("forbidden", status=403))
+    _bind(box)
+    spawned = _no_gh(monkeypatch)
+    assert propose._gh(tmp_path, "pr", "list").returncode == 1 and spawned == []
+    box.refuse = _holder_refusal(None, "no GitHub App is connected to this box")
+    later = NOW + github_token.RETRY_AFTER + timedelta(seconds=1)
+    monkeypatch.setattr(github_token, "wall_now", lambda: later)
+    assert propose._gh(tmp_path, "pr", "list").returncode == 0
+    assert spawned and spawned[0][:2] == ["gh", "pr"]
+
+    github_token.reset()
+    monkeypatch.setattr(github_token, "wall_now", lambda: NOW)
+    _bind(FakeBox(refuse=ObservationRefused("not found", status=404)))
+    assert github_token.gh_refusal() == ""
+    assert "the person's gh login" in github_token.start_line()
+
+
+def test_a_named_holder_that_becomes_unreachable_is_still_named(monkeypatch, tmp_path: Path):
+    """The holder named before the box went quiet is the one the refusal names."""
+    box = FakeBox(refuse=_holder_refusal("the org"))
+    _bind(box)
+    assert "holder (the org)" in github_token.gh_refusal()
+    box.refuse = ObservationRefused("forbidden", status=403)
+    monkeypatch.setattr(github_token, "wall_now",
+                        lambda: NOW + github_token.RETRY_AFTER + timedelta(seconds=1))
+    why = github_token.gh_refusal()
+    assert "holder (the org)" in why and "could not ask the box" in why

@@ -2220,6 +2220,8 @@ def _record_github_grant(db: Session, *, drain: Drain, api_key_id: str, agent_id
         "expires_at": expires.isoformat(),
         "repository": repository,
         "kind": "app",
+        # GRPH-2875: the drain's start line names the connector and the holder it used.
+        "connector": "github",
         "identity": identity,
         "holder": holder,
         "app": app,
@@ -2391,6 +2393,7 @@ def grant_gitlab_token(db: Session, *, project_id: str, agent_id: str, api_key_i
         "base_url": f"https://{rhost}",
         "kind": "gitlab",
         "forge": "gitlab",
+        "connector": "gitlab",
         "holder": inst.holder,
         "installation_id": inst.id,
         "identity": f"the GitLab service account on {label or path.split('/')[0]} "

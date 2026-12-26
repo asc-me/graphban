@@ -172,7 +172,9 @@ class GitlabToken:
     def start_line(self, now: datetime | None = None) -> str:
         grant = self.current(now)
         if grant is not None:
-            return (f"GitLab identity: {grant.identity} — the holder's token from the box for "
+            holder = _holder_words(grant.holder)
+            return (f"GitLab identity: {grant.identity} — connector gitlab, holder {holder}: "
+                    f"the holder's token from the box for "
                     f"{grant.repository}, expires "
                     f"{grant.expires_at.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%SZ}")
         return f"GitLab identity: none — {self.refusal or self._cannot_ask() or 'not asked'}"
@@ -679,3 +681,10 @@ def overlay_env(env: dict[str, str], cwd: Path | str,
     out["GIT_CONFIG_COUNT"] = str(count)
     out.setdefault("GIT_TERMINAL_PROMPT", "0")
     return out
+
+
+def _holder_words(value) -> str:
+    """The holder as the box named it, said as a holder (GRPH-2875): `box` is the box that
+    answered, `org` the org; a deployment id is said as it came."""
+    text = str(value or "").strip()[:200]
+    return {"box": "the box", "org": "the org", "": "the box"}.get(text, text)

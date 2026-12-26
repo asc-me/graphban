@@ -12,7 +12,11 @@ is used as today, and the drain's start line says which identity it is using and
 A box that names a holder — it holds the App, or the org or another deployment does — and
 gives no token is different (GRPH-2874, P136 "Drains and CI"): the host does not fall back
 to the person's login. Every `gh` call answers `HOLDER_REFUSED` naming the holder and the
-box's reason without running, and work that needs no forge call continues. "Never asked" is a different answer from
+box's reason without running, and work that needs no forge call continues. A box that
+does not answer the ask at all — no reply, a 401 or 403, a 5xx — has not said there is no
+holder either (GRPH-2876, P136 "When the holder cannot be reached"): `gh` is refused the
+same way, naming the holder as unreached and the last error, until an answer comes back.
+"Never asked" is a different answer from
 "asked and refused", and both are said — an unasked fallback must not read as a box that
 said no.
 
@@ -48,6 +52,11 @@ _URL_TIMEOUT = 10.0
 #: The stable word a `gh` call refused for want of the holder's token starts with.
 HOLDER_REFUSED = "github_holder_refused"
 
+#: Failures to ask that are an answer about holders after all: a box that predates the token
+#: route (404, 405) says nothing about holders, as an older box's 422 says nothing. Every
+#: other failure — no reply, 401, 403, 429, 5xx — is the holder not reached (GRPH-2876).
+_NO_TOKEN_ROUTE = frozenset({404, 405})
+
 _GITHUB_SSH = re.compile(r"^(?:ssh://)?git@github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$")
 _GITHUB_HTTPS = re.compile(r"^https://(?:[^@/]+@)?github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$")
 
@@ -65,6 +74,10 @@ class TokenGrant:
     expires_at: datetime
     repository: str
     identity: str
+    #: Who minted it, as the box named it (`the box`, `the org`, a deployment), and the
+    #: connector it came through — both named on the drain's start line (GRPH-2875).
+    holder: str = ""
+    connector: str = "github"
 
 
 def _github_repo(url: str) -> str | None:
@@ -96,6 +109,10 @@ class GithubToken:
         #: refusal — or "" when it named none. While it is set and no grant is in use, `gh`
         #: is not run with the person's login (GRPH-2874).
         self.holder = ""
+        #: True while the box has not answered whether a holder exists — the ask failed
+        #: with no reply or a 401/403/5xx — and no holder was named before. The person's
+        #: login is not the stand-in for a holder that could not be reached (GRPH-2876).
+        self.unreached = False
         self._next_ask_at: datetime | None = None
         self._remote_urls: dict[str, str] = {}
 
@@ -111,6 +128,7 @@ class GithubToken:
         self.refusal = ""
         self.asked = False
         self.holder = ""
+        self.unreached = False
         self._next_ask_at = None
         self._remote_urls.clear()
 
@@ -132,8 +150,9 @@ class GithubToken:
         """The grant to act as, asking the box when the cached one is spent or absent.
 
         A grant inside its refresh margin is returned without a call. A failed ask keeps
-        a still-unexpired grant (GitHub still accepts it) and falls back to the person's
-        login once it expires; the refusal is recorded either way, and the next ask waits
+        a still-unexpired grant (GitHub still accepts it) and returns None once it expires —
+        whether `gh` may then run as the person is `gh_refusal`'s question, and only a box
+        that answered "no holder" lets it; the refusal is recorded either way, and the next ask waits
         out `RETRY_AFTER` so an unreachable box is not asked on every call.
         """
         now = now or wall_now()
@@ -169,8 +188,11 @@ class GithubToken:
         self.grant = TokenGrant(
             token=token, expires_at=expires,
             repository=str(got.get("repository") or ""),
-            identity=str(got.get("identity") or "app"))
-        self.holder = _holder_words(got.get("holder")) or self.holder or "the box"
+            identity=str(got.get("identity") or "app"),
+            holder=_holder_words(got.get("holder")) or self.holder or "the box",
+            connector=str(got.get("connector") or "github").strip()[:40] or "github")
+        self.holder = self.grant.holder
+        self.unreached = False
         self.refusal = ""
         self._next_ask_at = None
         return self.grant
@@ -180,9 +202,15 @@ class GithubToken:
         the box saying it has none, and the only answer that clears a holder seen before; a
         422 that omits the field is an older box, which said nothing about holders. A
         failure to ask leaves what this run already knew: a holder that cannot be reached
-        is still the holder, and the person's login is not its stand-in."""
-        if exc.status != 422:
+        is still the holder, and the person's login is not its stand-in — nor is it the
+        stand-in for a holder the box never got to name (GRPH-2876)."""
+        if exc.status in _NO_TOKEN_ROUTE:
+            self.unreached = False
             return
+        if exc.status != 422:
+            self.unreached = True
+            return
+        self.unreached = False
         try:
             body = json.loads((exc.body or "").strip())
         except ValueError:
@@ -198,9 +226,15 @@ class GithubToken:
         person, as before). A holder named and no token in use: it must not — the drain
         does not fall back to the person's login, and the sentence names the holder and
         the box's last reason."""
-        if self.current(now) is not None or not self.holder:
+        if self.current(now) is not None:
             return ""
         why = self.refusal or "the box gave no token"
+        if not self.holder and self.unreached:
+            return (f"{HOLDER_REFUSED}: the GitHub holder could not be reached (the box did "
+                    f"not answer which holder covers this drain), so gh is not run with the "
+                    f"person's login — {why}")
+        if not self.holder:
+            return ""
         return (f"{HOLDER_REFUSED}: the GitHub holder ({self.holder}) gave this host no token, "
                 f"so gh is not run with the person's login — {why}")
 
@@ -243,7 +277,8 @@ class GithubToken:
         Asks once when it can, so the line is a measurement, not a guess."""
         grant = self.current(now)
         if grant is not None:
-            return (f"GitHub identity: {grant.identity} — App installation token from the "
+            return (f"GitHub identity: {grant.identity} — connector {grant.connector}, "
+                    f"holder {grant.holder or 'the box'}: App installation token from the "
                     f"box for {grant.repository}, expires "
                     f"{grant.expires_at.astimezone(timezone.utc):%Y-%m-%dT%H:%M:%SZ}")
         if not self.asked:
@@ -251,6 +286,9 @@ class GithubToken:
         if self.holder:
             return (f"GitHub identity: none — the holder ({self.holder}) gave no token, and gh "
                     f"is not run with the person's login: {self.refusal}")
+        if self.unreached:
+            return (f"GitHub identity: none — the holder could not be reached, and gh is not "
+                    f"run with the person's login: {self.refusal}")
         return f"GitHub identity: the person's gh login — {self.refusal}"
 
     def _remote_url(self, cwd: Path | str) -> str:
