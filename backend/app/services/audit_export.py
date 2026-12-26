@@ -25,6 +25,13 @@ Absence never reads as clean. A field the box has no record of is `data_missing`
 reason, never an empty cell that could pass for "nothing to report": no merge commit, an
 attestation with no run reference, no security scan at the merged head.
 
+Every piece of evidence is included as it stood at the merged head (GRPH-3127), whenever it
+was recorded, and carries its own `recorded_at` even when that falls outside the range. A piece
+recorded after the merge is flagged `after_merge: true`, so an auditor can see it did not gate
+the merge. Where either time is unrecorded, `after_merge` is `data_missing` with the reason —
+never a `false` that would claim the piece came first. A change built and reviewed by the same
+agent is marked `self_reviewed`.
+
 This export states evidence; it is not an attestation of compliance. It carries no verdict,
 total or percentage.
 """
@@ -59,8 +66,11 @@ CSV_COLUMNS = (
     "section", "item", "title", "merged_at", "merged_at_source", "pr", "merge_commit",
     "builder_agent", "builder_user", "reviewer_agent", "reviewer_user",
     "agent_independence", "person_independence", "reviewer_diversity",
-    "attestations", "security_scans",
+    "self_reviewed", "attestations", "security_scans",
 )
+
+#: The keys an evidence row may carry its own recorded time under, most specific first.
+_STAMP_KEYS = ("recorded_at", "at", "ts")
 
 
 def missing(reason: str) -> dict:
@@ -78,6 +88,38 @@ def _iso(dt: datetime | None) -> str:
     dt = _aware(dt)
     return dt.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z") \
         if dt else ""
+
+
+def _parse(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return _aware(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return _aware(datetime.fromisoformat(value.strip().replace("Z", "+00:00")))
+    except ValueError:
+        return None
+
+
+def recorded_at(row: dict) -> datetime | None:
+    """The time an evidence row says it was recorded, or None when it carries none."""
+    for key in _STAMP_KEYS:
+        when = _parse(row.get(key))
+        if when is not None:
+            return when
+    return None
+
+
+def after_merge(when: datetime | None, merged_at: datetime | None) -> bool | dict:
+    """True when evidence was recorded after the merge, so it cannot have gated it.
+
+    `data_missing` when either time is unrecorded: an unknown order is not "before".
+    """
+    if merged_at is None:
+        return missing("the box recorded no merge time for this change")
+    if when is None:
+        return missing("the box recorded no time for this evidence")
+    return _aware(when) > _aware(merged_at)
 
 
 # ---- which items merged, and when --------------------------------------------------------
@@ -154,10 +196,12 @@ def _diversity(item: Item) -> dict:
     return found or missing("no sign-off recorded a reviewer_diversity predicate")
 
 
-def _attestations(item: Item) -> list[dict]:
-    """Every attestation on the item, passed or not, each with its commit and run reference."""
+def _attestations(item: Item, merged_at: datetime | None) -> list[dict]:
+    """Every attestation on the item, passed or not, each with its commit, run reference,
+    recorded time and whether it was recorded after the merge."""
     out = []
     for a in items_svc.attestation_receipts(item.evidence or []):
+        when = recorded_at(a)
         run_ref = str(a.get("run_ref") or "").strip()
         preds = [q for q in a.get("predicates") or [] if isinstance(q, dict)]
         out.append({
@@ -168,6 +212,9 @@ def _attestations(item: Item) -> list[dict]:
                             **({"compared": q["compared"]} if "compared" in q else {})}
                            for q in preds],
             "passed": bool(preds) and all(items_svc._predicate_admits(q) for q in preds),
+            "recorded_at": _iso(when) if when else missing(
+                "the attestation carries no recorded time"),
+            "after_merge": after_merge(when, merged_at),
         })
     return out
 
@@ -177,7 +224,8 @@ def _same_sha(a: str, b: str) -> bool:
     return bool(a) and bool(b) and (a.startswith(b) or b.startswith(a))
 
 
-def _security_scans(db: Session, project_id: str, commit: str) -> list[dict] | dict:
+def _security_scans(db: Session, project_id: str, commit: str,
+                    merged_at: datetime | None) -> list[dict] | dict:
     if not commit:
         return missing("no merge commit recorded, so no scan can be matched to the merged head")
     scans = [s for s in db.scalars(
@@ -190,6 +238,9 @@ def _security_scans(db: Session, project_id: str, commit: str) -> list[dict] | d
     findings = scans_svc._findings_by_scan(db, [s.id for s in scans])
     return [{"scan_id": s.id, "scanner": s.scanner_id, "path": s.path,
              "scanned_sha": s.scanned_sha, "scanned_at": _iso(s.scanned_at),
+             "recorded_at": _iso(s.scanned_at) if s.scanned_at else missing(
+                 "the scan carries no recorded time"),
+             "after_merge": after_merge(_aware(s.scanned_at), merged_at),
              "result": scans_svc._stored_result(s), "findings": len(findings.get(s.id, []))}
             for s in scans]
 
@@ -200,6 +251,7 @@ def change_row(db: Session, item: Item, merged_at: datetime | None, source: str)
     builder, builder_user = _actor(db, item.built_by, "builder")
     reviewer, reviewer_user = _actor(db, item.reviewed_by, "reviewer")
     who = pi.participation(db, item)
+    agent = who["agent_independence"]
     return {
         "item": item.key,
         "title": item.title,
@@ -212,9 +264,10 @@ def change_row(db: Session, item: Item, merged_at: datetime | None, source: str)
         "reviewer": {"agent": reviewer, "user": reviewer_user},
         "agent_independence": who["agent_independence"],
         "person_independence": who["person_independence"],
+        "self_reviewed": (not agent["passed"]) if agent["compared"] else missing(f"not compared: {agent['detail']}"),
         "reviewer_diversity": _diversity(item),
-        "attestations": _attestations(item),
-        "security_scans": _security_scans(db, item.project_id, commit),
+        "attestations": _attestations(item, merged_at),
+        "security_scans": _security_scans(db, item.project_id, commit, merged_at),
     }
 
 
@@ -276,6 +329,8 @@ def _csv_record(section: str, row: dict) -> list[str]:
             else f"not compared: {row['agent_independence']['detail']}"),
         row["person_independence"]["result"],
         _cell(row["reviewer_diversity"]),
+        (str(row["self_reviewed"]).lower() if isinstance(row["self_reviewed"], bool)
+         else _cell(row["self_reviewed"])),
         _cell(attest) if attest else f"{DATA_MISSING}: no attestation recorded",
         _cell(row["security_scans"]),
     ]
