@@ -395,6 +395,15 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "(GRPH-3087).",
          "enforced", _src("app/security/authz.py", "_review_refused"), "code",
          risk="standard"),
+    Rule("keys.signin_core_tools", "build",
+         "A signed-in client gets the core tools and no fleet role",
+         "The credential an MCP sign-in mints holds no planner or worker role. It cannot join "
+         "a fleet, claim work, sign off work or send work back: register_agent, claim_next, "
+         "next_cluster, claim_cluster, claim_review, sign_off, bounce, release_item, delegate "
+         "and every role-gated tool are left out of its tool list and refused by name, and "
+         "update_item may not write done or the branch for it (GRPH-3073).",
+         "enforced", _src("app/services/fleet.py", "_signin_refused"), "code",
+         risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
          "agent, through the same gates as claim_item, or is refused. It never leaves an "

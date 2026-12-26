@@ -119,6 +119,8 @@ def connect(db: Session, *, client_id: str, user_id: str, project_id: str,
     name = (client.client_name if client is not None and client.client_name else client_id)
     key, _plaintext = apikey.generate_api_key(  # the plaintext is dropped: nobody holds it
         db, user_id, f"MCP sign-in: {name}"[:200], scopes=scopes_for(scope),
+        # `roles=[]` on this origin means NO role (GRPH-3073): `fleet.eligible_roles` reads it
+        # as none, never as the "every role" an empty list means on any other key.
         project_id=project_id, origin=apikey.OAUTH_ORIGIN, roles=[], commit=False,
         owner_kind="person", owner_id=user_id)
     granted = " ".join(f"mcp:{s}" for s in key.scopes)

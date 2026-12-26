@@ -364,6 +364,16 @@ mint, so the manifest cannot go stale; an active role changes under a live conne
 this endpoint has no channel to push a replacement. Either way the **call gate** is the
 enforcement point — a manifest can only fail to mention a tool, while the gate refuses it.
 
+**A signed-in client holds no role** (GRPH-3073, GRPH-P148). The credential an MCP sign-in
+mints (`origin: oauth`) reports `eligible_roles: []` in `get_context`; on every other key an
+empty role list still means every role. It gets the core tools and the tool that asks for an
+outside review. It cannot join a fleet, claim work, sign off work or send work back, so an app
+can never approve work it asked to have reviewed: `register_agent`, `claim_next`,
+`next_cluster`, `claim_cluster`, `claim_review`, `sign_off`, `bounce`, `release_item` and
+`delegate`, and every tool a role gates (`mint_enrolment`, `assign_role`, `retire_wave` among
+them), are left out of its tool list and refused when called, whatever `agent_id` it names.
+`update_item` may not write `done` or the branch for it.
+
 | Tool | Params | Does |
 | --- | --- | --- |
 | `get_context` | — | Orient: the key's project, scopes, project/tool counts, and **gitops** (base branch, push-to-base, naming, reviewer bar). Unset gitops fields are **unmeasured** — not `main` and not "no requirements". `gitops.control` is present when the box is linked (`linked_set` / `linked_unset` / `linked_unreachable`). Call this first. The reply also carries `release_channel` (`stable` or `beta`): the channel `gban` and gbfleet name an install command for. Any other value, including a missing field, was not read and is not Stable. |
