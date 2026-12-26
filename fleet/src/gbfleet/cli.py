@@ -661,8 +661,8 @@ def build_parser() -> argparse.ArgumentParser:
     until.add_argument("--merge", action="store_true", default=False, help=_MERGE_HELP)
     until.add_argument(
         "--allow-outside-review", action="store_true", default=False,
-        help="with --on review-ready, also review outside items (request_review: pull "
-             "requests built somewhere else), each in a throwaway container with no home "
+        help="with --on review-ready, also review outside items (request_review: a pull "
+             "request built somewhere else), each in a throwaway container with no home "
              "folder, no GitHub login and no Docker socket; needs Docker 28+ and the claude "
              "adapter (GRPH-3053). Without it an outside item is never reviewed here")
     until.add_argument(
@@ -1538,24 +1538,24 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
             client.call("update_item", id=item, agent_id=mint.register(), evidence=[
                 {"kind": "note", "detail": f"outside review not started: {why}"}])
 
-        # The key the container reaches Graphban with: one that can do no more than its one
-        # review-only seat. GRPH-3087 adds it to the server (`POST /api/fleet/keys`, bound to
-        # the enrolment); until this gbfleet can mint it there is none, and the gate refuses
-        # every outside item BEFORE a seat is minted — the watcher's own key (`api_key`, which
-        # can mint seats) is never the fallback.
-        seat_key = None
+        # The key the container reaches Graphban with: bound to the review-only seat just
+        # minted for the item and to the item (GRPH-3087), asked on this watcher's
+        # credential. The watcher's own key (`api_key`, which can mint seats) is never the
+        # fallback: a mint that fails raises, `spawn_outside_reviewer` starts nothing and
+        # revokes the seat, and a server that cannot mint one is refused at the gate after.
+        seat_key = watcher_mod.SeatKeyMint(client, mint, project=args.project or "")
 
         def start_outside(row: dict, code: str):
-            wave = f"{watcher_mod.wave_tag(watcher_mod.REVIEW_READY)}{row['id']}"
+            wave = seat_key.wave(row)
+            # Retiring the seat's wave revokes the seat, and the key bound to it dies with
+            # the seat: the server refuses its next call.
             return watcher_mod.spawn_outside_reviewer(
                 row, code, repo=Path(args.repo), directory=Path(directory),
                 server=args.server, model=model, seat_key=seat_key, watcher_key=api_key,
                 revoke=lambda: client.call("retire_wave", agent_id=mint.register(), wave=wave),
                 refused=lambda why: note(str(row["id"]), why))
 
-        outside = {"allow_outside": True,
-                   "outside_gate": lambda row: watcher_mod.outside_gate(
-                       row, has_seat_key=seat_key is not None),
+        outside = {"allow_outside": True, "outside_gate": seat_key.gate,
                    "start_outside": start_outside, "note": note}
 
     try:

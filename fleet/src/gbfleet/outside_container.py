@@ -15,11 +15,11 @@ The network (measured before the build on Docker 29.1.3):
   address on it, so the router, the host's SSH and the local network are unreachable. The mode
   needs Docker 28 or later; an older daemon refuses the review rather than run it on plain
   `--internal`, which leaves the host reachable at the gateway.
-- The one way out is a small CONNECT/HTTP proxy container (`serve_proxy`, this file run as a
-  script) on that network and an ordinary one. It allows named `host:port` pairs only: the model
-  provider, Graphban, and the package sites a signed-in project admin listed on the rule
-  `review.outside_review`. A listed name that resolves to a local address is refused too, except
-  Graphban's own, which may live on the builder's network.
+- The one way out is a small CONNECT/HTTP proxy container (`outside_proxy.serve_proxy`, that
+  file run as a script) on that network and an ordinary one. It allows named `host:port` pairs
+  only: the model provider, Graphban, and the package sites a signed-in project admin listed on
+  the rule `review.outside_review`. A listed name that resolves to a local address is refused
+  too, except Graphban's own, which may live on the builder's network.
 
 The credentials, both passed by NAME (`-e NAME`, value in the docker client's environment) so
 neither is ever on argv:
@@ -29,29 +29,37 @@ neither is ever on argv:
   review's time limit refuses the review, and the item says why.
 - the Graphban key, as `GBFLEET_API_KEY`: `gbfleet up` refuses to start without one, and the
   seat file holds the enrolment code only. It is a key that can do no more than this one
-  review-only seat (`OutsideReview.seat_key`, GRPH-3087), never the watcher's own, which can mint
-  seats. A review with no such key is refused before any container is made, and a command
-  that would carry the watcher's key is refused by `refuse_exposure`.
+  review-only seat (`OutsideReview.seat_key`), never the watcher's own, which can mint seats.
+  The watcher mints it for the seat and the item right after the seat (`watcher.SeatKeyMint`,
+  GRPH-3087), and it stops working when the seat is revoked. A review with no such key is
+  refused before any container is made, and a command that would carry the watcher's key is
+  refused by `refuse_exposure`.
 
-Everything here but `run_outside_review` and `serve_proxy` is a pure function, so the rules are
-tested without a container runtime. This module imports only the standard library at the top:
-the proxy container runs it with a bare Python image.
+Everything here but `run_outside_review` is a pure function, so the rules are tested without
+a container runtime. This module opens no socket: the proxy, the one part that does, is
+`outside_proxy.py`, a named network door (`tests/test_client.py`) that runs only inside the
+proxy container and holds no credential.
 """
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
-from urllib.parse import urlsplit
+
+from .outside_proxy import (  # noqa: F401 - the proxy's rules, re-exported for callers
+    PROXY_PORT,
+    is_local_address,
+    proxy_decision,
+    split_target,
+    split_url,
+)
 
 #: The tag `request_review` files an outside item with (backend `outside_review`).
 OUTSIDE_TAG = "outside-review"
@@ -76,7 +84,6 @@ KEY_ENV = "GBFLEET_API_KEY"  # nosec B105 - a variable name, not its value
 #: operator (docs/fleet-adapters.md); the `claude` binary is mounted read-only into it.
 DEFAULT_IMAGE = "gbfleet-outside-reviewer:latest"
 PROXY_IMAGE = "python:3.12-alpine"
-PROXY_PORT = 3128
 #: Where the host's Docker answers for its own address on an ordinary network.
 HOST_ALIAS = "host.docker.internal"
 _LOCAL_NAMES = ("localhost", "127.0.0.1", "::1", "0.0.0.0")  # nosec B104 - names recognised as this host, never bound
@@ -183,38 +190,20 @@ def token_problem(token: AccessToken, *, limit: int = REVIEW_TIME_LIMIT_SEC,
 
 # ---- the network ---------------------------------------------------------------------------
 
-def _split_target(text: str, default_port: int = 443) -> tuple[str, int]:
-    raw = text.strip()
-    if "://" in raw:
-        parts = urlsplit(raw)
-        host = parts.hostname or ""
-        port = parts.port or (80 if parts.scheme == "http" else 443)
-        return host.lower(), port
-    if raw.startswith("["):  # [v6]:port
-        host, _, rest = raw[1:].partition("]")
-        return host.lower(), int(rest.lstrip(":") or default_port)
-    host, sep, port = raw.rpartition(":")
-    if sep and port.isdigit() and host:
-        return host.lower(), int(port)
-    return raw.lower(), default_port
-
-
 def server_target(server: str) -> tuple[str, str]:
     """`(host:port as the container reaches Graphban, host:port as this host does)`.
 
     A Graphban on this host (`localhost`) is reached through the proxy as `HOST_ALIAS`."""
-    host, port = _split_target(server, 80 if server.startswith("http://") else 443)
+    host, port = split_target(server, 80 if server.startswith("http://") else 443)
     inside = HOST_ALIAS if host in _LOCAL_NAMES else host
     return f"{inside}:{port}", f"{host}:{port}"
 
 
 def container_server_url(server: str) -> str:
-    parts = urlsplit(server)
-    host = parts.hostname or ""
+    scheme, host, port, rest = split_url(server)
     if host not in _LOCAL_NAMES:
         return server.rstrip("/")
-    netloc = HOST_ALIAS + (f":{parts.port}" if parts.port else "")
-    return parts._replace(netloc=netloc).geturl().rstrip("/")
+    return f"{scheme}://{HOST_ALIAS}{f':{port}' if port else ''}{rest}".rstrip("/")
 
 
 def allowed_targets(server: str, package_sites: Iterable[str]) -> list[str]:
@@ -224,51 +213,9 @@ def allowed_targets(server: str, package_sites: Iterable[str]) -> list[str]:
     out.append(server_target(server)[0])
     for site in package_sites:
         if str(site).strip():
-            h, p = _split_target(str(site))
+            h, p = split_target(str(site))
             out.append(f"{h}:{p}")
     return list(dict.fromkeys(out))
-
-
-def is_local_address(ip: str) -> bool:
-    """A loopback, private, link-local, shared or otherwise non-public address."""
-    try:
-        addr = ipaddress.ip_address(ip.split("%")[0])
-    except ValueError:
-        return True  # unreadable is not public
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
-        addr = addr.ipv4_mapped
-    return not addr.is_global or addr.is_multicast
-
-
-def proxy_decision(host: str, port: int, allowed: Iterable[str], *,
-                   exempt: Iterable[str] = (),
-                   resolve: Callable[[str, int], list[str]] | None = None) -> tuple[str, str]:
-    """`(ip to connect to, "")` when the proxy lets `host:port` through, else `("", why)`.
-
-    Allowed only when the pair is listed by NAME, and — unless it is in `exempt` (Graphban's
-    own address) — every address the name resolves to is public. The proxy connects to the
-    address it checked, so a second lookup cannot swap in a local one."""
-    target = f"{host.lower()}:{port}"
-    if target not in {t.lower() for t in allowed}:
-        return "", f"{target} is not on the outside review's allow list"
-    resolve = resolve or _resolve
-    try:
-        ips = resolve(host, port)
-    except OSError as exc:
-        return "", f"{target} did not resolve ({type(exc).__name__})"
-    if not ips:
-        return "", f"{target} did not resolve"
-    if target in {t.lower() for t in exempt}:
-        return ips[0], ""
-    local = [ip for ip in ips if is_local_address(ip)]
-    if local:
-        return "", f"{target} resolves to a local network address ({local[0]}), which is refused"
-    return ips[0], ""
-
-
-def _resolve(host: str, port: int) -> list[str]:
-    return list(dict.fromkeys(
-        str(info[4][0]) for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)))
 
 
 def network_name(item: str) -> str:
@@ -291,10 +238,10 @@ def proxy_argv(docker: str, *, name: str, net: str, allowed: list[str], exempt: 
     return [docker, "run", "-d", "--rm", "--name", name, "--network", net,
             *_hardening("65534:65534"),
             "--add-host", f"{HOST_ALIAS}:host-gateway",
-            "-v", f"{module}:/opt/gbfleet/outside_container.py:ro",
+            "-v", f"{module}:/opt/gbfleet/outside_proxy.py:ro",
             "-e", f"GBFLEET_PROXY_ALLOW={','.join(allowed)}",
             "-e", f"GBFLEET_PROXY_EXEMPT={','.join(exempt)}",
-            image, "python", "-I", "/opt/gbfleet/outside_container.py", "proxy"]
+            image, "python", "-I", "/opt/gbfleet/outside_proxy.py", "proxy"]
 
 
 def reviewer_user(uid: int | None = None, gid: int | None = None) -> str:
@@ -472,7 +419,7 @@ def run_outside_review(job: OutsideReview, *,
         exempt = [server_target(job.server)[0]]
         home = Path(os.path.expanduser("~"))
         p_argv = proxy_argv(docker, name=proxy, net=net, allowed=allowed, exempt=exempt,
-                            module=Path(__file__).resolve())
+                            module=Path(__file__).resolve().with_name("outside_proxy.py"))
         r_argv = reviewer_argv(docker, name=reviewer, net=net, proxy=proxy,
                                checkout=job.checkout, seat_file=job.seat_file,
                                claude_bin=Path(claude).resolve(), server=job.server,
@@ -540,79 +487,3 @@ class ReviewThread:
 
     def poll(self) -> int | None:
         return None if self._t.is_alive() else self.code
-
-
-# ---- the proxy (runs inside the proxy container) --------------------------------------------
-
-def _pipe(a: socket.socket, b: socket.socket) -> None:
-    try:
-        while (chunk := a.recv(65536)):
-            b.sendall(chunk)
-    except OSError:
-        pass
-    finally:
-        for s in (a, b):
-            try:
-                s.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
-
-def _handle(conn: socket.socket, allowed: list[str], exempt: list[str]) -> None:
-    head = b""
-    while b"\r\n\r\n" not in head and len(head) < 65536:
-        chunk = conn.recv(4096)
-        if not chunk:
-            conn.close()
-            return
-        head += chunk
-    line, _, rest = head.partition(b"\r\n")
-    try:
-        method, target, version = line.decode("latin-1").split(" ", 2)
-    except ValueError:
-        conn.close()
-        return
-    if method.upper() == "CONNECT":
-        host, port = _split_target(target)
-        forward = b""
-    else:
-        parts = urlsplit(target)
-        host = (parts.hostname or "").lower()
-        port = parts.port or 80
-        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        forward = f"{method} {path} {version}\r\n".encode("latin-1") + rest
-    ip, why = proxy_decision(host, port, allowed, exempt=exempt)
-    if not ip:
-        conn.sendall(f"HTTP/1.1 403 Forbidden\r\nContent-Length: {len(why)}\r\n\r\n{why}"
-                     .encode())
-        conn.close()
-        return
-    try:
-        up = socket.create_connection((ip, port), timeout=30)
-    except OSError:
-        conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-        conn.close()
-        return
-    up.settimeout(None)
-    if forward:
-        up.sendall(forward)
-    else:
-        conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-    threading.Thread(target=_pipe, args=(up, conn), daemon=True).start()
-    _pipe(conn, up)
-
-
-def serve_proxy(port: int = PROXY_PORT, *, allowed: list[str], exempt: list[str]) -> None:
-    srv = socket.create_server(("0.0.0.0", port))  # nosec B104 - only on the reviewer's network
-    while True:
-        conn, _ = srv.accept()
-        threading.Thread(target=_handle, args=(conn, allowed, exempt), daemon=True).start()
-
-
-if __name__ == "__main__":  # the proxy container: `python -I outside_container.py proxy`
-    import sys
-
-    if sys.argv[1:] == ["proxy"]:
-        def _list(name: str) -> list[str]:
-            return [t for t in os.environ.get(name, "").split(",") if t]
-        serve_proxy(allowed=_list("GBFLEET_PROXY_ALLOW"), exempt=_list("GBFLEET_PROXY_EXEMPT"))

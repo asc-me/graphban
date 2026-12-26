@@ -346,3 +346,79 @@ def test_an_independent_reviewer_is_handed_the_request(client, auth, alpha):
     reviewer = _mcp(client, c, "register_agent", {"role_hint": "worker"})["agent_id"]
     claim = _mcp(client, c, "claim_review", {"agent_id": reviewer, "wait_seconds": 0})
     assert claim["claimed"] is True and claim["item"]["id"] == out["id"], claim["withheld"]
+
+
+# ---- the key the reviewer's container holds (GRPH-3053 on GRPH-3087's route) -----------------
+
+def test_the_watcher_mints_a_key_for_the_one_seat_and_it_dies_with_the_seat(client, auth, alpha):
+    """The real watcher code (`Minter`, `SeatKeyMint`) against the real server: the key the
+    container gets registers on the review seat, is handed the outside item and nothing
+    else, cannot create work, is not the watcher's key, and stops working when the watcher
+    retires the seat's wave — which is what it does when the review ends."""
+    import sys
+    from pathlib import Path
+
+    import httpx
+
+    src = Path(__file__).resolve().parents[2] / "fleet" / "src"
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from gbfleet import watcher
+    from gbfleet.client import Graphban
+
+    item = _mcp(client, alpha, "request_review", {"pr": PR, "acceptance": ["tests pass"]})
+    watcher_key = client.post(
+        "/api/api-keys", json={"name": "watcher", "project_id": "alpha",
+                               "scopes": ["read", "write", "gate"]},
+        headers=auth).json()["plaintext"]
+    posted: list[tuple[str, dict]] = []
+
+    class _Bridge(httpx.BaseTransport):
+        def handle_request(self, request):
+            if request.url.path != "/api/mcp":
+                posted.append((request.url.path, json.loads(request.content)))
+            headers = {k: v for k, v in request.headers.items()
+                       if k.lower() not in {"host", "content-length"}}
+            sent = client.request(request.method, request.url.path, content=request.content,
+                                  headers=headers)
+            return httpx.Response(sent.status_code, content=sent.content, headers={
+                "content-type": sent.headers.get("content-type", "application/json")})
+
+    gb = Graphban(base_url="http://testserver", api_key=watcher_key,
+                  allowed=watcher.WATCHER_TOOLS | watcher.OUTSIDE_TOOLS, transport=_Bridge())
+    # The row as the watcher reads it: it names its project, which the key route needs, so
+    # a watcher started with no `--project` still mints.
+    row, = [r for r in gb.call("search_items", status="review", fields="full")["results"]
+            if r["id"] == item["id"]]
+    assert "outside-review" in row["tags"] and row["project_id"] == "alpha"
+    minter = watcher.Minter(gb, label="gbfleet until --on review-ready")
+    code = minter(row)
+    mint = watcher.SeatKeyMint(gb, minter)
+    key = mint(row, code)
+
+    assert key and key != watcher_key and mint.cannot == ""
+    (path, body), = posted
+    assert path == "/api/fleet/keys" and body["review_seat"] == minter.seat_ids[code]
+    assert body["item"] == item["id"] and code not in json.dumps(body)
+
+    # What the reviewer in the container does with it: its seat, its item, a reviewer's calls.
+    me = _mcp(client, key, "register_agent", {"label": "outside reviewer", "enrolment_code": code,
+                                              "capabilities": {"vendor": "openai"}})["agent_id"]
+    got = _mcp(client, key, "claim_review", {"agent_id": me, "wait_seconds": 0})
+    assert got["claimed"] is True and got["item"]["id"] == item["id"]
+    # It can do no more than that seat: no new work, no seats, no second key.
+    assert _call(client, key, "create_item", {"title": "x"}).get("isError") is True
+    assert _call(client, key, "mint_enrolment", {"agent_id": me, "role": "worker"}).get("isError")
+    again = client.post("/api/fleet/keys", headers={"X-API-Key": key}, json={
+        "project_id": "alpha", "role": "worker", "wave": "w",
+        "review_seat": minter.seat_ids[code], "item": item["id"]})
+    assert again.status_code in (401, 403, 404), again.text
+
+    # The review ends: the watcher retires the seat's wave, as `start_outside`'s revoke does.
+    gb.call("retire_wave", agent_id=minter.register(), wave=mint.wave(row))
+    dead = client.post("/api/mcp", headers={"X-API-Key": key}, json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "get_item_details", "arguments": {"id": item["id"]}}})
+    assert dead.status_code == 401 or dead.json()["result"].get("isError") is True, dead.text
+    # The watcher's own key was never the one handed over, and still works.
+    assert _mcp(client, watcher_key, "get_item_details", {"id": item["id"]})["id"] == item["id"]

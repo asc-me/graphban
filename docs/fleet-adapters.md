@@ -1337,6 +1337,8 @@ so its tests are code nobody here has read. A git worktree is not enough isolati
   the default bridge allows named `host:port` pairs only — `api.anthropic.com:443`, Graphban, and
   the rule's `package_sites` — and refuses a listed name that resolves to a local network address,
   except Graphban's own. A Graphban on the watcher's host is reached as `host.docker.internal`.
+  The proxy is one file (`fleet/src/gbfleet/outside_proxy.py`), run only inside its container
+  with no credential in its environment; the watcher never serves it.
 - **The model credential.** Only the access token (`claudeAiOauth.accessToken` in
   `~/.claude/.credentials.json`) is handed over, as `CLAUDE_CODE_OAUTH_TOKEN` by name, never on
   argv. The refresh token stays on the host: a copy that refreshes could sign out the other drains
@@ -1344,13 +1346,18 @@ so its tests are code nobody here has read. A git worktree is not enough isolati
   the review. So the outside watcher runs the `claude` adapter only.
 - **The Graphban key.** `gbfleet up` in the container needs `$GBFLEET_API_KEY`; the seat file
   holds the enrolment code only. The container gets a key that can do no more than its one
-  review-only seat, passed by name like the token. It never gets the watcher's own key, which
-  can mint seats: `refuse_exposure` refuses a command that would carry it, by name or on argv,
-  and the docker client's environment has it replaced by the seat's key. **That key is
-  GRPH-3087's (`POST /api/fleet/keys` bound to one review-only enrolment and one item) and this
-  gbfleet cannot mint it yet.** Until it can, a watcher with `--allow-outside-review` starts no
-  outside reviewer: the item is refused before a seat is minted — no seat, no network, no proxy,
-  and no retry loop — and the reason is written on the item once.
+  review-only seat, passed by name like the token. The watcher mints it right after the seat
+  (`watcher.SeatKeyMint`, `POST /api/fleet/keys` with the seat's id and the item, GRPH-3087):
+  the key registers only on that seat, makes only a reviewer's calls on that item, and mints
+  nothing. It stops working when the seat is revoked, which the watcher does when the review
+  ends. The container never gets the watcher's own key, which can mint seats, nor a fleet wave
+  key: `refuse_exposure` refuses a command that would carry the watcher's key, by name or on
+  argv, and the docker client's environment has it replaced by the seat's key. The client asks
+  the key route for that one shape of key and no other, and drops a reply that is not bound to
+  the seat — a server from before GRPH-3087 answers with an ordinary wave key. When the mint is
+  refused nothing starts and the seat is revoked; when the server or the watcher's credential
+  cannot mint such a key at all (404, 405, 403, or an unbound reply), later items are refused
+  before a seat is minted — no seat, no network, no proxy — until the watcher is restarted.
 - **One Docker.** Every docker call of a review (version, network, proxy, reviewer, cleanup) runs
   under one environment: the watcher's, minus the host's logins, with `DOCKER_HOST` and
   `SSH_AUTH_SOCK` kept for the client so a rootless or remote Docker holds the network and the
@@ -1365,8 +1372,9 @@ so its tests are code nobody here has read. A git worktree is not enough isolati
   description fenced by `<<<OUTSIDE MATERIAL ...>>>` / `<<<END OUTSIDE MATERIAL>>>`; a fence
   marker inside the text is broken up so it cannot close the fence early.
 
-Not measured: a real review seat in the container (it waits on GRPH-3087's key), `gbfleet up`
-against a checkout with no remote, a large repository, a long review, Docker on macOS, and
+Not measured: a whole review in a real container (the image is yours to build; the tests run
+the argv, the proxy, the checkout and the key against fakes and a test server, not Docker),
+`gbfleet up` against a checkout with no remote, a large repository, a long review, Docker on macOS, and
 whether an access token can be revoked before it expires. A review seat is scoped like
 any watcher seat (`seat_scope`); an outside item with no PRD or line gets an unscoped
 review-only seat.

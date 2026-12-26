@@ -119,6 +119,23 @@ def _key(client, auth, name):
                        headers=auth).json()["plaintext"]
 
 
+@pytest.fixture(autouse=True)
+def outside_review_on(monkeypatch):
+    """Outside review is on for every project in this file (GRPH-3053). It is off until an
+    owner or admin turns it on, and `request_review` is refused while it is off — that
+    switch has its own tests in `test_outside_review.py`; these are about the verdict on a
+    request that was accepted."""
+    from app.services import rule_toggles as T
+    from app.services import rules as R
+
+    monkeypatch.setattr(T, "LIBRARY", dict(T.LIBRARY))
+    T.register(T.LibraryRule(
+        id=T.OUTSIDE_REVIEW_RULE, stage="Review", title="Review pull requests built elsewhere",
+        summary="On for this file.", enforcement="enforced",
+        enforcer=R.Enforcer("graphban_source", "app/services/outside_review.py"),
+        default_on=True, default_params={"package_sites": []}))
+
+
 @pytest.fixture()
 def gh(monkeypatch):
     fake = FakeGitHub()

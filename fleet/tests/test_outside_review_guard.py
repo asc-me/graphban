@@ -117,7 +117,7 @@ def test_without_a_seat_limited_key_no_seat_is_minted_and_the_item_says_why_once
             note=lambda item, why: notes.append((item, why)))
         assert got == [] and minted == [] and began == []
     assert notes == [("GRPH-9", watcher.NO_SEAT_KEY)]
-    assert "GRPH-3087" in watcher.NO_SEAT_KEY and "never handed" in watcher.NO_SEAT_KEY
+    assert "never handed" in watcher.NO_SEAT_KEY
 
 
 # ---- preflight ------------------------------------------------------------------------------
@@ -338,6 +338,104 @@ def test_a_graphban_on_this_host_is_reached_through_the_host_alias_and_exempt():
     assert ip == "172.17.0.1" and why == ""
 
 
+def test_a_url_is_split_by_hand_into_the_host_and_port_the_proxy_decides_on():
+    from gbfleet import outside_proxy as op
+
+    assert op.split_url("http://user:pw@[::1]:8080/a?b=1#frag") == ("http", "::1", 8080, "/a?b=1")
+    assert op.split_url("https://Graphban.Example.com") == ("https", "graphban.example.com", None, "")
+    assert op.split_url("http://h?x=1") == ("http", "h", None, "/?x=1")
+    assert op.split_target("https://pypi.org/simple") == ("pypi.org", 443)
+    assert op.split_target("http://localhost:8000") == ("localhost", 8000)
+    assert op.split_target("pypi.org") == ("pypi.org", 443)
+    assert op.split_target("[2001:db8::1]:8443") == ("2001:db8::1", 8443)
+    # The name a request asks for is the name the allow list is read against: userinfo that
+    # looks like a listed host does not make an unlisted one pass.
+    assert op.split_target("https://api.anthropic.com:443@evil.example/") == ("evil.example", 443)
+
+
+def _through_proxy(request: bytes, allowed, exempt):
+    """Send `request` through the real proxy handler, with a listener on this machine as the
+    far side. Returns `(what the client got, what the far side got)`."""
+    import socket
+    import threading
+
+    from gbfleet import outside_proxy as op
+
+    far = socket.create_server(("127.0.0.1", 0))
+    port = far.getsockname()[1]
+    got: dict = {"far": b""}
+
+    stop = threading.Event()
+
+    def serve():
+        far.settimeout(0.05)
+        conn = None
+        while conn is None and not stop.is_set():
+            try:
+                conn, _ = far.accept()
+            except OSError:
+                continue
+        if conn is None:
+            return
+        conn.settimeout(5)
+        got["far"] = conn.recv(65536)
+        conn.sendall(b"HELLO-FROM-FAR")
+        conn.close()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    client, inside = socket.socketpair()
+    client.settimeout(5)
+    handler = threading.Thread(
+        target=op._handle,
+        args=(inside, [a.replace("PORT", str(port)) for a in allowed],
+              [e.replace("PORT", str(port)) for e in exempt]), daemon=True)
+    handler.start()
+    client.sendall(request.replace(b"PORT", str(port).encode()))
+    back = b""
+    try:
+        while (chunk := client.recv(65536)):
+            back += chunk
+            if b"403 Forbidden" in back or b"HELLO-FROM-FAR" in back:
+                break
+            if b"Connection established" in back and b"PING" in request and not got.get("sent"):
+                got["sent"] = True
+                client.sendall(b"PING")
+    except OSError:
+        pass
+    client.close()
+    stop.set()
+    t.join(5)
+    far.close()
+    return back, got["far"]
+
+
+def test_the_running_proxy_relays_a_listed_host_and_refuses_every_other():
+    # Graphban on this host is the one local address let through (it is exempt by name).
+    back, far = _through_proxy(b"CONNECT 127.0.0.1:PORT HTTP/1.1\r\n\r\nPING",
+                               ["127.0.0.1:PORT"], ["127.0.0.1:PORT"])
+    assert b"200 Connection established" in back and b"HELLO-FROM-FAR" in back
+    assert far == b"PING"
+    # A plain-HTTP request to it is forwarded with its path and query, not the full URL.
+    back, far = _through_proxy(
+        b"GET http://127.0.0.1:PORT/api/mcp?x=1 HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\r\n",
+        ["127.0.0.1:PORT"], ["127.0.0.1:PORT"])
+    assert far.startswith(b"GET /api/mcp?x=1 HTTP/1.1\r\nHost: 127.0.0.1:") and b"HELLO" in back
+    # The same local address, listed but NOT exempt: refused, and nothing reaches it.
+    back, far = _through_proxy(b"CONNECT 127.0.0.1:PORT HTTP/1.1\r\n\r\n",
+                               ["127.0.0.1:PORT"], [])
+    assert b"403 Forbidden" in back and b"local network address" in back and far == b""
+    # An unlisted host: refused by name, by CONNECT and by plain HTTP.
+    back, far = _through_proxy(b"CONNECT 127.0.0.1:PORT HTTP/1.1\r\n\r\n",
+                               ["api.anthropic.com:443"], [])
+    assert b"403 Forbidden" in back and b"not on the outside review's allow list" in back
+    assert far == b""
+    back, far = _through_proxy(
+        b"GET http://127.0.0.1:PORT/ HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n",
+        ["api.anthropic.com:443"], [])
+    assert b"403 Forbidden" in back and far == b""
+
+
 # ---- one review's life ----------------------------------------------------------------------
 
 class _Docker:
@@ -510,6 +608,200 @@ def test_a_container_that_exits_non_zero_leaves_the_reason_on_the_item(tmp_path)
         runner=lambda job, **k: 2)
     assert _wait(child) == 2
     assert len(reasons) == 1 and "the reviewer's container exited 2" in reasons[0]
+
+
+def test_a_key_mint_that_fails_starts_nothing_revokes_the_seat_and_says_why(tmp_path):
+    reasons: list[str] = []
+    revoked: list[int] = []
+    ran: list[int] = []
+
+    def no_key(row, code):
+        raise RuntimeError("/api/fleet/keys: HTTP 403: not the seat's minter")
+
+    child = watcher.spawn_outside_reviewer(
+        _outside(), "SEAT", repo=tmp_path, directory=tmp_path / "w", server=SERVER, model="",
+        revoke=lambda: revoked.append(1), refused=reasons.append, log=lambda s: None,
+        seat_key=no_key, watcher_key=WATCHER_KEY, prepare=lambda *a: ran.append(1),
+        runner=lambda job, **k: ran.append(2))
+    assert _wait(child) == 3 and revoked == [1] and ran == []
+    assert len(reasons) == 1 and "HTTP 403: not the seat's minter" in reasons[0]
+    assert "never handed to the container" in reasons[0]
+
+
+def test_a_checkout_that_fails_after_the_key_was_minted_still_revokes_the_seat(tmp_path):
+    # The key is live from the mint on; it must not outlast a review that never started.
+    revoked: list[int] = []
+
+    def broken(*a):
+        raise subprocess.CalledProcessError(128, ["git", "fetch"])
+
+    child = watcher.spawn_outside_reviewer(
+        _outside(), "SEAT", repo=tmp_path, directory=tmp_path / "w", server=SERVER, model="",
+        revoke=lambda: revoked.append(1), refused=lambda why: None, log=lambda s: None,
+        seat_key=lambda row, code: SEAT_KEY, watcher_key=WATCHER_KEY, prepare=broken,
+        runner=lambda job, **k: 0)
+    assert _wait(child) == 1 and revoked == [1]
+
+
+# ---- the key the container holds: minted for one seat and one item (GRPH-3087) ---------------
+
+def _graphban(handler, key=WATCHER_KEY):
+    import httpx
+
+    from gbfleet.client import Graphban
+
+    return Graphban("http://graphban.invalid", key, project_id="alpha",
+                    transport=httpx.MockTransport(handler))
+
+
+def _key_route(reply, sent):
+    import httpx
+
+    def handler(request):
+        sent.append((request.url.path, json.loads(request.content),
+                     request.headers.get("x-api-key")))
+        status, body = reply(json.loads(request.content))
+        return httpx.Response(status, json=body)
+    return handler
+
+
+def _bound(body):
+    return 201, {"id": "k1", "plaintext": SEAT_KEY, "role": "worker", "roles": ["worker"],
+                 "wave": body["wave"], "review_seat": body["review_seat"], "item": body["item"]}
+
+
+def test_the_key_is_asked_for_one_seat_and_one_item_and_nothing_wider(tmp_path):
+    sent: list = []
+    gb = _graphban(_key_route(_bound, sent))
+    key = gb.mint_review_seat_key(seat="ENR-7", item="GRPH-9", wave="review-ready-GRPH-9")
+    assert key == SEAT_KEY
+    (path, body, asked_with), = sent
+    assert path == "/api/fleet/keys" and asked_with == WATCHER_KEY
+    assert body == {"project_id": "alpha", "role": "worker", "wave": "review-ready-GRPH-9",
+                    "label": "outside review of GRPH-9", "review_seat": "ENR-7",
+                    "item": "GRPH-9"}
+
+
+@pytest.mark.parametrize("payload", [
+    {"project_id": "alpha", "role": "planner", "wave": "w"},
+    {"project_id": "alpha", "role": "worker", "wave": "w"},
+    {"project_id": "alpha", "role": "worker", "wave": "w", "review_seat": "ENR-7"},
+    {"project_id": "alpha", "role": "worker", "wave": "w", "item": "GRPH-9"},
+    {"project_id": "alpha", "role": "planner", "review_seat": "ENR-7", "item": "GRPH-9"},
+    {"project_id": "alpha", "role": "worker", "also": ["planner"], "review_seat": "ENR-7",
+     "item": "GRPH-9"},
+])
+def test_the_client_posts_no_other_body_to_the_key_route(payload):
+    from gbfleet.client import FLEET_KEYS_PATH, NotPermitted
+
+    sent: list = []
+    gb = _graphban(_key_route(_bound, sent))
+    with pytest.raises(NotPermitted):
+        gb._post(FLEET_KEYS_PATH, payload, timeout=1.0, strict=True)
+    assert sent == []
+
+
+def test_a_server_that_ignores_the_binding_gets_its_key_dropped():
+    from gbfleet.client import ReviewSeatKeyUnsupported
+
+    # A server from before GRPH-3087 does not know the two fields: it answers with an
+    # ordinary worker wave key. That key reaches build work; it is never returned.
+    def unbound(body):
+        return 201, {"id": "k1", "plaintext": "gb_sk_UNBOUND-WAVE-KEY", "role": "worker",
+                     "wave": body["wave"]}
+
+    def other_seat(body):
+        return 201, {**_bound(body)[1], "review_seat": "ENR-OTHER"}
+
+    def other_item(body):
+        return 201, {**_bound(body)[1], "item": "GRPH-1"}
+
+    def wider(body):
+        return 201, {**_bound(body)[1], "roles": ["worker", "planner"]}
+
+    for reply in (unbound, other_seat, other_item, wider):
+        with pytest.raises(ReviewSeatKeyUnsupported) as err:
+            _graphban(_key_route(reply, [])).mint_review_seat_key(
+                seat="ENR-7", item="GRPH-9", wave="w")
+        assert "UNBOUND" not in str(err.value) and SEAT_KEY not in str(err.value)
+
+
+def test_a_refused_mint_raises_and_an_unknown_seat_asks_nothing():
+    from gbfleet.client import ObservationRefused
+
+    sent: list = []
+    gb = _graphban(_key_route(lambda body: (403, {"detail": "not the seat's minter"}), sent))
+    with pytest.raises(ObservationRefused) as err:
+        gb.mint_review_seat_key(seat="ENR-7", item="GRPH-9", wave="w")
+    assert err.value.status == 403 and len(sent) == 1
+    with pytest.raises(ObservationRefused):
+        gb.mint_review_seat_key(seat="", item="GRPH-9", wave="w")
+    assert len(sent) == 1
+
+
+class _Mcp:
+    """The watcher's MCP client as `Minter` uses it."""
+
+    def __init__(self):
+        self.calls: list = []
+
+    def call(self, tool, **kw):
+        self.calls.append((tool, kw))
+        if tool == "register_agent":
+            return {"agent_id": "GRPH-A1", "active_role": "planner"}
+        return {"enrolment_code": "WORKER-CODE", "seat_id": "ENR-7"}
+
+
+def _seat_key_mint(reply, sent):
+    mcp = _Mcp()
+    minter = watcher.Minter(mcp, label="watcher")
+    code = minter(_outside())
+    return watcher.SeatKeyMint(_graphban(_key_route(reply, sent)), minter), code
+
+
+def test_the_watcher_mints_the_key_for_the_seat_it_just_minted(tmp_path):
+    sent: list = []
+    mint, code = _seat_key_mint(_bound, sent)
+    assert code == "WORKER-CODE" and mint(_outside(), code) == SEAT_KEY
+    (_path, body, asked_with), = sent
+    # The seat's ID names it; the enrolment code — the secret a child registers with — is
+    # not sent anywhere but the seat file.
+    assert body["review_seat"] == "ENR-7" and body["item"] == "GRPH-9"
+    assert "WORKER-CODE" not in json.dumps(body) and asked_with == WATCHER_KEY
+    # The wave is the one `retire_wave` revokes when the review ends.
+    assert body["wave"] == f"{watcher.wave_tag(watcher.REVIEW_READY)}GRPH-9" == mint.wave(_outside())
+    assert mint.gate.__self__.cannot == ""
+
+
+def test_a_server_that_cannot_mint_the_key_is_refused_at_the_gate_from_then_on(tmp_path):
+    from gbfleet.client import ObservationRefused
+
+    sent: list = []
+    mint, code = _seat_key_mint(lambda body: (404, {"detail": "Not Found"}), sent)
+    with pytest.raises(ObservationRefused):
+        mint(_outside(), code)
+    why = mint.gate(_outside())
+    assert "would not mint a Graphban key limited to one review seat" in why
+    assert "never handed to the container" in why
+    # The next cycles ask the gate first: no seat is minted, nothing starts, one note.
+    notes, began = [], []
+    for _ in range(3):
+        got, _s, _o, minted, _logs = _cycle(
+            [_outside()], tmp_path, allow_outside=True, outside_gate=mint.gate,
+            start_outside=lambda row, c: began.append(row["id"]),
+            note=lambda item, w: notes.append((item, w)))
+        assert got == [] and minted == [] and began == []
+    assert notes == [("GRPH-9", why)] and len(sent) == 1
+
+
+def test_a_refusal_about_one_seat_does_not_close_the_gate(tmp_path, monkeypatch):
+    from gbfleet.client import ObservationRefused
+
+    mint, code = _seat_key_mint(lambda body: (422, {"detail": "that seat is already used"}), [])
+    with pytest.raises(ObservationRefused):
+        mint(_outside(), code)
+    monkeypatch.setattr(watcher, "outside_gate", lambda row: "")
+    assert mint.cannot == "" and mint.gate(_outside()) == ""
 
 
 # ---- the checkout: the real git steps against a hub that holds refs/pull/<n>/head ----------

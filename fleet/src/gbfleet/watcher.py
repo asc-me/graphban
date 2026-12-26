@@ -54,7 +54,14 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .client import Graphban, ObservationRefused, ProtocolError, ServerUnreachable, ToolFailed
+from .client import (
+    Graphban,
+    ObservationRefused,
+    ProtocolError,
+    ReviewSeatKeyUnsupported,
+    ServerUnreachable,
+    ToolFailed,
+)
 from .hostos import pid_is_alive, pid_is_zombie
 from .lock import RepoLocked, probe
 from .outage import RestartWait
@@ -2218,9 +2225,8 @@ OUTSIDE_TOOLS: frozenset[str] = frozenset({"update_item", "retire_wave"})
 #: Why no outside reviewer starts while this watcher has no way to mint the container's key.
 NO_SEAT_KEY = (
     "the reviewer's container needs a Graphban key that can do no more than its one "
-    "review-only seat, and this watcher cannot mint one yet (GRPH-3087 adds it); the "
-    "watcher's own key can mint seats and is never handed to the container, so no outside "
-    "reviewer started")
+    "review-only seat, and this watcher has none for it; the watcher's own key can mint "
+    "seats and is never handed to the container, so no outside reviewer started")
 
 
 def outside_gate(row: dict, *, runtime: Callable[[], str] | None = None,
@@ -2340,9 +2346,10 @@ def spawn_outside_reviewer(row: dict, code: str, *, repo: Path, directory: Path,
     revoked when the review ends, refused or not, and the checkout is deleted.
 
     `seat_key(row, code)` mints the Graphban key the container holds: one that can do no more
-    than this review-only seat. With none, or one that returns nothing, the review is refused
-    before any container. `watcher_key` is this watcher's own key, named so the container's
-    command is refused if it would ever carry it (`outside_container.refuse_exposure`)."""
+    than this review-only seat. With none, one that returns nothing, or one that raises, the
+    review is refused before any container, and the seat is revoked. `watcher_key` is this
+    watcher's own key, named so the container's command is refused if it would ever carry it
+    (`outside_container.refuse_exposure`)."""
     import os
     import shutil as _sh
 
@@ -2365,7 +2372,16 @@ def spawn_outside_reviewer(row: dict, code: str, *, repo: Path, directory: Path,
         try:
             if not m:
                 raise oc.OutsideRefused(f"{item} names no pull request to check out")
-            job.seat_key = str(seat_key(row, code) or "") if seat_key is not None else ""
+            try:
+                job.seat_key = str(seat_key(row, code) or "") if seat_key is not None else ""
+            except Exception as exc:  # noqa: BLE001 - whatever the mint said is the reason
+                # The server refused, or answered with a key that is not bound to this
+                # seat. There is no other key to fall back on, so nothing starts.
+                raise oc.OutsideRefused(
+                    "no Graphban key limited to this review's one seat could be minted "
+                    f"({type(exc).__name__}: {str(exc)[:300]}), and the watcher's own key "
+                    "is never handed to the container, so no outside reviewer started"
+                ) from exc
             if not job.seat_key:
                 raise oc.OutsideRefused(NO_SEAT_KEY)
             prepare(repo, work / "work", int(m.group(1)))
@@ -2377,8 +2393,10 @@ def spawn_outside_reviewer(row: dict, code: str, *, repo: Path, directory: Path,
                            if exit_code == 124 else f"exited {exit_code}")
                         + f" after {time.monotonic() - began:.0f}s")
             return exit_code
-        except oc.OutsideRefused:
-            job.revoke_seat()  # refused before the container: the seat goes all the same
+        except Exception:
+            # Refused, or the checkout failed, before the container: the seat goes all the
+            # same, and the key bound to it stops working with it (GRPH-3087).
+            job.revoke_seat()
             raise
         finally:
             # This process's pid marks the review as running; it ends with the review, and
@@ -2392,6 +2410,47 @@ def spawn_outside_reviewer(row: dict, code: str, *, repo: Path, directory: Path,
         server=server, package_sites=[str(x) for x in (pr.get("package_sites") or [])],
         revoke=revoke, model=model, watcher_key=watcher_key)
     return oc.ReviewThread(job, refused=refused, log=log, runner=job_runner)
+
+
+class SeatKeyMint:
+    """Mints the Graphban key one outside reviewer's container holds (GRPH-3053): bound to the
+    review-only seat the watcher just minted for the item, and to the item (GRPH-3087). It
+    registers on that seat, makes a reviewer's calls on that item, and mints nothing; it stops
+    working when the seat is revoked. Asked on the watcher's credential, which minted the seat.
+
+    A server or a credential that cannot mint one is remembered for this run: `gate` then
+    refuses BEFORE a seat is minted, so the next cycle does not mint a seat only to revoke it.
+    """
+
+    #: HTTP answers that will be the same for the next seat: the route is not there (404,
+    #: 405) or this credential may not mint (403). A 422 is about one seat or one item.
+    PERMANENT = (403, 404, 405)
+
+    def __init__(self, client: Graphban, minter: "Minter", *, project: str = "") -> None:
+        self.client, self.minter, self.project = client, minter, project
+        self.cannot = ""
+
+    @staticmethod
+    def wave(row: dict) -> str:
+        return f"{wave_tag(REVIEW_READY)}{row['id']}"
+
+    def __call__(self, row: dict, code: str) -> str:
+        try:
+            return self.client.mint_review_seat_key(
+                seat=self.minter.seat_ids.get(code, ""), item=str(row["id"]),
+                wave=self.wave(row),
+                project_id=str(row.get("project_id") or self.project or ""))
+        except ObservationRefused as exc:
+            if isinstance(exc, ReviewSeatKeyUnsupported) or exc.status in self.PERMANENT:
+                self.cannot = (
+                    "this server would not mint a Graphban key limited to one review seat "
+                    f"({str(exc)[:300]}); the watcher's own key can mint seats and is never "
+                    "handed to the container, so no outside reviewer starts until the "
+                    "watcher is restarted against a server and a key that can")
+            raise
+
+    def gate(self, row: dict) -> str:
+        return self.cannot or outside_gate(row)
 
 
 def seat_scope(row: dict) -> dict:
@@ -2444,9 +2503,14 @@ class Minter:
     poll interval.
     """
 
+    #: How many minted seats' ids are kept. A key is minted for a seat seconds after the seat.
+    SEATS_REMEMBERED = 256
+
     def __init__(self, client: Graphban, *, label: str, worktree: str = "") -> None:
         self.client, self.label, self.worktree = client, label, worktree
         self.agent_id = ""
+        #: enrolment code -> seat id, for the review seats this watcher minted this run.
+        self.seat_ids: dict[str, str] = {}
 
     def register(self) -> str:
         if not self.agent_id:
@@ -2469,6 +2533,11 @@ class Minter:
         code = got.get("enrolment_code")
         if not code:
             raise ToolFailed("mint_enrolment", "error", "no enrolment_code returned")
+        # The seat's id, which is what a key bound to this one seat names (GRPH-3053); the
+        # code is the secret a child registers with and is never sent to mint a key.
+        self.seat_ids[str(code)] = str(got.get("seat_id") or "")
+        while len(self.seat_ids) > self.SEATS_REMEMBERED:  # a watcher runs for weeks
+            self.seat_ids.pop(next(iter(self.seat_ids)))
         return str(code)
 
     def answer_seat(self, wait: str) -> tuple[str, str]:
