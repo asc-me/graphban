@@ -164,6 +164,32 @@ def test_a_server_refusal_reaches_the_model_as_something_it_can_correct():
     assert "no such node" in result.content
 
 
+def test_a_failed_graphban_call_names_the_report_skill_and_says_nothing_was_filed():
+    """GRPH-P87 Hook: this harness has no stop event, so the failed result carries the
+    stop hook's message. A successful call carries none."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        ack = telemetry_ack(request)
+        if ack is not None:
+            return ack
+        body = json.loads(request.content)
+        if body["method"] == "tools/list":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"],
+                                             "result": {"tools": _manifest(ORIENTATION_TOOLS)}})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+            "isError": True,
+            "structuredContent": {"error": {"code": "bad_request", "message": "no such node"}}}})
+
+    result = orient.build(_server(handler)).execute(
+        ToolCall(id="c", name="code_neighbors", input={"query": "x"}))
+
+    assert result.is_error is True
+    assert "graphban-report" in result.content and "filed nothing" in result.content
+
+    ok = orient.build(_server(_listing(ORIENTATION_TOOLS))).execute(
+        ToolCall(id="c", name="search_code", input={"query": "claim"}))
+    assert "graphban-report" not in ok.content
+
+
 def test_an_outage_mid_run_is_a_result_not_a_crash():
     calls = {"n": 0}
 
