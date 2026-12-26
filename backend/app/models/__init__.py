@@ -6155,6 +6155,43 @@ class PrdLinkMessage(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class Ruling(Base):
+    """The arbiter's recommendation on one version of a decision wait (GRPH-P153, GRPH-3107).
+
+    A recommendation, never an answer: writing one changes nothing on the wait, the items that
+    wait on it, or anybody's claim. `question_version` is a digest of the wait's question and
+    options at the time (`services/rulings.question_version`), so a question edited since reads
+    as out of date and a fresh one can be made. One row per (wait, version).
+
+    `kind` is `recommend` (an option or free text, a reason, what would change it, sources) or
+    `decline` (the question is a person's alone; the reason says why). `sources` use the kinds
+    `answer_wait` accepts; an empty list carries `nothing_recorded`, the sentence the person sees.
+    """
+
+    __tablename__ = "rulings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    item_id: Mapped[str] = mapped_column(ForeignKey("items.id"), index=True)
+    question_version: Mapped[str] = mapped_column(String(64))
+    question: Mapped[str] = mapped_column(Text, default="", server_default="")
+    options: Mapped[list] = mapped_column(JSON, default=list)
+    kind: Mapped[str] = mapped_column(String(16))  # recommend | decline
+    option: Mapped[str] = mapped_column(Text, default="", server_default="")
+    text: Mapped[str] = mapped_column(Text, default="", server_default="")
+    reason: Mapped[str] = mapped_column(Text, default="", server_default="")
+    would_change: Mapped[str] = mapped_column(Text, default="", server_default="")
+    sources: Mapped[list] = mapped_column(JSON, default=list)
+    nothing_recorded: Mapped[str] = mapped_column(Text, default="", server_default="")
+    agent_id: Mapped[str] = mapped_column(String, default="", server_default="")
+    model: Mapped[str] = mapped_column(String, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("item_id", "question_version", name="uq_ruling_item_version"),
+    )
+
+
 class RegistrationOutbox(Base):
     """BOX side (GRPH-2108, P109 "Registration"): one event this box owes the Ascme Labs
     registration intake.
