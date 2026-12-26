@@ -54,7 +54,14 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
-from .client import Graphban, ObservationRefused, ProtocolError, ServerUnreachable, ToolFailed
+from .client import (
+    Graphban,
+    ObservationRefused,
+    ProtocolError,
+    ReviewSeatKeyUnsupported,
+    ServerUnreachable,
+    ToolFailed,
+)
 from .hostos import pid_is_alive, pid_is_zombie
 from .lock import RepoLocked, probe
 from .outage import RestartWait
@@ -2063,12 +2070,25 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
                  mint: Callable[[dict], str], start: Callable[[str, str], object],
                  log: Callable[[str], None] = print,
                  busy: Callable[[], str | None] = lambda: None,
-                 gate: Callable[[], str] = lambda: "") -> list[str]:
+                 gate: Callable[[], str] = lambda: "",
+                 allow_outside: bool = False,
+                 outside_gate: Callable[[dict], str] = lambda row: "",
+                 start_outside: Callable[[dict, str], object] | None = None,
+                 note: Callable[[str, str], None] = lambda item, why: None) -> list[str]:
     """One poll. Mints one review-only seat and starts one child for the longest-waiting
     review item nothing else owns; returns the item ids started.
 
     Every cycle ends on one summary line (read, skipped, started), so a cycle that found
-    nothing to review is told apart from one that never ran."""
+    nothing to review is told apart from one that never ran.
+
+    GRPH-3053. An outside item (`request_review`, tag `outside-review`) is code built somewhere
+    else. A watcher started without `--allow-outside-review` never starts a reviewer for one,
+    and one started with it starts it only through `start_outside` — in a container — and only
+    when `outside_gate` names no reason not to (no container runtime, a token that expires
+    before the time limit); that reason is written on the item once (`note`). An ordinary
+    seat never reaches an outside item: one is treated as refused for every other row's seat."""
+    from .outside_container import ALLOW_FLAG, is_outside
+
     rows = view.reviews()
     skipped = 0
 
@@ -2121,6 +2141,14 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             log(f"watcher: {iid} skipped: line {row['line_id']} has a live drain, which "
                 "starts its own reviewers")
             unsafe.append((row, f"line {row['line_id']} has a live drain"))
+        elif is_outside(row) and not (allow_outside and start_outside is not None):
+            log(f"watcher: {iid} skipped: an outside item (code built somewhere else), and this "
+                f"watcher was not started with {ALLOW_FLAG}")
+            unsafe.append((row, f"an outside item; this watcher has no {ALLOW_FLAG}"))
+        elif is_outside(row) and (why := outside_gate(row)):
+            log(f"watcher: {iid} skipped: no outside reviewer started: {why}")
+            note_outside_refusal(directory, iid, why, note, log)
+            unsafe.append((row, "an outside item that cannot be started here"))
         elif same_harness(adapter, model, row.get("builder_vendor") or "",
                           row.get("builder_model") or ""):
             log(f"watcher: {iid} skipped: built by {row.get('builder_vendor')}:"
@@ -2143,8 +2171,12 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
     if held:
         log(f"watcher: {candidates[0]['id']} waiting: one until per clone, and {held}")
         return done([])
+    outside = [r for r in candidates if is_outside(r)]
     for row in candidates:
-        reach = exposure(row, unsafe)
+        # An ordinary seat runs on this host: it must never be able to claim outside code.
+        guard = unsafe if is_outside(row) else unsafe + [
+            (r, "an outside item, reviewed only in its container") for r in outside]
+        reach = exposure(row, guard)
         if reach:
             other, why = reach[0]
             log(f"watcher: {row['id']} skipped: a seat for {seat_label(row)} could also "
@@ -2155,10 +2187,270 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             log(f"watcher: {row['id']} waiting: {stop}")
             return done([])
         code = mint(row)
-        start(row["id"], code)
-        log(f"watcher: {row['id']} started a review-only child scoped to {seat_label(row)}")
+        if is_outside(row) and start_outside is not None:
+            start_outside(row, code)
+            log(f"watcher: {row['id']} started an outside reviewer in a container, on a "
+                f"review-only seat scoped to {seat_label(row)}")
+        else:
+            start(row["id"], code)
+            log(f"watcher: {row['id']} started a review-only child scoped to {seat_label(row)}")
         return done([row["id"]])
     return done([])
+
+
+def note_outside_refusal(directory: Path, item: str, why: str,
+                         note: Callable[[str, str], None],
+                         log: Callable[[str], None] = print) -> None:
+    """Write on the item why no outside reviewer started — once per reason, not every poll."""
+    marker = directory / f"review-{item}.outside"
+    try:
+        if marker.read_text() == why:
+            return
+    except OSError:
+        pass
+    try:
+        note(item, why)
+    except Exception as exc:  # noqa: BLE001 - the log line still says it
+        log(f"watcher: {item}: could not write the reason on the item: {exc}")
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    marker.write_text(why)
+
+
+#: The tools a watcher started with `--allow-outside-review` adds to `WATCHER_TOOLS`: the
+#: reason on an item it cannot start (`update_item`) and the seat's revocation (`retire_wave`).
+OUTSIDE_TOOLS: frozenset[str] = frozenset({"update_item", "retire_wave"})
+
+
+#: Why no outside reviewer starts while this watcher has no way to mint the container's key.
+NO_SEAT_KEY = (
+    "the reviewer's container needs a Graphban key that can do no more than its one "
+    "review-only seat, and this watcher has none for it; the watcher's own key can mint "
+    "seats and is never handed to the container, so no outside reviewer started")
+
+
+def outside_gate(row: dict, *, runtime: Callable[[], str] | None = None,
+                 token: Callable[[], object] | None = None,
+                 limit: int | None = None, has_seat_key: bool = True) -> str:
+    """Why no outside reviewer can start on this machine now, or "".
+
+    Asked BEFORE a seat is minted, so a reason here costs no seat, no network and no proxy:
+    a container that could only exit at `gbfleet up`'s key check is never built, and the
+    cycle after it does not build it again. `has_seat_key` is whether the watcher can mint
+    the key the container reaches Graphban with (`spawn_outside_reviewer`'s `seat_key`)."""
+    from . import outside_container as oc
+
+    if not has_seat_key:
+        return NO_SEAT_KEY
+    why = (runtime or oc.runtime_problem)()
+    if why:
+        return why
+    try:
+        tok = (token or oc.load_access_token)()
+    except oc.OutsideRefused as exc:
+        return str(exc)
+    return oc.token_problem(tok, limit=limit or oc.REVIEW_TIME_LIMIT_SEC)
+
+
+#: Where the pull request's head is held in the watcher's clone between the two fetches. A
+#: private namespace: no branch, no tag, nothing a drain reads; deleted when the checkout is made.
+_OUTSIDE_REF = "refs/gbfleet/outside/pr-{n}"
+OUTSIDE_BRANCH = "outside-review"
+OUTSIDE_BASE_BRANCH = "outside-review-base"
+
+
+def prepare_outside_checkout(repo: Path, dest: Path, pr_number: int,
+                             run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+                             log: Callable[[str], None] = print) -> Path:
+    """A fresh repository at the pull request's head with NO remote in it: the container gets
+    this checkout and nothing that could fetch or push with a host login.
+
+    The head is `refs/pull/<n>/head` on the repository's REAL remote — the watcher clone's own
+    `origin` — fetched on the host with the host's git credentials (`worktree.git_env`) into a
+    private ref of the watcher's clone. A local clone never holds `refs/pull/*`, which is why
+    the first build's `fetch origin pull/<n>/head` inside a clone of the clone always failed.
+    `dest` is then `git init` plus one fetch of that ref from the clone's path, so it holds the
+    pull request's history and no remote, no credential helper and no other branch.
+
+    Where GitHub has a test merge (`refs/pull/<n>/merge`), its first parent — the base the pull
+    request is measured against — is kept as `outside-review-base`, so the reviewer can diff.
+    A pull request with conflicts has no test merge; the checkout is then the head alone.
+    """
+    import shutil as _sh
+
+    from .outside_container import OutsideRefused
+    from .worktree import git_env, remote_for
+
+    repo = Path(repo).resolve()
+    remote = remote_for(repo)
+    if not remote:
+        raise OutsideRefused(f"could not prepare the checkout: {repo} has no remote to fetch "
+                             f"pull request #{pr_number} from")
+    held = _OUTSIDE_REF.format(n=pr_number)
+    merge = held + "-merge"
+
+    def git(*args: str, cwd: Path, network: bool = False, must: bool = True) -> bool:
+        argv = ["git", "-C", str(cwd), *args]
+        try:
+            got = run(argv, capture_output=True, text=True, timeout=600,
+                      env=git_env(repo) if network else None)
+        except (OSError, subprocess.SubprocessError) as exc:
+            if must:
+                raise OutsideRefused(f"could not prepare the checkout: `git {' '.join(args[:2])}`"
+                                     f" did not run ({type(exc).__name__})") from None
+            return False
+        if got.returncode != 0 and must:
+            raise OutsideRefused(
+                f"could not prepare the checkout: `git {' '.join(args[:2])}` exited "
+                f"{got.returncode}: {(got.stderr or '').strip()[:200]}")
+        return got.returncode == 0
+
+    if dest.exists():
+        _sh.rmtree(dest)
+    dest.mkdir(parents=True)
+    try:
+        git("fetch", "--quiet", "--no-tags", remote,
+            f"+refs/pull/{pr_number}/head:{held}", cwd=repo, network=True)
+        has_merge = git("fetch", "--quiet", "--no-tags", remote,
+                        f"+refs/pull/{pr_number}/merge:{merge}", cwd=repo, network=True,
+                        must=False)
+        git("init", "--quiet", cwd=dest)
+        git("fetch", "--quiet", "--no-tags", str(repo),
+            f"{held}:refs/heads/{OUTSIDE_BRANCH}", cwd=dest)
+        if has_merge and git("fetch", "--quiet", "--no-tags", str(repo),
+                             f"{merge}:refs/gbfleet/merge", cwd=dest, must=False):
+            if not git("branch", "--quiet", OUTSIDE_BASE_BRANCH, "refs/gbfleet/merge^1",
+                       cwd=dest, must=False):
+                has_merge = False
+            git("update-ref", "-d", "refs/gbfleet/merge", cwd=dest, must=False)
+        if not has_merge:
+            log(f"watcher: pull request #{pr_number} has no test merge on the remote, so the "
+                f"outside checkout holds its head without a `{OUTSIDE_BASE_BRANCH}` branch")
+        git("checkout", "--quiet", OUTSIDE_BRANCH, cwd=dest)
+    finally:
+        for ref in (held, merge):
+            git("update-ref", "-d", ref, cwd=repo, must=False)
+    return dest
+
+
+def spawn_outside_reviewer(row: dict, code: str, *, repo: Path, directory: Path, server: str,
+                           model: str, revoke: Callable[[], None],
+                           refused: Callable[[str], None],
+                           seat_key: Callable[[dict, str], str] | None = None,
+                           watcher_key: str = "",
+                           log: Callable[[str], None] = print,
+                           prepare: Callable[..., Path] = prepare_outside_checkout,
+                           runner=None):
+    """Start one outside review in a container (`outside_container`); returns a child whose
+    `poll()` `watch_reviews` reads. The seat file is 0600 and mounted read-only; the seat is
+    revoked when the review ends, refused or not, and the checkout is deleted.
+
+    `seat_key(row, code)` mints the Graphban key the container holds: one that can do no more
+    than this review-only seat. With none, one that returns nothing, or one that raises, the
+    review is refused before any container, and the seat is revoked. `watcher_key` is this
+    watcher's own key, named so the container's command is refused if it would ever carry it
+    (`outside_container.refuse_exposure`)."""
+    import os
+    import shutil as _sh
+
+    from . import outside_container as oc
+
+    item = str(row["id"])
+    directory.mkdir(parents=True, exist_ok=True)
+    seats = directory / f"review-{item}.seats"
+    fd = os.open(seats, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(code + "\n")
+    (directory / f"review-{item}.pid").write_text(str(os.getpid()))
+    pr = row.get("pr") if isinstance(row.get("pr"), dict) else {}
+    url = str(pr.get("url") or row.get("github_url") or "")
+    m = re.search(r"/pull/(\d+)", url)
+    work = directory / f"outside-{item}"
+
+    def job_runner(job, log=log):
+        began = time.monotonic()
+        try:
+            if not m:
+                raise oc.OutsideRefused(f"{item} names no pull request to check out")
+            try:
+                job.seat_key = str(seat_key(row, code) or "") if seat_key is not None else ""
+            except Exception as exc:  # noqa: BLE001 - whatever the mint said is the reason
+                # The server refused, or answered with a key that is not bound to this
+                # seat. There is no other key to fall back on, so nothing starts.
+                raise oc.OutsideRefused(
+                    "no Graphban key limited to this review's one seat could be minted "
+                    f"({type(exc).__name__}: {str(exc)[:300]}), and the watcher's own key "
+                    "is never handed to the container, so no outside reviewer started"
+                ) from exc
+            if not job.seat_key:
+                raise oc.OutsideRefused(NO_SEAT_KEY)
+            prepare(repo, work / "work", int(m.group(1)))
+            exit_code = (runner or oc.run_outside_review)(job, log=log)
+            if exit_code != 0:
+                # The item says why it is still in review: no verdict came from this run.
+                refused("the reviewer's container "
+                        + (f"was stopped at its {job.limit // 60} min time limit"
+                           if exit_code == 124 else f"exited {exit_code}")
+                        + f" after {time.monotonic() - began:.0f}s")
+            return exit_code
+        except Exception:
+            # Refused, or the checkout failed, before the container: the seat goes all the
+            # same, and the key bound to it stops working with it (GRPH-3087).
+            job.revoke_seat()
+            raise
+        finally:
+            # This process's pid marks the review as running; it ends with the review, and
+            # so do the checkout and the seat file: both were for this one container.
+            (directory / f"review-{item}.pid").unlink(missing_ok=True)
+            seats.unlink(missing_ok=True)
+            _sh.rmtree(work, ignore_errors=True)
+
+    job = oc.OutsideReview(
+        item=item, checkout=work / "work", seat_file=seats,
+        server=server, package_sites=[str(x) for x in (pr.get("package_sites") or [])],
+        revoke=revoke, model=model, watcher_key=watcher_key)
+    return oc.ReviewThread(job, refused=refused, log=log, runner=job_runner)
+
+
+class SeatKeyMint:
+    """Mints the Graphban key one outside reviewer's container holds (GRPH-3053): bound to the
+    review-only seat the watcher just minted for the item, and to the item (GRPH-3087). It
+    registers on that seat, makes a reviewer's calls on that item, and mints nothing; it stops
+    working when the seat is revoked. Asked on the watcher's credential, which minted the seat.
+
+    A server or a credential that cannot mint one is remembered for this run: `gate` then
+    refuses BEFORE a seat is minted, so the next cycle does not mint a seat only to revoke it.
+    """
+
+    #: HTTP answers that will be the same for the next seat: the route is not there (404,
+    #: 405) or this credential may not mint (403). A 422 is about one seat or one item.
+    PERMANENT = (403, 404, 405)
+
+    def __init__(self, client: Graphban, minter: "Minter", *, project: str = "") -> None:
+        self.client, self.minter, self.project = client, minter, project
+        self.cannot = ""
+
+    @staticmethod
+    def wave(row: dict) -> str:
+        return f"{wave_tag(REVIEW_READY)}{row['id']}"
+
+    def __call__(self, row: dict, code: str) -> str:
+        try:
+            return self.client.mint_review_seat_key(
+                seat=self.minter.seat_ids.get(code, ""), item=str(row["id"]),
+                wave=self.wave(row),
+                project_id=str(row.get("project_id") or self.project or ""))
+        except ObservationRefused as exc:
+            if isinstance(exc, ReviewSeatKeyUnsupported) or exc.status in self.PERMANENT:
+                self.cannot = (
+                    "this server would not mint a Graphban key limited to one review seat "
+                    f"({str(exc)[:300]}); the watcher's own key can mint seats and is never "
+                    "handed to the container, so no outside reviewer starts until the "
+                    "watcher is restarted against a server and a key that can")
+            raise
+
+    def gate(self, row: dict) -> str:
+        return self.cannot or outside_gate(row)
 
 
 def seat_scope(row: dict) -> dict:
@@ -2211,9 +2503,14 @@ class Minter:
     poll interval.
     """
 
+    #: How many minted seats' ids are kept. A key is minted for a seat seconds after the seat.
+    SEATS_REMEMBERED = 256
+
     def __init__(self, client: Graphban, *, label: str, worktree: str = "") -> None:
         self.client, self.label, self.worktree = client, label, worktree
         self.agent_id = ""
+        #: enrolment code -> seat id, for the review seats this watcher minted this run.
+        self.seat_ids: dict[str, str] = {}
 
     def register(self) -> str:
         if not self.agent_id:
@@ -2236,6 +2533,11 @@ class Minter:
         code = got.get("enrolment_code")
         if not code:
             raise ToolFailed("mint_enrolment", "error", "no enrolment_code returned")
+        # The seat's id, which is what a key bound to this one seat names (GRPH-3053); the
+        # code is the secret a child registers with and is never sent to mint a key.
+        self.seat_ids[str(code)] = str(got.get("seat_id") or "")
+        while len(self.seat_ids) > self.SEATS_REMEMBERED:  # a watcher runs for weeks
+            self.seat_ids.pop(next(iter(self.seat_ids)))
         return str(code)
 
     def answer_seat(self, wait: str) -> tuple[str, str]:
@@ -2412,7 +2714,11 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
                   announce: Callable[[str, str], None] = lambda kind, subject: None,
                   merge_note: Callable[[str], None] | None = None,
                   merge_tick: Callable[[], bool] = lambda: False,
-                  outage: RestartWait | None = None) -> None:
+                  outage: RestartWait | None = None,
+                  allow_outside: bool = False,
+                  outside_gate: Callable[[dict], str] = lambda row: "",
+                  start_outside: Callable[[dict, str], object] | None = None,
+                  note: Callable[[str, str], None] = lambda item, why: None) -> None:
     """As `watch`: stay alive while a reviewer this process started runs.
 
     GRPH-2359. With `--merge` the caller passes `merge_note` (hand an item to the merger) and
@@ -2440,12 +2746,21 @@ def watch_reviews(view: ReviewView, *, adapter: str, model: str = "", directory:
             record_merge(directory, item)
         announce("started", item)
 
+    def begin_outside(row: dict, code: str) -> None:
+        proc = start_outside(row, code)
+        children.append((str(row["id"]), time.monotonic(), proc))
+        if merge_note is not None:
+            record_merge(directory, str(row["id"]))
+        announce("started", str(row["id"]))
+
     while True:
         if not paused_now(paused, log):
             open_cycle(gate, log)
             if not ride_out(outage, lambda: review_cycle(
                     view, adapter=adapter, model=model, directory=directory, mint=mint,
-                    busy=busy, log=log, gate=gate, start=begin)):
+                    busy=busy, log=log, gate=gate, start=begin,
+                    allow_outside=allow_outside, outside_gate=outside_gate, note=note,
+                    start_outside=begin_outside if start_outside is not None else None)):
                 continue
         running = []
         for item, began, child in children:
