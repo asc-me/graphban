@@ -10,6 +10,7 @@ both changed since the last sync, we flag a conflict rather than clobbering eith
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -152,8 +153,17 @@ def parse_front_matter_id(content: str) -> str | None:
     if not m:
         return None
     fm = m.group(1)
-    idm = re.search(r"graphban_id:\s*(\S+)", fm)
-    return idm.group(1) if idm else None
+    # Quoted since GRPH-3152; a file written by the earlier format carries the id bare.
+    idm = re.search(r"""^graphban_id:[ \t]*(?:"([^"\n]*)"|'([^'\n]*)'|(\S+))""", fm, re.MULTILINE)
+    if not idm:
+        return None
+    return next(g for g in idm.groups() if g is not None) or None
+
+
+def _yaml_str(value) -> str:
+    """A value as a YAML double-quoted scalar. A JSON string is one (YAML 1.2 is a superset of
+    JSON), so a colon, quote, hash, leading dash or non-ASCII title reads back exactly."""
+    return json.dumps("" if value is None else str(value), ensure_ascii=False)
 
 
 def strip_front_matter(content: str) -> str:
@@ -171,10 +181,10 @@ def render(prd) -> str:
     """PRD → file content with a Graphban front-matter block."""
     fm = (
         "---\n"
-        f"graphban_id: {prd.id}\n"
-        f"title: {prd.title}\n"
-        f"status: {prd.status}\n"
-        f"version: {prd.version}\n"
+        f"graphban_id: {_yaml_str(prd.id)}\n"
+        f"title: {_yaml_str(prd.title)}\n"
+        f"status: {_yaml_str(prd.status)}\n"
+        f"version: {_yaml_str(prd.version)}\n"
         "---\n"
     )
     return fm + prd.body
