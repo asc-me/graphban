@@ -373,6 +373,23 @@ def test_the_graphban_answer_skill_uses_answer_wait_not_update_item_done():
         assert "then `status=done`" not in text, rel
 
 
+
+def _flat(rel: str) -> str:
+    from pathlib import Path
+
+    return " ".join((Path(__file__).resolve().parents[2] / rel).read_text().split())
+
+
+def test_triage_doc_says_the_arbiter_only_recommends_and_an_admin_turns_it_on():
+    """GRPH-P153 "Skill and docs": docs/triage.md states that the arbiter only recommends and
+    that a signed-in project admin turns it on (an API key cannot)."""
+    text = _flat("docs/triage.md")
+    assert "## The arbiter" in text
+    assert "It only recommends." in text
+    assert "off for every project until a signed-in project admin" in text
+    assert "An API key cannot turn it on" in text
+    assert "project.arbiter_person_only" in text
+
 def _mcp_answer(client, auth, args):
     key = client.post("/api/api-keys", json={"name": "answerer", "project_id": "core",
                                              "scopes": ["read", "write"]},
