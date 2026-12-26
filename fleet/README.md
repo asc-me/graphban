@@ -748,7 +748,12 @@ claims the item server-side, so the child holds it from its first call and never
 frontier=claude:opus` — fixed for the life of the process, and an explicit `adapter`
 overrides it. `gbfleet until` takes the same `--tier` table plus `--request cheap|frontier`
 for what its own delegations ask, and mints bound seats for the seeds it delegates, so the
-divvy no longer decides what its children claim. `--lane-tier frontend=frontier`
+divvy no longer decides what its children claim. Review children run on `--adapter`, not on a
+tier lane, so name their model with `until --model` (GRPH-3117): without it they run the
+vendor's default, which nothing here knows, and their sign-offs read `model undeclared`.
+Before each child starts, the supervisor records its vendor, model and tier on the seat
+(`POST /api/fleet/seat-launches`), so the agent record names them even when the child does
+not. `--lane-tier frontend=frontier`
 (repeatable, GRPH-2913) requests one lane at a named tier while every other lane keeps
 `--request`, else the brief; a bounce's `needs_tier` and a block parent still outrank it.
 The drain logs the lane tiers in force at startup (`preferences`), and a delegation a lane

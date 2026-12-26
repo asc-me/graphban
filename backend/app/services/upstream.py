@@ -134,6 +134,11 @@ def explain_upstream_404() -> str:
     )
 
 
+def reporter_kind(source: str) -> str:
+    """`in-app` for a person in the report dialog, `agent` for every agent path."""
+    return "in-app" if source == "in-app" else "agent"
+
+
 def submit_upstream(*, component: object, type_: str, title: str, detail: str = "",
                     source: str = "in-app") -> dict:
     """POST the report to the configured upstream intake. Returns the upstream's response
@@ -142,7 +147,7 @@ def submit_upstream(*, component: object, type_: str, title: str, detail: str = 
 
     `component` is required and checked first: a missing or unknown one is refused with
     the three values named, whatever the configuration, and nothing is sent."""
-    check_component(component)
+    component = check_component(component)
     url = settings.upstream_feedback_url
     reason = unconfigured_reason()
     if reason:
@@ -158,7 +163,12 @@ def submit_upstream(*, component: object, type_: str, title: str, detail: str = 
         raise ValueError("title is required")
     if type_ not in REQUEST_TYPES:
         type_ = "feedback"
+    # What the report carries (GRPH-P87 Maintainer intake): the component, the type, the
+    # title and detail, the app version and who filed it. Nothing that identifies the
+    # deployment it came from — no customer project id, org id or deployment id — so no
+    # caller context is read here; `project_id` below is the MAINTAINER's upstream project.
     payload = {
+        "component": component,
         # Both addressing modes, because the receiver decides which one it honours:
         # a hosted intake reads ONLY `token` (project_id is refused so one tenant cannot
         # name another's project, AL-73); a self-hosted one falls back to the raw id.
@@ -168,6 +178,8 @@ def submit_upstream(*, component: object, type_: str, title: str, detail: str = 
         "title": title,
         "detail": detail or "",
         "source_url": f"graphban:{source}",
+        "reporter": reporter_kind(source),
+        "app_version": __version__,
         "meta": {"reporter": source, "app_version": __version__},
     }
     if settings.upstream_feedback_token:
