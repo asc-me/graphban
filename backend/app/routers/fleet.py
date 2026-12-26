@@ -973,6 +973,9 @@ class AttemptIn(BaseModel):
     #: back on the item's brief as `session`.
     session_id: str | None = Field(default=None, max_length=128)
     last_turn_at: datetime | None = None
+    #: GRPH-3101: the saved host id of the machine that ran `session_id`. Read back as
+    #: `session.host`; absent from an older `gbfleet`, which reads as not recorded.
+    session_host: str | None = Field(default=None, max_length=64)
     #: GRPH-2447: on the LAUNCH shape, the adapter session this child was started to resume.
     #: The item's resume count is read from these, so a drain restart does not reset it.
     resumed_session: str | None = Field(default=None, max_length=128)
@@ -1037,6 +1040,7 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "diff_shape": body.diff_shape, "tool_errors": body.tool_errors,
             "session_id": (body.session_id or "").strip() or None,
             "last_turn_at": harness_svc._aware(body.last_turn_at),
+            "session_host": (body.session_host or "").strip() or None,
             "context_full": body.context_full,
             "served_model": (body.served_model or "").strip() or None,
             "setup_seconds": body.setup_seconds, "test_seconds": body.test_seconds,

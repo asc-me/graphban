@@ -29,6 +29,8 @@ all a per-adapter range needs.
 
 from __future__ import annotations
 
+import glob
+import os
 import re
 import shutil
 import subprocess
@@ -40,7 +42,7 @@ from typing import ClassVar
 from .. import seat as seat_mod
 from ..hostos import terminated_by_signal
 from ..seat import Seat
-from ..spawn import Launch
+from ..spawn import Launch, inherited_environment
 from ..worktree import Worktree
 
 _NUMERIC = re.compile(r"(\d+(?:\.\d+)*)")
@@ -437,6 +439,15 @@ class Adapter:
         """
         return None
 
+    def holds_session(self, session_id: str, env: dict[str, str]) -> bool | None:
+        """Is `session_id` stored on this host for a child started with `env`? (GRPH-3101)
+
+        None is "cannot tell": this vendor's store is not known, or could not be read. The
+        rework then resumes as it would have, and a session that is not there is the
+        "session gone" exit. False is only for a store that was read and lacks it.
+        """
+        return None
+
     def context_full(self, stdout: str, stderr: str) -> str:
         """What this vendor's CLI said when its context was full, or "" (GRPH-2447).
 
@@ -550,6 +561,50 @@ def supports_resume(adapter: str) -> bool:
     """Can a rework on this adapter resume the builder's own session? (GRPH-2447)"""
     impl = ADAPTERS.get(adapter.partition(":")[0]) if adapter else None
     return impl is not None and bool(getattr(impl, "resumes", False))
+
+
+def stored_under(root: Path, pattern: str, session_id: str) -> bool | None:
+    """Does `root` hold a path matching `pattern`, its `{id}` being `session_id`? (GRPH-3101)
+
+    None when `root` cannot be listed. A `root` that does not exist holds nothing: the CLI
+    creates it with its first session.
+    """
+    if not session_id or "/" in session_id or os.sep in session_id:
+        return False
+    try:
+        with os.scandir(root):
+            pass
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        return next(iter(root.glob(pattern.format(id=glob.escape(session_id)))), None) is not None
+    except OSError:
+        return None
+
+
+def home_dir(env: dict[str, str], variable: str, default: str) -> Path:
+    """The CLI's state directory for a child with `env`: `variable`, else `~/<default>`."""
+    named = (env.get(variable) or "").strip()
+    if named:
+        return Path(named)
+    home = (env.get("HOME") or "").strip()
+    return (Path(home) if home else Path.home()) / default
+
+
+def holds_session(launch: Launch, session_id: str) -> bool | None:
+    """Is `session_id` stored on this host where `launch`'s child would look? (GRPH-3101)
+
+    None when the adapter cannot tell, an adapter whose check raised included.
+    """
+    impl = ADAPTERS.get(launch.adapter.partition(":")[0]) if launch.adapter else None
+    if impl is None:
+        return None
+    try:
+        return impl.holds_session(session_id, inherited_environment(launch))
+    except Exception:  # noqa: BLE001 — a store that cannot be read is "cannot tell"
+        return None
 
 
 def resume_launch(adapter: str, launch: Launch, session_id: str, cwd: Path) -> Launch | None:

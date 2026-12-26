@@ -886,6 +886,10 @@ export const api = {
     }),
   oauthDeny: (req: OAuthAuthorizeRequest) =>
     request<{ redirect_to: string }>("/oauth/authorize/deny", { method: "POST", body: JSON.stringify(req) }),
+  /** GRPH-3076: connected MCP clients the signed-in person may manage, and ending one. */
+  oauthConnections: () => request<{ connections: OAuthConnection[] }>("/oauth/connections"),
+  endOAuthConnection: (id: string) =>
+    request<{ ended: string }>(`/oauth/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   httpsRemoveName: (name: string) =>
     request<HttpsStatus>(`/https/names/${encodeURIComponent(name)}`, { method: "DELETE" }),
   // `refresh` bypasses the server's one-minute cache (the Check button).
@@ -2583,6 +2587,22 @@ export interface OAuthAuthorizeRequest {
 }
 
 export type OAuthAccess = "read" | "write";
+
+/** One connected MCP client (GRPH-3076): every row listed, the caller can end. */
+export interface OAuthConnection {
+  id: string;
+  client_id: string;
+  client_name: string;
+  user_id: string;
+  user_name: string;
+  project_id: string;
+  project_name: string;
+  access: OAuthAccess;
+  scope: string;
+  created_at: string | null;
+  last_used_at: string | null;
+  approved_by_you: boolean;
+}
 
 /** What the approval page shows. `client_name` is the client's own and never verified. */
 export interface OAuthConsent {

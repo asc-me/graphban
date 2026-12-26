@@ -32,10 +32,11 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import update
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
-from app.models import ApiKey, OAuthClient, OAuthConnection, OAuthToken, utcnow
+from app.models import (ApiKey, Membership, OAuthClient, OAuthConnection, OAuthToken,
+                        Project, User, utcnow)
 from app.security import apikey
 from app.services import mcp_signin
 
@@ -131,8 +132,10 @@ def connect(db: Session, *, client_id: str, user_id: str, project_id: str,
     return conn
 
 
-def end_connection(db: Session, conn: OAuthConnection, act: str) -> None:
-    """End one connection: it, every token on it, and its key. Commits."""
+def end_connection(db: Session, conn: OAuthConnection, act: str, *,
+                   user_id: str | None = None) -> None:
+    """End one connection: it, every token on it (access, refresh and any unused code), and
+    its key. `user_id` names the person who ended it when `act` is "person". Commits."""
     now = _now()
     if conn.revoked_at is None:
         conn.revoked_at = now
@@ -141,8 +144,59 @@ def end_connection(db: Session, conn: OAuthConnection, act: str) -> None:
                .values(revoked_at=now))
     key = db.get(ApiKey, conn.id)
     if key is not None:
-        apikey.mark_revoked(key, act)
+        apikey.mark_revoked(key, act, user_id=user_id)
     db.commit()
+
+
+# ---------------------------------------------------------------- managing connections
+# P148 "Managing connections" (GRPH-3076): the person who approved a connection, or an admin
+# of its project, sees it beside their API keys and can end it.
+
+ADMIN_ROLES = ("owner", "admin")
+
+
+def _admin_project_ids(db: Session, user_id: str) -> set[str]:
+    return set(db.scalars(select(Membership.project_id).where(
+        Membership.user_id == user_id, Membership.role.in_(ADMIN_ROLES))))
+
+
+def can_end(db: Session, user_id: str, conn: OAuthConnection) -> bool:
+    """The approver, or an owner/admin of the connection's project."""
+    return conn.user_id == user_id or conn.project_id in _admin_project_ids(db, user_id)
+
+
+def access_of(scope: str) -> str:
+    return "write" if "mcp:write" in (scope or "").split() else "read"
+
+
+def list_connections(db: Session, user_id: str) -> list[dict]:
+    """Live connections this person may manage: the ones they approved, and every one on a
+    project they administer. Client, person, project, access and last use, newest first."""
+    admin_of = _admin_project_ids(db, user_id)
+    mine = OAuthConnection.user_id == user_id
+    rows = (db.query(OAuthConnection, OAuthClient, User, Project)
+            .join(OAuthClient, OAuthClient.client_id == OAuthConnection.client_id)
+            .join(User, User.id == OAuthConnection.user_id)
+            .join(Project, Project.id == OAuthConnection.project_id)
+            .join(ApiKey, ApiKey.id == OAuthConnection.id)
+            .filter(OAuthConnection.revoked_at.is_(None), ApiKey.revoked.is_(False),
+                    or_(mine, OAuthConnection.project_id.in_(admin_of)) if admin_of else mine)
+            .order_by(OAuthConnection.created_at.desc(), OAuthConnection.id)
+            .all())
+    return [{
+        "id": conn.id,
+        "client_id": client.client_id,
+        "client_name": client.client_name or client.client_id,
+        "user_id": person.id,
+        "user_name": person.name,
+        "project_id": project.id,
+        "project_name": project.name,
+        "access": access_of(conn.scope),
+        "scope": conn.scope,
+        "created_at": _aware(conn.created_at).isoformat() if conn.created_at else None,
+        "last_used_at": _aware(conn.last_used_at).isoformat() if conn.last_used_at else None,
+        "approved_by_you": conn.user_id == user_id,
+    } for conn, client, person, project in rows]
 
 
 def _store(db: Session, conn: OAuthConnection, kind: str, prefix: str, ttl: timedelta,

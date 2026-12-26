@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from gban import output
-from gban.output import Detail, LayoutError, Output, Problem, Step, project_label, render
+from gban.output import Detail, LayoutError, NotChecked, Output, passes, Problem, Step, project_label, render
 
 
 def test_parts_come_in_order_result_attention_details_next():
@@ -135,6 +135,23 @@ def test_a_doctor_shaped_result_lists_failures_first_and_stays_short():
     assert lines.index("  - The key cannot supervise.") < lines.index("Details:")
 
 
+def test_checks_that_could_not_run_are_not_checked_and_not_passes():
+    out = render(Output(not_checked=[NotChecked("Server reachable", "no network")]))
+    lines = out.splitlines()
+    assert lines[0] == "No problems found; 1 not checked."
+    assert "Not checked:" in lines and "  - Server reachable (no network)" in lines
+    assert "Everything is fine" not in out
+    assert passes(3, 0, 2) == "3 passed, 2 not checked"
+    assert passes(3, 1, 0) == "3 passed, 1 failed"
+
+
+def test_not_checked_sits_between_problems_and_details():
+    out = render(Output(problems=[Problem("Bad.", "fix it")], not_checked=[NotChecked("X")],
+                        details=[Detail("D", "v")]))
+    assert out.index("Needs attention:") < out.index("Not checked:") < out.index("Details:")
+    assert out.splitlines()[0] == "1 problem needs attention; 1 not checked."
+
+
 def test_standard_library_only():
     src = Path(output.__file__).read_text()
     roots = {(n.module or "").split(".")[0] for n in ast.walk(ast.parse(src))
@@ -207,6 +224,14 @@ def test_adopt_plan_is_capped_at_25_lines_with_groups_counted():
     lines = cli._adopt_plan_lines(Path("/r"), "p", "http://x", planned)
     assert len(lines) <= cli.PLAN_LINE_LIMIT
     assert any("40 repo files" in l for l in lines)
+
+
+def test_not_checked_is_wrapped_and_its_heading_styled_like_the_other_parts():
+    out = output.Output(not_checked=[output.NotChecked("the server " * 8, "no network")])
+    plain = output.render(out, width=30)
+    assert all(len(line) <= 30 for line in plain.splitlines())
+    assert "\x1b[" not in plain
+    assert f"\x1b[1;36m{output.NOT_CHECKED}:\x1b[0m" in output.render(out, color=True)
 
 
 def test_unreachable_and_expired_signin_use_shared_layout(monkeypatch, capsys):
