@@ -13,6 +13,7 @@ import json
 
 import pytest
 
+from app import errors
 from app.db import SessionLocal
 from app.models import ApiKey
 from app.security import apikey, authz
@@ -32,7 +33,8 @@ def _call(client, access, name, arguments):
 
 def _refused(body, name):
     text = json.dumps(body)
-    assert f"{name} is not available to a signed-in client" in text, text
+    assert name in text and "registered as 'signed-in'" in text, text
+    assert "no planner or worker role" in text, text
 
 
 def _tool_names(client, access):
@@ -77,17 +79,17 @@ def test_every_role_gated_tool_refuses_a_signin_credential_whatever_agent_it_nam
         assert fleet.role_for_call(db, api_key=key, agent_id="GRPH-A1") == (fleet.SIGNIN_ROLE, None)
         for name in sorted(set(fleet.TOOL_ROLES) | fleet.SIGNIN_REFUSED_TOOLS):
             for agent_id in (None, "GRPH-A1"):
-                with pytest.raises(authz.Forbidden, match="signed-in client"):
+                with pytest.raises(authz.Forbidden, match="'signed-in'"):
                     fleet.check_tool_role(db, tool=name, api_key=key, agent_id=agent_id)
         # The core tools stay open, and the worker ceiling holds on update_item.
         fleet.check_tool_role(db, tool="get_context", api_key=key, agent_id=None)
         fleet.check_tool_role(db, tool="update_item", api_key=key, agent_id=None,
                               args={"status": "review"})
         for args in ({"status": "done"}, {"branch": "b"}, {"clear_branch": True}):
-            with pytest.raises(authz.Forbidden, match="signed-in client"):
+            with pytest.raises(authz.Forbidden, match="'signed-in'"):
                 fleet.check_tool_role(db, tool="update_item", api_key=key, agent_id=None,
                                       args=args)
-        with pytest.raises(authz.Forbidden, match="signed-in client"):
+        with pytest.raises(errors.Refused, match="signed-in client"):
             fleet.register_agent(db, project_id=person[1], api_key=key)
 
 
