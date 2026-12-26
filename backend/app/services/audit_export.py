@@ -32,6 +32,13 @@ the merge. Where either time is unrecorded, `after_merge` is `data_missing` with
 never a `false` that would claim the piece came first. A change built and reviewed by the same
 agent is marked `self_reviewed`.
 
+Evidence that is gone does not take its change with it (GRPH-3129). Nothing purges evidence
+today, but a future retention policy might: a change merged inside the range always appears,
+and each piece of its evidence the box no longer holds — no attestation left on the item, no
+scan at its merged head — is `data_missing` with the reason. A field that cannot be read at all
+(a malformed record) is `data_missing` for that field alone, so one bad row never fails the
+export as a whole and never silently drops the change.
+
 This export states evidence; it is not an attestation of compliance. It carries no verdict,
 total or percentage.
 """
@@ -196,9 +203,10 @@ def _diversity(item: Item) -> dict:
     return found or missing("no sign-off recorded a reviewer_diversity predicate")
 
 
-def _attestations(item: Item, merged_at: datetime | None) -> list[dict]:
+def _attestations(item: Item, merged_at: datetime | None) -> list[dict] | dict:
     """Every attestation on the item, passed or not, each with its commit, run reference,
-    recorded time and whether it was recorded after the merge."""
+    recorded time and whether it was recorded after the merge — or `data_missing` when the
+    item holds none, so evidence that is gone never reads as an empty, clean list."""
     out = []
     for a in items_svc.attestation_receipts(item.evidence or []):
         when = recorded_at(a)
@@ -216,7 +224,7 @@ def _attestations(item: Item, merged_at: datetime | None) -> list[dict]:
                 "the attestation carries no recorded time"),
             "after_merge": after_merge(when, merged_at),
         })
-    return out
+    return out or missing("no attestation is recorded on this change; any it had is gone")
 
 
 def _same_sha(a: str, b: str) -> bool:
@@ -245,12 +253,33 @@ def _security_scans(db: Session, project_id: str, commit: str,
             for s in scans]
 
 
+def _read(field: str, fn, *args):
+    """`fn(*args)`, or `data_missing` naming the field when its record cannot be read: one
+    unreadable field marks that field, never fails the row or the export (GRPH-3129)."""
+    try:
+        return fn(*args)
+    except Exception as exc:  # noqa: BLE001 — any unreadable record becomes data_missing
+        return missing(f"the {field} record could not be read ({type(exc).__name__})")
+
+
+def _not_compared(detail: str) -> dict:
+    return {"passed": False, "compared": False, "detail": detail}
+
+
 def change_row(db: Session, item: Item, merged_at: datetime | None, source: str) -> dict:
-    pr = flow_stages.waited_pr_url(item)
-    commit = merge_commit(item)
-    builder, builder_user = _actor(db, item.built_by, "builder")
-    reviewer, reviewer_user = _actor(db, item.reviewed_by, "reviewer")
-    who = pi.participation(db, item)
+    pr = _read("pull request", flow_stages.waited_pr_url, item)
+    commit = _read("merge commit", merge_commit, item)
+    if not isinstance(commit, str):
+        commit_cell, commit = commit, ""
+    else:
+        commit_cell = commit or missing("no merge commit recorded")
+    builder, builder_user = _pair(_read("builder", _actor, db, item.built_by, "builder"))
+    reviewer, reviewer_user = _pair(_read("reviewer", _actor, db, item.reviewed_by, "reviewer"))
+    who = _read("participation", pi.participation, db, item)
+    if who.get(DATA_MISSING):
+        why = who["reason"]
+        who = {"agent_independence": _not_compared(why),
+               "person_independence": {"result": f"{DATA_MISSING}: {why}"}}
     agent = who["agent_independence"]
     return {
         "item": item.key,
@@ -259,16 +288,22 @@ def change_row(db: Session, item: Item, merged_at: datetime | None, source: str)
             "the box recorded no merge time for this change"),
         "merged_at_source": source or None,
         "pr": pr or missing("no pull request recorded"),
-        "merge_commit": commit or missing("no merge commit recorded"),
+        "merge_commit": commit_cell,
         "builder": {"agent": builder, "user": builder_user},
         "reviewer": {"agent": reviewer, "user": reviewer_user},
         "agent_independence": who["agent_independence"],
         "person_independence": who["person_independence"],
         "self_reviewed": (not agent["passed"]) if agent["compared"] else missing(f"not compared: {agent['detail']}"),
-        "reviewer_diversity": _diversity(item),
-        "attestations": _attestations(item, merged_at),
-        "security_scans": _security_scans(db, item.project_id, commit, merged_at),
+        "reviewer_diversity": _read("reviewer diversity", _diversity, item),
+        "attestations": _read("attestation", _attestations, item, merged_at),
+        "security_scans": _read("security scan", _security_scans, db, item.project_id, commit,
+                                merged_at),
     }
+
+
+def _pair(value) -> tuple:
+    """`_actor`'s pair, or the same `data_missing` for both halves when it could not be read."""
+    return (value, value) if isinstance(value, dict) else value
 
 
 # ---- the export --------------------------------------------------------------------------
@@ -318,7 +353,7 @@ def _user_cell(user) -> str:
 
 
 def _csv_record(section: str, row: dict) -> list[str]:
-    attest = row["attestations"]
+    attest = row["attestations"] or missing("no attestation recorded")
     return [
         section, row["item"], row["title"], _cell(row["merged_at"]),
         _cell(row["merged_at_source"]), _cell(row["pr"]), _cell(row["merge_commit"]),
@@ -331,7 +366,7 @@ def _csv_record(section: str, row: dict) -> list[str]:
         _cell(row["reviewer_diversity"]),
         (str(row["self_reviewed"]).lower() if isinstance(row["self_reviewed"], bool)
          else _cell(row["self_reviewed"])),
-        _cell(attest) if attest else f"{DATA_MISSING}: no attestation recorded",
+        _cell(attest),
         _cell(row["security_scans"]),
     ]
 
