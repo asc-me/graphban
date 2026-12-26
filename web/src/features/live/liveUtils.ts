@@ -435,9 +435,11 @@ export function heldRows(board: LiveBoard): HeldRow[] {
   return out;
 }
 
-/** The room's count line. `held` is null when no drain reported a held set — unknown, not 0. */
+/** The room's count line. `held` is null when no drain reported a held set, and `doneToday`
+ *  is null when an older server sent no count — unknown, not 0. */
 export interface RoomCounts {
   inFlight: number;
+  doneToday: number | null;
   bounces: number;
   held: number | null;
 }
@@ -446,6 +448,7 @@ export function roomCounts(board: LiveBoard, tickets: RoomTicket[]): RoomCounts 
   const sets = (board.held ?? []).filter((s) => s.reported && s.items !== null);
   return {
     inFlight: tickets.filter((t) => t.stage !== null).length,
+    doneToday: board.done_today?.count ?? null,
     bounces: tickets.reduce((n, t) => n + t.bounces, 0),
     held: sets.length ? sets.reduce((n, s) => n + (s.items?.length ?? 0), 0) : null,
   };
