@@ -960,7 +960,7 @@ def cmd_setup(args) -> int:
         project, how = _resolve_project(
             args, client, Path.cwd(), asked, config.settings().get("project", ""))
     except setup_mod.Unresolved as exc:
-        return _refuse(args, str(exc), "name the project with --project",
+        return _refuse(args, *_unresolved(args, exc),
                        result=f"{PROG} setup changed nothing.")
     lines, code, made = setup_mod.run(client, url, project, Path.cwd(), scope=args.scope,
                                       install=not args.no_install,
@@ -1078,7 +1078,7 @@ def cmd_adopt(args) -> int:
         project, how, create, target = _adopt_resolve(
             client, repo, asked, config.settings().get("project", ""), args)
     except setup_mod.Unresolved as exc:
-        return _refuse(args, str(exc), "name the project with --project",
+        return _refuse(args, *_unresolved(args, exc),
                        result=f"{PROG} adopt changed nothing.")
     pack = _adopt_pack(client)
     install = not args.no_install
@@ -2278,7 +2278,7 @@ def cmd_swamp(args) -> int:
         project, how = _resolve_project(
             args, client, repo, asked, config.settings().get("project", ""))
     except setup_mod.Unresolved as exc:
-        return _refuse(args, str(exc), "name the project with --project")
+        return _refuse(args, *_unresolved(args, exc))
     lines, code = swamp_mod.setup(client, url, project, repo,
                                   Path(args.adapter).expanduser(), init=not args.no_init,
                                   replace=args.replace)
@@ -2309,6 +2309,9 @@ def _key_projects(url: str, key: str) -> list[dict]:
 
 
 def _no_key(args, *, note: str = "") -> int:
+    if getattr(args, "project_unmatched", None):
+        # A mistyped project has no stored key; minting one is not what fixes it (GRPH-3103).
+        return _refuse(args, *_unmatched_project(*args.project_unmatched))
     return _refuse(args, f"no project-write API key. Set ${doctor_mod.SUPERVISOR_KEY_ENV} or "
                          f"${config.API_KEY_ENV}.{note}",
                    _step(f"{PROG} setup", "mint a key for this checkout"))
@@ -2405,7 +2408,7 @@ def cmd_code(args) -> int:
             return 0
         done = codemap.apply(call, built, planned)
     except codemap.MapError as exc:
-        return _refuse(args, str(exc), "fix what it names, then run the same command again",
+        return _refuse(args, *_map_failed(args, exc),
                        result=f"{PROG} code map failed for {named}.")
     out_mod.say(f"{PROG}: {named}: described {done['nodes']} nodes and {done['edges']} edges at "
                 f"{built['revision'][:12]}; marked {done['marked_stale']} stale.",
@@ -2520,7 +2523,7 @@ def _code_map_since(args, start: Path, url: str, key: str, project: str,
             return 0
         done = result["done"]
     except codemap.MapError as exc:
-        return _refuse(args, str(exc), "fix what it names, then run the same command again",
+        return _refuse(args, *_map_failed(args, exc),
                        result=f"{PROG}: code map --since failed for {named}.")
     out_mod.say(f"{PROG}: {named}: described {done['nodes']} nodes and {done['edges']} edges at "
                 f"{target[:12]}; marked {done['marked_stale']} stale.",
@@ -2550,7 +2553,7 @@ def cmd_scan(args) -> int:
         counts = scan_mod.run_scan(start, args.sha, call, dry_run=args.dry_run, timeout=args.timeout,
                                    project_named=_project_flag(args))
     except codemap.MapError as exc:
-        return _refuse(args, str(exc), "fix what it names, then run the same command again",
+        return _refuse(args, *_map_failed(args, exc),
                        result=f"{PROG}: scan failed.")
     if "empty_reason" in counts:
         return _refuse(args, scan_mod.empty_reason_words(counts["empty_reason"]),
@@ -3374,6 +3377,7 @@ def _resolve_named_project(args) -> None:
     """
     args.project_flag = bool(args.project)
     args.project_rows = []
+    args.project_unmatched = None
     named = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
     if not named or args.command in _NO_PROJECT_LOOKUP:
         return
@@ -3389,6 +3393,9 @@ def _resolve_named_project(args) -> None:
     if found is not None and found.get("id"):
         args.project = str(found["id"])
         args.project_rows = rows
+    elif found is None and isinstance(rows, list):
+        # Kept for the refusal: the server says only "project not found" (GRPH-3103).
+        args.project_unmatched = (named, _named_by(args), rows)
 
 
 def _project_flag(args) -> bool:
@@ -3396,6 +3403,29 @@ def _project_flag(args) -> bool:
     shell, so it says nothing about THIS checkout — `scan` onto another repository's project
     and `adopt --all` both turn on the difference."""
     return bool(getattr(args, "project_flag", args.project))
+
+
+def _named_by(args) -> str:
+    """Which of the two named the project, as a person writes it."""
+    return "--project" if _project_flag(args) else f"${config.PROJECT_ENV}"
+
+
+def _unresolved(args, exc) -> tuple[str, str]:
+    """`(why, fix)` for a project `_resolve_project` refused. The rows are the ones it just
+    read: `adopt` can sign in after `_resolve_named_project` found no session to list with."""
+    if isinstance(exc, setup_mod.UnknownProject):
+        named = (args.project or os.environ.get(config.PROJECT_ENV) or "").strip()
+        return _unmatched_project(named, _named_by(args), args.project_rows)
+    return str(exc), "name the project with --project"
+
+
+def _map_failed(args, exc) -> tuple[str, str]:
+    """`(why, fix)` for a failed map or scan. Their calls go out on an API key, and the server
+    answers one naming an unknown project with `project '<value>' is outside this key's …`."""
+    unmatched = getattr(args, "project_unmatched", None)
+    if unmatched and f"project {unmatched[0]!r} is outside this key's" in str(exc):
+        return _unmatched_project(*unmatched)
+    return str(exc), "fix what it names, then run the same command again"
 
 
 def _resolve_project(args, client, here: Path, asked: str = "",
@@ -3432,10 +3462,32 @@ def main(argv: list[str] | None = None) -> int:
     except Refused as exc:
         # The server's own words, unedited (D8). Its `hint` is already the machine-readable
         # next step, and re-wording it here would be a second definition of the rule.
-        out_mod.fail(f"{_name(args)} was refused by the server.", str(exc.detail),
-                     str(exc.hint) if exc.hint else
-                     "change what the server names, then run the same command again")
+        why, fix = str(exc.detail), (str(exc.hint) if exc.hint else
+                                     "change what the server names, then run the same command again")
+        unmatched = getattr(args, "project_unmatched", None)
+        if unmatched and (exc.status, why) in _PROJECT_REFUSALS:
+            why, fix = _unmatched_project(*unmatched)
+        out_mod.fail(f"{_name(args)} was refused by the server.", why, fix)
         return EXIT_REFUSED
+
+
+#: How the server refuses a project the caller cannot reach: the read routes, and the app map
+#: post, which answers an unknown project as one the key may not write.
+_PROJECT_REFUSALS = frozenset({
+    (404, "project not found"),
+    (403, "write access on the project is required to post an app topology"),
+})
+
+
+def _unmatched_project(value: str, source: str, rows) -> tuple[str, str]:
+    """`(why, fix)` for a named project that is no readable project's id or tag."""
+    known = sorted(setup_mod.label(p) for p in (rows if isinstance(rows, list) else [])
+                   if isinstance(p, dict))
+    listed = ", ".join(known[:output_mod.LIST_LIMIT])
+    if len(known) > output_mod.LIST_LIMIT:
+        listed += f", and {len(known) - output_mod.LIST_LIMIT} more"
+    return (f"project not found: {value!r}, from {source}, is no project you can read",
+            f"set {source} to a project's id or tag. You can read: {listed or 'none'}")
 
 
 def _no_session_why(exc: NoSession) -> str:

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -265,3 +267,110 @@ def test_a_failure_with_no_reason_still_prints(capsys, why):
     """A server can refuse with an empty list of reasons; that was a LayoutError traceback."""
     output.fail("gban: the server refused the app map (HTTP 422).", why, "try again")
     assert "no reason was given" in capsys.readouterr().err
+
+
+SOURCES = ["--project", "$GRAPHBAN_PROJECT"]
+
+
+@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("verb", [
+    ["seats"], ["seats", "--json"], ["agents"], ["keys"], ["flow"],
+    ["setup"], ["setup", "--json"], ["adopt"], ["adopt", "--json"], ["swamp", "setup"],
+    ["code", "map"], ["scan"], ["stack", "map"]], ids=" ".join)
+def test_an_unmatched_project_names_the_value_its_source_and_what_could_be_meant(
+        unmatched, capsys, verb, source):
+    """GRPH-3103: "project not found" alone did not say which value, or what to type instead."""
+    run = unmatched(source)
+    assert run(verb) == 1
+    got = capsys.readouterr()
+    assert got.out == ""
+    _names_the_value(got.err, source)
+
+
+@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("verb", [["code", "map"], ["scan"]], ids=" ".join)
+def test_a_map_or_scan_on_an_api_key_names_the_unmatched_project(
+        unmatched, monkeypatch, capsys, verb, source):
+    """With a key the server is asked, and refuses the value in its own words. A failure about
+    something else keeps those words."""
+    from gban import cli as cli_mod
+
+    run = unmatched(source)
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "k")
+    said = ["get_code_map: project 'nosuch' is outside this key's read scope (in scope: p00)"]
+
+    def fail(*a, **kw):
+        raise cli_mod.codemap.MapError(said[0])
+
+    monkeypatch.setattr(cli_mod.codemap, "build", fail)
+    monkeypatch.setattr(cli_mod.scan_mod, "run_scan", fail)
+    assert run(verb) == 1
+    _names_the_value(capsys.readouterr().err, source)
+
+    said[0] = "git ls-files failed"
+    assert run(verb) == 1
+    assert "git ls-files failed" in capsys.readouterr().err.split("Needs attention:")[1]
+
+
+@pytest.mark.parametrize("source", SOURCES)
+def test_a_stack_map_post_on_an_api_key_names_the_unmatched_project(
+        unmatched, monkeypatch, capsys, source):
+    from gban import cli as cli_mod
+    from gban.client import Refused
+
+    run = unmatched(source)
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "k")
+
+    def refuse(*a, **kw):
+        raise Refused(403, "write access on the project is required to post an app topology")
+
+    monkeypatch.setattr(cli_mod.stackmap, "post_record", refuse)
+    assert run(["stack", "map"]) == 1
+    _names_the_value(capsys.readouterr().err, source)
+
+
+@pytest.fixture
+def unmatched(monkeypatch, tmp_path):
+    """`nosuch` named by one source, in a git checkout, with 12 readable projects and no key."""
+    from gban import cli as cli_mod
+    from gban.client import Refused
+
+    rows = [{"id": f"p{i:02d}", "tag": f"T{i:02d}"} for i in range(12)]
+
+    class Client:
+        def call(self, method, path, body=None, **kw):
+            if path == "/api/projects":
+                return rows
+            raise Refused(404, "project not found")
+
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "Dockerfile").write_text("FROM scratch\n")  # something for `stack map` to map
+    subprocess.run([*git, "add", "Dockerfile"], cwd=tmp_path, check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "x"], cwd=tmp_path, check=True)
+    monkeypatch.chdir(tmp_path)
+    for name in ("GRAPHBAN_PROJECT", "GRAPHBAN_API_KEY", "GBFLEET_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cli_mod.doctor_mod, "supervisor_key_candidates", lambda *a, **kw: [
+        ("env", k) for k in [os.environ.get("GRAPHBAN_API_KEY")] if k])
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, **kw: Client())
+    monkeypatch.setattr(cli_mod, "_poll", lambda a: None)
+    monkeypatch.setattr(cli_mod, "_adopt_keys", lambda a: None)
+
+    def named_by(source):
+        if source == "--project":
+            named = ["--project", "nosuch"]
+        else:
+            monkeypatch.setenv("GRAPHBAN_PROJECT", "nosuch")
+            named = []
+        return lambda verb: cli_mod.main(["--server", "http://x", *named, *verb])
+
+    return named_by
+
+
+def _names_the_value(err, source):
+    attention = err.split("Needs attention:")[1]
+    assert f"'nosuch', from {source}," in attention
+    assert f"set {source} to a project's id or tag" in attention
+    assert "p00 (T00)" in attention and "p09 (T09), and 2 more" in attention
+    assert "p10" not in attention
