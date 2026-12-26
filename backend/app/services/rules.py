@@ -488,6 +488,15 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
     Rule("decision.filer_cannot_answer", "build", "The asker does not answer its own question",
          "The agent that filed a decision wait cannot answer it; another agent or a person does.",
          "enforced", _src("app/services/waits.py", "OwnWaitRefused"), "code", risk="standard"),
+    Rule("decision.one_open_per_subject", "build", "One open question per subject",
+         "While a question on a subject is open in a project, filing another on that subject "
+         "there is refused, naming the open one so the asker depends on it. The same subject "
+         "in another project is a separate question.",
+         "enforced", _src("app/services/items.py", "SubjectOpen"), "code", risk="standard"),
+    Rule("decision.subject_names_project", "build", "A question with a subject names its project",
+         "A key that can see several projects names the project when it files a question with "
+         "a subject.",
+         "enforced", _src("app/mcp_server.py", "tool_create_item"), "code", risk="standard"),
     Rule("ruling.sources_resolve", "build", "A recommendation cites what decides it",
          "Each source of an arbiter's recommendation resolves, as answer_wait's do; one with no "
          "source must say that nothing recorded decides the question.",

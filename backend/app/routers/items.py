@@ -86,6 +86,9 @@ def create_item(
     pid = body.project_id or (writable[0] if writable else None)
     authz.require_writable(db, user.id, pid)
     projects_svc.refuse_if_archived(db, pid, "creating an item")  # GRPH-1955
+    if (body.subject or "").strip() and not body.project_id and len(writable) > 1:
+        # GRPH-3108: a subject belongs to one project; with several, the caller names it.
+        raise HTTPException(422, "a question with a subject names its project: send project_id")
     reporter = {"name": user.name, "handle": handles.project_handle(db, user, pid), "avatar": user.avatar}
     try:
         created = items_svc.create_item(
@@ -102,6 +105,8 @@ def create_item(
             reporter=reporter,
             question=body.question,
             options=body.options,
+            question_kind=body.question_kind,
+            subject=body.subject,
             kind=body.kind,
             line_id=body.line_id,
             severity=body.severity,
@@ -113,6 +118,9 @@ def create_item(
         return written
     except items_svc.MissingAttestation as e:
         raise HTTPException(409, str(e))
+    except waits_svc.SubjectOpen as e:
+        raise errors.Refused(409, str(e), rule_id="decision.one_open_per_subject",
+                             target=("item", e.open_item.key)) from e
     except ValueError as e:
         raise HTTPException(422, str(e))
 
