@@ -35,6 +35,11 @@ and `Stop`, where it answers `{"decision": "block", "reason": ...}` and stays qu
 `stop_hook_active` is set. gbagent has no stop event, so `orient.py` appends the same message
 to a failed Graphban call's result. Best-effort, like the rest of this hook.
 
+It is fail-open in all three harnesses. A hook that raises (even an interrupt or an exit), or
+gets input it cannot read — not JSON, not UTF-8, fields of the wrong shape — prints `{}` and
+exits 0, so the turn goes on; a closed stdout is ignored. In gbagent a hook that raises or
+cannot be loaded adds no note and the failed result reads as it would without the hook.
+
 ## The claim manifest
 
 `gb_after_file_edit.py` reads the current claim from `GRAPHBAN_CLAIM_FILE`
