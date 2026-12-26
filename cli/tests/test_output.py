@@ -65,7 +65,7 @@ def test_several_steps_are_separate_commands_naming_their_step():
 ])
 def test_a_printed_command_never_has_a_blank_or_joins_steps(cmd):
     with pytest.raises(LayoutError):
-        Step(cmd)
+        Step(cmd, "does something")
 
 
 def test_project_label_is_id_and_tag():
@@ -81,7 +81,40 @@ def test_no_default_output_lists_more_than_ten_ids_and_says_how_to_list_the_rest
     printed = [i for i in ids if i in text.replace(",", " ").split()]
     assert len(printed) == output.LIST_LIMIT
     assert "Projects (60):" in text and "and 50 more" in text
-    assert "list them all: gban projects" in text
+    assert "    gban projects  # list them" in text
+
+
+def test_a_long_list_with_no_command_to_list_the_rest_is_refused():
+    ids = [f"bench-{i}" for i in range(30)]
+    with pytest.raises(LayoutError, match="no `more` command"):
+        render(Output(result="ok", details=[Detail("Projects", items=ids)]))
+    # At the limit nothing is left out, so nothing needs listing.
+    assert "and" not in render(Output(result="ok", details=[
+        Detail("Projects", items=ids[:output.LIST_LIMIT])]))
+
+
+def test_problems_with_no_result_still_open_with_a_result_line():
+    one = render(Output(problems=[Problem("x", "y")]))
+    assert one.splitlines()[:3] == ["1 problem needs attention.", "", "Needs attention:"]
+    two = render(Output(problems=[Problem("x", "y"), Problem("z", "w")]))
+    assert two.splitlines()[0] == "2 problems need attention."
+
+
+@pytest.mark.parametrize("out", [
+    Output(), Output(problems=[Problem("x", "y")]),
+    Output(details=[Detail("a", "b")]), Output(next=[Step("gban adopt", "plan the repo")]),
+    Output(result="  \n "),
+])
+def test_output_never_opens_with_a_blank_line(out):
+    first = render(out).splitlines()[0]
+    assert first.strip() and not first.startswith(" ")
+
+
+def test_a_command_comes_with_a_few_words_on_what_it_does():
+    with pytest.raises(LayoutError, match="few words"):
+        Step("gban adopt", "  ")
+    with pytest.raises(TypeError):
+        Step("gban adopt")
 
 
 def test_a_short_list_is_printed_whole():
@@ -92,12 +125,12 @@ def test_a_short_list_is_printed_whole():
 def test_a_doctor_shaped_result_lists_failures_first_and_stays_short():
     checks = [f"check {i}" for i in range(40)]
     clean = render(Output(result="Doctor: everything is fine for agentledger (gb).",
-                          details=[Detail("Passed", items=checks, more=Step("gban doctor --all"))]))
+                          details=[Detail("Passed", items=checks, more=Step("gban doctor --all", "show every check"))]))
     assert len(clean.splitlines()) <= 15
     failing = render(Output(
         result="Doctor: 1 check failed for agentledger (gb).",
         problems=[Problem("The key cannot supervise.", Step("gban key renew", "mint a new key"))],
-        details=[Detail("Passed", items=checks, more=Step("gban doctor --all"))]))
+        details=[Detail("Passed", items=checks, more=Step("gban doctor --all", "show every check"))]))
     lines = failing.splitlines()
     assert lines.index("  - The key cannot supervise.") < lines.index("Details:")
 

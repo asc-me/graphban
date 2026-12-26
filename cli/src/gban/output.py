@@ -12,8 +12,9 @@ in this order:
 4. **Next** — the commands to run, one per line, in order, each with a few words on what
    it does.
 
-An empty part is left out entirely, Needs attention included. When nothing is wrong and the
-command gave no result line, the first line says everything is fine.
+An empty part is left out entirely, Needs attention included. The Result line is always
+there and always first: when the command gave none, it says everything is fine, or how many
+problems need attention.
 
 Every printed command can be copied and run as printed: a :class:`Step` refuses a command
 with a blank to fill in (``<key>``, ``{id}``, ``...``) or several steps joined into one
@@ -51,19 +52,22 @@ class Step:
     """One command the reader runs, with a few words on what it does."""
 
     command: str
-    does: str = ""
+    does: str
 
     def __post_init__(self) -> None:
         cmd = self.command.strip()
+        does = " ".join(self.does.split())
         if not cmd:
             raise LayoutError("a step needs a command")
+        if not does:
+            raise LayoutError(f"a command comes with a few words on what it does: {cmd!r}")
         if _BLANK.search(cmd):
             raise LayoutError(f"a printed command never has a blank to fill in: {cmd!r}")
         if _COMPOSITE.search(cmd):
             raise LayoutError(
                 f"one command per step, never several joined into one: {cmd!r}")
         object.__setattr__(self, "command", cmd)
-        object.__setattr__(self, "does", " ".join(self.does.split()))
+        object.__setattr__(self, "does", does)
 
 
 @dataclass(frozen=True)
@@ -95,7 +99,8 @@ class Detail:
     """One grouped fact: ``label: value``, or a labelled list.
 
     A list longer than :data:`LIST_LIMIT` prints only its count and its first entries, and
-    ``more`` — the command that lists them all.
+    ``more`` — the command that lists them all. :func:`render` refuses a list that long
+    with no ``more``: the count alone does not say how to see the rest.
     """
 
     label: str
@@ -151,16 +156,26 @@ def _detail(d: Detail, limit: int) -> list[str]:
         return [f"{INDENT}{d.label} ({n}): {', '.join(d.items)}"]
     shown = ", ".join(d.items[:limit])
     rest = n - limit
-    line = f"{INDENT}{d.label} ({n}): {shown}, and {rest} more"
     if d.more is None:
-        return [line]
-    return [line, f"{INDENT}{INDENT}list them all: {d.more.command}"]
+        raise LayoutError(
+            f"{d.label!r} has {n} entries, more than the {limit} a default output lists, "
+            "and no `more` command that lists the rest")
+    return [f"{INDENT}{d.label} ({n}): {shown}, and {rest} more",
+            f"{INDENT}{_command_line(d.more)}"]
+
+
+def _default_result(problems: int) -> str:
+    if not problems:
+        return ALL_FINE
+    return "1 problem needs attention." if problems == 1 else (
+        f"{problems} problems need attention.")
 
 
 def render(out: Output, *, limit: int = LIST_LIMIT) -> str:
     """Lay ``out`` out in the four parts, leaving out each empty one."""
-    lines = [" ".join(out.result.split()) or (ALL_FINE if out.ok else "")]
-    lines = [l for l in lines if l]
+    # The Result line always comes first. A command that gave none still gets one: that
+    # everything is fine, or how many problems follow.
+    lines = [" ".join(out.result.split()) or _default_result(len(out.problems))]
     if out.problems:
         lines += ["", f"{ATTENTION}:"]
         for p in out.problems:
