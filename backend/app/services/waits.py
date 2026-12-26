@@ -335,25 +335,126 @@ def _get(db: Session, item_id: str) -> Item:
 
 
 def decision_dict(item: Item) -> dict | None:
-    """The question/options/answer an item read carries. None when it is not a decision."""
+    """The question/options/answer an item read carries. None when it is not a decision.
+
+    `question_kind` is always there: a question filed before kinds existed, or with none, is
+    `other` (GRPH-3108). `subject` only when one was filed.
+    """
     d = item.decision
     if not d:
         return None
-    out = {"question": d.get("question", ""), "options": d.get("options") or []}
+    out = {"question": d.get("question", ""), "options": d.get("options") or [],
+           "question_kind": d.get("question_kind") or DEFAULT_QUESTION_KIND}
+    if d.get("subject"):
+        out["subject"] = d["subject"]
     if d.get("answer"):
         out["answer"] = d["answer"]
     return out
 
 
-def set_decision(item: Item, question: str | None, options: list | None) -> None:
-    """Attach a question/options to a freshly filed wait. Tags it `wait:decision`."""
+# ---- Question kinds and subjects (GRPH-3108, P153 "Question kinds and subjects") ---------------
+#
+# A question may name what kind of decision it asks for, and a short `subject` for what it is
+# about. A subject belongs to ONE project: while a question on it is open there, another is
+# refused and the refusal names the open one, so the asker depends on it instead of asking a
+# person the same thing twice. An answered one is handed back with the new question.
+
+QUESTION_KINDS = ("merge-order", "send-back", "scope", "priority", "release", "other")
+DEFAULT_QUESTION_KIND = "other"
+SUBJECT_MAX_LEN = 80
+
+
+class SubjectOpen(ValueError):
+    """A question on this subject is already open in the project (`decision.one_open_per_subject`)."""
+
+    def __init__(self, subject: str, open_item: Item):
+        self.subject, self.open_item = subject, open_item
+        q = ((open_item.decision or {}).get("question") or open_item.title or "").strip()
+        super().__init__(
+            f"a question on subject {subject!r} is already open in this project: "
+            f"{open_item.key} ({q!r}). Depend on it instead of filing another: "
+            f"link_items type=dependency a=<your item> b={open_item.key}")
+
+
+def check_question_kind(kind: str | None) -> str:
+    """The stored kind: unset is `other`; one outside `QUESTION_KINDS` is refused, listing them."""
+    k = (kind or "").strip()
+    if not k:
+        return DEFAULT_QUESTION_KIND
+    if k not in QUESTION_KINDS:
+        raise ValueError(f"unknown question_kind {k!r}: one of {', '.join(QUESTION_KINDS)}")
+    return k
+
+
+def normalize_subject(subject: str | None) -> str:
+    """The stored subject, stripped; "" when none. Refused past `SUBJECT_MAX_LEN` characters."""
+    s = " ".join(str(subject or "").split())
+    if len(s) > SUBJECT_MAX_LEN:
+        raise ValueError(f"subject is a short name (at most {SUBJECT_MAX_LEN} characters), "
+                         f"got {len(s)}")
+    return s
+
+
+def _same_subject(item: Item, subject: str) -> bool:
+    d = item.decision if isinstance(item.decision, dict) else {}
+    return bool(d.get("subject")) and str(d["subject"]).casefold() == subject.casefold()
+
+
+def subject_questions(db: Session, project_id: str, subject: str) -> tuple[Item | None, Item | None]:
+    """`(open, last_answered)` among this project's questions on `subject`.
+
+    Open is an unanswered decision wait that is not done. Last answered is the one whose answer
+    was recorded most recently. Only this project: the same subject elsewhere is another question.
+    """
+    from sqlalchemy import select
+
+    rows = db.scalars(select(Item).where(Item.project_id == project_id,
+                                         Item.decision.is_not(None))).all()
+    open_item: Item | None = None
+    answered: Item | None = None
+    for item in rows:
+        if not _same_subject(item, subject):
+            continue
+        d = item.decision
+        if d.get("answer"):
+            at = (d["answer"] or {}).get("at") or 0
+            if answered is None or at >= ((answered.decision.get("answer") or {}).get("at") or 0):
+                answered = item
+        elif item.status != "done" and is_decision_wait(item) and open_item is None:
+            open_item = item
+    return open_item, answered
+
+
+def earlier_answer(item: Item) -> dict:
+    """What a reply says about an answered question on the same subject."""
+    d = item.decision or {}
+    return {"question": item.key, "text": d.get("question", ""), "subject": d.get("subject", ""),
+            "question_kind": d.get("question_kind") or DEFAULT_QUESTION_KIND,
+            "answer": d.get("answer")}
+
+
+def set_decision(item: Item, question: str | None, options: list | None, *,
+                 question_kind: str | None = None, subject: str | None = None) -> None:
+    """Attach a question/options to a freshly filed wait. Tags it `wait:decision`.
+
+    `question_kind` and `subject` are checked and stored by `create_item` first; here they ride
+    the same dict. A kind or subject with no question is refused: they describe a question.
+    """
     question = (question or "").strip()
     opts = [str(o).strip() for o in (options or []) if str(o).strip()]
+    subject = normalize_subject(subject)
     if not question and not opts:
+        if question_kind or subject:
+            raise ValueError("`question_kind` and `subject` describe a question: send `question`")
         return
     if opts and not question:
         raise ValueError("`options` need a `question`")
     item.decision = {"question": question, "options": opts}
+    if (question_kind or "").strip():
+        # Unsent stays unstored, so a question filed as today stores what it did; reads say `other`.
+        item.decision["question_kind"] = check_question_kind(question_kind)
+    if subject:
+        item.decision["subject"] = subject
     tags = list(item.tags or [])
     if "wait:decision" not in {str(t).lower() for t in tags}:
         tags.append("wait:decision")

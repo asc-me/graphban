@@ -41,7 +41,8 @@ def _events(db, action):
 def test_question_and_options_ride_the_item_read(db):
     _, wait = _pair(db)
     d = items_svc.item_dict(wait)["decision"]
-    assert d == {"question": "Which store?", "options": ["redis", "postgres"]}
+    assert d == {"question": "Which store?", "options": ["redis", "postgres"],
+                 "question_kind": "other"}
     assert "wait:decision" in wait.tags
     assert wait in waits.waiting(db, "core")
     feed = {r["id"]: r for r in waits.triage_blockers(db, "core")}
@@ -175,7 +176,8 @@ def test_rest_files_answers_and_undoes(client, auth):
         "question": "Which?", "options": ["a", "b"]})
     assert made.status_code == 201, made.text
     body = made.json()
-    assert body["decision"] == {"question": "Which?", "options": ["a", "b"]}
+    assert body["decision"] == {"question": "Which?", "options": ["a", "b"],
+                                "question_kind": "other"}
     wid = body["id"]
     assert any(r["id"] == wid and r["decision"] for r in
                client.get("/api/items/blockers?project_id=core", headers=auth).json()["blockers"])
