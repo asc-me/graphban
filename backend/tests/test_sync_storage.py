@@ -1526,3 +1526,34 @@ def test_a_second_run_reads_and_writes_no_unchanged_document_of_any_kind(client,
     assert rep["export_status"] == "ok" and rep["store_changed"] == []
     assert mem.gets == []
     assert not files & set(mem.puts)
+
+
+def test_a_file_the_listing_leaves_out_is_still_read_and_not_overwritten(client, auth):
+    # GRPH-3154: a listing can leave out a file that is there (a person renamed it to another
+    # case in a case-insensitive folder, or its directory cannot be listed). The path is still
+    # asked for with `get`, so a person's edit is reported and kept, not written over.
+    class Unlisting(MemoryStore):
+        hidden = "references/Audit.md"
+
+        def list(self, prefix=""):
+            return [o for o in super().list(prefix) if o["path"] != self.hidden]
+
+    _project(client, auth)
+    ref = _ref("Audit", "what we found\n")
+    mem = Unlisting()
+    db = SessionLocal()
+    drive_sync.sync(db, "sync", backend=mem)
+    edited = mem.objects[mem.hidden].replace(b"what we found", b"a person's edit in the store")
+    assert edited != mem.objects[mem.hidden]
+    mem.objects[mem.hidden] = edited
+    mem.gets.clear()
+    mem.puts.clear()
+    rep = drive_sync.sync(db, "sync", backend=mem)
+    db.close()
+    assert mem.hidden in mem.gets
+    assert mem.hidden not in mem.puts
+    assert mem.objects[mem.hidden] == edited
+    assert rep["export_status"] == "ok"
+    changed = rep["store_changed"]
+    assert [(c["path"], c["id"], c["state"]) for c in changed] == [
+        (mem.hidden, ref["id"], "changed in the store, not imported")]

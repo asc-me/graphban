@@ -359,8 +359,11 @@ def document_plan(db: Session, project_id: str, store: SpecStore) -> list[dict]:
     A file the store cannot read is `changed` too, with the reason: it is not written over.
 
     A body is read only for an object whose listed hash is not this row's rendering
-    (GRPH-3154): an object listed with that hash is `in_sync` and a path the listing does not
-    hold is `absent`, both without a `get`. When a listing fails, each body is read instead.
+    (GRPH-3154): an object listed with that hash is `in_sync` without a `get`. A path the
+    listing does not hold is still asked for with `get`, because a listing can leave out a
+    file that is there: one a person renamed to another case in a case-insensitive folder,
+    or one in a directory the store cannot read. That costs one `get` for each unlisted path,
+    normally a first export. When a listing fails, each body is read as well.
     """
     out = []
     docs = documents_to_store(db, project_id)
@@ -372,10 +375,7 @@ def document_plan(db: Session, project_id: str, store: SpecStore) -> list[dict]:
         prefix = _list_prefix(path)
         if prefix in listed:
             obj = listed[prefix].get(path)
-            if obj is None:
-                out.append(entry)  # the listing holds nothing at the path
-                continue
-            if not obj.get("error") and obj.get("hash") == content_hash(data):
+            if obj and not obj.get("error") and obj.get("hash") == content_hash(data):
                 entry.update(state="in_sync", file_hash=obj["hash"])
                 out.append(entry)
                 continue
