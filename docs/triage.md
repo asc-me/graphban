@@ -35,6 +35,55 @@ The page also notes whether a drain is running; if none is, it shows the command
   not a cleared one: the check found no work, not no conflict.
 - "Triage clear" appears only when nothing is waiting.
 
+## The arbiter
+
+The **arbiter** is an agent that recommends an answer to a question an agent asked and no
+recorded source decided. **It only recommends.** It never answers a question, never releases
+the work waiting on it, never moves a claim, and never overrules or loosens a rule. You decide,
+exactly as before.
+
+**Turning it on.** The arbiter is off for every project until a signed-in project admin (the
+owner or an admin) turns it on with the **Arbiter** switch at the top of this page. Only they
+see the switch. An API key cannot turn it on or off: that call is refused by
+`project.arbiter_person_only`. A recommendation is made only while a `gbfleet until --on
+ruling-wanted --project <id>` watcher is running for the project ([fleet.md](fleet.md)).
+
+**What it does.** When the answering child finds no session, PRD, memory or earlier decision
+that settles a question, the question is handed to you, and you are alerted at that moment as
+before. Only then is an arbiter started for it, on a key limited to that one question. The
+recommendation appears on the question when it is ready; it never delays the alert. It gives
+the recommended answer, the reason, what would change it, and its sources, each with a link.
+When nothing recorded decides the question it says so: the recommendation is then the
+arbiter's own judgement. It may instead decline, with a reason, when a question is a person's
+alone. One child runs at most 15 minutes; if it leaves nothing the watcher tries once more,
+then leaves the question to you and records why. The page says when the arbiter and the agent
+that asked used the same model.
+
+**What it cannot do.** It reads its question, the items, PRDs, published memory and related
+work in this project, and nothing else. It cannot build, review, sign off, send back, merge,
+release, spend or mint credentials. It is never asked about `wait:secret`, `wait:access`,
+`wait:deploy` or `wait:merge`, about a grill question, or about work built outside the fleet
+(`request_review`). An agent that asked a question, or built or reviewed the work waiting on
+it, cannot recommend on it. If the question or its options change, the old recommendation is
+no longer shown, and a new one may be made on the new version. With the arbiter off or its watcher stopped, questions still reach you
+as before, with no recommendation.
+
+**Answering.** **Accept** records the recommended answer as your own, with a reference to the
+recommendation, and releases the waiting work. You can give any other answer instead. Only a
+signed-in person can accept. If the question changed while you were reading, Accept is
+refused and the page shows the new version. For one question in five, chosen at random, you
+answer before you see the recommendation; the page says one exists and shows it afterwards.
+An answer an agent passes on from a chat session counts as passed on, not as accepted.
+
+**Reading the numbers.** The arbiter's numbers on this page give, for each kind of question,
+how many recommendations were made and how many were accepted, answered differently, passed
+on, declined and still open, with the middle time from question to answer. Passed-on answers
+are left out of the accepted share. Questions you answered before seeing the recommendation
+are counted on their own, with their own share of agreement: that share is the honest one,
+because you had not read the recommendation first. A kind with no recommendations says so and
+shows no percentage. These numbers do not let the arbiter decide anything; they are collected
+so that a later decision about that can rest on them.
+
 ## Related
 
 [requests-and-feedback.md](requests-and-feedback.md), [fleet.md](fleet.md), [tracker.md](tracker.md).

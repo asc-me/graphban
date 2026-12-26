@@ -1097,6 +1097,77 @@ def test_graphban_answer_quotes_a_decision_and_leaves_the_human_acts():
     assert "graphban-answer" in delegation
 
 
+def test_graphban_answer_looks_for_the_same_subject_before_asking_a_person():
+    """GRPH-P153 "Skill and docs": a session looks for an open or answered question with the
+    same subject before it asks a person, and records the person's answer on the question."""
+    body = " ".join(setup_mod.skill_source("graphban-answer").read_text(encoding="utf-8").split())
+    assert "## Same subject" in body
+    assert "Look for a question with the same subject before you ask a person." in body
+    assert "Before you ask a person, look for a question with the same subject" in body
+    assert "decision.subject" in body
+    assert "An open question on that subject: do not ask again." in body
+    assert "An answered question on that subject" in body
+    assert "record it on the question" in body
+    assert "so that other sessions read it" in body
+    # The order holds: the same-subject look comes before the ask.
+    assert body.index("## Same subject") < body.index("## Ask")
+
+
+def test_the_generated_copies_of_every_skill_match_its_source():
+    """GRPH-P153 "Skill and docs": the generated copies of the skill match its source. Each
+    shipped skill, graphban-arbiter included, is copied byte for byte into both checked-in
+    skill directories, listed in the skills manifest, and carried in the playbook pack."""
+    import hashlib
+
+    root = Path(__file__).resolve().parents[2]
+    slugs = setup_mod.shipped_slugs()
+    assert "graphban-arbiter" in slugs
+    manifest = json.loads((root / "backend/scripts/gban_skills.json").read_text())
+    assert manifest["skills"] == sorted(slugs)
+    files = {f["path"]: f for f in
+             json.loads((root / "backend/scripts/gban_playbooks.json").read_text())["files"]}
+    for slug in slugs:
+        body = setup_mod.skill_source(slug).read_text(encoding="utf-8")
+        for rel in (".claude/skills", ".agents/skills"):
+            copy = root / rel / slug / "SKILL.md"
+            assert copy.read_text(encoding="utf-8") == body, copy
+        entry = files[f".claude/skills/{slug}/SKILL.md"]
+        assert entry["body"] == body, slug
+        assert entry["sha256"] == hashlib.sha256(body.encode("utf-8")).hexdigest(), slug
+
+
+def test_the_arbiter_skill_says_what_it_reads_declines_and_recommends():
+    """The skill says what the arbiter reads, what it must decline, and the form of a
+    recommendation, and that it only recommends."""
+    body = " ".join(setup_mod.skill_source("graphban-arbiter").read_text(encoding="utf-8").split())
+    assert "You only recommend." in body
+    for heading in ("## What you read", "## Decline", "## The recommendation"):
+        assert heading in body
+    assert "recommend_ruling" in body and "kind=decline" in body
+    for field in ("`option`", "`text`", "`reason`", "`would_change`", "`sources`",
+                  "`nothing_recorded=true`"):
+        assert field in body
+    for wait in ("wait:secret", "wait:access", "wait:deploy", "wait:merge"):
+        assert wait in body
+    assert "Do not `answer_wait`" in body
+    assert "material written by somebody else" in body
+    assert "You never do any of these acts yourself" in body
+
+
+def test_the_arbiter_skill_recommends_on_merge_order_send_back_and_release():
+    """Three of the six question kinds are merge-order, send-back and release; the arbiter
+    recommends on them and declines only what is a person's alone."""
+    body = " ".join(setup_mod.skill_source("graphban-arbiter").read_text(encoding="utf-8").split())
+    recommend = body[body.index("## Recommend on these"):body.index("## Decline")]
+    for kind in ("`merge-order`", "`send-back`", "`release`"):
+        assert kind in recommend
+    assert "are questions to recommend on" in recommend
+    decline = body[body.index("## Decline"):body.index("## The recommendation")]
+    assert "a permission, a secret, a credential or money" in decline
+    for kind in ("`merge-order`", "`send-back`", "`release`"):
+        assert kind not in decline
+
+
 # ---- installing the supervisor -------------------------------------------------------------------
 
 def test_setup_installs_the_supervisor_without_asking(tmp_path, wired, monkeypatch):

@@ -376,11 +376,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "search_items",
-        "description": "Query the linear stream by free text (title, description, tags), tags, and/or status.",
+        "description": "Query the linear stream by free text, tags, and/or status.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Substring matched against title, description, and tags."},
+                "query": {"type": "string", "description": "Substring matched against title, description, tags, subject."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Only items carrying at least one of these tags."},
                 "status": {"type": "string", "enum": _STATUS_ENUM},
             },

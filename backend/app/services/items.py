@@ -4482,8 +4482,15 @@ def search_items(
         # Less acute since `--prd` (GRPH-797) made parking stop being the only lever, and
         # still wrong: a field the product writes prose into and cannot search is a field
         # whose contents exist only for whoever typed them.
+        #
+        # A question's `decision.subject` is searched too (GRPH-3113): graphban-answer looks
+        # for an open or answered question on the same subject before it asks a person, and a
+        # subject the title does not repeat was otherwise unfindable.
+        decision = it.decision if isinstance(it.decision, dict) else {}
+        subject = str(decision.get("subject") or "").lower()
         if q and not any(q in hay for hay in (
             it.title.lower(), (it.description or "").lower(), (it.blocker or "").lower(),
+            subject,
         )) and not any(q in t for t in item_tags):
             return False
         return True

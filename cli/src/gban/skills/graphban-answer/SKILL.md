@@ -44,6 +44,8 @@ Leave wait:secret, wait:access, wait:deploy, and wait:merge blocked. Name them.
 A quote: answer_wait(wait, answer, source={kind: session|prd|memory|decision, ref, quote}). ref is the PRD key, shard id or decision key; it must resolve. It stores the answer and releases the original. Never update_item the wait to done: that is refused without a stored answer.
 Do not update_prd. Do not answer_grill. Do not move the original item. Do not publish_memory.
 
+Before you ask a person, look for a question with the same subject: read the wait's decision.subject, then search_items query=SUBJECT project_id=PROJECT, then again with status=done. The subject is matched; leave the tag filter off, since an answered question can lose its wait:decision tag. An open one on that subject: link_items type=dependency a=<this wait> b=<that one> and leave this wait blocked. An answered one that decides this question: quote it with source kind decision.
+
 No quote: answer_wait(wait, needs_person=true), then print the question, your recommendation, and one line on why the sources do not decide. The wait stays blocked.
 
 Do not spawn, merge, sign_off, bounce, or claim.
@@ -70,6 +72,16 @@ Code says what the repo does. It is not a source.
 
 Silence is ask. A conflict is ask. Two reasonable readings are ask. A new contract or a new error behavior that no recorded decision states is ask.
 
+## Same subject
+
+Look for a question with the same subject before you ask a person. Two sessions must not ask a person the same thing.
+
+- The wait's `decision.subject` names what it is about, such as `next-beta`. Read it with `get_item_details`. No subject: search by the question's words instead.
+- `search_items(query=SUBJECT, project_id=PROJECT)`, then again with `status=done`. `query` matches the question's subject. Leave the tag filter off: an answered question that carried its own work loses its `wait:decision` tag. A subject belongs to one project; the same subject in another project is another question.
+- An open question on that subject: do not ask again. `link_items` type `dependency`, `a` this wait, `b` the open one, and leave this wait blocked. Its answer reaches both.
+- An answered question on that subject: read its answer. When it decides this question, quote it with `source` kind `decision`. When it does not, ask, and name it beside your recommendation.
+- Filing a new question yourself: pass `subject`, and `question_kind` when one fits (`merge-order`, `send-back`, `scope`, `priority`, `release`, `other`). A subject already open in the project is refused, and the refusal names the open question: depend on it. A reply that names an earlier answered question is the answer someone already gave; read it before you ask.
+
 ## Leave blocked
 
 `wait:secret`, `wait:access`, `wait:deploy`, and `wait:merge`. Gitops, sign-off, and spend. Name the item. Leave it blocked.
@@ -94,7 +106,9 @@ A decision that should outlive the item: `add_memory`, scope `global`. Read the 
 
 One question. The question, your recommendation, and one line on why the sources do not decide it.
 
-Call `answer_wait` with `needs_person=true`; it records no answer. When the user answers, call `answer_wait` with their words and `source` kind `session`. The recommendation alone is not the answer.
+Call `answer_wait` with `needs_person=true`; it records no answer. When the user answers, record it on the question: `answer_wait` with their words and `source` kind `session`, so that other sessions read it instead of asking again. An answer kept only in this session is lost to them. The recommendation alone is not the answer.
+
+An arbiter's recommendation on the question (`graphban-arbiter`) is material you may show the user. It is not a source and not an answer. Accept stays on the Triage page, where Graphban knows the person pressed it; an answer the user gives here is recorded as passed on.
 
 A scheduler fire that must ask prints that question and leaves the wait blocked. The parent session puts it to the user.
 
