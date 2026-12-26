@@ -161,7 +161,14 @@ def _lock_project(db: Session, project_id: str) -> None:
     portable-looking lock that quietly does nothing on one of the two engines we ship.
     """
     if db.bind is not None and db.bind.dialect.name == "postgresql":
-        db.execute(select(Project.id).where(Project.id == project_id).with_for_update())
+        # FOR NO KEY UPDATE, not FOR UPDATE (GRPH-3139). Two minters still exclude each
+        # other, and so does anything that updates or deletes the project. An insert that
+        # only REFERENCES the project (its foreign-key check takes FOR KEY SHARE) no
+        # longer waits. A decompose holds this lock from its first task to its commit,
+        # and FOR UPDATE made every such insert wait that long; one made on another
+        # session by the same thread waited forever.
+        db.execute(select(Project.id).where(Project.id == project_id)
+                   .with_for_update(key_share=True))
 
 
 def resolve_item(db: Session, key: str) -> str | None:

@@ -452,31 +452,63 @@ def next_cluster(
     return batch
 
 
-def sync_code_links(db: Session, item: Item, project_id: str | None = None) -> int:
+def sync_code_links(db: Session, item: Item, project_id: str | None = None, *,
+                    commit: bool = True) -> int:
     """Ensure a `code` link exists between `item` and every OPEN item sharing a touchpoint.
     Idempotent — skips pairs that already have any link. Returns the number created.
 
     Done items take no stored `code` link, on either end (GRPH-1068): linking to every finished
     item that ever touched a hub file gave one new item 178 links to history. `related_items`
-    reads overlap live, so finished work stays discoverable without the stored edge."""
-    if not item.touchpoints or item.status == "done":
-        return 0
-    from app.services import links as links_svc
+    reads overlap live, so finished work stays discoverable without the stored edge.
 
-    pid = project_id or item.project_id
-    already = set(_links_for(db, item.id).keys())
+    `commit=False` leaves the links flushed in the caller's transaction."""
+    return sync_code_links_many(db, [item], project_id=project_id, commit=commit)
+
+
+def sync_code_links_many(db: Session, items: list[Item], project_id: str | None = None, *,
+                         commit: bool = True) -> int:
+    """`sync_code_links` for several new items at once, reading the project once (GRPH-3139).
+
+    One read of the open items and one of the links already touching `items`, then every
+    link added in one flush. The single-item form wrote each link through `create_link`,
+    which committed it; every commit expired the session, so the next row of the project
+    list reloaded. A twelve-task decompose against a hub file made two thousand commits,
+    and on the server that was most of a five-minute `create`. Pairs are unordered: two
+    new items sharing a file get one link, its `a` the later of the two, as when they were
+    linked one by one."""
+    mine = [it for it in items if it.touchpoints and it.status != "done"]
+    if not mine:
+        return 0
+    by_project: dict[str, list[Item]] = {}
+    for it in mine:
+        by_project.setdefault(project_id or it.project_id, []).append(it)
+    ids = [it.id for it in mine]
+    linked: set[frozenset] = set()
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        for a, b in db.execute(select(Link.a, Link.b).where(
+                or_(Link.a.in_(chunk), Link.b.in_(chunk)))):
+            linked.add(frozenset((a, b)))
     created = 0
-    for other in items_svc.list_items(db, project_id=pid):
-        if other.id == item.id or other.id in already or other.status == "done":
-            continue
-        shared = shared_touchpoints(item.touchpoints, other.touchpoints or [])
-        if shared:
-            links_svc.create_link(
-                db, a=item.id, b=other.id, type_="code",
-                reason="shares " + ", ".join(shared[:3]),
-                confidence=min(1.0, 0.4 + 0.2 * len(shared)), project_id=pid,
-            )
-            created += 1
+    for pid, new in by_project.items():
+        pool = list(db.scalars(
+            select(Item).where(Item.project_id == pid, Item.status != "done")
+            .options(defer(Item.description), defer(Item.evidence), defer(Item.bounce_reason))
+            .order_by(Item.sort_order.asc(), Item.created_at.desc())))
+        for item in reversed(new):
+            for other in pool:
+                pair = frozenset((item.id, other.id))
+                if other.id == item.id or pair in linked:
+                    continue
+                shared = shared_touchpoints(item.touchpoints, other.touchpoints or [])
+                if shared:
+                    db.add(Link(project_id=pid, a=item.id, b=other.id, type="code",
+                                reason="shares " + ", ".join(shared[:3]),
+                                confidence=min(1.0, 0.4 + 0.2 * len(shared))))
+                    linked.add(pair)
+                    created += 1
+    if created:
+        db.commit() if commit else db.flush()
     return created
 
 

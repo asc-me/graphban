@@ -6,6 +6,19 @@
         "hooks": [
           { "type": "command", "command": "python3 .cursor/hooks/gb_claim_manifest.py" }
         ]
+      },
+      {
+        "matcher": "graphban|agentledger",
+        "hooks": [
+          { "type": "command", "command": "python3 .cursor/hooks/gb_stop.py" }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 .cursor/hooks/gb_stop.py" }
+        ]
       }
     ]
   }
