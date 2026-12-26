@@ -207,3 +207,29 @@ The pull request's owner merges it. Graphban never merges outside work, never bu
 fixes it, and never reviews a pull request from a fork. A label or a comment on the pull
 request does not start a review either. If it did, anyone who can comment could spend the
 builder's tokens.
+
+## Independent agent, independent person
+
+An independent reviewer is a different **agent** from the builder. That is not the same as
+a different **person**. One person running two agents passes agent independence and still
+has nobody else checking the work. For each merged change, Graphban reports both results
+side by side (`services/person_independence.py`, GRPH-P97):
+
+- **Agent independence** is the sign-off receipt's `independent_review`: the reviewer agent
+  is not the agent in `built_by`.
+- **Person independence** asks whether a second person acted on the change. Graphban works
+  out each actor's person from the key it ran on (`agent.api_key_id` → the key's user). Seat
+  keys belong to the planner who minted them, so a solo fleet counts as one person.
+
+Person independence has exactly four results. Only `second_person` is a pass:
+
+| Result | When |
+|---|---|
+| `second_person` | A different user acted: a reviewer agent on another user's key, an owner close by another user, or a GitHub PR approval by another user that the box has recorded. The result names the user and what they did. |
+| `no_second_person` | Every actor resolves to the builder's user. If PR approvals were not recorded for the change, a note says so. |
+| `person_unresolvable` | An actor has no `api_key_id`, its key is gone, or the key's user was deleted. |
+| `builder_unrecorded` | The item has no `built_by`. |
+
+A key still resolves to the user who owns it after the key is revoked or the person leaves the
+project. A result Graphban cannot work out is never reported as a pass. The check only
+reports. It never refuses a sign-off, a merge or a close.
