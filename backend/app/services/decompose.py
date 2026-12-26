@@ -29,9 +29,10 @@ It reads as `lost`, never as still running, and a resend then claims the call ag
 
 A finished job answers one resend, within `RESUME_SECONDS` of finishing; the next identical
 call is a new decompose. Reading the finished job through the GET collects it the same way:
-a result the caller has already read is not handed to its next identical call (GRPH-3172). A resend that finds the job already finished gets
-`computed_seconds_ago` with the result, because nothing was read again for it. The row
-stays readable by the GET for `RESULT_TTL_SECONDS`.
+a result the caller has already read is not handed to its next identical call (GRPH-3172).
+A resend that finds the job already finished gets `computed_seconds_ago` with the result,
+because nothing was read again for it. The row stays readable by the GET, by its id, for
+`RESULT_TTL_SECONDS`.
 """
 from __future__ import annotations
 
