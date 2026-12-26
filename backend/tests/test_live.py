@@ -1,5 +1,5 @@
 """PRD-33 D5 — one Live aggregation. Absence is a named third state."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -551,3 +551,47 @@ def test_board_statements_do_not_grow_with_held_prds(db, proj):
 
     count(few)  # warm whatever the first read of a session costs once
     assert count(many) == count(few)
+
+
+def _done(db, pid, number, at):
+    item = Item(id=f"dt_{pid}_{number}", project_id=pid, number=number, title="t", status="done")
+    item.done_at = at  # after the status write, which stamps the wall clock
+    db.add(item)
+    db.commit()
+    return item
+
+
+def test_done_today_counts_from_the_utc_day_boundary(db, proj):
+    """GRPH-3121: one item just before the boundary, one just after: one counted."""
+    midnight = datetime(2026, 12, 26, tzinfo=timezone.utc)
+    now = midnight + timedelta(hours=9)
+    assert live_svc.done_today(db, proj, now=now) == {
+        "count": 0, "since": "2026-12-26T00:00:00+00:00", "timezone": "UTC"}
+    _done(db, proj, 1, midnight - timedelta(seconds=1))
+    assert live_svc.done_today(db, proj, now=now)["count"] == 0
+    after = _done(db, proj, 2, midnight + timedelta(seconds=1))
+    assert live_svc.done_today(db, proj, now=now)["count"] == 1
+    # The day is UTC's whatever offset the clock is given in: 20:00 on the 25th at -05:00
+    # is 01:00 UTC on the 26th.
+    west = datetime(2026, 12, 25, 20, tzinfo=timezone(timedelta(hours=-5)))
+    assert live_svc.done_today(db, proj, now=west)["count"] == 1
+    after.status = "next"  # reopened: no longer done
+    db.commit()
+    assert live_svc.done_today(db, proj, now=now)["count"] == 0
+
+
+def test_rooms_carry_each_projects_own_done_today(client, auth, db):
+    """GRPH-3121: the count reaches both Live reads, and is the room's own project's."""
+    _rooms_fixture(db)
+    _link(db, "core", "lrB")
+    _link(db, "core", "lrC")
+    # A day ahead, so a run that crosses midnight still counts them.
+    ahead = datetime.now(timezone.utc) + timedelta(days=1)
+    _done(db, "lrB", 1, ahead)
+    _done(db, "lrB", 2, ahead)
+    _done(db, "lrB", 3, ahead - timedelta(days=3))
+    got = {r["project_id"]: r["board"]["done_today"] for r in _room_ids(client, auth)["rooms"]}
+    assert (got["lrB"]["count"], got["lrC"]["count"]) == (2, 0)
+    assert {d["timezone"] for d in got.values()} == {"UTC"}
+    one = client.get("/api/live?project_id=lrB", headers=auth).json()
+    assert one["done_today"]["count"] == 2

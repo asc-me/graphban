@@ -202,6 +202,8 @@ def _strip_p144(board):
     assert [s["stage"] for s in board.pop("stages")] == list(stage_svc.STAGES)
     # GRPH-2935: each drain's held set; test_hold_reasons.py covers its values.
     assert isinstance(board.pop("held"), list)
+    # GRPH-3121: items done since the UTC day began; test_live.py covers its values.
+    assert set(board.pop("done_today")) == {"count", "since", "timezone"}
     for u in board["users"]:
         for a in u["agents"]:
             for k in _P144_AGENT:
