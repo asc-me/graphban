@@ -5,6 +5,9 @@ Acceptance:
   read-only selected.
 - A person without write access to a project is not offered write access to it.
 - An approval request authenticated by an API key is refused.
+
+GRPH-3071, P148 Approval (remainder):
+- After approval, the client exchanges its code for a token that can list tools.
 """
 import base64
 import hashlib
@@ -186,3 +189,38 @@ def test_deny_returns_access_denied_to_the_client(client, person):
     assert r.status_code == 200
     q = parse_qs(urlsplit(r.json()["redirect_to"]).query)
     assert q["error"] == ["access_denied"] and q["state"] == ["s-123"]
+
+
+def _exchange(client, code, **over):
+    form = {"grant_type": "authorization_code", "code": code, "code_verifier": VERIFIER,
+            "redirect_uri": REDIRECT, "client_id": CLIENT, "resource": RESOURCE, **over}
+    return client.post("/api/oauth/token", data=form, headers=HTTPS)
+
+
+def _tools(client, access):
+    return client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                       headers={**HTTPS, "Authorization": f"Bearer {access}"})
+
+
+@pytest.mark.parametrize("access,project", [("read", "reads"), ("write", "writes")])
+def test_after_approval_the_client_exchanges_its_code_for_a_token_that_lists_tools(
+        client, person, access, project):
+    r = _approve(client, person["headers"], person[project], access=access)
+    assert r.status_code == 200, r.text
+    code = parse_qs(urlsplit(r.json()["redirect_to"]).query)["code"][0]
+    t = _exchange(client, code)
+    assert t.status_code == 200, t.text
+    tok = t.json()
+    assert tok["token_type"] == "Bearer" and tok["access_token"] and tok["refresh_token"]
+    listed = _tools(client, tok["access_token"])
+    assert listed.status_code == 200, listed.text
+    names = {tool["name"] for tool in listed.json()["result"]["tools"]}
+    assert "get_context" in names and "search_items" in names
+    assert ("create_item" in names) is (access == "write")
+
+
+def test_a_code_from_a_denied_or_unanswered_request_gets_no_token(client, person):
+    r = client.post("/api/oauth/authorize/deny", json=REQUEST, headers=person["headers"])
+    assert "code" not in parse_qs(urlsplit(r.json()["redirect_to"]).query)
+    assert _exchange(client, "gb_ac_never_issued").status_code == 400
+    assert _tools(client, "gb_at_never_issued").status_code == 401
