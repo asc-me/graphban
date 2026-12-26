@@ -357,7 +357,11 @@ The lease is granted only to a host whose latest declaration on that drain inclu
 pull requests. A host with no declaration, or one whose list lacks `gh`, is refused,
 and the reason names the capability (`merger lease refused: this host's declaration
 lacks gh`). The next declaration that lacks `gh` releases the lease; a host that
-declares `gh` takes it on its next ask. No item is reopened or rebuilt. A merge that
+declares `gh` takes it on its next ask. A spent GitHub allowance is not a missing `gh`
+(GRPH-3143): while the REST limit is held, a login confirmed earlier in the run stays
+declared, and the merge skip names the limit and its reset. A login never read in this
+run is not declared, and the skip says it could not be read.
+No item is reopened or rebuilt. A merge that
 fails because `gh` could not run, while the lease is still held, stays a merge
 failure: the item stays `done` and due, and the failure is not read as "no PR".
 

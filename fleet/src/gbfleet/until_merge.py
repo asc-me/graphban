@@ -1408,6 +1408,17 @@ def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
     return True
 
 
+def _uncovered_wait(repo: Path) -> str:
+    """Why no PR could be opened for an uncovered head: the GitHub limit with its reset
+    when that is what stopped it, else that this box cannot open one (GRPH-3143)."""
+    held = ""
+    if _forge_remote(repo):
+        held = wt_mod.gh_hold(repo, limit="rest")
+        if not held and wt_mod.gh_logged_in(repo) is None:
+            held = wt_mod.gh_hold(repo)
+    return held or "this box cannot open one"
+
+
 def _unpushed_tip_past(repo: Path | None, branch: str, head: str) -> str:
     """The branch tip when it descends strictly past `head`, else "" (GRPH-2777, GRPH-2920).
 
@@ -1516,7 +1527,7 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
                 repo, row, branch, head, base, planner, logged):
             _note_pr_wait(
                 logged, item,
-                f"no pull request for {head[:12]}; this box cannot open one",
+                f"no pull request for {head[:12]}; {_uncovered_wait(repo)}",
                 head=head)
             return "needs_pr", head, job
         # The PR exists now. Read it before the wait. A `gh pr view` before this
