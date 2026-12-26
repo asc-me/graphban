@@ -303,3 +303,64 @@ def test_the_export_states_it_is_evidence_and_carries_no_verdict_total_or_percen
     assert text.splitlines()[0] == f"# {ax.NOTICE}"
     for word in ("verdict\"", "total\"", "percent", "compliant\"", "score"):
         assert word not in str(out).replace("verdict, total or percentage", "")
+
+
+# ---- evidence that is gone (GRPH-3129) ----------------------------------------------------
+
+def _purge_attestations(db, item):
+    """What a future retention policy would do: the item keeps its merge record, loses its
+    attestations."""
+    item.evidence = [e for e in item.evidence if e.get("kind") != "attestation"]
+    db.commit()
+
+
+def test_evidence_removed_from_a_change_marks_it_data_missing_and_the_row_stays(db):
+    item = _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    _purge_attestations(db, item)
+
+    out = ax.build(db, PROJ, T0, T0 + timedelta(days=1))
+    (row,) = out["changes"]
+    assert row["item"] == item.key
+    assert row["attestations"][ax.DATA_MISSING] is True
+    assert "no attestation" in row["attestations"]["reason"]
+    assert row["reviewer_diversity"][ax.DATA_MISSING] is True
+    (line,) = _csv_rows(ax.to_csv(out))
+    assert line["item"] == item.key
+    assert line["attestations"].startswith(f"{ax.DATA_MISSING}: no attestation")
+
+
+def test_a_scan_purged_for_another_period_does_not_touch_a_change_in_range(db):
+    kept = _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    gone = _merged(db, 2, merged_at=T0 - timedelta(days=30))
+    _scan(db, ax.merge_commit(kept))
+    _scan(db, ax.merge_commit(gone), at=T0 - timedelta(days=30))
+    db.execute(delete(CodeScan).where(CodeScan.scanned_sha == ax.merge_commit(gone)))
+    db.commit()
+
+    (row,) = ax.build(db, PROJ, T0, T0 + timedelta(days=1))["changes"]
+    assert row["item"] == kept.key
+    (scan,) = row["security_scans"]
+    assert scan["scanned_sha"] == ax.merge_commit(kept)
+    (old,) = ax.build(db, PROJ, T0 - timedelta(days=31), T0)["changes"]
+    assert old["item"] == gone.key
+    assert old["security_scans"][ax.DATA_MISSING] is True
+
+
+def test_an_unreadable_record_marks_its_field_and_never_fails_the_export(db, monkeypatch):
+    bad = _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    good = _merged(db, 2, merged_at=T0 + timedelta(hours=2))
+    real = ax._attestations
+
+    def broken(item, merged_at):
+        if item.id == bad.id:
+            raise KeyError("predicates")
+        return real(item, merged_at)
+
+    monkeypatch.setattr(ax, "_attestations", broken)
+    out = ax.build(db, PROJ, T0, T0 + timedelta(days=1))
+    first, second = out["changes"]
+    assert first["item"] == bad.key
+    assert first["attestations"] == ax.missing(
+        "the attestation record could not be read (KeyError)")
+    assert second["item"] == good.key and isinstance(second["attestations"], list)
+    assert [r["item"] for r in _csv_rows(ax.to_csv(out))] == [bad.key, good.key]
