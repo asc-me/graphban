@@ -6,7 +6,7 @@ import { Link, useLocation } from "react-router-dom";
 import { CommentThread } from "@/features/requests/CommentThread";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
-import type { TriageAnsweredRow, TriageFeedRow, TriagePrdLinkRow } from "@/lib/types";
+import type { TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageRuling } from "@/lib/types";
 
 import { DrainNote } from "./DrainNote";
 
@@ -251,6 +251,7 @@ export function TriageDetail({
               </div>
             )}
           </div>
+          {row.decision && <Recommendation decision={row.decision} />}
           {row.also_questions?.map((q) => (
             <div key={q.id} data-testid="also-question" className="mt-3 flex items-center gap-2 rounded-md border border-line bg-surface px-3 py-2 text-small">
               <span className="min-w-0 flex-1 text-fg-2">Also waiting on a question: {q.question}</span>
@@ -361,6 +362,74 @@ export function sourceHref(kind: string | undefined, ref: string, tag: string | 
   return tag ? projectPath(tag, sub) : `/${sub}`;
 }
 
+const OUTCOME_COPY: Record<string, string> = {
+  accepted: "accepted",
+  answered_differently: "answered differently",
+  passed_on: "passed on from a session",
+};
+
+/** One recommendation as the person reads it: the answer, why, what would change it, each source. */
+function RulingCard({ r }: { r: TriageRuling }) {
+  const { pathname } = useLocation();
+  const tag = tagFromPath(pathname);
+  if (r.kind === "decline") {
+    return <p data-testid="ruling-decline" className="mt-1 text-small text-muted">An agent left this to you: {r.reason}</p>;
+  }
+  return (
+    <div data-testid="ruling" className="mt-1">
+      <div className="text-body text-fg">{r.option || r.text}</div>
+      <p className="mt-1 text-small text-fg-2">{r.reason}</p>
+      {r.would_change && <p className="mt-1 text-small text-muted">What would change it: {r.would_change}</p>}
+      {r.nothing_recorded && <p className="mt-1 text-small text-muted">{r.nothing_recorded}</p>}
+      {!!r.sources?.length && (
+        <ul className="mt-1 space-y-0.5 text-small">
+          {r.sources.map((s, i) => {
+            const href = s.ref ? sourceHref(s.kind, s.ref, tag) : null;
+            return (
+              <li key={`${s.kind}-${s.ref ?? i}`} data-testid="ruling-source" className="text-muted">
+                {s.kind}{" "}
+                {href ? <Link to={href} className="text-purple underline">{s.ref}</Link> : s.ref}
+                {s.quote ? ` — "${s.quote}"` : ""}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <div className="mt-1 font-mono text-micro text-faint-2">
+        Made by an agent{r.model ? ` (${r.model})` : ""}. You decide.
+        {r.outcome && <> You {OUTCOME_COPY[r.outcome] ?? r.outcome} it.</>}
+      </div>
+    </div>
+  );
+}
+
+/** The arbiter's recommendation beside the question (GRPH-3111), or that one exists and is held back. */
+function Recommendation({ decision }: { decision: NonNullable<TriageBlockerRow["decision"]> }) {
+  const rulings = decision.rulings ?? [];
+  const tries = decision.arbiter_tries ?? [];
+  // Said only when both models are known and equal: the server sends `same_model` false for a blank one.
+  const same = [...tries].reverse().find((t) => t.same_model);
+  if (!rulings.length && !decision.arbiter_left_to_person && !same) return null;
+  return (
+    <div data-testid="recommendation" className="mt-3 rounded-lg border border-purple/30 bg-purple/[0.06] px-3 py-2.5">
+      <div className="font-mono text-micro uppercase tracking-[0.07em] text-purple">{rulings.length ? "RECOMMENDED BY AN AGENT" : "ARBITER"}</div>
+      {rulings.map((r) => r.hidden ? (
+        <p key={r.id} data-testid="ruling-hidden" className="mt-1 text-small text-fg-2">
+          An agent has recommended an answer. Give yours first; the recommendation is shown after you answer.
+        </p>
+      ) : <RulingCard key={r.id} r={r} />)}
+      {!rulings.length && decision.arbiter_left_to_person && (
+        <p data-testid="left-to-person" className="mt-1 text-small text-muted">{decision.arbiter_left_to_person.reason}</p>
+      )}
+      {same && (
+        <p data-testid="same-model" className="mt-1 text-small text-st-blocked">
+          The arbiter and the agent that asked used the same model ({same.model}), so they may share blind spots.
+        </p>
+      )}
+    </div>
+  );
+}
+
 function SourceLine({ row }: { row: TriageAnsweredRow }) {
   const { pathname } = useLocation();
   const agent = row.by.agent;
@@ -442,6 +511,7 @@ function AnsweredCard({ row }: { row: TriageAnsweredRow }) {
             </>
           )}
         </div>
+        {!!row.rulings?.length && <Recommendation decision={{ question: row.question, options: [], rulings: row.rulings }} />}
       </div>
       {isAgent && (
         <div data-testid="agent-quote" className="mt-3 rounded-lg border border-purple/30 bg-purple/[0.07] px-3 py-2.5">

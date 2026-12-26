@@ -306,6 +306,17 @@ def _reset_rate_limit():
 
 
 @pytest.fixture(autouse=True)
+def _recommendations_shown_first(monkeypatch):
+    # GRPH-3111: one recommendation in five is hidden until the person answers, drawn at random
+    # when it is recorded. Tests that read the text must not flake on that draw; the ones that
+    # test answering first set `_draw_answer_first` themselves.
+    from app.services import rulings
+
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: False)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _forget_held_waiting():
     # GRPH-2352: the Triage waiting count is held in-process per project, keyed on a
     # fingerprint of the project's rows. Every test restores the same template, so two tests

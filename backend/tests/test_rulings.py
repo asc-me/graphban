@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from app.db import SessionLocal
-from app.models import Agent, MemoryShard, Ruling, utcnow
+from app.models import Agent, Item, MemoryShard, Ruling, utcnow
 from app.services import items as items_svc
 from app.services import links as links_svc
 from app.services import rulings
@@ -577,3 +577,175 @@ def test_the_default_arbiter_grant_is_exactly_the_arbiter_keys_tools():
     from gbfleet import watcher
 
     assert set(watcher.ARBITER_GRAPHBAN_TOOLS) == set(authz.ARBITER_KEY_TOOLS)
+
+
+# ---- the person's answer (GRPH-3111, P153 "The person's answer") ------------------------------
+
+
+def _rec(db, wait, *, option="postgres", answer_first=False, monkeypatch=None, **kw):
+    if monkeypatch is not None:
+        monkeypatch.setattr(rulings, "_draw_answer_first", lambda: answer_first)
+    return rulings.recommend(db, wait.id, agent="GRPH-A9", option=option,
+                             reason="one store to run", nothing_recorded=True, **kw)["ruling"]
+
+
+def _answer(client, auth, wait, **body):
+    return client.post(f"/api/items/{wait.key}/answer", json=body, headers=auth)
+
+
+def test_accepting_records_the_recommended_answer_as_the_persons_own_and_releases_the_item(
+        client, auth, db):
+    """Accepting records the recommended answer as the person's answer, names the recommendation, and releases the item that waited."""
+    original, wait = _pair(db)
+    r = _rec(db, wait)
+    res = _answer(client, auth, wait, accept_ruling=r["id"], question_version=r["question_version"])
+    assert res.status_code == 200, res.text
+    db.expire_all()
+    wait = db.get(Item, wait.id)
+    answer = wait.decision["answer"]
+    assert answer["choice"] == "postgres" and "agent" not in answer["by"]
+    assert answer["by"]["user"]
+    assert answer["recommendation"] == {"id": r["id"], "question_version": r["question_version"]}
+    assert wait.status == "done"
+    assert db.get(Item, original.id).status != "blocked"
+    row = db.get(Ruling, r["id"])
+    assert row.outcome == "accepted" and row.settled_at is not None
+
+
+def test_an_api_keys_attempt_to_accept_is_refused(client, auth, db):
+    """An API key's attempt to accept a recommendation is refused."""
+    _, wait = _pair(db)
+    r = _rec(db, wait)
+    key = _key(client, auth)
+    res = client.post(f"/api/items/{wait.key}/answer", json={"accept_ruling": r["id"]},
+                      headers={"X-API-Key": key})
+    assert res.status_code in (401, 403), res.text
+    with pytest.raises(rulings.AcceptNeedsPerson):
+        waits.answer_wait(db, wait.key, agent="GRPH-A5", accept_ruling=r["id"],
+                          source={"kind": "session", "quote": "accept it"})
+    db.expire_all()
+    assert db.get(Item, wait.id).status == "blocked" and db.get(Ruling, r["id"]).outcome == ""
+
+
+def test_a_different_answer_is_recorded_and_the_outcome_is_answered_differently(client, auth, db):
+    """A different answer is recorded, and the recommendation's outcome is stored as answered differently."""
+    _, wait = _pair(db)
+    r = _rec(db, wait)
+    res = _answer(client, auth, wait, option="redis")
+    assert res.status_code == 200, res.text
+    db.expire_all()
+    assert db.get(Item, wait.id).decision["answer"]["choice"] == "redis"
+    assert db.get(Ruling, r["id"]).outcome == "answered_differently"
+
+
+def test_an_answer_an_agent_passes_on_from_a_session_is_stored_as_passed_on(client, auth, db):
+    """An answer that an agent passes on from a session is stored as passed on."""
+    _, wait = _pair(db)
+    r = _rec(db, wait)
+    waits.answer_wait(db, wait.key, choice="postgres", agent="GRPH-A5",
+                      source={"kind": "session", "quote": "the owner said postgres"})
+    assert db.get(Ruling, r["id"]).outcome == "passed_on"
+    assert db.get(Ruling, r["id"]).outcome not in ("accepted", "answered_differently")
+
+
+def test_accept_is_refused_when_the_question_changed_after_the_page_loaded(client, auth, db):
+    """When the question changes after the page loads, Accept is refused and the page shows the new version."""
+    _, wait = _pair(db)
+    r = _rec(db, wait)
+    waits.set_decision(wait, "Which store, really?", ["redis", "postgres", "sqlite"])
+    db.commit()
+    res = _answer(client, auth, wait, accept_ruling=r["id"], question_version=r["question_version"])
+    assert res.status_code == 409, res.text
+    new = rulings.question_version(db.get(Item, wait.id))
+    assert new != r["question_version"]
+    assert res.json()["rule_id"] == "ruling.accept_current_version"
+    db.expire_all()
+    assert db.get(Item, wait.id).status == "blocked" and db.get(Ruling, r["id"]).outcome == ""
+    # The page on the new version: the fresh recommendation is acceptable, the old page's is not.
+    fresh = _rec(db, wait, option="sqlite")
+    stale = _answer(client, auth, wait, accept_ruling=fresh["id"],
+                    question_version=r["question_version"])
+    assert stale.status_code == 409
+    ok = _answer(client, auth, wait, accept_ruling=fresh["id"], question_version=new)
+    assert ok.status_code == 200, ok.text
+
+
+def test_an_answer_first_recommendation_is_read_by_nobody_until_the_person_answers(
+        client, auth, db, monkeypatch):
+    """For a question chosen to be answered first, no read returns the recommendation's text before the person answers, and the page shows it afterwards."""
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: True)
+    out = rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="SECRETREASON",
+                            nothing_recorded=True)
+    assert out["ruling"]["answer_first"] is True and out["ruling"].get("hidden") is True
+    seen = [out, _mcp(client, auth, "get_item_details", {"id": wait.key}),
+            client.get("/api/projects/core/triage", headers=auth).json(),
+            rulings.for_item(db, db.get(Item, wait.id))]
+    for read in seen:
+        blob = str(read)
+        assert "SECRETREASON" not in blob and "'option': 'postgres'" not in blob, blob
+    feed = [r for r in seen[2]["rows"] if r["id"] == wait.key][0]["decision"]
+    assert feed["rulings"][0]["hidden"] is True
+    # The arbiter's own second call is refused, and reveals nothing either.
+    again = _mcp(client, auth, "recommend_ruling", {
+        "wait": wait.key, "option": "redis", "reason": "r", "nothing_recorded": True,
+        "agent_id": "GRPH-A8"})["result"]
+    assert "SECRETREASON" not in str(again)
+    # A hidden recommendation cannot be accepted unread.
+    assert _answer(client, auth, wait, accept_ruling=out["ruling"]["id"]).status_code == 422
+    assert _answer(client, auth, wait, option="redis").status_code == 200
+    db.expire_all()
+    shown = rulings.for_item(db, db.get(Item, wait.id))[0]
+    assert shown["reason"] == "SECRETREASON"
+    assert shown["outcome"] == "answered_differently" and shown["hidden"] is False
+    feed = client.get("/api/projects/core/triage", headers=auth).json()["rows"]
+    done = [r for r in feed if r["kind"] == "answered" and r["id"] == wait.key][0]
+    assert done["rulings"][0]["option"] == "postgres"
+
+
+def test_answer_first_asks_whether_the_answers_say_the_same_when_not_both_options(
+        client, auth, db, monkeypatch):
+    """When the two answers are not both one of the question's options, the page asks the person whether they say the same."""
+    _, wait = _pair(db)
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: True)
+    r = rulings.recommend(db, wait.id, agent="GRPH-A9", text="use the boring database",
+                          reason="r", nothing_recorded=True)["ruling"]
+    res = _answer(client, auth, wait, option="postgres")
+    assert res.status_code == 422 and "say whether they mean the same" in res.text
+    db.expire_all()
+    assert db.get(Item, wait.id).status == "blocked" and "answer" not in db.get(Item, wait.id).decision
+    assert db.get(Ruling, r["id"]).outcome == ""
+    ok = _answer(client, auth, wait, option="postgres", says_same=True)
+    assert ok.status_code == 200, ok.text
+    db.expire_all()
+    assert db.get(Ruling, r["id"]).outcome == "accepted"
+
+
+def test_answer_first_compares_two_option_answers_itself(client, auth, db, monkeypatch):
+    _, wait = _pair(db)
+    r = _rec(db, wait, answer_first=True, monkeypatch=monkeypatch)
+    assert _answer(client, auth, wait, option="postgres").status_code == 200
+    db.expire_all()
+    assert db.get(Ruling, r["id"]).outcome == "accepted"
+
+
+def test_the_page_says_when_the_arbiter_and_the_asker_used_the_same_model(client, auth, db):
+    """The page says when the arbiter and the agent that asked used the same model."""
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    db.add(Agent(id="GRPH-A1", project_id="core", number=1, capabilities={"model": "opus"}))
+    wait.decision = {**wait.decision, "asked_by": "GRPH-A1"}
+    db.commit()
+    rulings.record_try(db, "core", wait.key, model="opus", ended="timed_out")
+    rulings.record_try(db, "core", wait.key, model="opus", ended="timed_out")
+    row = [r for r in client.get("/api/projects/core/triage", headers=auth).json()["rows"]
+           if r["id"] == wait.key][0]["decision"]
+    assert [t["same_model"] for t in row["arbiter_tries"]] == [True, True]
+    assert row["arbiter_left_to_person"]["question_version"] == row["question_version"]
+    # An edit makes the earlier tries and the reason belong to another version: not shown.
+    waits.set_decision(db.get(Item, wait.id), "Which store, really?", ["redis", "postgres"])
+    db.commit()
+    row = [r for r in client.get("/api/projects/core/triage", headers=auth).json()["rows"]
+           if r["id"] == wait.key][0]["decision"]
+    assert row["arbiter_tries"] == [] and row["arbiter_left_to_person"] is None

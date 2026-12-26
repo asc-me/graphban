@@ -12,7 +12,7 @@ import { errorDetail } from "@/lib/errors";
 import { useArbiter, useMaintenanceLine, useSetArbiter, useTriageFeed } from "@/lib/queries";
 import type { DrainNote as DrainNoteData, TriageFeedRow } from "@/lib/types";
 
-import { TABS, actionsFor, answerTextAction, answeredMetaCopy, duplicateHintCopy, formatAge, inTab, rowTitle, type TriageAction, type Undo } from "./actions";
+import { SaysSameNeeded, TABS, actionsFor, answerTextAction, answeredMetaCopy, duplicateHintCopy, formatAge, inTab, rowTitle, type TriageAction, type Undo } from "./actions";
 import { DrainNote } from "./DrainNote";
 import { OPEN_ANSWER_EVENT, TriageDetail, sourceHref } from "./TriageDetail";
 
@@ -123,6 +123,9 @@ export function TriageView() {
   const [confirming, setConfirming] = useState<TriageAction | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // A question chosen to be answered first: the answer is held until the person says whether it
+  // means the same as the recommendation (GRPH-3111).
+  const [asking, setAsking] = useState<SaysSameNeeded | null>(null);
   const busy = useRef(false);
   // A second bell click while Triage is already open changes only the query string.
   useEffect(() => {
@@ -156,7 +159,7 @@ export function TriageView() {
   const sel = shown.find((r) => r.id === resolvedSel) ?? (linkMissing ? null : (shown[0] ?? null));
   // The create-the-line notice belongs to the row it was raised on.
   const selRowId = sel?.id ?? null;
-  useEffect(() => { setNotice(null); }, [selRowId]);
+  useEffect(() => { setNotice(null); setAsking(null); }, [selRowId]);
   const actions = useMemo(() => (sel ? actionsFor(sel, projectId, line) : []), [sel, projectId, line]);
 
   const refresh = useCallback(
@@ -186,10 +189,13 @@ export function TriageView() {
         setSelId(action.answers ? sel.id : (next?.id ?? null));
         void refresh();
       } catch (e) {
+        if (e instanceof SaysSameNeeded) { setAsking(e); return; }
         // The row stays: a failed action must not look processed.
         setError(`${action.label} failed — ${e instanceof Error ? e.message : "the request failed"}`);
         // Somebody else may have decided the link first: re-read rather than keep offering it.
         if (sel.kind === "prd_link") void refresh();
+        // A question edited while it was read: show the new version (GRPH-3111).
+        if (sel.kind === "blocker" && sel.decision) void refresh();
       } finally {
         busy.current = false;
         if (sel.kind === "prd_link") {
@@ -382,6 +388,23 @@ export function TriageView() {
       {error && (
         <div role="alert" className="border-b border-st-blocked/30 bg-st-blocked/[0.07] px-6 py-2 text-small text-st-blocked">
           {error}
+        </div>
+      )}
+
+      {asking && (
+        <div role="alertdialog" aria-label="Same answer?" data-testid="says-same"
+          className="flex items-center gap-3 border-b border-line px-6 py-2 text-small text-fg-2">
+          <span className="min-w-0 flex-1">
+            An agent recommended an answer, hidden until you answered. Do you say the same as the recommendation?
+          </span>
+          {([[true, "Yes, the same"], [false, "No, different"]] as const).map(([same, label]) => (
+            <button key={label}
+              onClick={() => { const a = asking; setAsking(null);
+                void run({ key: "", label: "Send answer", answers: true, run: () => a.retry(same) }); }}
+              className="rounded border border-control px-2 py-0.5 hover:bg-surface-3">
+              {label}
+            </button>
+          ))}
         </div>
       )}
 

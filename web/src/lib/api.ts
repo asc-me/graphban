@@ -366,6 +366,16 @@ export function errorDetail(status: number, body: string): string {
   return t.split("\n")[0].slice(0, 200);
 }
 
+/** The registry rule a refused request names (`rule_id` in the JSON body), or null. */
+export function refusalRule(e: unknown): string | null {
+  try {
+    const body = JSON.parse(e instanceof Error ? e.message : "") as { rule_id?: unknown };
+    return typeof body.rule_id === "string" ? body.rule_id : null;
+  } catch {
+    return null;
+  }
+}
+
 async function refresh(): Promise<boolean> {
   const rt = getRefreshToken();
   if (!rt) return false;
@@ -1390,15 +1400,23 @@ export const api = {
       body: JSON.stringify({ action_id: actionId }),
     }),
   /** Blocker actions (GRPH-1137). `undoBlocker` reverses the newest one on the item. */
-  answerBlocker: (itemId: string, option: string) =>
+  /** `saysSame` answers "do you say the same as the recommendation?" on a question to be answered first. */
+  answerBlocker: (itemId: string, option: string, saysSame?: boolean) =>
     request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
       method: "POST",
-      body: JSON.stringify({ option }),
+      body: JSON.stringify({ option, ...(saysSame === undefined ? {} : { says_same: saysSame }) }),
     }),
-  answerBlockerText: (itemId: string, text: string) =>
+  answerBlockerText: (itemId: string, text: string, saysSame?: boolean) =>
     request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
       method: "POST",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, ...(saysSame === undefined ? {} : { says_same: saysSame }) }),
+    }),
+  /** Accept an arbiter's recommendation as the person's own answer (GRPH-3111). `questionVersion`
+   *  is the version this page showed; the server checks it when Accept is pressed. */
+  acceptRuling: (itemId: string, rulingId: number, questionVersion: string | undefined) =>
+    request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
+      method: "POST",
+      body: JSON.stringify({ accept_ruling: rulingId, question_version: questionVersion }),
     }),
   blockerAction: (itemId: string, action: "unblock" | "escalate" | "release-claim") =>
     request<unknown>(`/items/${encodeURIComponent(itemId)}/${action}`, { method: "POST" }),

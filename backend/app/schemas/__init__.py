@@ -739,6 +739,13 @@ class ItemCreate(BaseModel):
 class WaitAnswerIn(BaseModel):
     option: str | None = None
     text: str | None = None
+    # GRPH-3111. `accept_ruling` is the recommendation's id: it answers with that
+    # recommendation's own words. `question_version` is the version the page showed, checked on
+    # the server when Accept is pressed. `says_same` answers "do you say the same?" for a
+    # question chosen to be answered first.
+    accept_ruling: int | None = None
+    question_version: str | None = None
+    says_same: bool | None = None
 
 
 class SnoozeIn(BaseModel):

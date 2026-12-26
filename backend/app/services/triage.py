@@ -27,6 +27,7 @@ from app.services import keys
 from app.services import prds as prds_svc
 from app.services import prioritization as prio
 from app.services import requests as req_svc
+from app.services import rulings as rulings_svc
 
 # PRD-47 S3: collision detail shows the risk in plain language, not a reorder hint.
 _COLLISION_BLOCKED = (
@@ -209,6 +210,7 @@ def _blocker_rows(db: Session, project_id: str, now) -> list[dict]:
         states = {it.id: waits_svc.question_state(db, it) for it in items}
         alerted = _nobody_alerted_many(db, [it for it in items if states[it.id]])
         blocks = _blocks_many(db, [it for b, it in found if b.get("decision")])
+        ruling_rows = rulings_svc.rows_for(db, [it for b, it in found if b.get("decision")])
         rows = []
         for b, item in found:
             # One row per question: a ticket held only by decision waits is represented by the
@@ -244,6 +246,9 @@ def _blocker_rows(db: Session, project_id: str, now) -> list[dict]:
             if b.get("decision"):
                 row["decision"] = {"question": b["decision"]["question"],
                                    "options": b["decision"]["options"]}
+                # GRPH-3111: this version's recommendation (a bare stub while it is to be
+                # answered first), the arbiter's tries and why it left the question to a person.
+                row["decision"].update(rulings_svc.current_for_person(db, item, ruling_rows.get(item.id)))
                 row.update(blocks.get(item.id) or {})
             else:
                 deps = [d for d in (ctx.item(i) for i in prio.blocked_by(ctx, item)) if d]
@@ -290,6 +295,8 @@ def _answered_rows(db: Session, project_id: str, now) -> list[dict]:
             "quote": src.get("quote") if src else None,
             "answered_by": waits_svc.answered_by_line(answer),
             "drain": waits_svc.drain_note(db, wait),
+            # GRPH-3111: the recommendation, shown now the question is answered.
+            "rulings": rulings_svc.for_item(db, wait),
             **_blocks(db, wait),
         })
     return rows
