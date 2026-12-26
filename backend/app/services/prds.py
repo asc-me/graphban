@@ -7468,6 +7468,199 @@ def _definition_of_mention(token: str, mentioners: list[str],
     return best, sorted(votes[best])[0]
 
 
+#: What an MCP server names a tool's handler (GRPH-3140): `tool_report_graphban_issue`
+#: handles `report_graphban_issue`, and the tool name itself is no symbol anywhere.
+_TOOL_HANDLER_FORMS = ("{}", "tool_{}", "_tool_{}", "handle_{}", "_handle_{}", "{}_tool")
+#: Before a backticked tool: the section tells someone to call it, or says a thing does
+#: not ("call `report_graphban_issue` with …", "does not call `report_graphban_issue`").
+_CALLS_THE_TOOL = re.compile(
+    r"\b(?:call|calls|calling|invoke|invokes|invoking|use|uses|using|run|runs)\s+"
+    r"(?:the\s+)?$", re.IGNORECASE)
+
+
+def _is_mcp_source(path: str) -> bool:
+    """A source file named for MCP, outside tests, migrations and the web tree."""
+    base = (path or "").rsplit("/", 1)[-1].lower()
+    return ("mcp" in base and base.endswith((".py", ".ts", ".go", ".rs", ".js"))
+            and not _definition_rank(path) and not _is_web_touchpoint(path))
+
+
+def _tool_only_called(raw: str, token: str) -> bool:
+    """Whether every backticked mention of a tool is a call to it, not a change to it.
+
+    GRPH-3140. P87's Skill says "call `report_graphban_issue` with `type` …" and its Hook
+    "does not call `report_graphban_issue`". Neither section changes the tool: the skill
+    tells an agent to use it, and the hook says it does not.
+    """
+    spans = _mention_spans(raw, token)
+    return bool(spans) and all(_CALLS_THE_TOOL.search(before[-60:]) for before, _a in spans)
+
+
+#: The `order` of a file the section does not name: the service behind a tool it names,
+#: or a reader of a setting it names. `propose_touchpoints` gives these only the room the
+#: section's own names leave (GRPH-3140).
+_DERIVED_ORDER = 6
+#: Edge types that say one piece of code uses another, as opposed to importing its file.
+_USE_EDGES = frozenset({"calls", "references"})
+#: How many services a tool places, and how many readers a setting places, at most. More
+#: than this and the graph does not say which one the section changes.
+_TOOL_SERVICES_MAX = 3
+_SETTING_READERS_MAX = 3
+
+
+def _is_service_file(path: str) -> bool:
+    """A source file a handler can call into: no test, migration, `__init__` or web file."""
+    return not (_definition_rank(path) or _node_stem(path) == "__init__"
+                or _is_web_touchpoint(path))
+
+
+def _tool_handler_files(token: str, defined: dict[str, list[str]],
+                        described: list[tuple[str, str]], edges,
+                        depends: dict[str, set[str]],
+                        ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """`(handlers, services)`, each `(path, evidence)`, for an MCP tool (GRPH-3140).
+
+    The handler is a function the MCP server file defines under one of
+    `_TOOL_HANDLER_FORMS`. A service is placed only on evidence that it is one:
+
+    - a `calls` or `references` edge from the handler itself (`mcp_server.py::tool_x`) to
+      the file or to a name in it; or, when the graph holds no such edge,
+    - the one file the handler's file depends on whose own graph entry names the tool.
+
+    Nothing else places a service. The handler's file imports every service, so an import
+    says nothing about this tool, and a file whose name or entry shares words with the
+    tool's name is a guess: `link_items` shares `link` and `item` with `prds.py`'s entry,
+    and its handler calls `links.py`. When the graph cannot say, the handler's file is
+    placed alone and its evidence says the service is not known. A test or other file
+    whose entry only quotes the name never places here: the mention tier is not asked once
+    the handler is found.
+    """
+    low = token.lower()
+    handlers: list[tuple[str, str]] = []
+    for form in _TOOL_HANDLER_FORMS:
+        name = form.format(low)
+        for path in defined.get(name, []):
+            if _is_mcp_source(path) and path not in {h for h, _n in handlers}:
+                handlers.append((path, name))
+    if not handlers:
+        return [], []
+    handler_files = {path for path, _name in handlers}
+    handler_nodes = {f"{path}::{name}".lower(): name for path, name in handlers}
+    called: dict[str, tuple[int, str, str]] = {}
+    for e in edges or ():
+        kind = getattr(e, "type", "") or "imports"
+        name = handler_nodes.get((getattr(e, "src", "") or "").lower())
+        dst = (getattr(e, "dst", "") or "").split("::", 1)[0]
+        if kind not in _USE_EDGES or not name or not dst or dst in handler_files \
+                or not _is_service_file(dst):
+            continue
+        count = called.get(dst, (0, "", ""))[0]
+        called[dst] = (count + 1, kind, name)
+    services: list[tuple[str, str]] = []
+    unknown = ""
+    if called and len(called) <= _TOOL_SERVICES_MAX:
+        for dst in sorted(called, key=lambda d: (-called[d][0], d)):
+            _count, kind, name = called[dst]
+            services.append((dst, f"the section names the MCP tool `{token}`; the code graph "
+                                  f"holds a `{kind}` edge from its handler `{name}` to this "
+                                  "file"))
+    elif called:
+        unknown = (f"; the code graph shows it using {len(called)} files, so which one the "
+                   "section changes is not known")
+    else:
+        named = sorted({
+            dst for handler in handler_files for dst in depends.get(handler, ())
+            if "::" not in dst and not _is_mcp_source(dst) and _is_service_file(dst)
+            and any(_whole_token(entry, low) for path, entry in described if path == dst)})
+        if len(named) == 1:
+            services.append((named[0], f"the section names the MCP tool `{token}`; its "
+                                       "handler's file depends on this one, and this file's "
+                                       "code graph entry names the tool"))
+        elif named:
+            unknown = (f"; the code graph entries of {len(named)} files it depends on name "
+                       "the tool, so the service it calls is not known")
+        else:
+            unknown = ("; the code graph holds no `calls` edge from that handler and no "
+                       "entry of a file it depends on names the tool, so the service it "
+                       "calls is not known")
+    return [(path, f"the section names the MCP tool `{token}`; `{name}` in this file "
+                   f"handles it{unknown}") for path, name in handlers], services
+
+
+#: An environment-style setting: `UPSTREAM_FEEDBACK_URL`.
+_SETTING_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+
+
+def _setting_field(token: str, settings_file: str, edges) -> str:
+    """The class field of `settings_file` an environment-style name is read as, or "".
+
+    `UPSTREAM_FEEDBACK_URL` is `Settings.upstream_feedback_url` in `config.py`. A module
+    constant written in capitals (`MAX_BYTES`) is not a setting.
+    """
+    if not _SETTING_NAME.fullmatch(token):
+        return ""
+    low = token.lower()
+    for file, name in _edge_symbols(edges):
+        if file == settings_file and "." in name and name.rsplit(".", 1)[1].lower() == low:
+            return name
+    return ""
+
+
+def _setting_reader_files(token: str, settings_file: str, nodes,
+                          edges) -> tuple[list[tuple[str, str]], str]:
+    """`([(path, evidence)], note)` for the files that read the setting `token` (GRPH-3140).
+
+    `UPSTREAM_FEEDBACK_URL` is a field of `config.py`, and the behaviour a section changes
+    is in the file that reads it. A reader is placed only on evidence that it is one:
+
+    - a `references` or `calls` edge from the file to the field
+      (`config.py::Settings.upstream_feedback_url`); or, when the graph holds no such edge,
+    - a source file that depends on the settings file and whose own graph entry names the
+      setting exactly, as `UPSTREAM_FEEDBACK_URL` or `settings.upstream_feedback_url`.
+
+    Every module imports the settings file, so the import alone says nothing, and a file
+    name that shares a word with the setting is a guess: `GITHUB_TOKEN` is not read by
+    `github_app.py`. `note` is what the settings file's own evidence adds: that the
+    readers are not known, or that there are too many to say which the section changes.
+    """
+    field = _setting_field(token, settings_file, edges)
+    if not field:
+        return [], ""
+    target = f"{settings_file}::{field}".lower()
+    readers: dict[str, str] = {}
+    for e in edges or ():
+        kind = getattr(e, "type", "") or "imports"
+        src = (getattr(e, "src", "") or "").split("::", 1)[0]
+        if kind not in _USE_EDGES or (getattr(e, "dst", "") or "").lower() != target \
+                or not src or src == settings_file or _definition_rank(src):
+            continue
+        readers.setdefault(src, f"the section names the setting `{token}`; the code graph "
+                                f"holds a `{kind}` edge from this file to `{field}` in "
+                                f"`{settings_file}`")
+    if not readers:
+        exact = re.compile(rf"(?<![A-Za-z0-9_])(?:{re.escape(token)}"
+                           rf"|settings\.{re.escape(token.lower())})(?![A-Za-z0-9_])")
+        entries: dict[str, str] = {}
+        for n in nodes:
+            path = _node_file(n)
+            entries[path] = (f"{entries.get(path, '')} {getattr(n, 'name', '') or ''} "
+                             f"{getattr(n, 'summary', '') or ''}")
+        for src, dsts in _dependency_map(edges).items():
+            if (settings_file in dsts and src != settings_file and "::" not in src
+                    and not _definition_rank(src) and _node_stem(src) != "__init__"
+                    and exact.search(entries.get(src, ""))):
+                readers[src] = (f"the section names the setting `{token}`, a field of "
+                                f"`{settings_file}`; this file depends on that one, and its "
+                                "code graph entry names the setting")
+    if not readers:
+        return [], ("; the code graph holds no edge from a file that reads it and no entry "
+                    "of a file naming it, so the files that read it are not known")
+    if len(readers) > _SETTING_READERS_MAX:
+        return [], (f"; the code graph shows {len(readers)} files reading it, so which one "
+                    "the section changes is not known")
+    return sorted(readers.items()), ""
+
+
 #: A backticked token that is one plain lowercase word: `question`, `note`, `directive`.
 _PLAIN_WORD = re.compile(r"[a-z]+")
 #: `links.link_endpoints`, `items.HIDDEN_REF`: a module and a name in it. A leading path
@@ -8046,6 +8239,20 @@ def _resolve_named_things(nodes, text: str, edges=None,
         if kind == "name":
             low = token.lower()
             plain = _PLAIN_WORD.fullmatch(token) is not None and low not in called
+            if not plain and not listed.get(low) and "." not in token:
+                # GRPH-3140. An MCP tool resolves to its handler and the service the
+                # handler calls, never through a file that only quotes the name. A
+                # section that only calls the tool changes neither.
+                if depends is None:
+                    depends = _dependency_map(edges)
+                handlers, services = _tool_handler_files(token, defined, described, edges,
+                                                         depends)
+                if handlers:
+                    if not _tool_only_called(text, token):
+                        out.extend((0, path, why, False) for path, why in handlers)
+                        out.extend((_DERIVED_ORDER, path, why, False)
+                                   for path, why in services)
+                    continue
             if not plain and not listed.get(low):
                 # GRPH-2513. A field the graph holds as a model's member (`repo_url` on
                 # `Project`), or a function an entry says its file defines.
@@ -8176,7 +8383,15 @@ def _resolve_named_things(nodes, text: str, edges=None,
                     0: f"the section names `{token}`, a symbol this file defines",
                     1: f"the section names `{token}`, which is this file",
                 }[tier]
+            readers: list[tuple[str, str]] = []
+            if tier == 0:
+                # GRPH-3140. A setting places the files the graph shows reading it, not
+                # only the settings file that declares it. Where the graph cannot say,
+                # the settings file's evidence says so.
+                readers, note = _setting_reader_files(token, best(hits), nodes, edges)
+                why += note
             out.append((tier, best(hits), why, False))
+            out.extend((_DERIVED_ORDER, path, why_read, False) for path, why_read in readers)
         elif kind == "command":
             match = _CLI_COMMAND.match(token)
             program, sub = match.group(1), match.group(2)
@@ -10739,6 +10954,7 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
     qualifiers = module_qualifiers(getattr(prd, "body", "") or "")
     command_creates: set[str] = set()
     surface_paths: set[str] = set()
+    derived_paths: set[str] = set()
     unchanged_files: set[str] = set()
     described_web: set[str] = set()
     listed_commands = listed_command_words(raw, prd_commands(getattr(prd, "body", "") or ""))
@@ -10762,6 +10978,8 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
                     # `file::name` for it is proposed (GRPH-2922).
                     continue
                 target = f"{path}::{token}"
+        if _order == _DERIVED_ORDER and target not in found:
+            derived_paths.add(target)
         if _order == 4:
             command_creates.add(target)
         if _order == 5:
@@ -10910,6 +11128,11 @@ def propose_touchpoints(db: Session, prd: Prd, section: str, body: str,
                 or entry["path"] in surface_paths or entry["path"] in view_paths
                 or entry["path"] in described_web)
 
+    # GRPH-3140. The service behind a named tool and the readers of a named setting are
+    # files the section does not name. They go last, so they take only the room left:
+    # on P104's S3 two such files pushed out `waits.py`, which the text names.
+    kept = ([entry for entry in kept if entry["path"] not in derived_paths]
+            + [entry for entry in kept if entry["path"] in derived_paths])
     budget = max(_TP_MAX - sum(1 for entry in kept if strong(entry)), 0)
     out: list[dict] = []
     for entry in kept:
@@ -14440,6 +14663,23 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             ]
         else:
             tps = [e["path"] for e in tp_evidence]
+        # GRPH-3140. Say plainly what happened to a caller's list: it replaced the
+        # proposal, or the placed files were kept beside it (GRPH-2712's extras). A
+        # caller who meant to replace can then see which proposed files stayed.
+        given_report: dict | None = None
+        if given:
+            kept_both = [t for t in kept_paths if t not in given] if add_mode else []
+            given_report = {
+                "mode": "kept_both" if add_mode else "replaced",
+                "given": list(given),
+                "kept_proposed": kept_both,
+                "why": (
+                    "the section's text names none of the given paths and they omit "
+                    f"files it placed ({', '.join(kept_both)}), so both were kept; "
+                    "name a given path in the section, or include the placed files "
+                    "you want, to replace"
+                    if add_mode else "the given paths replaced the proposed ones"),
+            }
         # GRPH-2740. Inferred paths only. A page accepted by frontend tests lands under
         # web/src/ and drops the CLI commands it tells a person to run. A section the
         # API stores drops the view directory "the page shows" reserved. A list the
@@ -14935,6 +15175,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "description": described,
             "touchpoints": tps,
             "touchpoint_evidence": tp_evidence,
+            # GRPH-3140. None when the caller passed no list for this section.
+            "touchpoints_given": given_report,
             # GRPH-2756. Symbols that occurred only inside a quoted example. They are
             # not touchpoints. Empty means the section named no symbol only as an
             # example — looked, not "nobody checked".

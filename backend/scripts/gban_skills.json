@@ -10,6 +10,7 @@
     "graphban-prd",
     "graphban-prove",
     "graphban-red-ci",
+    "graphban-report",
     "graphban-review",
     "graphban-rules-import",
     "graphban-scan",
