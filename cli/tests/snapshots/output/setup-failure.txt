@@ -4,5 +4,5 @@ exit 1
 gban setup changed nothing.
 
 Needs attention:
-  - no project you can read has the id or tag 'nothing-here' (you can read: core). Pass --project with one of those ids or tags
-    fix: name the project with --project
+  - project not found: 'nothing-here', from --project, is no project you can read
+    fix: set --project to a project's id or tag. You can read: core
