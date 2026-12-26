@@ -46,6 +46,15 @@ vi.mock("@/lib/publicApi", () => ({ publicApi: { uploadAttachment: vi.fn() } }))
 const { PrdEditorView } = await import("@/features/prds/PrdEditorView");
 const { PreambleReaderView, SetConstraintsReaderView } = await import("@/features/prds/SpecReaderView");
 
+// GRPH-3168: mermaid's first import, and its first flowchart draw (which loads the diagram and
+// layout chunks), are one-time costs that passed 5 s on a loaded host when the first diagram
+// test paid them. Pay them here, where module loading has no test limit. The reader still does
+// its own import and draw in each test.
+const { default: mermaid } = await import("mermaid");
+// The same config the reader passes: with mermaid's defaults this draw throws under jsdom.
+mermaid.initialize({ startOnLoad: false, securityLevel: "strict", deterministic: true });
+await mermaid.render("warm-up", "flowchart LR\n  A --> B");
+
 const H = (c: string) => `sha256:${c.repeat(64)}`;
 
 function prd(status: string, linked: string[] = []) {
