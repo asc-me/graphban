@@ -741,8 +741,168 @@ def test_wait_left_open_is_not_retried_and_never_closed(tmp_path):
 
 def test_answer_argv_default_and_template():
     got = watcher.answer_argv([], "GRPH-9")
-    assert got[:2] == ["claude", "-p"] and "GRPH-9" in got[2]
+    assert got[0] == "claude" and got[-2] == "-p" and "GRPH-9" in got[-1]
     assert watcher.answer_argv(["x", "{wait}"], "GRPH-9") == ["x", "GRPH-9"]
+
+
+# ---- GRPH-3145: the default answer child is granted its tools by name ---------------------------
+
+def test_the_default_answer_command_grants_the_skills_tools_and_never_skips_permissions(tmp_path):
+    """A headless child cannot ask for approval, so on a host with no permission rules every
+    ungranted call is refused. The default command grants the Graphban tools the answer skill
+    calls, Read of its own seat file and the skill, denies shell, writes and web, and never
+    skips permissions: it reads text others wrote."""
+    seat = tmp_path / "GRPH-9.seat"
+    argv = watcher.answer_argv([], "GRPH-9", ["claude", "--output-format", "json"], str(seat))
+    allowed = argv[argv.index("--allowedTools") + 1].split(",")
+    assert allowed == [
+        "mcp__graphban__register_agent", "mcp__graphban__get_context",
+        "mcp__graphban__search_items", "mcp__graphban__get_item_details",
+        "mcp__graphban__get_prd", "mcp__graphban__search_memory",
+        "mcp__graphban__related_work", "mcp__graphban__answer_wait",
+        "mcp__graphban__link_items", "mcp__graphban__add_memory",
+        "mcp__graphban__heartbeat", "mcp__graphban__report_entitlement_event",
+        f"Read(//{seat.resolve().as_posix().lstrip('/')})", "Skill(graphban-answer)"]
+    assert allowed[-2].startswith("Read(//") and not allowed[-2].startswith("Read(///")
+    denied = argv[argv.index("--disallowedTools") + 1].split(",")
+    assert set(denied) == {"Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch"}
+    assert not [a for a in argv if "skip-permissions" in a or "bypassPermissions" in a]
+    assert argv[-2] == "-p" and argv.index("--disallowedTools") < argv.index("-p")
+    # What the skill tells the child to call on a wait is all granted.
+    for tool in ("search_items", "get_item_details", "get_prd", "search_memory", "related_work",
+                 "answer_wait", "link_items"):
+        assert f"mcp__graphban__{tool}" in allowed
+    # With no seat there is no seat file to read, and nothing else is opened in its place.
+    bare = watcher.answer_argv([], "GRPH-9", ["claude"])
+    assert not [a for a in bare[bare.index("--allowedTools") + 1].split(",")
+                if a.startswith("Read")]
+
+
+def test_an_answer_template_is_the_operators_and_gets_no_grant_added():
+    argv = watcher.answer_argv(["mytool", "{prompt}"], "GRPH-9", None, "/s")
+    assert argv[0] == "mytool" and "--allowedTools" not in argv
+
+
+def test_a_vendor_that_cannot_be_granted_tools_is_refused_at_watcher_start(
+        tmp_path, git_repo, monkeypatch, capsys):
+    """No child is started, nothing is minted, and the message says to pass a command after
+    `--`: a default command for a vendor with no by-name grant would have every call refused."""
+    import pytest
+
+    from gbfleet import cli
+    from gbfleet.adapters import AdapterError
+
+    monkeypatch.setattr(watcher, "GRANT_VENDORS", frozenset())
+    with pytest.raises(AdapterError, match="cannot be granted .* after `--`"):
+        watcher.answer_command("claude:sonnet")
+
+    monkeypatch.setattr(watcher, "state_dir", lambda name: tmp_path / name)
+    monkeypatch.setattr(watcher, "Popen", lambda *a, **kw: pytest.fail("a child was started"))
+    monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
+    for event in ("wait-decision", "stuck"):
+        code = cli.main(["until", "--on", event, "--cap", "1000000", "--repo", str(git_repo),
+                         "--server", "http://graphban.invalid", "--project", "agentledger",
+                         "--adapter", "claude:sonnet"])
+        err = capsys.readouterr().err
+        assert code == 2
+        assert f"gbfleet until --on {event}" in err and "cannot be granted" in err
+        assert "after `--`" in err
+
+
+def test_a_refused_answer_child_is_logged_as_refused_not_as_left_open(tmp_path):
+    """The record is the one claude 2.1.348 printed for a run whose `touch` was refused
+    (fixture `claude_result_refused.json`): exit 0, `is_error: false`, and the refused call in
+    `permission_denials`. The reap names it once, and the next cycle says refused."""
+    import json
+
+    record = (Path(__file__).parent / "fixtures" / "claude_result_refused.json").read_text()
+    (tmp_path / "GRPH-9.pid").write_text("999999999")  # the child ran and exited
+    (tmp_path / "GRPH-9.out").write_text(record)
+    (tmp_path / "GRPH-9.attempt").write_text(json.dumps(
+        {"seat_id": "seat-1", "pid": 0, "out": "GRPH-9.out", "adapter": "claude:sonnet",
+         "subject": "GRPH-9"}))
+    logs: list[str] = []
+    # The post does not land the first time: the refusal is still said once, not twice.
+    assert watcher.report_attempts(tmp_path, lambda **kw: None, log=logs.append) == []
+    assert watcher.report_attempts(tmp_path, lambda **kw: {}, log=logs.append) == ["GRPH-9"]
+    said = [line for line in logs if "was refused tool calls" in line]
+    assert len(said) == 1 and "GRPH-9" in said[0] and "Bash(touch)" in said[0]
+    assert "after `--`" in said[0] and "made-b" not in said[0]  # the program, not its arguments
+    assert (tmp_path / "GRPH-9.refused").read_text() == "Bash(touch)\n"
+
+    started: list[str] = []
+    logs.clear()
+    assert watcher.cycle_waits(FakeWaits("GRPH-9"), directory=tmp_path, start=started.append,
+                               log=logs.append) == []
+    assert started == []  # one try per wait, as before
+    assert any("GRPH-9 skipped: its answer child was refused tool calls" in line
+               and "Bash(touch)" in line for line in logs)
+    assert not any("left it open" in line for line in logs)
+    # A person who fixed the grant removes the pidfile: the next child starts with no record
+    # of the last one's refusal.
+    (tmp_path / "GRPH-9.pid").unlink()
+
+    def start(w):
+        started.append(w)
+        (tmp_path / f"{w}.pid").write_text("999999999")
+
+    assert watcher.cycle_waits(FakeWaits("GRPH-9"), directory=tmp_path, start=start,
+                               log=logs.append) == ["GRPH-9"]
+    assert not (tmp_path / "GRPH-9.refused").exists()
+    # once the wait is gone the markers go with it
+    (tmp_path / "GRPH-9.refused").write_text("Read\n")
+    watcher.cycle_waits(FakeWaits(), directory=tmp_path, start=started.append, log=logs.append)
+    assert not list(tmp_path.glob("GRPH-9.*"))
+
+
+def test_a_child_that_was_refused_nothing_still_reads_as_left_open(tmp_path):
+    import json
+
+    record = (Path(__file__).parent / "fixtures" / "claude_result.json").read_text()
+    (tmp_path / "GRPH-9.pid").write_text("999999999")
+    (tmp_path / "GRPH-9.out").write_text(record)
+    (tmp_path / "GRPH-9.attempt").write_text(json.dumps(
+        {"seat_id": "seat-1", "pid": 0, "out": "GRPH-9.out", "adapter": "claude",
+         "subject": "GRPH-9"}))
+    logs: list[str] = []
+    watcher.report_attempts(tmp_path, lambda **kw: {}, log=logs.append)
+    watcher.cycle_waits(FakeWaits("GRPH-9"), directory=tmp_path, start=lambda w: None,
+                        log=logs.append)
+    assert not (tmp_path / "GRPH-9.refused").exists()
+    assert not any("refused" in line for line in logs)
+    assert any("ran and left it open" in line for line in logs)
+
+
+def test_refused_tools_names_each_tool_once_and_a_shell_call_by_its_program():
+    """The list's shape is the measured one; the MCP and Read rows here are written by hand in
+    that shape (GRPH-3145 measured both refused on claude 2.1 with no user settings)."""
+    import json
+
+    from gbfleet import adapters
+
+    def out(denials):
+        return json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                           "result": "x", "permission_denials": denials}) + "\n"
+
+    denials = [
+        {"tool_name": "mcp__graphban__register_agent", "tool_use_id": "t1", "tool_input": {}},
+        {"tool_name": "Read", "tool_use_id": "t2", "tool_input": {"file_path": "/s/GRPH-9.seat"}},
+        {"tool_name": "mcp__graphban__register_agent", "tool_use_id": "t3", "tool_input": {}},
+        {"tool_name": "Bash", "tool_use_id": "t4",
+         "tool_input": {"command": "/usr/bin/gh api -H 'X-API-Key: gbk_secret' /x"}},
+        {"tool_name": "Bash", "tool_use_id": "t5", "tool_input": {"command": "KEY=gbk_secret env"}},
+        {"tool_name": 7}, "junk",
+    ]
+    got = adapters.refused_tools("claude", out(denials))
+    assert got == ["mcp__graphban__register_agent", "Read", "Bash(gh)", "Bash"]
+    assert "gbk_secret" not in " ".join(got)
+    # Not known is not "nothing refused", and neither is a crash: no record, no list, a vendor
+    # with no reader.
+    assert adapters.refused_tools("claude", "") == []
+    assert adapters.refused_tools("claude", out("nope")) == []
+    assert adapters.refused_tools("claude", out([])) == []
+    assert adapters.refused_tools("gbagent", out(denials)) == []
+    assert adapters.refused_tools("no-such-vendor", out(denials)) == []
 
 
 def test_server_view_waits_finds_open_waits_in_every_non_done_status():
@@ -777,7 +937,7 @@ def test_adapter_with_a_model_and_no_template_gives_a_launchable_argv(tmp_path):
     assert got[1:3] == ["--model", "sonnet"]
     # GRPH-2309: the result record is where the child's tokens are read from at reap.
     assert got[3:5] == ["--output-format", "json"]
-    assert got[5] == "-p" and "GRPH-9" in got[6]
+    assert got[-2] == "-p" and "GRPH-9" in got[-1]
 
 
 def test_an_adapter_with_no_known_prompt_shape_refuses_without_a_template():
@@ -1097,7 +1257,11 @@ def test_main_with_a_revoked_key_logs_tells_the_hook_and_does_not_exit_failed(
 def _adapters_report_tokens(monkeypatch):
     """These tests are about what a watcher starts; the cap's adapter check has its own tests
     (test_watcher_spend_cap.py)."""
-    from gbfleet import adapters
+    # `cli` binds `reports_tokens` by name when it is first imported. Imported here, before the
+    # patch, it binds the real one; first imported by a test under the patch, it kept the
+    # stand-in for the rest of the process and test_watcher_spend_cap.py read every adapter as
+    # reporting (GRPH-3145: seen when these files run without an earlier import of `cli`).
+    from gbfleet import adapters, cli  # noqa: F401
     monkeypatch.setattr(adapters, "reports_tokens", lambda name: True)
 
 
