@@ -3636,6 +3636,73 @@ def test_a_refused_link_move_keeps_the_tasks_the_call_filed(client, auth):
         other.close()
 
 
+def test_a_superseded_item_is_enriched_after_the_create_commits(client, auth, monkeypatch):
+    """GRPH-3139. Closing the refused item schedules its enrichment (the judge and the
+    lesson extractor), which runs on a session of its own. Run inline, inside the create's
+    one transaction, that session read the item as still blocked, and on Postgres its
+    first write waited on the project row the create had locked while the create waited
+    for it: CI's Postgres shards timed out with no failing test. It runs after the commit.
+
+    The fake reads through a second session, as the real one does, and writes nothing, so
+    this fails on both engines without hanging. Sabotage: drop `defer=defer` from
+    `_supersede_refused`'s `resolve_item` call and it sees a blocked item and no pieces.
+    """
+    from app.db import SessionLocal
+    from app.models import Item
+    from app.services import items as items_svc
+    from sqlalchemy import select
+
+    db, prd_id, blocked, _report = _refused_then_reshaped(client, auth)
+    seen: list[tuple] = []
+
+    def enrich(item_id):
+        own = SessionLocal()
+        try:
+            row = own.get(Item, item_id)
+            pieces = [r for r in own.scalars(select(Item).where(Item.prd_id == prd_id))
+                      if r.prd_section == "Savings measure" and r.id != item_id]
+            seen.append((item_id, row.status, len(pieces)))
+        finally:
+            own.close()
+
+    monkeypatch.setattr(items_svc, "enrich_completed_item", enrich)
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), create=True,
+                                touchpoints=_RESPLIT_TPS)
+        assert len(out["created"]) == 2
+        assert seen == [(blocked.id, "done", 2)]
+        assert "create.after_commit" in out["timings"]["phases"]
+    finally:
+        db.close()
+
+
+def test_a_failed_job_after_the_commit_does_not_unfile_the_tasks(client, auth, monkeypatch):
+    """The tasks are committed before the deferred jobs run; one that raises is logged."""
+    from app.db import SessionLocal
+    from app.models import Item
+    from app.services import items as items_svc
+
+    db, prd_id, blocked, _report = _refused_then_reshaped(client, auth)
+
+    def enrich(item_id):
+        raise RuntimeError("the judge is down")
+
+    monkeypatch.setattr(items_svc, "enrich_completed_item", enrich)
+    try:
+        out = prd_svc.decompose(db, prd_svc.get_prd(db, prd_id), create=True,
+                                touchpoints=_RESPLIT_TPS)
+        blocked_id = blocked.id
+    finally:
+        db.close()
+    other = SessionLocal()
+    try:
+        assert len(out["created"]) == 2
+        assert all(other.get(Item, i) is not None for i in out["created"])
+        assert other.get(Item, blocked_id).status == "done"
+    finally:
+        other.close()
+
+
 def test_splits_on_a_reshaped_refused_section_files_the_named_pieces(client, auth):
     db, prd_id, blocked, report = _refused_then_reshaped(client, auth)
     try:

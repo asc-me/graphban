@@ -282,3 +282,51 @@ def test_create_item_without_commit_leaves_the_transaction_to_its_caller(client,
     finally:
         other.close()
         db.close()
+
+
+def _postgres() -> bool:
+    from app.db import engine
+
+    return engine.dialect.name == "postgresql"
+
+
+def test_the_mint_lock_does_not_hold_up_a_row_that_only_references_the_project(client, auth):
+    """A create holds the project's mint lock from its first task to its commit. Another
+    session inserting a row that references the project must not wait for that, and a
+    second minter still must. Postgres only: SQLite has no row lock, and serializes
+    every writer at the database.
+
+    `lock_timeout` turns a wait into an error, so a regression fails here instead of
+    hanging the shard. Sabotage: `with_for_update()` without `key_share=True` in
+    `keys._lock_project` and the insert times out.
+    """
+    import pytest
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+
+    from app.models import Link
+    from app.services import keys
+
+    if not _postgres():
+        pytest.skip("row locks are Postgres only")
+    prd = client.post("/api/prds", json={"title": "Lock", "body": _body(1)},
+                      headers=auth).json()
+    pid = prd["project_id"]
+    holder = SessionLocal()
+    other = SessionLocal()
+    try:
+        a = items_svc.create_item(holder, title="a", project_id=pid).id
+        b = items_svc.create_item(holder, title="b", project_id=pid).id
+        keys.mint(holder, pid, "item")  # the lock a create holds until it commits
+        other.execute(text("SET LOCAL lock_timeout = '3s'"))
+        other.add(Link(project_id=pid, a=a, b=b, type="semantic", reason="while locked",
+                       confidence=1.0))
+        other.commit()
+        other.execute(text("SET LOCAL lock_timeout = '500ms'"))
+        with pytest.raises(OperationalError):
+            keys.mint(other, pid, "item")
+        other.rollback()
+    finally:
+        holder.rollback()
+        other.close()
+        holder.close()

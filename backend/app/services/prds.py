@@ -9432,7 +9432,7 @@ def _phase(name: str):
 
 #: The parts of `create` the timing log always names (GRPH-3139).
 _FILING_PARTS = ("insert", "duplicate_check", "citations", "related_links", "activity",
-                 "dependency_links", "commit")
+                 "dependency_links", "commit", "after_commit")
 
 
 @contextlib.contextmanager
@@ -9446,7 +9446,15 @@ def _filing(db: Session):
     was claimed while the rest of its PRD was being filed). A call that fails files
     nothing, so a retry cannot file anything twice. A `db.rollback()` from a service
     reached inside the block raises (`items.HeldCommitRollback`) and fails the call: it
-    would drop the tasks filed so far while the call carried on and reported them. The `code` links of the whole batch
+    would drop the tasks filed so far while the call carried on and reported them.
+
+    Yields a list of jobs to run after the commit. Work that opens a session of its own
+    goes there, never inline: it would read the state from before this call, and on
+    Postgres its first write that references the project, or a row this call changed,
+    waits on a lock this transaction holds while this thread waits for it. Closing a
+    superseded item enriches it that way (the judge and the lesson extractor), and CI's
+    Postgres shards hung on it. A job that fails is logged: the tasks are filed by then,
+    and the reply has to say so. The `code` links of the whole batch
     are written from one read of the project, after the dependency links: a pair the call
     orders by a dependency carries that link and no `code` link beside it. `create_item`
     reports its parts as `create.<part>` phases.
@@ -9461,8 +9469,9 @@ def _filing(db: Session):
     timer_token = items_svc._CREATE_TIMER.set(
         (lambda part, seconds: run.add(f"create.{part}", seconds)) if run is not None else None)
     try:
+        after_commit: list = []
         with items_svc.hold_commits(db), items_svc.defer_code_links() as batch:
-            yield
+            yield after_commit
             with _phase("create.related_links"):
                 clustering.sync_code_links_many(db, batch, commit=False)
         with _phase("create.commit"):
@@ -9472,6 +9481,12 @@ def _filing(db: Session):
         raise
     finally:
         items_svc._CREATE_TIMER.reset(timer_token)
+    with _phase("create.after_commit"):
+        for job in after_commit:
+            try:
+                job()
+            except Exception:  # noqa: BLE001 — the tasks are committed; see the docstring
+                logger.exception("decompose: a job deferred until after the create failed")
 
 
 def _lap(name: str, started: float) -> float:
@@ -13952,11 +13967,14 @@ def _offered_whole_now(it, body: str) -> bool:
 
 
 def _supersede_refused(db: Session, prd: Prd, section: str, old: list[Item],
-                       new: list[tuple[str, str]], links_svc) -> list[dict]:
+                       new: list[tuple[str, str]], links_svc, defer=None) -> list[dict]:
     """Hand each refused item's links to the pieces filed for its section, then close it as
     superseded naming them (GRPH-2305). Links keep their type and direction: what the
     refused item depended on, each piece depends on, and what depended on it now depends on
-    each piece. The old link is removed, so the closed item holds nothing up or down."""
+    each piece. The old link is removed, so the closed item holds nothing up or down.
+
+    `defer` takes what closing the item schedules on a session of its own (its
+    enrichment); the create runs those after its commit (`_filing`, GRPH-3139)."""
     from app.models import Link
     from app.services.items import ResolutionRefused
 
@@ -14002,7 +14020,7 @@ def _supersede_refused(db: Session, prd: Prd, section: str, old: list[Item],
         why = ""
         try:
             items_svc.resolve_item(db, item.id, kind="superseded", of=piece_keys[0],
-                                   reason=reason, actor="decompose_prd")
+                                   reason=reason, actor="decompose_prd", defer=defer)
         except ResolutionRefused as e:
             resolved, why = False, str(e)
         db.refresh(item)
@@ -15181,7 +15199,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 f"create=true files tasks; that needs approved, which the grill earns — "
                 f"this PRD is {prd.status}. Dry-run (create=false) still proposes."
             )
-        with _filing(db):
+        with _filing(db) as after_commit:
             behaviour_ids: dict[str, list[str]] = {}
             unfiled_pieces = []
             to_file = _blocks_to_file(blocks, proposals, splits, overrides)
@@ -15395,7 +15413,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             for section, old_items in resplit.items():
                 if filed.get(section):
                     superseded.extend(_supersede_refused(
-                        db, prd, section, old_items, filed[section], links_svc))
+                        db, prd, section, old_items, filed[section], links_svc,
+                        defer=after_commit.append))
             walk_item = _file_walk_item(db, prd, walks, created, links_svc)
         clock = _lap("create", clock)
     # Rendered, as in `coverage` above. NOT the same as the `prd_id=prd.id` written onto each
