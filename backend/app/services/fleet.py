@@ -5082,6 +5082,12 @@ def _recheck_predicate(item: Item, commit: str, review_evidence: list) -> dict |
     return {"name": RECHECK_PREDICATE, "passed": True, "detail": detail}
 
 
+#: GRPH-3052: the refusals of `_no_ci_gate`, the same values as `rule_toggles.NO_CI_RULE` and
+#: `rule_toggles.NOT_CHECKED_RULE` (module-level here so the registry ties each to its raise).
+NO_CI_RULE = "review.no_ci_run_recorded"
+NOT_CHECKED_RULE = "review.not_checked_settled"
+
+
 def _no_ci_gate(db: Session, item: Item, agent_id: str, commit: str | None,
                 raw_evidence: list | None) -> list[dict]:
     """GRPH-3052: the not-checked and no-CI gates of a sign-off. Returns the receipts to store.
@@ -5110,7 +5116,7 @@ def _no_ci_gate(db: Session, item: Item, agent_id: str, commit: str | None,
         raise Refused(
             409, f"{item.key} cannot be signed off: {len(open_points)} point(s) are marked not "
             "checked and no person has settled them: " + "; ".join(open_points),
-            rule_id=rule_toggles.NOT_CHECKED_RULE,
+            rule_id=NOT_CHECKED_RULE,
             hint=("a person settles each point at POST /api/items/<id>/settle-not-checked "
                   "{point, reason}; then sign off again. The marks are stored on the item"))
     command = rule_toggles.no_ci_command(db, item.project_id)
@@ -5123,7 +5129,7 @@ def _no_ci_gate(db: Session, item: Item, agent_id: str, commit: str | None,
             409, f"{item.key} cannot be signed off: this project's repository has no CI, so no "
             f"suite_green will arrive, and this sign-off records no run of its test command "
             f"`{command}`",
-            rule_id=rule_toggles.NO_CI_RULE,
+            rule_id=NO_CI_RULE,
             hint=(f"run `{command}` on the head you reviewed and send it in evidence: "
                   '{"kind": "test", "detail": "' + command + ': <summary>", "passed": <n>, '
                   '"failed": 0}, with commit=<head>'))
@@ -5131,13 +5137,13 @@ def _no_ci_gate(db: Session, item: Item, agent_id: str, commit: str | None,
         raise Refused(
             409, f"{item.key} cannot be signed off: the reviewer's run of `{command}` failed "
             f"{run['failed']} test(s). That is a bounce, not a sign-off",
-            rule_id=rule_toggles.NO_CI_RULE,
+            rule_id=NO_CI_RULE,
             hint="bounce the item with the failing tests as the reason")
     if not commit or not items_svc._COMMIT.match(commit.strip()):
         raise Refused(
             409, f"{item.key} cannot be signed off: a run of `{command}` vouches for one commit, "
             "and this sign-off names none",
-            rule_id=rule_toggles.NO_CI_RULE, hint="pass commit=<the head you ran it on>")
+            rule_id=NO_CI_RULE, hint="pass commit=<the head you ran it on>")
     return items_svc.normalize_evidence(
         [outside_review.no_ci_receipt(command, run, commit.strip(), agent_id)])
 
