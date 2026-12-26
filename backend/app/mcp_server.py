@@ -1637,16 +1637,19 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "report_graphban_issue",
         "description": (
-            "Report a bug or idea about Graphban ITSELF (not your project) to its maintainers. "
-            "Deduped on arrival. Returns the upstream request id (or matched duplicates)."
+            "Report upstream a bug or idea about Graphban (grph), Graphban Control (gbc) or "
+            "the rules pack (gbr), not your project. Deduped on arrival."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "component": {"type": "string", "description": "Required: grph, gbc or gbr."},
                 "type": {"type": "string", "enum": _REQUEST_TYPE_ENUM, "description": "Defaults to feedback."},
                 "title": {"type": "string"},
-                "detail": {"type": "string", "description": "What happened / what you'd want. Include repro if it's a bug."},
+                "detail": {"type": "string", "description": "What happened or is wanted; repro for a bug."},
             },
+            # `component` is required, but the service refuses its absence: the generic
+            # missing-argument error would not name the three values (GRPH-3123).
             "required": ["title"],
         },
     },
@@ -6457,6 +6460,7 @@ def tool_report_graphban_issue(call: ToolCall) -> Any:
     args = call.args
     try:
         result = up_svc.submit_upstream(
+            component=args.get("component"),
             type_=args.get("type", "feedback"), title=args["title"],
             detail=args.get("detail", ""), source="mcp-agent",
         )

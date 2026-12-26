@@ -900,6 +900,11 @@ Two response fields carry a distinction the UI depends on:
 | GET | `/api/reports/upstream` | JWT | Whether upstream reporting is on + where reports go |
 | POST | `/api/reports/upstream` | JWT | Forward a user-initiated Graphban issue report upstream |
 
+`POST /api/reports/upstream` takes `{component, type, title, detail}`. `component` is
+required and is one of `grph` (Graphban), `gbc` (Graphban Control) or `gbr` (the rules
+pack). A missing or unknown value answers 400 with a message naming the three, and nothing
+is sent.
+
 ## MCP
 
 | Method | Path | Auth | Purpose |
