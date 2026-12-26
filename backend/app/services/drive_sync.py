@@ -238,8 +238,12 @@ def classify(prd, st, f: dict | None, *, unreadable_names: set[str] = frozenset(
         return "import_file", db_hash, file_hash
     if db_changed:
         return "export_ledger", db_hash, file_hash
+    if f.get("hash") and f["hash"] != content_hash(render(prd).encode("utf-8")):
+        # Neither body moved, but the file is not this PRD's rendering: its status, version or
+        # title is an old one (GRPH-3151). The object hash says so without reading the file. The
+        # front matter is the ledger's and is never imported, so the file is written again.
+        return "export_ledger", db_hash, file_hash
     return "in_sync", db_hash, file_hash
-
 
 
 MANIFEST = "manifest.json"
@@ -400,8 +404,11 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
     folder at `root_dir` when none is passed).
 
     A body is read only for an object whose hash differs from the one recorded at the last
-    sync. Writes come first and each object is written on its own: when a `put` fails the run
-    stops, keeps what it wrote, writes no manifest, changes no ledger row, and is reported
+    sync. A PRD file whose body matches but whose front matter is behind the ledger (status,
+    version, title) is written again, and is in `updated_file` (GRPH-3151).
+
+    Writes come first and each object is written on its own: when a `put` fails the run stops,
+    keeps what it wrote, writes no manifest, changes no ledger row, and is reported
     `export_status: failed` with `written` (GRPH-3017). The manifest is rendered from the
     ledger and written whole, last; an existing one is never read.
 

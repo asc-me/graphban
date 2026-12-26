@@ -10,6 +10,7 @@ from app.db import SessionLocal, engine
 from app.models import Prd, SyncState
 from app.services import drive_sync, sync_storage
 from app.services import prds as prd_svc
+from app.services import sync_storage
 
 
 def _project(client, auth):
@@ -76,6 +77,107 @@ def test_conflict_is_flagged_not_clobbered(client, auth, tmp_path):
     db.expire_all()
     assert "DB edit" in db.get(Prd, prd.id).body          # DB not clobbered
     assert "folder edit" in fp.read_text()                # file not clobbered
+    db.close()
+
+
+class _RecordingFolder(drive_sync.LocalFolderBackend):
+    """The folder adapter, recording each PRD path read and written."""
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.reads, self.writes = [], []
+
+    def get(self, path):
+        if path.startswith("PRDs/"):
+            self.reads.append(path)
+        return super().get(path)
+
+    def put(self, path, data, if_hash=None):
+        if path.startswith("PRDs/"):
+            self.writes.append(path)
+        return super().put(path, data, if_hash=if_hash)
+
+
+def _front_matter(fp) -> list[str]:
+    return fp.read_text().split("---\n")[1].splitlines()
+
+
+def test_a_status_version_or_title_change_alone_rewrites_the_file(client, auth, tmp_path):
+    """GRPH-3151: the body did not move, so the file read as in sync and kept the old values."""
+    _project(client, auth)
+    db = SessionLocal()
+    body = "# Spec\n\n## Goals\n- ship\n"
+    prd = prd_svc.create_prd(db, title="Old title", project_id="sync", body=body)
+    drive_sync.sync(db, "sync", root_dir=tmp_path)
+    fp = next((tmp_path / "PRDs").glob("*.md"))
+    assert "status: draft" in _front_matter(fp)
+
+    # One field at a time: each is enough on its own.
+    for field, value in (("status", "closed"), ("version", "v2.0"), ("title", "New title")):
+        setattr(prd, field, value)
+        db.commit()
+        assert [r["sync_state"] for r in sync_storage._scan(db, "sync", str(tmp_path))[0]] == [
+            "ledger_changed"]
+        store = _RecordingFolder(tmp_path)
+        rep = drive_sync.sync(db, "sync", backend=store)
+        assert rep["updated_file"] == [prd.id] and rep["in_sync"] == 0, field
+        assert store.reads == [], "a stale front matter is seen from the listed hash"
+        assert f"{field}: {value}" in _front_matter(fp)
+
+    assert _front_matter(fp) == [f"graphban_id: {prd.id}", "title: New title", "status: closed",
+                                 "version: v2.0"]
+    assert drive_sync.strip_front_matter(fp.read_text()) == body
+    assert list((tmp_path / "PRDs").glob("*.md")) == [fp]  # rewritten in place, not a second file
+    assert drive_sync.sync(db, "sync", root_dir=tmp_path)["in_sync"] == 1
+    db.close()
+
+
+def test_a_front_matter_refresh_does_not_overwrite_an_edited_body(client, auth, tmp_path):
+    """GRPH-3151: with the title changed too, an edited body is imported for a draft and is a
+    conflict for an approved PRD."""
+    _project(client, auth)
+    db = SessionLocal()
+    draft = prd_svc.create_prd(db, title="Draft", project_id="sync", body="# Draft\n\nbase\n")
+    approved = prd_svc.create_prd(db, title="Approved", project_id="sync",
+                                  body="# Approved\n\nbase\n")
+    drive_sync.sync(db, "sync", root_dir=tmp_path)
+    files = {drive_sync.parse_front_matter_id(fp.read_text()): fp
+             for fp in (tmp_path / "PRDs").glob("*.md")}
+    for fp in files.values():
+        fp.write_text(fp.read_text().replace("base", "folder edit"))
+    edited = files[approved.id].read_bytes()
+    draft.title = "Draft renamed"
+    approved.title, approved.status, approved.version = "Approved renamed", "approved", "v1.0"
+    db.commit()
+
+    rep = drive_sync.sync(db, "sync", root_dir=tmp_path)
+    assert rep["updated_db"] == [draft.id] and rep["conflicts"] == [approved.id]
+    assert rep["updated_file"] == []
+
+    # The next run refreshes the imported file's front matter around the person's body, and the
+    # conflict still stands.
+    rep = drive_sync.sync(db, "sync", root_dir=tmp_path)
+    assert rep["conflicts"] == [approved.id]
+    db.expire_all()
+    assert "folder edit" in db.get(Prd, draft.id).body
+    assert "folder edit" in files[draft.id].read_text()
+    assert "title: Draft renamed" in _front_matter(files[draft.id])
+    assert "base" in db.get(Prd, approved.id).body
+    assert files[approved.id].read_bytes() == edited
+    db.close()
+
+
+def test_a_sync_with_no_change_reads_and_writes_no_prd_file(client, auth, tmp_path):
+    _project(client, auth)
+    db = SessionLocal()
+    for title, body in (("Plain", "# Plain\n\ntext\n"), ("Édité — blank edges", "\n\n# É\n\n\n"),
+                        ("Empty", "")):
+        prd_svc.create_prd(db, title=title, project_id="sync", body=body)
+    drive_sync.sync(db, "sync", root_dir=tmp_path)
+    store = _RecordingFolder(tmp_path)
+    rep = drive_sync.sync(db, "sync", backend=store)
+    assert rep["in_sync"] == 3 and rep["updated_file"] == []
+    assert store.reads == [] and store.writes == []
     db.close()
 
 
