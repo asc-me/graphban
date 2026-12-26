@@ -1,5 +1,5 @@
 {
-  "api_version": "1.15.0",
+  "api_version": "1.16.0",
   "primitives": [
     {
       "id": "done_predicates",
@@ -138,6 +138,20 @@
         }
       ],
       "stage": "Learn"
+    },
+    {
+      "id": "outside_review",
+      "level": "enforced",
+      "on_direction": "loosen",
+      "params": [
+        {
+          "comparator": "superset_loosens",
+          "name": "package_sites",
+          "required": false,
+          "type": "list"
+        }
+      ],
+      "stage": "Review"
     },
     {
       "id": "path_classes",

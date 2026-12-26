@@ -2843,6 +2843,9 @@ def _visible_tools(key: ApiKey, role: str | None = None) -> list[dict]:
         tools = [t for t in tools
                  if not (req := fleet_svc.TOOL_ROLES.get(t["name"]))
                  or allowed.intersection(req)]
+    if fleet_svc.is_signin_credential(key):
+        # GRPH-3073: the refused tools are left out of the list as well as refused when called.
+        tools = [t for t in tools if not fleet_svc.signin_refuses(t["name"])]
     return _tiered(tools, key)
 
 

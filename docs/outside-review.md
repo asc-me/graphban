@@ -34,6 +34,14 @@ Project**, in the form `https://github.com/<owner>/<repo>`.
 Pull requests from forks are not reviewed. The head branch must be in the same repository as
 the pull request's target. Otherwise the request is refused, and the refusal names the fork.
 
+**Turn outside review on for the project.** It is off until a person turns it on, because
+what it allows is code nobody on this box wrote, run on this box's machines. A signed-in
+owner or admin of the project turns on the rule `review.outside_review` under **Settings →
+Rules**, and lists there the package sites (`host[:port]`) the reviewer may reach to install
+what the tests need. An API key or an agent cannot turn it on. While it is off,
+`request_review` is refused and the refusal names who can turn it on; on a box whose rule
+pack does not carry the rule yet, the refusal says that instead ([Rules](rules.md)).
+
 ## 2. The GitHub App
 
 The box reads the pull request's changed files from GitHub, so it needs a token that can
@@ -63,13 +71,22 @@ repository on the same box:
 
 ```bash
 export GBFLEET_API_KEY=gb_sk_...       # a planner key for the project
-gbfleet until --on review-ready \
+gbfleet until --on review-ready --allow-outside-review \
   --server https://<your-box> --project <project-id> \
   --repo /path/to/clone --adapter claude
 ```
 
 For each review item that nothing else owns, it starts one review-only child. The child runs
 on this box's Claude login, so the review spends this builder's tokens and nobody else's.
+
+`--allow-outside-review` is required: without it the watcher never starts a reviewer for a
+`request_review` item. With it, each such review runs in a throwaway container that holds
+only the pull request's checkout, a key limited to that one review, and a Claude access
+token — no home folder, no GitHub login and no Docker socket — on a network that reaches only
+the model provider, Graphban and the package sites listed on the rule. It needs Docker 28 or
+later and the `claude` adapter, and a reviewer image you build
+([Outside review runs in a container](fleet-adapters.md#outside-review-runs-in-a-container-grph-3053)).
+When a review cannot start, the reason is written on the item.
 To keep the watcher running after you log out, run it as a service. The
 [Fleet on another machine](fleet-remote.md) guide covers that, along with the vendor logins
 that cannot be scripted.

@@ -203,6 +203,8 @@ def pytest_configure(config):
         "markers", "pure: skip the per-test snapshot and refuse database connections")
     config.addinivalue_line(
         "markers", "sign_off_gate: run `review.sign_off_before_done` as production does (on)")
+    config.addinivalue_line(
+        "markers", "outside_review_switch: run `review.outside_review` as production does (off)")
 
 
 def pytest_collection_modifyitems(config, items):
@@ -350,6 +352,24 @@ def _no_sign_off_gate(monkeypatch, request):
         from app.services import rule_toggles
 
         monkeypatch.setattr(rule_toggles, "sign_off_before_done", lambda db, project_id: False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _outside_review_on(monkeypatch, request):
+    # GRPH-3053: production refuses `request_review` until a signed-in owner or admin turns on
+    # the project's `review.outside_review` rule, and a box whose pack does not carry the rule
+    # (this suite's) reads it as off. Most tests of outside review ask for one to exercise what
+    # happens after it is accepted, so the suite runs as a project that turned the rule on and
+    # listed no package sites. Tests ABOUT the switch mark themselves `outside_review_switch`
+    # and get the real default (off).
+    if request.node.get_closest_marker("outside_review_switch") is None:
+        from app.services import rule_toggles
+
+        monkeypatch.setattr(rule_toggles, "outside_review_on",
+                            lambda db, project_id: bool(project_id))
+        monkeypatch.setattr(rule_toggles, "outside_review_package_sites",
+                            lambda db, project_id: [])
     yield
 
 

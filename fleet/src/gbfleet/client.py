@@ -126,6 +126,22 @@ ALLOWED_PATHS: frozenset[str] = frozenset(
      BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
 
 
+#: Where a key bound to ONE review-only seat and ONE item is minted (GRPH-3087), for the
+#: container an outside review runs in (GRPH-3053). Deliberately NOT in `ALLOWED_PATHS`: the
+#: same route mints wave keys with a planner's reach, and this client asks for none of
+#: those — `_is_review_seat_key_mint` admits the one bound shape and nothing else.
+FLEET_KEYS_PATH = "/api/fleet/keys"
+
+
+def _is_review_seat_key_mint(path: str, payload: dict) -> bool:
+    """A POST to the key route that can only yield a review-seat key: a `worker` key naming
+    its seat and its item, with no extra role. Any other body to that path is refused."""
+    return (path == FLEET_KEYS_PATH and payload.get("role") == "worker"
+            and not payload.get("also")
+            and bool(str(payload.get("review_seat") or "").strip())
+            and bool(str(payload.get("item") or "").strip()))
+
+
 def _is_bench_request_act(path: str) -> bool:
     """`/api/bench/requests/<id>/heartbeat|progress`: the id is part of the path (GRPH-2090)."""
     head, _, rest = path.partition(BENCH_REQUESTS_PATH + "/")
@@ -204,6 +220,11 @@ class ObservationRefused(RuntimeError):
         self.restarting = restarting or status in RESTART_HTTP
         #: The reply body when the server answered (a 409 carries `current_version`).
         self.body = body
+
+
+class ReviewSeatKeyUnsupported(ObservationRefused):
+    """The server answered the review-seat key mint with a key that is NOT bound to the seat
+    (GRPH-3053): it is from before GRPH-3087 and ignored the binding. The key is dropped."""
 
 
 class ServerUnreachable(RuntimeError):
@@ -1081,6 +1102,40 @@ class Graphban:
             raise ObservationRefused(f"{GITHUB_TOKEN_PATH}: empty reply")
         return got
 
+    def mint_review_seat_key(self, *, seat: str, item: str, wave: str,
+                             project_id: str = "", label: str = "",
+                             timeout: float = 20.0) -> str:
+        """Mint the key an outside reviewer's container reaches Graphban with (GRPH-3053):
+        one bound to the review-only seat `seat` (its id, not its code) and to `item`, so
+        it registers on that seat and makes a reviewer's calls on that item and no others
+        (GRPH-3087). Asked on the credential whose agent minted the seat — the watcher's.
+
+        Returns the key. It is a credential: it goes to the container's environment by
+        name and nowhere else — never logged, never on a command line. Raises
+        ObservationRefused when the server refused, and ALSO when the reply is not bound
+        to this seat and item: a server from before GRPH-3087 ignores the two fields and
+        answers with an ordinary wave key, which must never reach the container.
+        """
+        project = project_id or self.project_id
+        if not (seat and item and project):
+            raise ObservationRefused(
+                f"{FLEET_KEYS_PATH}: a review-seat key needs its seat, its item and the "
+                "project; nothing was asked")
+        payload = {"project_id": project, "role": "worker", "wave": wave,
+                   "label": label or f"outside review of {item}",
+                   "review_seat": seat, "item": item}
+        got = self._post(FLEET_KEYS_PATH, payload, timeout=timeout, strict=True)
+        key = str((got or {}).get("plaintext") or "")
+        bound = (isinstance(got, dict) and got.get("review_seat") == seat
+                 and got.get("item") == item and got.get("role") == "worker"
+                 and set(got.get("roles") or []) <= {"worker"})
+        if not key or not bound:
+            raise ReviewSeatKeyUnsupported(
+                f"{FLEET_KEYS_PATH}: the reply is not a key bound to seat {seat} — this "
+                "server does not mint review-seat keys (GRPH-3087); the key it returned "
+                "is not used")
+        return key
+
     def post_gitlab_token(self, *, agent_id: str, drain: str = "", scope: str = "",
                           host: str, host_id: str | None = None,
                           timeout: float = 15.0) -> dict:
@@ -1123,7 +1178,8 @@ class Graphban:
 
     def _post(self, path: str, payload: dict, *, timeout: float,
               strict: bool = False) -> dict | None:
-        if path not in ALLOWED_PATHS and not _is_bench_request_act(path):
+        if (path not in ALLOWED_PATHS and not _is_bench_request_act(path)
+                and not _is_review_seat_key_mint(path, payload)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "
                 "A REST surface on a credential with authority is widened deliberately or "

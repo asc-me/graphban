@@ -15,6 +15,7 @@ import json
 import re
 import time
 from collections.abc import Sequence
+from typing import NoReturn
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, case, func, or_, select, update
@@ -588,9 +589,43 @@ def eligible_roles(api_key) -> tuple[str, ...]:
     as `["reviewer"]` returns exactly `("worker",)` — asserted explicitly, never "not empty",
     because the fallthrough for an empty tuple is "all roles" and that is a silent widening.
     """
+    if is_signin_credential(api_key):
+        # GRPH-3073: an MCP sign-in's credential holds NO role. Its `roles=[]` means "none",
+        # not "unspecified" — the person approved a client, not a fleet seat (GRPH-P148
+        # non-goal). Only this origin reads an empty list that way; every other key keeps the
+        # migration reading above.
+        return ()
     roles = getattr(api_key, "roles", None) or []
     resolved = tuple(_resolve_stored_role(r) for r in roles if r in ROLES or r == "reviewer")
     return resolved or ROLES
+
+
+#: The role a sign-in credential's calls carry (GRPH-3073). No tool requires it, so every
+#: tool in `TOOL_ROLES` refuses it, and it is never `"*"`, so nothing reads it as unrestricted.
+SIGNIN_ROLE = "signed-in"
+
+#: Tools a signed-in client may not call, by NAME as well as by role (GRPH-P148 owner
+#: decision, 2026-12-25). Named because `register_agent` sits in no `TOOL_ROLES` entry, and
+#: the role map can change under these without the sign-in decision changing with it: a
+#: client must not join a fleet, claim work, sign off work or send it back, so an app can
+#: never approve work it asked to have reviewed. `delegate` hands work to a child — planner
+#: work it cannot do either. Left out of the manifest and refused when called.
+SIGNIN_REFUSED_TOOLS = frozenset({
+    "register_agent", "claim_next", "next_cluster", "claim_cluster",
+    "claim_review", "sign_off", "bounce", "release_item", "delegate",
+})
+
+
+def is_signin_credential(api_key) -> bool:
+    """Is this the credential an MCP sign-in minted (`apikey.OAUTH_ORIGIN`, GRPH-3072)?"""
+    from app.security.apikey import OAUTH_ORIGIN
+
+    return getattr(api_key, "origin", None) == OAUTH_ORIGIN
+
+
+def signin_refuses(tool: str) -> bool:
+    """Whether a signed-in client is refused `tool`: by name, or because a role gates it."""
+    return tool in SIGNIN_REFUSED_TOOLS or tool in TOOL_ROLES
 
 
 # ---- D1: the registry ---------------------------------------------------------------------
@@ -623,6 +658,10 @@ def register_agent(db: Session, *, project_id: str, api_key, label: str = "",
     # Redeemed FIRST, and it raises before anything is written: a seat the credential may not
     # honour must not burn, and a registration that is going to be refused must not mint an
     # agent id. `consume_enrolment` only reads.
+    if is_signin_credential(api_key):
+        # GRPH-3073. The dispatcher refuses this by name; the service refuses it too, since a
+        # sign-in credential resolves to no role and would otherwise fall through to a default.
+        _signin_refused("register_agent")
     seat = None
     if enrolment_code:
         seat = consume_enrolment(db, code=enrolment_code, project_id=project_id,
@@ -1909,7 +1948,12 @@ def role_for_call(db: Session, *, api_key, agent_id: str | None) -> tuple[str, s
     existing single-agent setup working — a key eligible for all three roles is refused
     nothing, which is exactly the pre-PRD-17 behaviour — while still binding a RESTRICTED key,
     so `roles: ["worker"]` cannot be escaped by simply never calling `register_agent`.
+
+    A sign-in credential (GRPH-3073) carries `SIGNIN_ROLE` whatever `agent_id` names: it
+    holds no role, so naming an agent — its own or anybody's — cannot lend it one.
     """
+    if is_signin_credential(api_key):
+        return SIGNIN_ROLE, None
     if agent_id:
         agent = db.get(Agent, agent_id)
         if agent is not None:
@@ -1969,6 +2013,9 @@ def check_tool_role(db: Session, *, tool: str, api_key, agent_id: str | None,
 
     role, resolved = role_for_call(db, api_key=api_key, agent_id=agent_id)
     if role == "*":
+        return
+    if role == SIGNIN_ROLE:
+        _check_signin_call(tool, args)
         return
 
     who = resolved or f"key {getattr(api_key, 'name', '') or getattr(api_key, 'id', '?')}"
@@ -2062,6 +2109,38 @@ def check_tool_role(db: Session, *, tool: str, api_key, agent_id: str | None,
                 f"{who} is registered as 'worker'",
                 hint="release_item does not write `done`; the self-review ban gates sign-off",
             )
+
+
+#: The rule a signed-in client's refusals name (GRPH-3073, `services/rules.py`).
+SIGNIN_RULE = "keys.signin_core_tools"
+
+
+def _signin_refused(tool: str, why: str = "") -> NoReturn:
+    """Refuse a signed-in client `tool`, naming `SIGNIN_RULE` (the one raise for the rule)."""
+    from app.errors import Refused
+
+    # GRPH-3074: the refusal itself says what CAN make the call, not only the hint — a
+    # client that renders the detail and drops the hint still tells its person the way on.
+    raise Refused(403, f"{tool} is not available to a signed-in client{why}; an API key "
+                       "or a fleet seat can make this call",
+                  rule_id=SIGNIN_RULE,
+                  hint="a signed-in client has no planner or worker role; use an API key "
+                       "or a fleet seat for fleet work")
+
+
+def _check_signin_call(tool: str, args: dict | None) -> None:
+    """The whole gate for a signed-in client (GRPH-3073): the core tools and nothing else.
+
+    It holds no role, so the fleet's tools refuse it, and the ceilings a worker is held to
+    hold it too — `update_item` may not write `done` or the branch, or the client could
+    finish work through the door `sign_off` closes to it.
+    """
+    if signin_refuses(tool):
+        _signin_refused(tool)
+    if tool == "update_item" and (args or {}).get("status") in _BEYOND_WORKER:
+        _signin_refused(tool, f" with status {(args or {}).get('status')!r}")
+    if tool == "update_item" and _writes_branch(args):
+        _signin_refused(tool, " with a branch write")
 
 
 def _writes_branch(args: dict | None) -> bool:
@@ -7817,8 +7896,8 @@ def consume_enrolment(db: Session, *, code: str, project_id: str, api_key) -> En
     if seat_role != ALL_IN_ONE and seat_role not in allowed:
         raise EnrolmentError(
             f"this credential is eligible for {', '.join(allowed)}; the seat grants "
-            f"{seat_role!r}. Mint a credential for that role, or issue a "
-            f"{allowed[0]!r} seat")
+            f"{seat_role!r}. Mint a credential for that role"
+            + (f", or issue a {allowed[0]!r} seat" if allowed else ""))
     return row
 
 
