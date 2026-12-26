@@ -39,7 +39,8 @@ interface RoomProps {
 
 /** A ticket in a stage cell: its chip and status. A ticket at Review also draws a Hand-off,
  *  builder to reviewer — or to "no one yet" while no reviewer has claimed it (GRPH-2938).
- *  A builder off the board in this read is undeclared, never guessed from the reviewer. */
+ *  A builder off the board is the one the item records (GRPH-3119); an item that records
+ *  none is undeclared, never guessed from the reviewer. */
 function Chip({ t, travel, onTicket }: { t: RoomTicket; travel: boolean; onTicket?: (id: string) => void }) {
   return (
     <span
@@ -75,7 +76,7 @@ function Chip({ t, travel, onTicket }: { t: RoomTicket; travel: boolean; onTicke
           builder={
             t.builder
               ? { vendor: t.builder.vendor, model: t.builder.model, name: t.builder.label }
-              : { vendor: "undeclared", model: "undeclared", name: "builder not on this board" }
+              : { vendor: "undeclared", model: "undeclared", name: "no builder recorded" }
           }
           reviewer={
             t.reviewer

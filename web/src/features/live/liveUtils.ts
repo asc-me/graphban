@@ -292,7 +292,8 @@ export interface RoomTicket {
   holderLabel: string;
   vendor: string;
   model: string;
-  /** The agent holding the build lease, when it is on a board in the read. */
+  /** The agent holding the build lease when it is on a board in the read; otherwise the
+   *  builder the item records (GRPH-3119), which may have exited. Null only when neither. */
   builder: RoomParty | null;
   /** The agent holding the review claim; null when no reviewer has claimed it. */
   reviewer: RoomParty | null;
@@ -321,9 +322,23 @@ function keyNumber(id: string): number | null {
   return m ? Number(m[1]) : null;
 }
 
+/** The builder a holding records (`built_by`), as a hand-off party; null when it has none. */
+function recordedBuilder(h: LiveAgent["holdings"][number]): RoomParty | null {
+  const b = h.builder;
+  if (!b) return null;
+  return {
+    id: b.id,
+    label: b.label || b.key,
+    vendor: b.vendor || "undeclared",
+    model: b.model || "undeclared",
+  };
+}
+
 /** Every ticket held on a board, once. A ticket held by two agents (a builder and its
  *  reviewer) appears once: the builder is its holder, and the reviewer rides along for the
- *  Hand-off. A ticket only a reviewer holds on this board has no builder to show. */
+ *  Hand-off. A ticket only a reviewer holds on this board takes its builder from the item's
+ *  record (GRPH-3119) — a fleet builder exits once it hands off — and has none only when
+ *  the item records none. */
 export function roomTickets(board: LiveBoard): RoomTicket[] {
   const seen = new Map<string, RoomTicket>();
   for (const u of board.users) {
@@ -340,7 +355,7 @@ export function roomTickets(board: LiveBoard): RoomTicket[] {
         if (prior) {
           if (review) {
             prior.reviewer ??= party;
-          } else if (!prior.builder) {
+          } else if (!prior.builder || prior.holderId !== prior.builder.id) {
             // The first row seen was the reviewer's; the builder takes over as holder.
             prior.builder = party;
             prior.holderId = party.id;
@@ -359,7 +374,7 @@ export function roomTickets(board: LiveBoard): RoomTicket[] {
           holderLabel: a.label,
           vendor: party.vendor,
           model: party.model,
-          builder: review ? null : party,
+          builder: review ? recordedBuilder(h) : party,
           reviewer: review ? party : null,
           bounces: h.bounces ?? 0,
           escalated: !!h.escalated,
