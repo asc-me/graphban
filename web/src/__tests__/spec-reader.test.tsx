@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => ({
   compileScreen: vi.fn(),
   updatePrd: vi.fn(),
   me: vi.fn(async () => ({ id: "u1", name: "Dana Reyes", email: "dana@example.com" })),
+  myMemberships: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -108,7 +109,12 @@ beforeEach(() => {
   mocks.intentDiff.mockResolvedValue(null);
   mocks.items.mockResolvedValue([]);
   mocks.me.mockResolvedValue({ id: "u1", name: "Dana Reyes", email: "dana@example.com" });
+  member("write");
 });
+
+function member(access: "write" | "read") {
+  mocks.myMemberships.mockResolvedValue([{ project_id: "core", project_name: "Core", accent: "", role: "member", access }]);
+}
 
 describe("PRD document", () => {
   it("names the kind, says a draft is not the spec, and shows no baseline hash", async () => {
@@ -210,10 +216,39 @@ describe("PRD document", () => {
 });
 
 describe("Preamble document", () => {
-  it("says not found for a missing row instead of a blank document", async () => {
+  it("tells a person who may not write that there is no preamble, with no action", async () => {
+    member("read");
     mocks.specPreamble.mockRejectedValue(new NotFoundError("no preamble"));
     show("/prds/preamble");
-    expect(await screen.findByTestId("spec-not-found")).toHaveTextContent("was not found");
+    expect(await screen.findByTestId("spec-not-found")).toHaveTextContent("No preamble in this project.");
+    expect(screen.queryByTestId("preamble-write")).toBeNull();
+    expect(screen.queryByTestId("preamble-editor")).toBeNull();
+  });
+
+  it("lets a person who may write open an empty editor and save version 1 citing no PRD", async () => {
+    mocks.specPreamble.mockRejectedValue(new NotFoundError("no preamble"));
+    mocks.putPreamble.mockResolvedValue(preamble({ cites_prd_id: null, prd_hash: null, body: "For teams." }));
+    show("/prds/preamble");
+    expect(await screen.findByTestId("preamble-purpose")).toHaveTextContent("what this app is for and what it is not for");
+    expect(screen.queryByTestId("preamble-editor")).toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getByTestId("preamble-write"));
+    const ed = screen.getByTestId("preamble-editor");
+    expect(ed).toHaveValue("");
+    expect(screen.getByTestId("preamble-cites")).toHaveValue("");
+    await user.type(ed, "For teams.");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mocks.putPreamble).toHaveBeenCalledWith("core", "For teams.", ""));
+    expect(await screen.findByTestId("preamble-version")).toHaveTextContent("v1");
+    expect(screen.getByTestId("preamble-cites-none")).toHaveTextContent("Cites no PRD");
+  });
+
+  it("shows a failed read as an error, never the empty editor, even to a writer", async () => {
+    mocks.specPreamble.mockRejectedValue(Object.assign(new Error("server exploded"), { status: 500 }));
+    show("/prds/preamble");
+    expect(await screen.findByTestId("spec-not-found")).toHaveTextContent("could not be read (server exploded)");
+    expect(screen.queryByTestId("preamble-write")).toBeNull();
+    expect(screen.queryByTestId("preamble-editor")).toBeNull();
   });
 
   it("says a pending body is pending", async () => {

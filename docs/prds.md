@@ -164,6 +164,10 @@ Neither refuses the write.
   `prd_id` is the key of the PRD it is filed against, or null. The Specs page shows both kinds
   under their own headings with counts, a PRD row shows how many references it has, the PRD
   editor lists them, and the Spec reader opens each.
+- **First preamble.** On a project with no preamble, a person who may write the project gets
+  "Write the preamble" on the Specs page. It opens an empty editor that saves version 1
+  through `PUT /specs/preamble`; the cited PRD may be left empty. Anyone else is told there is
+  no preamble. A read that fails for another reason shows the error, never the editor.
 - **Search.** `GET /specs/search?project_id=&q=&kinds=&status=` is the REST form of
   `search_docs` and backs the Specs page search box. `kinds` defaults to PRD baselines and
   draft PRDs; `preamble`, `reference` and `contract` are searched only when named. Every hit

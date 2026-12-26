@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   intentDiff: vi.fn(async () => null),
   prdRequests: vi.fn(async () => []),
   platform: vi.fn(async () => ({ effective_chat_provider: "anthropic" })),
+  myMemberships: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -203,6 +204,8 @@ beforeEach(() => {
   mocks.prdRequests.mockResolvedValue([]);
   mocks.platform.mockReset();
   mocks.platform.mockResolvedValue({ effective_chat_provider: "anthropic" });
+  mocks.myMemberships.mockReset();
+  mocks.myMemberships.mockResolvedValue([{ project_id: "core", project_name: "Core", accent: "", role: "member", access: "read" }]);
 });
 
 describe("Specs library", () => {
@@ -336,6 +339,17 @@ describe("Specs library", () => {
     expect(note).toHaveTextContent("No preamble in this project.");
     expect(within(note).queryByRole("button")).toBeNull();
     expect(within(note).queryByRole("link")).toBeNull();
+  });
+
+  it("offers a person who may write the first preamble, which opens the preamble page", async () => {
+    mocks.myMemberships.mockResolvedValue([{ project_id: "core", project_name: "Core", accent: "", role: "member", access: "write" }]);
+    mocks.specLibrary.mockResolvedValue(library({ preamble: null }));
+    const user = userEvent.setup();
+    show();
+    const link = await screen.findByTestId("preamble-write-link");
+    expect(screen.getByTestId("no-preamble")).toHaveTextContent("Design prompts and agents read it.");
+    await user.click(link);
+    expect(screen.getByTestId("where")).toHaveTextContent("/prds/preamble");
   });
 
   it("saving an approved PRD through the reader refreshes the row to draft and keeps the baseline", async () => {
