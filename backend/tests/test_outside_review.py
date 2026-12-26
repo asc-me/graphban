@@ -4,6 +4,10 @@ import pytest
 
 from app.services import outside_review
 
+# The suite runs with outside review turned on (conftest `_outside_review_on`). This file is
+# about the switch, so it runs it as production does: off until a person turns it on.
+pytestmark = pytest.mark.outside_review_switch
+
 PR = "https://github.com/acme/widgets/pull/7"
 
 

@@ -7,6 +7,7 @@ list, the token, the preflight and the cleanup are pure or take a fake `run`.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -14,6 +15,12 @@ import pytest
 
 from gbfleet import outside_container as oc
 from gbfleet import watcher
+
+#: The container path is POSIX only (`outside_container.NOT_ON_WINDOWS`): a watcher on Windows
+#: refuses an outside review before any of it runs, which is tested on every platform below.
+posix_only = pytest.mark.skipif(
+    os.name == "nt", reason="an outside review's container is started from a POSIX host only; "
+                            "a watcher on Windows refuses it (tested on every platform)")
 
 SERVER = "https://graphban.example.com"
 SECRET = "sk-ant-oat01-ACCESS-VALUE"
@@ -82,7 +89,7 @@ def test_with_the_flag_an_outside_item_starts_in_its_container(tmp_path):
 def test_no_container_runtime_starts_nothing_and_the_item_says_why_once(tmp_path):
     notes, began = [], []
     gate = lambda row: watcher.outside_gate(row, runtime=lambda: oc.runtime_problem(
-        which=lambda name: None))
+        os_name="posix", which=lambda name: None))
     for _ in range(2):
         got, started, _o, minted, _logs = _cycle(
             [_outside()], tmp_path, allow_outside=True, outside_gate=gate,
@@ -120,6 +127,43 @@ def test_without_a_seat_limited_key_no_seat_is_minted_and_the_item_says_why_once
     assert "never handed" in watcher.NO_SEAT_KEY
 
 
+def test_a_watcher_on_windows_refuses_an_outside_review_before_a_seat_is_minted(tmp_path):
+    # Windows is refused before `docker` is even looked for, and before a seat is minted:
+    # nothing of the container path (the uid, the 0600 seat file, the mount checks) runs.
+    looked: list = []
+
+    def which(name):
+        looked.append(name)
+        return "/usr/bin/docker"
+
+    why = oc.runtime_problem(os_name="nt", which=which, run=lambda *a, **k: looked.append(a))
+    assert why == oc.NOT_ON_WINDOWS and looked == []
+    assert "Windows" in why and "Linux" in why and oc.ALLOW_FLAG in why
+    notes, began = [], []
+    gate = lambda row: watcher.outside_gate(
+        row, runtime=lambda: oc.runtime_problem(os_name="nt"), token=lambda: None)
+    for _ in range(3):
+        got, _s, _o, minted, _logs = _cycle(
+            [_outside()], tmp_path, allow_outside=True, outside_gate=gate,
+            start_outside=lambda row, code: began.append(row["id"]),
+            note=lambda item, w: notes.append((item, w)))
+        assert got == [] and minted == [] and began == []
+    assert notes == [("GRPH-9", oc.NOT_ON_WINDOWS)]
+
+
+@posix_only
+def test_on_windows_a_review_that_reached_the_runner_still_starts_no_container(
+        tmp_path, monkeypatch):
+    # The gate is the first refusal; the runner asks the same question again.
+    monkeypatch.setattr(oc.os, "name", "nt")
+    revoked: list[int] = []
+    docker = _Docker()
+    with pytest.raises(oc.OutsideRefused, match="Windows"):
+        oc.run_outside_review(_job(tmp_path, revoked), run=docker,
+                              which=lambda n: "/usr/bin/docker", log=lambda s: None)
+    assert docker.calls == [] and revoked == [1]
+
+
 # ---- preflight ------------------------------------------------------------------------------
 
 def _ran(stdout="", code=0):
@@ -127,12 +171,14 @@ def _ran(stdout="", code=0):
 
 
 def test_runtime_problem_names_a_missing_runtime_and_an_old_docker():
-    assert "no container runtime" in oc.runtime_problem(which=lambda n: None)
-    old = oc.runtime_problem(which=lambda n: "/usr/bin/docker", run=_ran("27.5.1\n"))
+    def problem(**kw):  # the answer on a POSIX host, whatever this test runs on
+        return oc.runtime_problem(os_name="posix", **kw)
+
+    assert "no container runtime" in problem(which=lambda n: None)
+    old = problem(which=lambda n: "/usr/bin/docker", run=_ran("27.5.1\n"))
     assert "Docker 27.5.1" in old and "28" in old
-    assert oc.runtime_problem(which=lambda n: "/usr/bin/docker", run=_ran("29.1.3\n")) == ""
-    assert "did not answer" in oc.runtime_problem(which=lambda n: "/usr/bin/docker",
-                                                  run=_ran("", 1))
+    assert problem(which=lambda n: "/usr/bin/docker", run=_ran("29.1.3\n")) == ""
+    assert "did not answer" in problem(which=lambda n: "/usr/bin/docker", run=_ran("", 1))
 
 
 def test_only_the_access_token_is_read_never_the_refresh_token(tmp_path):
@@ -162,6 +208,7 @@ def _reviewer(tmp_path, **kw):
     return oc.reviewer_argv("docker", **args)
 
 
+@posix_only
 def test_the_reviewer_runs_without_root_home_login_or_docker_socket(tmp_path):
     argv = _reviewer(tmp_path)
     home = tmp_path / "home"
@@ -177,6 +224,7 @@ def test_the_reviewer_runs_without_root_home_login_or_docker_socket(tmp_path):
     assert "GH_TOKEN" not in joined and "GITHUB_TOKEN" not in joined
 
 
+@posix_only
 def test_root_and_a_home_mount_and_the_docker_socket_are_refused(tmp_path):
     home = tmp_path / "home"
     (home / ".config" / "gh").mkdir(parents=True)
@@ -192,6 +240,7 @@ def test_root_and_a_home_mount_and_the_docker_socket_are_refused(tmp_path):
         oc.refuse_exposure(["docker", "run", "--user", "1:1", "-e", "GH_TOKEN=x"], home=home)
 
 
+@posix_only
 def test_the_token_is_passed_by_name_and_never_on_argv(tmp_path):
     argv = _reviewer(tmp_path)
     i = [j for j, a in enumerate(argv) if a == "-e" and argv[j + 1].startswith(oc.TOKEN_ENV)]
@@ -203,6 +252,7 @@ def test_the_token_is_passed_by_name_and_never_on_argv(tmp_path):
     assert "refreshToken" not in " ".join(argv) and REFRESH not in " ".join(argv)
 
 
+@posix_only
 def test_the_graphban_key_is_passed_by_name_and_is_never_the_watchers(tmp_path):
     argv = _reviewer(tmp_path)
     assert [argv[j + 1] for j, a in enumerate(argv) if a == "-e"
@@ -251,6 +301,7 @@ class _PastTheKeyCheck(Exception):
     pass
 
 
+@posix_only
 def test_the_reviewers_command_gets_past_gbfleet_ups_key_check(tmp_path, monkeypatch, capsys):
     """The first build's container exited 2 at once: `gbfleet up: $GBFLEET_API_KEY is not set`.
     The real `gbfleet up` is run here with the container's own command and environment."""
@@ -410,6 +461,7 @@ def _through_proxy(request: bytes, allowed, exempt):
     return back, got["far"]
 
 
+@posix_only
 def test_the_running_proxy_relays_a_listed_host_and_refuses_every_other():
     # Graphban on this host is the one local address let through (it is exempt by name).
     back, far = _through_proxy(b"CONNECT 127.0.0.1:PORT HTTP/1.1\r\n\r\nPING",
@@ -464,6 +516,7 @@ def _job(tmp_path, revoked, **kw):
                             claude_bin=Path("/usr/bin/true"), credentials=creds, **kw)
 
 
+@posix_only
 def test_the_container_is_removed_and_the_seat_revoked_when_the_review_ends(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("GH_TOKEN", "host-login")
@@ -499,6 +552,7 @@ def test_the_container_is_removed_and_the_seat_revoked_when_the_review_ends(tmp_
                     ["/usr/bin/docker", "network", "rm", "gbfleet-outside-grph-9"]]
 
 
+@posix_only
 def test_a_failed_start_still_removes_what_was_made_and_revokes_the_seat(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     revoked: list[int] = []
@@ -513,6 +567,7 @@ def test_a_failed_start_still_removes_what_was_made_and_revokes_the_seat(tmp_pat
     assert not any("gbfleet-outside-grph-9-reviewer" in a and a[1] == "run" for a in argvs)
 
 
+@posix_only
 def test_a_review_with_no_seat_limited_key_starts_no_container_and_revokes(tmp_path, monkeypatch):
     monkeypatch.setenv(oc.KEY_ENV, WATCHER_KEY)
     revoked: list[int] = []
@@ -523,6 +578,7 @@ def test_a_review_with_no_seat_limited_key_starts_no_container_and_revokes(tmp_p
     assert docker.calls == [] and revoked == [1]
 
 
+@posix_only
 def test_the_watchers_own_key_as_the_seat_key_is_refused_before_any_container(
         tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -535,6 +591,7 @@ def test_the_watchers_own_key_as_the_seat_key_is_refused_before_any_container(
     assert [c[0][1] for c in docker.calls] == ["version"] and revoked == [1]
 
 
+@posix_only
 def test_no_runtime_starts_no_container_and_still_revokes(tmp_path):
     revoked: list[int] = []
     docker = _Docker()
@@ -544,6 +601,7 @@ def test_no_runtime_starts_no_container_and_still_revokes(tmp_path):
     assert docker.calls == [] and revoked == [1]
 
 
+@posix_only
 def test_an_expiring_token_refuses_before_any_container(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     revoked: list[int] = []
@@ -563,6 +621,7 @@ def _wait(child):
     raise AssertionError("the outside review never ended")
 
 
+@posix_only
 def test_a_refused_outside_review_writes_the_reason_and_revokes(tmp_path):
     reasons: list[str] = []
     revoked: list[int] = []
@@ -586,6 +645,7 @@ def test_a_refused_outside_review_writes_the_reason_and_revokes(tmp_path):
     assert not (tmp_path / "w" / "outside-GRPH-9").exists()
 
 
+@posix_only
 def test_with_no_seat_key_minter_the_review_is_refused_and_the_seat_revoked(tmp_path):
     reasons: list[str] = []
     revoked: list[int] = []
@@ -599,6 +659,7 @@ def test_with_no_seat_key_minter_the_review_is_refused_and_the_seat_revoked(tmp_
     assert revoked == [1] and ran == []
 
 
+@posix_only
 def test_a_container_that_exits_non_zero_leaves_the_reason_on_the_item(tmp_path):
     reasons: list[str] = []
     child = watcher.spawn_outside_reviewer(
@@ -610,6 +671,7 @@ def test_a_container_that_exits_non_zero_leaves_the_reason_on_the_item(tmp_path)
     assert len(reasons) == 1 and "the reviewer's container exited 2" in reasons[0]
 
 
+@posix_only
 def test_a_key_mint_that_fails_starts_nothing_revokes_the_seat_and_says_why(tmp_path):
     reasons: list[str] = []
     revoked: list[int] = []
@@ -628,6 +690,7 @@ def test_a_key_mint_that_fails_starts_nothing_revokes_the_seat_and_says_why(tmp_
     assert "never handed to the container" in reasons[0]
 
 
+@posix_only
 def test_a_checkout_that_fails_after_the_key_was_minted_still_revokes_the_seat(tmp_path):
     # The key is live from the mint on; it must not outlast a review that never started.
     revoked: list[int] = []
@@ -851,6 +914,7 @@ def hub(tmp_path, monkeypatch):
     return {"bare": bare, "repo": repo, "seed": seed, "head": head, "base": base}
 
 
+@posix_only
 def test_the_checkout_is_the_pull_requests_head_fetched_from_the_real_remote(hub, tmp_path):
     repo = hub["repo"]
     # The watcher's clone holds no refs/pull/*: fetching it from the clone is what failed.
@@ -873,6 +937,7 @@ def test_the_checkout_is_the_pull_requests_head_fetched_from_the_real_remote(hub
     assert "refs/gbfleet" not in _git(repo, "for-each-ref")
 
 
+@posix_only
 def test_a_pull_request_with_no_test_merge_is_checked_out_without_a_base(hub, tmp_path):
     _git(hub["bare"], "update-ref", "-d", "refs/pull/7/merge")
     logs: list[str] = []
@@ -883,6 +948,7 @@ def test_a_pull_request_with_no_test_merge_is_checked_out_without_a_base(hub, tm
     assert any("no test merge" in line for line in logs)
 
 
+@posix_only
 def test_a_pull_request_the_remote_does_not_have_is_refused_by_name(hub, tmp_path):
     with pytest.raises(oc.OutsideRefused, match="could not prepare the checkout") as exc:
         watcher.prepare_outside_checkout(hub["repo"], tmp_path / "w" / "work", 8,
@@ -891,6 +957,7 @@ def test_a_pull_request_the_remote_does_not_have_is_refused_by_name(hub, tmp_pat
     assert "refs/gbfleet" not in _git(hub["repo"], "for-each-ref")
 
 
+@posix_only
 def test_a_clone_with_no_remote_is_refused(hub, tmp_path):
     _git(hub["repo"], "remote", "remove", "origin")
     with pytest.raises(oc.OutsideRefused, match="has no remote"):
@@ -898,6 +965,7 @@ def test_a_clone_with_no_remote_is_refused(hub, tmp_path):
                                          log=lambda s: None)
 
 
+@posix_only
 def test_the_whole_spawn_path_reaches_the_container_with_a_real_checkout(hub, tmp_path):
     """`prepare` is NOT stubbed: the runner is handed a job whose checkout is the pull
     request's head, made by the real git steps, and whose key is the seat's."""
@@ -918,3 +986,120 @@ def test_the_whole_spawn_path_reaches_the_container_with_a_real_checkout(hub, tm
     assert _wait(child) == 0 and reasons == []
     assert seen == {"head": hub["head"], "key": SEAT_KEY, "sites": ["pypi.org"]}
     assert not (tmp_path / "w" / "outside-GRPH-9").exists()
+
+
+# ---- `gbfleet up` in the container: only the routes the seat key reaches ---------------------
+
+#: Every route a review-seat key reaches (backend `app.security.deps.REVIEW_SEAT_KEY_ROUTES`,
+#: GRPH-3087). The server answers 403 on anything else when asked with that key.
+SEAT_KEY_ROUTES = ("/api/mcp", "/api/fleet/observations", "/api/fleet/attempts")
+
+
+@posix_only
+def test_gbfleet_up_starts_the_reviewer_when_only_the_seat_keys_routes_answer(
+        hub, tmp_path, monkeypatch, scripts, state, capsys):
+    """The container's own `gbfleet up` command, run for real — the parser, the key, the seat
+    file, the supervisor, a child process — in a real outside checkout (no remote), against
+    a server that answers the three routes a review-seat key reaches and 403 on every other.
+    A child is started, and the wave does not stop on a refused route."""
+    import httpx
+
+    from gbfleet import cli, server_compat
+    from gbfleet.client import Graphban
+
+    checkout = watcher.prepare_outside_checkout(hub["repo"], tmp_path / "work", 7,
+                                                log=lambda s: None)
+    seat = tmp_path / "seat"
+    seat.write_text("WORKER-SEAT\n")
+    argv = _reviewer(tmp_path)
+    # The container's paths, as its own mounts map them onto this machine. The container's
+    # root is read-only, so a path `up` is given that is under no writable mount is a path it
+    # cannot write: the repository and the workspace must both be mounts.
+    mounts = {inside: Path(host) for host, inside, _mode in (
+        argv[j + 1].split(":") for j, a in enumerate(argv) if a == "-v")}
+    assert "--read-only" in argv
+    assert mounts["/work"] == checkout and mounts[oc.WORKSPACE_MOUNT] == oc.workspace_for(checkout)
+    workspace = mounts[oc.WORKSPACE_MOUNT]
+    workspace.mkdir()
+    inside = _container_command(argv)
+    assert inside[inside.index("--repo") + 1] == "/work"
+    assert inside[inside.index("--workspace") + 1] == oc.WORKSPACE_MOUNT
+    assert f"{workspace}:{oc.WORKSPACE_MOUNT}:rw" in argv
+    command = [str(mounts[a]) if a in mounts else a for a in inside]
+    assert command[:2] == ["gbfleet", "up"] and str(checkout) in command and str(seat) in command
+
+    asked: list[tuple[str, str]] = []
+    refused: list[str] = []
+    keys: set[str] = set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        keys.add(request.headers.get("x-api-key", ""))
+        if path not in SEAT_KEY_ROUTES:
+            refused.append(f"{request.method} {path}")
+            return httpx.Response(403, json={"detail": "a review-seat key does not reach this"})
+        body = json.loads(request.content or b"{}")
+        if path != "/api/mcp":
+            asked.append((path, str(body.get("kind") or "")))
+            if body.get("kind") == "seats":
+                return httpx.Response(200, json={"kind": "seats", "ok": True, "checked": [
+                    {"index": i, "seat": "", "ok": True, "minted_by": "GRPH-P1"}
+                    for i, _ in enumerate(body.get("seats") or [])]})
+            return httpx.Response(200, json={"ok": True})
+        method = body.get("method")
+        if method == "initialize":
+            asked.append((path, "initialize"))
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+                "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                "serverInfo": {"name": "graphban", "version": server_compat.RELEASED_WITH}}})
+        tool = (body.get("params") or {}).get("name") or str(method)
+        asked.append((path, tool))
+        if tool == "propose_allocation":
+            payload = {"workers": 0, "reviewers": 0, "mapping": [], "rationale": "one reviewer"}
+        elif tool == "fleet_status":
+            trees = sorted(p for p in workspace.glob("*") if p.is_dir() and p.name != "logs")
+            payload = {"agents": [{"id": f"GRPH-A{i + 1}", "worktree": str(p), "state": "idle",
+                                   "enrolled": True, "enrolment_id": f"seat-{i + 1}",
+                                   "holdings": []} for i, p in enumerate(trees)]}
+        else:
+            payload = {}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+            "structuredContent": payload}})
+
+    monkeypatch.setattr(cli, "Graphban", lambda *a, **kw: Graphban(
+        *a, transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(cli, "make_adapter_factory", lambda *a, **k: cli.make_launch_factory(
+        "claude", [str(scripts["python"]), str(scripts["works_then_exits"])]))
+    client_env = oc.docker_client_env({oc.KEY_ENV: WATCHER_KEY}, token=SECRET, seat_key=SEAT_KEY)
+    for name in list(os.environ):
+        if name.startswith(("GBFLEET_", "CLAUDE_CODE_")):
+            monkeypatch.delenv(name)
+    for key, val in _container_env(argv, client_env).items():
+        if key not in ("HOME",) and not key.lower().endswith("_proxy"):
+            monkeypatch.setenv(key, val)
+    monkeypatch.setattr("tempfile.tempdir", str(state))  # the supervisor's state root
+
+    before = sorted(p.name for p in tmp_path.iterdir())
+    code = cli.main(command[1:])
+    out = capsys.readouterr()
+
+    assert code == 0, out.err
+    assert "spawned 1" in out.out and "no remote" in out.out, out.out
+    # The child ran in a worktree of the checkout, cut from the pull request's head, inside
+    # the mounted workspace — and nothing was made beside the repository, where the
+    # container could not have written it.
+    assert any(workspace.iterdir())
+    branch, = _git(checkout, "for-each-ref", "--format=%(refname:short)",
+                   "refs/heads/gb/").splitlines()
+    assert branch.startswith("gb/review-grph-9-")
+    assert _git(checkout, "merge-base", branch, "outside-review") == hub["head"]
+    assert _git(checkout, "show", f"{branch}:app.py") == "print('from the pull request')"
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    # Asked with the seat's key and never the watcher's, on the three routes only: nothing
+    # `up` needs before or after it starts a child is refused.
+    assert keys == {SEAT_KEY}
+    assert refused == [], f"`gbfleet up` asked for a route the seat key does not reach: {refused}"
+    assert {path for path, _what in asked} <= set(SEAT_KEY_ROUTES)
+    assert ("/api/fleet/observations", "seats") in asked  # the start-up seat check
+    assert {"initialize", "propose_allocation", "fleet_status"} <= {w for _p, w in asked}

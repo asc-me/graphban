@@ -84,6 +84,8 @@ KEY_ENV = "GBFLEET_API_KEY"  # nosec B105 - a variable name, not its value
 #: operator (docs/fleet-adapters.md); the `claude` binary is mounted read-only into it.
 DEFAULT_IMAGE = "gbfleet-outside-reviewer:latest"
 PROXY_IMAGE = "python:3.12-alpine"
+#: Where the reviewer's workspace (its child's worktree) is mounted in the container.
+WORKSPACE_MOUNT = "/ws"
 #: Where the host's Docker answers for its own address on an ordinary network.
 HOST_ALIAS = "host.docker.internal"
 _LOCAL_NAMES = ("localhost", "127.0.0.1", "::1", "0.0.0.0")  # nosec B104 - names recognised as this host, never bound
@@ -111,9 +113,25 @@ def is_outside(row: dict) -> bool:
 
 # ---- preflight -----------------------------------------------------------------------------
 
+#: Why a watcher on Windows starts no outside review. The container path is written for a
+#: POSIX host: the reviewer runs as the watcher's own uid, the seat file is 0600, and the
+#: mounts `refuse_exposure` reads are POSIX paths. None of that holds on Windows.
+NOT_ON_WINDOWS = (
+    "an outside review's container is started from a Linux host only for now, and this "
+    "watcher runs on Windows (no uid to run the reviewer as, no 0600 seat file, and its "
+    "mounts are not checked there), so no review started: run the watcher with "
+    f"`{ALLOW_FLAG}` on a Linux machine")
+
+
 def runtime_problem(*, which: Callable[[str], str | None] = shutil.which,
-                    run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> str:
-    """Why this machine cannot run an outside review's container, or "" when it can."""
+                    run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+                    os_name: str | None = None) -> str:
+    """Why this machine cannot run an outside review's container, or "" when it can.
+
+    Windows is refused first, before `docker` is looked for: nothing of the container path
+    runs there."""
+    if (os_name or os.name) == "nt":
+        return NOT_ON_WINDOWS
     docker = which("docker")
     if not docker:
         return ("no container runtime on this machine (`docker` is not on PATH): an outside "
@@ -255,14 +273,28 @@ def reviewer_user(uid: int | None = None, gid: int | None = None) -> str:
     return f"{uid}:{gid}"
 
 
+def workspace_for(checkout: Path) -> Path:
+    """Where the reviewer's worktree is made: beside the checkout, in the review's own
+    directory, so it is deleted with it."""
+    return checkout.parent / "ws"
+
+
 def reviewer_argv(docker: str, *, name: str, net: str, proxy: str, checkout: Path,
                   seat_file: Path, claude_bin: Path, server: str, item: str, user: str,
-                  model: str = "", image: str = DEFAULT_IMAGE) -> list[str]:
+                  model: str = "", image: str = DEFAULT_IMAGE,
+                  workspace: Path | None = None) -> list[str]:
     """`docker run` for the reviewer. The model token and the Graphban key are passed by name;
     nothing of the home folder, no login and no Docker socket is mounted (`refuse_exposure`
-    checks the result)."""
+    checks the result).
+
+    `gbfleet up` cuts its child a worktree in a workspace, by default a folder beside the
+    repository — `/work-gbfleet`, which the container's read-only root cannot hold. So the
+    workspace is a mount of its own (`workspace`, by default `workspace_for(checkout)`) and
+    is named to `up`."""
     proxy_url = f"http://{proxy}:{PROXY_PORT}"
-    cmd = ["gbfleet", "up", "--repo", "/work", "--server", container_server_url(server),
+    workspace = workspace or workspace_for(checkout)
+    cmd = ["gbfleet", "up", "--repo", "/work", "--workspace", WORKSPACE_MOUNT,
+           "--server", container_server_url(server),
            "--adapter", "claude", "--seats-file", "/run/gbfleet/seat",
            "--wave", f"review-{item}", "--max-workers", "1"]
     if model:
@@ -274,6 +306,7 @@ def reviewer_argv(docker: str, *, name: str, net: str, proxy: str, checkout: Pat
             "-e", f"https_proxy={proxy_url}", "-e", f"http_proxy={proxy_url}",
             "-e", "NO_PROXY=", "-e", TOKEN_ENV, "-e", KEY_ENV,
             "-v", f"{checkout}:/work:rw",
+            "-v", f"{workspace}:{WORKSPACE_MOUNT}:rw",
             "-v", f"{seat_file}:/run/gbfleet/seat:ro",
             "-v", f"{claude_bin}:/usr/local/bin/claude:ro",
             "-w", "/work", image, *cmd]
@@ -420,8 +453,11 @@ def run_outside_review(job: OutsideReview, *,
         home = Path(os.path.expanduser("~"))
         p_argv = proxy_argv(docker, name=proxy, net=net, allowed=allowed, exempt=exempt,
                             module=Path(__file__).resolve().with_name("outside_proxy.py"))
+        workspace = workspace_for(job.checkout)
+        workspace.mkdir(parents=True, exist_ok=True)
         r_argv = reviewer_argv(docker, name=reviewer, net=net, proxy=proxy,
-                               checkout=job.checkout, seat_file=job.seat_file,
+                               checkout=job.checkout, workspace=workspace,
+                               seat_file=job.seat_file,
                                claude_bin=Path(claude).resolve(), server=job.server,
                                item=job.item, user=user, model=job.model, image=job.image)
         watcher_key = job.watcher_key or os.environ.get(KEY_ENV, "")

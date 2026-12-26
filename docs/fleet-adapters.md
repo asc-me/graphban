@@ -1330,7 +1330,13 @@ so its tests are code nobody here has read. A git worktree is not enough isolati
   read-only. No home folder, no GitHub login and no Docker socket is mounted, and none of
   `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `SSH_AUTH_SOCK` or `DOCKER_HOST` is passed
   (`refuse_exposure` checks the argv before anything starts). The image
-  (`gbfleet-outside-reviewer:latest`) carries Python and `gbfleet`; build it yourself.
+  (`gbfleet-outside-reviewer:latest`) carries Python and `gbfleet`; build it yourself. The
+  container's root is read-only, so the two places `gbfleet up` writes are mounts: the checkout
+  (`/work`) and a workspace beside it (`/ws`, named with `--workspace`), where the reviewer's
+  worktree is cut. Both are deleted when the review ends.
+- **Linux hosts only.** A watcher on Windows refuses an outside review before a seat is minted
+  and says so on the item: the reviewer runs as the watcher's uid, the seat file is 0600, and
+  the mount checks read POSIX paths.
 - **The network.** The reviewer is on `docker network create --internal -o
   com.docker.network.bridge.gateway_mode_ipv4=isolated`, so the host has no address on it
   (Docker 28 or later; an older daemon refuses the review). A proxy container on that network and
@@ -1372,9 +1378,14 @@ so its tests are code nobody here has read. A git worktree is not enough isolati
   description fenced by `<<<OUTSIDE MATERIAL ...>>>` / `<<<END OUTSIDE MATERIAL>>>`; a fence
   marker inside the text is broken up so it cannot close the fence early.
 
+Measured in the tests, without Docker: the container's own `gbfleet up` command run for real
+in a checkout with no remote, against a server that answers only the three routes a
+review-seat key reaches (`/api/mcp`, `/api/fleet/observations`, `/api/fleet/attempts`) and 403
+on every other — it starts its child and asks for no other route.
+
 Not measured: a whole review in a real container (the image is yours to build; the tests run
-the argv, the proxy, the checkout and the key against fakes and a test server, not Docker),
-`gbfleet up` against a checkout with no remote, a large repository, a long review, Docker on macOS, and
-whether an access token can be revoked before it expires. A review seat is scoped like
+the argv, the proxy, the checkout and the key against fakes and a test server, not Docker), a
+large repository, a long review, Docker on macOS, and whether an access token can be revoked
+before it expires. A review seat is scoped like
 any watcher seat (`seat_scope`); an outside item with no PRD or line gets an unscoped
 review-only seat.
