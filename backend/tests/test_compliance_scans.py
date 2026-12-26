@@ -170,3 +170,37 @@ def test_an_unknown_scanner_with_no_category_is_refused_and_nothing_is_stored(db
         )
     assert db.query(CodeScan).count() == before
     assert _repo_cell(db)["categories"]["secrets"]["state"] == "never_scanned"
+
+
+# ── scans_due names the repo cell for the new categories ──────────────────────────────────
+
+def _due_repo(db, cat, head_sha="h1"):
+    out = scans_svc.scans_due(db, "core", head_sha=head_sha)
+    return [d for d in out["due"]
+            if d["category"] == cat and d["component"] == "repo" and d["path"] == "."]
+
+
+@pytest.mark.parametrize("cat", NEW_CATEGORIES)
+def test_scans_due_names_a_never_scanned_new_category(db, cat):
+    due = _due_repo(db, cat)
+    assert [d["state"] for d in due] == ["never_scanned"]
+
+
+@pytest.mark.parametrize("cat", NEW_CATEGORIES)
+def test_scans_due_names_a_stale_new_category(db, cat):
+    scans_svc.record_scan(
+        db, project_id="core", scanner_id=f"my-own-{cat}-tool", category=cat,
+        path=".", scanned_sha="h0", findings=[], **_clean_kwargs(cat),
+    )
+    due = _due_repo(db, cat, head_sha="h1")
+    assert [d["state"] for d in due] == ["stale"]
+    assert due[0]["scanned_sha"] == "h0"
+
+
+@pytest.mark.parametrize("cat", NEW_CATEGORIES)
+def test_scans_due_does_not_name_a_not_applicable_new_category(db, cat):
+    scans_svc.record_scan(
+        db, project_id="core", scanner_id=f"my-own-{cat}-tool", category=cat,
+        path=".", scanned_sha="h1", findings=[], result="not_applicable",
+    )
+    assert _due_repo(db, cat, head_sha="h1") == []

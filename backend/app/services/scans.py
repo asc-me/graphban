@@ -132,6 +132,7 @@ _TEST_COUNTS = ("passed", "failed", "skipped")
 # Categories `scans_due` may name. `work` is live tracker state, not a scan to schedule.
 _SCANS_DUE_CATEGORIES = frozenset({
     "security", "coverage", "refactor", "stub", "deadcode", "tests",
+    "secrets", "inventory", "config", "branch_protection",
 })
 # States that mean someone should run or finish a scan (GRPH-1126 / PRD-P58 First-time due).
 _SCANS_DUE_STATES = frozenset({
@@ -1219,7 +1220,8 @@ def scans_due(db: Session, project_id: str, *, head_sha: str = "") -> dict:
     """Which component × category pairs need a (re)scan.
 
     Names every real cell in ``never_scanned``, ``stale``, ``tool_missing``, or ``incomplete``
-    for security, coverage, stub, dead code, refactor, and tests — including first-time
+    for security, coverage, stub, dead code, refactor, tests, secrets, inventory, config, and
+    branch protection — including first-time
     never_scanned on stub/deadcode/refactor/tests. ``not_applicable``, ``clean_at_sha``,
     ``has_findings``, and ``not_computable`` coverage are not due.
     """
