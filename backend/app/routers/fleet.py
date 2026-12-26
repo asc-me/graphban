@@ -1185,6 +1185,37 @@ def post_observation(body: ObservationIn, db: Session = Depends(get_db),
     return out
 
 
+class SeatLaunchIn(BaseModel):
+    """What a supervisor is about to start on one seat (GRPH-3117)."""
+
+    enrolment_code: str
+    vendor: str | None = Field(default=None, max_length=64)
+    model: str | None = Field(default=None, max_length=128)
+    tier: str | None = Field(default=None, max_length=32)
+    effort: str | None = Field(default=None, max_length=32)
+
+
+@router.post("/seat-launches")
+def post_seat_launch(body: SeatLaunchIn, db: Session = Depends(get_db),
+                     key: ApiKey = Depends(get_agent_key)):
+    """The vendor, model and tier `gbfleet` launches on a seat, before its child registers.
+
+    Authenticated by the key, like `/attempts`, and only the key of the seat's minter: any
+    other caller gets the 404 an unknown code gets. A seat already registered on is 409.
+    """
+    if not authz.can_write(db, key.user_id, fleet_svc.project_of_enrolment_code(
+            db, body.enrolment_code)):
+        raise HTTPException(404, "no such seat")
+    try:
+        out = fleet_svc.record_seat_launch(
+            db, key, code=body.enrolment_code,
+            launched=body.model_dump(include=set(fleet_svc.LAUNCH_FIELDS)))
+    except fleet_svc.ObservationError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    db.commit()
+    return out
+
+
 class DrainOpenItem(BaseModel):
     item: str
     reason: str = ""
@@ -1212,6 +1243,10 @@ class DrainNoticeIn(BaseModel):
     held: list[DrainHeldItem] | None = None
     #: GRPH-2399. The multi-scope drain this PRD is a scope of, when a `--drain` run posts.
     drain: str | None = None
+    #: GRPH-3118. A drain's maintenance-line scope, in place of `prd`: a `working` post that
+    #: only reports the drain's held set. A line is never drained or stalled, so it writes
+    #: no alert.
+    line: str | None = None
     #: For `cap` (GRPH-2289): the watcher's wave tag, the condition it posts once per, and
     #: the sentence to show.
     watcher: str | None = None
@@ -1246,6 +1281,8 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
         raise HTTPException(422, "outcome is one of " + ", ".join(
             (*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME, CAPABILITY_OUTCOME,
              RATE_LIMIT_OUTCOME, REFUSED_OUTCOME, *WATCHER_OUTCOMES)))
+    if not (body.prd or "").strip() and (body.line or "").strip():
+        return _post_line_held(body, db, key)
     if not (body.prd or "").strip():
         raise HTTPException(422, "prd names the drained PRD")
     writable = authz.key_writable_ids(db, key)
@@ -1272,6 +1309,35 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     # `--on-notify` hook runs only when it is true (GRPH-1912).
     return {"prd": prd.id, "outcome": body.outcome, "alerts": len(out["alerts"]),
             "pushed": len(out["push"]), "changed": out["changed"]}
+
+
+def _post_line_held(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    """A line scope's notice (GRPH-3118): stores the drain's held set and nothing else.
+
+    A line never finishes, so only `working` is taken, and it writes no drained or stalled
+    alert. The line resolves in a project this key can write, else 404, as a PRD does.
+    """
+    from app.models import Line
+    from app.services import hold_reasons as hold_svc
+    from app.services import keys as keys_svc
+
+    if body.outcome != "working":
+        raise HTTPException(422, "a line scope posts only working: a line is never drained "
+                                 "or stalled")
+    drain = (body.drain or "").strip()[:200]
+    if not drain:
+        raise HTTPException(422, "drain names the drain a line scope is in")
+    writable = authz.key_writable_ids(db, key)
+    line = keys_svc.find(db, (body.line or "").strip(), "line")
+    if not isinstance(line, Line) or line.project_id not in writable \
+            or (body.project_id is not None and line.project_id != body.project_id):
+        raise HTTPException(404, "no such line")
+    changed = hold_svc.record_changed(
+        db, line.project_id, prd_id=None, drain=drain,
+        held=None if body.held is None else [h.model_dump() for h in body.held])
+    db.commit()
+    return {"line": line.id, "outcome": body.outcome, "alerts": 0, "pushed": 0,
+            "changed": changed}
 
 
 #: A standing watcher's spend-cap notice (GRPH-2289, P115 D2): watcher-scoped, no PRD, and no

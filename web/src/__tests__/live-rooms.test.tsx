@@ -185,6 +185,50 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(review.getByTestId("room-ticket")).toHaveAttribute("title", expect.stringContaining("agent-b1"));
   });
 
+  it("a ticket at Review held only by its reviewer draws the builder the item records (GRPH-3119)", async () => {
+    // A fleet builder hands off and exits: only the reviewer holds the ticket on the board.
+    rooms.rooms[0] = room("core", "Core", board([
+      agent("r1", [holding("CORE-2", "review", {
+        status: "review", hold: "review",
+        builder: { id: "b9", key: "CORE-A9", label: "gone-builder", vendor: "openai", model: "gpt-5" },
+      })], { vendor: "anthropic", model: "opus" }),
+    ]));
+    renderLive();
+    const core = await roomEl("Core");
+    const review = within(stageCell(core, "review"));
+    const builder = review.getByTestId("hand-off-builder");
+    expect(builder).toHaveAttribute("data-vendor", "OpenAI");
+    expect(builder).toHaveAttribute("title", expect.stringContaining("gone-builder"));
+    expect(review.getByTestId("hand-off-reviewer")).toHaveAttribute("title", expect.stringContaining("agent-r1"));
+  });
+
+  it("a ticket at Review whose item records no builder still draws the builder undeclared", async () => {
+    rooms.rooms[0] = room("core", "Core", board([
+      agent("r1", [holding("CORE-2", "review", { status: "review", hold: "review", builder: null })]),
+    ]));
+    renderLive();
+    const core = await roomEl("Core");
+    const builder = within(stageCell(core, "review")).getByTestId("hand-off-builder");
+    expect(builder).toHaveAttribute("data-vendor", "undeclared");
+    expect(builder).toHaveAttribute("title", expect.stringContaining("no builder recorded"));
+  });
+
+  it("a builder on the board takes over from the recorded one when the reviewer's row comes first", async () => {
+    rooms.rooms[0] = room("core", "Core", board([
+      agent("r1", [holding("CORE-2", "review", {
+        status: "review", hold: "review",
+        builder: { id: "b1", key: "CORE-A1", label: "recorded", vendor: "anthropic", model: "opus" },
+      })], { vendor: "openai", model: "gpt-5" }),
+      agent("b1", [holding("CORE-2", "review", { status: "review", hold: "build" })]),
+    ]));
+    renderLive();
+    const core = await roomEl("Core");
+    const review = within(stageCell(core, "review"));
+    expect(review.getAllByTestId("room-ticket")).toHaveLength(1);
+    expect(review.getByTestId("room-ticket")).toHaveAttribute("title", expect.stringContaining("agent-b1"));
+    expect(review.getByTestId("hand-off-builder")).toHaveAttribute("title", expect.stringContaining("agent-b1"));
+  });
+
   it("renders a stage's agent count from the read, and the Release stage empty", async () => {
     rooms.rooms[0] = room("core", "Core", board(
       [agent("a1", [holding("CORE-1", "build")]), agent("a2", [holding("CORE-2", "build")])],
@@ -199,6 +243,22 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(within(release).getByTestId("stage-count")).toHaveTextContent("0");
     expect(within(stageCell(core, "release")).queryAllByTestId("room-ticket")).toHaveLength(0);
     expect(core.getByTestId("room-counts")).toHaveTextContent("2 in flight");
+  });
+
+  it("prints the read's done-today count, 0 when it is 0, and not reported from an older server (GRPH-3121)", async () => {
+    const day = { since: "2026-12-25T00:00:00+00:00", timezone: "UTC" };
+    rooms.rooms = [
+      room("core", "Core", board([], { done_today: { count: 4, ...day } })),
+      room("side", "Side", board([], { done_today: { count: 0, ...day } }), "out"),
+      room("old", "Old", board([]), "out"),
+    ];
+    renderLive();
+    const counts = async (name: string) => (await roomEl(name)).getByTestId("room-counts");
+    expect(await counts("Core")).toHaveTextContent("· 4 done today ·");
+    expect(within(await counts("Core")).getByTitle("Done since 00:00 UTC")).toBeInTheDocument();
+    expect(await counts("Side")).toHaveTextContent("· 0 done today ·");
+    expect(await counts("Side")).not.toHaveTextContent("done today not reported");
+    expect(await counts("Old")).toHaveTextContent("· done today not reported ·");
   });
 
   it("moves a ticket whose stage changed between two polls, travelling only with motion on", async () => {

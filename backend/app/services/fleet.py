@@ -698,6 +698,11 @@ def register_agent(db: Session, *, project_id: str, api_key, label: str = "",
         role = ALL_IN_ONE
     else:
         role = DEFAULT_ROLE if DEFAULT_ROLE in allowed else allowed[0]
+    if seat is not None and seat.launched:
+        # GRPH-3117. What the supervisor launched outranks what the child says it is. Only
+        # the fields it recorded: a launch on no named model leaves the child's own answer,
+        # or `undeclared`.
+        capabilities = {**(capabilities or {}), **seat.launched}
     # Before the row is written. `grok` is stored as `xai` (GRPH-1120) because
     # measured cells are keyed by `xai`. Other adapter names stay as declared
     # (GRPH-1090): recommendation cards join on that raw string, and folding
@@ -7980,6 +7985,58 @@ def consume_enrolment(db: Session, *, code: str, project_id: str, api_key) -> En
             f"{seat_role!r}. Mint a credential for that role"
             + (f", or issue a {allowed[0]!r} seat" if allowed else ""))
     return row
+
+
+#: The capability fields a supervisor may record for the child it launches (GRPH-3117).
+LAUNCH_FIELDS = ("vendor", "model", "tier", "effort")
+
+
+def _key_minted_seat(db: Session, api_key, seat: Enrolment) -> bool:
+    """Whether `api_key` is the seat's MINTER's credential (GRPH-3117).
+
+    Narrower than `_key_supervises_seat`: a key that only shares the seat's wave is not its
+    minter. A seat a person issued has no minting agent, so it is that person's own keys
+    with planner in their ceiling. A review-seat key is the child's, never the minter's.
+    """
+    if getattr(api_key, "review_seat_id", None):
+        return False
+    key_project = getattr(api_key, "project_id", None)
+    if key_project and key_project != seat.project_id:
+        return False
+    if seat.minted_by:
+        minter = db.get(Agent, seat.minted_by)
+        key_id = getattr(api_key, "id", None)
+        return bool(key_id and minter is not None and minter.api_key_id == key_id)
+    user = getattr(api_key, "user_id", None)
+    return bool(user and seat.issued_by == user and "planner" in eligible_roles(api_key))
+
+
+def record_seat_launch(db: Session, api_key, *, code: str, launched: dict) -> dict:
+    """Record what the supervisor is about to start on this seat (GRPH-3117).
+
+    Kept on the SEAT because no agent row exists yet; `register_agent` lays it over what the
+    child declares. A second record before registration replaces the first: a failover starts
+    the same seat on another model. After registration it is refused, so a run's identity
+    cannot be rewritten once work is attributed to it.
+
+    An unknown code and somebody else's seat are the same 404: a refusal must not confirm
+    that a seat exists.
+    """
+    seat = db.scalar(select(Enrolment).where(Enrolment.code_hash == _hash_code(code)))
+    if seat is None or not _key_minted_seat(db, api_key, seat):
+        raise ObservationError(404, "no such seat")
+    state = enrolment_state(seat)
+    if state != "unused":
+        raise ObservationError(409, f"that seat is already {state}; a launch is recorded "
+                                    "before the child registers")
+    kept = {}
+    for field in LAUNCH_FIELDS:
+        value = str(launched.get(field) or "").strip()
+        if value and value.lower() != UNDECLARED:
+            kept[field] = value
+    seat.launched = kept or None
+    db.flush()
+    return {"seat_id": seat.id, "launched": kept}
 
 
 def list_enrolments(db: Session, project_id: str | None = None,

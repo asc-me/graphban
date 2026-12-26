@@ -30,6 +30,37 @@ HOSTED_INTAKE_HOSTS = frozenset({"feedback.asc-me.dev"})
 UNCONFIGURED = "upstream_feedback_unconfigured"
 
 
+#: The three things a report can be about, and the only values `component` takes
+#: (GRPH-P87 Maintainer intake). Code -> what it names. A report names a component and
+#: never a project: the receiving console maps the component to its own project.
+COMPONENTS = {
+    "grph": "Graphban",
+    "gbc": "Graphban Control",
+    "gbr": "the rules pack",
+}
+
+
+def components_phrase() -> str:
+    """`grph` (Graphban), `gbc` (Graphban Control) or `gbr` (the rules pack)."""
+    parts = [f"`{code}` ({name})" for code, name in COMPONENTS.items()]
+    return ", ".join(parts[:-1]) + " or " + parts[-1]
+
+
+def check_component(component: object) -> str:
+    """The component, or a ValueError naming the three values.
+
+    Run before anything is sent: a missing or unknown component never leaves the box.
+    """
+    value = component.strip() if isinstance(component, str) else ""
+    if value in COMPONENTS:
+        return value
+    said = "is required" if component in (None, "") else f"{component!r} is not one of them"
+    raise ValueError(
+        f"component {said} — the report was not sent. Name what it is about: "
+        f"{components_phrase()}"
+    )
+
+
 class UpstreamUnconfigured(errors.Unavailable, ValueError):
     """The report was NOT sent: this server lacks what the upstream needs to accept it.
 
@@ -46,13 +77,19 @@ def token_required() -> bool:
     return target_host() in HOSTED_INTAKE_HOSTS
 
 
+def _feedback_url() -> str:
+    """The configured URL, with surrounding whitespace dropped: a URL of only spaces is
+    blank, so it opts out like an empty one and never reaches the network."""
+    return (settings.upstream_feedback_url or "").strip()
+
+
 def unconfigured_reason() -> str | None:
     """Why a report cannot reach upstream from this server, or None when it can.
 
     Names the missing SETTING, never a value — this is read by `/health`, which is
     unauthenticated, and by the startup log.
     """
-    if not settings.upstream_feedback_url:
+    if not _feedback_url():
         return "UPSTREAM_FEEDBACK_URL is blank (upstream reporting is disabled)"
     if token_required() and not settings.upstream_feedback_token:
         return (f"UPSTREAM_FEEDBACK_TOKEN is unset, and the hosted intake at {target_host()} "
@@ -65,7 +102,7 @@ def warn_if_unconfigured() -> str | None:
     the first lost report. A blank URL is a deliberate opt-out and stays quiet. Names the
     setting only — never a token value."""
     why = unconfigured_reason()
-    if why and settings.upstream_feedback_url:
+    if why and _feedback_url():
         logger.warning("upstream issue reporting is off: %s", why)
         return why
     return None
@@ -77,7 +114,8 @@ def report_enabled() -> bool:
 
 def target_host() -> str:
     """The host reports are sent to — surfaced to the user for transparency/consent."""
-    return urlparse(settings.upstream_feedback_url).netloc if settings.upstream_feedback_url else ""
+    url = _feedback_url()
+    return urlparse(url).netloc if url else ""
 
 
 def explain_upstream_404() -> str:
@@ -103,12 +141,22 @@ def explain_upstream_404() -> str:
     )
 
 
-def submit_upstream(*, type_: str, title: str, detail: str = "", source: str = "in-app") -> dict:
+def reporter_kind(source: str) -> str:
+    """`in-app` for a person in the report dialog, `agent` for every agent path."""
+    return "in-app" if source == "in-app" else "agent"
+
+
+def submit_upstream(*, component: object, type_: str, title: str, detail: str = "",
+                    source: str = "in-app") -> dict:
     """POST the report to the configured upstream intake. Returns the upstream's response
     ({request, duplicates}). Raises ValueError on config/validation problems and lets
-    httpx errors propagate for the caller to translate."""
-    url = settings.upstream_feedback_url
-    reason = unconfigured_reason()
+    httpx errors propagate for the caller to translate.
+
+    `component` is required and checked first: a missing or unknown one is refused with
+    the three values named, whatever the configuration, and nothing is sent."""
+    component = check_component(component)
+    reason = unconfigured_reason()  # a blank URL is refused here, before any network call
+    url = _feedback_url()
     if reason:
         # Refuse before the POST: sending it would only collect the intake's 404, and the
         # caller must learn the report was not sent rather than that it "failed upstream".
@@ -122,7 +170,12 @@ def submit_upstream(*, type_: str, title: str, detail: str = "", source: str = "
         raise ValueError("title is required")
     if type_ not in REQUEST_TYPES:
         type_ = "feedback"
+    # What the report carries (GRPH-P87 Maintainer intake): the component, the type, the
+    # title and detail, the app version and who filed it. Nothing that identifies the
+    # deployment it came from — no customer project id, org id or deployment id — so no
+    # caller context is read here; `project_id` below is the MAINTAINER's upstream project.
     payload = {
+        "component": component,
         # Both addressing modes, because the receiver decides which one it honours:
         # a hosted intake reads ONLY `token` (project_id is refused so one tenant cannot
         # name another's project, AL-73); a self-hosted one falls back to the raw id.
@@ -132,6 +185,8 @@ def submit_upstream(*, type_: str, title: str, detail: str = "", source: str = "
         "title": title,
         "detail": detail or "",
         "source_url": f"graphban:{source}",
+        "reporter": reporter_kind(source),
+        "app_version": __version__,
         "meta": {"reporter": source, "app_version": __version__},
     }
     if settings.upstream_feedback_token:

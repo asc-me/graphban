@@ -73,7 +73,7 @@ def test_upstream_report_forwards(client, auth, monkeypatch):
     monkeypatch.setattr(up_svc.httpx, "post", _fake_post)
     r = client.post(
         "/api/reports/upstream",
-        json={"type": "bug", "title": "search_code 500s on empty query", "detail": "repro: …"},
+        json={"component": "grph", "type": "bug", "title": "search_code 500s on empty query", "detail": "repro: …"},
         headers=auth,
     )
     assert r.status_code == 200
@@ -89,13 +89,13 @@ def test_upstream_report_forwards(client, auth, monkeypatch):
 
 
 def test_upstream_report_requires_auth(client):
-    assert client.post("/api/reports/upstream", json={"title": "x"}).status_code == 401
+    assert client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}).status_code == 401
 
 
 def test_upstream_disabled_when_url_blank(client, auth, monkeypatch):
     monkeypatch.setattr(up_svc.settings, "upstream_feedback_url", "")
     assert client.get("/api/reports/upstream", headers=auth).json()["enabled"] is False
-    r = client.post("/api/reports/upstream", json={"title": "x"}, headers=auth)
+    r = client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth)
     assert r.status_code == 400  # not configured
     assert "upstream_feedback_unconfigured" in r.json()["detail"]
 
@@ -104,7 +104,7 @@ def test_mcp_report_agentledger_issue(client, auth, monkeypatch):
     monkeypatch.setattr(up_svc.httpx, "post", _fake_post)
     key = client.post("/api/api-keys", json={"name": "reporter"}, headers=auth).json()["plaintext"]
     out = _mcp(client, key, "report_agentledger_issue",
-               {"type": "feature", "title": "Add a dark-mode toggle", "detail": "…"})
+               {"component": "grph", "type": "feature", "title": "Add a dark-mode toggle", "detail": "…"})
     assert out["ok"] is True and out["request_id"] == "R-42"
     assert out["target"] == "feedback.asc-me.dev"
     assert _fake_post.last["json"]["source_url"] == "graphban:mcp-agent"
@@ -129,7 +129,7 @@ def test_the_share_token_is_sent_when_configured(client, auth, monkeypatch):
     monkeypatch.setattr(up_svc.httpx, "post", _fake_post)
     monkeypatch.setattr(up_svc.settings, "upstream_feedback_token", "tok_live_123")
 
-    client.post("/api/reports/upstream", json={"title": "x"}, headers=auth)
+    client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth)
     assert _fake_post.last["json"]["token"] == "tok_live_123"
 
 
@@ -139,7 +139,7 @@ def test_both_addressing_modes_are_sent(client, auth, monkeypatch):
     monkeypatch.setattr(up_svc.httpx, "post", _fake_post)
     monkeypatch.setattr(up_svc.settings, "upstream_feedback_token", "tok_live_123")
 
-    client.post("/api/reports/upstream", json={"title": "x"}, headers=auth)
+    client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth)
     sent = _fake_post.last["json"]
     assert sent["project_id"] == "agentledger" and sent["token"] == "tok_live_123"
 
@@ -150,7 +150,7 @@ def test_no_token_key_is_sent_when_unset(client, auth, monkeypatch):
     monkeypatch.setattr(up_svc.httpx, "post", _fake_post)
     _self_hosted_no_token(monkeypatch)
 
-    client.post("/api/reports/upstream", json={"title": "x"}, headers=auth)
+    client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth)
     assert "token" not in _fake_post.last["json"]
 
 
@@ -160,7 +160,7 @@ def test_a_rejected_report_is_not_reported_as_an_unreachable_host(client, auth, 
     sends the next agent chasing dead hosts instead of reading its own config."""
     monkeypatch.setattr(up_svc.httpx, "post", _Status(404))
 
-    r = client.post("/api/reports/upstream", json={"title": "x"}, headers=auth)
+    r = client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth)
     assert "unreachable" not in r.json()["detail"].lower()
     assert "UPSTREAM_FEEDBACK_TOKEN" in r.json()["detail"]
 
@@ -192,7 +192,7 @@ def test_a_404_without_a_token_names_the_unset_token(client, auth, monkeypatch):
     monkeypatch.setattr(up_svc.httpx, "post", _Status(404))
     _self_hosted_no_token(monkeypatch)
 
-    detail = client.post("/api/reports/upstream", json={"title": "x"}, headers=auth).json()["detail"]
+    detail = client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth).json()["detail"]
     assert "UPSTREAM_FEEDBACK_TOKEN unset on this server" in detail
     assert "public sharing" not in detail
 
@@ -203,7 +203,7 @@ def test_a_404_with_a_token_names_both_possibilities(client, auth, monkeypatch):
     monkeypatch.setattr(up_svc.httpx, "post", _Status(404))
     monkeypatch.setattr(up_svc.settings, "upstream_feedback_token", "tok_live_123")
 
-    detail = client.post("/api/reports/upstream", json={"title": "x"}, headers=auth).json()["detail"]
+    detail = client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth).json()["detail"]
     assert "has not enabled public sharing" in detail
     assert "not a current share token" in detail
     assert "UPSTREAM_FEEDBACK_TOKEN unset" not in detail
@@ -215,7 +215,7 @@ def test_whose_fault_it_is_shows_in_the_status(client, auth, monkeypatch, code, 
     and returning 502 there would send an operator to check someone else's server."""
     monkeypatch.setattr(up_svc.httpx, "post", _Status(code))
 
-    assert client.post("/api/reports/upstream", json={"title": "x"},
+    assert client.post("/api/reports/upstream", json={"component": "grph", "title": "x"},
                        headers=auth).status_code == status
 
 
@@ -226,14 +226,14 @@ def test_a_genuinely_unreachable_host_still_reads_as_unreachable(client, auth, m
         raise httpx.ConnectError("connection refused")
 
     monkeypatch.setattr(up_svc.httpx, "post", _refuse)
-    r = client.post("/api/reports/upstream", json={"title": "x"}, headers=auth)
+    r = client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth)
     assert r.status_code == 502 and "unreachable" in r.json()["detail"]
 
 
 def _mcp_report_error(client, key):
     r = client.post("/api/mcp", headers={"X-API-Key": key}, json={
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "report_graphban_issue", "arguments": {"title": "x"}}})
+        "params": {"name": "report_graphban_issue", "arguments": {"component": "grph", "title": "x"}}})
     return r.json()["result"]["structuredContent"]["error"]
 
 
@@ -299,7 +299,7 @@ def test_the_rest_route_refuses_unsent_when_the_token_is_unset(client, auth, mon
 
     cfg = client.get("/api/reports/upstream", headers=auth).json()
     assert cfg["enabled"] is False and "UPSTREAM_FEEDBACK_TOKEN" in cfg["reason"]
-    r = client.post("/api/reports/upstream", json={"title": "x"}, headers=auth)
+    r = client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth)
     assert r.status_code == 400
     assert "upstream_feedback_unconfigured" in r.json()["detail"]
 
@@ -336,7 +336,7 @@ def test_the_refusal_never_carries_a_token_value(monkeypatch):
     declared-required self-hosted host must not leak anything else either."""
     monkeypatch.setattr(up_svc.settings, "upstream_feedback_token", "")
     with pytest.raises(up_svc.UpstreamUnconfigured) as e:
-        up_svc.submit_upstream(type_="bug", title="x")
+        up_svc.submit_upstream(component="grph", type_="bug", title="x")
     assert "tok_" not in str(e.value)
 
 
@@ -365,3 +365,191 @@ def test_the_lifespan_runs_the_startup_check():
     from app import main
 
     assert "warn_if_unconfigured()" in inspect.getsource(main.lifespan)
+
+
+# ---- a report names its component (GRPH-P87 Maintainer intake, GRPH-3123) ---------------
+_THREE = ("`grph` (Graphban)", "`gbc` (Graphban Control)", "`gbr` (the rules pack)")
+
+
+def _names_the_three(message):
+    return all(value in message for value in _THREE)
+
+
+@pytest.mark.parametrize("component", ["grph", "gbc", "gbr"])
+def test_each_of_the_three_components_is_accepted(client, auth, monkeypatch, component):
+    monkeypatch.setattr(up_svc.httpx, "post", _fake_post)
+    r = client.post("/api/reports/upstream",
+                    json={"component": component, "title": "x"}, headers=auth)
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize("body", [
+    {"title": "x"},
+    {"component": "", "title": "x"},
+    {"component": "graphban", "title": "x"},
+    {"component": "GRPH ", "title": "x"},
+])
+def test_the_in_app_route_refuses_a_missing_or_unknown_component_and_sends_nothing(
+        client, auth, monkeypatch, body):
+    monkeypatch.setattr(up_svc.httpx, "post", _explode)
+    r = client.post("/api/reports/upstream", json=body, headers=auth)
+    assert r.status_code == 400, r.text
+    detail = r.json()["detail"]
+    assert "component" in detail and "was not sent" in detail
+    assert _names_the_three(detail), detail
+
+
+@pytest.mark.parametrize("args", [
+    {"title": "x"},
+    {"component": "rules", "title": "x"},
+    {"component": "", "title": "x"},
+])
+def test_the_tool_refuses_a_missing_or_unknown_component_and_sends_nothing(
+        client, auth, monkeypatch, args):
+    monkeypatch.setattr(up_svc.httpx, "post", _explode)
+    key = client.post("/api/api-keys", json={"name": "reporter"}, headers=auth).json()["plaintext"]
+    r = client.post("/api/mcp", headers={"X-API-Key": key}, json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "report_graphban_issue", "arguments": args}})
+    result = r.json()["result"]
+    assert result.get("isError") is True, result
+    err = result["structuredContent"]["error"]
+    assert "was not sent" in err["message"]
+    assert _names_the_three(err["message"]), err
+
+
+def test_the_component_is_checked_before_the_configuration(monkeypatch):
+    """A blank URL or a missing token is today's named reason; a missing component is
+    the caller's to fix, so it is the one named — and either way nothing is sent."""
+    monkeypatch.setattr(up_svc.httpx, "post", _explode)
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_url", "")
+    with pytest.raises(ValueError) as e:
+        up_svc.submit_upstream(component=None, type_="bug", title="x")
+    assert not isinstance(e.value, up_svc.UpstreamUnconfigured)
+    assert _names_the_three(str(e.value))
+
+
+def test_the_tool_declares_component_required(client, auth):
+    from app.mcp_server import TOOLS
+    spec = next(t for t in TOOLS if t["name"] == "report_graphban_issue")["inputSchema"]
+    described = spec["properties"]["component"]["description"]
+    assert "Required" in described
+    for code in ("grph", "gbc", "gbr"):
+        assert code in described
+
+
+# --- GRPH-3124: what the report carries -------------------------------------------------
+
+#: The cloud console's public intake (GRPH-P87 part 6). It takes no token. Not yet the
+#: default: the default moves to it in the release after the console accepts a component.
+CONSOLE = "https://console.graphban.dev/api/public/requests"
+
+
+def _console_no_token(monkeypatch):
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_url", CONSOLE)
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_token", "")
+
+
+def test_the_default_address_is_still_todays_intake():
+    """Moving the default to the console waits until the console accepts a component —
+    moved early, every report would be refused there. Read from the class, so an
+    environment override on this box cannot make the pin pass or fail."""
+    from app.config import Settings
+    assert Settings.model_fields["upstream_feedback_url"].default == (
+        "https://feedback.asc-me.dev/api/public/requests")
+
+
+class _Intake:
+    """A fake intake: records every report that reaches it, as the receiver would see it."""
+
+    def __init__(self):
+        self.received = []
+
+    def __call__(self, url, json=None, timeout=None):
+        self.received.append({"url": url, "json": json})
+        return _FakeResp({"request": {"id": f"R-{len(self.received)}"}, "duplicates": []})
+
+
+@pytest.mark.parametrize("component", ["grph", "gbc", "gbr"])
+def test_a_bug_and_a_feature_reach_the_console_with_no_token(client, auth, monkeypatch, component):
+    intake = _Intake()
+    monkeypatch.setattr(up_svc.httpx, "post", intake)
+    _console_no_token(monkeypatch)
+    assert up_svc.report_enabled(), up_svc.unconfigured_reason()
+
+    r = client.post("/api/reports/upstream", headers=auth, json={
+        "component": component, "type": "bug", "title": f"{component} crashes on save",
+        "detail": "repro: save twice"})
+    assert r.status_code == 200, r.text
+    key = client.post("/api/api-keys", json={"name": "reporter"}, headers=auth).json()["plaintext"]
+    out = _mcp(client, key, "report_graphban_issue", {
+        "component": component, "type": "feature", "title": f"{component}: dark mode",
+        "detail": "a toggle in settings"})
+    assert out["ok"] is True, out
+
+    assert [x["url"] for x in intake.received] == [CONSOLE, CONSOLE]
+    bug, feature = (x["json"] for x in intake.received)
+    assert {k: bug[k] for k in ("component", "type", "title", "detail")} == {
+        "component": component, "type": "bug", "title": f"{component} crashes on save",
+        "detail": "repro: save twice"}
+    assert {k: feature[k] for k in ("component", "type", "title", "detail")} == {
+        "component": component, "type": "feature", "title": f"{component}: dark mode",
+        "detail": "a toggle in settings"}
+    assert bug["reporter"] == "in-app" and feature["reporter"] == "agent"
+    from app.version import __version__
+    assert bug["app_version"] == feature["app_version"] == __version__
+    assert "token" not in bug and "token" not in feature
+
+
+def test_the_report_carries_no_project_org_or_deployment_id(client, auth, monkeypatch):
+    """Reads the WHOLE payload as text, so a field added anywhere — nested in meta, or
+    under a new key — is caught, not only the keys this test happens to know about."""
+    import json as json_mod
+
+    from app.db import SessionLocal
+    from app.models import Organization, Project, SyncLink
+    from app.services.registration import deployment_id
+
+    with SessionLocal() as db:
+        db.add(Organization(id="org-cust-7f3a", name="Customer Org"))
+        link = db.get(SyncLink, "instance") or SyncLink(id="instance")
+        link.deployment_id = "dep-cust-91c2"
+        db.add(link)
+        db.flush()
+        dep = deployment_id(db)
+        db.commit()
+        projects = [p.id for p in db.query(Project).all()]
+        orgs = [o.id for o in db.query(Organization).all()]
+    assert projects and "org-cust-7f3a" in orgs and dep == "dep-cust-91c2"
+
+    intake = _Intake()
+    monkeypatch.setattr(up_svc.httpx, "post", intake)
+    _console_no_token(monkeypatch)
+    for project in projects:
+        key = client.post("/api/api-keys", json={"name": "reporter", "project_id": project},
+                          headers=auth).json()["plaintext"]
+        out = _mcp(client, key, "report_graphban_issue",
+                   {"component": "grph", "type": "bug", "title": "t", "detail": "d"})
+        assert out["ok"] is True, out
+    r = client.post("/api/reports/upstream", headers=auth,
+                    json={"component": "gbr", "type": "enhancement", "title": "t"})
+    assert r.status_code == 200, r.text
+
+    assert len(intake.received) == len(projects) + 1
+    for sent in intake.received:
+        text = json_mod.dumps(sent["json"])
+        for ident in [*projects, *orgs, dep]:
+            assert ident not in text, f"{ident!r} left the box in {text}"
+
+
+# --- GRPH-3126: a blank URL does not call -------------------------------------------------
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+def test_a_blank_url_makes_no_network_call(monkeypatch, blank):
+    monkeypatch.setattr(up_svc.httpx, "post", _explode)
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_url", blank)
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_token", "tok")
+    assert up_svc.target_host() == ""
+    assert up_svc.warn_if_unconfigured() is None
+    with pytest.raises(up_svc.UpstreamUnconfigured):
+        up_svc.submit_upstream(component="grph", type_="bug", title="x")

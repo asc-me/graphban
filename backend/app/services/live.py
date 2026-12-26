@@ -82,6 +82,38 @@ def _rendered_keys(db: Session, model, kind: str, ids: set[str], project_id: str
     return out
 
 
+def _builders(db: Session, agent_ids: set[str]) -> dict[str, dict]:
+    """`{id, key, label, vendor, model}` for each recorded builder, in one statement.
+
+    `vendor` and `model` are the agent's DECLARED capabilities, read the way the room reads
+    every other face (`live_stage.agent_identity`), so an offline builder keeps its face.
+    An id with no agent row is absent from the result and renders as no builder.
+    """
+    if not agent_ids:
+        return {}
+    rows = db.execute(
+        select(Agent.id, Agent.number, Agent.label, Agent.capabilities, Project.tag)
+        .join(Project, Project.id == Agent.project_id)
+        .where(Agent.id.in_(agent_ids))).all()
+    out: dict[str, dict] = {}
+    for agent_id, number, label, caps, tag in rows:
+        key = tagging.render(tag, "agent", number) if tag and number is not None else agent_id
+        out[agent_id] = {
+            "id": agent_id,
+            "key": key,
+            "label": label or key,
+            **stage_svc.agent_identity(Agent(capabilities=caps)),
+        }
+    return out
+
+
+def _holding_builder(item: Item | None, builders: dict[str, dict]) -> dict | None:
+    """The item's recorded builder, or None when it records none (or the row is gone)."""
+    if item is None or not item.built_by:
+        return None
+    return builders.get(item.built_by)
+
+
 def _holding_order(item: Item | None, prd_keys: dict[str, str], line_keys: dict[str, str],
                    questions: dict[str, str | None]) -> dict:
     """Tracker order, grouping and question state for one held ticket (GRPH-2937).
@@ -277,6 +309,20 @@ def _scoped_roster(db: Session, project_id: str, cap: int) -> tuple[list[dict], 
     return roster, {"rows": census_rows}
 
 
+def done_today(db: Session, project_id: str, *, now: datetime | None = None) -> dict:
+    """How many of the project's items reached `done` since the current UTC day began.
+
+    UTC because a project has no timezone of its own; the payload names it, with the
+    boundary it used, so a reader never has to guess whose midnight this is. `done_at` is
+    cleared when an item leaves `done`, so a reopened item is not counted.
+    """
+    at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    since = at.replace(hour=0, minute=0, second=0, microsecond=0)
+    count = db.scalar(select(func.count()).select_from(Item).where(
+        Item.project_id == project_id, Item.status == "done", Item.done_at >= since))
+    return {"count": int(count or 0), "since": since.isoformat(), "timezone": "UTC"}
+
+
 def board(db: Session, project_id: str, *, user_filter: str | None = None,
           viewer_id: str | None = None, cap: int = AGENT_CAP,
           list_agents=None, held_areas=None, call_summary=None) -> dict:
@@ -328,6 +374,11 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
     line_keys = _rendered_keys(db, Line, "line", {i.line_id for i in items.values() if i.line_id},
                                project_id)
     questions = waits_svc.question_states(db, list(items.values()))
+    # GRPH-3119: the builder each held ticket records, read from `built_by` rather than
+    # from who holds it now. A fleet builder hands off and exits, so at Review the only
+    # holder on the board is its reviewer. One batched read, whether the builder is online,
+    # offline or another project's agent.
+    builders = _builders(db, {i.built_by for i in items.values() if i.built_by})
 
     # PRD-34 D6/D19: two statements for the whole board, never one per agent. The board
     # composes; it does not query the feed table itself (PRD-33 A12 extended, A16).
@@ -358,6 +409,7 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
             # GRPH-2937: the room's queues sort in tracker order and group by PRD, with a
             # maintenance line for work that has none.
             **_holding_order(items.get(h.get("stored_id")), prd_keys, line_keys, questions),
+            "builder": _holding_builder(items.get(h.get("stored_id")), builders),
         } for h in holdings_in]
         state = a.get("state") or "offline"
         # Quarantine is a verdict, not presence: it passes through the roster whatever the
@@ -536,6 +588,8 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         "stages": stages,
         # GRPH-2935. Each drain's last held set: why ready tickets were held back.
         "held": hold_svc.for_project(db, project_id),
+        # GRPH-3121. The whole project's count: `user_filter` does not narrow it.
+        "done_today": done_today(db, project_id),
     }
 
 

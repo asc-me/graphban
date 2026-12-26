@@ -3,16 +3,16 @@
 Two nullable columns on `api_keys`. Both NULL is every key minted before this change, and
 such a key behaves exactly as it did. No backfill.
 
-Revision ID: 0325
-Revises: 0324
+Revision ID: 0326
+Revises: 0325
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0325"
-down_revision: Union[str, None] = "0324"
+revision: str = "0326"
+down_revision: Union[str, None] = "0325"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

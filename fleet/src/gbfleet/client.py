@@ -61,6 +61,9 @@ ALLOWED_TOOLS: frozenset[str] = frozenset({"fleet_status", "propose_allocation"}
 #: surface on a credential with authority, reached by whoever thought of it first. Pinned by
 #: exact equality in `test_client.py` for the same reason the tool set is.
 ATTEMPTS_PATH = "/api/fleet/attempts"
+#: What this supervisor is about to start on a seat (GRPH-3117), so the child's agent record
+#: names its model and tier whether or not the child repeats them.
+SEAT_LAUNCHES_PATH = "/api/fleet/seat-launches"
 #: Names of skills and MCP servers, so the Harness page can show where harnesses differ.
 #: The same rule as attempts: a REST route on this credential is a deliberate widening,
 #: and the body is names only — the scanner drops URLs, headers and paths before posting.
@@ -118,7 +121,7 @@ OBSERVATION_PROBE_ITEM = "__gbfleet_probe_no_such_item__"
 OBSERVATION_PROBE = {"item_id": OBSERVATION_PROBE_ITEM, "kind": "cut_from"}
 BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
-    {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
+    {ATTEMPTS_PATH, SEAT_LAUNCHES_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
      UNSTICK_PATH, WATCHER_REPORT_PATH, MERGER_LEASE_PATH, CLUSTER_LEASE_PATH,
      DRAIN_HOST_PATH, DRAIN_CYCLE_PATH, GITHUB_TOKEN_PATH, GITLAB_TOKEN_PATH,
      SUITE_ADOPT_PATH,
@@ -611,6 +614,15 @@ class Graphban:
             # The attempt is in the item's brief (its session), and the payload names a
             # seat, not the item.
             self.reads.forget_briefs()
+
+    def post_seat_launch(self, code: str, launched: dict) -> dict | None:
+        """Record the vendor, model and tier about to run on this seat (GRPH-3117).
+
+        Never raises, as `post_attempt` does not: a server without the route, or a seat this
+        key did not mint, leaves the child's own declaration as it was before.
+        """
+        return self._post(SEAT_LAUNCHES_PATH, {"enrolment_code": code, **launched},
+                          timeout=ATTEMPT_TIMEOUT)
 
     def post_surface(self, **payload: Any) -> dict | None:
         """The skill and MCP names a child on this machine would load.

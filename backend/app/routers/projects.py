@@ -1,9 +1,10 @@
 import re
+from datetime import datetime, timezone
 
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -20,6 +21,7 @@ from app.schemas import (
 from app.security import authz
 from app.security.apikey import is_api_key
 from app.security.deps import get_current_user
+from app.services import audit_export as audit_export_svc
 from app.services import code_sync
 from app.services import events as events_svc
 from app.services import gitops
@@ -589,6 +591,36 @@ def list_members(project_id: str, db: Session = Depends(get_db), user: User = De
         if user is not None:
             out.append(MemberOut(user=UserOut.model_validate(user), role=m.role, access=m.access))
     return out
+
+
+def _export_time(raw: str, name: str) -> datetime:
+    text = (raw or "").strip()
+    try:
+        dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        raise HTTPException(422, f"{name} must be an ISO 8601 time, e.g. 2026-12-01T00:00:00Z") \
+            from None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+@router.get("/{project_id}/audit-export")
+def get_audit_export(project_id: str, start: str, end: str,
+                     format: Literal["json", "csv"] = "json",
+                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Auditor export (GRPH-P97 §4): every change merged in `[start, end)`, by merge time,
+    plus the merged changes whose merge time the box never recorded. JSON or CSV."""
+    authz.require_readable(db, user.id, project_id)
+    _load_project(db, project_id)
+    try:
+        export = audit_export_svc.build(db, project_id, _export_time(start, "start"),
+                                        _export_time(end, "end"))
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    if format == "csv":
+        return Response(audit_export_svc.to_csv(export), media_type="text/csv",
+                        headers={"Content-Disposition":
+                                 f'attachment; filename="audit-export-{project_id}.csv"'})
+    return JSONResponse(export)
 
 
 links_router = APIRouter(prefix="/project-links", tags=["project-links"])

@@ -73,7 +73,10 @@ def test_spawn_posts_what_it_resolved_before_the_child_starts(recorded):
     out = _spawn(fleet, tier="cheap", enrolment_code="WORKER-1")
     assert not out.get("isError"), out
 
-    assert [p[0] for p in posts] == ["/api/fleet/attempts"]
+    # And, since GRPH-3117, what the seat is launched on, for the child's agent record.
+    assert [p[0] for p in posts] == ["/api/fleet/attempts", "/api/fleet/seat-launches"]
+    assert posts[1][1] == {"enrolment_code": "WORKER-1", "vendor": "fake",
+                           "model": "qwen-local", "tier": "cheap"}
     body = posts[0][1]
     assert body["enrolment_code"] == "WORKER-1"
     assert body["adapter"] == "fake"

@@ -436,6 +436,7 @@ def run(
     api_key: str,
     server: str,
     adapter: str,
+    model: str = "",
     seats: list[Seat] | None = None,
     wave_name: str = "wave",
     limits: Limits = Limits(),
@@ -490,6 +491,10 @@ def run(
     and outranks `request`; every other lane keeps `request`, else the brief's suggestion.
     `tiers` is the operator's tier table (PRD-36 D6): when the requested tier is mapped,
     `launch_for(adapter, model)` builds the child's launch; otherwise `launch_factory` does.
+
+    `model` (GRPH-3117) is `--model`: what `adapter` runs when no tier lane names a model,
+    which is every review child. "" is the vendor's own default, and that child's model is
+    unknown here, so it is recorded as undeclared rather than guessed.
 
     `base_branch` (GRPH-847) is the operator's `--base`, and cuts children from
     `origin/<branch>` for PRDs whose slices are sequential. Refuses at startup when the
@@ -955,6 +960,7 @@ def run(
                 launch_for=launch_for,
                 matrix=matrix,
                 adapter=adapter,
+                model=model,
                 merge=merge,
                 merge_prds=merge_prds,
                 follow_watcher_merge=follow_watcher_merge,
@@ -1554,6 +1560,7 @@ def _loop(
     launch_for: Callable[..., LaunchFactory] | None = None,
     matrix: "matrix_mod.Matrix | None" = None,
     adapter: str = "",
+    model: str = "",
     merge: bool = False,
     merge_prds: "frozenset[str] | None" = None,
     follow_watcher_merge: bool = False,
@@ -1692,8 +1699,8 @@ def _loop(
         # GRPH-2118. A failing exit while every configured adapter is dead is the adapter's
         # doing: `review-unsigned` or `spawn_failed` would send the operator to the items.
         if code != 0 and wave.adapters.dead and _live_lane(
-                wave, (adapter, ""), launch_factory, adapter=adapter, tiers=tiers,
-                launch_for=launch_for, launch_factory=launch_factory) is None:
+                wave, (adapter, model), launch_factory, adapter=adapter, model=model,
+                tiers=tiers, launch_for=launch_for, launch_factory=launch_factory) is None:
             reason = outcome_mod.ADAPTER_DEAD
         if drain is not None and reason != "config":
             # GRPH-2399. A run that stops still asks every scope, so a scope that finished
@@ -2901,7 +2908,7 @@ def _loop(
                                    else ()))
                 minted += 1
                 factory = launch_factory
-                chosen = (adapter, "")
+                chosen = (adapter, model)
                 gone = ""
                 if want and want in tiers.lanes and launch_for is not None:
                     lane = tiers.resolve(want)
@@ -2957,8 +2964,9 @@ def _loop(
                                         "frontier or above can take a block parent")
                         live_lane = (factory, chosen)
                 else:
-                    live_lane = _live_lane(wave, chosen, factory, adapter=adapter, tiers=tiers,
-                                           launch_for=launch_for, launch_factory=launch_factory)
+                    live_lane = _live_lane(wave, chosen, factory, adapter=adapter, model=model,
+                                           tiers=tiers, launch_for=launch_for,
+                                           launch_factory=launch_factory)
                 if live_lane is None:
                     _withdraw_spawn(seed, want or "cheap")
                     return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
@@ -2998,7 +3006,7 @@ def _loop(
                     minted += 1
                     mint_left -= 1
                 factory = launch_factory
-                chosen = (adapter, "")
+                chosen = (adapter, model)
                 if want and want in tiers.lanes and launch_for is not None:
                     lane = tiers.resolve(want)
                     factory = launch_for(lane.adapter, lane.model, **lane.launch_kwargs())
@@ -3040,8 +3048,9 @@ def _loop(
                     else:
                         observe.emit("resolve_refused", item=seed, detail=res.refused)
                 # GRPH-2118. Never spawn on an adapter this run called dead.
-                live_lane = _live_lane(wave, chosen, factory, adapter=adapter, tiers=tiers,
-                                       launch_for=launch_for, launch_factory=launch_factory)
+                live_lane = _live_lane(wave, chosen, factory, adapter=adapter, model=model,
+                                       tiers=tiers, launch_for=launch_for,
+                                       launch_factory=launch_factory)
                 if live_lane is None:
                     _withdraw_spawn(seed, want or "cheap")
                     return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
@@ -3193,13 +3202,13 @@ def _loop(
                 minted += 1
                 mint_left -= 1
             # GRPH-2118. A dead review adapter falls back to another configured lane.
-            review_lane = _live_lane(wave, (adapter, ""), launch_factory, adapter=adapter,
-                                     tiers=tiers, launch_for=launch_for,
+            review_lane = _live_lane(wave, (adapter, model), launch_factory, adapter=adapter,
+                                     model=model, tiers=tiers, launch_for=launch_for,
                                      launch_factory=launch_factory)
             if review_lane is None:
                 return _leave(outcome_mod.ADAPTER_DEAD, 1, review=reviews, waits=waits,
                               outside=outside)
-            _fall_back(wave, (adapter, ""), review_lane[1], "")
+            _fall_back(wave, (adapter, model), review_lane[1], "")
             review_factory, review_chosen = review_lane
             if review_chosen[0]:
                 seat = replace(seat, declare=matrix_mod.declaration(

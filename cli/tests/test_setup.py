@@ -872,6 +872,7 @@ def test_setup_installs_every_shipped_skill(tmp_path, wired):
     assert "graphban-wave" in slugs
     assert "graphban-answer" in slugs
     assert "graphban-slowdowns" in slugs and "graphban-ci-speed" in slugs  # GRPH-2988
+    assert "graphban-report" in slugs  # GRPH-3133
     for slug in slugs:
         body = setup_mod.skill_source(slug).read_text()
         for rel in setup_mod.SKILL_DEST_DIRS:
