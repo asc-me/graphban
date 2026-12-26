@@ -25,7 +25,8 @@ def upstream_config(_: User = Depends(get_current_user)):
 def upstream_report(body: UpstreamReportIn, _: User = Depends(get_current_user)):
     try:
         result = up_svc.submit_upstream(
-            type_=body.type, title=body.title, detail=body.detail, source="in-app"
+            component=body.component, type_=body.type, title=body.title,
+            detail=body.detail, source="in-app",
         )
     except ValueError as e:
         raise HTTPException(400, str(e))

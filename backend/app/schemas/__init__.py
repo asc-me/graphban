@@ -724,6 +724,9 @@ class ItemCreate(BaseModel):
     prd_section: str = ""
     question: str | None = None
     options: list[str] | None = None
+    #: GRPH-3108: what kind of decision the question asks for, and a short name for what it is about.
+    question_kind: str | None = None
+    subject: str | None = None
     #: `feature` / `fix` / `chore` (GRPH-1358). Unset takes the service default — `fix` for a
     #: `bug`-tagged item, otherwise "" (not recorded).
     kind: str | None = None
@@ -892,10 +895,13 @@ class ItemOut(ORMModel):
     @field_validator("decision", mode="before")
     @classmethod
     def _decision_public(cls, v):
-        # Strips the server-side `notify` bookkeeping from what the web reads.
+        # Strips the server-side `notify` bookkeeping from what the web reads. The kind and
+        # subject read as `waits.decision_dict` gives them: no kind is `other` (GRPH-3108).
         if not v:
             return None
-        return {k: v[k] for k in ("question", "options", "answer") if k in v}
+        out = {k: v[k] for k in ("question", "options", "subject", "answer") if v.get(k) is not None}
+        out["question_kind"] = v.get("question_kind") or "other"
+        return out
 
     @field_validator("touchpoints", "evidence", mode="before")
     @classmethod
@@ -2149,6 +2155,9 @@ class CodeForRefRow(BaseModel):
 
 
 class UpstreamReportIn(BaseModel):
+    # Required, but checked by the service rather than here, so a missing one is refused
+    # with the three values named instead of a bare 422 "field required".
+    component: str | None = None
     type: str = "feedback"
     title: str
     detail: str = ""

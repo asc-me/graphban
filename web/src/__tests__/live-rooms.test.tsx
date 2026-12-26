@@ -201,6 +201,22 @@ describe("Live rooms (GRPH-2937)", () => {
     expect(core.getByTestId("room-counts")).toHaveTextContent("2 in flight");
   });
 
+  it("prints the read's done-today count, 0 when it is 0, and not reported from an older server (GRPH-3121)", async () => {
+    const day = { since: "2026-12-25T00:00:00+00:00", timezone: "UTC" };
+    rooms.rooms = [
+      room("core", "Core", board([], { done_today: { count: 4, ...day } })),
+      room("side", "Side", board([], { done_today: { count: 0, ...day } }), "out"),
+      room("old", "Old", board([]), "out"),
+    ];
+    renderLive();
+    const counts = async (name: string) => (await roomEl(name)).getByTestId("room-counts");
+    expect(await counts("Core")).toHaveTextContent("· 4 done today ·");
+    expect(within(await counts("Core")).getByTitle("Done since 00:00 UTC")).toBeInTheDocument();
+    expect(await counts("Side")).toHaveTextContent("· 0 done today ·");
+    expect(await counts("Side")).not.toHaveTextContent("done today not reported");
+    expect(await counts("Old")).toHaveTextContent("· done today not reported ·");
+  });
+
   it("moves a ticket whose stage changed between two polls, travelling only with motion on", async () => {
     setReducedMotion(false);
     renderLive();

@@ -506,7 +506,7 @@ failure the propose-only boundary exists to prevent.
 
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
-| GET | `/api/live` | JWT | Observe Live board: humans → agents → leases → recorded PRs. `project_id` required; `user` filters. `online_agents` counts by the shell badge's `live_agents` rule (heartbeat inside the presence TTL, not quarantined): a quarantined agent is always `state: offline` and carries `quarantined: true`. JWT only, same posture as `/api/fleet/presence`. No MCP tool. |
+| GET | `/api/live` | JWT | Observe Live board: humans → agents → leases → recorded PRs. `project_id` required; `user` filters. `online_agents` counts by the shell badge's `live_agents` rule (heartbeat inside the presence TTL, not quarantined): a quarantined agent is always `state: offline` and carries `quarantined: true`. `done_today` is `{count, since, timezone}`: the project's items that reached `done` since the current day began at `since`, a UTC midnight; `user` does not narrow it. JWT only, same posture as `/api/fleet/presence`. No MCP tool. |
 | GET | `/api/live/rooms` | JWT | The Live rooms for `project_id`: that project plus every project linked to it in either direction, one link deep (a project reached only through a link of a link has no room). Removed links add nothing. Each room carries `project_id`, `name`, `direction` (`self`, `out`, `in`, `both`) and the full `/api/live` board; the home room is first. A linked project the caller cannot read is left out entirely. `served_at` is the time of the read. Same posture as `/api/live`. No MCP tool. |
 | GET | `/api/live/stages` | JWT | The Dashboard's Stage Strip for `project_id`: `stages` lists every stage in order (spec, plan, build, review, merge, release, learn) with how many online agents work at it now, composed from the Live board's own roster, and `online_agents`, the board's count of online agents (not the sum of `stages`: one agent can work at two stages, or at none). `release` is always 0. Same posture as `/api/live`. No MCP tool. |
 | GET | `/api/live/feed` | JWT | The project-wide stream: the last calls across every agent on `project_id`, newest first, each row naming `agent_id` and `agent_label`. Unattributed calls are not in it. `limit` ≤ 200. `state: never` is the empty. |
@@ -900,6 +900,11 @@ Two response fields carry a distinction the UI depends on:
 | --- | --- | --- | --- |
 | GET | `/api/reports/upstream` | JWT | Whether upstream reporting is on + where reports go |
 | POST | `/api/reports/upstream` | JWT | Forward a user-initiated Graphban issue report upstream |
+
+`POST /api/reports/upstream` takes `{component, type, title, detail}`. `component` is
+required and is one of `grph` (Graphban), `gbc` (Graphban Control) or `gbr` (the rules
+pack). A missing or unknown value answers 400 with a message naming the three, and nothing
+is sent.
 
 ## MCP
 

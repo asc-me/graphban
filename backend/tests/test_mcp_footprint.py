@@ -315,7 +315,7 @@ CEILING = 21179
 # CORE_TOKENS does not move. Three-line description, nine properties, a one-field
 # outputSchema. Subtracting the tool leaves 20965, under the old ceiling: the raise is the
 # new tool, which this guard permits. Headroom 11.
-MEASURED_TOKENS = 21168  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+MEASURED_TOKENS = 21173  # GRPH-3123: +10, report_graphban_issue gains `component` (grph/gbc/gbr) paid partly by trimming its own description and `detail`; was 21163. GRPH-3108: -5, create_item question_kind + subject paid by trimming setup_project; was 21168. P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

@@ -838,6 +838,8 @@ def create_item(
     severity: str = "",
     blocks: str | None = None,
     agent_create: bool = False,
+    question_kind: str | None = None,
+    subject: str | None = None,
     distinct_from: list | None = None,
     found_during: str | None = None,
     held: list[Item] | None = None,
@@ -855,6 +857,10 @@ def create_item(
     `kind` unset (None) takes `_default_kind(tags)`; an explicit `""` records "not recorded".
 
     `question`/`options` file it as a structured decision wait (`waits.set_decision`).
+    `question_kind` and `subject` describe that question (GRPH-3108): an unknown kind is refused,
+    and a subject with a question open on it in this project is refused (`waits.SubjectOpen`).
+    The last answered question on the subject is left in `db.info["subject_answered_before"]`
+    for the reply; it is not a column.
 
     ``commit=False`` leaves the row flushed but uncommitted so a caller can make the item
     and something that references it one transaction — `accept_request` needs the item and
@@ -888,6 +894,18 @@ def create_item(
     _check_severity(severity, kind)
     if db.get(Project, project_id) is None:
         raise ValueError(f"unknown project: {project_id!r}")
+    answered_before: Item | None = None
+    if question_kind is not None or subject is not None:
+        from app.services import waits as waits_svc
+        waits_svc.check_question_kind(question_kind)
+        subject = waits_svc.normalize_subject(subject)
+        if subject:
+            if not (question or "").strip():
+                raise ValueError(
+                    "`question_kind` and `subject` describe a question: send `question`")
+            open_q, answered_before = waits_svc.subject_questions(db, project_id, subject)
+            if open_q is not None:
+                raise waits_svc.SubjectOpen(subject, open_q)
     if through_link is not None:
         prd_id, line_id, line_defaulted = _place_through_link(
             db, project_id=project_id, kind=kind, prd_id=prd_id, line_id=line_id)
@@ -970,9 +988,9 @@ def create_item(
     )
     if _tags_carry_backport(item.tags):
         item.backport = marked_backport_column()
-    if question or options:
+    if question or options or question_kind or subject:
         from app.services.waits import set_decision
-        set_decision(item, question, options)
+        set_decision(item, question, options, question_kind=question_kind, subject=subject)
     db.add(item)
     if blocked is not None or waiter is not None:
         from app.models import Link
@@ -1038,6 +1056,10 @@ def create_item(
         harness_svc.on_bug_filed(db, item)
         if commit:
             db.commit()
+    if answered_before is not None:
+        # Reply-only, like line_defaulted (GRPH-3108): the earlier question and its answer.
+        from app.services.waits import earlier_answer
+        db.info.setdefault("subject_answered_before", {})[item.id] = earlier_answer(answered_before)
     if line_defaulted:
         # Reply-only. Not a column: a later read of the row must not say the line was
         # defaulted, and a refresh must not drop the flag before the caller serializes.

@@ -246,10 +246,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "setup_project",
         "description": (
-            "First-run bootstrap: returns an ordered, resumable checklist to take a fresh project "
-            "from empty to useful — confirm the project, build the code graph, load memories, "
-            "propose work items. Read-only guidance; each step reports done/pending/unknown from "
-            "current state, so re-run any time. Call when get_context flags an empty project."
+            # GRPH-3108: trimmed to pay for create_item's question_kind and subject.
+            "First-run bootstrap: an ordered, resumable checklist from empty to useful (project, "
+            "code graph, memories, work items). Read-only; each step reports done/pending/unknown "
+            "from current state, so re-run any time. Call when get_context flags an empty project."
         ),
         "inputSchema": {"type": "object", "properties": {"project_id": {"type": "string"}}},
     },
@@ -263,7 +263,7 @@ TOOLS: list[dict[str, Any]] = [
                 "description": {"type": "string", "description": _ITEM_BODY_DESC},
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "touchpoints": {"type": "array", "items": {"type": "string"},
-                                "description": "Files/globs it affects, e.g. backend/app/routers/*"},
+                                "description": "Files/globs it affects, e.g. app/routers/*"},
                 "effort": {"type": "integer", "description": _EFFORT_DESC},
                 # Unsent = backlog, the enum's first value; the prose saying so went to pay
                 # for `kind` below (GRPH-1358).
@@ -283,6 +283,11 @@ TOOLS: list[dict[str, Any]] = [
                 "found_during": {"type": "string"},
                 "question": {"type": "string", "description": "Asks a human."},
                 "options": {"type": "array", "items": {"type": "string"}},
+                # GRPH-3108. Unsent kind = other; an unknown one is refused, listing the
+                # kinds (a string, not an enum: the refusal carries the list). One open
+                # question per subject per project.
+                "question_kind": {"type": "string"},
+                "subject": {"type": "string"},
                 # Through a link: an item of the linking project that waits on this one.
                 # Paid for by shortening this tool's description (CORE_TOKENS).
                 "waiting_item_id": {"type": "string"},
@@ -1632,16 +1637,19 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "report_graphban_issue",
         "description": (
-            "Report a bug or idea about Graphban ITSELF (not your project) to its maintainers. "
-            "Deduped on arrival. Returns the upstream request id (or matched duplicates)."
+            "Report upstream a bug or idea about Graphban (grph), Graphban Control (gbc) or "
+            "the rules pack (gbr), not your project. Deduped on arrival."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "component": {"type": "string", "description": "Required: grph, gbc or gbr."},
                 "type": {"type": "string", "enum": _REQUEST_TYPE_ENUM, "description": "Defaults to feedback."},
                 "title": {"type": "string"},
-                "detail": {"type": "string", "description": "What happened / what you'd want. Include repro if it's a bug."},
+                "detail": {"type": "string", "description": "What happened or is wanted; repro for a bug."},
             },
+            # `component` is required, but the service refuses its absence: the generic
+            # missing-argument error would not name the three values (GRPH-3123).
             "required": ["title"],
         },
     },
@@ -4176,6 +4184,16 @@ def tool_create_item(call: ToolCall) -> Any:
     # connection's single live agent) — a schema-following agent sends no agent_id.
     is_wait = bool(args.get("question")) or any(
         str(t).strip().lower() == "wait:decision" for t in (args.get("tags") or []))
+    if str(args.get("subject") or "").strip() and not args.get("project_id") \
+            and len(set(call.readable or [])) > 1:
+        # GRPH-3108 (owner decision 2026-12-25). A subject belongs to one project; a key that
+        # sees several must say which, or the same subject could land on the wrong one.
+        raise errors.Refused(
+            422,
+            "a question with a subject names its project: this key can see "
+            f"{len(set(call.readable))} projects and the call sent no project_id",
+            rule_id="decision.subject_names_project",
+            hint=f"send project_id, one of: {', '.join(sorted(set(call.readable)))}")
     caller = _agent_for_call(db, key, args, session_id) if is_wait else None
     projects_svc.refuse_if_archived(db, pid, "create_item")  # GRPH-1955
     held: list = []
@@ -4211,41 +4229,54 @@ def tool_create_item(call: ToolCall) -> Any:
     # worker must not be able to mark `backport: stable` by omitting it.
     _bp_role, _bp_agent = fleet_svc.role_for_call(
         db, api_key=key, agent_id=args.get("agent_id"))
-    item = items_svc.create_item(
-        db,
-        commit=not is_wait,
-        actor_role=_bp_role,
-        submitted_by=fleet_svc.caller_identity(args.get("agent_id"), key),
-        distinct_from=args.get("distinct_from"),
-        found_during=args.get("found_during"),
-        held=held,
-        title=args["title"],
-        description=args.get("description", ""),
-        tags=args.get("tags", []),
-        effort=args.get("effort", 0),
-        status=args.get("status", "backlog"),
-        fidelity=args.get("fidelity", "low"),
-        kind=args.get("kind"),
-        project_id=pid,
-        touchpoints=args.get("touchpoints"),
-        prd_id=args.get("prd_id"),
-        prd_section=args.get("prd_section", ""),
-        question=args.get("question"),
-        options=args.get("options"),
-        line_id=args.get("line_id"),
-        severity=args.get("severity", ""),
-        blocks=args.get("blocks"),
-        agent_create=True,
-        reporter={"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
-        through_link=filing,
-        waiting_item_id=waiting,
-        repo=args.get("repo"),
-        # Same transaction as the item (GRPH-2788). A decision wait stays
-        # uncommitted until attach_to_claim; the key rides that commit too.
-        idempotency_key=args.get("idempotency_key") or None,
-    )
+    try:
+        item = items_svc.create_item(
+            db,
+            commit=not is_wait,
+            actor_role=_bp_role,
+            submitted_by=fleet_svc.caller_identity(args.get("agent_id"), key),
+            distinct_from=args.get("distinct_from"),
+            found_during=args.get("found_during"),
+            held=held,
+            title=args["title"],
+            description=args.get("description", ""),
+            tags=args.get("tags", []),
+            effort=args.get("effort", 0),
+            status=args.get("status", "backlog"),
+            fidelity=args.get("fidelity", "low"),
+            kind=args.get("kind"),
+            project_id=pid,
+            touchpoints=args.get("touchpoints"),
+            prd_id=args.get("prd_id"),
+            prd_section=args.get("prd_section", ""),
+            question=args.get("question"),
+            options=args.get("options"),
+            question_kind=args.get("question_kind"),
+            subject=args.get("subject"),
+            line_id=args.get("line_id"),
+            severity=args.get("severity", ""),
+            blocks=args.get("blocks"),
+            agent_create=True,
+            reporter={"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
+            through_link=filing,
+            waiting_item_id=waiting,
+            repo=args.get("repo"),
+            # Same transaction as the item (GRPH-2788). A decision wait stays
+            # uncommitted until attach_to_claim; the key rides that commit too.
+            idempotency_key=args.get("idempotency_key") or None,
+        )
+    except waits_svc.SubjectOpen as e:
+        raise errors.Refused(
+            409, str(e), rule_id="decision.one_open_per_subject",
+            hint=f"depend on {e.open_item.key}: link_items type=dependency "
+                 f"a=<the item that waits> b={e.open_item.key}",
+            target=("item", e.open_item.key)) from e
     wait_link = waits_svc.attach_to_claim(db, item, caller) if is_wait else None
     out = _item_dict(item)
+    earlier = db.info.get("subject_answered_before", {}).get(item.id)
+    if earlier is not None:
+        # GRPH-3108. Reply-only: the last answered question on this subject and its answer.
+        out["subject_answered_before"] = earlier
     if item.id in db.info.get("line_defaulted", ()):
         # GRPH-1798. Reply-only, like touchpoint_warnings: the manifest has no room
         # for another property on every item tool, and a later read does not say it.
@@ -6429,6 +6460,7 @@ def tool_report_graphban_issue(call: ToolCall) -> Any:
     args = call.args
     try:
         result = up_svc.submit_upstream(
+            component=args.get("component"),
             type_=args.get("type", "feedback"), title=args["title"],
             detail=args.get("detail", ""), source="mcp-agent",
         )

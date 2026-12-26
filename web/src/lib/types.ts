@@ -3523,6 +3523,15 @@ export interface LiveBoard {
   stages?: LiveStageCount[];
   /** GRPH-2935: each drain's latest held set, newest post first. Absent on an older server. */
   held?: LiveHeldSet[];
+  /** GRPH-3121: items that reached `done` since the current day began. Absent on an older server. */
+  done_today?: LiveDoneToday;
+}
+
+/** `since` is the day boundary the server used, in the timezone it names. */
+export interface LiveDoneToday {
+  count: number;
+  since: string;
+  timezone: string;
 }
 
 /** One held-back ticket: why the drain did not hand it out (GRPH-2935). */
