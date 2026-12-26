@@ -201,7 +201,8 @@ def test_an_expired_session_says_what_to_do_and_exits_three(home, monkeypatch, c
 
     monkeypatch.setattr("gban.cli.authenticated", dead)
     assert main(["whoami"]) == EXIT_NO_SESSION
-    assert "session expired, run `gban login`" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "refresh token revoked" in err and "\n  gban login" in err
 
 
 def test_an_unreachable_server_is_a_different_exit_code_from_an_expired_session(

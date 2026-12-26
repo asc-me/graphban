@@ -20,6 +20,7 @@ from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from gban import output as output_mod
 from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, flow as flow_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, prd as prd_mod, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
@@ -2961,11 +2962,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return COMMANDS[args.command](args)
     except NoSession as exc:
-        # Never a 401 traceback: the person needs one instruction, and this is it.
-        print(f"{PROG}: {exc.advice(PROG)}", file=sys.stderr)
+        # Never a 401 traceback: the shared layout, with the one command that fixes it.
+        _stopped(args, "the sign-in is not valid", _no_session_why(exc),
+                 output_mod.Step(f"{PROG} login", "sign in again"))
         return EXIT_NO_SESSION
     except Unreachable as exc:
-        print(f"{PROG}: {exc}", file=sys.stderr)
+        _stopped(args, "the server could not be reached", str(exc) or "no answer from the server",
+                 output_mod.Step(f"{PROG} doctor", "check the server address and your connection"))
         return EXIT_UNREACHABLE
     except Refused as exc:
         # The server's own words, unedited (D8). Its `hint` is already the machine-readable
@@ -2974,6 +2977,24 @@ def main(argv: list[str] | None = None) -> int:
         if exc.hint:
             print(f"     {exc.hint}", file=sys.stderr)
         return EXIT_REFUSED
+
+
+def _no_session_why(exc: NoSession) -> str:
+    if exc.have_key and exc.act:
+        return (f"`{PROG} {exc.act}` needs a signed-in session, not an API key; it acts as you "
+                f"and an API key names an agent")
+    return str(exc.why) or "session expired"
+
+
+def _stopped(args, reason: str, why: str, step) -> None:
+    """A command that stopped partway, printed in the shared layout (never a traceback)."""
+    cmd = str(getattr(args, "command", "") or "command")
+    out = output_mod.Output(
+        result=f"{PROG} {cmd} stopped: {reason}.",
+        problems=[output_mod.Problem(why, step)],
+        details=[output_mod.Detail("Stopped at", f"contacting the server for `{PROG} {cmd}`")],
+        next=[step])
+    print(output_mod.render(out), file=sys.stderr)
 
 
 if __name__ == "__main__":  # pragma: no cover

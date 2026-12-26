@@ -133,9 +133,9 @@ def test_main_prints_the_one_line_and_exits_no_session(home, monkeypatch, capsys
 
     monkeypatch.setitem(__import__("gban.cli", fromlist=["COMMANDS"]).COMMANDS, "doctor", verb)
     assert main(["--server", URL, "doctor"]) == client_mod.EXIT_NO_SESSION
-    err = [line for line in capsys.readouterr().err.splitlines() if "login" in line]
-    assert err == ["gban: the agent key idled out and this machine has no gban session to "
-                   "renew it from; run `gban login` on this machine"]
+    err = capsys.readouterr().err
+    assert "the agent key idled out and this machine has no gban session to renew it from" in err
+    assert "\n  gban login" in err and "Traceback" not in err
 
 
 def test_replace_agent_key_leaves_an_unstored_key_alone(home):
