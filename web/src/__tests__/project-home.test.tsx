@@ -200,6 +200,21 @@ describe("Project home", () => {
     expect(within(screen.getByTestId("activity-legend")).getByText("in review")).toBeInTheDocument();
   });
 
+  it("GRPH-3062: both columns can shrink and a long Recent activity title is truncated", async () => {
+    const { api } = await import("@/lib/api");
+    const long = "x".repeat(200);
+    vi.mocked(api.dashboard).mockResolvedValue({
+      ...dash,
+      recent_items: [{ id: "GRPH-1", title: long, status: "review", date: "Oct 22", updated_at: null, actor: "a" }],
+    } as never);
+    renderHome();
+    const title = await screen.findByText(long);
+    expect(title).toHaveClass("truncate", "min-w-0");
+    const grid = screen.getByTestId("home-columns");
+    expect(grid.className).toContain("minmax(0,1.4fr)_minmax(0,1fr)");
+    expect(screen.getByTestId("recent-activity-col")).toHaveClass("min-w-0");
+  });
+
   it("GRPH-2343: the legend names every dot colour in use, and an unattributed row says so", async () => {
     const { api } = await import("@/lib/api");
     vi.mocked(api.dashboard).mockResolvedValue({

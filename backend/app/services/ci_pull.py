@@ -39,6 +39,16 @@ often when `ci_pull_seconds` is higher, and not at all once a pass is on the
 item. A failure is not that answer: GitHub re-runs the same head, and the
 later attempt is polled on the same gap until one of them passes.
 
+A pull request merged outside the drain (GRPH-3035) is learned here too: `_poll_merges`
+asks `GET /pulls/{n}` for done items whose `waiting_to_merge` row is still open, at most
+`MERGE_READS_PER_PASS` requests a pass, under the same token and the same rate-limit
+backoff. The item never asked goes first, then the one asked longest ago (`_merge_queue`),
+so rows that never resolve do not keep the reads from the rows behind them; an item that
+costs no request (no token, not a GitHub PR) is noted without spending one. A merged or closed PR becomes a `forge:` note on the item, which ends
+the stage at GitHub's time (`flow_stages.forge_outcome`); it is not a drain merge receipt.
+A PR GitHub would not show is stored as a `merge/{item}` note naming why, and the Flow page
+leaves that item's waiting time out and counts it.
+
 The loop runs in the leader process. `/health` and the done refusal run on
 whichever worker the request hits, and a module global is true in one process
 of N (`leader.leader_lock_held` can say "not this worker" and cannot carry the
@@ -52,17 +62,19 @@ import logging
 import re
 import threading
 import time
-from datetime import timedelta
-from urllib.parse import quote
+from datetime import datetime, timedelta
+from typing import Callable
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import (CiPullNote, FlowCiJob, Installation, InstallationGrant, Item, Project,
-                        utcnow)
+from app.models import (CiPullNote, FlowCiJob, FlowStage, Installation, InstallationGrant, Item,
+                        Project, utcnow)
 from app.services import flow_ci
+from app.services import flow_stages as fs
 from app.services import items as items_svc
 
 logger = logging.getLogger("graphban.ci_pull")
@@ -88,6 +100,8 @@ ORIGIN_HOST = "cursor.com"
 #: Drains and this loop call Origin here for pull requests, commits and checks (GRPH-P136).
 ORIGIN_API = "https://api.cursor.com/v1/origin"
 ORIGIN_ADAPTER = "origin-checks"
+#: GRPH-2862. The adapter a `suite_green` read from GitLab pipelines is written under.
+GITLAB_ADAPTER = "gitlab"
 #: Conclusions that are a finished red run. `startup_failure` is GitHub's name for
 #: a job that died before it could report `failure`; leaving it out would record
 #: that job as a pass.
@@ -222,6 +236,7 @@ def reset_state() -> None:
         _backoff_until = 0.0
         _next_poll.clear()
         _origin_backoff.clear()
+        _gitlab_backoff.clear()
         _app_tokens.clear()
         _rate_recorded.clear()
         _timing_settled.clear()
@@ -251,6 +266,28 @@ def run_once(db: Session, *, now: float | None = None) -> None:
                             recover=True)
         except Exception:  # noqa: BLE001 — the pass already failed; storing it must not raise
             logger.warning("ci pull could not store the error", exc_info=True)
+    # GRPH-3035. Merges made outside the drain: its own pass, so a fault here leaves the CI
+    # verdicts above written, and a fault there does not stop this.
+    try:
+        _poll_merges(db, clock)
+    except Exception:  # noqa: BLE001 — a GitHub fault must not kill the loop
+        logger.warning("merge state pass failed", exc_info=True)
+        db.rollback()
+    # GRPH-3050. Outside items' pull requests: a push after a send-back, and a merge or close
+    # before a verdict. Its own pass, for the reason the merge pass gives.
+    try:
+        _poll_outside(db, clock)
+    except Exception:  # noqa: BLE001 — a GitHub fault must not kill the loop
+        logger.warning("outside review pass failed", exc_info=True)
+        db.rollback()
+    # GRPH-3051. Outside-review verdicts whose post to the pull request failed are posted
+    # again here; the verdict itself already stands.
+    try:
+        from app.services import pr_verdict
+        pr_verdict.retry_failed(db)
+    except Exception:  # noqa: BLE001 — a GitHub fault must not kill the loop
+        logger.warning("verdict post retry pass failed", exc_info=True)
+        db.rollback()
     # GRPH-2871. Origin heads are their own pass: no GitHub token, backoff or fault
     # holds them, and nothing in it asks GitHub.
     try:
@@ -260,6 +297,17 @@ def run_once(db: Session, *, now: float | None = None) -> None:
         try:
             _set_last_error(db, f"the box could not read Origin checks: {type(exc).__name__}",
                             recover=True)
+        except Exception:  # noqa: BLE001 — the pass already failed; storing it must not raise
+            logger.warning("ci pull could not store the error", exc_info=True)
+    # GRPH-2862. GitLab heads are their own pass too: pipelines read with the holder's
+    # token, never GitHub and never `gh`.
+    try:
+        _poll_gitlab(db, clock)
+    except Exception as exc:  # noqa: BLE001 — silence here is the failure
+        logger.warning("gitlab ci pull pass failed", exc_info=True)
+        try:
+            _set_last_error(db, f"the box could not read GitLab pipelines: "
+                                f"{type(exc).__name__}", recover=True)
         except Exception:  # noqa: BLE001 — the pass already failed; storing it must not raise
             logger.warning("ci pull could not store the error", exc_info=True)
 
@@ -556,6 +604,388 @@ def _poll_timings(db: Session, clock: float, holder_for, stopped: set) -> None:
                 _timing_settled.add(key)
 
 
+# ---- merges made outside the drain (GRPH-3035) ---------------------------------------------
+
+#: The most done items one pass asks GitHub about. A box carrying a backlog of open rows
+#: (the backfill writes one per old item) closes them over several passes, not in one burst.
+MERGE_READS_PER_PASS = 25
+#: The most done items one pass looks at. An item that costs no request (no token, a pull
+#: request that is not on GitHub) is noted without spending a read, so this is what bounds
+#: the pass's own writes.
+MERGE_LOOKS_PER_PASS = 500
+#: Seconds before the same item is asked again: an open PR, or one GitHub would not show.
+MERGE_POLL_SECONDS = 600
+MERGE_PREFIX = "the box could not read the pull request on GitHub"
+NOT_ON_GITHUB = f"{MERGE_PREFIX}: its recorded pull request is not a GitHub pull request"
+
+
+def _merge_candidates(db: Session) -> list[str]:
+    """Done items with an open `waiting_to_merge` row, oldest row first."""
+    return list(dict.fromkeys(db.scalars(
+        select(FlowStage.item_id).join(Item, Item.id == FlowStage.item_id)
+        .where(FlowStage.stage == fs.WAITING_TO_MERGE, FlowStage.ended_at.is_(None),
+               Item.status == "done")
+        .order_by(FlowStage.started_at, FlowStage.id))))
+
+
+def _merge_queue(waiting: list[str], noted: dict[str, datetime], clock: float) -> list[str]:
+    """The due items of `waiting` in the order a pass takes them: never asked first, then
+    the one asked longest ago, the older row first among equals.
+
+    Row age alone starves: a re-ask comes due after `MERGE_POLL_SECONDS`, so once more rows
+    stay unresolved than the passes of one such window can read, the oldest are due again and
+    take every read, and a row behind them is never asked. `_next_poll` is this process's
+    memory. After a restart an item nobody asked here but which carries a `merge/{item}`
+    note (`noted`: key -> when it was written) was asked by an earlier process: it goes
+    behind the items with no note, the oldest note first. An item whose PR was still open
+    leaves no note, so across a restart it reads as never asked.
+    """
+    with _lock:
+        polls = {i: _next_poll.get(fs.merge_note_key(i)) for i in waiting}
+    ranked = []
+    for row, item_id in enumerate(waiting):
+        due_at = polls[item_id]
+        if due_at is not None:
+            if clock < due_at:
+                continue
+            ranked.append(((2, due_at), row, item_id))
+            continue
+        note_at = noted.get(fs.merge_note_key(item_id))
+        if note_at is None:
+            ranked.append(((0, 0.0), row, item_id))
+        else:
+            ranked.append(((1, fs._aware(note_at).timestamp()), row, item_id))
+    ranked.sort(key=lambda entry: entry[:2])
+    return [item_id for _, _, item_id in ranked]
+
+
+def _merge_reason(problem: str) -> str:
+    """A token or route sentence, said about the pull request rather than its checks."""
+    if problem.startswith(PREFIX):
+        return MERGE_PREFIX + problem[len(PREFIX):]
+    if problem.startswith(HEAD_NOT_FOUND):
+        return MERGE_PREFIX + problem[len(HEAD_NOT_FOUND):]
+    return problem
+
+
+def _parse_time(value) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        return None
+
+
+def pull_outcome(body: dict) -> tuple[str, datetime] | None:
+    """`(merged|closed, when)` from a `GET /pulls/{n}` body; None for a PR still open."""
+    merged = _parse_time(body.get("merged_at"))
+    if merged is not None:
+        return fs.FORGE_MERGED, merged
+    if str(body.get("state") or "") == "closed":
+        closed = _parse_time(body.get("closed_at"))
+        if closed is not None:
+            return fs.FORGE_CLOSED, closed
+    return None
+
+
+def _poll_merges(db: Session, clock: float) -> None:
+    """Ask GitHub whether the recorded PRs of done, unmerged items have merged or closed."""
+    if clock < _read_backoff():
+        return
+    waiting = _merge_candidates(db)
+    # A note for an item that is no longer waiting is stale: its row closed some other way.
+    keep = {fs.merge_note_key(i) for i in waiting}
+    noted: dict[str, datetime] = {}
+    stale: list[str] = []
+    for note_key, at in db.execute(select(CiPullNote.key, CiPullNote.updated_at).where(
+            CiPullNote.key.like(f"{fs.MERGE_NOTE_PREFIX}%"))):
+        if note_key in keep:
+            noted[note_key] = at
+        else:
+            stale.append(note_key)
+    if stale:
+        db.execute(delete(CiPullNote).where(CiPullNote.key.in_(stale)))
+        db.commit()
+    queue = _merge_queue(waiting, noted, clock)[:MERGE_LOOKS_PER_PASS]
+    origin: dict[str, bool] = {}
+    holders: dict[tuple[str, str, str], _Holder] = {}
+    gap = max(_poll_gap(), float(MERGE_POLL_SECONDS))
+    reads = 0
+
+    def asked(note_key: str) -> None:
+        with _lock:
+            _next_poll[note_key] = clock + gap
+
+    for item_id in queue:
+        item = db.get(Item, item_id)
+        if item is None:
+            continue
+        key = fs.merge_note_key(item.id)
+        project_id = str(item.project_id or "")
+        if project_id not in origin:
+            origin[project_id] = bool(_origin_projects(db, {item.project_id}))
+        # The PR the item records NOW (`flow_stages.waited_pr_url`), the one the stage record
+        # reads the answer back for: a reopened item's newest PR, not the first it ever had.
+        url = fs.waited_pr_url(item)
+        match = _GH_PR.search(url or "")
+        if match is None or origin[project_id]:
+            asked(key)
+            _upsert(db, key, NOT_ON_GITHUB)
+            db.commit()
+            continue
+        owner, repo, number = match.group(1), match.group(2), match.group(3)
+        hk = (project_id, owner.lower(), repo.lower())
+        if hk not in holders:
+            holders[hk] = _github_token(db, hk[0], owner, repo)
+        holder = holders[hk]
+        if holder.backoff:
+            # A spent budget is not a PR nobody can read: nothing is noted, the item keeps
+            # its place in the queue, and nothing more is asked until the reset.
+            _set_backoff(clock + holder.backoff)
+            _record_rate_limit(db, f"app:{hk[1]}/{hk[2]}", holder.rate, holder.backoff)
+            return
+        if holder.problem:
+            asked(key)
+            _upsert(db, key, _merge_reason(holder.problem))
+            db.commit()
+            continue
+        if reads >= MERGE_READS_PER_PASS:
+            # This pass's requests are spent. The item was not asked, so it stays ahead of
+            # everything asked in this pass and is first in a later one.
+            break
+        # A redirect (a renamed repository, GRPH-3083) is a request too: it counts.
+        got, fault, spent = _send_counted(
+            f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}", holder.token,
+            budget=MERGE_READS_PER_PASS - reads)
+        reads += spent
+        if fault is not None and fault.spent_out:
+            # Cut short by the budget, not answered: noted nothing, first in a later pass.
+            break
+        if fault is not None:
+            if fault.backoff:
+                _set_backoff(clock + fault.backoff)
+                _record_rate_limit(db, holder.key or _LEGACY, fault.rate, fault.backoff)
+                return
+            asked(key)
+            if fault.status == 401:
+                _forget_holder_token(db, holder)
+            reason = (f"{MERGE_PREFIX}: GitHub answered {fault.status}" if fault.status
+                      else _merge_reason(fault.problem))
+            _upsert(db, key, reason)
+            db.commit()
+            continue
+        asked(key)
+        _clear_observation(db, key)
+        seen = pull_outcome(got[0])
+        if seen is None:
+            continue  # still open: its waiting time counts as it does today
+        state, at = seen
+        # A note, not a merge receipt: the drain did not make this merge.
+        items_svc.update_item(db, item.id, evidence=[{
+            "kind": "note", "detail": fs.forge_note(number, state, at), "url": url}])
+
+
+# ---- outside items (GRPH-3050, GRPH-P149 "Outside items and the drains") -------------------
+#
+# An item `request_review` filed for a pull request built somewhere else. Its builder fixes a
+# send-back where it was built and pushes to the same pull request, so a new head there is
+# what returns the item to review: no drain builds it and no tool call announces the push.
+# This pass reads `GET /pulls/{n}` for every outside item not yet closed, including bounced
+# ones (no longer in `review`, so `_candidates` never sees them), and the PR's state with it.
+
+#: GitHub reads this pass makes at most, so a project with many outside items cannot spend
+#: the rate limit the CI pass above shares.
+OUTSIDE_READS_PER_PASS = 25
+OUTSIDE_NOTE_PREFIX = "outside/"
+#: The blocker an outside item carries once its send-backs reach the limit. A person clearing
+#: it (or moving the item to review) is the release.
+OUTSIDE_HOLD = ("outside review: sent back {n} times; a new push does not return it to "
+                "review until a person releases it (clear this blocker)")
+_OUTSIDE_OPEN = ("review", "next", "in_progress", "backlog", "blocked")
+
+
+def _outside_candidates(db: Session) -> list[Item]:
+    """Outside items with a pull request that are not closed, oldest first."""
+    rows = db.scalars(select(Item).where(Item.status.in_(_OUTSIDE_OPEN),
+                                         Item.github_url.isnot(None))
+                      .order_by(Item.created_at, Item.id)).all()
+    return [it for it in rows if items_svc.is_outside(it) and _GH_PR.search(it.github_url or "")]
+
+
+def _outside_note(item: Item, detail: str) -> None:
+    item.evidence = items_svc.append_evidence(item.evidence, [{
+        "kind": "note", "detail": detail, "url": item.github_url or ""}])
+
+
+def close_not_reviewed(db: Session, item: Item, state: str, at: datetime | None,
+                       head: str = "", *, defer: Callable) -> None:
+    """The pull request merged or closed before a verdict: the item closes as not reviewed.
+
+    `done` with `resolution.kind = not_reviewed`, and no reviewer, so it never reads as
+    signed off. A request after the pull request is reopened restarts the review
+    (`outside_review.request_review`)."""
+    pr = dict(item.pr or {})
+    if head:
+        pr["head"] = head
+    pr["closed"] = state
+    item.pr = pr
+    item.reviewed_by = None
+    item.reviewed_by_capabilities = None
+    item.review_claimed_by = None
+    item.review_claimed_at = None
+    item.claimed_by = None
+    item.claimed_at = None
+    item.bounce_pinned_to = None
+    item.bounce_pinned_until = None
+    item.blocker = ""
+    # Through `update_item`, the one gated writer of `done` (test_gated_completion): a
+    # resolution is its closure without delivery, which needs no attestation and is never
+    # a sign-off.
+    # `defer` holds what closing sets off (the model calls `update_item` makes once an item
+    # is done) until the pass has read every pull request and committed: run inline, they
+    # can take minutes and would hold up the pass that reads CI.
+    items_svc.update_item(
+        db, item.id, defer=defer, status="done",
+        resolution={"kind": items_svc.NOT_REVIEWED, "pr_state": state,
+                    "at": at.isoformat() if at else None,
+                    "reason": f"the pull request was {state} before a verdict"},
+        evidence=[{"kind": "note", "url": item.github_url or "",
+                   "detail": f"outside review: the pull request was {state} before a "
+                             "verdict; closed as not reviewed, with no sign-off"}])
+
+
+def _back_to_review(item: Item, head: str) -> None:
+    pr = dict(item.pr or {})
+    pr["head"] = head
+    item.pr = pr
+    item.status = "review"
+    item.blocker = ""
+    item.claimed_by = None
+    item.claimed_at = None
+    item.assignee = ""
+    item.bounce_pinned_to = None
+    item.bounce_pinned_until = None
+    item.review_claimed_by = None
+    item.review_claimed_at = None
+    item.review_takes = 0
+    _outside_note(item, f"outside review: a push to the pull request after the send-back; "
+                        f"back to review, head is {head}")
+
+
+def apply_outside_pull(db: Session, item: Item, *, head: str,
+                       outcome: tuple[str, datetime] | None, defer: Callable) -> str:
+    """Act on one read of an outside item's pull request. Returns what happened:
+    `closed`, `returned`, `held`, `recorded` or `unchanged`. Does not commit."""
+    if item.status == "done":
+        return "unchanged"
+    if outcome is not None:
+        close_not_reviewed(db, item, outcome[0], outcome[1], head, defer=defer)
+        return "closed"
+    pr = dict(item.pr or {})
+    if not head:
+        return "unchanged"
+    if item.status == "review":
+        if pr.get("head") == head:
+            return "unchanged"
+        pr["head"] = head
+        item.pr = pr
+        return "recorded"
+    # Sent back. The head it was sent back at, or the first one read after, is the baseline.
+    bounced = str(pr.get("bounced_head") or "")
+    if not bounced:
+        pr["bounced_head"] = head
+        item.pr = pr
+        return "recorded"
+    if head == bounced:
+        return "unchanged"
+    n = int(pr.get("bounces") or 0)
+    if n >= items_svc.OUTSIDE_BOUNCE_LIMIT and int(pr.get("released_for") or 0) < n:
+        hold = OUTSIDE_HOLD.format(n=n)
+        if int(pr.get("held_for") or 0) == n and (item.blocker or "") != hold:
+            # The hold was written for these send-backs and a person took it off.
+            pr["released_for"] = n
+            item.pr = pr
+        else:
+            if (item.blocker or "") != hold:
+                pr["held_for"] = n
+                item.pr = pr
+                item.blocker = hold
+                _outside_note(item, f"outside review: a push after send-back {n} waits "
+                                    "for a person before it is reviewed again")
+            return "held"
+    _back_to_review(item, head)
+    return "returned"
+
+
+def _poll_outside(db: Session, clock: float) -> None:
+    """Read the pull request of every open outside item; see `apply_outside_pull`.
+
+    What a close sets off is collected and run only once the whole pass has finished and
+    committed, also when it stops early for a rate limit, each job on its own: a job that
+    fails is logged and neither stops the others nor undoes a close."""
+    committed: list = []
+    try:
+        _read_outside(db, clock, committed)
+    finally:
+        for job in committed:
+            try:
+                job()
+            except Exception:  # noqa: BLE001 - the close is committed; this cannot undo it
+                logger.warning("outside review: work set off by a close failed", exc_info=True)
+
+
+def _read_outside(db: Session, clock: float, committed: list) -> None:
+    """The reads of `_poll_outside`. A close's jobs reach `committed` only after its commit."""
+    if clock < _read_backoff():
+        return
+    holders: dict[tuple[str, str, str], _Holder] = {}
+    reads = 0
+    for item in _outside_candidates(db):
+        key = f"{OUTSIDE_NOTE_PREFIX}{item.id}"
+        if not _due(key, clock):
+            continue
+        if reads >= OUTSIDE_READS_PER_PASS:
+            break
+        owner, repo, number = _GH_PR.search(item.github_url or "").groups()
+        hk = (str(item.project_id or ""), owner.lower(), repo.lower())
+        if hk not in holders:
+            holders[hk] = _github_token(db, hk[0], owner, repo)
+        holder = holders[hk]
+        if holder.backoff:
+            _set_backoff(clock + holder.backoff)
+            _record_rate_limit(db, f"app:{hk[1]}/{hk[2]}", holder.rate, holder.backoff)
+            return
+        _mark_polled(key, clock)
+        if holder.problem:
+            _upsert(db, key, holder.problem)
+            db.commit()
+            continue
+        reads += 1
+        got, fault = _send(f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}",
+                           holder.token)
+        if fault is not None:
+            if fault.backoff:
+                _set_backoff(clock + fault.backoff)
+                _record_rate_limit(db, holder.key or _LEGACY, fault.rate, fault.backoff)
+                return
+            if fault.status == 401:
+                _forget_holder_token(db, holder)
+            _upsert(db, key, f"outside review: GitHub answered {fault.status}"
+                    if fault.status else fault.problem)
+            db.commit()
+            continue
+        _clear_observation(db, key)
+        body = got[0] if isinstance(got[0], dict) else {}
+        head = _nested_sha(body.get("head"))
+        pending: list = []
+        apply_outside_pull(db, item, head=head, outcome=pull_outcome(body),
+                           defer=pending.append)
+        db.commit()
+        committed.extend(pending)
+
+
 # ---- the GitHub holder (GRPH-2857, GRPH-P136 "GitHub") -------------------------------------
 #
 # The box mints, or pulls, a repository-scoped token valid at most one hour, and every GitHub
@@ -777,8 +1207,10 @@ class _Fetched:
                  backoff: float = 0.0, stop: bool = False, forbidden: bool = False,
                  noun: str = "check-runs", one: str = "check", run_ref: str = "",
                  status: int = 0, rate: dict | None = None,
-                 workflows: list | None = None):
+                 workflows: list | None = None, spent_out: bool = False):
         self.runs = runs
+        #: The request budget ran out mid redirect chain: nothing was learned (GRPH-3083).
+        self.spent_out = spent_out
         #: The head's workflow runs when this route read them, so `_owed` need not again.
         self.workflows = workflows
         #: Set on a rate-limit answer: `{"limit", "reset"}` read off its headers.
@@ -896,16 +1328,72 @@ def _fetch_check_runs(owner: str, repo: str, sha: str, token: str) -> _Fetched:
     return _Fetched(runs=collected, backoff=_backoff_seconds(last_headers))
 
 
+#: Redirect statuses GitHub answers a renamed or transferred repository with (GRPH-3083).
+_REDIRECTS = frozenset({301, 302, 307, 308})
+#: The most redirects one read follows. GitHub answers a rename with one; a longer chain is
+#: a loop or something that is not GitHub's rename, and is reported, not chased.
+MAX_REDIRECTS = 3
+#: The only place a redirect is followed to: the token is never sent anywhere else.
+_API_ORIGIN = ("https", "api.github.com")
+
+
 def _send(url: str, token: str):
     """One authenticated GET: `((body, headers), None)` on a 200 carrying a JSON
-    object, else `(None, _Fetched)` holding the sentence for what GitHub answered."""
+    object, else `(None, _Fetched)` holding the sentence for what GitHub answered.
+    A redirect to another api.github.com path is followed (see `_send_counted`)."""
+    got, fault, _spent = _send_counted(url, token)
+    return got, fault
+
+
+def _send_counted(url: str, token: str, budget: int | None = None):
+    """`_send`, also returning how many requests it spent.
+
+    A 301/302/307/308 whose `Location` is another `https://api.github.com/` path is followed
+    with the same token, at most `MAX_REDIRECTS` times. A redirect anywhere else is not
+    followed — the token stays on api.github.com — and is the answer, by its status. `budget`
+    caps the requests spent, the first included: a chain cut short by it returns a fault
+    with `spent_out` set, which is no answer about the URL at all."""
+    spent = 0
+    hops = 0
+    while True:
+        if budget is not None and spent >= budget:
+            return None, _Fetched(problem=f"{PREFIX}: this pass's requests are spent",
+                                  spent_out=True), spent
+        spent += 1
+        got, fault, location = _send_once(url, token)
+        if location is None:
+            return got, fault, spent
+        target = urljoin(url, location)
+        parts = urlsplit(target)
+        if (parts.scheme, (parts.hostname or "").lower()) != _API_ORIGIN or parts.port:
+            return None, fault, spent
+        if hops >= MAX_REDIRECTS:
+            return None, _Fetched(
+                # No status: the chain, not any one answer, is what is reported.
+                problem=f"{PREFIX}: GitHub redirected more than {MAX_REDIRECTS} times"), spent
+        hops += 1
+        url = target
+
+
+def _send_once(url: str, token: str):
+    """One request. A redirect comes back as its fault plus its `Location`; else the
+    location is None."""
     try:
         resp = httpx.get(url, headers=_headers(token), timeout=_FETCH_TIMEOUT)
     except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
         return None, _Fetched(
-            problem=f"the box could not read GitHub checks: {type(exc).__name__}")
+            problem=f"the box could not read GitHub checks: {type(exc).__name__}"), None
     headers = _header_map(resp)
     status = int(getattr(resp, "status_code", 0) or 0)
+    if status in _REDIRECTS and headers.get("location"):
+        return None, _Fetched(
+            problem=f"the box could not read GitHub checks: GitHub answered {status}",
+            status=status), headers["location"]
+    got, fault = _answer(resp, headers, status)
+    return got, fault, None
+
+
+def _answer(resp, headers: dict, status: int):
     if status == 200:
         try:
             body = resp.json()
@@ -1384,6 +1872,9 @@ def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tup
     unknown: list[tuple] = []
     origin = _origin_projects(db, {item.project_id for item in rows})
     projects: dict[str, str] = {}
+    lab_projects: dict[str, str] = {}
+    from app.services import gitlab as gitlab_svc
+    lab_hosts = gitlab_svc.gitlab_hosts(db) if rows else set()
     for item in rows:
         if item.project_id in origin:
             # GRPH-2872. A project whose repo_url is on Origin named Origin as the source
@@ -1397,6 +1888,10 @@ def _candidates(db: Session) -> tuple[list[tuple[Item, str, str, str]], list[tup
         if origin_repo(db, item, projects):
             # GRPH-2871. The repository is on Cursor Origin: a green GitHub
             # Actions conclusion does not attest its head, so GitHub is not asked.
+            continue
+        if gitlab_repo(db, item, lab_projects, lab_hosts):
+            # GRPH-2862. The repository is on GitLab: its pipelines attest its head
+            # (`_poll_gitlab`), never a GitHub run on a mirror's pull request.
             continue
         sha = _head(item)
         if not sha:
@@ -1877,3 +2372,143 @@ def _fetch_origin(owner: str, name: str, sha: str, token: str) -> _Fetched:
     if not isinstance(runs, list):
         return _Fetched(problem="the box could not read Origin checks: bad response")
     return _Fetched(runs=runs, noun="Origin check-runs")
+
+
+# ---- GitLab (GRPH-2862, GRPH-P136 "GitLab") -------------------------------------------------
+#
+# A repository on `gitlab.com`, or on any other GitLab host a person named on an installation,
+# has its pipelines read from GitLab for the head commit, with the token the installation's
+# holder gives (`installation_sync.forge_token`: this box mints when it holds the service
+# account's token, the org mints otherwise). The verdict is the same `suite_green`
+# attestation, under the `gitlab` adapter. A missing token writes nothing and names the holder.
+
+#: Per-installation GitLab backoff, on the poll clock. No GitLab call for it while inside.
+_gitlab_backoff: dict[str, float] = {}
+GITLAB_NOT_INSTALLED = (
+    "the box could not read GitLab pipelines: {repo} is on GitLab and no GitLab installation "
+    "is granted on it, so there is no holder to ask for a token and nothing attests its head")
+
+
+def gitlab_repo(db: Session, item, projects: dict[str, str] | None = None,
+                hosts: set[str] | None = None) -> str:
+    """The normalized `host/group/…/project` when `item`'s repository is on GitLab, else "".
+
+    The item's own `repo`, or its project's `repo_url` when it names none."""
+    from app.services import gitlab
+    from app.services import projects as projects_svc
+
+    raw = (getattr(item, "repo", None) or "").strip()
+    if not raw:
+        cache = projects if projects is not None else {}
+        if item.project_id not in cache:
+            project = db.get(Project, item.project_id)
+            cache[item.project_id] = (project.repo_url if project is not None else "") or ""
+        raw = cache[item.project_id]
+    try:
+        repo = projects_svc.normalize_repo_url(raw) or ""
+    except ValueError:
+        return ""
+    if hosts is None:
+        hosts = gitlab.gitlab_hosts(db)
+    host, _, path = repo.partition("/")
+    return repo if repo and "/" in path and host in hosts else ""
+
+
+def _gitlab_candidates(db: Session) -> list[tuple[Item, str, str]]:
+    """Review items on a GitLab repository with a recorded head and no passing `suite_green`
+    there: `(item, head, repo)`."""
+    from app.services import gitlab
+
+    rows = db.scalars(select(Item).where(Item.status == "review")).all()
+    out: list[tuple[Item, str, str]] = []
+    projects: dict[str, str] = {}
+    hosts = gitlab.gitlab_hosts(db) if rows else set()
+    for item in rows:
+        repo = gitlab_repo(db, item, projects, hosts)
+        if not repo:
+            continue
+        sha = _head(item)
+        if not sha or _answered(item, sha):
+            continue
+        out.append((item, sha, repo))
+    return out
+
+
+def _poll_gitlab(db: Session, clock: float, *,
+                 transport: httpx.BaseTransport | None = None) -> None:
+    from app.services import gitlab, installation_sync
+
+    known = _gitlab_candidates(db)
+    if not known:
+        return
+    groups: dict[str, list[tuple[Item, str]]] = {}
+    meta: dict[str, tuple[str, str, str]] = {}
+    for item, exact, repo in known:
+        key = f"{repo}@{exact.lower()}"
+        if key not in groups:
+            groups[key] = []
+            meta[key] = (repo, exact.lower(), item.project_id)
+        groups[key].append((item, exact))
+
+    problems: list[str] = []
+    for key, members in groups.items():
+        if not _due(key, clock):
+            continue
+        repo, sha, project_id = meta[key]
+        inst = gitlab.installation_for(db, project_id, repo)
+        if inst is None:
+            sentence = GITLAB_NOT_INSTALLED.format(repo=repo)
+            _blame_groups(db, {key: members}, sentence)
+            problems.append(sentence)
+            continue
+        with _lock:
+            until = _gitlab_backoff.get(inst.id, 0.0)
+        if clock < until:
+            continue
+        _mark_polled(key, clock)
+        minted = installation_sync.forge_token(db, installation_id=inst.id, repo=repo)
+        if minted.status != "ok" or not minted.token:
+            # No token: nothing is read and nothing is written. The holder is named, and no
+            # other credential (a stored copy, `gh`, GitHub) is tried in its place.
+            if minted.reason in ("rate_limited", gitlab.RATE_LIMITED):
+                with _lock:
+                    _gitlab_backoff[inst.id] = max(_gitlab_backoff.get(inst.id, 0.0),
+                                                   clock + 60.0)
+            why = minted.reason or minted.status
+            if minted.detail:
+                why = f"{why}: {minted.detail}"
+            sentence = (f"the box could not read GitLab pipelines: no token from the holder "
+                        f"({gitlab.holder_words(db, inst)}) for {repo} ({why})")
+            _blame_groups(db, {key: members}, sentence)
+            problems.append(sentence)
+            continue
+        read = gitlab.read_pipeline(repo, sha, minted.token, transport=transport)
+        if read.status == 401:
+            installation_sync.forget_token(db, installation_id=inst.id, repo=repo)
+        if read.unreachable:
+            # GRPH-2863: the project is `unreachable` for the token, with that reason — never
+            # an empty pipeline list. The grant says so and the cached token is dropped.
+            installation_sync.forget_token(db, installation_id=inst.id, repo=repo)
+            gitlab.mark_unreachable(db, inst, repo)
+        if read.backoff:
+            with _lock:
+                _gitlab_backoff[inst.id] = max(_gitlab_backoff.get(inst.id, 0.0),
+                                               clock + read.backoff)
+        if read.jobs is None:
+            _blame_groups(db, {key: members}, read.problem)
+            problems.append(read.problem)
+            continue
+        verdict = judge(read.jobs, noun="GitLab pipeline jobs", one="job",
+                        run_ref=read.run_ref)
+        if verdict.kind in ("pass", "fail"):
+            for item, exact in members:
+                _store_timings(db, item, exact, read.jobs)
+                _write(db, item, exact, verdict, adapter=GITLAB_ADAPTER)
+            _clear_observation(db, key)
+        else:
+            sentence = verdict.sentence.replace("GitHub checks", "GitLab pipelines")
+            _blame_groups(db, {key: members}, sentence)
+    if problems:
+        row = db.get(CiPullNote, LAST_ERROR_KEY)
+        if row is None or not row.body:
+            _set_last_error(db, problems[0])

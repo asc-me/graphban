@@ -757,3 +757,100 @@ def require_prd_key_item_write(db: Session, key: ApiKey, tool: str, args: dict) 
             403, f"api key {key.name!r} is limited to PRD {key.prd_id} and cannot {what}",
             rule_id=PRD_KEY_RULE,
             hint="this key writes only its own PRD; pass its PRD or ask the PRD's owner")
+
+
+# ── Review-seat keys (GRPH-3087, P149 "Running code from outside") ──────────────────────
+#
+# A key bound to ONE review-only enrolment and ONE item, for a reviewer running next to
+# outside code. If that code is hostile, the most it can take is the seat and the model
+# credential, and both can be revoked. So the key registers only on its own seat and then
+# makes only a reviewer's calls on its own item; every other tool is refused by name here,
+# whether or not the manifest advertises it.
+
+REVIEW_SEAT_KEY_RULE = "keys.review_seat_limited"
+
+#: Reads `gbfleet up` makes before a child exists. All three are answered from this key's
+#: own seat only (`mcp_server._review_seat_answer`).
+REVIEW_SEAT_KEY_ROSTER = frozenset({"fleet_status", "propose_allocation"})
+REVIEW_SEAT_KEY_STARTUP = REVIEW_SEAT_KEY_ROSTER | {"get_context"}
+#: A reviewer's reads, each limited to its own item (or that item's PRD).
+REVIEW_SEAT_KEY_READS = frozenset({"get_item_details", "get_prd"})
+#: A reviewer's acts. Each needs the agent this key registered on its seat.
+REVIEW_SEAT_KEY_ACTS = frozenset({"claim_review", "heartbeat", "sign_off", "bounce",
+                                  "report_entitlement_event"})
+REVIEW_SEAT_KEY_TOOLS = (REVIEW_SEAT_KEY_STARTUP | REVIEW_SEAT_KEY_READS
+                         | REVIEW_SEAT_KEY_ACTS | {"register_agent"})
+
+
+def _review_refused(key: ApiKey, why: str, hint: str | None = None) -> NoReturn:
+    raise Refused(403, f"api key {key.name!r} is limited to one review seat and one item; "
+                  f"{why}", rule_id=REVIEW_SEAT_KEY_RULE,
+                  hint=hint or "this key reviews only its own item, on its own seat")
+
+
+def review_seat_agent(db: Session, key: ApiKey, agent_id: str | None) -> Agent | None:
+    """The agent this review-seat key registered on its own seat, if `agent_id` names it."""
+    if not agent_id:
+        return None
+    agent = db.get(Agent, agent_id)
+    if (agent is None or agent.api_key_id != key.id
+            or agent.enrolment_id != key.review_seat_id):
+        return None
+    return agent
+
+
+def require_review_seat_key_call(db: Session, key: ApiKey, tool: str, args: dict,
+                                 agent_id: str | None) -> None:
+    """Refuse any MCP call a review-seat key may not make. An ordinary key returns at once.
+
+    `agent_id` is the caller as the dispatcher resolved it (the explicit `agent_id`, else
+    the single live agent on the connection). An explicit `agent_id` naming any other
+    agent is refused, so the key cannot act as an agent registered elsewhere.
+    """
+    if not key.review_seat_id:
+        return
+    from app.services import keys as keys_svc
+
+    if tool not in REVIEW_SEAT_KEY_TOOLS:
+        _review_refused(key, f"{tool} is not a reviewer's call on that item")
+    named = args.get("agent_id")
+    if isinstance(named, str) and named and review_seat_agent(db, key, named) is None:
+        _review_refused(key, f"agent {named!r} is not the agent this key registered on "
+                        "its seat", hint="pass the agent_id register_agent returned")
+    if tool == "register_agent":
+        code = args.get("enrolment_code")
+        if not isinstance(code, str) or not code.strip():
+            _review_refused(key, "register_agent needs this key's enrolment_code",
+                            hint="register_agent with the seat this key was minted for")
+        from app.models import Enrolment
+        from app.services.fleet import _hash_code
+
+        seat = db.scalar(select(Enrolment).where(Enrolment.code_hash == _hash_code(code)))
+        if seat is None or seat.id != key.review_seat_id:
+            _review_refused(key, "that enrolment code is not this key's seat",
+                            hint="register_agent with the seat this key was minted for")
+        return
+    if tool in REVIEW_SEAT_KEY_STARTUP:
+        return
+    item = db.get(Item, key.review_item_id) if key.review_item_id else None
+    if tool == "get_prd":
+        ref = args.get("prd_id")
+        stored = (keys_svc.resolve_prd_in(db, ref, item.project_id)
+                  if item is not None and isinstance(ref, str) and ref else None)
+        if item is None or not item.prd_id or stored != item.prd_id:
+            _review_refused(key, "get_prd reads only the PRD of the item this key reviews")
+        return
+    if tool in REVIEW_SEAT_KEY_ACTS and review_seat_agent(db, key, agent_id) is None:
+        _review_refused(key, f"{tool} needs the agent this key registered on its seat",
+                        hint="register_agent with this key's seat and pass the agent_id it "
+                             "returns")
+    if tool in ("claim_review", "report_entitlement_event"):
+        # claim_review narrows itself to this key's item (`fleet.claim_review`).
+        return
+    ref = args.get("id")
+    if tool == "heartbeat" and not ref:
+        return
+    stored = keys_svc.resolve_item(db, ref) or ref if isinstance(ref, str) and ref else None
+    if item is None or stored != item.id:
+        _review_refused(key, f"{tool} acts only on the item this key reviews"
+                        + (f" ({item.key})" if item is not None else ""))

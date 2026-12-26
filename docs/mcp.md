@@ -120,8 +120,53 @@ mcp_servers:
 }
 ```
 
-Every client authenticates the same way: the key in an `X-API-Key` header (or
+Every client above authenticates the same way: the key in an `X-API-Key` header (or
 `Authorization: Bearer`), against a URL reachable **from where the agent runs**.
+
+### Connecting by address and signing in (GRPH-P148)
+
+A client that has no place for a header — one whose "Add MCP server" form takes only a name
+and an address, and offers **Sign In** — connects by address instead:
+
+1. Give the client the box's MCP sign-in address with `/api/mcp` on the end, for example
+   `https://graphban.local:8443/api/mcp`. It must be `https://` and carry nothing in the query
+   string. The address is the one under **Settings → This box → HTTPS → MCP sign-in address**
+   ([https.md](https.md#the-mcp-sign-in-address)); over plain HTTP there is no sign-in.
+2. The client finds the sign-in documents from the 401 and opens the approval page in your
+   browser. Sign in to Graphban there if you are not already.
+3. Check the client's name (it is the client's own, not verified) and its return address, pick
+   **one** project, and choose read-only (the default) or read and write. Write is offered only
+   on a project you can write to.
+4. The client gets a 30-minute access token and renews it by itself. A connection unused for 30
+   days ends, and you are told 7 days before.
+
+A signed-in client acts as you, in the one project you picked, with the access you chose. It
+holds no planner, worker or reviewer role ([below](#tool-tiers)). Fleet supervisors, seats and CI
+keep using API keys.
+
+**Trusting a box with its own certificate authority.** A self-hosted box on its own
+certificate (tier 1 in [https.md](https.md#the-three-tiers)) is trusted by nothing until you
+install its authority, `graphban-box-ca.crt` from **Settings → This box → HTTPS** or
+`/api/https/ca.crt`. Install it on every device that takes part in the sign-in, following
+[https.md](https.md#trusting-the-box-on-each-device-tier-1):
+
+- **the machine that runs the client** — it calls `/api/mcp` and the token endpoint, and fails
+  with a certificate error until it trusts the box. A client that bundles its own certificate
+  store (Node-based clients, for example) may ignore the system store: point it at the file,
+  e.g. `NODE_EXTRA_CA_CERTS=/path/to/graphban-box-ca.crt` for a Node client;
+- **the device whose browser shows the approval page** — if you open the sign-in link on a
+  phone, the phone must trust the box too.
+
+A box on an uploaded or Let's Encrypt certificate (tiers 2 and 3) needs none of this.
+
+**Managing connections.** **Settings → API Keys → Connected clients** lists each connection
+beside your keys: the client, the person who approved it, the project, its access (read, or
+read and write) and when it was last used. You see the connections you approved and, on a
+project you own or administer, everybody's. **End** stops it at once: its access token fails on
+the client's next call, and its refresh token and any unused code stop working too. Only the
+person who approved a connection, or an owner or admin of its project, can end it
+(`keys.signin_end_connection`). The endpoints are `GET /api/oauth/connections` and
+`DELETE /api/oauth/connections/{id}`, signed-in session only ([api-reference.md](api-reference.md)).
 
 ## Tool tiers
 
@@ -153,7 +198,7 @@ Settings → API keys. `fleet.mint` gives a planner credential the `fleet` tier 
 operator can restore the pre-tiering manifest for a whole deployment with
 `MCP_DEFAULT_TOOL_TIERS=prd,codegraph,fleet,misc` — see [configuration.md](configuration.md).
 
-## The 96 tools
+## The 97 tools
 
 The manifest you receive is gated twice. **By scope** (AL-78): a key without `write` is not
 shipped the mutating tools it would only be refused on. **By role** (PRD-17 D-b): a key whose
@@ -191,7 +236,7 @@ them as `outstanding_questions`. Only a key that can write the PRD's project lea
 The one-shot editor command (`POST /api/prds/{id}/ai` with `command=grill`) stays on the
 body-only prompt, which has no transcript and cannot know when to stop.
 
-**Every tool argues its role gate** (GRPH-516). 34 of the 96 tools are role-gated; the other
+**Every tool argues its role gate** (GRPH-516). 34 of the 97 tools are role-gated; the other
 59 are callable by every role. That was a *default* rather than a decision — `TOOLS` has had a
 completeness guard forcing each new tool to be classified as a quality gate or an authority
 one, and `TOOL_ROLES` had no equivalent, so forty tools arrived at "open to everyone" without
@@ -364,6 +409,19 @@ mint, so the manifest cannot go stale; an active role changes under a live conne
 this endpoint has no channel to push a replacement. Either way the **call gate** is the
 enforcement point — a manifest can only fail to mention a tool, while the gate refuses it.
 
+**A signed-in client holds no role** (GRPH-3073, GRPH-P148). The credential an MCP sign-in
+mints (`origin: oauth`) reports `eligible_roles: []` in `get_context`; on every other key an
+empty role list still means every role. It gets the core tools only; the tool that asks for an
+outside review joins them when GRPH-P149 ships it. It cannot join a fleet, claim work, sign off work or send work back, so an app
+can never approve work it asked to have reviewed: `register_agent`, `claim_next`,
+`next_cluster`, `claim_cluster`, `claim_review`, `sign_off`, `bounce`, `release_item` and
+`delegate`, and every tool a role gates (`mint_enrolment`, `assign_role`, `retire_wave` among
+them), are left out of its tool list and refused when called, whatever `agent_id` it names.
+`update_item` may not write `done` or the branch for it. Each refusal names the rule
+`keys.signin_core_tools` and says that a signed-in client cannot make the call and that an API
+key or a fleet seat can (GRPH-3074). A connection approved read-only (`mcp:read`) lists only
+read tools, and a write tool it calls gets the same refusal a read-only API key gets.
+
 | Tool | Params | Does |
 | --- | --- | --- |
 | `get_context` | — | Orient: the key's project, scopes, project/tool counts, and **gitops** (base branch, push-to-base, naming, reviewer bar). Unset gitops fields are **unmeasured** — not `main` and not "no requirements". `gitops.control` is present when the box is linked (`linked_set` / `linked_unset` / `linked_unreachable`). Call this first. The reply also carries `release_channel` (`stable` or `beta`): the channel `gban` and gbfleet name an install command for. Any other value, including a missing field, was not read and is not Stable. |
@@ -410,6 +468,7 @@ enforcement point — a manifest can only fail to mention a tool, while the gate
 | `file_suggested_item` | `link`, `message`, `decision` (`file`\|`decline`), `reason` | The receiving side files a `suggested_item` as an item on its own PRD with its own key, or declines it with a reason. Decided once; a conflict (closed PRD, unlinked, refused create) is recorded as the outcome. |
 | `release_item` | `id`, `agent_id`, `to_status`, `reason` | Hand back a hold. A BUILD claim goes to `next`; a REVIEW claim **stays in `review`** and is not a bounce — nothing is recorded against its builder, and `reason` is kept on the item as a `NOT YET` note for the next reviewer (GRPH-991) |
 | `create_item` | `title`, `description`, `tags`, `touchpoints`, `effort`, `status`, `fidelity`, `kind`, `prd_id`, `prd_section`, `line_id`, `blocks`, `severity`, `project_id`, `question`, `options`, `agent_id` (fleet tier; else the connection's agent) | Create a tracker item (returns its `project_id`). **Filing a fix (GRPH-1683):** a `kind=fix` needs a scope — whether sent or defaulted from a `bug` tag — a blocking fix (`prd_id` + `blocks`, an item on that PRD; no `prd_section`; the dependency `blocks -> fix` is written in the same transaction) or a fix on the maintenance line (`line_id` from `get_context.maintenance_line`, no `prd_id`). When the project has a maintenance line and both are empty, that line is stored and the reply includes `line_defaulted: true` (GRPH-1798); an explicit `prd_id` or `line_id` is never overridden. With no maintenance line, both empty is still refused, naming the three exits. An agent's fix also needs a `## Acceptance` clause and a touchpoint. `severity` is `security` or empty and only for a fix. **Duplicates and provenance (GRPH-1695):** an agent's fix is refused when an open item on the same scope (the line, else the PRD) shares a touchpoint, naming those ids; resubmit with `distinct_from=[{id, reason}]` (non-empty reason, every overlap named) and a `semantic` link with that reason is stored to each. `found_during` (an item id) writes a `found_during` link, fix -> the item it was found on; omitted, the server uses the one item the caller holds `in_progress`, refuses when it holds several (listing them), and records nothing when it holds none. Item reads of a fix return `found_during` (null = not recorded). The link makes neither item unready. `update_item` meets the same rules when it turns a row into a fix or sets `line_id`; `sign_off` of a line item or blocking fix refuses if its clauses or touchpoints are gone. `kind` is `feature` / `fix` / `chore` (GRPH-1358); unsent, a `bug`-tagged item gets `fix` and anything else `""` (not recorded) — never `feature` by guess. Every item read returns `kind`. `question` (+ optional `options[]`) files it as a `wait:decision` item: the question and options come back under `decision` on every item read. A person answers from triage; a live holder of the blocked item receives `{type: decision_answered, wait, question, answer}` as a `directive` on its next call (about the 30s heartbeat), and an agent that exited reads `decision.answer` on the wait item (GRPH-1137). Filed by an agent holding an `in_progress` claim (an `agent_id` on this credential, else the connection's single live agent), the wait is stored `blocked`, the claimed item is linked to it as a `dependency` (reason `wait:decision`) and blocked on it, in one transaction; the reply's `wait_link` says so, or says no ticket was linked. A `wait:decision` item is never claimable or delegable, whatever its status (GRPH-1650) |
+| `request_review` | `pr`, `acceptance`, `summary`, `title`, `agent_id` | Ask for an independent review of a GitHub pull request in one call (GRPH-3048, GRPH-3049): reads the PR's changed files and files one item in `review` carrying the PR address (`github_url`, `pr`), the files (as touchpoints), the acceptance points and the optional summary. One item per PR: a repeat call returns the same item with its points added (never removed), and points added after a sign-off send it back to `review`. The caller is stamped as `built_by`, and every caller — the first and each later one — is listed on `pr.requested_by`; `claim_review` and `sign_off` treat each of them as an author, so none can review or sign off its own request. The PR address is also recorded as a `url` receipt, which is what lets `claim_review` hand the item to a reviewer. The reply adds `created`, `added`, `reopened` and `reviewer` (`running`, `agent`, `detail`) — whether a reviewer is running for the project. Refused (422), naming why, for a non-GitHub-PR address, no acceptance (the refusal shows the shape to send), a repository that is not the project's own, a PR from a fork, or a repository the box holds no token for |
 | `update_item` | `id`, `status`, `title`, `description`, `tags`, `touchpoints`, `touchpoints_remove`, `effort`, `blocker`, `fidelity`, `kind`, `prd_id`, `prd_section`, `evidence`, `branch`, `resolution`, `withdraw` | Patch / advance an item. `withdraw: true` takes back an item this project filed in another project through a link, before that project claims it; on an item in this project, or from a key with no project, it is refused and nothing is written. **`done` needs an independent sign-off (GRPH-1940):** unless the project's `review.sign_off_before_done` rule is off (default on), `status=done` is refused `conflict` without a passing `fleet.sign_off` receipt at the item's head, naming the rule and recommending a person switch the project to the exploratory level; `sign_off`, owner-close and `resolution` stay open. `resolution` (GRPH-1671, planner only, sent alone) closes the item as done with no attestation: `{kind: "duplicate"|"superseded", of, reason}`. A duplicate's `of` must be a done item in the same project; superseded may name an item or PRD and needs `reason`; the agent holding the item's build or review claim is refused. The reply carries `resolution`, and the item is never counted as delivered for its PRD section. `{kind: "framing", reason?}` (GRPH-2433) closes an item decompose filed for a section no acceptance clause maps to, once it carries no PR, branch or commit and every item it depends on is done; each unmet condition is refused naming it (`clause_mapped`, `has_code`, `no_dependencies`, `dependency_not_done`, `not_framing`). Its resolution names the covering items in `covers`, and unlike the others it counts as delivered, since those items built its section. `touchpoints` **unions** (like evidence appends); an empty list is not a write. `touchpoints_remove` (GRPH-1398) is the only way off the list: it drops those exact entries, replies `touchpoints_removed`, releases any area reservation on them, and records a `note` receipt; refused while the item is `in_progress` and held by another agent unless the caller is a planner. It is accepted from any key whether or not the manifest advertised it; entries that matched no stored string come back in `touchpoints_remove_unmatched` (GRPH-1441), and a path removed by the same call is not listed in `touchpoint_intake.retained`. `branch` is identity (GRPH-1031): planner/supervisor only, refused from a worker seat, and an empty write does not clear a recorded pointer. A call that sends `evidence` gets **`evidence_intake`** back — `{sent, added, dropped: [{index, reason}]}` — so a receipt the server would not take is named rather than showing as an array that quietly did not grow (GRPH-839). A receipt sent as a bare string is stored as a `note` rather than discarded. Moving an item into `review` with no `built_by` stamps the caller as its author — `agent_id` if the call carries one, else `key:<credential name>` — and never overwrites an existing one (GRPH-848). **`status` and `blocker` agree (GRPH-1961):** moving a `blocked` item to `backlog`, `next` or `review` without sending `blocker` is refused `conflict` (422 on PATCH), naming the blocker, while that blocker still waits on an open item (a key it names, or a `blocker` dependency link) or a typed `wait:` tag; otherwise the blocker clears in the same call and a `blocker cleared on leaving blocked: <text>` note is recorded. A `blocker` written while the item is already in `review` stays, and holds the review for a person. A non-empty `blocker` written onto a `backlog`/`next` item moves it to `blocked`; sent with an explicit `status=backlog`/`next` it is refused instead. A blocker naming only `done` items clears at once and the status stays. **`done` is not enough while the named item's PR is open (GRPH-2574):** an item signed off with a recorded PR satisfies a blocker only once a merge receipt (`merged by gbfleet` with a commit) or an owner-close `on_base` attestation is on it; a done item with no PR satisfies it as before. Migration 0233 moved existing `backlog`/`next` rows with a blocker to `blocked`, logging the count |
 | `search_items` | `query`, `tags`, `status`, `fields`, `project_id` | Query the stream (query matches title, description, tags **and** `blocker`); lean rows by default, `fields="full"` for all, including `blocker` (GRPH-1182). Typed human waits are `status=blocked` plus a `wait:merge` / `decision` / `secret` / `access` / `deploy` tag — free-text `blocker` is not a wait. `hold: true` (not advertised, GRPH-2639) returns `id`, `status`, `line_id`, `review_claimed_by`, `review_claim_lapse` and `blocked_by` from one prioritization context and does not build a brief. `statuses` is a non-empty list of item statuses; empty or unknown is a validation error. A row in `review` carries `review_since` (GRPH-2955): the unix time its current stay in review began, from the stage record. A reviewer's claim does not restart it; a bounce and a rebuild do. The key is absent when the record has no entry for the stay, and absent means unknown, not recent. `claimed_at` is the build lease stamp and is not this time |
 | `add_memory` | `text`, `scope`, `item_id`, `project_id` | Record a memory shard. Resolved `status` follows the project's memory write mode: `review` → **`candidate`** pending human publish (AL-49, the default), `auto` → published only when strongly corroborated, `trusted` → published on write so an agent can read its own writes back (AL-280) |
@@ -575,7 +634,9 @@ the `ci` gate job) attests every item a green run's PR names, and needs no secon
 Without them it skips loudly rather than failing the build, and items must be signed off
 by hand.
 A **failed** run is recorded too (GRPH-1410): a `suite_green` attestation with `passed: false`
-naming the failing jobs and first failing tests. `sign_off`/`done` then refuses with "CI failed
+naming the failing jobs and first failing tests. A red job with no test to name says why instead
+(`no failing test named: …`): its log could not be read, or it was read and has no pytest `FAILED`
+line, with the failed step and the runner's error. `sign_off`/`done` then refuses with "CI failed
 at <sha>: …" and says to **bounce** with that failure as the reason, whereas "no CI run has
 reported suite_green" still means CI has not answered yet and is a wait. Fleet keys minted for the **worker** or
 **all-in-one** role carry `gate` for that reason; a planner key does not, because
@@ -602,6 +663,10 @@ flood the corpus it exists to improve.
 > gate keys — and JWT sessions carry no scopes, so a signed-in user may attest through
 > `PATCH /api/items/{id}`. That is deliberate for now rather than decided; it is recorded
 > here so it is not mistaken for an oversight.
+
+### A key limited to one review seat (GRPH-3087)
+
+A reviewer running beside outside code holds a REVIEW-SEAT key, minted with `POST /api/fleet/keys` `review_seat` + `item` by the credential that minted that review-only seat. On `/api/mcp` it may call only `register_agent` (with its own seat's `enrolment_code`, and no other), `get_item_details` (its own item), `get_prd` (that item's PRD), `claim_review`, `heartbeat`, `report_entitlement_event`, `sign_off` and `bounce` (its own item, as the agent it registered on its seat), plus the reads `gbfleet up` makes before a child exists, each narrowed: `get_context` returns only `project_id`, `project_name`, `repo_url`, `key_project_id`, `eligible_roles`, `scopes`, `gitops` and `release_channel` (never the readable projects, pending project links or the maintenance line), and `fleet_status` / `propose_allocation` answer with its own seat only. `claim_review` hands it its own item or nothing, and never names the rest of the queue. Every other tool is refused by name with `keys.review_seat_limited`, whether or not the manifest advertises it. Once its seat is revoked, or expires unredeemed, the key authenticates no one.
 
 ### What a project link allows
 

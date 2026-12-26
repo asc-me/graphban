@@ -919,6 +919,55 @@ def test_two_calls_that_mint_with_an_empty_cache_both_get_a_token_and_the_last_i
     assert again.cached and again.token == ORIGIN_1 and len(console.token_calls()) == 1
 
 
+def test_two_overlapping_token_requests_with_an_empty_cache_both_mint_and_neither_waits(
+        db, console, linked):
+    """GRPH-2878, P136 "Drains and CI" part 4: two drains that need a token at the same
+    moment each mint their own. The second request runs to completion — on its own session
+    and thread — while the first is still inside its mint; a lock around the mint would make
+    it wait and the join below would time out. Both tokens are valid; the cache keeps the
+    one that arrived last, which is the first request's, written after the second's."""
+    import threading
+
+    from app.models import InstallationToken
+    console.put("ins_o", connector="origin")
+    _pull(db, console)
+    tokens = iter([ORIGIN_1, ORIGIN_2])
+    other: dict = {}
+
+    def the_other_drain() -> None:
+        session = SessionLocal()
+        try:
+            other["out"] = sync.forge_token(session, installation_id="ins_o", repo=ORIGIN_REPO,
+                                            now=_at(0), transport=httpx.MockTransport(handle))
+        except Exception as exc:  # noqa: BLE001 — asserted below, not swallowed
+            other["error"] = exc
+        finally:
+            session.close()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token"):
+            mine = next(tokens)
+            if mine == ORIGIN_1:  # the first request is mid-mint: the second starts now
+                worker = threading.Thread(target=the_other_drain)
+                worker.start()
+                worker.join(timeout=20)
+                assert not worker.is_alive(), "the second request waited on the first"
+            _origin(console, mine, "2026-12-24T14:15:00Z")
+        return console.handle(request)
+
+    first = sync.forge_token(db, installation_id="ins_o", repo=ORIGIN_REPO, now=_at(0),
+                             transport=httpx.MockTransport(handle))
+    db.expire_all()
+
+    assert "error" not in other, other.get("error")
+    second = other["out"]
+    assert first.status == "ok" and first.token == ORIGIN_1 and not first.cached
+    assert second.status == "ok" and second.token == ORIGIN_2 and not second.cached
+    assert len(console.token_calls()) == 2, "each drain minted its own token"
+    [row] = db.query(InstallationToken).all()
+    assert secrets.decrypt(row.token) == ORIGIN_1, "the cache keeps whichever arrived last"
+
+
 def test_a_cached_token_the_box_can_no_longer_read_is_minted_again(db, console, linked):
     from app.models import InstallationToken
     console.put("ins_o", connector="origin")

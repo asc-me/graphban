@@ -73,7 +73,8 @@ def test_an_undeliverable_report_prints_unknown_and_keeps_the_exit_code(home, mo
     code = _doctor(monkeypatch, [doctor._line("ledger", "PASS", "server")], 0)
     out = capsys.readouterr().out
     assert code == 0
-    assert "UNKNOWN" in out and "could not report to http://gb.invalid" in out
+    assert "Not checked:" in out and "could not report to http://gb.invalid" in out
+    assert "Checks: 1 passed, 1 not checked" in out  # never counted as a pass
     code = _doctor(monkeypatch, [doctor._line("ledger", "FAIL", "session")], 1)
     assert code == 1  # the report's own failure never turns a FAIL into success
 

@@ -12,7 +12,9 @@ reads both:
 
 `keep` runs on every watch tick, does its reading at most once per lease interval, and says
 something only when the reading changed. `final` is the last look, before the reap takes the
-worktree away: a subagent still journalled as running then died with its parent.
+worktree away: a subagent still journalled as running then died with its parent. That look
+also names each piece meant for a subagent that the parent built with no run (GRPH-3091): in
+the ledger's record such a piece reads the same as one that was always the parent's.
 """
 from __future__ import annotations
 
@@ -156,6 +158,39 @@ def _tell(wave, child, client, *, ended: bool) -> None:
     child.pieces_posted = found
 
 
+def _tell_kept(wave, child) -> None:
+    """One event per piece this parent was told to hand out, built itself and gave to no
+    subagent. A report: nothing waits on it.
+
+    A piece finished before this parent started was its predecessor's to answer for, so a
+    resumed block does not say it twice.
+    """
+    handout = _handout(child)
+    if handout is None:
+        return
+    meant = [p.id for p in block_mod.offered(
+        handout.block, {lane.tier for lane in handout.lanes}, handout.subagents)
+        if p.id not in handout.done]
+    if not meant:
+        return
+    found = attempts(child.worktree, handout.item, ended=True)
+    done = block_mod.done_pieces(child.worktree, handout.item, handout.block)
+    why = block_mod.kept_reasons(child.worktree, handout.item)
+    if found is None or done is None or why is None:
+        wave.failures.append(f"{handout.item}: whether its parent kept a piece meant for a "
+                             f"subagent could not be read from {child.branch}")
+        return
+    ran = {one["piece"] for one in found if one["by"] == "subagent"}
+    for pid in meant:
+        if pid not in done or pid in ran:
+            continue
+        reason = why.get(pid, "")
+        observe.emit("block_piece_kept", item=handout.item, branch=child.branch, piece=pid,
+                     reason=reason or None,
+                     detail=f"{handout.item}: its parent built {pid} with no subagent run; "
+                            + (f"its reason: {reason}" if reason else "no reason was given"))
+
+
 def keep(wave, children, client, *, now: float | None = None) -> None:
     """Log and post the pieces of every running block parent that is due a look."""
     moment = time.monotonic() if now is None else now
@@ -172,5 +207,6 @@ def final(wave, child, client) -> None:
     """The last look at an exited block parent's pieces, before its worktree is reaped."""
     try:
         _tell(wave, child, client, ended=True)
+        _tell_kept(wave, child)
     except Exception as exc:  # noqa: BLE001 — the reap after this must run whatever happens
         wave.failures.append(f"{getattr(child, 'branch', '?')}: its pieces were not read ({exc})")

@@ -325,6 +325,11 @@ class Project(Base):
     # `cluster_ceiling`, which caps `claim_cluster` (GRPH-948); the rest travels in
     # `fleet_status` and the brief for the supervisor that holds the matrix.
     fleet_policy: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # GRPH-3052. The repository has no CI, so `suite_green` would never arrive: a reviewer runs
+    # `test_command` itself and records the run. `{test_command, set_by, set_at, reason}`;
+    # NULL is a repository WITH CI. Written only by `rule_toggles.set_no_ci`, a signed-in
+    # project admin's call — never an API key, never the pull request.
+    no_ci: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # May an agent operate this project's QUALITY gates (AL-282 / PRD-14 D2)? Off by
     # default: it moves the AL-49 boundary, so it is the owner's decision, not a default.
     # It never reaches an AUTHORITY gate — credential minting, retag, org/tenant — which
@@ -2752,6 +2757,15 @@ class ApiKey(Base):
     #: the way `Enrolment.prd_id` bounds a seat, and the key is pinned to the PRD's project.
     #: A frozen id, not a ForeignKey, for the reason `Enrolment.prd_id` gives.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: A REVIEW-SEAT key (GRPH-3087, P149 "Running code from outside"): the one review-only
+    #: enrolment this key may register on, and the one item it reviews. Both set or both
+    #: NULL; NULL is every key minted before this change, which behaves as it did. Set, the
+    #: key registers only on that seat, does only a reviewer's calls on that item, reaches
+    #: only the MCP endpoint and the routes `gbfleet up` calls to start a child, and dies
+    #: with the seat (`authz.require_review_seat_key_call`, `verify_api_key`). Frozen ids,
+    #: not ForeignKeys, for the reason `prd_id` gives.
+    review_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    review_item_id: Mapped[str | None] = mapped_column(String, nullable=True)
     last_used: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Where the deployment using this credential says it can be reached (PRD-21 D6).
     #
@@ -3448,6 +3462,87 @@ class TlsCustom(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class McpSignin(Base):
+    """The one address MCP clients sign in at (GRPH-3068, P148 Discovery). One row under the
+    fixed id `box`, like `tls_custom`. `address` is the https origin an admin chose in
+    Settings, HTTPS; empty means "the HTTPS address the box reports". Every address in the
+    OAuth metadata is built from it, never from a request's Host header."""
+
+    __tablename__ = "mcp_signin"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    address: Mapped[str] = mapped_column(String(300), default="")
+    # GRPH-3069, P148 Client registration: an admin may turn Client ID Metadata Documents
+    # off (a box with no internet access cannot fetch them); the box then advertises dynamic
+    # registration only.
+    metadata_documents: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    updated_by: Mapped[str] = mapped_column(String, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class OAuthClient(Base):
+    """An MCP client that may ask a person to sign in (GRPH-3069, P148 Client registration).
+
+    `kind` is `metadata` — `client_id` is the https address of its Client ID Metadata
+    Document, fetched and cached here (`fetched_at`) — or `dynamic`, registered through
+    `POST /api/oauth/register` (RFC 7591) with a random `client_id`. A dynamic client nobody
+    approved (`approved_at` empty) is refused once `expires_at` has passed: one day after it
+    registered. `redirect_uris` must be matched exactly, except a loopback address's port.
+    Public clients only: no secret is issued or stored."""
+
+    __tablename__ = "oauth_clients"
+
+    client_id: Mapped[str] = mapped_column(String(512), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))  # metadata | dynamic
+    client_name: Mapped[str] = mapped_column(String(200), default="")
+    client_uri: Mapped[str] = mapped_column(String(512), default="")
+    redirect_uris: Mapped[list] = mapped_column(JSON, default=list)
+    registered_from: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class OAuthConnection(Base):
+    """One person's approval of one client for one project (GRPH-3069 adds the table; P148
+    Approval fills it). `scope` is what the person approved (`mcp:read` or `mcp:read
+    mcp:write`); `revoked_at` ends this one connection without touching any other."""
+
+    __tablename__ = "oauth_connections"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    client_id: Mapped[str] = mapped_column(
+        ForeignKey("oauth_clients.client_id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
+    scope: Mapped[str] = mapped_column(String(100), default="mcp:read")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class OAuthToken(Base):
+    """A credential issued on a connection (GRPH-3069 adds the table; P148 Tokens fills it):
+    `kind` is `code` (single use, `used_at`), `access` or `refresh`. Only the SHA-256 of the
+    secret is stored (`token_hash`). A code carries the `redirect_uri` and PKCE
+    `code_challenge` it was issued for."""
+
+    __tablename__ = "oauth_tokens"
+
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    connection_id: Mapped[str] = mapped_column(
+        ForeignKey("oauth_connections.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(String(16))  # code | access | refresh
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    redirect_uri: Mapped[str] = mapped_column(String(1000), default="")
+    code_challenge: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class GitHubApp(Base):
     """The org's own GitHub App, connected to this box (GRPH-2631, P134). ONE row under the
     fixed id `box`, like `TlsAuthority`: the App is a fact about the deployment, not about a
@@ -3907,6 +4002,10 @@ class AttemptTelemetry(Base):
     #: adapter reported none — that attempt cannot be resumed and the rework starts fresh.
     session_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     last_turn_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: GRPH-3101: the saved id of the machine that ran `session_id`, posted with it. An
+    #: adapter keeps its sessions on that machine only. NULL is not recorded (an older
+    #: `gbfleet`), never "this host".
+    session_host: Mapped[str | None] = mapped_column(String(64), nullable=True)
     #: GRPH-2447 (P125 Warm rework): the adapter session this attempt RESUMED, posted when the
     #: supervisor starts a child with the adapter's resume. NULL means it started fresh. The
     #: item's resume count is the number of its rows where this is set — kept here so a drain

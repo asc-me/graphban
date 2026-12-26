@@ -479,9 +479,12 @@ def put_contract(
     from app.services import items as items_svc
 
     proposed = (body or "").strip()
+    who = (f"user:{user_id}" if user_id else f"agent:{agent_id}" if agent_id
+           else f"key:{key_id or ''}")
     description = (
         f"Proposed contract for the link from {link.from_project_id} "
-        f"to {link.to_project_id}.\n\n{proposed}\n\n"
+        f"to {link.to_project_id}.\n\n"
+        f"Proposed by: {who}\nThrough link: {link.id}\n\n{proposed}\n\n"
         "## Acceptance\n"
         "- the linked project adopts this contract text, or records why it does not\n"
     )

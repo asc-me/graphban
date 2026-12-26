@@ -199,6 +199,28 @@ def test_a_lapsed_lease_names_the_commits_gbfleet_recorded_on_its_item(
     assert known == {i0: ["b" * 40, "c" * 9], i1: []}
 
 
+def test_a_lapsed_lease_names_the_heads_of_every_gbfleet_head_note(
+        db, proj, planner, host_b, drain):
+    """GRPH-3059: an item's first commit was only on its build outcome note, so it was not
+    offered and the branch was held. Every head note counts; the cut base is not a head.
+
+    Sabotage: read only `committed_commits` in `_known_commits` and this list is empty."""
+    i0, _, _ = drain["items"]
+    item = db.get(Item, keys_svc.resolve_item(db, i0))
+    item.evidence = [
+        {"kind": "note", "detail": f"gbfleet: branch cut from {'e' * 40} (`gb/wave-1`)"},
+        {"kind": "note", "detail": "gbfleet: build outcome: committed — `gb/wave-1`; "
+                                   f"gbfleet: head is {'b' * 40}"},
+        {"kind": "note", "detail": f"gbfleet: build outcome: stranded — `gb/wave-1` `{'c' * 40}`"},
+        {"kind": "note", "detail": f"merged main; gbfleet: head is {'d' * 40}"}]
+    db.commit()
+    assert _ask(db, proj, planner, [i0], now=T0, host="box-a")["granted"]
+    _keep(db, proj, planner, "box-a", [{"item": i0, "branch": "gb/wave-1", "head": "a" * 40}],
+          now=T0)
+    asked = _ask(db, proj, host_b, [i0], now=T0 + timedelta(seconds=151), host="box-b")
+    assert sorted(asked["lapsed"][0]["known_commits"]) == ["b" * 40, "c" * 40, "d" * 40]
+
+
 def test_a_moved_branch_holds_the_cluster_for_a_person(db, proj, planner, host_b, drain):
     i0, i1, _ = drain["items"]
     assert _ask(db, proj, planner, [i0, i1], now=T0, host="box-a")["granted"]

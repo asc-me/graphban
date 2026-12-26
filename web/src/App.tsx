@@ -20,6 +20,7 @@ import { LinksGraphView } from "@/features/links/LinksGraphView";
 import { FleetPage } from "@/features/fleet/FleetPage";
 import { OutpostsView } from "@/features/fleet/OutpostsView";
 import { McpToolsView } from "@/features/mcp/McpToolsView";
+import { ConsentView } from "@/features/oauth/ConsentView";
 import { LessonsView } from "@/features/lessons/LessonsView";
 import { HarnessView } from "@/features/harness/HarnessView";
 import { FlowView } from "@/features/flow/FlowView";
@@ -143,6 +144,8 @@ function AuthedApp() {
       {/* Operator console lives in graphban-control. A bookmark follows it. */}
       <Route path="/admin" element={<ConsoleRedirect />} />
       <Route path="/admin/*" element={<ConsoleRedirect />} />
+      {/* MCP client approval (GRPH-3070): a page of its own, outside the app frame. */}
+      <Route path="/oauth/authorize" element={<ConsentView />} />
 
       <Route element={<AppFrame />}>
         {/* ---- the project plane ---- */}

@@ -11,15 +11,27 @@ from app.security.jwt import decode_token
 from app.services import handles
 
 
+def _refuse_signin_token(db: Session, raw: str | None) -> None:
+    """An MCP sign-in token works only at the MCP endpoint (GRPH-3072, P148 Tokens): anywhere
+    else it gets a 401 that says where it works, never a generic "invalid token"."""
+    from app.services import oauth_tokens  # lazy: it imports the sign-in services
+
+    if oauth_tokens.is_oauth_token(raw):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, oauth_tokens.only_at_mcp(db))
+
+
 def get_current_user(
     request: Request = None,  # type: ignore[assignment] - direct callers omit it
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> User:
     """Resolve the logged-in user from a `Bearer <access-jwt>` header."""
+    if request is not None and hasattr(request, "headers"):
+        _refuse_signin_token(db, request.headers.get("x-api-key"))
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing bearer token")
     token = authorization.split(" ", 1)[1]
+    _refuse_signin_token(db, token)
     try:
         payload = decode_token(token, expected_type="access")
     except jwt.PyJWTError:
@@ -56,6 +68,10 @@ def get_agent_key(
     db: Session = Depends(get_db),
 ) -> ApiKey:
     """Resolve an agent API key from `X-API-Key` or `Authorization: Bearer <key>`."""
+    if isinstance(x_api_key, str):  # direct callers leave the Header default in place
+        _refuse_signin_token(db, x_api_key)
+    if isinstance(authorization, str) and authorization.lower().startswith("bearer "):
+        _refuse_signin_token(db, authorization.split(" ", 1)[1])
     raw = x_api_key
     if not raw and authorization and authorization.lower().startswith("bearer "):
         candidate = authorization.split(" ", 1)[1]
@@ -72,7 +88,34 @@ def get_agent_key(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid api key")
     if request is not None:
         request.state.actor = ("apikey", key.id, key.name or key.id)
+    if key.review_seat_id:
+        # GRPH-3087. A review-seat key reaches the MCP endpoint and the routes `gbfleet up`
+        # calls to start a child, and no other route. A caller that did not pass the request
+        # cannot say which route it is, so it is refused too.
+        path = _route_path(request)
+        if path not in REVIEW_SEAT_KEY_ROUTES:
+            from app.errors import Refused
+            from app.security.authz import REVIEW_SEAT_KEY_RULE
+
+            raise Refused(403, f"api key {key.name!r} is limited to one review seat and "
+                          f"one item; it cannot call {path or 'this route'}",
+                          rule_id=REVIEW_SEAT_KEY_RULE,
+                          hint="this key reaches only " + ", ".join(sorted(REVIEW_SEAT_KEY_ROUTES)))
     return key
+
+
+#: The only routes a review-seat key reaches (GRPH-3087): the MCP endpoint, and what
+#: `gbfleet up` posts to start a child — the start-up seat check (`kind=seats`) and the
+#: child's attempt record. Each route narrows the key further to its own seat.
+REVIEW_SEAT_KEY_ROUTES = frozenset({"/api/mcp", "/api/fleet/observations", "/api/fleet/attempts"})
+
+
+def _route_path(request) -> str:
+    """The request's URL path; "" with no request. The routes in the allow-list take no
+    path parameters, so the concrete path is the whole comparison."""
+    if request is None:
+        return ""
+    return request.url.path
 
 
 def get_user_or_agent_key(
@@ -101,3 +144,62 @@ def get_user_or_agent_key(
         if not is_api_key(candidate):
             return get_current_user(authorization=authorization, db=db)
     return get_agent_key(authorization=authorization, x_api_key=x_api_key, db=db)
+
+
+def get_mcp_key(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> ApiKey:
+    """`get_agent_key` for `POST /api/mcp`, with the OAuth challenge (GRPH-3068, P148 Discovery).
+
+    A request that brought no API key, at the HTTPS sign-in address, gets its 401 with a
+    `WWW-Authenticate` header naming the protected resource metadata, so a client that signs
+    in by address knows where to go. The body is unchanged. A request that brought an API key
+    (in `X-API-Key`, or a Bearer value shaped like one) keeps exactly the response it gets
+    today, idled-out `revoked_act` included, and so does any request over plain HTTP.
+
+    A sign-in access token (GRPH-3072, P148 Tokens) resolves here and only here, at the HTTPS
+    sign-in address, to the person-owned credential its connection holds. A token in the web
+    address is refused whatever the headers carry.
+    """
+    from app.services import oauth_tokens  # lazy: it imports the sign-in services
+
+    if "access_token" in request.query_params or any(
+            oauth_tokens.is_oauth_token(v) for v in request.query_params.values()):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, oauth_tokens.IN_ADDRESS)
+    bearer = authorization.split(" ", 1)[1] if authorization and authorization.lower().startswith("bearer ") else ""
+    if oauth_tokens.is_oauth_token(bearer) and not x_api_key:
+        return _signin_key(request, db, bearer)
+    try:
+        return get_agent_key(request=request, authorization=authorization, x_api_key=x_api_key, db=db)
+    except HTTPException as e:
+        bearer = authorization.split(" ", 1)[1] if authorization and authorization.lower().startswith("bearer ") else ""
+        if e.status_code != status.HTTP_401_UNAUTHORIZED or x_api_key or is_api_key(bearer):
+            raise
+        from app.services import mcp_signin  # lazy: tls services import heavier modules
+
+        if not mcp_signin.over_https(request.headers, request.url.scheme):
+            raise
+        addr = mcp_signin.address(db)
+        if addr is None:
+            raise
+        raise HTTPException(e.status_code, e.detail,
+                            headers={"WWW-Authenticate": mcp_signin.www_authenticate(addr)})
+
+
+def _signin_key(request: Request, db: Session, raw: str) -> ApiKey:
+    from app.services import mcp_signin, oauth_tokens
+
+    addr = mcp_signin.address(db)
+    if addr is None or not mcp_signin.over_https(request.headers, request.url.scheme):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED,
+                            "sign-in tokens work only over HTTPS at the box's sign-in address")
+    try:
+        key = oauth_tokens.resolve(db, raw, addr)
+    except oauth_tokens.TokenRefused as e:
+        raise HTTPException(e.status, e.description, headers={
+            "WWW-Authenticate": f'{mcp_signin.www_authenticate(addr)}, error="{e.error}"'})
+    request.state.actor = ("apikey", key.id, key.name or key.id)
+    return key

@@ -20,7 +20,7 @@ import { Markdown } from "@/lib/markdown";
 import { publicApi } from "@/lib/publicApi";
 import { keys, useDismissPrdRenumber, useGrillState, useIntentDiff, useItems, usePrd, usePrdRenumbers, usePrdRequests, usePrdVersions, useSpecPrd, useUpdateItem } from "@/lib/queries";
 import { useProjectCtx } from "@/features/ProjectContext";
-import type { Item, PrdStatus, PrdVersion, PrototypeVerdictOut } from "@/lib/types";
+import type { BrokenCitation, Item, PrdStatus, PrdVersion, PrototypeVerdictOut } from "@/lib/types";
 
 import { AssistantPanel } from "@/features/assistant/AssistantPanel";
 import { GrillPanel } from "./GrillPanel";
@@ -33,7 +33,7 @@ import { AcceptancePanel } from "./AcceptancePanel";
 import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
 import { TargetActivity } from "@/features/activity/TargetActivity";
-import { DesignSetSummary, HashChip, LinkedItemsList, PrdReferenceDocuments, ReaderHeader, errText } from "./SpecReaderView";
+import { CitedByList, DesignSetSummary, HashChip, LinkedItemsList, PrdReferenceDocuments, ReaderHeader, errText } from "./SpecReaderView";
 import { diagramFenceSignature, DiagramTextSlot } from "./DiagramTextEditor";
 import { RenumberNotice } from "./RenumberNotice";
 
@@ -86,6 +86,8 @@ export function PrdEditorView() {
   const [diffVersion, setDiffVersion] = React.useState<PrdVersion | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [saveErr, setSaveErr] = React.useState("");
+  // GRPH-3008: the last save's reply named citations it broke. The save is stored either way.
+  const [broken, setBroken] = React.useState<BrokenCitation[]>([]);
   const [aiBusy, setAiBusy] = React.useState<string | null>(null);
 
   // Load draft when the PRD arrives / changes id.
@@ -129,7 +131,8 @@ export function PrdEditorView() {
       }
       // Saving an approved PRD writes the next draft on the same row; the baseline stays
       // what default search returns. A closed PRD is terminal and the server says so.
-      await api.updatePrd(id, prd?.status === "approved" ? { title, body, status: "draft" } : { title, body });
+      const saved = await api.updatePrd(id, prd?.status === "approved" ? { title, body, status: "draft" } : { title, body });
+      setBroken(saved?.broken_citations ?? []);
       refresh();
     } catch (e) {
       setSaveErr(errText(e));
@@ -206,6 +209,18 @@ export function PrdEditorView() {
       />
       <WatcherOptInBand prdId={id} />
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
+      {broken.length > 0 && (
+        <div className="mx-5 mt-2 text-small text-st-blocked" data-testid="broken-citations">
+          <p>Saved. This save broke {broken.length === 1 ? "a citation" : `${broken.length} citations`} in other documents, which cite a heading it removed or renamed:</p>
+          <ul className="ml-4 list-disc">
+            {broken.map((c) => (
+              <li key={`${c.source_kind}:${c.source_id}:${c.token}`} data-testid="broken-citation">
+                <span className="font-mono text-small">{c.source_id}</span> cites <span className="font-mono text-small">{c.token}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Toolbar */}
       <div className="flex flex-none items-center gap-2 border-b border-line px-5 py-2">
@@ -280,6 +295,7 @@ export function PrdEditorView() {
               </div>
               <LinkedItemsList projectId={prd.project_id} linked={linkedIds} />
               <PrdReferenceDocuments projectId={prd.project_id} prdId={prd.id} />
+              <CitedByList citedBy={prd.cited_by} state={prd.cited_by_state} />
               <PrdRequestsPanel prdId={id} projectId={prd.project_id} />
             </div>
           ) : rightTab === "assistant" ? (

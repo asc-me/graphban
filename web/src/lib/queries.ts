@@ -1,7 +1,7 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type SpecSearchKind } from "./api";
+import { api, type GitLabConsentBody, type OAuthAccess, type OAuthAuthorizeRequest, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type SpecSearchKind } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
@@ -42,6 +42,7 @@ export const keys = {
   events: (q: EventsQuery) => ["events", q.projectId ?? "", q] as const,
   requests: ["requests"] as const,
   apiKeys: ["api-keys"] as const,
+  oauthConnections: ["oauth-connections"] as const,
   prds: ["prds"] as const,
   prd: (id: string) => ["prd", id] as const,
   prdWatcherOptIn: (id: string) => ["prd-watcher-opt-in", id] as const,
@@ -701,6 +702,20 @@ export function useLinkContract(projectId: string, linkId: string) {
     queryFn: () => api.linkContract(linkId),
     enabled: !!projectId && !!linkId,
     retry: false,
+  });
+}
+
+/** Write or propose the contract on one link (GRPH-3014). A stored version refreshes the
+ *  reader and the Specs list; a proposal changes neither, but the read is refetched anyway. */
+export function usePutLinkContract(projectId: string, linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: string) => api.putLinkContract(linkId, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.linkContract(projectId, linkId) });
+      qc.invalidateQueries({ queryKey: keys.specLibrary(projectId) });
+      qc.invalidateQueries({ queryKey: ["project-links", projectId] });
+    },
   });
 }
 
@@ -1626,6 +1641,16 @@ export function useInstallOriginApp() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: OriginAppInstallBody) => api.installOriginApp(body),
+    onSuccess: (page) => qc.setQueryData(keys.installations, page),
+  });
+}
+
+/** The box-held GitLab consent (GRPH-2861): saves a new GitLab installation only once GitLab
+ *  has confirmed the token's kind and the account's membership of every named project. */
+export function useGitLabConsent() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: GitLabConsentBody) => api.gitlabConsent(body),
     onSuccess: (page) => qc.setQueryData(keys.installations, page),
   });
 }
@@ -2752,6 +2777,53 @@ export function useHttpsNames() {
     add: useMutation({ mutationFn: (n: string) => api.httpsAddName(n), onSuccess: done }),
     remove: useMutation({ mutationFn: (n: string) => api.httpsRemoveName(n), onSuccess: done }),
   };
+}
+
+/** The MCP sign-in address (GRPH-3068). An empty value goes back to the reported HTTPS address. */
+export function useHttpsSignin() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (address: string) => api.httpsSignin(address),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.https }),
+  });
+}
+
+/** GRPH-3070: what the MCP client approval page shows for one authorization request. */
+export function useOAuthConsent(req: OAuthAuthorizeRequest) {
+  return useQuery({
+    queryKey: ["oauth-consent", req],
+    queryFn: () => api.oauthDescribe(req),
+    staleTime: Infinity,
+    retry: false,
+  });
+}
+
+/** Approve or decline; each answers where to send the browser next (the client's address). */
+export function useOAuthDecision(req: OAuthAuthorizeRequest) {
+  return {
+    approve: useMutation({
+      mutationFn: (v: { projectId: string; access: OAuthAccess }) =>
+        api.oauthApprove(req, v.projectId, v.access),
+    }),
+    deny: useMutation({ mutationFn: () => api.oauthDeny(req) }),
+  };
+}
+
+/** GRPH-3076: connected MCP clients beside the API keys. */
+export function useOAuthConnections() {
+  return useQuery({ queryKey: keys.oauthConnections, queryFn: async () => (await api.oauthConnections()).connections });
+}
+
+/** End one connection; its tokens stop working at once, and its key leaves the key list. */
+export function useEndOAuthConnection() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.endOAuthConnection(id),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.oauthConnections });
+      void qc.invalidateQueries({ queryKey: keys.apiKeys });
+    },
+  });
 }
 
 /** Tier 2/3: upload, Let's Encrypt, stop using, and the redirect switch. Each returns the new status. */

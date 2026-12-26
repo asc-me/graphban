@@ -156,6 +156,7 @@ def test_a_drain_host_gets_a_repo_scoped_token_valid_at_most_an_hour(
     assert out["token"] == TOKEN
     assert out["repository"] == "acme/widgets"
     assert out["kind"] == "app" and out["identity"] == "graphban-drains[bot]"
+    assert out["connector"] == "github" and out["holder"] == "box"
     expires = datetime.fromisoformat(out["expires_at"])
     assert expires <= before + timedelta(hours=1) + timedelta(seconds=5)
 
@@ -204,6 +205,8 @@ def test_no_app_connected_is_refused_and_says_so(client, db, key, planner, repo_
     r = _grant(client, key, planner)
     assert r.status_code == 422, r.text
     assert "no GitHub App is connected" in r.json()["detail"]
+    # GRPH-2874: no holder at all is the one refusal the host may fall back on, and it says so.
+    assert r.json()["holder"] is None
     assert _tokens(db) == []
 
 
@@ -213,6 +216,8 @@ def test_a_repository_the_app_does_not_reach_is_refused_and_says_so(
     r = _grant(client, key, planner)
     assert r.status_code == 422, r.text
     assert "not installed" in r.json()["detail"] and "acme/widgets" in r.json()["detail"]
+    # GRPH-2874: this box holds the App, so the host does not run gh as the person.
+    assert r.json()["holder"] == "box"
     assert _tokens(db) == []
 
 
@@ -225,6 +230,7 @@ def test_a_failure_to_ask_is_not_not_installed(client, key, planner, app_row, re
     assert r.status_code == 422, r.text
     detail = r.json()["detail"]
     assert "could not ask" in detail and "not installed" not in detail
+    assert r.json()["holder"] == "box"
 
 
 def test_a_drain_with_no_repository_is_refused(client, auth, db, proj, key, planner,
@@ -449,6 +455,8 @@ def test_a_box_that_can_pull_a_token_hands_the_drain_host_one_without_holding_th
     assert out["kind"] == "app" and out["holder"] == "org"
     assert out["repository"] == "acme/widgets"
     assert "held by the org" in out["identity"]
+    # GRPH-2875: the drain's start line names the connector and the holder from this answer.
+    assert out["connector"] == "github"
     assert datetime.fromisoformat(out["expires_at"]) <= before + timedelta(hours=1, seconds=5)
     assert asks == [("ins_gh_org", REPO)]
     assert gh.calls == [], "the key is not here, so this box signs nothing and asks GitHub nothing"
@@ -492,6 +500,31 @@ def test_a_holder_that_gives_no_token_is_refused_and_named(
     detail = r.json()["detail"]
     assert "no token from the holder (the org) for acme/widgets" in detail
     assert "repo_not_granted" in detail
+    assert r.json()["holder"] == "the org"
+    assert _tokens(db) == []
+
+
+def test_a_holder_that_cannot_be_reached_is_named_with_its_last_error(
+        client, db, proj, key, planner, encrypted, repo_drain, monkeypatch):
+    """GRPH-2876: the org answers 403 (or does not answer). The host is told the holder and
+    the last error, with `holder` set — so it does not fall back to the person's `gh` login —
+    and no App call or `GITHUB_TOKEN` stands in for the holder."""
+    from app.config import settings
+    from app.services import installation_sync
+    monkeypatch.setattr(settings, "github_token", "ghp_box_wide", raising=False)
+    gh = FakeGitHub(monkeypatch)
+    _org_installation(db, proj)
+    asks = _holder(monkeypatch, result=installation_sync.TokenResult(
+        status="unknown", reason="the console answered 403"))
+    r = _grant(client, key, planner)
+    assert r.status_code == 422, r.text
+    body = r.json()
+    assert body["holder"] == "the org"
+    assert "no token from the holder (the org) for acme/widgets" in body["detail"]
+    assert "the console answered 403" in body["detail"]
+    assert "ghp_box_wide" not in r.text
+    assert asks == [("ins_gh_org", REPO)]
+    assert gh.calls == []
     assert _tokens(db) == []
 
 
@@ -503,6 +536,7 @@ def test_this_box_named_as_the_holder_without_its_key_says_so(
     r = _grant(client, key, planner)
     assert r.status_code == 422, r.text
     assert "the holder for acme/widgets is this box" in r.json()["detail"]
+    assert r.json()["holder"] == "box"
     assert asks == [], "this box is the holder: the console is not asked for its own key"
 
 
@@ -514,6 +548,7 @@ def test_an_installation_on_another_repository_is_not_this_drains_holder(
     r = _grant(client, key, planner)
     assert r.status_code == 422, r.text
     assert "no GitHub App is connected" in r.json()["detail"]
+    assert r.json()["holder"] is None
     assert asks == []
 
 
@@ -533,3 +568,110 @@ def test_revoking_the_credential_drops_the_boxs_cached_copy_of_a_pulled_token(
     db.expire_all()
     assert db.scalars(select(InstallationToken)).all() == []
     assert len(asks) == 1
+
+
+# ---- GitLab: the holder's token for a drain host (GRPH-2862) ----------------------------
+#
+# `gbfleet` opens, updates and merges a merge request with this token. The host half is
+# fleet/tests/test_gitlab_remote.py.
+
+LAB_REPO = "gitlab.com/acme/widgets"
+LAB_TOKEN = "glpat-project-token-the-org-minted"
+
+
+@pytest.fixture()
+def lab_drain(client, auth, db, proj, key, planner):
+    project = db.get(Project, proj)
+    project.repo_url = LAB_REPO
+    db.commit()
+    a = _prd(client, auth, db, proj, "alpha")
+    _ok(_add(client, key, planner, "main", a))
+    return {"name": "main", "scope": a}
+
+
+def _lab_installation(db, proj, *, holder="org", ins_id="ins_lab_org"):
+    from app.models import Installation, InstallationGrant
+    db.add(Installation(id=ins_id, shelf="forge", connector="gitlab", holder=holder,
+                        account_label="acme"))
+    db.flush()
+    db.add(InstallationGrant(installation_id=ins_id, project_id=proj, repo_url=LAB_REPO))
+    db.commit()
+
+
+def _lab_grant(client, key, planner, *, host="box-a"):
+    return client.post("/api/fleet/gitlab-token",
+                       json={"agent_id": planner, "drain": "main", "host": host},
+                       headers={"X-API-Key": key})
+
+
+def _console(monkeypatch, status, body):
+    from app.services import installation_sync
+    sent = []
+
+    def fake_send(db, method, path, *, params=None, json_body=None, transport=None):
+        sent.append((method, path, json_body))
+        return httpx.Response(status, json=body), ""
+    monkeypatch.setattr(installation_sync, "_send", fake_send)
+    return sent
+
+
+def test_a_gitlab_drain_host_gets_the_orgs_project_token_and_two_calls_make_one_ask(
+        client, db, proj, key, planner, encrypted, lab_drain, monkeypatch):
+    """Acceptance: two drain calls for one repository inside one `expires_at` window make
+    one token call to the org."""
+    gh = FakeGitHub(monkeypatch)
+    _lab_installation(db, proj)
+    expires = datetime.now(timezone.utc) + timedelta(minutes=55)
+    sent = _console(monkeypatch, 200, {"token": LAB_TOKEN, "forge": "gitlab",
+                                       "expires_at": expires.isoformat()})
+    first = _lab_grant(client, key, planner, host="box-a")
+    second = _lab_grant(client, key, planner, host="box-b")
+    assert first.status_code == 200, first.text
+    a, b = first.json(), second.json()
+    assert a["token"] == b["token"] == LAB_TOKEN
+    assert a["kind"] == "gitlab" and a["holder"] == "org" and a["connector"] == "gitlab"
+    assert a["repository"] == "acme/widgets" and a["base_url"] == "https://gitlab.com"
+    assert "held by the org" in a["identity"]
+    assert datetime.fromisoformat(a["expires_at"]) <= expires + timedelta(seconds=1)
+    assert [(m, p) for m, p, _ in sent] == [("POST", "/api/sync/installations/ins_lab_org/token")]
+    assert sent[0][2] == {"repo": LAB_REPO}
+    assert gh.calls == []
+
+
+def test_an_org_answering_gitlab_token_unavailable_is_named_and_no_stored_token_is_handed_out(
+        client, db, proj, key, planner, encrypted, lab_drain, monkeypatch):
+    """Acceptance: the org cannot mint. The drain names that detail; the box does not hand
+    out the service-account token it kept a copy of."""
+    from app.models import GitLabServiceAccount
+    from app.services import gitlab
+    _lab_installation(db, proj)
+    db.add(GitLabServiceAccount(
+        installation_id="ins_lab_org", base_url="https://gitlab.com", group_path="acme",
+        account_id="77", account_username="svc", token=secrets.encrypt("glpat-SA-COPY"),
+        token_fingerprint=gitlab.token_fingerprint("glpat-SA-COPY")))
+    db.commit()
+
+    def no_gitlab(*a, **k):
+        raise AssertionError("GitLab was called with the stored service-account token")
+    monkeypatch.setattr(gitlab, "mint", no_gitlab)
+    _console(monkeypatch, 409, {"detail": "gitlab_token_unavailable", "holder": "org"})
+    r = _lab_grant(client, key, planner)
+    assert r.status_code == 422
+    detail = r.json()["detail"]
+    assert "gitlab_token_unavailable" in detail and "holder (the org)" in detail
+    assert "glpat-SA-COPY" not in r.text
+
+
+def test_a_gitlab_drain_with_no_installation_is_refused_and_gh_is_not_offered(
+        client, db, proj, key, planner, encrypted, lab_drain, monkeypatch):
+    sent = _console(monkeypatch, 200, {})
+    r = _lab_grant(client, key, planner)
+    assert r.status_code == 422
+    assert "no GitLab installation is granted on gitlab.com/acme/widgets" in r.json()["detail"]
+    assert sent == []
+
+
+def test_a_github_drain_is_not_a_gitlab_repository(
+        client, db, proj, key, planner, encrypted, repo_drain, monkeypatch):
+    r = _lab_grant(client, key, planner)
+    assert r.status_code == 422 and "is not on a GitLab host" in r.json()["detail"]

@@ -22,6 +22,7 @@ import { docFor } from "@/features/docs/content";
 import { ApiKeysPanel } from "@/features/settings/ApiKeysPanel";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { settingsPath } from "@/lib/routes";
+import type { OAuthConnection } from "@/lib/api";
 import type { ApiKey, Project, Session } from "@/lib/types";
 import { isExpiredKey } from "@/lib/workingKeys";
 
@@ -46,6 +47,18 @@ const sess = (over: Partial<Session> = {}): Session => ({
   live_keys: 0, state: "active", current: false, ...over,
 });
 
+const conn = (over: Partial<OAuthConnection> = {}): OAuthConnection => ({
+  id: "conn_1", client_id: "dyn-1", client_name: "OpenCode", user_id: "u_pat", user_name: "Pat",
+  project_id: "core", project_name: "Core", access: "write",
+  scope: "mcp:read mcp:write", created_at: new Date().toISOString(),
+  last_used_at: new Date(Date.now() - 5 * 60_000).toISOString(), approved_by_you: false, ...over,
+});
+let connList: OAuthConnection[] = [];
+const listConnections = vi.fn(async () => ({ connections: [...connList] }));
+const endConnection = vi.fn(async (id: string) => {
+  connList = connList.filter((c) => c.id !== id);
+  return { ended: id };
+});
 let keyList: ApiKey[] = [];
 let listFails: string | null = null;
 let sessionList: Session[] = [];
@@ -85,6 +98,8 @@ vi.mock("@/lib/api", () => ({
     sessions: () => listSessions(),
     revokeSession: (...a: Parameters<typeof revokeSession>) => revokeSession(...a),
     syncLinks: vi.fn(async () => []),
+    oauthConnections: () => listConnections(),
+    endOAuthConnection: (id: string) => endConnection(id),
   },
 }));
 
@@ -130,6 +145,9 @@ async function mint(kind: "Agent key" | "Link key" | "Gate key", name = "github-
 beforeEach(() => {
   sessionStorage.clear();
   keyList = [];
+  connList = [];
+  listConnections.mockClear();
+  endConnection.mockClear();
   listFails = null;
   sessionList = [];
   sessionsFail = null;
@@ -374,7 +392,8 @@ describe("Keys tab", () => {
     view();
     await keysTab();
     expect(await screen.findByTestId("keys-empty")).toHaveTextContent("No keys yet");
-    expect(screen.queryByRole("region")).toBeNull();
+    // No owner group; the one region is the connected-clients list beside the keys (GRPH-3076).
+    expect(screen.getAllByRole("region").map((r) => r.getAttribute("aria-label"))).toEqual(["Connected clients"]);
   });
 
   it("shows loading, then NOT LOADED with the reason, and Retry refetches", async () => {
@@ -1121,5 +1140,60 @@ describe("working keys by default (GRPH-2695)", () => {
     const naive = (ms: number) => new Date(Date.now() + ms).toISOString().replace("Z", "");
     expect(isExpiredKey({ expires_at: naive(60_000) })).toBe(false);
     expect(isExpiredKey({ expires_at: naive(-60_000) })).toBe(true);
+  });
+});
+
+describe("connected clients (GRPH-3076)", () => {
+  it("lists each connection's client, person, project, access and last use", async () => {
+    connList = [conn(), conn({ id: "conn_2", client_name: "Unbound", access: "read", approved_by_you: true,
+                               project_name: "Docs", last_used_at: null })];
+    view();
+    await keysTab();
+    const rows = await screen.findAllByTestId("oauth-connection");
+    expect(rows).toHaveLength(2);
+    const first = within(rows[0]);
+    expect(first.getByText("OpenCode")).toBeInTheDocument();
+    expect(first.getByText("Core")).toBeInTheDocument();
+    expect(first.getByText("read and write")).toBeInTheDocument();
+    expect(first.getByText("used 5m ago")).toBeInTheDocument();
+    expect(first.getByText(/Approved by Pat/)).toBeInTheDocument();
+    const second = within(rows[1]);
+    expect(second.getByText("Unbound")).toBeInTheDocument();
+    expect(second.getByText("Docs")).toBeInTheDocument();
+    expect(second.getByText("read-only")).toBeInTheDocument();
+    expect(second.getByText("never used")).toBeInTheDocument();
+    expect(second.getByText(/Approved by you/)).toBeInTheDocument();
+  });
+
+  it("says so when there are none", async () => {
+    view();
+    await keysTab();
+    expect(await screen.findByTestId("oauth-connections-empty")).toHaveTextContent("No connected clients.");
+  });
+
+  it("ends a connection only after a confirm, then drops it from the list", async () => {
+    connList = [conn()];
+    view();
+    const user = await keysTab();
+    const row = await screen.findByTestId("oauth-connection");
+    await user.click(within(row).getByRole("button", { name: "End" }));
+    expect(endConnection).not.toHaveBeenCalled();
+    await user.click(within(row).getByRole("button", { name: "End now" }));
+    await waitFor(() => expect(endConnection).toHaveBeenCalledWith("conn_1"));
+    expect(await screen.findByTestId("oauth-connections-empty")).toBeInTheDocument();
+  });
+
+  it("shows the server's refusal when the end is refused", async () => {
+    connList = [conn()];
+    endConnection.mockImplementationOnce(async () => {
+      throw new Error(JSON.stringify({ detail: "only the person who approved this connection, or an admin of its project, can end it" }));
+    });
+    view();
+    const user = await keysTab();
+    const row = await screen.findByTestId("oauth-connection");
+    await user.click(within(row).getByRole("button", { name: "End" }));
+    await user.click(within(row).getByRole("button", { name: "End now" }));
+    expect(await within(row).findByRole("alert")).toHaveTextContent(/only the person who approved/);
+    expect(screen.getAllByTestId("oauth-connection")).toHaveLength(1);
   });
 });

@@ -623,6 +623,12 @@ def test_the_runner_memory_budget_fits_the_host_and_ci_runs_the_workers_it_was_s
     text = RUNNER_DOC.read_text(encoding="utf-8")
     unit = _drop_in(text.split("### Runner setup on ms-s1-ubt", 1)[1])
     assert unit.get("MemoryMax") == f"{budget['runner unit MemoryMax']:g}G", unit
+    loop = re.search(r"^for n in ([0-9 ]+); do$", text, re.M)
+    assert loop, "the runner setup loop no longer lists its runners by number"
+    assert len(set(loop[1].split())) == budget["graphban-ci runners"], (
+        f"the setup loop writes the drop-in for runners {loop[1]}; the budget counts "
+        f"{budget['graphban-ci runners']:g} (GRPH-3102)"
+    )
     assert unit.get("OOMPolicy") == "continue", (
         "without OOMPolicy=continue systemd stops the runner when the kernel kills one of "
         f"its processes, which is how ms-s1-ubt-ci-6 went offline: {unit}"
@@ -650,6 +656,39 @@ def test_the_runner_memory_budget_fits_the_host_and_ci_runs_the_workers_it_was_s
                 )
             else:
                 assert int(n) <= workers, f"{name} runs `-n {n}`; the budget is {workers}"
+
+
+def _mib(size: str) -> float:
+    """A systemd memory size in MiB. Only the M and G suffixes: `infinity` is not a limit."""
+    m = re.fullmatch(r"([0-9]+)([MG])", size)
+    assert m, f"{size!r} is not a size in M or G"
+    return int(m[1]) * {"M": 1, "G": 1024}[m[2]]
+
+
+def test_the_runner_memory_high_leaves_room_for_the_frontend_job():
+    """GRPH-3102: MemoryHigh=2560M froze every frontend job on ms-s1-ubt.
+
+    The job peaks at 2660 MiB of anonymous memory (measured 2026-12-25). With no swap the
+    kernel cannot reclaim it, so above MemoryHigh the job is throttled to a stop and never
+    killed: no OOM kill, no offline runner, no log. 3 GiB is that peak plus room for a sample
+    that missed the top. At or above MemoryMax, MemoryHigh would never act.
+
+    Sabotage: set the drop-in's MemoryHigh to 2560M, or to 4G.
+    """
+    text = RUNNER_DOC.read_text(encoding="utf-8")
+    unit = _drop_in(text.split("### Runner setup on ms-s1-ubt", 1)[1])
+    high, ceiling = _mib(unit["MemoryHigh"]), _mib(unit["MemoryMax"])
+    assert high >= 3 * 1024, (
+        f"MemoryHigh={unit['MemoryHigh']} is below 3 GiB. The frontend job peaked at 2660 MiB "
+        "of anonymous memory; a runner held near that freezes instead of failing (GRPH-3102)."
+    )
+    assert high < ceiling, (
+        f"MemoryHigh={unit['MemoryHigh']} is not below MemoryMax={unit['MemoryMax']}: the "
+        "kernel kills before it reclaims (GRPH-3102)."
+    )
+    assert high == _runner_budget()["runner unit MemoryHigh"] * 1024, (
+        f"the drop-in sets MemoryHigh={unit['MemoryHigh']}; the budget table says otherwise"
+    )
 
 
 def test_ci_gate_covers_every_job():
@@ -1394,11 +1433,19 @@ _QUIET_KERNEL = "2026-12-23T17:46:03+0000 ms-s1-ubt kernel: eth0: link becomes r
 _NO_ACCESS = "Hint: You are currently not seeing messages from other users and the system.\n"
 
 
-def _run_oom_step(job: str, tmp_path: Path, *, out: str = "", err: str = "", code: int = 0) -> str:
+_DROP_IN = "MemoryMax=3221225472\nOOMPolicy=continue\n"
+_NO_DROP_IN = "MemoryMax=infinity\nOOMPolicy=stop\n"
+_RUNNER_CGROUP = "0::/system.slice/actions.runner.asc-me-graphban.ms-s1-ubt-ci-10.service\n"
+
+
+def _run_oom_step(job: str, tmp_path: Path, *, out: str = "", err: str = "", code: int = 0,
+                  cgroup: str = _RUNNER_CGROUP, unit: str = _DROP_IN) -> str:
     """Run `job`'s own window and OOM steps, with a journalctl that answers as given.
 
     The stub refuses any call but the kernel log since the window the first step recorded,
     so a step that asks for another window, or for the whole journal, is caught here.
+    `cgroup` is the job's /proc/self/cgroup, and the systemctl stub answers `unit` only for
+    the runner unit named there (GRPH-3064).
     """
     steps = _workflow()["jobs"][job]["steps"]
     window = next(s for s in steps if s.get("id") == "oom_window")
@@ -1408,8 +1455,17 @@ def _run_oom_step(job: str, tmp_path: Path, *, out: str = "", err: str = "", cod
     (tmp_path / "out").write_text(out)
     (tmp_path / "err").write_text(err)
     output = tmp_path / "github_output"
+    (tmp_path / "cgroup").write_text(cgroup)
+    (tmp_path / "unit").write_text(unit)
+    systemctl = bin_dir / "systemctl"
+    systemctl.write_text(
+        "#!/usr/bin/env bash\n"
+        'case " $* " in *" show actions.runner.asc-me-graphban.ms-s1-ubt-ci-10.service "*) ;;'
+        ' *) echo "asked: $*" >&2; exit 64;; esac\n'
+        f'cat "{tmp_path}/unit"\n')
+    systemctl.chmod(0o755)
     env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-           "GITHUB_OUTPUT": str(output)}
+           "GITHUB_OUTPUT": str(output), "HOST_OOM_CGROUP_FILE": str(tmp_path / "cgroup")}
 
     def run(script: str) -> subprocess.CompletedProcess:
         return subprocess.run(["bash", "-e", "-c", script], cwd=REPO / "backend", env=env,
@@ -1453,6 +1509,35 @@ def test_a_host_oom_during_a_red_job_is_printed_in_its_log(job, tmp_path):
     assert "::warning title=Host out of memory::" in said, said
     assert "MemAvailable:" in said, said
     assert "eth0" not in said, said
+
+
+def test_an_oom_on_a_runner_without_its_drop_in_names_the_missing_limits(tmp_path):
+    """GRPH-3064: run 51829059283's gw3 died in a global OOM on ms-s1-ubt-ci-10, whose unit
+    had MemoryMax=infinity and OOMPolicy=stop; the log should say the runner, not the code,
+    was out of bounds.
+
+    Sabotage: drop `runner_unit_limits` from the OOM branch, or the infinity/continue test.
+    """
+    said = _run_oom_step("backend-postgres", tmp_path, out=_OOM_LINES, unit=_NO_DROP_IN)
+    assert ("Runner unit actions.runner.asc-me-graphban.ms-s1-ubt-ci-10.service: "
+            "MemoryMax=infinity OOMPolicy=stop") in said, said
+    assert "::warning title=Runner has no memory drop-in::" in said, said
+    assert "docs/ci-runners.md" in said, said
+
+
+def test_an_oom_on_a_runner_with_its_drop_in_prints_the_limits_without_a_warning(tmp_path):
+    said = _run_oom_step("backend-postgres", tmp_path, out=_OOM_LINES, unit=_DROP_IN)
+    assert "MemoryMax=3221225472 OOMPolicy=continue" in said, said
+    assert "Runner has no memory drop-in" not in said, said
+
+
+@pytest.mark.parametrize("cgroup, unit, says", [
+    ("0::/\n", _DROP_IN, "not found in this job's cgroup"),
+    (_RUNNER_CGROUP, "", "its limits could not be read"),
+])
+def test_a_runner_unit_that_cannot_be_read_is_said_so(cgroup, unit, says, tmp_path):
+    said = _run_oom_step("backend-postgres", tmp_path, out=_OOM_LINES, cgroup=cgroup, unit=unit)
+    assert says in said and "Runner has no memory drop-in" not in said, said
 
 
 @pytest.mark.parametrize("out", [_QUIET_KERNEL, "-- No entries --\n"])

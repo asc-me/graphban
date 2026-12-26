@@ -25,7 +25,9 @@ from app.services.platform import Resolved
 
 #: What the item read and the brief run, and what the whole MCP request runs with its
 #: authentication, call log and tool counter. Neither depends on the item.
-SERVICE_BOUND = 25
+#: 26 since GRPH-3008: `cited_by` is one statement (the citation table's state and the rows
+#: that could cite the item, joined), whether or not the table is built.
+SERVICE_BOUND = 26
 REQUEST_BOUND = 40
 
 
@@ -140,7 +142,14 @@ def test_the_statement_count_does_not_depend_on_the_item(client, auth, key, db, 
     assert out["brief_ms"]["other"] < 200, out["brief_ms"]
 
 
-def test_the_read_and_the_brief_stay_under_the_service_bound(client, auth, key, db, proj, sql):
+@pytest.mark.parametrize("built", [False, True])
+def test_the_read_and_the_brief_stay_under_the_service_bound(client, auth, key, db, proj, sql,
+                                                             built):
+    """`built` is its own case (GRPH-3008): a built citation table must not cost more."""
+    from app.services import citations as citations_svc
+
+    citations_svc.set_state(db, citations_svc.BUILT if built else citations_svc.NOT_BUILT)
+    db.commit()
     agent = _agent(client, key)
     big = _load(client, auth, db, proj, agent, "big", links=50, evidence=30, attempts=10)
     dsvc.measured(db, proj)

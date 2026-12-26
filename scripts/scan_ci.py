@@ -83,7 +83,7 @@ TOOLS: dict[str, tuple[str, ...]] = {
 }
 
 #: Files outside the four prefixes that touch a component, mirroring CI's `paths-filter`
-#: (`.github/workflows/ci.yml`, the `backend` filter). Shared with the tests on purpose.
+#: (`.github/workflows/ci.yml`, the `backend` and `fleet` filters). Shared with the tests on purpose.
 MAPPED: tuple[tuple[str, str], ...] = (
     (".github/workflows/ci.yml", "backend/"),
     # Runs shell on our self-hosted runners; scanned like ci.yml (docs/ci-runners.md).
@@ -100,6 +100,9 @@ MAPPED: tuple[tuple[str, str], ...] = (
     (".grok/hooks/**", "backend/"),
     # GRPH-2967: the lint config CI's `changes` job runs ruff with; test_ci_shape reads it.
     ("ruff.toml", "backend/"),
+    # GRPH-2991: the commands gbfleet runs in a child's worktree. The fleet suite reads it
+    # (test_worktree_setup), so CI's `fleet` filter names it too.
+    (".gbagent.toml", "fleet/"),
 )
 
 #: Files that touch nothing. Anything else outside the prefixes is never-run "no component
@@ -235,8 +238,13 @@ FLEET_READERS = {
     # Additional direct readers. A path takes the union of every matching row.
     "fleet/src/gbfleet/block.py": ("blocks",),
     "fleet/src/gbfleet/until.py": ("runs", "runs_lifecycle"),
-    "fleet/src/gbfleet/watcher.py": ("deploy_docs",),
+    # `outside_review`: the watcher's seat and seat-key mint against the real server (GRPH-3053).
+    "fleet/src/gbfleet/watcher.py": ("deploy_docs", "outside_review"),
     "fleet/src/gbagent/coord.py": ("agent_calls",),
+    # A review-seat key's start-up through the real supervisor, client and seat (GRPH-3087).
+    "fleet/src/gbfleet/supervisor.py": ("review_seat_key",),
+    "fleet/src/gbfleet/client.py": ("review_seat_key", "outside_review"),
+    "fleet/src/gbfleet/seat.py": ("review_seat_key",),
     # The box's mirrored matrix, release stamp, version and locked test dependencies.
     "fleet/src/gbfleet/matrix.toml": ("fleet_matrix", *_RUNTIME),
     "fleet/src/gbfleet/server_compat.py": ("graphban_release",),

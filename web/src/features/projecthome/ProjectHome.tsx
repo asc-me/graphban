@@ -240,8 +240,8 @@ export function ProjectHome() {
 
           {!grad && <AgentLoopInfo to={to} />}
 
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1.4fr_1fr]">
-            <div className="space-y-6">
+          <div data-testid="home-columns" className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+            <div className="min-w-0 space-y-6">
               <LiveCard
                 projectId={projectId}
                 needsYouAt={(waitQ.data?.review_unsigned ?? 0) > 0 ? "review" : null}
@@ -273,6 +273,7 @@ export function ProjectHome() {
                 />
               </Section>
             </div>
+            <div data-testid="recent-activity-col" className="min-w-0">
             <Section title="Recent activity" subtitle="Latest moves in the stream.">
               <CountOr
                 value={dash ? dash.recent_items.length : null}
@@ -280,6 +281,7 @@ export function ProjectHome() {
                 ready={dash ? <ActivityList items={dash.recent_items} href={to("tracker")} /> : null}
               />
             </Section>
+            </div>
           </div>
 
           <JumpTo

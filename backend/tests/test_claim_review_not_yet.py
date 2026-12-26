@@ -278,6 +278,21 @@ def test_one_pending_pass_survives_restart_and_resumes_once(client, key, proj, d
     assert len([r for r in row.evidence if r.get("adapter") == items_svc.SIGN_OFF_ADAPTER]) == 1
 
 
+def _replacement_signs_off(client, key, db, item, first, second) -> None:
+    """The row waits for CI whoever asks; once green at the head it is the replacement's, in
+    state `ready` and not `resume`, and it closes on the replacement's own evidence."""
+    assert not _ok(_mcp(client, key, "claim_review", {"agent_id": second}))["claimed"]
+    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [_suite(HEAD)]}))
+    claim = _ok(_mcp(client, key, "claim_review", {"agent_id": second}))
+    assert claim["claimed"] and claim["item"]["review_wait"]["state"] == "ready", claim
+    retry = {"id": item, "agent_id": second, "commit": HEAD}
+    assert _mcp(client, key, "sign_off", retry).get("isError")
+    out = _ok(_mcp(client, key, "sign_off", {**retry, "evidence": _PASS}))
+    assert out["status"] == "done" and out["reviewed_by"] == second
+    row = _stored(db, item)
+    assert [e["review_wait"]["reviewer"] for e in row.evidence if "review_wait" in e] == [first]
+
+
 def test_offline_reviewer_replaced_without_borrowing_their_identity(client, key, proj, db, monkeypatch):
     from datetime import timedelta
 
@@ -286,16 +301,44 @@ def test_offline_reviewer_replaced_without_borrowing_their_identity(client, key,
     item, first, second = _pass_while_ci_runs(client, key, proj, db, monkeypatch)
     db.get(Agent, first).last_seen_at = utcnow() - timedelta(days=1)
     db.commit()
-    assert not _ok(_mcp(client, key, "claim_review", {"agent_id": second}))["claimed"]
-    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [_suite(HEAD)]}))
-    claim = _ok(_mcp(client, key, "claim_review", {"agent_id": second}))
-    assert claim["claimed"] and claim["item"]["review_wait"]["state"] == "ready"
-    retry = {"id": item, "agent_id": second, "commit": HEAD}
-    assert _mcp(client, key, "sign_off", retry).get("isError")
-    out = _ok(_mcp(client, key, "sign_off", {**retry, "evidence": _PASS}))
-    assert out["status"] == "done" and out["reviewed_by"] == second
-    row = _stored(db, item)
-    assert [e["review_wait"]["reviewer"] for e in row.evidence if "review_wait" in e] == [first]
+    _replacement_signs_off(client, key, db, item, first, second)
+
+
+def test_a_reviewer_offline_for_less_than_the_seat_ttl_gives_way(client, key, proj, db, monkeypatch):
+    """GRPH-2995. Ten minutes of silence is `offline` and not yet `retired`, so only the
+    presence clause of `_can_resume` can hand the row on. A day of silence, as in the test
+    above, is answered by the `retired` clause first.
+
+    Sabotage: drop `or presence_state(agent) in REVIEW_LAPSE_PRESENCE` from `_can_resume`. The
+    replacement is withheld ("... can resume sign-off at ...") for the 20 minutes still left."""
+    from datetime import timedelta
+
+    from app.models import Agent, utcnow
+
+    item, first, second = _pass_while_ci_runs(client, key, proj, db, monkeypatch)
+    agent = db.get(Agent, first)
+    agent.last_seen_at = utcnow() - timedelta(minutes=10)
+    db.commit()
+    assert fleet_svc.presence_state(agent) == "offline" and not fleet_svc.retired(agent)
+    _replacement_signs_off(client, key, db, item, first, second)
+
+
+def test_a_quarantined_reviewer_that_still_heartbeats_gives_way(client, key, proj, db, monkeypatch):
+    """GRPH-2995. A quarantined agent keeps calling, so its clock never runs out and `retired`
+    never answers: without the presence clause the green row stays reserved for it for good.
+
+    Sabotage as above: the replacement's claim is withheld."""
+    from app.models import Agent
+
+    item, first, second = _pass_while_ci_runs(client, key, proj, db, monkeypatch)
+    assert fleet_svc.quarantine(db, first)["quarantined"]
+    seen = db.get(Agent, first).last_seen_at
+    _mcp(client, key, "heartbeat", {"agent_id": first})
+    db.expire_all()
+    agent = db.get(Agent, first)
+    assert agent.last_seen_at > seen, "the heartbeat did not land"
+    assert fleet_svc.presence_state(agent) == "quarantined" and not fleet_svc.retired(agent)
+    _replacement_signs_off(client, key, db, item, first, second)
 
 
 def test_an_incoming_note_cannot_supply_a_review_pass(client, key, proj, db):

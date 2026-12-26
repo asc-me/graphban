@@ -39,6 +39,8 @@ class ToolContext:
     entity_type: str  # item | prd
     entity_id: str
     thread_id: str = ""  # set for tools that read the conversation itself (grill_apply)
+    # Schedules the model calls a completion triggers; None runs them inline (GRPH-3080).
+    defer: Callable[[Callable[[], None]], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -76,7 +78,7 @@ def _update_item(ctx: ToolContext, inp: dict) -> str:
     fields = {k: inp[k] for k in ("status", "description", "effort") if k in inp}
     if not fields:
         return "no updatable fields provided (status | description | effort)"
-    item = items_svc.update_item(ctx.db, ctx.entity_id, **fields)
+    item = items_svc.update_item(ctx.db, ctx.entity_id, defer=ctx.defer, **fields)
     return f"updated {item.id}: {', '.join(fields)}" if item else f"item not found: {ctx.entity_id}"
 
 

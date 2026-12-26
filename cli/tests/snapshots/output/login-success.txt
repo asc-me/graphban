@@ -1,0 +1,11 @@
+exit 0
+--- stdout
+gban: signed in to http://gb.invalid as alex@example.com.
+
+Details:
+  Session: TMP/session.json (mode 600)
+  Project: core, the only one you can read
+
+Next:
+  gban setup  # enable delegation on it
+--- stderr

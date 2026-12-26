@@ -199,3 +199,24 @@ it("does not say there is nothing to link when memberships failed", async () => 
   expect(await screen.findByText("memberships unavailable")).toBeInTheDocument();
   expect(screen.queryByText("You have write access on no other project.")).toBeNull();
 });
+
+it("shows \"no contract\" for a link without one and links to the reader for a link with one (GRPH-3014)", async () => {
+  const withContract = { ...outgoing, contract_spec_ids: ["DOC-9"] };
+  projectLinks.mockResolvedValue({ results: [withContract, incoming, removed] });
+  renderSettings();
+
+  const out = await screen.findByRole("listitem", { name: "outgoing Other (OTHR)" });
+  const read = within(out).getByRole("link", { name: "Read the contract" });
+  expect(read).toHaveAttribute("href", "/prds/contracts/pjl_out");
+  expect(within(out).queryByText(/no contract/)).toBeNull();
+
+  const inc = screen.getByRole("listitem", { name: "incoming Ledger (LEDG)" });
+  expect(within(inc).getByTestId("link-contract")).toHaveTextContent(/^no contract/);
+  expect(within(inc).queryByRole("link", { name: "Read the contract" })).toBeNull();
+  // The owning end of a live link with no contract can start one in the reader.
+  expect(within(inc).getByRole("link", { name: "Write one" })).toHaveAttribute("href", "/prds/contracts/pjl_in");
+
+  const gone = screen.getByRole("listitem", { name: "outgoing Old (OLD)" });
+  expect(within(gone).getByTestId("link-contract")).toHaveTextContent("no contract");
+  expect(within(gone).queryByRole("link")).toBeNull();
+});

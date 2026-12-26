@@ -9,11 +9,14 @@ gate key is a different credential and can still create ordinary items.
 from __future__ import annotations
 
 import importlib.util
+from datetime import timedelta
 
+import pytest
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import Item
+from app.models import Item, utcnow
+from app.services import flow_stages
 from app.services import items as items_svc
 from app.services import keys as keys_svc
 from app.services import lines as lines_svc
@@ -117,6 +120,73 @@ def test_a_done_refresh_does_not_block_the_next_filing(client, auth):
         row = db.get(Item, keys_svc.resolve_item(db, first["id"]))
         row.status = "done"
         db.commit()
+    second = _ok(_rpc(client, key, "create_item", dict(SENTINEL)))
+    assert second["created"] is True
+    assert second["id"] != first["id"]
+
+
+# GRPH-3086: `done` is written at sign-off, before the merge reaches main.
+
+PR_URL = "https://github.com/acme/app/pull/3966"
+PR_OPENED = {"kind": "url", "url": PR_URL, "detail": "draft PR opened by gbfleet for gb/line-1"}
+MERGED = {"kind": "url", "url": PR_URL, "commit": "5fcb8f044fe0f4893a13f849228177c43045219b",
+          "detail": f"merged by gbfleet: squash of {PR_URL} landed as 5fcb8f044fe0"}
+
+
+def _finish(item_id, *evidence, **fields):
+    """Mark the item `done` with these evidence rows, as sign-off and the Merger write them."""
+    with SessionLocal() as db:
+        row = db.get(Item, keys_svc.resolve_item(db, item_id))
+        row.status = "done"
+        row.evidence = [*(row.evidence or []), *evidence]
+        db.flush()
+        for name, value in fields.items():
+            setattr(row, name, value)
+        db.commit()
+
+
+def test_a_done_refresh_waiting_to_merge_blocks_a_second_filing_until_it_lands(client, auth):
+    """Main is over the limit until the merge, not until the sign-off.
+
+    Sabotage: drop `landing_shard_weight_item` from `ensure_shard_weight_refresh` and
+    the second call files a duplicate.
+    """
+    proj = _project(client, auth, "ShardRefreshLanding")
+    _line(proj)
+    key = _gate(client, auth, proj)
+    first = _ok(_rpc(client, key, "create_item", dict(SENTINEL)))
+    _finish(first["id"], PR_OPENED)
+    waiting = _ok(_rpc(client, key, "create_item", dict(SENTINEL)))
+    assert waiting["created"] is False
+    assert waiting["id"] == first["id"]
+    assert waiting["status"] == "done"
+    with SessionLocal() as db:
+        assert len(db.scalars(select(Item).where(
+            Item.project_id == proj, Item.title == TITLE)).all()) == 1
+    # It landed, and main passed the limit again: that is new work.
+    _finish(first["id"], MERGED)
+    again = _ok(_rpc(client, key, "create_item", dict(SENTINEL)))
+    assert again["created"] is True
+    assert again["id"] != first["id"]
+
+
+@pytest.mark.parametrize("case", ["merged_on_github", "closed_on_github", "duplicate", "expired"])
+def test_a_done_refresh_nobody_is_merging_does_not_block(client, auth, case):
+    """An item whose merge will never be recorded must not stop refreshes for good."""
+    proj = _project(client, auth, f"ShardRefreshOver{case}")
+    _line(proj)
+    key = _gate(client, auth, proj)
+    first = _ok(_rpc(client, key, "create_item", dict(SENTINEL)))
+    now = utcnow()
+    evidence, fields = [PR_OPENED], {}
+    if case.endswith("_on_github"):
+        evidence.append({"kind": "note", "url": PR_URL, "detail": flow_stages.forge_note(
+            "3966", case.split("_")[0], now)})
+    elif case == "duplicate":
+        fields["resolution"] = {"kind": "duplicate", "of": "X-1", "reason": "same work"}
+    else:
+        fields["done_at"] = now - items_svc.SHARD_WEIGHT_LANDING_WAIT - timedelta(minutes=1)
+    _finish(first["id"], *evidence, **fields)
     second = _ok(_rpc(client, key, "create_item", dict(SENTINEL)))
     assert second["created"] is True
     assert second["id"] != first["id"]
@@ -376,10 +446,55 @@ def test_a_failed_fetch_does_not_read_an_earlier_tip(tmp_path, monkeypatch):
     assert sha is None and "no-such-branch" in why
 
 
-def test_a_push_to_main_counts_its_own_tree_without_fetching(tmp_path, monkeypatch):
+def test_a_push_run_behind_mains_tip_files_nothing_when_the_tip_is_under(
+        tmp_path, monkeypatch, capsys):
+    """GRPH-3086: the run for an older main commit ends after the refresh landed.
+
+    Sabotage: in `judge`, return the pushed tree's own verdict when `base` is empty
+    and `create_item` is called here.
+    """
     mod = _script()
     _origin, clone, stale, _head, _tip = _repos(tmp_path)
-    monkeypatch.setattr(mod, "fetch_main_tip",
-                        lambda *a: (_ for _ in ()).throw(AssertionError("fetched")))
+    monkeypatch.chdir(clone)
+    # The pushed commit alone is over the limit: that is the bug's precondition.
+    assert mod.judge("", stale, mod.load_sharding(), main=stale)["main_over_limit"]
     calls = _run(mod, monkeypatch, clone, ["--base", "", "--head", stale])
+    assert "create_item" not in calls
+    assert "Unweighted test file" not in capsys.readouterr().out
+
+
+def test_a_push_run_files_when_mains_tip_is_over(tmp_path, monkeypatch, capsys):
+    """The pushed commit is under the limit; main has since passed it again."""
+    mod = _script()
+    origin, clone, _stale, _head, tip = _repos(tmp_path)
+    _commit_tree(origin, [f"test_new_{i}.py" for i in range(26)], {}, "regress")
+    _g(clone, "fetch", "-q", "origin")
+    calls = _run(mod, monkeypatch, clone, ["--base", "", "--head", tip])
     assert calls == ["create_item"]
+    out = capsys.readouterr().out
+    assert "Refresh item: GRPH-77" in out
+    assert "waiting to land" not in out
+
+
+def test_a_push_run_that_cannot_read_mains_tip_files_nothing(tmp_path, monkeypatch, capsys):
+    mod = _script()
+    _origin, clone, stale, _head, _tip = _repos(tmp_path)
+    calls = _run(mod, monkeypatch, clone,
+                 ["--base", "", "--head", stale, "--main-remote", "no-such-remote"])
+    assert calls == []
+    assert "Main was not judged" in capsys.readouterr().out
+
+
+def test_the_summary_says_a_finished_refresh_is_waiting_to_land(
+        tmp_path, monkeypatch, capsys):
+    mod = _script()
+    _origin, clone, stale, _head, _tip = _repos(tmp_path)
+    monkeypatch.chdir(clone)
+    monkeypatch.setenv("GRAPHBAN_URL", "http://ledger.invalid")
+    monkeypatch.setenv("GRAPHBAN_GATE_KEY", "k")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr(mod, "fetch_main_tip", lambda *a: (stale, None))
+    monkeypatch.setattr(mod, "call_tool", lambda *a, **k: {
+        "id": "GRPH-9", "status": "done", "created": False})
+    assert mod.main(["--base", "", "--head", stale]) == 0
+    assert "GRPH-9 is done and waiting to land on main" in capsys.readouterr().out

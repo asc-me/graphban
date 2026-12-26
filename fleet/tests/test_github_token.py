@@ -510,3 +510,189 @@ def test_with_a_minted_or_a_pulled_token_no_gh_call_runs_on_the_persons_login(
         assert call["env"]["GH_TOKEN"] == token
     assert github_token.kind() == "app"
     assert "the person's gh login" not in github_token.start_line()
+
+
+# ---- GRPH-2874: a named holder that gives no token is not replaced by the person's login ----
+
+
+def _holder_refusal(holder, detail="no token from the holder (the org) for acme/widgets: "
+                                   "org_secret_missing"):
+    return ObservationRefused("refused", status=422,
+                              body=json.dumps({"detail": detail, "holder": holder}))
+
+
+def _no_gh(monkeypatch) -> list[list[str]]:
+    spawned: list[list[str]] = []
+
+    def fake_run(argv, **kw):
+        if list(argv)[:1] == ["gh"]:
+            spawned.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return spawned
+
+
+@pytest.mark.parametrize("holder,words", [
+    ("org", "the org"),                         # the org holds the key and gave no token
+    ("box", "the box"),                         # this box holds the App; GitHub said no
+    ("deployment dep-7", "deployment dep-7"),   # another deployment holds it
+])
+def test_a_holder_that_gives_no_token_runs_no_gh_on_the_persons_login(
+        monkeypatch, tmp_path: Path, holder, words):
+    """Acceptance: gbfleet uses the holder and does not fall back to a person's forge login.
+    Every `gh` the drain would run answers the holder's refusal; no process is spawned."""
+    from gbfleet import github_budget, github_rate, teardown
+
+    _bind(FakeBox(refuse=_holder_refusal(holder)))
+    spawned = _no_gh(monkeypatch)
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(wt_mod, "remote_for", lambda repo: "git@github.com:acme/widgets.git")
+
+    done = propose._gh(tmp_path, "pr", "create", "--draft")
+    assert done.returncode == 1
+    assert done.stderr.startswith(github_token.HOLDER_REFUSED)
+    assert f"holder ({words})" in done.stderr
+    assert "org_secret_missing" in done.stderr
+    assert propose._gh(tmp_path, "pr", "merge", "7").returncode == 1
+    assert github_token.HOLDER_REFUSED in teardown.gh_open_prs(tmp_path)
+    assert wt_mod.gh_can_read_prs(tmp_path) is False
+    assert wt_mod.gh_logged_in(tmp_path) is None   # unread, not "run gh auth login"
+    assert github_rate._probe_login(tmp_path) is None
+    assert github_rate._probe_rate_reset("rest") is None
+    assert github_budget.read_rate_limit(tmp_path) is None
+    assert spawned == [], f"gh ran on the host's own login: {spawned}"
+    line = github_token.start_line()
+    assert "the person's gh login" not in line
+    assert f"holder ({words})" in line
+
+
+def test_a_box_that_says_it_has_no_holder_still_falls_back_to_the_persons_login(
+        monkeypatch, tmp_path: Path):
+    """`holder: null` is the box saying no holder exists: the drain runs as before."""
+    _bind(FakeBox(refuse=_holder_refusal(
+        None, "no GitHub App is connected to this box — connect one in Settings → GitHub")))
+    spawned = _no_gh(monkeypatch)
+    assert propose._gh(tmp_path, "pr", "list").returncode == 0
+    assert spawned and spawned[0][:2] == ["gh", "pr"]
+    assert "the person's gh login" in github_token.start_line()
+
+
+def test_a_holder_that_cannot_be_reached_is_still_the_holder(monkeypatch, tmp_path: Path):
+    """A run that held the holder's token and then cannot reach the box does not switch to
+    the person's login once that token expires."""
+    box = FakeBox(reply=PULLED)
+    _bind(box)
+    assert github_token.env()["GH_TOKEN"] == PULLED["token"]
+    later = EXPIRES + timedelta(minutes=1)
+    monkeypatch.setattr(github_token, "wall_now", lambda: later)
+    box.refuse = ObservationRefused("box unreachable", status=None)
+    spawned = _no_gh(monkeypatch)
+    done = propose._gh(tmp_path, "pr", "list")
+    assert done.returncode == 1 and "holder (the org)" in done.stderr
+    assert "could not ask the box" in done.stderr
+    assert spawned == []
+    # The box answering `holder: null` later is the one thing that clears it.
+    box.refuse = _holder_refusal(None, "no GitHub App is connected to this box")
+    monkeypatch.setattr(github_token, "wall_now",
+                        lambda: later + github_token.RETRY_AFTER + timedelta(seconds=1))
+    assert propose._gh(tmp_path, "pr", "list").returncode == 0
+
+
+def test_every_gh_process_a_drain_spawns_is_gated_on_the_holders_refusal():
+    """Over every call site: a `gh` spawn whose function does not consult the holder's
+    refusal would run as the person when the holder gave no token."""
+    spawned, _loose = _gh_call_sites()
+    ungated = []
+    for path in sorted(SRC.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            text = ast.unparse(fn)
+            for name, line, argv, _overlay in spawned:
+                if name != path.name or (name, argv) in _NOT_A_DRAIN:
+                    continue
+                if fn.lineno <= line <= (fn.end_lineno or fn.lineno):
+                    inner = [f for f in ast.walk(fn) if f is not fn
+                             and isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+                             and f.lineno <= line <= (f.end_lineno or f.lineno)]
+                    if inner:
+                        continue  # judged at the innermost function
+                    if "gh_refusal(" not in text and "refused_gh(" not in text:
+                        ungated.append(f"{name}:{line} {fn.name}")
+    assert ungated == [], f"gh spawned with no holder gate: {ungated}"
+
+
+# ---- GRPH-2876: a holder that cannot be reached is not replaced by the person's login ------
+#
+# Sabotage: make `_note_holder` return on any non-422 without setting `unreached` (the
+# GRPH-2874 behaviour), and the 403 and no-reply cases below spawn `gh` as the person.
+
+
+@pytest.mark.parametrize("status", [403, 401, 502, None])
+def test_a_drain_whose_holder_returns_403_does_not_shell_out_to_gh(
+        monkeypatch, tmp_path: Path, status):
+    """Acceptance: a drain whose holder returns 403 does not shell out to `gh`. The box never
+    said there is no holder, so the person's login is not the fallback; the refusal names the
+    unreached holder and the last error, and no process is spawned."""
+    from gbfleet import teardown
+
+    _bind(FakeBox(refuse=ObservationRefused("the box answered 403: forbidden", status=status)))
+    spawned = _no_gh(monkeypatch)
+    monkeypatch.setattr(teardown.shutil, "which", lambda name: f"/usr/bin/{name}")
+    done = propose._gh(tmp_path, "pr", "create", "--draft")
+    assert done.returncode == 1
+    assert done.stderr.startswith(github_token.HOLDER_REFUSED)
+    assert "holder could not be reached" in done.stderr
+    assert "could not ask the box for an App token: the box answered 403" in done.stderr
+    teardown.gh_open_prs(tmp_path)
+    assert spawned == [], f"gh ran on the person's login: {spawned}"
+    assert github_token.env() is None
+    line = github_token.start_line()
+    assert "the person's gh login" not in line
+    assert "holder could not be reached" in line
+
+
+def test_work_that_needs_no_forge_call_continues_while_the_holder_is_unreached(
+        monkeypatch, tmp_path: Path):
+    """The refusal is an answer, not a raise: git calls that talk to no forge still run."""
+    _bind(FakeBox(refuse=ObservationRefused("timed out", status=None)))
+    assert github_token.gh_refusal()
+    env = wt_mod.git_env(tmp_path) or {}
+    assert not any("x-access-token" in str(v) for v in env.values())
+    done = subprocess.run(["git", "init", "-q", str(tmp_path / "local")], env=env or None,
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+def test_an_unreached_holder_clears_once_the_box_answers(monkeypatch, tmp_path: Path):
+    """The box answering — a token, or `holder: null` — ends the unreached state; a box that
+    predates the token route (404) never started it."""
+    box = FakeBox(refuse=ObservationRefused("forbidden", status=403))
+    _bind(box)
+    spawned = _no_gh(monkeypatch)
+    assert propose._gh(tmp_path, "pr", "list").returncode == 1 and spawned == []
+    box.refuse = _holder_refusal(None, "no GitHub App is connected to this box")
+    later = NOW + github_token.RETRY_AFTER + timedelta(seconds=1)
+    monkeypatch.setattr(github_token, "wall_now", lambda: later)
+    assert propose._gh(tmp_path, "pr", "list").returncode == 0
+    assert spawned and spawned[0][:2] == ["gh", "pr"]
+
+    github_token.reset()
+    monkeypatch.setattr(github_token, "wall_now", lambda: NOW)
+    _bind(FakeBox(refuse=ObservationRefused("not found", status=404)))
+    assert github_token.gh_refusal() == ""
+    assert "the person's gh login" in github_token.start_line()
+
+
+def test_a_named_holder_that_becomes_unreachable_is_still_named(monkeypatch, tmp_path: Path):
+    """The holder named before the box went quiet is the one the refusal names."""
+    box = FakeBox(refuse=_holder_refusal("the org"))
+    _bind(box)
+    assert "holder (the org)" in github_token.gh_refusal()
+    box.refuse = ObservationRefused("forbidden", status=403)
+    monkeypatch.setattr(github_token, "wall_now",
+                        lambda: NOW + github_token.RETRY_AFTER + timedelta(seconds=1))
+    why = github_token.gh_refusal()
+    assert "holder (the org)" in why and "could not ask the box" in why

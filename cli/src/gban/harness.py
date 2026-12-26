@@ -52,7 +52,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from gban import config
+from gban import config, output
 
 #: Chosen not to clash with what docker-compose.yml publishes (5432, 8000, 8080); the same
 #: default the machine report probes (GRPH-2040 `machine.BRIDGE_DEFAULT_PORT`).
@@ -424,16 +424,18 @@ def serve(host: str | None = None, port: int | None = None, token: str | None = 
         token = stored_token()
         if not token:
             token = ensure_token(explicit_port)
-            print(f"gban harness: minted a new bridge token, stored in {state_path()}",
-                  file=out or sys.stdout)
+            output.progress(f"gban harness: minted a new bridge token, stored in {state_path()}",
+                            out or sys.stdout)
     if not token:
-        print("gban harness: no bridge token — install the bridge first (it mints one)",
-              file=stream)
+        output.fail("gban harness serve did not start.", "no bridge token",
+                    output.Step("gban harness install", "install the bridge, which mints one"),
+                    stream=stream)
         return 1
     try:
         addrs = bind_hosts([host] if host else hosts, platform=platform, gateway=gateway)
     except Refused as exc:
-        print(f"gban harness: {exc}", file=stream)
+        output.fail("gban harness serve did not start.", str(exc),
+                    "fix what it names, then start the bridge again", stream=stream)
         return 1
     handler = make_handler(token, chat_routes() if routes is None else routes)
     servers: list[ThreadingHTTPServer] = []
@@ -441,16 +443,21 @@ def serve(host: str | None = None, port: int | None = None, token: str | None = 
         for addr in addrs:
             servers.append(bind(addr, port, handler))
     except PortTaken as exc:
-        print(f"gban harness: {exc}", file=stream)
+        output.fail("gban harness serve did not start.", str(exc),
+                    "stop what holds the port, or install the bridge on another one",
+                    stream=stream)
         _close(servers)
         return 1
     except OSError as exc:
         # EADDRNOTAVAIL: the gateway went away between resolving and binding. Exit non-zero
         # and let the service retry; never fall back to another address.
-        print(f"gban harness: cannot bind {addr}:{port}: {exc.strerror or exc}", file=stream)
+        output.fail("gban harness serve did not start.",
+                    f"cannot bind {addr}:{port}: {exc.strerror or exc}",
+                    "the service tries again; check that the address is up", stream=stream)
         _close(servers)
         return 1
-    print(f"gban harness: listening on {', '.join(f'{a}:{port}' for a in addrs)}", file=stream)
+    output.progress(f"gban harness: listening on {', '.join(f'{a}:{port}' for a in addrs)}",
+                    stream)
     threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers[1:]]
     for t in threads:
         t.start()
@@ -748,6 +755,7 @@ def installed(kind: str = "", platform: str | None = None) -> bool:
 #: (GRPH-2120, GRPH-2125): one wording, so the terminal and the browser agree.
 NO_HARNESS = "No locally installed harness detected"
 #: How to add one after the install, in the summary beside NO_HARNESS.
+ADD_LATER_WORDS = "none to offer yet"
 ADD_LATER = ("install Claude Code or Grok on this computer and sign in, then run "
              "`gban harness install` (or `gban setup` again) — the server offers it from then on")
 #: The command that fixes a harness that is installed but not signed in. Taken from what
@@ -1761,9 +1769,11 @@ def uninstalled_install(name: str) -> str | None:
 
 def _print_result(result: dict, *, as_json: bool) -> None:
     if as_json:
-        print(json.dumps({k: result[k] for k in ("state", "reply", "seconds", "detail")}))
+        output.machine(json.dumps({k: result[k]
+                                   for k in ("state", "reply", "seconds", "detail")}))
     else:
-        print(format_test_result(result))
+        first, _, rest = format_test_result(result).partition("\n")
+        output.say(first, details=output.rows([rest]), stream=sys.stdout)
 
 
 def test_command(name: str, *, server: str | None = None, project: str | None = None,
@@ -1783,7 +1793,7 @@ def test_command(name: str, *, server: str | None = None, project: str | None = 
     result = run_harness_test(name)
     _print_result(result, as_json=as_json)
     for line in machine.publish_test(name, result, server=server, project=project):
-        print(doctor.render([line]))
+        output.progress(doctor.render([line]), sys.stdout)
     return 0 if result["state"] == "available" else 1
 
 
@@ -1976,10 +1986,10 @@ def list_command(*, server: str | None = None, project: str | None = None,
                     "detail": note.get("detail", "")} for note in notes],
     }
     if as_json:
-        print(json.dumps(payload, indent=1, sort_keys=True))
+        output.machine(json.dumps(payload, indent=1, sort_keys=True))
     else:
         human = [chosen["note"], *rendered]
         if notes:
             human.append(doctor.render(notes))
-        print("\n".join(human))
+        output.say(human[0], details=output.rows(human[1:]), stream=sys.stdout)
     return 0

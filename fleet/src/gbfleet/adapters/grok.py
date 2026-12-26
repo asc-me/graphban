@@ -82,7 +82,10 @@ from .. import seat as seat_mod
 from ..seat import Seat, _as_toml
 from ..spawn import Launch
 from ..worktree import Worktree
-from . import Adapter, Support, Tuning, _fmt, parse_version, result_record, usage_facts
+from . import (
+    Adapter, Support, Tuning, _fmt, home_dir, parse_version, result_record, stored_under,
+    usage_facts,
+)
 
 #: `grok 2.0.21 (87734434fd21, public 1.0.112) [unified]` — the second version in a 2.x banner.
 _PUBLIC = re.compile(r"\bpublic\s+(\d+(?:\.\d+)+)")
@@ -402,6 +405,14 @@ class Grok(Adapter):
             at = argv.index("--cwd")
             argv[at + 1:at + 2] = [str(cwd)]
         return replace(launch, argv=[argv[0], "--trust", "--resume", session_id, *argv[2:]])
+
+    def holds_session(self, session_id: str, env: dict[str, str]) -> bool | None:
+        """Is the session's directory on this host? (GRPH-3101)
+
+        `sessions/<url-encoded directory>/<session_id>/` under `GROK_HOME`, else `~/.grok`.
+        """
+        return stored_under(home_dir(env, "GROK_HOME", ".grok") / "sessions",
+                            "*/{id}", session_id)
 
     def exit_detail(self, code: int, stdout: str) -> str:
         """grok's own reason for a non-zero exit, from the record it printed (GRPH-2787).
