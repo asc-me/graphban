@@ -366,6 +366,16 @@ NO_CI_ADAPTER = "fleet.no_ci_run"
 NO_CI_PREDICATE = "no_ci_test_run"
 
 
+def names_command(detail: str, command: str) -> bool:
+    """Does `detail` name `command` whole? The command must stand on its own: not preceded by
+    a word character or a command character, and followed by the end, whitespace, a quote, or
+    the punctuation prose puts after a command (`: 41 passed`). A run of `make test-lint` is
+    not a run of `make test`, nor is `pytest -qx` one of `pytest -q`."""
+    pattern = (r"(?<![^\s`'\"(\[])" + re.escape(command)
+               + r"(?=$|[\s`'\":,;)\]]|[.!?](?:\s|$))")
+    return re.search(pattern, detail) is not None
+
+
 def no_ci_run(evidence: list | None, command: str) -> dict | None:
     """The newest `{kind: test}` receipt in `evidence` that ran `command`: its `detail` holds
     the command verbatim and it says how many tests failed (`failed`, an int). None when no
@@ -374,7 +384,7 @@ def no_ci_run(evidence: list | None, command: str) -> dict | None:
     want = (command or "").strip()
     for e in reversed(list(evidence or [])):
         if (isinstance(e, dict) and e.get("kind") == "test" and want
-                and want in str(e.get("detail") or "")
+                and names_command(str(e.get("detail") or ""), want)
                 and isinstance(e.get("failed"), int) and not isinstance(e.get("failed"), bool)):
             return e
     return None

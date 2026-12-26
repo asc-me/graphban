@@ -299,3 +299,28 @@ def test_a_command_with_a_backtick_is_refused(client, auth):
     r = _no_ci(client, auth, command="make test `whoami`")
     assert r.status_code == 422 and "backtick" in r.text, r.text
     assert _no_ci(client, auth, command="make test $(whoami)").status_code == 200
+
+
+def test_a_run_of_a_longer_command_is_not_a_run_of_the_named_one(client, auth, request_, gh,
+                                                                 ci_wait):
+    """GRPH-3052 review nit: the named command is matched whole, not as a substring."""
+    item_id, rk, agent = request_
+    assert _no_ci(client, auth, command="make test").status_code == 200
+    lint = {"kind": "test", "detail": "make test-lint: 9 passed", "passed": 9, "failed": 0}
+    err = _refusal(_sign(client, rk, agent, item_id, POINTS + [lint]))
+    assert err.get("rule_id") == "review.no_ci_run_recorded", err
+    assert _status(item_id) == "review"
+    ok = {"kind": "test", "detail": "make test: 9 passed", "passed": 9, "failed": 0}
+    out = _mcp(client, rk, "sign_off", {"id": item_id, "agent_id": agent, "commit": HEAD,
+                                        "evidence": POINTS + [ok], "waive": WAIVE})
+    assert out["status"] == "done", out
+
+
+def test_names_command_matches_the_whole_command():
+    from app.services.outside_review import names_command
+    assert names_command("make test: 3 passed", "make test")
+    assert names_command("ran `make test` at abc: 3 passed", "make test")
+    assert names_command("make test", "make test")
+    assert not names_command("make test-lint: 3 passed", "make test")
+    assert not names_command("xmake test: 3 passed", "make test")
+    assert not names_command("make test.sh: 3 passed", "make test")
