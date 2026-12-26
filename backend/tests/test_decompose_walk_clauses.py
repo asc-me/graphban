@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from app.models import Item, Link
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 
 _WALK = ("Walk item (not build acceptance): one real `gban server install` on a clean "
@@ -37,7 +38,7 @@ def _prd(client, auth):
 
 def test_a_walk_clause_is_on_no_proposal_or_piece(client, auth):
     prd = _prd(client, auth)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert dry["walk_clauses"] == [_WALK]
     assert dry["walk_item"] is None
     by = {p["section"]: p for p in dry["proposals"]}

@@ -30,6 +30,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 # GRPH-P87, approved v1.1 (body_hash 05f7815deafdfd7c).
 _P87 = """# File Graphban bugs and feature requests from any deployment
@@ -250,7 +251,7 @@ def _dry(client, auth, body, nodes=None, edges=None):
     prd = client.post("/api/prds", json={"title": "File Graphban bugs", "body": body},
                       headers=auth).json()
     _describe(prd["id"], nodes, edges)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return prd, {p["section"]: p for p in dry["proposals"]}
 
 
@@ -755,7 +756,7 @@ def _dry_over(client, auth, body, built):
     call = codemap.mcp_caller(_Server(client, key), prd["project_id"])
     sent = codemap.apply(call, built, codemap.plan(built, {}))
     assert sent["edges"] == len(built["edges"]), sent
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}
 
 

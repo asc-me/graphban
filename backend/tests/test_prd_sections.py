@@ -7,6 +7,7 @@ half-covered. Framing sections describe the work; they aren't work.
 import pytest
 
 from app.services.prds import is_implementable_section
+from tests.decompose_call import decompose
 
 BODY = """## Problem
 
@@ -105,7 +106,7 @@ def _make_prd(client, auth):
 def test_decompose_skips_prose_sections(client, auth):
     """The headline fix: only buildable sections become proposals."""
     prd_id = _make_prd(client, auth)
-    proposals = client.post(f"/api/prds/{prd_id}/decompose", headers=auth).json()["proposals"]
+    proposals = decompose(client, auth, prd_id)["proposals"]
     sections = [p["section"] for p in proposals]
     assert sections == ["Widget API", "Auditing"]
     assert not any("Implement: Problem" == p["title"] for p in proposals)
@@ -114,8 +115,7 @@ def test_decompose_skips_prose_sections(client, auth):
 def test_decompose_can_opt_into_prose(client, auth):
     """Escape hatch for a PRD that genuinely uses a framing heading for scope."""
     prd_id = _make_prd(client, auth)
-    proposals = client.post(f"/api/prds/{prd_id}/decompose?include_prose=true",
-                            headers=auth).json()["proposals"]
+    proposals = decompose(client, auth, prd_id, include_prose=True)["proposals"]
     sections = [p["section"] for p in proposals]
     assert "Problem" in sections and "Widget API" in sections
 
@@ -136,7 +136,7 @@ def test_full_coverage_reads_as_no_gaps(client, auth):
     prd_id = _make_prd(client, auth)
     from tests.prd_approve import approve_id
     approve_id(prd_id)
-    created = client.post(f"/api/prds/{prd_id}/decompose?create=true", headers=auth).json()["created"]
+    created = decompose(client, auth, prd_id, create=True)["created"]
     assert len(created) == 2
     cov = client.get(f"/api/prds/{prd_id}/coverage", headers=auth).json()
     assert cov["gaps"] == []
@@ -147,7 +147,7 @@ def test_decompose_create_makes_only_real_tasks(client, auth):
     prd_id = _make_prd(client, auth)
     from tests.prd_approve import approve_id
     approve_id(prd_id)
-    client.post(f"/api/prds/{prd_id}/decompose?create=true", headers=auth)
+    decompose(client, auth, prd_id, create=True)
     titles = [i["title"] for i in client.get("/api/items?project_id=core", headers=auth).json()
               if i.get("prd_id") == prd_id]
     assert sorted(titles) == ["Implement: Auditing", "Implement: Widget API"]

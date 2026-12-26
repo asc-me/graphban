@@ -18,6 +18,7 @@ and this test fails. Drop the early return in `propose_touchpoints` and
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 # GRPH-P140, approved v1.1. Embedded; a live fetch would test a different document.
 _P140 = """## Problem
@@ -244,7 +245,7 @@ def test_p140_files_lines_are_the_section_touchpoints(client, auth, monkeypatch)
     prd = client.post("/api/prds", json={"title": "CI corpus", "body": _P140},
                       headers=auth).json()
     _describe(prd["id"], _NODES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     for section, expected in _EXPECTED.items():
         got = _paths(by[section])
@@ -295,7 +296,7 @@ Files: `backend/tests/decompose_rules.py`
     prd = client.post("/api/prds", json={"title": "Weights boundary", "body": body},
                       headers=auth).json()
     _describe(prd["id"], _NODES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert _paths(by["Existing test"]) == {"backend/tests/test_sharding.py"}
     assert _paths(by["New module"]) == {"backend/tests/decompose_rules.py"}

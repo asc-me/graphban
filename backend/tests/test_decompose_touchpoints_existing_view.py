@@ -26,6 +26,7 @@ Two rules, each with its own sabotage:
   `thin`.
 """
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 _KEYS_PANEL = "web/src/features/settings/ApiKeysPanel.tsx"
 _KEYS_VIEW = "web/src/features/keys/KeysView.tsx"
@@ -72,7 +73,7 @@ def _make(client, auth, body):
 
 
 def _section(client, auth, prd, section):
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return dry, {p["section"]: p for p in dry["proposals"]}[section]
 
 

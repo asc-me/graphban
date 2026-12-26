@@ -12,6 +12,7 @@ import pytest
 from app.services import blocks as blocks_svc
 from app.services import prds as prd_svc
 from tests.test_decompose_example_symbols import _describe, _quiet_search
+from tests.decompose_call import decompose
 
 # GRPH-P151 (body_hash b74b47788408a364), verbatim.
 _P151 = """## Problem
@@ -139,7 +140,7 @@ def dry(client, auth, monkeypatch):
     _quiet_search(monkeypatch)
     prd = client.post("/api/prds", json={"title": _TITLE, "body": _P151}, headers=auth).json()
     _describe(prd["id"], _NODES, _EDGES)
-    return client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return decompose(client, auth, prd["id"])
 
 
 def _by_section(dry):
@@ -369,7 +370,7 @@ def test_p151_commands_with_its_list_in_mid_sentence_places_no_backend_file(
     prd = client.post("/api/prds", json={"title": _TITLE, "body": _P151.replace(was, now)},
                       headers=auth).json()
     _describe(prd["id"], _NODES, _EDGES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     tps = _all_touchpoints(_by_section(dry)["Commands"])
     assert _KEYS not in tps and not [t for t in tps if t.startswith("backend/")], tps
     assert _CLI in [t.split("::", 1)[0] for t in tps], tps
@@ -429,7 +430,7 @@ def test_p151_commands_with_its_list_wrapped_places_no_backend_file(
     prd = client.post("/api/prds", json={"title": _TITLE, "body": _P151.replace(was, now)},
                       headers=auth).json()
     _describe(prd["id"], _NODES, _EDGES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     tps = _all_touchpoints(_by_section(dry)["Commands"])
     assert _KEYS not in tps and not [t for t in tps if t.startswith("backend/")], tps
     assert _CLI in [t.split("::", 1)[0] for t in tps], tps
@@ -496,7 +497,7 @@ def test_p151_with_its_list_wrapped_and_crlf_line_endings_places_no_backend_file
     prd = client.post("/api/prds", json={"title": _TITLE, "body": body}, headers=auth).json()
     assert "\r\n" in prd["body"], "the save normalised the body, so this tests nothing"
     _describe(prd["id"], _NODES, _EDGES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     tps = _all_touchpoints(_by_section(dry)["Commands"])
     assert not [t for t in tps if t.startswith("backend/")], tps
     assert _CLI in [t.split("::", 1)[0] for t in tps], tps
@@ -525,7 +526,7 @@ def test_a_search_hit_outside_the_program_is_dropped_for_a_section_that_names_no
     _describe(prd["id"], _NODES, _EDGES)
     hits = [(NS(path=_KEYS, kind="file"), 0.95), (NS(path=f"{_GBAN}/config.py", kind="file"), 0.9)]
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: hits)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     tps = _all_touchpoints(_by_section(dry)["Terminal behaviour"])
     # The hit inside the program is kept: search ran, and its score is over the floor.
     assert f"{_GBAN}/config.py" in tps, tps

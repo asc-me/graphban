@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 _PRDS = "backend/app/services/prds.py"
 _DRAIN = "backend/app/models/drain.py"
@@ -128,7 +129,7 @@ def test_p141_blocks_section_proposes_decompose_not_the_example_symbols(
     prd = client.post("/api/prds", json={"title": "Blocks", "body": _P141},
                       headers=auth).json()
     _describe(prd["id"], _NODES, _EDGES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     blocks = {p["section"]: p for p in dry["proposals"]}[_SECTION]
     files = [t.split("::", 1)[0] for t in blocks["touchpoints"]]
     assert _PRDS in files, blocks["touchpoints"]
@@ -170,7 +171,7 @@ def test_p136_origin_is_reported_with_no_touchpoints_not_given_unrelated_files(
         {"src": _MODELS, "dst": f"{_MODELS}::Project.repo_url", "type": "owns"},
         {"src": _MODELS, "dst": f"{_MODELS}::ApiKey.expires_at", "type": "owns"},
     ])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert by["Origin"]["touchpoints"] == [], by["Origin"]["touchpoint_evidence"]
     assert "Origin" in dry["no_touchpoints"]

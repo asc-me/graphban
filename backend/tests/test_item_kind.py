@@ -11,6 +11,7 @@ from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 
 from tests.prd_approve import approve_id
+from tests.decompose_call import decompose
 
 BODY = "# Spec\n\n## Ingest\nread the feed\n\n## Transform\nnormalize\n"
 
@@ -99,9 +100,7 @@ def test_decompose_create_files_features(client, auth):
     prd = client.post("/api/prds", json={"title": "Spec", "body": BODY, "project_id": "core"},
                       headers=auth).json()
     approve_id(prd["id"])
-    r = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth)
-    assert r.status_code == 200, r.text
-    created = r.json()["created"]
+    created = decompose(client, auth, prd["id"], create=True)["created"]
     assert len(created) == 2
     for item_id in created:
         assert client.get(f"/api/items/{item_id}", headers=auth).json()["kind"] == "feature"
