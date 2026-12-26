@@ -504,6 +504,30 @@ def test_a_holder_that_gives_no_token_is_refused_and_named(
     assert _tokens(db) == []
 
 
+def test_a_holder_that_cannot_be_reached_is_named_with_its_last_error(
+        client, db, proj, key, planner, encrypted, repo_drain, monkeypatch):
+    """GRPH-2876: the org answers 403 (or does not answer). The host is told the holder and
+    the last error, with `holder` set — so it does not fall back to the person's `gh` login —
+    and no App call or `GITHUB_TOKEN` stands in for the holder."""
+    from app.config import settings
+    from app.services import installation_sync
+    monkeypatch.setattr(settings, "github_token", "ghp_box_wide", raising=False)
+    gh = FakeGitHub(monkeypatch)
+    _org_installation(db, proj)
+    asks = _holder(monkeypatch, result=installation_sync.TokenResult(
+        status="unknown", reason="the console answered 403"))
+    r = _grant(client, key, planner)
+    assert r.status_code == 422, r.text
+    body = r.json()
+    assert body["holder"] == "the org"
+    assert "no token from the holder (the org) for acme/widgets" in body["detail"]
+    assert "the console answered 403" in body["detail"]
+    assert "ghp_box_wide" not in r.text
+    assert asks == [("ins_gh_org", REPO)]
+    assert gh.calls == []
+    assert _tokens(db) == []
+
+
 def test_this_box_named_as_the_holder_without_its_key_says_so(
         client, db, proj, key, planner, encrypted, repo_drain, monkeypatch):
     FakeGitHub(monkeypatch)

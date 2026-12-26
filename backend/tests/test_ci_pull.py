@@ -1803,6 +1803,27 @@ def test_with_the_token_removed_from_the_holder_nothing_is_written_and_the_holde
     assert "the holder (the org)" in str(exc.value)
 
 
+def test_a_holder_that_answers_403_is_named_and_github_token_is_not_the_fallback(
+        db, client, monkeypatch):
+    """GRPH-2876: the holder cannot be reached (the console answers 403). No GitHub call is
+    made — not with `GITHUB_TOKEN`, not unauthenticated — nothing is written, and the
+    sentence names the holder and the last error."""
+    from app.services import installation_sync
+    item = _item(db, head=_sha("holder-org-403"))
+    _install_github(db)
+    pulls = _pull_token(monkeypatch, installation_sync.TokenResult(
+        status="unknown", reason="the console answered 403"))
+    calls = _github(monkeypatch, lambda url, headers: _Resp(200, _body(_check("ci"))))
+    ci_pull.run_once(db, now=0)
+    assert pulls == [("ins_github", GH_REPO)]
+    assert calls == []
+    db.refresh(item)
+    assert _suite(item) == []
+    error = client.get("/health").json()["ci_pull"]["last_error"]
+    assert "no token from the holder (the org)" in error
+    assert "the console answered 403" in error
+
+
 def test_a_box_that_holds_the_app_mints_a_repository_scoped_token_and_reuses_it(
         db, monkeypatch):
     posts = _connect_app(db, monkeypatch)
