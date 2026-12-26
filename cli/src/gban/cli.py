@@ -123,6 +123,8 @@ def _parser() -> argparse.ArgumentParser:
                      "UNKNOWN with its reason, never a pass."))
     doctor_cmd.add_argument("--no-report", action="store_true",
                             help="do not send the result to the server (Settings → Machines)")
+    doctor_cmd.add_argument("--verbose", action="store_true",
+                            help="list every check, and the `gbfleet doctor` report in full")
 
     setup_cmd = sub.add_parser(
         "setup", help="enable delegation on a project",
@@ -857,6 +859,7 @@ def cmd_doctor(args) -> int:
         lines.append(poll_line)
     if not getattr(args, "no_report", False):
         lines += machine_mod.send(url, project, lines)  # UNKNOWN when undelivered: exit unchanged
+    checks = list(lines)
     if project:
         # Which project was checked, and why that one (GRPH-2687): a PASS for the stored
         # default while standing in another repository would certify the wrong thing. Shown
@@ -864,8 +867,31 @@ def cmd_doctor(args) -> int:
         lines.insert(0, doctor_mod._line("ledger", doctor_mod.PASS, "project",
                                          f"{_project_label(args, project)} "
                                          f"({PROJECT_SOURCES[source]})"))
-    _out({"lines": lines, "ok": code == 0}, doctor_mod.render(lines), args.as_json)
+    if args.as_json:
+        _out({"lines": lines, "ok": code == 0}, "", True)
+        return code
+    verbose = getattr(args, "verbose", False)
+    output_mod.emit(doctor_mod.summary(
+        checks,
+        project=_project_label(args, project) if project else "",
+        source=PROJECT_SOURCES[source] if project else "",
+        next_step=None if verbose else output_mod.Step(
+            _doctor_verbose_command(args), "list every check")))
+    if verbose:
+        print("\nEvery check:\n" + doctor_mod.render(lines))
     return code
+
+
+def _doctor_verbose_command(args) -> str:
+    """This run again with `--verbose`, keeping the flags that chose what was checked."""
+    argv = [PROG]
+    for flag, value in (("--server", args.server), ("--project", args.project)):
+        if value:
+            argv += [flag, str(value)]
+    argv.append("doctor")
+    if getattr(args, "no_report", False):
+        argv.append("--no-report")
+    return shlex.join(argv + ["--verbose"])
 
 
 def cmd_setup(args) -> int:
