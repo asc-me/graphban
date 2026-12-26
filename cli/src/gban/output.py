@@ -296,3 +296,26 @@ def render(out: Output, *, limit: int = LIST_LIMIT, width: int | None = None,
     if out.next:
         lines += ["", heading(NEXT, _CYAN)] + _steps(out.next)
     return "\n".join(lines)
+
+
+#: A list of live entries (`seats`, `agents`, `keys`) shows this many by default, the most
+#: recently active first; the rest are counted, with the flag that shows them.
+LIVE_LIMIT = 20
+
+
+def live_first(entries, *, live, recency, show_all: bool = False,
+               limit: int = LIVE_LIMIT) -> tuple[list, int]:
+    """The entries a default list shows, and how many it leaves out.
+
+    By default: only the entries ``live`` accepts, the ``limit`` most recent by ``recency``
+    (an ISO timestamp, or blank when not known). ``show_all`` returns every entry, live ones
+    first, each group most recent first. Entries with the same recency keep the order they
+    came in, which for the server's lists is newest first.
+    """
+    entries = list(entries)
+    by_recency = sorted(entries, key=lambda e: recency(e) or "", reverse=True)
+    alive = [e for e in by_recency if live(e)]
+    if show_all:
+        return alive + [e for e in by_recency if not live(e)], 0
+    shown = alive[:limit]
+    return shown, len(entries) - len(shown)
