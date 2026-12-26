@@ -189,7 +189,6 @@ def list_connections(db: Session, user_id: str) -> list[dict]:
         "client_name": client.client_name or client.client_id,
         "user_id": person.id,
         "user_name": person.name,
-        "user_handle": person.handle,
         "project_id": project.id,
         "project_name": project.name,
         "access": access_of(conn.scope),

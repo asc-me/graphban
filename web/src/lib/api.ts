@@ -2595,7 +2595,6 @@ export interface OAuthConnection {
   client_name: string;
   user_id: string;
   user_name: string;
-  user_handle: string;
   project_id: string;
   project_name: string;
   access: OAuthAccess;

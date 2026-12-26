@@ -49,7 +49,7 @@ const sess = (over: Partial<Session> = {}): Session => ({
 
 const conn = (over: Partial<OAuthConnection> = {}): OAuthConnection => ({
   id: "conn_1", client_id: "dyn-1", client_name: "OpenCode", user_id: "u_pat", user_name: "Pat",
-  user_handle: "pat", project_id: "core", project_name: "Core", access: "write",
+  project_id: "core", project_name: "Core", access: "write",
   scope: "mcp:read mcp:write", created_at: new Date().toISOString(),
   last_used_at: new Date(Date.now() - 5 * 60_000).toISOString(), approved_by_you: false, ...over,
 });
