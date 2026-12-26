@@ -1694,3 +1694,83 @@ def test_p152_corpus_dry_run(client, auth):
     why = {e["path"]: e["evidence"] for e in s1["touchpoint_evidence"]}
     assert "the PRD names this file for it" in why[_SCANS], why
     assert "`CATEGORIES`" in why[_SCANS], why
+
+
+# GRPH-3169. P152's "Categories and the controls they evidence" backticks the scan
+# categories `secrets` and, in its closing note, `security`. `security` is a segment of
+# `backend/app/security/secrets.py`, and it was read as the section naming that file's home.
+_SECRETS = "backend/app/security/secrets.py"
+_P152_CATEGORIES = "Categories and the controls they evidence"
+
+
+def _secrets_placed(text: str) -> list[str]:
+    nodes = [SimpleNamespace(path=_SECRETS, kind="file", name="secrets.py", summary="")]
+    return [p for _o, p, _w, _c in prd_svc._resolve_named_things(nodes, text)]
+
+
+def test_a_home_directory_is_a_place_the_section_names_not_another_backticked_value():
+    """Both readings of `security` beside the plain word `secrets`.
+
+    Sabotage: match the home against the section's text as written, backticked values
+    included, and every "value" line below places `security/secrets.py`.
+    """
+    for value in (
+        "Each `secrets` record carries counts. Partly covered by `security` already.",
+        "`category` = `secrets` or `security`.",
+        "| `secrets` | CC6.1 |\n| `security` | CC7.1 |\n\nA `secrets` result is per commit.",
+        "Findings in `security` and `secrets` stay on the box.",
+    ):
+        assert _secrets_placed(value) == [], value
+    for place in (
+        "Change `secrets` in the security package.",
+        "Change `secrets` under `backend/app/security/`.",
+        "Change `secrets` in `app/security`.",
+        "Change `secrets` in the `security` package.",
+        "The `security` directory holds `secrets`.",
+        "Change `secrets` under `security`.",
+        "Change `secrets` inside the `security` tree.",
+    ):
+        assert _secrets_placed(place) == [_SECRETS], place
+
+
+def test_p152_categories_section_is_not_given_the_credential_module(client, auth):
+    """GRPH-P152's approved body: the category `secrets` is not `security/secrets.py`.
+
+    The table alone is GRPH-3160's rule (a word only table rows list). A sentence about
+    the category takes the word out of the table, and `security` in the section's closing
+    note is still another category, not the file's home.
+    """
+    from app.db import SessionLocal
+    from tests.test_decompose_corpus import CORPUS, read_corpus, seed_repo_graph
+
+    _id, _version, body = read_corpus(CORPUS / "GRPH-P152.md")
+    section = prd_svc.section_bodies(body)[_P152_CATEGORIES]
+    assert "`secrets`" in section and "`security`" in section
+    prd = client.post("/api/prds", json={"title": "Scanners", "body": body},
+                      headers=auth).json()
+    seed_repo_graph(prd["project_id"])
+    db = SessionLocal()
+    try:
+        row = prd_svc.get_prd(db, prd["id"])
+        as_written = prd_svc.propose_touchpoints(db, row, _P152_CATEGORIES, section)
+        in_prose = prd_svc.propose_touchpoints(
+            db, row, _P152_CATEGORIES,
+            f"{section}\n\nA `secrets` record carries the counts of what it found.")
+        placed = prd_svc.propose_touchpoints(
+            db, row, _P152_CATEGORIES,
+            f"{section}\n\nChange `secrets` in the security package to read the token.")
+    finally:
+        db.close()
+    assert _SECRETS not in [e["path"] for e in as_written], as_written
+    assert _SECRETS not in [e["path"] for e in in_prose], in_prose
+    assert _SECRETS in [e["path"] for e in placed], placed
+
+
+def test_p152_has_no_rule_5_exception_for_the_categories_section():
+    """The corpus rules hold for P152 with no exception listed (GRPH-3169)."""
+    import json
+
+    from tests.test_decompose_corpus import CORPUS
+
+    listed = json.loads((CORPUS / "GRPH-P152.exceptions.json").read_text())["exceptions"]
+    assert listed == [], listed

@@ -215,7 +215,9 @@ def test_a_named_list_is_split_with_or_without_a_blank_line_before_it():
 def test_a_word_only_a_table_lists_is_not_the_file_of_that_name(client, auth):
     """P152's category `secrets` is a table value, not `security/secrets.py` (GRPH-3160).
 
-    The same word in the section's prose still places the file.
+    The same word in the section's prose still places the file, when the prose also says
+    where that file lives. The table's note backticks `security`, another category, and
+    that is not the place (GRPH-3169).
     """
     from app.db import SessionLocal
     from tests.test_decompose_corpus import CORPUS, read_corpus, seed_repo_graph
@@ -230,9 +232,13 @@ def test_a_word_only_a_table_lists_is_not_the_file_of_that_name(client, auth):
     try:
         row = prd_svc.get_prd(db, prd["id"])
         listed = prd_svc.propose_touchpoints(db, row, "Categories", table)
-        named = prd_svc.propose_touchpoints(
+        value = prd_svc.propose_touchpoints(
             db, row, "Categories", f"{table}\n\nChange `secrets` to encrypt each value.")
+        named = prd_svc.propose_touchpoints(
+            db, row, "Categories",
+            f"{table}\n\nChange `secrets` in the security package to encrypt each value.")
     finally:
         db.close()
     assert path not in [e["path"] for e in listed]
+    assert path not in [e["path"] for e in value]
     assert path in [e["path"] for e in named]

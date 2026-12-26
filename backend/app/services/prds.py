@@ -7839,14 +7839,31 @@ _GENERIC_DIRS = frozenset({"src", "app", "lib", "pkg", "backend", "web", "fronte
                            "test"})
 
 
+#: A backticked bare word the prose does not call a place: `security` in "covered by
+#: `security` and `tests`" is a value. "The `security` package" and "under `security`" are
+#: kept, and so is anything with a slash or a dot in it (GRPH-3169).
+_BACKTICKED_VALUE = re.compile(
+    r"(?<!\bunder )(?<!\binside )(?<!\bwithin )"
+    r"(?<!\bunder the )(?<!\binside the )(?<!\bwithin the )"
+    r"`[A-Za-z_][\w-]*`"
+    r"(?!\s+(?:director(?:y|ies)|dirs?|folders?|packages?|modules?|trees?)\b)",
+    re.IGNORECASE)
+
+
 def _names_home_of(text: str, path: str, word: str) -> bool:
     """Whether `text` names a directory `path` sits in, other than a generic root (GRPH-2028).
 
     "Change `alerts` in the services" ties the word to `backend/app/services/alerts.py`;
     "`model` = `claude` or `grok`" names no directory of `fleet/src/gbfleet/adapters/grok.py`.
+
+    The directory has to be named as a place: in the prose, in a backticked path
+    (`backend/app/security/`), or as a backticked word the prose calls one ("the `security`
+    package", "under `security`"). P152's table lists the scan categories `secrets` and
+    `security`; the second is another value, not where `secrets.py` lives (GRPH-3169).
     """
     segments = {s.lower() for s in _dir_of(path).split("/") if s}
-    return any(_word_in(s, text) for s in segments - _GENERIC_DIRS - {word})
+    said = _BACKTICKED_VALUE.sub(" ", text or "")
+    return any(_word_in(s, said) for s in segments - _GENERIC_DIRS - {word})
 
 
 def _word_tied_to_home(text: str, path: str, word: str) -> bool:
