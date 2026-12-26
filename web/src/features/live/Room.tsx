@@ -139,7 +139,17 @@ export function Room({ room, view, open, moved, reduced, onToggleOpen, onHide, o
         <span className="text-small text-faint">{DIRECTION[room.direction]}</span>
         <p data-testid="room-counts" className="ml-auto font-mono text-small text-muted">
           {formatCount(counts.inFlight)} in flight ·{" "}
-          <span title="No done-today count is recorded on the Live read.">done today not reported</span>{" "}
+          <span
+            title={
+              room.board.done_today
+                ? `Done since 00:00 ${room.board.done_today.timezone}`
+                : "This server does not send a done-today count."
+            }
+          >
+            {counts.doneToday === null
+              ? "done today not reported"
+              : `${formatCount(counts.doneToday)} done today`}
+          </span>{" "}
           · {formatCount(counts.bounces)} {counts.bounces === 1 ? "bounce" : "bounces"} ·{" "}
           {counts.held === null ? "held not reported" : `${formatCount(counts.held)} held`}
         </p>

@@ -309,6 +309,20 @@ def _scoped_roster(db: Session, project_id: str, cap: int) -> tuple[list[dict], 
     return roster, {"rows": census_rows}
 
 
+def done_today(db: Session, project_id: str, *, now: datetime | None = None) -> dict:
+    """How many of the project's items reached `done` since the current UTC day began.
+
+    UTC because a project has no timezone of its own; the payload names it, with the
+    boundary it used, so a reader never has to guess whose midnight this is. `done_at` is
+    cleared when an item leaves `done`, so a reopened item is not counted.
+    """
+    at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    since = at.replace(hour=0, minute=0, second=0, microsecond=0)
+    count = db.scalar(select(func.count()).select_from(Item).where(
+        Item.project_id == project_id, Item.status == "done", Item.done_at >= since))
+    return {"count": int(count or 0), "since": since.isoformat(), "timezone": "UTC"}
+
+
 def board(db: Session, project_id: str, *, user_filter: str | None = None,
           viewer_id: str | None = None, cap: int = AGENT_CAP,
           list_agents=None, held_areas=None, call_summary=None) -> dict:
@@ -574,6 +588,8 @@ def board(db: Session, project_id: str, *, user_filter: str | None = None,
         "stages": stages,
         # GRPH-2935. Each drain's last held set: why ready tickets were held back.
         "held": hold_svc.for_project(db, project_id),
+        # GRPH-3121. The whole project's count: `user_filter` does not narrow it.
+        "done_today": done_today(db, project_id),
     }
 
 
