@@ -290,11 +290,15 @@ def mark_paths_stale(db: Session, project_id: str, paths: list[str]) -> int:
     return len(rows)
 
 
-def drop_imports_from(db: Session, project_id: str, srcs, keep: set[tuple[str, str]] | None = None) -> int:
+def drop_imports_from(db: Session, project_id: str, srcs, keep: set[tuple[str, str]] | None = None,
+                      producer: str = "") -> int:
     """Delete the outgoing `imports` edges of `srcs`, except the (src, dst) pairs in `keep`
     (GRPH-2173). Only `imports`, and the `owns` edges naming a file's own symbols
     (`file -> file::name`, GRPH-2514): those are derived from a file's content, so they are
-    the producer's to replace. Every other edge is a hand-made claim and is never touched.
+    the producer's to replace. With `producer`, so are the symbol edges the code map derives
+    (GRPH-3141): `calls` from `file::function` to `file::name`, and `references` from the file
+    to `file::Class.field`. Every other edge is a hand-made claim and is never touched, a
+    file-to-file `calls` or `references` included.
 
     Edges used to be add-only, so a removed import or a deleted file left its edge in the graph
     for good, and neighbour and impact queries reported dependencies that no longer existed.
@@ -320,6 +324,19 @@ def drop_imports_from(db: Session, project_id: str, srcs, keep: set[tuple[str, s
             CodeEdge.src.in_(srcs),
         )
     ).all() if e.dst.startswith(f"{e.src}::"))]
+    if producer:
+        # The functions a file's `calls` start from are the names its `owns` edges list, so
+        # they are found by key rather than by scanning every edge for a path prefix.
+        owned = [e.dst for e in rows if e.type == "owns"]
+        for type_, starts in (("references", srcs), ("calls", owned)):
+            for i in range(0, len(starts), 1000):
+                rows += [e for e in db.scalars(
+                    select(CodeEdge).where(
+                        CodeEdge.project_id == project_id,
+                        CodeEdge.type == type_,
+                        CodeEdge.src.in_(starts[i:i + 1000]),
+                    )
+                ).all() if "::" in e.dst]
     for edge in rows:
         if (edge.src, edge.dst) not in keep:
             db.delete(edge)
@@ -383,7 +400,8 @@ def describe_code(
     Import edges are replaced, not only added (GRPH-2173). A node described at a `revision`
     whose `content_hash` changed has its outgoing `imports` edges replaced by the ones in this
     batch (none in the batch = none kept); a node marked stale, by `stale` or `prune`, loses
-    its outgoing `imports`. Other edge types are never removed here.
+    its outgoing `imports`. A batch from the code map producer replaces that file's symbol
+    `calls` and `references` the same way (GRPH-3141). No other edge is removed here.
 
     `advance_from` moves the map's pin in one statement (GRPH-2177): with `revision` and a
     `producer` marker, every live file node (fresh, hashed, not a `::` symbol) still at
@@ -455,9 +473,9 @@ def describe_code(
     if replace_imports:
         new_imports = {
             (str(e.get("src", "")).strip(), str(e.get("dst", "")).strip())
-            for e in edges if str(e.get("type", "imports")) in ("imports", "owns")
+            for e in edges if str(e.get("type", "imports")) in ("imports", "owns", "calls", "references")
         }
-        drop_imports_from(db, project_id, replace_imports, keep=new_imports)
+        drop_imports_from(db, project_id, replace_imports, keep=new_imports, producer=producer)
 
     e_up = 0
     for e in edges:
@@ -485,7 +503,7 @@ def describe_code(
         for node in pruned:
             node.fresh = False
             stale_paths.append(node.path)
-        drop_imports_from(db, project_id, [n.path for n in pruned])
+        drop_imports_from(db, project_id, [n.path for n in pruned], producer=producer)
 
     if stale:
         explicit = [str(p).strip() for p in stale if str(p).strip()]
@@ -498,7 +516,7 @@ def describe_code(
             if node.path not in stale_paths:
                 stale_paths.append(node.path)
         # A vanished path imports nothing (GRPH-2173), whether or not it was ever described.
-        drop_imports_from(db, project_id, explicit)
+        drop_imports_from(db, project_id, explicit, producer=producer)
 
     advanced = None
     if advance_from:

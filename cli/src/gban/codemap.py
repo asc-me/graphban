@@ -18,6 +18,8 @@ what HEAD tracks and posts every non-binary file as a node, stamped `revision=HE
 - Symbols: a Python file's functions, classes and public class fields, and a TS/JS file's
   functions, classes and exported consts, go up as `owns` edges `file -> file::name`. A full
   run counts, per language, the files that have some and the files that have none (GRPH-2923).
+- Python `calls` (`file::function -> file::name`) and `references` (`file -> file::Class.field`)
+  edges into other tracked files come from `py_refs` (GRPH-3141).
 - An import that is neither a bare external package nor resolved is counted per file in
   `unresolved` ({path: count}), so a consumer can see where the map is partial.
 - A file over MAX_BYTES (1 MB, the stack map's cap) is never read: it is recorded as a node
@@ -43,6 +45,7 @@ import subprocess
 from pathlib import Path
 
 from gban import ts_symbols
+from gban.py_refs import PyRefs
 
 BATCH = 80
 MAX_BYTES = 1_000_000  # matches stackmap._MAX_BYTES
@@ -196,6 +199,13 @@ def decode(data: bytes) -> str | None:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+def _text_at(repo: Path, sha: str) -> str | None:
+    """One blob's text; None when it is over the cap or not text, as a full run reads it."""
+    if blob_sizes(repo, [sha]).get(sha, 0) > MAX_BYTES:
+        return None
+    return decode(read_blobs(repo, [sha])[sha])
 
 
 def derive_summary(path: str, text: str) -> str:
@@ -1007,6 +1017,7 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
     jvm = jvm_index(texts)
     dotnet = dotnet_index(texts)
     psr4 = php_psr4(texts)
+    py_refs = PyRefs(roots, known, texts.get)
     edges: list[dict] = []
     unresolved: dict[str, int] = {}
     for path, text in sorted(texts.items()):
@@ -1016,6 +1027,8 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
         edges.extend(symbol_edges(path, text))
+        if path.endswith(".py"):
+            edges.extend(py_refs.edges(path, text))
     return {"revision": rev, "tracked": len(rows), "paths": [p for p, _ in rows],
             "texts": texts, "large": large, "edges": edges, "unresolved": unresolved}
 
@@ -1306,6 +1319,7 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
         cj_blobs = read_blobs(repo, [shas[p] for p in cj if cj_big.get(shas[p], 0) <= MAX_BYTES])
         psr4 = php_psr4({p: t for p in cj if shas[p] in cj_blobs
                          and (t := decode(cj_blobs[shas[p]])) is not None})
+    py_refs = PyRefs(roots, known, lambda p: _text_at(repo, shas[p]))
     unresolved: dict[str, int] = {}
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
@@ -1346,6 +1360,8 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
         edges.extend(symbol_edges(path, text))
+        if path.endswith(".py"):
+            edges.extend(py_refs.edges(path, text))
     gone_set = set(gone)
     stamps = restamp_nodes(existing, set(nodes) | gone_set) if restamp else []
     out = {"nodes": stamps + [nodes[p] for p in sorted(nodes)], "edges": edges,
