@@ -272,12 +272,8 @@ def render(out: Output, *, limit: int = LIST_LIMIT, width: int | None = None,
 
     # The Result line always comes first. A command that gave none still gets one: that
     # everything is fine, or how many problems follow.
-<<<<<<< HEAD
-    lines = [" ".join(out.result.split()) or _default_result(
-        len(out.problems), len(out.not_checked))]
-=======
-    lines = _wrap(" ".join(out.result.split()) or _default_result(len(out.problems)), width)
->>>>>>> origin/main
+    lines = _wrap(" ".join(out.result.split()) or _default_result(
+        len(out.problems), len(out.not_checked)), width)
     if out.problems:
         lines += ["", heading(ATTENTION, _RED)]
         for p in out.problems:
@@ -287,10 +283,10 @@ def render(out: Output, *, limit: int = LIST_LIMIT, width: int | None = None,
             else:
                 lines += [f"{INDENT}{l}" for l in _steps(p.fix)]
     if out.not_checked:
-        lines += ["", f"{NOT_CHECKED}:"]
+        lines += ["", heading(NOT_CHECKED, _CYAN)]
         for n in out.not_checked:
             why = " ".join(n.why.split())
-            lines.append(f"{INDENT}- {' '.join(n.text.split())}" + (f" ({why})" if why else ""))
+            lines += _wrap(f"{INDENT}- {' '.join(n.text.split())}" + (f" ({why})" if why else ""), width)
     if out.details:
         lines += ["", heading(DETAILS, _CYAN)]
         for d in out.details:
