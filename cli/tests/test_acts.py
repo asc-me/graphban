@@ -145,7 +145,8 @@ def test_with_no_credential_at_all_the_message_is_the_plain_one(home, monkeypatc
     has no key it would be noise about a thing they never did."""
     config.clear_session()
     assert main(["agents"]) == EXIT_NO_SESSION
-    assert "session expired" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "\n  gban login" in err and "Needs attention:" in err
 
 
 # ---- 12: every verb names a route that exists -------------------------------------------------
