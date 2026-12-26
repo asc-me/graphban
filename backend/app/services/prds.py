@@ -9430,6 +9430,48 @@ def _phase(name: str):
         run.add(name, time.perf_counter() - started)
 
 
+#: The parts of `create` the timing log always names (GRPH-3139).
+_FILING_PARTS = ("insert", "duplicate_check", "citations", "related_links", "activity",
+                 "dependency_links", "commit")
+
+
+@contextlib.contextmanager
+def _filing(db: Session):
+    """The create phase of a decompose as one transaction (GRPH-3139).
+
+    Every service that files an item or writes a link commits on its own. Here those
+    commits flush, and one commit at the end makes every task and every link visible at
+    once: a drain reading the claimable list partway through finds none of this call's
+    tasks, so it never claims one whose dependency links are not written yet (GRPH-3122
+    was claimed while the rest of its PRD was being filed). A call that fails files
+    nothing, so a retry cannot file anything twice. The `code` links of the whole batch
+    are written from one read of the project, after the dependency links: a pair the call
+    orders by a dependency carries that link and no `code` link beside it. `create_item`
+    reports its parts as `create.<part>` phases.
+    """
+    from app.services import clustering
+
+    run = _DECOMPOSE_RUN.get()
+    if run is not None:
+        # Named even when they take no time, so a log line always says each was looked at.
+        for part in _FILING_PARTS:
+            run.phases.setdefault(f"create.{part}", 0.0)
+    timer_token = items_svc._CREATE_TIMER.set(
+        (lambda part, seconds: run.add(f"create.{part}", seconds)) if run is not None else None)
+    try:
+        with items_svc.hold_commits(db), items_svc.defer_code_links() as batch:
+            yield
+            with _phase("create.related_links"):
+                clustering.sync_code_links_many(db, batch, commit=False)
+        with _phase("create.commit"):
+            db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    finally:
+        items_svc._CREATE_TIMER.reset(timer_token)
+
+
 def _lap(name: str, started: float) -> float:
     """Add `now - started` to the current decompose's `name` phase; return now."""
     now = time.perf_counter()
@@ -15134,219 +15176,222 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                 f"create=true files tasks; that needs approved, which the grill earns — "
                 f"this PRD is {prd.status}. Dry-run (create=false) still proposes."
             )
-        behaviour_ids: dict[str, list[str]] = {}
-        unfiled_pieces = []
-        to_file = _blocks_to_file(blocks, proposals, splits, overrides)
-        by_proposal = {pr["section"]: pr for pr in proposals}
-        done_blocks: set[str] = set()
-        for pr in proposals:
-            mine = [b for b in to_file if pr["section"] in b["sections"]]
-            if mine:
-                for block in (b for b in mine if b["id"] not in done_blocks):
-                    done_blocks.add(block["id"])
-                    item = _file_block(
-                        db, prd, block, [by_proposal[s] for s in block["sections"]], context)
-                    created.append(item.id)
-                    for section in block["sections"]:
-                        filed.setdefault(section, []).append((item.id, item.key))
-                        behaviour_ids.setdefault(section, []).append(item.id)
-                rest = [c for c in pr["_all_clauses"]
-                        if not any(c in b["clauses"] for b in mine)]
-                if rest:
-                    item = _file_beside_blocks(
-                        db, prd, pr, rest, filed[pr["section"]], context,
-                        blocks_svc.place(rest, bodies.get(pr["section"], ""),
-                                         live_nodes, graph_edges, gone_files,
-                                         prd_text=prd.body or ""))
-                    created.append(item.id)
-                    filed[pr["section"]].append((item.id, item.key))
-                    behaviour_ids[pr["section"]].append(item.id)
-                continue
-            pieces = [s for s in pr["sub_items"] if not s.get("remainder")]
-            accepted = _accepted_headings(
-                splits, pr["section"], [s["heading"] for s in pieces])
-            if not accepted and pieces:
-                # GRPH-2305. The refusal asked for exactly this split: filing the section
-                # whole would trade the blocked item for one oversized one.
-                # GRPH-2329. The same holds for any section the dry run offered pieces
-                # for: `splits` that does not name it is not a request to file it whole.
-                # Filed whole it was one unblocked oversized item, which neither the
-                # drain nor the resplit path could tell apart from a right-sized one.
-                accepted = [s["heading"] for s in pieces]
-            if accepted:
-                chosen = [s for s in pieces if s["heading"] in accepted]
-                # The offered remainder is rebuilt below from the same scratch, with
-                # whatever else this call did not name (GRPH-1946).
-                left = [s for s in pieces if s["heading"] not in accepted]
-                left = [*left, *pr["_remainder_pieces"]]
-                # A partial list used to file only `chosen`. One item on the section is
-                # enough for coverage to skip it next time, so Two and Three were gone
-                # and the reply did not say so.
-                # Unplaced section-level clauses (GRPH-1938) are on no piece, so they
-                # need the remainder even when every piece was accepted.
-                remainder = bool(chosen) and bool(left or pr["_level_clauses"])
-                if remainder:
-                    # GRPH-3057. The remainder the dry run offered may itself be the
-                    # creator; the one rebuilt here keeps that.
-                    chosen = [*chosen, _remainder_piece(prd, {
-                        **pr, "_remainder_creators": [
-                            s for s in pr["sub_items"] if s.get("remainder")],
-                    }, left, context)]
-                if chosen:
-                    share_created_files(db, prd, bodies.get(pr["section"], ""), chosen)
-                    ids = _file_split(
-                        db, prd, pr["section"], pr["fidelity"], chosen)
-                    created.extend(ids)
-                    behaviour_ids[pr["section"]] = ids
-                    filed[pr["section"]] = [
-                        (row.id, row.key) for iid in ids if (row := db.get(Item, iid))
-                    ]
+        with _filing(db):
+            behaviour_ids: dict[str, list[str]] = {}
+            unfiled_pieces = []
+            to_file = _blocks_to_file(blocks, proposals, splits, overrides)
+            by_proposal = {pr["section"]: pr for pr in proposals}
+            done_blocks: set[str] = set()
+            for pr in proposals:
+                mine = [b for b in to_file if pr["section"] in b["sections"]]
+                if mine:
+                    for block in (b for b in mine if b["id"] not in done_blocks):
+                        done_blocks.add(block["id"])
+                        item = _file_block(
+                            db, prd, block, [by_proposal[s] for s in block["sections"]], context)
+                        created.append(item.id)
+                        for section in block["sections"]:
+                            filed.setdefault(section, []).append((item.id, item.key))
+                            behaviour_ids.setdefault(section, []).append(item.id)
+                    rest = [c for c in pr["_all_clauses"]
+                            if not any(c in b["clauses"] for b in mine)]
+                    if rest:
+                        item = _file_beside_blocks(
+                            db, prd, pr, rest, filed[pr["section"]], context,
+                            blocks_svc.place(rest, bodies.get(pr["section"], ""),
+                                             live_nodes, graph_edges, gone_files,
+                                             prd_text=prd.body or ""))
+                        created.append(item.id)
+                        filed[pr["section"]].append((item.id, item.key))
+                        behaviour_ids[pr["section"]].append(item.id)
+                    continue
+                pieces = [s for s in pr["sub_items"] if not s.get("remainder")]
+                accepted = _accepted_headings(
+                    splits, pr["section"], [s["heading"] for s in pieces])
+                if not accepted and pieces:
+                    # GRPH-2305. The refusal asked for exactly this split: filing the section
+                    # whole would trade the blocked item for one oversized one.
+                    # GRPH-2329. The same holds for any section the dry run offered pieces
+                    # for: `splits` that does not name it is not a request to file it whole.
+                    # Filed whole it was one unblocked oversized item, which neither the
+                    # drain nor the resplit path could tell apart from a right-sized one.
+                    accepted = [s["heading"] for s in pieces]
+                if accepted:
+                    chosen = [s for s in pieces if s["heading"] in accepted]
+                    # The offered remainder is rebuilt below from the same scratch, with
+                    # whatever else this call did not name (GRPH-1946).
+                    left = [s for s in pieces if s["heading"] not in accepted]
+                    left = [*left, *pr["_remainder_pieces"]]
+                    # A partial list used to file only `chosen`. One item on the section is
+                    # enough for coverage to skip it next time, so Two and Three were gone
+                    # and the reply did not say so.
+                    # Unplaced section-level clauses (GRPH-1938) are on no piece, so they
+                    # need the remainder even when every piece was accepted.
+                    remainder = bool(chosen) and bool(left or pr["_level_clauses"])
                     if remainder:
-                        split_remainders.append({
-                            "section": pr["section"],
-                            "headings": [s["heading"] for s in left],
-                            "item_id": ids[-1],
-                        })
-                    texts = []
-                    for iid in ids:
-                        filed_item = db.get(Item, iid)
-                        texts.append((filed_item.description or "") if filed_item is not None else "")
-                    blob = "\n".join(texts)
-                    for sub in pr["sub_items"]:
-                        own = sub.get("_own_clauses") or []
-                        gbody = sub.get("_gbody") or ""
-                        gone = [c for c in own if c not in blob]
-                        if gone or (not own and gbody and gbody not in blob):
-                            unfiled_pieces.append({
+                        # GRPH-3057. The remainder the dry run offered may itself be the
+                        # creator; the one rebuilt here keeps that.
+                        chosen = [*chosen, _remainder_piece(prd, {
+                            **pr, "_remainder_creators": [
+                                s for s in pr["sub_items"] if s.get("remainder")],
+                        }, left, context)]
+                    if chosen:
+                        share_created_files(db, prd, bodies.get(pr["section"], ""), chosen)
+                        ids = _file_split(
+                            db, prd, pr["section"], pr["fidelity"], chosen)
+                        created.extend(ids)
+                        behaviour_ids[pr["section"]] = ids
+                        filed[pr["section"]] = [
+                            (row.id, row.key) for iid in ids if (row := db.get(Item, iid))
+                        ]
+                        if remainder:
+                            split_remainders.append({
                                 "section": pr["section"],
-                                "heading": sub["heading"],
-                                "clauses": gone,
+                                "headings": [s["heading"] for s in left],
+                                "item_id": ids[-1],
                             })
-                    continue
-            item = items_svc.create_item(
-                db, title=pr["title"], description=pr["description"],
-                project_id=prd.project_id, status="backlog",
-                tags=["prd", "prototype"] if pr["fidelity"] == "high" else ["prd"],
-                fidelity=pr["fidelity"], touchpoints=pr["touchpoints"],
-                # A PRD task is new capability (GRPH-1358). Said here, not inferred from
-                # `prd_id`: bugs are filed under PRDs too, and those must not read as features.
-                kind="feature",
-                prd_id=prd.id, prd_section=pr["section"],
-                reporter={"name": "Spec", "handle": "prd", "avatar": "#c9b8ff"},
-            )
-            if pr["blocked"]:
-                item.status, item.blocker = "blocked", pr["blocker"]
-            # Stamped at creation, so the description's snapshot has something to be
-            # compared against later. Set here rather than passed through `create_item`:
-            # this is a fact about how the item was DERIVED, not a field a caller supplies,
-            # and an item created by hand must not be able to claim a provenance it has not
-            # got — an unfingerprinted item reports UNKNOWN, which is the truth.
-            item.prd_section_hash = section_fingerprint(prd.body or "", pr["section"])
-            db.commit()
-            created.append(item.id)
-            filed[pr["section"]] = [(item.id, item.key)]
-            behaviour_ids[pr["section"]] = [item.id]
-        # Written after every item exists. `a` is the dependent. A split's pieces each carry
-        # the section's edges. The target is the item this call filed for the section, or
-        # — when an earlier call (or a person) already covered it — the item covering it
-        # (GRPH-1995), so a rerun after a cut-off create writes every link exactly once.
-        linked: set[tuple[str, str]] = set()
-        for edge in edges:
-            srcs = filed.get(edge["section"]) or []
-            dsts = filed.get(edge["depends_on"]) or covering.get(edge["depends_on"]) or []
-            if not srcs or not dsts:
-                links_skipped.append({
-                    "section": edge["section"], "depends_on": edge["depends_on"],
-                    "why": edge["why"], "matched": edge["matched"],
-                    "reference": edge["reference"],
-                    "reason": "an end of this link was not filed as an item",
-                })
-                continue
-            for src, dst in ((s, d) for s in srcs for d in dsts):
-                # A block across both sections is one item, and two of its sections may
-                # build on the same third (GRPH-2887).
-                if src[0] == dst[0] or (src[0], dst[0]) in linked:
-                    continue
-                try:
-                    links_svc.create_link(
-                        db, a=src[0], b=dst[0], type_="dependency",
-                        reason=(f"decompose_prd: {edge['section']} builds on "
-                                f"{edge['depends_on']} — {edge['why']}"),
-                        confidence=_INFERRED_LINK_CONFIDENCE if edge.get("inferred") else 1.0,
-                        project_id=prd.project_id,
-                    )
-                except errors.Refused as e:
-                    # The section edges have no cycle, but a block that joins two sections
-                    # can close one through a third. Nothing was written for this link.
+                        texts = []
+                        for iid in ids:
+                            filed_item = db.get(Item, iid)
+                            texts.append((filed_item.description or "") if filed_item is not None else "")
+                        blob = "\n".join(texts)
+                        for sub in pr["sub_items"]:
+                            own = sub.get("_own_clauses") or []
+                            gbody = sub.get("_gbody") or ""
+                            gone = [c for c in own if c not in blob]
+                            if gone or (not own and gbody and gbody not in blob):
+                                unfiled_pieces.append({
+                                    "section": pr["section"],
+                                    "heading": sub["heading"],
+                                    "clauses": gone,
+                                })
+                        continue
+                item = items_svc.create_item(
+                    db, title=pr["title"], description=pr["description"],
+                    project_id=prd.project_id, status="backlog",
+                    tags=["prd", "prototype"] if pr["fidelity"] == "high" else ["prd"],
+                    fidelity=pr["fidelity"], touchpoints=pr["touchpoints"],
+                    # A PRD task is new capability (GRPH-1358). Said here, not inferred from
+                    # `prd_id`: bugs are filed under PRDs too, and those must not read as features.
+                    kind="feature",
+                    prd_id=prd.id, prd_section=pr["section"],
+                    reporter={"name": "Spec", "handle": "prd", "avatar": "#c9b8ff"},
+                )
+                if pr["blocked"]:
+                    item.status, item.blocker = "blocked", pr["blocker"]
+                # Stamped at creation, so the description's snapshot has something to be
+                # compared against later. Set here rather than passed through `create_item`:
+                # this is a fact about how the item was DERIVED, not a field a caller supplies,
+                # and an item created by hand must not be able to claim a provenance it has not
+                # got — an unfingerprinted item reports UNKNOWN, which is the truth.
+                item.prd_section_hash = section_fingerprint(prd.body or "", pr["section"])
+                db.commit()
+                created.append(item.id)
+                filed[pr["section"]] = [(item.id, item.key)]
+                behaviour_ids[pr["section"]] = [item.id]
+            # Written after every item exists. `a` is the dependent. A split's pieces each carry
+            # the section's edges. The target is the item this call filed for the section, or
+            # — when an earlier call (or a person) already covered it — the item covering it
+            # (GRPH-1995), so a rerun after a cut-off create writes every link exactly once.
+            dep_clock = time.perf_counter()
+            linked: set[tuple[str, str]] = set()
+            for edge in edges:
+                srcs = filed.get(edge["section"]) or []
+                dsts = filed.get(edge["depends_on"]) or covering.get(edge["depends_on"]) or []
+                if not srcs or not dsts:
                     links_skipped.append({
                         "section": edge["section"], "depends_on": edge["depends_on"],
                         "why": edge["why"], "matched": edge["matched"],
-                        "reference": edge["reference"], "reason": str(e),
+                        "reference": edge["reference"],
+                        "reason": "an end of this link was not filed as an item",
                     })
                     continue
-                linked.add((src[0], dst[0]))
-                links.append({"a": src[1], "b": dst[1], "section": edge["section"],
-                              "depends_on": edge["depends_on"], "why": edge["why"],
-                              "reference": edge["reference"]})
-        # GRPH-2634. A section that cites an open item for a surface depends on that item.
-        # Each piece filed for the section carries the edge. A done or missing target is
-        # not that work, so nothing is written.
-        for pr in proposals:
-            for dep in pr.get("depends_on_items") or []:
-                target_id = keys.resolve_item(db, dep["item"])
-                srcs = filed.get(pr["section"]) or []
-                target = db.get(Item, target_id) if target_id else None
-                if not srcs or target is None or target.status == "done":
-                    links_skipped.append({
-                        "section": pr["section"], "depends_on": dep["item"],
-                        "why": dep["why"], "matched": dep["item"],
-                        "reference": "cited_item",
-                        "reason": "an end of this link was not an open filed item",
-                    })
-                    continue
-                for src in srcs:
-                    if src[0] == target_id:
+                for src, dst in ((s, d) for s in srcs for d in dsts):
+                    # A block across both sections is one item, and two of its sections may
+                    # build on the same third (GRPH-2887).
+                    if src[0] == dst[0] or (src[0], dst[0]) in linked:
                         continue
-                    links_svc.create_link(
-                        db, a=src[0], b=target_id, type_="dependency",
-                        reason=f"decompose_prd: {pr['section']} — {dep['why']}",
-                        project_id=prd.project_id,
+                    try:
+                        links_svc.create_link(
+                            db, a=src[0], b=dst[0], type_="dependency",
+                            reason=(f"decompose_prd: {edge['section']} builds on "
+                                    f"{edge['depends_on']} — {edge['why']}"),
+                            confidence=_INFERRED_LINK_CONFIDENCE if edge.get("inferred") else 1.0,
+                            project_id=prd.project_id,
+                        )
+                    except errors.Refused as e:
+                        # The section edges have no cycle, but a block that joins two sections
+                        # can close one through a third. Nothing was written for this link.
+                        links_skipped.append({
+                            "section": edge["section"], "depends_on": edge["depends_on"],
+                            "why": edge["why"], "matched": edge["matched"],
+                            "reference": edge["reference"], "reason": str(e),
+                        })
+                        continue
+                    linked.add((src[0], dst[0]))
+                    links.append({"a": src[1], "b": dst[1], "section": edge["section"],
+                                  "depends_on": edge["depends_on"], "why": edge["why"],
+                                  "reference": edge["reference"]})
+            # GRPH-2634. A section that cites an open item for a surface depends on that item.
+            # Each piece filed for the section carries the edge. A done or missing target is
+            # not that work, so nothing is written.
+            for pr in proposals:
+                for dep in pr.get("depends_on_items") or []:
+                    target_id = keys.resolve_item(db, dep["item"])
+                    srcs = filed.get(pr["section"]) or []
+                    target = db.get(Item, target_id) if target_id else None
+                    if not srcs or target is None or target.status == "done":
+                        links_skipped.append({
+                            "section": pr["section"], "depends_on": dep["item"],
+                            "why": dep["why"], "matched": dep["item"],
+                            "reference": "cited_item",
+                            "reason": "an end of this link was not an open filed item",
+                        })
+                        continue
+                    for src in srcs:
+                        if src[0] == target_id:
+                            continue
+                        links_svc.create_link(
+                            db, a=src[0], b=target_id, type_="dependency",
+                            reason=f"decompose_prd: {pr['section']} — {dep['why']}",
+                            project_id=prd.project_id,
+                        )
+                        links.append({"a": src[1], "b": dep["item"], "section": pr["section"],
+                                      "depends_on": dep["item"], "why": dep["why"],
+                                      "reference": "cited_item"})
+            _lap("create.dependency_links", dep_clock)
+            if ui_items:
+                from app.services import links as links_svc
+                for ui in ui_items:
+                    # GRPH-2740. A page section is already the proposal. Filing the ui_items
+                    # row as well would open a second item for the same page.
+                    if ui.get("same_item"):
+                        continue
+                    parent_ids = behaviour_ids.get(ui["section"], [])
+                    item = items_svc.create_item(
+                        db, title=ui["title"], description=ui["description"],
+                        project_id=prd.project_id, status="backlog",
+                        tags=["prd", "prototype"], fidelity="high",
+                        touchpoints=ui["touchpoints"], kind="feature",
+                        prd_id=prd.id, prd_section=ui["section"],
+                        reporter={"name": "Spec", "handle": "prd", "avatar": "#c9b8ff"},
                     )
-                    links.append({"a": src[1], "b": dep["item"], "section": pr["section"],
-                                  "depends_on": dep["item"], "why": dep["why"],
-                                  "reference": "cited_item"})
-        if ui_items:
-            from app.services import links as links_svc
-            for ui in ui_items:
-                # GRPH-2740. A page section is already the proposal. Filing the ui_items
-                # row as well would open a second item for the same page.
-                if ui.get("same_item"):
-                    continue
-                parent_ids = behaviour_ids.get(ui["section"], [])
-                item = items_svc.create_item(
-                    db, title=ui["title"], description=ui["description"],
-                    project_id=prd.project_id, status="backlog",
-                    tags=["prd", "prototype"], fidelity="high",
-                    touchpoints=ui["touchpoints"], kind="feature",
-                    prd_id=prd.id, prd_section=ui["section"],
-                    reporter={"name": "Spec", "handle": "prd", "avatar": "#c9b8ff"},
-                )
-                if ui.get("blocked"):
-                    item.status, item.blocker = "blocked", ui["blocker"]
-                item.prd_section_hash = section_fingerprint(prd.body or "", ui["section"])
-                db.commit()
-                for parent_id in parent_ids:
-                    links_svc.create_link(
-                        db, a=item.id, b=parent_id, type_="dependency",
-                        reason=f"UI for {ui['section']} depends on the behaviour item",
-                        project_id=prd.project_id,
-                    )
-                created.append(item.id)
-        for section, old_items in resplit.items():
-            if filed.get(section):
-                superseded.extend(_supersede_refused(
-                    db, prd, section, old_items, filed[section], links_svc))
-        walk_item = _file_walk_item(db, prd, walks, created, links_svc)
+                    if ui.get("blocked"):
+                        item.status, item.blocker = "blocked", ui["blocker"]
+                    item.prd_section_hash = section_fingerprint(prd.body or "", ui["section"])
+                    db.commit()
+                    for parent_id in parent_ids:
+                        links_svc.create_link(
+                            db, a=item.id, b=parent_id, type_="dependency",
+                            reason=f"UI for {ui['section']} depends on the behaviour item",
+                            project_id=prd.project_id,
+                        )
+                    created.append(item.id)
+            for section, old_items in resplit.items():
+                if filed.get(section):
+                    superseded.extend(_supersede_refused(
+                        db, prd, section, old_items, filed[section], links_svc))
+            walk_item = _file_walk_item(db, prd, walks, created, links_svc)
         clock = _lap("create", clock)
     # Rendered, as in `coverage` above. NOT the same as the `prd_id=prd.id` written onto each
     # created item further up: that column holds the frozen id deliberately (GRPH-319), because

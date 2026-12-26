@@ -1,11 +1,13 @@
 """Item (tracker) service — shared by REST routers and the MCP server."""
 from __future__ import annotations
 
+import contextvars
 import functools
 import hashlib
 import json
 import logging
 import re  # nosec B404 — argv lists only, never shell=True
+import time
 
 from contextlib import contextmanager
 from datetime import timedelta, timezone
@@ -24,6 +26,57 @@ from app.services import keys
 from app.services import routing as routing_svc
 
 logger = logging.getLogger(__name__)
+
+#: GRPH-3139. A caller timing `create_item` by part sets this to `(part, seconds)`; the
+#: parts are `insert`, `duplicate_check`, `citations`, `related_links` and `activity`.
+#: Unset, nothing is timed.
+_CREATE_TIMER: contextvars.ContextVar = contextvars.ContextVar("create_timer", default=None)
+#: GRPH-3139. Set by `defer_code_links`: `create_item` appends the item here instead of
+#: reading the whole project for its `code` links, and the caller links the batch once.
+_CODE_LINK_BATCH: contextvars.ContextVar = contextvars.ContextVar("code_link_batch", default=None)
+
+
+@contextmanager
+def _timed(part: str):
+    timer = _CREATE_TIMER.get()
+    if timer is None:
+        yield
+        return
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        timer(part, time.perf_counter() - started)
+
+
+@contextmanager
+def defer_code_links():
+    """Collect the items `create_item` files inside the block, instead of linking each.
+
+    Yields the list. The caller links it with `clustering.sync_code_links_many` before it
+    commits (GRPH-3139): one read of the project for the whole batch, not one per item.
+    """
+    batch: list[Item] = []
+    token = _CODE_LINK_BATCH.set(batch)
+    try:
+        yield batch
+    finally:
+        _CODE_LINK_BATCH.reset(token)
+
+
+@contextmanager
+def hold_commits(db: Session):
+    """Turn ``db.commit`` into ``flush`` for the block; the caller commits once after it.
+
+    For a caller that files several items through services that commit on their own, and
+    must not let another session see any of them before the last is linked (GRPH-3139).
+    """
+    real = db.commit
+    db.commit = db.flush  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        db.commit = real  # type: ignore[method-assign]
 
 STATUSES = ["backlog", "next", "in_progress", "review", "done", "blocked"]
 FIDELITIES = ["low", "high"]  # low = specifiable now; high = needs a prototype (AL-68)
@@ -942,12 +995,13 @@ def create_item(
             origin = resolve_found_during(db, found_during=found_during, held=held or [])
             refuse_overlap_with_held(db, touchpoints=touchpoints, held=held or [],
                                      project_id=project_id)
-            distinct = check_duplicates(
-                db, line_id=lines_svc_resolve(db, line_id, project_id) if line_id else None,
-                prd_id=_stored_prd_id(db, prd_id, project_id), touchpoints=touchpoints,
-                distinct_from=distinct_from,
-                exclude=[x.id for x in (blocked, origin) if x is not None],
-                describe=through_link is not None)
+            with _timed("duplicate_check"):
+                distinct = check_duplicates(
+                    db, line_id=lines_svc_resolve(db, line_id, project_id) if line_id else None,
+                    prd_id=_stored_prd_id(db, prd_id, project_id), touchpoints=touchpoints,
+                    distinct_from=distinct_from,
+                    exclude=[x.id for x in (blocked, origin) if x is not None],
+                    describe=through_link is not None)
     elif blocks:
         raise ValueError("blocks is only for a blocking fix (kind=fix with prd_id)")
     if line_id:
@@ -957,6 +1011,7 @@ def create_item(
     effort_val = int(effort or 0)
     if effort_val < 0:
         raise ValueError(f"negative effort: {effort_val}")
+    insert_started = time.perf_counter()
     max_order = db.scalar(select(func.max(Item.sort_order))) or 0
     # The id is frozen identity; `number` is what the key renders from (PRD-13).
     item_id, number = keys.mint(db, project_id, "item")
@@ -1023,17 +1078,22 @@ def create_item(
     if idempotency_key:
         from app.services.idempotency import remember as remember_idem
         remember_idem(db, idempotency_key, "create_item", item.id, commit=False)
+    timer = _CREATE_TIMER.get()
+    if timer is not None:
+        timer("insert", time.perf_counter() - insert_started)
     if item.description:
         from app.services import citations as citations_svc
-        db.flush()
-        # GRPH-3007: in the same transaction; a failure here never refuses the item.
-        citations_svc.record(db, project_id=item.project_id, source_kind="item",
-                             source_id=item.id, body=item.description)
-    if commit:
-        db.commit()
-        db.refresh(item)
-    else:
-        db.flush()  # assigns the row without ending the caller's transaction
+        with _timed("citations"):
+            db.flush()
+            # GRPH-3007: in the same transaction; a failure here never refuses the item.
+            citations_svc.record(db, project_id=item.project_id, source_kind="item",
+                                 source_id=item.id, body=item.description)
+    with _timed("insert"):
+        if commit:
+            db.commit()
+            db.refresh(item)
+        else:
+            db.flush()  # assigns the row without ending the caller's transaction
     # GRPH-1696: the holder stops when they are the blocked item. A dependency written after
     # the fact does not retract a lease; filing the blocking fix does. A held item is one the
     # caller holds (`held` is built from the caller's own claims), so another agent's lease on
@@ -1049,13 +1109,21 @@ def create_item(
             else:
                 db.flush()
     if item.touchpoints:
-        from app.services.clustering import sync_code_links
-        sync_code_links(db, item)
+        batch = _CODE_LINK_BATCH.get()
+        if batch is not None:
+            batch.append(item)
+        else:
+            from app.services.clustering import sync_code_links
+            with _timed("related_links"):
+                # GRPH-3139. `commit=False` keeps the caller's one transaction: these
+                # links used to commit it, one link at a time.
+                sync_code_links(db, item, commit=commit)
     if any(isinstance(t, str) and t.strip().lower() == "bug" for t in (item.tags or [])):
         from app.services import harness as harness_svc
-        harness_svc.on_bug_filed(db, item)
-        if commit:
-            db.commit()
+        with _timed("activity"):
+            harness_svc.on_bug_filed(db, item)
+            if commit:
+                db.commit()
     if answered_before is not None:
         # Reply-only, like line_defaulted (GRPH-3108): the earlier question and its answer.
         from app.services.waits import earlier_answer

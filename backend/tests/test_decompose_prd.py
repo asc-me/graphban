@@ -2635,6 +2635,13 @@ def test_a_rerun_after_a_cut_off_create_writes_every_previewed_link(
     with pytest.raises(TimeoutError):
         prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]), create=True)
     monkeypatch.setattr(items_svc, "create_item", real)
+    # GRPH-3139. A create is one transaction: the cut-off call filed nothing, so a retry
+    # cannot file anything twice.
+    assert list(db.scalars(select(Item).where(Item.prd_id == prd["id"]))) == []
+    # S1 covered by an earlier call, or a person, before the rerun (GRPH-1995).
+    s1_body = next(p for p in preview["proposals"] if p["section"] == s1)
+    real(db, title=s1_body["title"], description=s1_body["description"],
+         project_id=prd["project_id"], prd_id=prd["id"], prd_section=s1, kind="feature")
     first = list(db.scalars(select(Item).where(Item.prd_id == prd["id"])))
     assert [it.prd_section for it in first] == [s1]
 

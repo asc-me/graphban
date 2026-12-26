@@ -140,11 +140,11 @@ def test_retry_during_link_inference_returns_the_first_item(client, auth, monkey
     release = threading.Event()
     real = clustering.sync_code_links
 
-    def hold(db, item, project_id=None):
+    def hold(db, item, project_id=None, **kw):
         db.rollback()
         entered.set()
         assert release.wait(5), "link step was not released"
-        return real(db, item, project_id)
+        return real(db, item, project_id, **kw)
 
     monkeypatch.setattr(clustering, "sync_code_links", hold)
     results: dict = {}
