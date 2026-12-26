@@ -479,6 +479,9 @@ export interface ProjectLinkView extends ProjectLink {
   direction: "out" | "in";
 }
 
+/** The three things an upstream report can be about (GRPH-P87). */
+export type UpstreamComponent = "grph" | "gbc" | "gbr";
+
 export const api = {
   async login(email: string, password: string): Promise<User> {
     const data = await request<{ access_token: string; refresh_token: string }>(
@@ -2133,7 +2136,9 @@ export const api = {
 
   // ── upstream "report an issue with Graphban" ───────────────────────
   upstreamConfig: () => request<{ enabled: boolean; target: string }>("/reports/upstream"),
-  upstreamReport: (body: { type: string; title: string; detail?: string }) =>
+  // `component` is required by the route (grph | gbc | gbr) — it names what the report is
+  // about; a missing or unknown one answers 400 and nothing is sent.
+  upstreamReport: (body: { component: UpstreamComponent; type: string; title: string; detail?: string }) =>
     request<{ ok: boolean; request_id: string | null; duplicates: unknown[] }>("/reports/upstream", {
       method: "POST",
       body: JSON.stringify(body),

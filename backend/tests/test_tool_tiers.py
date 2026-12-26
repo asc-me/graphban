@@ -445,7 +445,9 @@ CORE_TOKENS = 9839  # GRPH-3108: -6, create_item question_kind + subject paid by
 # is this tier; CORE_TOKENS does not move. MEASURED_TOKENS 20169 -> 20628 with it.
 # misc 2789 -> 2975 (GRPH-2986): `get_flow`, the Flow page's read. The whole bill is this
 # tier; CORE_TOKENS does not move. MEASURED_TOKENS 20635 -> 20821 with it.
-TIER_TOKENS = {"prd": 3890, "codegraph": 1811, "fleet": 2302, "misc": 3317}
+# misc 3317 -> 3327 (GRPH-3123): `report_graphban_issue` gains `component`. The whole bill
+# is this tier; CORE_TOKENS does not move. MEASURED_TOKENS 21163 -> 21173 with it.
+TIER_TOKENS = {"prd": 3890, "codegraph": 1811, "fleet": 2302, "misc": 3327}
 # misc 3113 -> 3317 (GRPH-3107): `recommend_ruling`, the arbiter's recommendation.
 # misc 2975 -> 3114 (GRPH-3048): `request_review`. 3114 -> 3113 (GRPH-3049): `summary`, a
 # shorter description.

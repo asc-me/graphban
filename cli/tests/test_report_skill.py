@@ -1,0 +1,26 @@
+"""The pack's graphban-report skill ships to both skill directories (GRPH-3133)."""
+import json
+import pathlib
+
+from gban import setup as setup_mod
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def test_the_report_skill_is_in_the_pack_and_the_manifest():
+    assert "graphban-report" in setup_mod.shipped_slugs()
+    manifest = json.loads((ROOT / "backend/scripts/gban_skills.json").read_text())
+    assert "graphban-report" in manifest["skills"]
+
+
+def test_the_report_skill_names_the_three_components_and_the_tool():
+    body = setup_mod.skill_source("graphban-report").read_text()
+    assert "report_graphban_issue" in body
+    for component in ("grph", "gbc", "gbr"):
+        assert f"`{component}`" in body
+
+
+def test_both_skill_directories_carry_the_bundled_copy():
+    body = setup_mod.skill_source("graphban-report").read_text()
+    for rel in (".claude/skills", ".agents/skills"):
+        assert (ROOT / rel / "graphban-report" / "SKILL.md").read_text() == body

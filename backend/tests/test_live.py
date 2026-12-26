@@ -553,6 +553,65 @@ def test_board_statements_do_not_grow_with_held_prds(db, proj):
     assert count(many) == count(few)
 
 
+def _builder_agent(db, proj, agent_id, number, **caps):
+    db.add(Agent(id=agent_id, project_id=proj, number=number, label=f"builder-{number}",
+                 capabilities=caps, state="offline"))
+
+
+def test_holding_at_review_carries_its_recorded_builder_even_offline(db, proj):
+    """GRPH-3119: a fleet builder hands off and exits, so at Review only its reviewer holds
+    the ticket. The holding still carries the builder's declared face, from `built_by`."""
+    _builder_agent(db, proj, "ag_b", 4, vendor="anthropic", model="opus", tier="frontier")
+    db.add(Item(id="it_rv", project_id=proj, number=1, title="t", status="review",
+                built_by="ag_b"))
+    db.commit()
+    holdings = [{"id": "LV-1", "stored_id": "it_rv", "title": "t", "status": "review",
+                 "hold": "review", "phase": "reviewing", "phase_basis": "x"}]
+    (h,) = _board_holding(db, proj, holdings)["users"][0]["agents"][0]["holdings"]
+    assert h["builder"] == {"id": "ag_b", "key": "LV-A4", "label": "builder-4",
+                            "vendor": "anthropic", "model": "opus"}
+
+
+def test_holding_builder_is_null_without_built_by_and_undeclared_without_caps(db, proj):
+    """No `built_by` is no builder (the room draws undeclared); a builder that declared
+    nothing is `undeclared`, never dropped."""
+    _builder_agent(db, proj, "ag_n", 5)
+    items = [
+        Item(id="it_nb", project_id=proj, number=1, title="a", status="review"),
+        Item(id="it_nc", project_id=proj, number=2, title="b", status="review", built_by="ag_n"),
+        Item(id="it_gone", project_id=proj, number=3, title="c", status="review",
+             built_by="ag_reaped"),
+    ]
+    db.add_all(items)
+    db.commit()
+    none, bare, gone = _held(db, proj, items)["users"][0]["agents"][0]["holdings"]
+    assert none["builder"] is None
+    assert (bare["builder"]["vendor"], bare["builder"]["model"]) == ("undeclared", "undeclared")
+    assert gone["builder"] is None
+
+
+def test_board_statements_do_not_grow_with_held_builders(db, proj):
+    """GRPH-3119: one statement for every recorded builder, between 2 held items and 12."""
+    def seed(n, offset):
+        items = []
+        for i in range(offset, offset + n):
+            _builder_agent(db, proj, f"ag_{i}", i, vendor="openai", model="m")
+            items.append(Item(id=f"it_{i}", project_id=proj, number=i, title="t",
+                              status="review", built_by=f"ag_{i}"))
+        db.add_all(items)
+        db.commit()
+        return items
+
+    few, many = _holdings_of(seed(2, 100)), _holdings_of(seed(12, 200))
+
+    def count(holdings):
+        db.expunge_all()
+        return _statements(db, lambda: _board_holding(db, proj, holdings))
+
+    count(few)
+    assert count(many) == count(few)
+
+
 def _done(db, pid, number, at):
     item = Item(id=f"dt_{pid}_{number}", project_id=pid, number=number, title="t", status="done")
     item.done_at = at  # after the status write, which stamps the wall clock
