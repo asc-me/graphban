@@ -446,7 +446,7 @@ def test_the_parent_is_left_its_block_and_told_how_to_hand_pieces_out(
     child.process.wait(timeout=60)
     assert "`gbfleet piece run`" in text
     assert "Lanes on this run: cheap=fake:small; frontier=fake:large@high." in text
-    assert "P5 (to do; may go to a subagent, at tier frontier)" in text
+    assert "P5 (to do; goes to a subagent, at tier frontier)" in text
     got = pieces.read(child.worktree)
     assert got == Handout(item=ITEM, block=BLOCK, lanes=LANES, subagents=2)
     # Beside the checkout, not in it: nothing for salvage or the touchpoint gate to see.
@@ -478,11 +478,44 @@ def test_a_block_that_could_not_be_left_is_said_and_the_parent_keeps_its_pieces(
 
 def test_a_parent_with_no_lane_or_no_subagents_is_not_told_to_hand_out():
     seat = Seat(code="C", server_url="u", api_key="k", item=ITEM, block=BLOCK)
-    assert "mapped no lane for a subagent" in instruction_for(seat, Path("/w"), "gb/x")
+    text = instruction_for(seat, Path("/w"), "gb/x")
+    assert "mapped no lane for a subagent" in text
+    assert "goes to a subagent" not in text and block_mod.KEPT_TRAILER not in text
     lanes = (("cheap", "fake", "small", ""),)
     none = instruction_for(Seat(code="C", server_url="u", api_key="k", item=ITEM,
                                 block=BLOCK, lanes=lanes), Path("/w"), "gb/x", subagents=0)
-    assert "gbfleet piece" not in none and "may go to a subagent" not in none
+    assert "gbfleet piece" not in none and "goes to a subagent" not in none
+
+
+CHEAP = (("cheap", "fake", "small", ""),)
+
+
+def test_the_parent_is_told_to_hand_out_before_it_builds_a_marked_piece():
+    """GRPH-3091. "May be handed to a subagent" was read as leave to build everything."""
+    text = block_mod.clause(BLOCK, ITEM, (), None, CHEAP)
+    assert "P2 (to do; goes to a subagent)" in text
+    assert "run `gbfleet piece run` for them" in text
+    assert "before you build any of them yourself" in text
+    assert "only when its subagent ran and the piece came back, or when you have a reason" in text
+    assert f"`Block-Piece-Kept: {ITEM}/<piece id> <reason>`" in text
+    # P5 is marked for frontier, and this run has no lane there: `piece run` would refuse it.
+    assert "P5 (to do; yours)" in text
+
+
+@pytest.mark.parametrize("block, done", [
+    (_block(PIECES[:1] + [{**PIECES[1], "owner": "parent"}]), ()),
+    (_block(PIECES[:2]), ("P2",)),
+    (_block(PIECES[:1] + PIECES[4:]), ()),
+])
+def test_a_block_with_no_marked_piece_to_do_is_not_told_to_hand_out(block, done):
+    text = block_mod.clause(block, ITEM, done, None, CHEAP)
+    assert "gbfleet piece" not in text and block_mod.KEPT_TRAILER not in text
+
+
+def test_a_bounced_piece_goes_out_again_only_where_the_run_can_start_it():
+    block = block_mod.replace(BLOCK, bounced=("P2",), bounce_key="k")
+    assert "`--note`)" in block_mod.clause(block, ITEM, ("P1",), None, CHEAP)
+    assert "`--note`" not in block_mod.clause(block, ITEM, ("P1",), 0, CHEAP)
 
 
 def test_a_handout_that_is_missing_or_unreadable_is_not_an_empty_block(git_repo):

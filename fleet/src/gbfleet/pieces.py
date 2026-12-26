@@ -104,6 +104,8 @@ class Handout:
     lanes: tuple[Lane, ...] = ()
     #: The drain's `--subagents`, or None when it set none.
     subagents: int | None = None
+    #: The pieces the branch recorded as finished when this parent started.
+    done: tuple[str, ...] = ()
 
     def lane(self, tier: str) -> Lane | None:
         return next((lane for lane in self.lanes if lane.tier == tier), None)
@@ -160,6 +162,7 @@ def write(worktree: Path | str, item: str, block: Block, lanes=(),
         "item": item, "block": block_mod.record(block), "subagents": subagents,
         "lanes": {str(t): {"adapter": str(a), "model": str(m or ""), "effort": str(e or "")}
                   for t, a, m, e in lanes},
+        "done": list(block_mod.done_pieces(worktree, item, block) or ()),
     }
     try:
         where.mkdir(parents=True, exist_ok=True)
@@ -206,11 +209,12 @@ def read(worktree: Path | str) -> Handout:
                       for tier, spec in (doc.get("lanes") or {}).items())
         cap = doc.get("subagents")
         item = str(doc.get("item") or "")
+        done = tuple(str(p) for p in doc.get("done") or ())
     except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
         raise PiecesError(f"{path} cannot be read: {exc}") from exc
     if block is None or not item:
         raise PiecesError(f"{path} names no item or holds fewer than two pieces")
-    return Handout(item=item, block=block, lanes=lanes,
+    return Handout(item=item, block=block, lanes=lanes, done=done,
                    subagents=cap if isinstance(cap, int) and not isinstance(cap, bool) else None)
 
 
