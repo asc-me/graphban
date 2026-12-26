@@ -199,6 +199,11 @@ CI_FLOOR_PREDICATE = "suite_green"
 #: off (project or org), or applies a profile that pins it off (`exploratory`).
 SIGN_OFF_BEFORE_DONE_RULE = "review.sign_off_before_done"
 
+#: GRPH-3053: whether this project reviews pull requests built somewhere else (`request_review`),
+#: and the package sites the reviewer's container may reach. Off until a person turns it on:
+#: a box whose pack carries no template for it reads OFF, the opposite of the review gates,
+#: because what it allows is outside code run on this deployment's machines.
+OUTSIDE_REVIEW_RULE = "review.outside_review"
 
 def _choices(rule_id: str, param: str) -> tuple[str, ...] | None:
     if rule_id == MEMORY_WRITE_MODE_RULE and param == "mode":
@@ -605,6 +610,24 @@ def sign_off_before_done(db: Session, project_id: str | None) -> bool:
         return True
     return bool(resolve(db, SIGN_OFF_BEFORE_DONE_RULE, project_id)["on"]["value"])
 
+
+def outside_review_on(db: Session, project_id: str | None) -> bool:
+    """Is outside review turned on for this project (GRPH-3053)? Absent from the loaded pack,
+    or no project to read it for, reads False — nobody has turned it on."""
+    if OUTSIDE_REVIEW_RULE not in LIBRARY or not project_id:
+        return False
+    return bool(resolve(db, OUTSIDE_REVIEW_RULE, project_id)["on"]["value"])
+
+
+def outside_review_package_sites(db: Session, project_id: str | None) -> list[str]:
+    """The `host[:port]` package sites a signed-in admin listed for outside review; [] while
+    the rule is off or lists none."""
+    if not outside_review_on(db, project_id):
+        return []
+    sites = resolve(db, OUTSIDE_REVIEW_RULE, project_id)["params"]["value"].get("package_sites")
+    if not isinstance(sites, list):
+        return []
+    return [str(s).strip() for s in sites if isinstance(s, str) and s.strip()]
 
 def effective(db: Session, project_id: str | None) -> list[dict]:
     """Every library rule's effective toggle for a project, in library order."""

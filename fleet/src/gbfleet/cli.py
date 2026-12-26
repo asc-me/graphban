@@ -660,6 +660,12 @@ def build_parser() -> argparse.ArgumentParser:
              "(`gbfleet service install --on-notify` sets this)")
     until.add_argument("--merge", action="store_true", default=False, help=_MERGE_HELP)
     until.add_argument(
+        "--allow-outside-review", action="store_true", default=False,
+        help="with --on review-ready, also review outside items (request_review: a pull "
+             "request built somewhere else), each in a throwaway container with no home "
+             "folder, no GitHub login and no Docker socket; needs Docker 28+ and the claude "
+             "adapter (GRPH-3053). Without it an outside item is never reviewed here")
+    until.add_argument(
         "--prd-merge", dest="merge_prds", default="", metavar="PRD[,PRD...]",
         help="with --drain --merge, land only these PRDs' items for the whole process; the "
              "record's other PRDs open PRs and stop. Frozen at spawn. Named so it does not "
@@ -1490,7 +1496,15 @@ def _review_merge_hooks(args, api_key: str, mint, directory, log=print) -> tuple
 def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
                    announce=lambda kind, subject: None) -> int:
     """`--on review-ready`: one review-only seat and one `gbfleet up` child per review item."""
-    client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
+    allow_outside = bool(getattr(args, "allow_outside_review", False))
+    if allow_outside and args.adapter.partition(":")[0] != "claude":
+        print(f"gbfleet until --on {args.on}: --allow-outside-review runs the claude adapter "
+              f"only (the container is handed one Claude access token), not {args.adapter}",
+              file=sys.stderr)
+        return 2
+    tools = watcher_mod.WATCHER_TOOLS | (watcher_mod.OUTSIDE_TOOLS if allow_outside
+                                         else frozenset())
+    client = Graphban(base_url=args.server, api_key=api_key, allowed=tools,
                       project_id=args.project)
     merge_client = None
     try:
@@ -1518,13 +1532,40 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
             print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
             return 2
 
+    outside: dict = {}
+    if allow_outside:
+        def note(item: str, why: str) -> None:
+            client.call("update_item", id=item, agent_id=mint.register(), evidence=[
+                {"kind": "note", "detail": f"outside review not started: {why}"}])
+
+        # The key the container reaches Graphban with: bound to the review-only seat just
+        # minted for the item and to the item (GRPH-3087), asked on this watcher's
+        # credential. The watcher's own key (`api_key`, which can mint seats) is never the
+        # fallback: a mint that fails raises, `spawn_outside_reviewer` starts nothing and
+        # revokes the seat, and a server that cannot mint one is refused at the gate after.
+        seat_key = watcher_mod.SeatKeyMint(client, mint, project=args.project or "")
+
+        def start_outside(row: dict, code: str):
+            wave = seat_key.wave(row)
+            # Retiring the seat's wave revokes the seat, and the key bound to it dies with
+            # the seat: the server refuses its next call.
+            return watcher_mod.spawn_outside_reviewer(
+                row, code, repo=Path(args.repo), directory=Path(directory),
+                server=args.server, model=model, seat_key=seat_key, watcher_key=api_key,
+                revoke=lambda: client.call("retire_wave", agent_id=mint.register(), wave=wave),
+                refused=lambda why: note(str(row["id"]), why))
+
+        outside = {"allow_outside": True, "outside_gate": seat_key.gate,
+                   "start_outside": start_outside, "note": note}
+
     try:
         watcher_mod.watch_reviews(
             watcher_mod.ReviewServerView(client), adapter=vendor, model=model,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
             start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code),
-            paused=paused, announce=announce, outage=_restart_wait(client), **merge_hooks)
+            paused=paused, announce=announce, outage=_restart_wait(client), **merge_hooks,
+            **outside)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
