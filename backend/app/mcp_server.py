@@ -3252,8 +3252,9 @@ def _prd_dict(prd) -> dict:
 def _record_prd_through_link(db: Session, key: ApiKey, prd, action: str,
                              agent_id: str | None) -> None:
     """One event on each project's ledger, as for an item filed or withdrawn (GRPH-2914).
-    `agent_id` is who made THIS call, not who filed the PRD."""
-    stored, source, target = prd.id, prd.filed_from_project_id, prd.project_id
+    `agent_id` is who made THIS call, not who filed the PRD. The source is the calling
+    key's project, so an edit of a PRD with no `filed_from` names both too (GRPH-3115)."""
+    stored, source, target = prd.id, key.project_id or prd.filed_from_project_id, prd.project_id
     meta = {"from_project_id": source, "to_project_id": target, "agent_id": agent_id}
     for project_id in (source, target):
         events_svc.record_key(db, key, action=action, target_type="prd",
@@ -5790,8 +5791,10 @@ def tool_get_prd(call: ToolCall) -> Any:
     back_read = False
     if prd.project_id not in allowed:
         reached = authz.through_link(db, key, name, prd.project_id)
-        # GRPH-2914: back across a link, only the PRD this project filed.
-        back_read = reached == "read_filed" and prd.filed_from_project_id == key.project_id
+        # GRPH-2914: back across a link, only the PRD this project filed. GRPH-3115: or one
+        # its own PRD is joined to by an accepted PRD link, which it may also edit.
+        back_read = reached == "read_filed" and authz.linked_prd_editor(
+            db, key.project_id or "", prd) is not None
         if reached != "read" and not back_read:
             raise authz.Forbidden(
                 f"prd {args['prd_id']!r} is outside this key's project scope",
@@ -5830,7 +5833,7 @@ def tool_update_prd(call: ToolCall) -> Any:
     prd = prd_svc.get_prd(db, args["prd_id"], project_ids=allowed)
     if prd is None:
         raise errors.NotFound(f"prd not found: {args['prd_id']}")
-    withdrawing = False
+    withdrawing = linked_edit = False
     if prd.project_id not in allowed:
         # GRPH-2914. A live link admits the row; which PRD, which field and until when is
         # `linked_prd_write`, before any write.
@@ -5838,6 +5841,7 @@ def tool_update_prd(call: ToolCall) -> Any:
             raise authz.Forbidden(f"prd {args['prd_id']!r} is outside this key's project scope")
         withdrawing = authz.linked_prd_write(db, key, prd, args) == "withdraw"
         projects_svc.refuse_if_archived(db, prd.project_id, "update_prd")
+        linked_edit = any(args.get(f) is not None for f in ("title", "body"))
     elif args.get("withdraw") is True:
         raise errors.Validation(
             "withdraw only applies to a PRD this project filed in another project "
@@ -5880,9 +5884,13 @@ def tool_update_prd(call: ToolCall) -> Any:
         # PRD simply is not there yet. The message names what is still outstanding
         # so the agent knows what to go ask about.
         raise errors.Refused(409, str(e), rule_id="gate.approval_earned_by_grill") from e
+    agent_id = (_agent_for_call(db, key, args, call.session_id)
+                if linked_edit or withdrawing else None)
+    if linked_edit:
+        # GRPH-3115: an edit across the link is on both ledgers, as a filing is.
+        _record_prd_through_link(db, key, updated, "edit_through_link", agent_id)
     if withdrawing:
         # After the text write, so an edit sent with the withdrawal is stored.
-        agent_id = _agent_for_call(db, key, args, call.session_id)
         updated = prd_svc.withdraw_filed_prd(
             db, updated, closed_by=f"agent:{agent_id or key.name or key.id}")
         _record_prd_through_link(db, key, updated, "withdraw_through_link", agent_id)

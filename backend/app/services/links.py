@@ -322,6 +322,18 @@ def prd_link_grants(db: Session, near: Item, far: Item) -> bool:
     return link is not None and link.status == "accepted"
 
 
+def accepted_prd_link_with(db: Session, prd_id: str, project_id: str) -> PrdLink | None:
+    """An ACCEPTED PRD link joining `prd_id` to a PRD of `project_id`, or None (GRPH-3115).
+
+    A pending, declined or unlinked link is not one. Lets that project edit `prd_id` across
+    a live project link until it is approved (`authz.linked_prd_write`)."""
+    return db.scalar(select(PrdLink).where(
+        PrdLink.status == "accepted",
+        or_((PrdLink.prd_a_id == prd_id) & (PrdLink.project_b_id == project_id),
+            (PrdLink.prd_b_id == prd_id) & (PrdLink.project_a_id == project_id)),
+    ).order_by(PrdLink.created_at, PrdLink.id).limit(1))
+
+
 def prd_link_visible(db: Session, far: Item, readable: list[str]) -> bool:
     """True when `far` (outside `readable`) is on a PRD joined by an accepted PRD link to a PRD
     in a project the viewer reads — its id, title and status may then be shown."""

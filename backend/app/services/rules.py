@@ -356,8 +356,8 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "the linking project may edit its description, acceptance and touchpoints, withdraw "
          "it, or add a note. Once that project claims it, or the item leaves backlog and next, "
          "only a note. It never sets status, and an item it did not file stays refused. A "
-         "claim, review, sign-off or edit of a PRD it did not file is refused, naming the "
-         "link and the tool. A "
+         "claim, review, sign-off or edit of a PRD it neither filed nor is joined to is "
+         "refused, naming the link and the tool. A "
          "removed link refuses a read or a filing with the gone sentence; an update after "
          "removal stays the scope sentence. An adopted link rule on the linking project "
          "narrows that reach and never widens it; an act outside the adopted allow list "
@@ -365,9 +365,13 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "project may file a fix on the linking project, read it back and add a note, edit "
          "or withdraw it until that project claims it, and reach nothing else of it. A draft "
          "PRD can be filed in either direction with create_prd: the filing project may read "
-         "it back, and edit or withdraw it until the receiving project grills, approves or "
-         "decomposes it, which the filing project never does "
-         "(GRPH-2577, GRPH-2578, GRPH-2580, GRPH-2806, GRPH-2914).",
+         "it back, and withdraw it until the receiving project takes it up. In either "
+         "direction, the filing project, or a project whose own PRD is joined to it by an "
+         "accepted PRD link, may edit a PRD's title and body until it is approved; once it "
+         "is taken up, a body edit names one section and carries the current base_hash. An "
+         "approved, closed or rebaselined PRD is a fix or a new PRD. Across the link nobody "
+         "sets status, grills, approves, decomposes, closes or requests a rebaseline "
+         "(GRPH-2577, GRPH-2578, GRPH-2580, GRPH-2806, GRPH-2914, GRPH-3115).",
          "enforced", _src("app/security/authz.py", "through_link"), "code",
          risk="standard"),
     Rule("setup.posture_needs_instance_admin", "build", "The instance posture needs an instance admin",
