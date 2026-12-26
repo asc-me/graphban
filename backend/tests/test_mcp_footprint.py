@@ -24,7 +24,7 @@ from app.services import tool_tiers
 #
 # Raising CEILING is a decision, not a fix. The history below is a series of raises that the
 # docstring itself argues should have been trims.
-CEILING = 20976
+CEILING = 21179
 # 13592 -> 13595 (GRPH-146). `get_code_map` gained `limit`/`offset` so a bounded read is
 # possible at all, and that two-property addition did NOT fit: it cost ~73 tokens against 8 of
 # headroom. It was paid for inside the manifest rather than by raising the ceiling — four
@@ -310,7 +310,12 @@ CEILING = 20976
 # 20966 -> 20965 (GRPH-3049): `request_review` takes `summary`, paid by a shorter description
 # and `acceptance` leaving `required` (the handler refuses it, showing the shape). misc
 # 3114 -> 3113. Headroom 11.
-MEASURED_TOKENS = 20965  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 20965 -> 21168, and CEILING 20976 -> 21179 with it (GRPH-3107, P153 "Recommendation record"):
+# one tool, `recommend_ruling`, on the opt-in `misc` tier (TIER_TOKENS["misc"] 3113 -> 3317).
+# CORE_TOKENS does not move. Three-line description, nine properties, a one-field
+# outputSchema. Subtracting the tool leaves 20965, under the old ceiling: the raise is the
+# new tool, which this guard permits. Headroom 11.
+MEASURED_TOKENS = 21168  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

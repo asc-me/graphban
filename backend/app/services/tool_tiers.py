@@ -134,6 +134,8 @@ TOOL_TIERS: dict[str, str] = {
         # GRPH-3048: asking for an outside review is rare and never mid-task; tiered so the
         # default manifest does not carry it (CORE_TOKENS / CEILING have no room).
         "request_review",
+        # GRPH-3107 (P153): the arbiter's recommendation; one key recommends, between tasks.
+        "recommend_ruling",
     )},
 }
 

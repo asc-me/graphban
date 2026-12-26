@@ -1159,6 +1159,29 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["wait"],
         },
     },
+    {
+        "name": "recommend_ruling",
+        "description": (
+            "Recommend an answer to an open decision wait, or `kind=decline` when only a person "
+            "may decide. Needs `reason`; `sources` as answer_wait, or `nothing_recorded=true`. "
+            "Changes nothing else."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "wait": {"type": "string"},
+                "kind": {"type": "string", "enum": ["recommend", "decline"]},
+                "option": {"type": "string"},
+                "text": {"type": "string"},
+                "reason": {"type": "string"},
+                "would_change": {"type": "string"},
+                "sources": {"type": "array", "items": {"type": "object"}},
+                "nothing_recorded": {"type": "boolean"},
+                "agent_id": {"type": "string"},
+            },
+            "required": ["wait", "reason"],
+        },
+    },
     # GRPH-P104 S3: PRD links and their one thread per pair, on the agent's normal loop.
     {
         "name": "request_prd_link",
@@ -2269,6 +2292,7 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
     "heartbeat": _ITEM_SCHEMA,
     "release_item": _ITEM_SCHEMA,
     "answer_wait": {"type": "object", "properties": {"wait": {"type": "string"}}},
+    "recommend_ruling": {"type": "object", "properties": {"ruling": {"type": "object"}}},
     "request_prd_link": {"type": "object", "properties": {"id": _STR, "status": _STR}},
     "decide_prd_link": {"type": "object", "properties": {"id": _STR, "status": _STR}},
     "post_comment": {"type": "object", "properties": {"id": {"type": "integer"}, "kind": _STR}},
@@ -4686,6 +4710,14 @@ def tool_get_item_details(call: ToolCall) -> Any:
     refused = fleet_svc.seat_review_refusal(db, item, getattr(key, "id", None))
     if refused:
         details["review_refused"] = refused
+    # GRPH-3107. A decision wait's recommendations, each saying whether its question has
+    # changed since. Sent only on a decision wait that has one. Reply-only; not on the manifest.
+    if waits_svc.is_decision_wait(item):
+        from app.services import rulings as rulings_svc
+
+        rulings = rulings_svc.for_item(db, item)
+        if rulings:
+            details["rulings"] = rulings
     return details
 
 
@@ -5667,6 +5699,26 @@ def tool_answer_wait(call: ToolCall) -> Any:
         raise errors.Validation(str(e)) from e
 
 
+def tool_recommend_ruling(call: ToolCall) -> Any:
+    from app.services import rulings as rulings_svc
+
+    db, args, key, allowed = call.db, call.args, call.key, call.allowed
+    _scoped_item(db, args["wait"], allowed)
+    agent = fleet_svc.caller_identity(args.get("agent_id"), key)
+    try:
+        return rulings_svc.recommend(
+            db, args["wait"], agent=agent, kind=args.get("kind") or "recommend",
+            option=args.get("option"), text=args.get("text"), reason=args.get("reason"),
+            would_change=args.get("would_change"), sources=args.get("sources"),
+            nothing_recorded=bool(args.get("nothing_recorded")))
+    except rulings_svc.AlreadyRecommended as e:
+        raise errors.Refused(409, str(e), rule_id="ruling.one_per_version") from e
+    except rulings_svc.SourceRefused as e:
+        raise errors.Refused(422, str(e), rule_id="ruling.sources_resolve") from e
+    except ValueError as e:
+        raise errors.Validation(str(e)) from e
+
+
 def tool_extract_lessons(call: ToolCall) -> Any:
     db, args, defer, allowed = call.db, call.args, call.defer, call.allowed
     _scoped_item(db, args["id"], allowed)
@@ -6464,6 +6516,7 @@ TOOL_HANDLERS: dict[str, Callable[[ToolCall], Any]] = {
     "list_threads": tool_list_threads,
     "file_suggested_item": tool_file_suggested_item,
     "answer_wait": tool_answer_wait,
+    "recommend_ruling": tool_recommend_ruling,
     "extract_lessons": tool_extract_lessons,
     "generate_digest": tool_generate_digest,
     "prd_coverage": tool_prd_coverage,

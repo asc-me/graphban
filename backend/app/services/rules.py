@@ -488,6 +488,15 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
     Rule("decision.filer_cannot_answer", "build", "The asker does not answer its own question",
          "The agent that filed a decision wait cannot answer it; another agent or a person does.",
          "enforced", _src("app/services/waits.py", "OwnWaitRefused"), "code", risk="standard"),
+    Rule("ruling.sources_resolve", "build", "A recommendation cites what decides it",
+         "Each source of an arbiter's recommendation resolves, as answer_wait's do; one with no "
+         "source must say that nothing recorded decides the question.",
+         "enforced", _src("app/services/rulings.py", "SourceRefused"), "code", risk="standard"),
+    Rule("ruling.one_per_version", "build", "One recommendation per version of a question",
+         "A decision wait carries one recommendation for each version of its question and "
+         "options; a new one waits for the question to change.",
+         "enforced", _src("app/services/rulings.py", "AlreadyRecommended"), "code",
+         risk="standard"),
     Rule("review.adversarial_evidence", "review", "Sign-off needs adversarial evidence",
          "Work above the effort threshold is signed off only with a sabotage receipt.",
          "enforced", _src("app/services/fleet.py", "MissingAdversarialEvidence"), "code",

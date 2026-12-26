@@ -1836,6 +1836,8 @@ OPEN_TOOLS: dict[str, str] = {
     # ---- work verbs: bounded by ownership rather than by role ----------------------------
     "create_item": "any role may record work that needs doing; creating is not claiming",
     "request_review": "files a review item for an outside pull request, like create_item; filing is not reviewing",
+    "recommend_ruling": "records a recommendation on a decision wait and nothing else (GRPH-3107): "
+                        "the wait stays open, its dependents stay blocked, no claim moves",
     "update_item": "the worker's verb, and its authority is bounded by WORKER_STATUS_CEILING "
                    "and the branch write (GRPH-1031) below rather than by this map — a role "
                    "gate here would not add to it",

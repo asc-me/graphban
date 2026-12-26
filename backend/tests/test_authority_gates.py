@@ -172,6 +172,9 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
         # P75 S1. QUALITY: records an answer on a decision wait. Refused for the filing agent,
         # and an agent answer must cite a source that resolves.
         "answer_wait",
+        # GRPH-3107 (P153). QUALITY: records a recommendation on a decision wait and nothing
+        # else — the wait stays open, its dependents stay blocked. A person still decides.
+        "recommend_ruling",
         # GRPH-P104 S3. QUALITY: a link request, a thread post and a read. The authority acts
         # behind them — accepting, declining or unlinking a link, filing a suggested item — are
         # `needs_person` for any agent unless the org's one setting lets agents decide, and an
