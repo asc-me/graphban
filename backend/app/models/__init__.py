@@ -2492,6 +2492,10 @@ class CodeScan(Base):
     note: Mapped[str] = mapped_column(Text, default="", server_default="")
     # Producer outcome (GRPH-1125): complete | tool_missing | not_applicable | incomplete.
     result: Mapped[str] = mapped_column(String, default="complete", server_default="complete")
+    # A `config` record's three sub-results (GRPH-3159, P152 S1), JSON
+    # {settings|encryption|logging: complete|not_applicable|incomplete|tool_missing|not_read}.
+    # Empty for every other category. `not_read` is never clean.
+    sub_results: Mapped[str] = mapped_column(Text, default="", server_default="")
 
     __table_args__ = (
         # Every report is a row; the newest per scanner+path is the cell (GRPH-1128).
@@ -2520,6 +2524,8 @@ class ScanFinding(Base):
     fixed_version: Mapped[str] = mapped_column(String, default="", server_default="")
     kind: Mapped[str] = mapped_column(String, default="", server_default="")
     count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Which `config` sub-result the finding counts under (GRPH-3159); empty elsewhere.
+    sub_result: Mapped[str] = mapped_column(String, default="", server_default="")
 
     __table_args__ = (
         Index("ix_scan_findings_scan_id", "scan_id"),
