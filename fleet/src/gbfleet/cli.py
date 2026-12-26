@@ -552,6 +552,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="which vendor to run: " + ", ".join(sorted(ADAPTERS)),
     )
     until.add_argument("--binary", default=None, help="override the resolved path for --adapter")
+    until.add_argument(
+        "--model", default="",
+        help="the model --adapter runs when no --tier names one: every review child, and a "
+             "build child at an unmapped tier. Empty leaves the vendor's default, and those "
+             "children's sign-offs then read `model undeclared` (GRPH-3117). Ignored with a "
+             "trailing -- command",
+    )
     until.add_argument("--wave", default="wave", help="wave name, used in branch names")
     until.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS)
     until.add_argument(
@@ -1547,6 +1554,10 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
 
         def start_outside(row: dict, code: str):
             wave = seat_key.wave(row)
+            if model:
+                # GRPH-3117. Said here: the container's key is not the seat's minter, so
+                # the server refuses a launch the container records about itself.
+                client.post_seat_launch(code, matrix_mod.declaration(vendor, model))
             # Retiring the seat's wave revokes the seat, and the key bound to it dies with
             # the seat: the server refuses its next call.
             return watcher_mod.spawn_outside_reviewer(
@@ -1780,6 +1791,12 @@ def _until(args) -> int:
             print(f"gbfleet until: --include-unopted applies only to --on "
                   f"{watcher_mod.PRD_APPROVED}", file=sys.stderr)
             return 2
+        if args.model and args.on != watcher_mod.PRD_APPROVED:
+            # Those watchers start their own children from `--adapter VENDOR:MODEL`; a second
+            # place to name the model would be dropped in silence.
+            print(f"gbfleet until: --on {args.on} takes its model as --adapter "
+                  f"{args.adapter.partition(':')[0]}:{args.model}, not --model", file=sys.stderr)
+            return 2
         if args.prd or args.line is not None or args.drain:
             print("gbfleet until: --on cannot be combined with --prd, --line or --drain",
                   file=sys.stderr)
@@ -1836,7 +1853,7 @@ def _until(args) -> int:
         factory = (
             make_launch_factory(args.adapter, template)
             if template
-            else make_adapter_factory(args.adapter, args.binary)
+            else make_adapter_factory(args.adapter, args.binary, args.model)
         )
     except AdapterError as exc:
         print(f"gbfleet until: {exc}", file=sys.stderr)
@@ -1978,6 +1995,7 @@ def _until(args) -> int:
             api_key=api_key,
             server=args.server,
             adapter=args.adapter,
+            model="" if template else args.model,
             seats=pool,
             wave_name=args.wave,
             limits=until_limits(args),
@@ -3572,7 +3590,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         shared = _shared_servers(args)
-        seats = [replace(s, shared=shared) for s in
+        # GRPH-3117: a named model is declared, as `until` and `spawn` declare theirs.
+        declare = (matrix_mod.declaration(args.adapter, args.model)
+                   if args.model and not template else None)
+        seats = [replace(s, shared=shared, declare=declare) for s in
                  read_seats(args.seats_file, args.server, api_key)]
     except ValueError as exc:
         print(f"gbfleet up: {exc}", file=sys.stderr)

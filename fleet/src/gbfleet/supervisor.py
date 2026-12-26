@@ -36,6 +36,7 @@ from typing import Callable, Iterable, Sequence
 from . import adopt as adopt_mod
 from .heartbeat import keep as keep_leases
 from .heartbeat import note_refused
+from . import matrix as matrix_mod
 from . import worktree as wt_mod
 from . import adapters
 from . import block as block_mod
@@ -1432,6 +1433,8 @@ def start_one(
         _take_block_from(tree, seat)
     launch = launch_factory(seat, tree, _instruction_file(tree, seat, wave_name, limits.subagents), debug_file)
     _rotate_logs(_logs(workspace, f"{wave_name}-{slot}"))
+    # Before the process exists, so the record is there when the child registers.
+    _record_seat_launch(client, seat, launch)
     child = spawn(
         launch, tree.path, tree.branch, _logs(workspace, f"{wave_name}-{slot}"), base=tree.base,
         # Built per wave under the workspace, not the worktree: a stub directory inside the
@@ -1476,6 +1479,21 @@ def start_one(
         stop(child, Reason.SERVER_ERROR)
         raise
     return child
+
+
+def _record_seat_launch(client: Graphban, seat: Seat, launch: Launch) -> None:
+    """Tell the server what this seat is launched on (GRPH-3117).
+
+    The instruction asks the child to repeat it, and a child that does not left its sign-offs
+    reading `model undeclared`. `seat.declare` is what the caller chose, tier included; a
+    seat without one is read off the launch when that names a model. With neither, nothing is
+    known here and nothing is recorded.
+    """
+    launched = dict(seat.declare or {})
+    if launch.model and launched.get("model") != launch.model:
+        launched = matrix_mod.declaration(launch.adapter, launch.model)
+    if seat.code and launched:
+        client.post_seat_launch(seat.code, launched)
 
 
 def _hand_block_to(tree: Worktree, seat: Seat, subagents: int | None) -> Seat:
