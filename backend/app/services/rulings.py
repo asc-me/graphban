@@ -11,6 +11,10 @@ The person decides through `answer_wait` (REST or MCP), exactly as before.
   (`nothing_recorded=true`); the person sees `NOTHING_RECORDED`.
 - One row per (wait, `question_version`). The version is a digest of the question and its
   options, so editing either makes the earlier row read `out_of_date` and frees a new one.
+- The app's purpose (GRPH-3156): the project's governing preamble is what the arbiter reads as a
+  limit, never as proof — it is not a source kind. The server stores the version in force on
+  each row (0 = none); the arbiter may name a `purpose_conflict`, refused on a decline and
+  when the project has no preamble.
 """
 from __future__ import annotations
 
@@ -35,6 +39,14 @@ OUTCOMES = ("accepted", "answered_differently", "passed_on")
 #: What the person reads on a recommendation that cites nothing.
 NOTHING_RECORDED = ("Nothing recorded decides this question: this recommendation is the "
                     "arbiter's own judgement.")
+
+
+#: The most preamble text an arbiter key's `get_context` returns (GRPH-3156); longer is cut and
+#: the reply says so.
+PREAMBLE_CAP = 6000
+
+#: What the person reads on a recommendation made when the project had no preamble.
+NO_PREAMBLE = "The arbiter had no statement of what the app is for: this project has no preamble."
 
 
 class RulingRefused(ValueError):
@@ -67,6 +79,11 @@ class QuestionChanged(RulingRefused):
     def __init__(self, message: str, version: str):
         super().__init__(message)
         self.version = version
+
+
+class PurposeConflictRefused(RulingRefused):
+    """A `purpose_conflict` on a decline, or where the project has no preamble to conflict with
+    (rule `ruling.purpose_conflict_needs_preamble`)."""
 
 
 class SaysSameNeeded(RulingRefused):
@@ -148,6 +165,10 @@ def to_dict(row: Ruling, current_version: str | None = None, *, answered: bool =
             "would_change": row.would_change, "sources": list(row.sources or []),
             "nothing_recorded": row.nothing_recorded, "agent_id": row.agent_id,
             "model": row.model,
+            # GRPH-3156. None = recorded before the preamble was read: say neither.
+            "preamble_version": row.preamble_version,
+            "purpose_conflict": row.purpose_conflict or "",
+            "no_preamble": NO_PREAMBLE if row.preamble_version == 0 else "",
         })
     if current_version is not None:
         out["out_of_date"] = row.question_version != current_version
@@ -197,10 +218,32 @@ def current_for_person(db: Session, item: Item, rows: list[Ruling] | None = None
             and left.get("question_version") == version else None}
 
 
+def _governing_preamble(db: Session, project_id: str):
+    from app.services import design_sets
+
+    return design_sets._preamble(db, project_id)
+
+
+def preamble_for_arbiter(db: Session, project_id: str | None) -> dict | None:
+    """The governing preamble of `project_id` as an arbiter key reads it (GRPH-3156):
+    `{version, text, cut}`, the text capped at `PREAMBLE_CAP`; None when there is none.
+    Written by a person for this project, so it is not fenced as somebody else's material."""
+    doc = _governing_preamble(db, project_id) if project_id else None
+    if doc is None:
+        return None
+    from app.services.specs import _reassemble
+
+    full = _reassemble(doc)
+    out = {"version": doc.version, "text": full[:PREAMBLE_CAP], "cut": len(full) > PREAMBLE_CAP}
+    if out["cut"]:
+        out["note"] = f"cut at {PREAMBLE_CAP} of {len(full)} characters"
+    return out
+
+
 def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
               option: str | None = None, text: str | None = None, reason: str | None = None,
               would_change: str | None = None, sources: list | None = None,
-              nothing_recorded: bool = False) -> dict:
+              nothing_recorded: bool = False, purpose_conflict: str | None = None) -> dict:
     """Record a recommendation (or a decline) on the current version of a decision wait.
 
     Writes one `Ruling` row and nothing else.
@@ -249,6 +292,18 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
         note = NOTHING_RECORDED
     elif nothing_recorded and resolved:
         raise RulingRefused("`nothing_recorded` contradicts the sources sent")
+    # GRPH-3156. The version in force is the server's to record, never the arbiter's.
+    preamble = _governing_preamble(db, wait.project_id)
+    preamble_version = preamble.version if preamble is not None else 0
+    purpose_conflict = (purpose_conflict or "").strip()
+    if purpose_conflict and kind == "decline":
+        raise PurposeConflictRefused(
+            "a decline recommends nothing, so it cannot go against the app's purpose: send no "
+            "`purpose_conflict`")
+    if purpose_conflict and preamble is None:
+        raise PurposeConflictRefused(
+            f"project {wait.project_id} has no preamble, so there is no stated purpose for a "
+            "recommendation to go against: send no `purpose_conflict`")
 
     version = question_version(wait)
     existing = db.scalars(select(Ruling).where(
@@ -263,6 +318,7 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
         question=question, options=options, kind=kind, option=option, text=text,
         reason=reason, would_change=would_change, sources=resolved, nothing_recorded=note,
         agent_id=agent or "", model=_model_of(db, agent),
+        preamble_version=preamble_version, purpose_conflict=purpose_conflict,
         answer_first=kind == "recommend" and _draw_answer_first(),
     )
     try:

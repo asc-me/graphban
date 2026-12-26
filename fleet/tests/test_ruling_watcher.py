@@ -396,6 +396,16 @@ def test_the_arbiter_prompt_starts_by_naming_the_skill_and_still_stands_alone():
     assert "never answer the wait" in prompt
 
 
+def test_the_arbiter_prompt_reads_the_apps_purpose_first_as_a_limit():
+    """GRPH-3156: the app's purpose is read first, used as a limit and not as proof, and a
+    conflict is named with purpose_conflict."""
+    prompt = watcher.ARBITER_PROMPT.format(wait="GRPH-9", seat_file="/s")
+    assert prompt.index("what the app is for") < prompt.index("Read the question")
+    assert "`preamble` get_context returns" in prompt
+    assert "a limit, never as proof" in prompt and "not a source" in prompt
+    assert "purpose_conflict" in prompt
+
+
 def test_a_template_is_the_operators_and_gets_no_grant_added():
     argv = watcher.arbiter_argv(["mytool", "{prompt}"], "GRPH-9", None, seat_file="/s",
                                 mcp_config="/c.json")

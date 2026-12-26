@@ -6212,6 +6212,11 @@ class Ruling(Base):
     answer_first: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     outcome: Mapped[str] = mapped_column(String, default="", server_default="")
     settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # GRPH-3156: the project's governing preamble version in force when recorded, set by the
+    # server (0 = the project had none; NULL = recorded before this change, says neither).
+    # `purpose_conflict` is the arbiter's sentence on how the recommendation goes against it.
+    preamble_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    purpose_conflict: Mapped[str] = mapped_column(Text, default="", server_default="")
 
     __table_args__ = (
         UniqueConstraint("item_id", "question_version", name="uq_ruling_item_version"),
