@@ -101,7 +101,10 @@ def test_no_projects_says_so_rather_than_leaving_a_blank(home, monkeypatch, caps
     code, _ = _login(monkeypatch, rows=[])
 
     assert code == 0
-    assert "no projects" in capsys.readouterr().out.lower()
+    out = capsys.readouterr().out
+    assert "Project: none you can read yet; one can be created in the web app" in out
+    line = next(l for l in out.splitlines() if "Project:" in l)
+    assert line.lower().count("project") == 1, line
 
 
 @pytest.mark.parametrize("error", [Unreachable("server down"),
@@ -160,7 +163,7 @@ def test_an_unmatched_checkout_names_no_project_and_points_at_adopt(home, monkey
 
     assert code == 0
     out = capsys.readouterr().out
-    assert "this directory matches no project" in out
+    assert "none; this directory matches none" in out
     assert "gban adopt" in out
     assert "project agentledger" not in out
     assert "gban setup` enables delegation" not in out
@@ -188,7 +191,7 @@ def test_a_matching_checkout_reports_its_project_over_the_stored_default(
 
     assert code == 0
     out = capsys.readouterr().out
-    assert ", from this directory" in out
+    assert "agentledger, from this directory" in out
     assert "'other' is not used in this directory" in out
     assert config.settings()["project"] == "other", "a directory match replaced the default"
 
