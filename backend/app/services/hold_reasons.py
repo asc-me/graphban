@@ -75,6 +75,18 @@ def record(db: Session, project_id: str, *, prd_id: str | None, drain: str = "",
     return row
 
 
+def record_changed(db: Session, project_id: str, *, prd_id: str | None, drain: str = "",
+                   held: list[dict] | None) -> bool:
+    """`record`, answering whether the stored set differs from the one it replaced."""
+    old = db.scalar(select(DrainHeldSet).where(
+        DrainHeldSet.project_id == project_id,
+        DrainHeldSet.drain_key == drain_key(prd_id, drain)))
+    before = (old is not None, list(old.held) if old is not None and old.held is not None
+              else None)
+    row = record(db, project_id, prd_id=prd_id, drain=drain, held=held)
+    return not before[0] or before[1] != row.held
+
+
 def _iso(value: datetime | None) -> str | None:
     if value is None:
         return None
