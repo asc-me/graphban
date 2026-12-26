@@ -146,6 +146,27 @@ def reporter_kind(source: str) -> str:
     return "in-app" if source == "in-app" else "agent"
 
 
+def not_sent_status(exc: Exception) -> str:
+    """What the intake did with a report that did not land: `HTTP <code>` when it answered
+    and refused, or the word `unreachable` when it did not answer at all (connection
+    refused, DNS, timeout). GRPH-P87 Maintainer intake: the filer is told at once."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return "unreachable"
+
+
+def not_sent_message(exc: Exception) -> str:
+    """The one sentence a filer reads when the intake refused or could not be reached.
+
+    Always says the report was NOT sent and names the status, because nothing here queues
+    or retries it: the filer, told straight away, decides whether to file again.
+    """
+    status = not_sent_status(exc)
+    if status == "unreachable":
+        return f"the report was not sent — the intake is unreachable ({exc})"
+    return f"the report was not sent — the intake answered {status}"
+
+
 def submit_upstream(*, component: object, type_: str, title: str, detail: str = "",
                     source: str = "in-app") -> dict:
     """POST the report to the configured upstream intake. Returns the upstream's response
@@ -191,6 +212,8 @@ def submit_upstream(*, component: object, type_: str, title: str, detail: str = 
     }
     if settings.upstream_feedback_token:
         payload["token"] = settings.upstream_feedback_token
+    # One attempt, no queue and no retry: a refusal or a silence goes straight back to the
+    # filer as "not sent" (see not_sent_message), never into a backlog that may drop it.
     resp = httpx.post(url, json=payload, timeout=10.0)
     resp.raise_for_status()
     return resp.json()
