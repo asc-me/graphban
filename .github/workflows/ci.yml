@@ -135,14 +135,11 @@ jobs:
               # or a new skill must fail it until backend/scripts/gban_skills.json is regenerated.
               - 'cli/pyproject.toml'
               - 'cli/src/gban/skills/**'
-              # Backend tests import these gban modules from the checkout
-              # (test_rules_import_buckets, test_collision, test_fleet_observations). A CLI-only
-              # PR that gave rules.py a new import skipped them and turned main red on the next
-              # backend PR.
-              - 'cli/src/gban/rules.py'
-              - 'cli/src/gban/output.py'
-              - 'cli/src/gban/codemap.py'
-              - 'cli/src/gban/doctor.py'
+              # Backend tests import or read gban modules from the checkout
+              # (test_rules_import_buckets, test_collision, test_fleet_observations,
+              # test_local_harness_provider), and those import others. A CLI-only PR that gave
+              # rules.py a new import skipped them and turned main red on the next backend PR.
+              - 'cli/src/gban/*.py'
               # test_fleet_blocker_contract scans every gbfleet module for blocker writes
               # and runs the server's real rule on them. A fleet-only PR that adds a writer
               # skipped it and turned main red on the next backend PR.
