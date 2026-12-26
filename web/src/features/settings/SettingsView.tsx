@@ -57,6 +57,10 @@ const SELF_HOST_NAV: { group: string; items: { to: string; label: string; end?: 
       // One App for the whole box, owned by the org rather than by a project or by Graphban
       // (GRPH-2631). Every drain host serving any of this box's projects acts as it.
       { to: settingsPath("deployment/github"), label: "GitHub" },
+      // Installations are box-held, listed by shelf (GRPH-2848). Their own entry, not a section
+      // under GitHub's repository list: that list has a row for every project on the box, and
+      // the GitLab and Origin forms here are not GitHub (GRPH-3120).
+      { to: settingsPath("deployment/installations"), label: "Installations" },
       { to: settingsPath("deployment/updates"), label: "Updates" },
       // Log export is here and NOT under "This project": one collector endpoint, one exporter
       // and one queue for the whole instance, so a per-project panel would be N editors for a
@@ -137,14 +141,8 @@ function SelfHostPane({ pathname }: { pathname: string }) {
     );
   }
   if (pathname.startsWith(settingsPath("deployment/https"))) return <HttpsPanel />;
-  if (pathname.startsWith(settingsPath("deployment/github"))) {
-    return (
-      <>
-        <GitHubAppPanel />
-        <InstallationsSection />
-      </>
-    );
-  }
+  if (pathname.startsWith(settingsPath("deployment/github"))) return <GitHubAppPanel />;
+  if (pathname.startsWith(settingsPath("deployment/installations"))) return <InstallationsSection />;
   if (pathname.startsWith(settingsPath("deployment/updates"))) return <UpdatesPanel />;
   if (pathname.startsWith(settingsPath("deployment/log-export"))) return <LogExportPanel />;
   if (pathname.startsWith(settingsPath("deployment/registration"))) return <RegistrationStatusPanel />;
@@ -263,6 +261,11 @@ function HostedPane({ pathname }: { pathname: string }) {
   if (pathname.startsWith(settingsPath("deployment/github"))) {
     // Same reason: the API 403s every GitHub App route on hosted. The box's operator connects
     // its App, not a tenant of it.
+    return <Navigate to={settingsPath("deployment/providers")} replace />;
+  }
+  if (pathname.startsWith(settingsPath("deployment/installations"))) {
+    // Never rendered on hosted (it sat under GitHub, which redirects): the box's operator holds
+    // the installations, not a tenant. Redirect rather than fall through to the catch-all.
     return <Navigate to={settingsPath("deployment/providers")} replace />;
   }
   if (pathname.startsWith(settingsPath("deployment/registration"))) {
@@ -640,6 +643,8 @@ export function GitLabConsentForm() {
 export function IntegrationsPanel() {
   const { activeId } = useProjectCtx();
   const { data: cfg } = usePlatform(activeId);
+  const { data: boxConfig } = useConfig();
+  const hosted = boxConfig?.hosted_mode ?? false;
   const qc = useQueryClient();
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const invalidate = () => qc.invalidateQueries({ queryKey: ["platform"] });
@@ -716,8 +721,22 @@ export function IntegrationsPanel() {
           </ul>
         ) : (
           <p className="text-small text-faint" data-testid="project-github-none">
-            No GitHub installation is granted onto this project. Installations are listed by shelf
-            under Settings &gt; Installations.
+            No GitHub installation is granted onto this project.
+            {/* GRPH-3120: a link to the page, not a menu path to hunt for. Hosted has no
+                Installations page — the box's operator holds them. */}
+            {!hosted && (
+              <>
+                {" "}Installations are listed by shelf under{" "}
+                <Link
+                  to={settingsPath("deployment/installations")}
+                  className="text-accent hover:underline"
+                  data-testid="project-github-installations-link"
+                >
+                  Settings &gt; Installations
+                </Link>
+                .
+              </>
+            )}
           </p>
         )}
         <div className="mt-4 border-t border-line pt-3">
