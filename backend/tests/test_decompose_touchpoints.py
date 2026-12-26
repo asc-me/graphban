@@ -1451,3 +1451,135 @@ def test_p142_corpus_dry_run(client, auth):
                 assert not all(m.strip().endswith("/") for m in matched.split(",")), dep
     contracts = [d["section"] for d in by["Contracts for people"]["depends_on"]]
     assert "Citations in every body" not in contracts, by["Contracts for people"]
+
+
+# GRPH-3167. Cases from a dry run of GRPH-P152 on the box. The corpus copy is
+# `fixtures/prds/GRPH-P152.md`. The box's graph carries `owns` edges the file-only corpus
+# seed does not: `.cursor/hooks/gb_after_file_edit.py` defines `matches`, and
+# `scan_topology.py` holds the field `ScanCell.categories`.
+_EDIT_HOOK = ".cursor/hooks/gb_after_file_edit.py"
+_SCANS = "backend/app/services/scans.py"
+_TOPOLOGY = "backend/app/services/scan_topology.py"
+_P152_DEFERRED = ("This PRD does not settle how a wrapped tool finds, parses or matches "
+                  "files beyond what is written here.")
+
+
+def test_a_common_word_in_prose_is_not_the_function_of_that_name():
+    """"finds, parses or matches files" is three verbs, not a function `matches` that files.
+
+    Sabotage: drop the `_inflected_verb_and_object` check in `_prose_subsystem_names` and
+    `matches` comes back, placing the hook (asserted below).
+    """
+    edges = [SimpleNamespace(src=_EDIT_HOOK, dst=f"{_EDIT_HOOK}::matches", type="owns")]
+    assert prd_svc._prose_subsystem_names(_P152_DEFERRED) == []
+    assert prd_svc._prose_subsystem_files(_P152_DEFERRED, edges) == []
+    # The subject-verb reading GRPH-2756 relies on still holds.
+    assert [n.lower() for n in prd_svc._prose_subsystem_names(
+        "When a symbol is missing, decompose says so.")] == ["decompose"]
+
+
+def test_the_same_word_written_as_code_is_matched():
+    """The text marks it as code: a call places the one file that defines it."""
+    nodes = [SimpleNamespace(path=_EDIT_HOOK, kind="file", name="gb_after_file_edit.py",
+                             summary="")]
+    edges = [SimpleNamespace(src=_EDIT_HOOK, dst=f"{_EDIT_HOOK}::matches", type="owns")]
+    placed = [p for _o, p, _w, _c in prd_svc._resolve_named_things(
+        nodes, "Edit hook\nThe hook's `matches()` treats a glob as a prefix.", edges)]
+    assert placed == [_EDIT_HOOK], placed
+
+
+def _categories_graph():
+    nodes = [SimpleNamespace(path=p, kind="file", name=p.rsplit("/", 1)[-1],
+                             summary="Categories this box carries (subset of "
+                                     "scans.CATEGORIES)." if p == _TOPOLOGY else "")
+             for p in (_SCANS, _TOPOLOGY)]
+    edges = [SimpleNamespace(src=_TOPOLOGY, dst=f"{_TOPOLOGY}::ScanCell.categories",
+                             type="owns"),
+             SimpleNamespace(src=_SCANS, dst=f"{_SCANS}::scans_due", type="owns")]
+    return nodes, edges
+
+
+def test_a_lowercase_field_is_not_the_constant_the_section_names():
+    """`ScanCell.categories` is a field whose comment mentions `scans.CATEGORIES`.
+
+    Sabotage: return `members.get(low, [])` unfiltered from `member_files` and
+    `scan_topology.py` is credited with `CATEGORIES` again.
+    """
+    nodes, edges = _categories_graph()
+    placed = [p for _o, p, _w, _c in prd_svc._resolve_named_things(
+        nodes, "S1\nAdd the four categories to `CATEGORIES`.", edges)]
+    assert _TOPOLOGY not in placed, placed
+    # A field written the way the graph spells it still places its file.
+    placed = [p for _o, p, _w, _c in prd_svc._resolve_named_things(
+        nodes, "S1\nAdd `ScanCell.categories` to the cell.", edges)]
+    assert placed == [_TOPOLOGY], placed
+
+
+def test_the_file_the_prd_names_beside_a_name_holds_it():
+    """P152's Problem writes "(`backend/app/services/scans.py`, `CATEGORIES`)".
+
+    Sabotage: drop the `_PATH_NAME_PAIR` loop in `module_qualifiers` and S1's
+    `CATEGORIES` places nothing.
+    """
+    prd_body = ("## Problem\nThe categories are fixed (`backend/app/services/scans.py`, "
+                "`CATEGORIES`).\n")
+    qualifiers = prd_svc.module_qualifiers(prd_body)
+    assert qualifiers["categories"] == _SCANS, qualifiers
+    nodes, edges = _categories_graph()
+    out = prd_svc._resolve_named_things(
+        nodes, "S1\nAdd the four categories to `CATEGORIES`.", edges, qualifiers=qualifiers)
+    assert [(p, w) for _o, p, w, _c in out] == [
+        (_SCANS, f"the section names `CATEGORIES`, and the PRD names this file for it "
+                 f"(`{_SCANS}`, `CATEGORIES`)")], out
+    # A plain word is not paired: "(`cli.py`, `run`)" says nothing about every `run`.
+    assert "run" not in prd_svc.module_qualifiers("(`backend/app/cli.py`, `run`)")
+
+
+def _seed_p152_box_edges(project_id: str) -> None:
+    from app.db import SessionLocal
+    from app.models import CodeEdge, utcnow
+    from tests.test_decompose_corpus import seed_owns_edges
+
+    seed_owns_edges(project_id)
+    now = utcnow()
+    db = SessionLocal()
+    try:
+        for src, dst in ((_EDIT_HOOK, f"{_EDIT_HOOK}::matches"),
+                         (_TOPOLOGY, f"{_TOPOLOGY}::ScanCell.categories")):
+            db.add(CodeEdge(project_id=project_id, src=src, dst=dst, type="owns",
+                            created_at=now))
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_p152_corpus_dry_run(client, auth):
+    """GRPH-P152's approved body against the repository's graph and the box's edges.
+
+    No section gets the `.cursor` edit hook; S1 gets `scans.py` because the Problem names
+    it for `CATEGORIES`, and not `scan_topology.py`.
+    """
+    import time
+    from pathlib import Path
+
+    from tests.test_decompose_corpus import _dry_run, read_corpus, seed_repo_graph
+
+    path = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P152.md"
+    prd_id, version, body = read_corpus(path)
+    assert (prd_id, version) == ("GRPH-P152", "v1.0")
+    prd = client.post("/api/prds", json={"title": prd_id, "body": body},
+                      headers=auth).json()
+    seed_repo_graph(prd["project_id"])
+    _seed_p152_box_edges(prd["project_id"])
+    dry = _dry_run(client, auth, prd["id"], prd_id, time.perf_counter() + 300, ("", 0.0))
+    by = _by_section(dry)
+
+    for proposal in dry["proposals"]:
+        for piece in [proposal, *(proposal.get("sub_items") or [])]:
+            assert _EDIT_HOOK not in (piece.get("touchpoints") or []), proposal["section"]
+    s1 = by["S1. Categories and the scan record"]
+    assert _SCANS in s1["touchpoints"], s1["touchpoint_evidence"]
+    assert _TOPOLOGY not in s1["touchpoints"], s1["touchpoint_evidence"]
+    why = {e["path"]: e["evidence"] for e in s1["touchpoint_evidence"]}
+    assert "the PRD names this file for it" in why[_SCANS], why
+    assert "`CATEGORIES`" in why[_SCANS], why
