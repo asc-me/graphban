@@ -28,8 +28,8 @@ prebuilt `web/dist`, maybe a `.env`, no `GIT_SHA`. Native Install fetches
 `graphban-<tag>.tar.gz`. A Release with only the zip looks published and
 cannot be applied. That was `2026.09.1`.
 
-Fleet (`fleet/pyproject.toml`) stays `0.1.0` until that distribution has its
-own cut. Do not stamp it here.
+Fleet has its own [package release](releasing.md). A box stamp leaves
+`fleet/pyproject.toml` alone. [Check the merger separately](#verify-a-fleet-release).
 
 ## Stamp
 
@@ -502,6 +502,53 @@ A version bump with last week's sha is a cached image, not a cut. A sha
 without the new CalVer is a deploy of `main` that nobody stamped. Unknown is
 not current.
 
+## Verify a fleet release
+
+A current API can still have a stale merger. For GRPH-3032
+([#3922](https://github.com/asc-me/graphban/pull/3922)), keep three separate
+receipts. A successful build proves nothing about which drains picked it up.
+
+1. **Package.** Use the [fleet release process](releasing.md) with `fleet-bump`,
+   the `fleet-vX.Y.ZrcN` tag on the reviewed bump head and `release-fleet.yml`.
+   Record the tag, full commit, published wheel version and SHA-256. In a clean
+   checkout of that tag with fleet's dev environment, set `tag` to the rc tag
+   and `wheel` to the artifact's absolute path. Run on Linux with full git history.
+
+   ```bash
+   (
+     set -euo pipefail
+     : "${tag:?set the fleet rc tag}" "${wheel:?set the wheel path}"
+     cut=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+     test "$(git rev-parse HEAD)" = "$cut"
+     git merge-base --is-ancestor aaad81b316fed91c93466a4e99e3b9dd4605aa3a "$cut"
+     unpack=$(mktemp -d)
+     fleet/.venv/bin/python -m zipfile -e "$wheel" "$unpack"
+     test -f "$unpack/graphban_fleet-${tag#fleet-v}.dist-info/METADATA"
+     test "$(cat "$unpack/gbfleet/_build_commit")" = "$cut"
+     git show "$cut:fleet/src/gbfleet/propose.py" | cmp - "$unpack/gbfleet/propose.py"
+     sha256sum "$wheel" "$unpack/gbfleet/propose.py"
+     cd fleet
+     PYTHONPATH="$unpack" .venv/bin/python -m pytest -q \
+       tests/test_propose.py::test_a_repository_without_auto_merge_holds_the_item_signed_off \
+       tests/test_propose.py::test_a_plain_merge_that_lands_after_the_auto_refusal_is_merged \
+       tests/test_propose.py::test_a_head_that_moved_after_review_is_left_alone
+   )
+   ```
+
+   Keep the test output with the artifact. These tests use a simulated forge.
+   When the repository refuses auto-merge, only one plain attempt is allowed,
+   with the same merge method and `--match-head-commit` on both requests. If
+   still refused, the item stays signed off for a later tick. A new unreviewed
+   change requires review. Never enable a repository setting, bypass checks,
+   use `--admin` or send the configuration issue back to a builder.
+
+2. **Host rollout.** An authorized operator follows the
+   [one-host canary](releasing.md#roll-out-a-new-gbfleet-one-canary-host-first).
+   Record the previous working pin and the exact package installed on that host.
+3. **Verification.** [Check each running service](fleet-remote.md#verify-the-running-fleet-package)
+   and record a complete successful `--line` cycle on the canary before expanding.
+   Repeat the service check on every host. Leave missing results pending.
+
 ## Traps (each of these has shipped)
 
 - **Packing cwd.** Uncommitted files ride along. `publish` packs the resolved
@@ -509,7 +556,7 @@ not current.
 - **Source zip.** GitHub always attaches one. Install does not use it.
 - **Tag without an asset.** Updates shows *available*; Install has nothing to
   fetch. `publish` refuses to create that Release.
-- **Stamping fleet.** Separate distribution, still `0.1.0`.
+- **Stamping fleet with the box.** Use the separate fleet release process above.
 - **Applying from the script / MCP.** Authority gate, same family as
   `start.sh` refusing hosted seed.
 - **Hosted Install.** Cloud never applies. Promote-from-tag is a different
