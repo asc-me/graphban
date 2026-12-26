@@ -749,3 +749,65 @@ def test_the_page_says_when_the_arbiter_and_the_asker_used_the_same_model(client
     row = [r for r in client.get("/api/projects/core/triage", headers=auth).json()["rows"]
            if r["id"] == wait.key][0]["decision"]
     assert row["arbiter_tries"] == [] and row["arbiter_left_to_person"] is None
+
+
+# ---- rework of GRPH-3111 -----------------------------------------------------------------------
+
+
+def test_undoing_an_answer_unsettles_its_recommendation_and_a_new_answer_settles_it_again(
+        client, auth, db):
+    """Accept, undo, answer again: the outcome follows the answer that stands."""
+    _, wait = _pair(db)
+    r = _rec(db, wait)
+    assert _answer(client, auth, wait, accept_ruling=r["id"]).status_code == 200
+    assert db.get(Ruling, r["id"]).outcome == "accepted"
+    undo = client.post(f"/api/items/{wait.key}/undo", headers=auth)
+    assert undo.status_code == 200, undo.text
+    db.expire_all()
+    row = db.get(Ruling, r["id"])
+    assert row.outcome == "" and row.settled_at is None
+    assert _answer(client, auth, wait, option="redis").status_code == 200
+    db.expire_all()
+    assert db.get(Ruling, r["id"]).outcome == "answered_differently"
+
+
+def test_undoing_an_answer_first_answer_shows_the_text_and_does_not_count_the_next_as_unseen(
+        client, auth, db, monkeypatch):
+    _, wait = _pair(db)
+    r = _rec(db, wait, answer_first=True, monkeypatch=monkeypatch)
+    assert _answer(client, auth, wait, option="redis").status_code == 200
+    assert client.post(f"/api/items/{wait.key}/undo", headers=auth).status_code == 200
+    db.expire_all()
+    row = db.get(Ruling, r["id"])
+    assert (row.outcome, row.answer_first) == ("", False)
+    shown = rulings.for_item(db, db.get(Item, wait.id))[0]
+    assert shown["hidden"] is False and shown["option"] == "postgres"
+
+
+def test_undoing_another_blocker_action_changes_no_ruling_and_other_versions_stay(
+        client, auth, db):
+    _, wait = _pair(db)
+    old = _rec(db, wait)
+    waits.set_decision(wait, "Which store, really?", ["mysql", "sqlite"])
+    db.commit()
+    new = _rec(db, wait, option="mysql")
+    assert _answer(client, auth, wait, option="sqlite").status_code == 200
+    db.expire_all()
+    assert db.get(Ruling, old["id"]).outcome == ""
+    assert db.get(Ruling, new["id"]).outcome == "answered_differently"
+    client.post(f"/api/items/{wait.key}/undo", headers=auth)
+    db.expire_all()
+    assert db.get(Ruling, old["id"]).outcome == ""
+    assert db.get(Ruling, new["id"]).outcome == ""
+
+
+def test_an_answered_row_carries_only_the_recommendation_on_the_answered_version(
+        client, auth, db):
+    _, wait = _pair(db)
+    _rec(db, wait, option="redis")
+    waits.set_decision(wait, "Which store?", ["mysql", "sqlite"])
+    db.commit()
+    assert _answer(client, auth, wait, option="mysql").status_code == 200
+    rows = client.get("/api/projects/core/triage", headers=auth).json()["rows"]
+    done = [r for r in rows if r["kind"] == "answered" and r["id"] == wait.key][0]
+    assert done["rulings"] == []

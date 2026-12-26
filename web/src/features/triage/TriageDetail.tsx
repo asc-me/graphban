@@ -362,10 +362,11 @@ export function sourceHref(kind: string | undefined, ref: string, tag: string | 
   return tag ? projectPath(tag, sub) : `/${sub}`;
 }
 
-const OUTCOME_COPY: Record<string, string> = {
-  accepted: "accepted",
-  answered_differently: "answered differently",
-  passed_on: "passed on from a session",
+/** One full sentence per outcome; none says "you", since another person may have answered. */
+export const OUTCOME_COPY: Record<string, string> = {
+  accepted: "This recommendation was accepted.",
+  answered_differently: "The answer given was different.",
+  passed_on: "The answer was passed on from a session.",
 };
 
 /** One recommendation as the person reads it: the answer, why, what would change it, each source. */
@@ -397,7 +398,7 @@ function RulingCard({ r }: { r: TriageRuling }) {
       )}
       <div className="mt-1 font-mono text-micro text-faint-2">
         Made by an agent{r.model ? ` (${r.model})` : ""}. You decide.
-        {r.outcome && <> You {OUTCOME_COPY[r.outcome] ?? r.outcome} it.</>}
+        {r.outcome && <> {OUTCOME_COPY[r.outcome] ?? r.outcome}</>}
       </div>
     </div>
   );

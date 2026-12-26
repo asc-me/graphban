@@ -451,10 +451,12 @@ def check_version(locked: Item, row: Ruling, shown_version: str | None) -> None:
 
 
 def settle(db: Session, wait: Item, answer: dict, *, accepted: Ruling | None, agent: str | None,
-           says_same: bool | None) -> Ruling | None:
+           says_same: bool | None, can_ask: bool = True) -> Ruling | None:
     """Store what was done with this version's recommendation, in the answer's transaction:
     `passed_on` for an agent passing on a session's answer, `accepted` for Accept or an answer
-    that says the same, `answered_differently` otherwise. Nothing when there is none."""
+    that says the same, `answered_differently` otherwise. `can_ask` is false where the person cannot
+    be asked whether they say the same (a console sync): such an answer is `passed_on`.
+    Nothing when there is none."""
     from app.models import utcnow
 
     row = accepted
@@ -474,6 +476,10 @@ def settle(db: Session, wait: Item, answer: dict, *, accepted: Ruling | None, ag
         both_options = bool(row.options and row.option and choice)
         if both_options:
             outcome = "accepted" if choice == row.option else "answered_differently"
+        elif row.answer_first and says_same is None and not can_ask:
+            # A linked console cannot show the recommendation or ask: the answer is kept and
+            # counts as neither (GRPH-3111).
+            outcome = "passed_on"
         elif row.answer_first:
             if says_same is None:
                 raise SaysSameNeeded(
@@ -485,3 +491,18 @@ def settle(db: Session, wait: Item, answer: dict, *, accepted: Ruling | None, ag
     row.outcome = outcome
     row.settled_at = utcnow()
     return row
+
+
+def unsettle(db: Session, ruling_id: int | None) -> None:
+    """An answer was undone: the recommendation it settled is unsettled again. If it was to be
+    answered first, the person has now seen its text, so it is shown from here on and their next
+    answer is not counted as given before seeing it. Other versions' rows are never touched."""
+    row = db.get(Ruling, ruling_id) if ruling_id else None
+    if row is not None:
+        row.outcome, row.settled_at, row.answer_first = "", None, False
+
+
+def for_answered(db: Session, wait: Item) -> list[dict]:
+    """The recommendations on the version of the question that was answered, never an older one."""
+    version = question_version(wait)
+    return [r for r in for_item(db, wait) if r["question_version"] == version]

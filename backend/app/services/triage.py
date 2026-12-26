@@ -296,7 +296,7 @@ def _answered_rows(db: Session, project_id: str, now) -> list[dict]:
             "answered_by": waits_svc.answered_by_line(answer),
             "drain": waits_svc.drain_note(db, wait),
             # GRPH-3111: the recommendation, shown now the question is answered.
-            "rulings": rulings_svc.for_item(db, wait),
+            "rulings": rulings_svc.for_answered(db, wait),
             **_blocks(db, wait),
         })
     return rows

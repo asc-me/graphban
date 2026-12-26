@@ -1138,4 +1138,22 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     await screen.findByTestId("recommendation");
     expect(screen.queryByTestId("same-model")).not.toBeInTheDocument();
   });
+
+  it.each([
+    ["accepted", "This recommendation was accepted."],
+    ["answered_differently", "The answer given was different."],
+    ["passed_on", "The answer was passed on from a session."],
+  ] as const)("an answered row says the %s outcome as one sentence with no 'you'", async (outcome, sentence) => {
+    const row: TriageAnsweredRow = {
+      id: "GRPH-907", kind: "answered", title: "which store?", age_seconds: 120, paths: [],
+      question: "Which store?", answer: "redis", by: { agent: null, user: "dana" }, source: null,
+      quote: null, answered_by: "answered by dana",
+      drain: { status: "not_live", prd: null, message: "" }, rulings: [{ ...ruling, outcome }],
+    };
+    m.projectTriage.mockResolvedValue(feed([row]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(card).toHaveTextContent(sentence);
+    expect(card.textContent).not.toMatch(/\bYou (answered|passed|accepted)/);
+  });
 });

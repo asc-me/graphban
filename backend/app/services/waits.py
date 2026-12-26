@@ -794,7 +794,8 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
             rulings_svc.check_version(locked, accepted, shown_version)
             answer["recommendation"] = {"id": accepted.id,
                                         "question_version": accepted.question_version}
-        rulings_svc.settle(db, locked, answer, accepted=accepted, agent=agent, says_same=says_same)
+        settled = rulings_svc.settle(db, locked, answer, accepted=accepted, agent=agent,
+                                     says_same=says_same, can_ask=surface != "sync")
     except rulings_svc.RulingRefused:
         db.rollback()
         raise
@@ -821,6 +822,8 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     released = [d.key for d, b in touched.values()
                 if d is not wait and b["status"] == "blocked" and d.status != "blocked"]
     answer_meta = {"released": released}
+    if settled is not None:
+        answer_meta["ruling"] = settled.id
     if proposal_id:
         # The cloud proposal that answered this wait. The actor type is cloud
         # only for that path; a person answering from the box stays `user`.
@@ -1036,6 +1039,10 @@ def undo(db: Session, item_id: str, *, actor=None, surface: str = "rest") -> dic
                 f"{item.key} changed after `{last.action}`; undo is only for the latest change")
     for i, row in rows.items():
         _restore(row, snaps[i]["before"])
+    if last.action == "blocker.answer":
+        from app.services import rulings as rulings_svc
+
+        rulings_svc.unsettle(db, (last.meta or {}).get("ruling"))
     ev = Event(
         actor_type="user", actor_id=getattr(actor, "id", "") or "",
         actor_label=getattr(actor, "handle", "") or getattr(actor, "name", "") or "",
