@@ -2452,7 +2452,7 @@ def test_a_later_readable_answer_drops_the_left_out_note(db, monkeypatch):
     ci_pull.run_once(db, now=1000.0)
     assert _flow(db)["merge_wait_left_out"]["count"] == 1
     answers["3035"] = _Resp(200, {"state": "open", "merged_at": None})
-    ci_pull.run_once(db, now=1000.0 + ci_pull.MERGE_POLL_SECONDS)
+    ci_pull.run_once(db, now=1000.0 + ci_pull.REFUSED_FIRST_SECONDS)
     assert _flow(db)["merge_wait_left_out"] is None
     assert item.id
 
@@ -2667,6 +2667,13 @@ def _numbers(urls):
     return [u.rsplit("/", 1)[-1] for u in urls]
 
 
+def _refused_wait_the_merge_gap(monkeypatch):
+    """Hold the wait of a refused PR (GRPH-3144) at the merge gap: these tests are about the
+    order of the queue, and need its rows due again at one steady interval."""
+    monkeypatch.setattr(ci_pull, "REFUSED_FIRST_SECONDS", float(ci_pull.MERGE_POLL_SECONDS))
+    monkeypatch.setattr(ci_pull, "REFUSED_MAX_SECONDS", float(ci_pull.MERGE_POLL_SECONDS))
+
+
 def test_rows_that_never_resolve_do_not_keep_the_rows_behind_them_from_being_asked(
         db, monkeypatch):
     """More unresolved rows than one MERGE_POLL_SECONDS window of passes can read: at one
@@ -2676,6 +2683,7 @@ def test_rows_that_never_resolve_do_not_keep_the_rows_behind_them_from_being_ask
     from app.services import flow_stages as fs
 
     monkeypatch.setattr(ci_pull, "MERGE_READS_PER_PASS", 1)
+    _refused_wait_the_merge_gap(monkeypatch)
     assert ci_pull.MERGE_POLL_SECONDS // 60 < 12
     lost = [_waiting(db, number=7000 + n) for n in range(12)]
     merged = _waiting(db, number=7100)
@@ -2767,6 +2775,7 @@ def test_after_a_restart_an_item_never_noted_is_asked_before_the_noted_ones(db, 
     from app.services import flow_stages as fs
 
     monkeypatch.setattr(ci_pull, "MERGE_READS_PER_PASS", 1)
+    _refused_wait_the_merge_gap(monkeypatch)
     _waiting(db, number=7600)
     _waiting(db, number=7601)
     answers = {"7600": _Resp(404), "7601": _Resp(404)}
@@ -2783,6 +2792,7 @@ def test_after_a_restart_an_item_never_noted_is_asked_before_the_noted_ones(db, 
     answers["7602"] = _Resp(200, _merged_body(merged_at))
     with ci_pull._lock:
         ci_pull._next_poll.clear()      # a new leader: no memory of what was asked
+        ci_pull._refused.clear()
     del seen[:]
     for n in range(3):
         ci_pull.run_once(db, now=5.0 + 60.0 * n)

@@ -230,7 +230,10 @@ so the worker that answers `/health` or the done refusal can read them. A
 process-local flag cannot carry the sentence.
 
 A head is polled at most every 60 seconds (`CI_PULL_SECONDS`; `0` disables the loop) and
-less often while GitHub's rate-limit reset is still in the future. Zero check-runs is not a
+less often while GitHub's rate-limit reset is still in the future. A pull request or head
+GitHub refuses (403 or 404 on every route, not a rate limit) waits an hour, then twice as
+long each time up to a day; see `CI_PULL_SECONDS` in [configuration.md](configuration.md)
+for what ends the wait early (GRPH-3144). Zero check-runs is not a
 green suite. Checks that are still running write nothing.
 
 Visible checks that have all finished are not enough for a pass either (GRPH-3031): a small
