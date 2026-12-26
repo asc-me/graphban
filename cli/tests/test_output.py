@@ -1,0 +1,111 @@
+"""PRD-151 Output layout — the shared module every gban command renders through."""
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+import pytest
+
+from gban import output
+from gban.output import Detail, LayoutError, Output, Problem, Step, project_label, render
+
+
+def test_parts_come_in_order_result_attention_details_next():
+    text = render(Output(
+        result="Adopting agentledger (gb) will write 3 files.",
+        problems=[Problem("The API key is expired.", Step("gban login", "sign in again"))],
+        details=[Detail("Files", items=("a", "b", "c"))],
+        next=[Step("gban adopt --apply", "write the files")],
+    ))
+    lines = text.splitlines()
+    assert lines[0] == "Adopting agentledger (gb) will write 3 files."
+    heads = [l for l in lines if l.endswith(":") and not l.startswith(" ")]
+    assert heads == ["Needs attention:", "Details:", "Next:"]
+    assert lines.index("Needs attention:") < lines.index("Details:") < lines.index("Next:")
+
+
+def test_an_empty_part_is_left_out_and_nothing_wrong_says_fine():
+    assert render(Output()) == output.ALL_FINE
+    text = render(Output(details=[Detail("Checks passed", "12")]))
+    assert text.splitlines()[0] == output.ALL_FINE
+    assert "Needs attention" not in text and "Next" not in text
+
+
+def test_a_result_line_is_kept_when_nothing_is_wrong():
+    text = render(Output(result="Everything is fine for agentledger (gb)."))
+    assert text == "Everything is fine for agentledger (gb)."
+
+
+def test_each_problem_carries_its_own_fix():
+    with pytest.raises(LayoutError):
+        Problem("Something broke.")
+    text = render(Output(result="Doctor found 1 problem.", problems=[
+        Problem("gbfleet is not installed.", "install it from the release page")]))
+    assert "  - gbfleet is not installed." in text
+    assert "    fix: install it from the release page" in text
+
+
+def test_next_prints_one_command_per_line_with_its_words():
+    text = render(Output(result="ok", next=[Step("gban adopt --apply", "write the files")]))
+    assert text.splitlines()[-1] == "  gban adopt --apply  # write the files"
+
+
+def test_several_steps_are_separate_commands_naming_their_step():
+    text = render(Output(result="ok", next=[
+        Step("gban login", "sign in"), Step("gban adopt", "plan the repo")]))
+    tail = text.splitlines()[-2:]
+    assert tail == ["  gban login  # step 1 of 2; sign in",
+                    "  gban adopt  # step 2 of 2; plan the repo"]
+
+
+@pytest.mark.parametrize("cmd", [
+    "gban login && gban adopt", "gban login; gban adopt", "a || b",
+    "gban seats --project <id>", "gban key renew {key}", "gban prd show ...",
+    "gban login --key ____",
+])
+def test_a_printed_command_never_has_a_blank_or_joins_steps(cmd):
+    with pytest.raises(LayoutError):
+        Step(cmd)
+
+
+def test_project_label_is_id_and_tag():
+    assert project_label("agentledger", "gb") == "agentledger (gb)"
+    assert project_label("agentledger") == "agentledger"
+    assert project_label("agentledger", "agentledger") == "agentledger"
+
+
+def test_no_default_output_lists_more_than_ten_ids_and_says_how_to_list_the_rest():
+    ids = [f"bench-{i}" for i in range(60)]
+    text = render(Output(result="ok", details=[
+        Detail("Projects", items=ids, more=Step("gban projects", "list them"))]))
+    printed = [i for i in ids if i in text.replace(",", " ").split()]
+    assert len(printed) == output.LIST_LIMIT
+    assert "Projects (60):" in text and "and 50 more" in text
+    assert "list them all: gban projects" in text
+
+
+def test_a_short_list_is_printed_whole():
+    text = render(Output(result="ok", details=[Detail("Projects", items=["a", "b"])]))
+    assert "  Projects (2): a, b" in text
+
+
+def test_a_doctor_shaped_result_lists_failures_first_and_stays_short():
+    checks = [f"check {i}" for i in range(40)]
+    clean = render(Output(result="Doctor: everything is fine for agentledger (gb).",
+                          details=[Detail("Passed", items=checks, more=Step("gban doctor --all"))]))
+    assert len(clean.splitlines()) <= 15
+    failing = render(Output(
+        result="Doctor: 1 check failed for agentledger (gb).",
+        problems=[Problem("The key cannot supervise.", Step("gban key renew", "mint a new key"))],
+        details=[Detail("Passed", items=checks, more=Step("gban doctor --all"))]))
+    lines = failing.splitlines()
+    assert lines.index("  - The key cannot supervise.") < lines.index("Details:")
+
+
+def test_standard_library_only():
+    src = Path(output.__file__).read_text()
+    roots = {(n.module or "").split(".")[0] for n in ast.walk(ast.parse(src))
+             if isinstance(n, ast.ImportFrom)}
+    roots |= {a.name.split(".")[0] for n in ast.walk(ast.parse(src))
+              if isinstance(n, ast.Import) for a in n.names}
+    assert roots <= {"__future__", "re", "dataclasses"}
