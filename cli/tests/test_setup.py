@@ -1090,6 +1090,22 @@ def test_graphban_answer_quotes_a_decision_and_leaves_the_human_acts():
     assert "one step" in body
     assert "related_work" in body
     assert 'status=done, tags=["wait:decision"]' in body
+
+
+def test_graphban_answer_looks_for_the_same_subject_before_asking_a_person():
+    """GRPH-P153 "Skill and docs": a session looks for an open or answered question with the
+    same subject before it asks a person, and records the person's answer on the question."""
+    body = " ".join(setup_mod.skill_source("graphban-answer").read_text(encoding="utf-8").split())
+    assert "## Same subject" in body
+    assert "Look for a question with the same subject before you ask a person." in body
+    assert "Before you ask a person, look for a question with the same subject" in body
+    assert "decision.subject" in body
+    assert "An open question on that subject: do not ask again." in body
+    assert "An answered question on that subject" in body
+    assert "record it on the question" in body
+    assert "so that other sessions read it" in body
+    # The order holds: the same-subject look comes before the ask.
+    assert body.index("## Same subject") < body.index("## Ask")
     work = setup_mod.skill_source("graphban-work").read_text(encoding="utf-8")
     assert "wait:decision" in work
     assert "graphban-answer" in work
