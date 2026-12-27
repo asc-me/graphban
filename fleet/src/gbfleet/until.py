@@ -2739,6 +2739,12 @@ def _loop(
                 need_past=lambda n=need: _need_past_refusals(planner, n, prd=prd, line=line,
                                                              refused=wave.delegate_refused))
 
+        #: This pass's build seats before the hand-over below zeroes `need` (GRPH-3207). The
+        #: bench reads this one: an item that cannot start now still goes before a bench run.
+        wanted = need
+        #: GRPH-3207. A build this pass could not start that will become startable by itself
+        #: (a reservation, its own CI). The drain waits for it instead of counting to idle.
+        build_waits = False
         if need > 0:
             # Re-read before minting into a cluster that just filled (allocation race).
             try:
@@ -2749,6 +2755,7 @@ def _loop(
                 wd.retry("wanted_workers(recheck)", exc)
                 sleep(poll)
                 continue
+            wanted = need
             if need <= 0:
                 sleep(poll)
                 continue
@@ -2815,44 +2822,44 @@ def _loop(
                 if s_notice and not s_fallback_said:
                     s_fallback_said = True
                     observe.emit("s_tier_fallback", item=seed, detail=s_notice)
-            if (seed is None and (cooled or flags.get("refused") or stopped
-                                  or flags.get("outside_repo")
-                                  or flags.get("touchpoints_missing")
-                                  or flags.get("lease_refused"))
-                    and not flags.get("pinned_until")
-                    and _unreviewed_rows(rows, live, reviewing_seen)
-                    and not _review_busy(live, review_spawned)):
-                # GRPH-2031. Every build candidate failed this pass (a resume held by
-                # another checkout, say), and an unheld review row is waiting. The
-                # seat the build could not use goes to that review in this cycle:
-                # `need` stays above zero while the blocked item is still ready, and
-                # the review branch below only spawns at `need <= 0`. Skipping to it
-                # here is how one unresumable item stopped every other review.
-                #
-                # GRPH-2260. A row the server refused (reach, `bound_seat_refused`) is
-                # the same case: it stays ready, so `_wanted_workers` keeps counting it,
-                # but no seat can ever be minted for it. Counting it toward `need` here
-                # left a line drain exiting `review-unsigned` every cycle over a green
-                # review row it never once spawned a reviewer for.
-                #
-                # GRPH-2589. An item skipped as outside this repo is the same shape.
-                # It is not delegated and not written, so it stays a free cluster and
-                # `_wanted_workers` counts it. The skip is not a refusal: nothing was
-                # asked of the server. `outside_repo` on the delegation flags is how
-                # the loop hears it. Counting that cluster toward `need` left a line
-                # drain exiting `review-unsigned` every cycle over review rows it
-                # never spawned a reviewer for.
-                #
-                # GRPH-2701. A path that names no file in this repo is the same shape:
-                # the item stays ready, the cluster stays free, and nothing else names
-                # the skip. `touchpoints_missing` is how the loop hears it.
-                #
-                # GRPH-2994. A cluster whose lease this host was not granted (another host
-                # holds it, or a lapsed one is held for a person) is the same shape: the
-                # item stays ready and `_wanted_workers` keeps counting it, but this host
-                # can seat nothing there. `lease_refused` is how the loop hears it.
+            if seed is not None and seed_awaits_own_ci(
+                    planner, seed,
+                    brief=bool(want and want not in tiers.lanes
+                               and launch_for is not None and matrix is not None)):
+                # GRPH-2637. The server should already refuse the claim. This is the
+                # drain's own check: withdraw the seat and do not start the child.
+                observe.emit(
+                    "own_ci_hold", item=seed,
+                    detail=(f"{seed}: pushed head has no suite_green yet after an earlier "
+                            "CI verdict; not spawning another child"))
+                _withdraw_spawn(seed, want or "cheap")
+                delegated.discard(seed)
+                seed = code = None
+                build_waits = True
+            if seed is None and flags.get("pinned_until"):
+                # GRPH-1332, GRPH-1324. A bounced item reserved for its author is a wait,
+                # not idle — including when that author's child has already exited and
+                # nobody can retry inside the pin. The pin ends when the server stops
+                # reporting it (expiry, or the author going offline). Not marked
+                # delegated, so the next tick offers it again. Progress, not a stall:
+                # waiting out the pin is the work of this tick.
+                build_waits = True
+                wd.progress("pinned")
+            if seed is None and "touchpoints_missing" in flags:
+                # GRPH-3207. This pass read the ready work and could start none of it, so
+                # its seat may go to a review: the review branch below runs at `need <= 0`.
+                # The reason does not matter. `_wanted_workers` counts every free cluster,
+                # and an item can be free there and still not startable here: refused by the
+                # server now or on an earlier pass (GRPH-2260), cooled (GRPH-2031), outside
+                # this repo (GRPH-2589), naming no file (GRPH-2701), leased to another host
+                # (GRPH-2994), reserved for its author, or held for a model limit, a live
+                # session or a dependency. A list of those reasons was one short each time a
+                # drain stalled. `touchpoints_missing` is present only when the pass read
+                # the clusters: a read that failed does not say that nothing can start.
                 need = 0
-            elif seed is None and cooled and not flags.get("pinned_until"):
+            if (seed is None and cooled and not build_waits
+                    and (_review_busy(live, review_spawned)
+                         or not _unreviewed_rows(rows, live, reviewing_seen))):
                 # Every remaining candidate already failed this pass. A live child
                 # is not a failing pass — it may be the item we moved on to.
                 if retry:
@@ -2873,32 +2880,6 @@ def _loop(
                             wave.spawn_failed[-1] if wave.spawn_failed else "spawn_failed")
                         return report
                     cooled.clear()
-                sleep(poll)
-                continue
-            if seed is None and flags.get("pinned_until"):
-                # GRPH-1332, GRPH-1324. A bounced item reserved for its author is a wait,
-                # not idle — including when that author's child has already exited and
-                # nobody can retry inside the pin. The pin ends when the server stops
-                # reporting it (expiry, or the author going offline). Not marked
-                # delegated, so the next tick offers it again. Progress, not a stall:
-                # waiting out the pin is the work of this tick.
-                empty = 0
-                wd.progress("pinned")
-                sleep(poll)
-                continue
-            if seed is not None and seed_awaits_own_ci(
-                    planner, seed,
-                    brief=bool(want and want not in tiers.lanes
-                               and launch_for is not None and matrix is not None)):
-                # GRPH-2637. The server should already refuse the claim. This is the
-                # drain's own check: withdraw the seat and do not start the child.
-                observe.emit(
-                    "own_ci_hold", item=seed,
-                    detail=(f"{seed}: pushed head has no suite_green yet after an earlier "
-                            "CI verdict; not spawning another child"))
-                _withdraw_spawn(seed, want or "cheap")
-                delegated.discard(seed)
-                empty = 0
                 sleep(poll)
                 continue
             if seed is not None:
@@ -3194,6 +3175,10 @@ def _loop(
         review_gate = None
         if unheld_review and need <= 0 and not review_busy and live:
             review_gate = _room_refusal(wave, room, len(live))
+        if build_waits and unheld_review and not review_busy and review_gate is None:
+            # GRPH-3207. Below, a spent child cap or too many failed reviewers ends the run.
+            # A build is still coming back, so here either one only keeps the reviewer out.
+            review_gate = _no_reviewer_while_waiting(wave, limits, review_fails)
         if unheld_review and need <= 0 and not review_busy and review_gate is None:
             empty = 0
             if review_fails >= REVIEWER_FAILS:
@@ -3251,6 +3236,9 @@ def _loop(
             failover(seat, "", "", review_factory, review_chosen)
             if len(children) > kids:
                 review_spawned.append(children[-1])
+                if wanted > 0:
+                    observe.emit("review_before_build", detail=_review_before_build(
+                        wave, unheld_review, wanted))
             if len(wave.spawned) == before:
                 review_fails += 1
             continue
@@ -3298,6 +3286,13 @@ def _loop(
             sleep(poll)
             continue
 
+        if build_waits:
+            # GRPH-1332, GRPH-2637. The build comes back by itself, so this is not idle and
+            # not an unsigned exit. It is offered again on the next pass.
+            empty = 0
+            sleep(poll)
+            continue
+
         # Nothing running: an unheld review row is unsigned now. A child spawned on
         # an earlier poll that has not claimed yet is `busy` above (`CLAIM_WINDOW`),
         # so it is not reached here; one past that window still holding nothing
@@ -3331,8 +3326,8 @@ def _loop(
 
         # GRPH-2090 (GRPH-P108 D2). An idle `--line` drain takes the box's bench request.
         # GRPH-2263: an item the server refuses to delegate is waiting on a person, not work
-        # that can go first. It stays ready, so `need` still counts it; the bench does not.
-        bench_need = _need_past_refusals(planner, need, prd=prd, line=line,
+        # that can go first. It stays ready, so `wanted` still counts it; the bench does not.
+        bench_need = _need_past_refusals(planner, wanted, prd=prd, line=line,
                                          refused=wave.delegate_refused)
         if (_line_idle_for_bench(line=line, prd=prd, need=bench_need, live=live, rows=rows)
                 and _bench_request_tick(planner, agent_id=agent_id, line_id=line or "",
@@ -3438,8 +3433,8 @@ def _say_review_passed_over(rows: list[dict], *, need: int, review_busy: bool,
     if not ids:
         return said
     if need > 0:
-        why = (f"{need} build seat(s) still wanted this pass; the review branch runs only "
-               "when no build can be delegated")
+        why = (f"{need} build seat(s) still wanted this pass and its ready work was not read; "
+               "the review branch runs only when no build can be started")
     elif review_busy:
         why = "a review child this run started has not claimed yet"
     elif gate:
@@ -3453,6 +3448,37 @@ def _say_review_passed_over(rows: list[dict], *, need: int, review_busy: bool,
         observe.emit("review_passed_over", item=item,
                      detail=f"{item}: in review, unheld; no reviewer started: {why}")
     return key
+
+
+def _no_reviewer_while_waiting(wave: Wave, limits: Limits, review_fails: int) -> str | None:
+    """Why no reviewer starts on a pass that also waits for a build, or None (GRPH-3207)."""
+    if review_fails >= REVIEWER_FAILS:
+        return (f"{review_fails} reviewers exited holding nothing; the drain waits for the "
+                "build it could not start yet")
+    try:
+        _cap_children(wave, limits)
+    except CapError as exc:
+        return str(exc)
+    return None
+
+
+#: How many unstarted items one `review_before_build` event names.
+UNSTARTED_NAMED = 5
+
+
+def _review_before_build(wave: Wave, rows: list[dict], wanted: int) -> str:
+    """The `review_before_build` detail: the rows, and the ready items that could not start.
+
+    GRPH-3207. The reasons are the cycle ledger's, which is kept without asking the server.
+    """
+    ids = ", ".join(str(r.get("id") or r.get("key") or "") for r in rows)
+    ledger = ledger_mod.of(wave)
+    left = ledger.left() if ledger is not None else []
+    named = "; ".join(f"{row['item']}: {row['reason']}" for row in left[:UNSTARTED_NAMED])
+    if len(left) > UNSTARTED_NAMED:
+        named += f"; and {len(left) - UNSTARTED_NAMED} more"
+    return (f"reviewer started for {ids}: {wanted} build seat(s) wanted, but no ready item "
+            "could be started this pass" + (f" ({named})" if named else ""))
 
 
 def _note_delegation(wave: Wave, flags: dict) -> None:
