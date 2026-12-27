@@ -2278,7 +2278,8 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
                         start=lambda wait: begin(wait, start(wait)))
         elif event == RULING_WANTED:
             cycle_rulings(view, directory=directory, log=log, gate=gate,
-                          start=lambda wait, n, version: begin(wait, start(wait, n, version)))
+                          start=lambda wait, n, version, **kw: begin(
+                              wait, start(wait, n, version, **kw)))
         else:
             # GRPH-2729. One shared drain for every eligible PRD. The child re-reads each
             # PRD's merge choice; the watcher does not freeze it into the spawn.
