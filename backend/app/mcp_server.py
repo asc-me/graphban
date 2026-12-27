@@ -565,10 +565,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "decompose_prd",
         "description": (
-            "One task per uncovered section. No acceptance/touchpoints: blocked. "
-            "`depends_on` from the body. "
-            "`oversized` or `split_refused`; `splits` files pieces blocked, linked, backlog. "
-            "Needs approved (grill). Framing skipped unless `include_prose`."
+            "Task per uncovered section; no acceptance/touchpoints: blocked. "
+            "`depends_on`, `oversized`/`split_refused`. "
+            "Piece `touchpoints` key: \"<section> - <piece heading>\"; "
+            "bad keys refuse create. Needs grill approved. `include_prose`: framing."
         ),
         "inputSchema": {
             "type": "object",
