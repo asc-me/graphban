@@ -6,16 +6,16 @@ its commit and time. A new complete run replaces it; the replaced document is no
 two totals, kept on the record after its document is replaced. Null for every other row and
 for rows written before this change. No backfill.
 
-Revision ID: 0334
-Revises: 0333
+Revision ID: 0335
+Revises: 0334
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0334"
-down_revision: Union[str, None] = "0333"
+revision: str = "0335"
+down_revision: Union[str, None] = "0334"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
