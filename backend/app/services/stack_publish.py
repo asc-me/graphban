@@ -526,8 +526,8 @@ def _send_due(db: Session, now: datetime, state: _Sent, log) -> list[dict]:
             marker = _marker(db, pid)
             if last and last["built_at"] is not None:
                 moved = marker != last["marker"]
-                if moved and now < last["built_at"] + timedelta(seconds=BUILD_SECONDS):
-                    continue  # sent when the five minutes end
+                if now < last["built_at"] + timedelta(seconds=BUILD_SECONDS):
+                    continue  # whatever is due waits for the five minutes to end (GRPH-3197)
                 since = last["sent_at"] or last["built_at"]
                 if not moved and now < since + timedelta(seconds=RESEND_SECONDS):
                     continue
