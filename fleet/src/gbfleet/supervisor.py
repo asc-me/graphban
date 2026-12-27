@@ -46,7 +46,9 @@ from .adapters import explain_exit
 from .adapters.qwen_code import ledger_usage, served_model_of, substitution_notice
 from .cycle_ledger import CycleLedger
 from .client import (Graphban, NotPermitted, ObservationRefused, ProtocolError,
-                     ServerUnreachable, ToolFailed, forget_roster)
+                     ServerUnreachable, ToolFailed, forget_roster, item_heard, item_now,
+                     listed_row_now)
+from .client import moved as listed_row_moved
 from . import drain_outcome as outcome_mod
 from . import headroom as headroom_mod
 from gbagent.config import SetupFailed, prepare
@@ -2578,11 +2580,16 @@ def _names_no_item(client: Graphban, key: str) -> bool:
             and held.absent(str(getattr(client, "project_id", "") or ""), key))
 
 
-def _named_item(client: Graphban, key: str, cache: dict[str, dict | None]) -> dict | None:
+def _named_item(client: Graphban, key: str, cache: dict[str, dict | None],
+                heard: set[str] | None = None) -> dict | None:
+    """The item a blocker names, read once a sweep. `heard` collects the keys the server
+    answered in this sweep; the others were answered from what this process held."""
     if key in cache:
         return cache[key]
     try:
-        got = client.call("get_item_details", id=key) or {}
+        got, asked = item_heard(client, key)
+        if asked and heard is not None:
+            heard.add(key)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         held = getattr(client, "item_cache", None)
         if (isinstance(exc, ToolFailed) and exc.code == "not_found"
@@ -2592,6 +2599,32 @@ def _named_item(client: Graphban, key: str, cache: dict[str, dict | None]) -> di
         return None
     cache[key] = got if isinstance(got, dict) else None
     return cache[key]
+
+
+def _named_still_landed(client: Graphban, keys: list[str],
+                        cache: dict[str, dict | None], heard: set[str]) -> bool:
+    """Whether every item in `keys` is done and on the base as the server says in this sweep.
+
+    GRPH-3202. `_named_item` may be answered from an earlier pass: a done item nothing links
+    to keeps its answer for `item_cache.DONE_TRUST_S`, and somebody else can reopen it in
+    that time. The sweep reads the held answer every pass. When a blocker is about to be
+    cleared, each named item whose answer was a held one is asked of the server, once. One
+    the server answered in this sweep (`heard`) is not asked twice. An item that could not
+    be read is not landed."""
+    for key in keys:
+        if key in heard:
+            continue
+        try:
+            now = item_now(client, key)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            cache[key] = None
+            return False
+        heard.add(key)
+        cache[key] = now if isinstance(now, dict) else None
+        if (cache[key] is None or str(now.get("status") or "") != "done"
+                or not _dependency_landed(now)):
+            return False
+    return True
 
 
 def removed_link_status(row) -> str | None:
@@ -2698,6 +2731,8 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
     cleared: list[str] = []
     seen: set[str] = set()
     named_items: dict[str, dict | None] = {}
+    #: Named items the server answered in this sweep, not this process's held answer.
+    heard: set[str] = set()
     live_links: set[tuple[str, str]] | None = None
     links_asked = False
     for status in _STALE_BLOCKER_STATUSES:
@@ -2727,7 +2762,7 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
             # of them is read. These lookups were 16% of a box's API calls (GRPH-3205).
             if any(_names_no_item(client, key) for key in keys):
                 continue
-            named = [_named_item(client, key, named_items) for key in keys]
+            named = [_named_item(client, key, named_items, heard) for key in keys]
             # An open PR is not on the base. Clearing on `done` alone is how a
             # dependent was rebuilt from a commit that lacked the work (GRPH-2572).
             if any(
@@ -2743,6 +2778,10 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
                     live_links = _live_out_links(client)
                 if not _hold_reaches_linked(row, named, live_links):
                     continue
+            # GRPH-3202. What `named` said may be held from an earlier pass. The blocker is
+            # cleared on what the server says about those items now.
+            if not _named_still_landed(client, keys, named_items, heard):
+                continue
             fields: dict = {
                 "id": item_id,
                 "blocker": "",
@@ -2756,6 +2795,10 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
             }
             if str(row.get("status") or status) == "blocked":
                 fields["status"] = "next"
+            if listed_row_moved(client, row):
+                # GRPH-3202. The blocker read above is the pass's shared listing; a person
+                # may have replaced it since. It is cleared only while it is still that one.
+                continue
             client.call("update_item", **fields)
             cleared.append(item_id)
             observe.emit(
@@ -6397,6 +6440,13 @@ class Merger:
             item_id = str(row.get("id") or "")
             if item_id in self._handoffs_opened:
                 continue
+            # GRPH-3202. A PR is opened for what the item is now, not for the row the
+            # pass's shared listing held: another host may have opened it since.
+            row = listed_row_now(self.client, row)
+            if row is None or str(row.get("status") or "") not in ("review", "in_progress") \
+                    or not _handed_off(row) or _has_pull_url(row) \
+                    or not str(row.get("branch") or "").strip():
+                continue
             if self._open_handed_pr(row):
                 self._handoffs_opened.add(item_id)
 
@@ -6503,7 +6553,9 @@ class Merger:
                 # continue` is bandit B112.
                 got = None
                 try:
-                    got = self.client.call("get_item_details", id=item_id) or {}
+                    # Now (GRPH-3202): the listing left this item out, which is what an
+                    # item that left `done` looks like, and a held answer would hide it.
+                    got = item_now(self.client, item_id)
                 except Exception:  # noqa: BLE001 — unread is not a withdrawal
                     got = None
                 if isinstance(got, dict) and got.get("id"):
@@ -6798,7 +6850,11 @@ class Merger:
     def _attempt(self, wave: Wave, item_id: str,
                  release: str = "") -> "propose_mod.Merged | None":
         try:
-            item = self.client.call("get_item_details", id=item_id) or {}
+            # GRPH-3202. Asked of the server, now. A done item nothing links to keeps its
+            # answer for `item_cache.DONE_TRUST_S`, and an item somebody else bounced or
+            # reopened is in no `status=done` listing, so no row would say it had moved:
+            # the held answer would still read `done` and the bounced item would be merged.
+            item = item_now(self.client, item_id)
         except NotPermitted as exc:
             self._disable(f"cannot read {item_id}: {exc}")
             return None

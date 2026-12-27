@@ -22,6 +22,7 @@ from . import warm as warm_mod
 from . import watchdog as watchdog_mod
 from . import watcher as watcher_mod
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
+from .client import moved as listed_row_moved
 from .state import repo_key, repo_root, state_root
 from .supervisor import Wave
 
@@ -1833,6 +1834,12 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                 # GRPH-1501: the check could not run; it was rerun, so wait for it.
                 waiting.append(row)
                 continue
+            if planner is not None and not review_held(row) \
+                    and listed_row_moved(planner, row):
+                # GRPH-3202. Somebody else wrote the item after this pass listed it: it
+                # is not bounced from that row, and no reviewer is started on it either.
+                waiting.append(row)
+                continue
             if planner is not None and _return_or_block_ci_red(
                     planner, row, head, job, agent_id,
                     repo=repo, branch=branch, rerun=killed_rerun):
@@ -2936,6 +2943,9 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
     if review_held(row):
         # GRPH-1501: a live review claim decides first; a rework would race its sign-off.
         return False
+    if listed_row_moved(planner, row):
+        # GRPH-3202: the row is the pass's shared listing and the item is not it any more.
+        return False
     reason = row.get("bounce_reason")
     if reason is None:
         try:
@@ -3102,6 +3112,12 @@ def _apply_builder_ci_blockers(
         branch = str(row.get("branch") or "")
         state, head, job = ci_verdict(repo, branch)
         if state not in ("red", "pending"):
+            continue
+        if state == "red" and ("builder_ci_red", item_id, head) not in logged \
+                and listed_row_moved(planner, row):
+            # GRPH-3202. About to reopen it from a listed row, and the item is not that row
+            # any more (another host claimed it, a person rewrote the blocker). Left alone,
+            # before anything is logged against its head.
             continue
         waits = [w for w in waits if w != item_id]
         if state == "red":

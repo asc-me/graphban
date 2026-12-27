@@ -29,6 +29,30 @@ caller has to remember to say so.
 
 Memory only, per process: a restart holds nothing, and an item never read is never here.
 
+Two more reads are shared (GRPH-3202). Eight idle drains made about 60,000 calls an hour, and
+an idle `until` pass made 15 `search_items` calls: the scheduler's owners (next, backlog,
+in_progress, review), the wait pass's two status pages (blocked, next), the builder-CI pass
+(blocked, next), the review rows (review) and `waits.ids` (one per wait tag, blocked). Each
+is a status, and sometimes a tag, filter over the same open items. So:
+
+- one pass asks the server once for every open item (`OPEN`) and answers each of those
+  questions from that page (`servable`, `from_listing`). The page is held only while the pass
+  runs (`TickReads`), only until `TRUST_S`, and only while nothing has moved this cache's
+  epoch: any write by this process, any `distrust`, any roster read that freed claims;
+- the page answers questions; it does not license a write. Another host, agent or person
+  can change an item after the page was read, and nothing in this process hears of it. So a
+  decision on a row the page handed out (a release, reopen, bounce, block or hand-out: see
+  `client.DECISION_TOOLS`) first reads that item from the server, whatever is held here,
+  and is not sent when what a decision reads (`client.MOVED_FIELDS`) no longer stands.
+  `Graphban.call` does this for every such write (`client.Moved`, a `ToolFailed`); the
+  sites that log or count before they write ask first (`client.moved`). A pass that
+  writes nothing makes no such read, so an idle pass costs what it did;
+- a `done` item that links to nothing (`links` empty) keeps its answer for `DONE_TRUST_S`
+  with no list row to vouch for it. No open listing carries a done row, so without this every
+  such read went to the server, every pass. A write by this process that names the item, or
+  `distrust(item)`, ends it. A write by anybody else does not, so the merger and the
+  blocker sweep read the item again (`client.item_now`) before they act on it.
+
 It also holds the opposite answer: a key the server said names no item (GRPH-3205). No list row
 can vouch for that one, so it stands for `ABSENT_S` and is then asked again. Only the blocker
 sweep reads it. `Graphban.call` does not: a caller about to act on one item gets the server's word.
@@ -64,6 +88,109 @@ READS: frozenset[str] = frozenset({
 })
 _READ_PREFIXES = ("get_", "search_", "list_", "prd_")
 
+#: How long a done item that links to nothing keeps its answer without a list row. It is the
+#: end of an item's life and nothing points at it: what it says moves only when somebody
+#: reopens or links it. That somebody can be another host or a person, and no `status=done`
+#: listing then returns a row that says so, so this answer is for a reader that only
+#: reports. A caller that acts on it (a merge, a blocker cleared because the item is done)
+#: asks the server first: `client.item_now`.
+DONE_TRUST_S = 300.0
+
+#: The statuses one pass lists once (GRPH-3202). `done` is not one: the project's history
+#: is most of its items and no pass's question asks for it.
+OPEN: tuple[str, ...] = ("next", "backlog", "blocked", "in_progress", "review")
+
+#: The most rows the shared listing asks for. A page that says there are more is not used.
+LISTING_LIMIT = 10_000
+
+#: What a lean `search_items` row carries (the server's `LEAN_FIELDS`).
+LEAN_FIELDS: tuple[str, ...] = ("id", "title", "status")
+
+#: Arguments the shared listing can answer. Anything else (a query, a scope, a PRD or line,
+#: `hold`, `cross_project_waits`, `statuses`) is the server's question to answer.
+_SERVABLE_KEYS = frozenset({"status", "tags", "fields", "limit", "offset", "project_id"})
+
+
+def listing_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    """The one listing that answers `arguments`: every open item, full rows."""
+    out: dict[str, Any] = {"statuses": list(OPEN), "fields": "full", "limit": LISTING_LIMIT}
+    if arguments.get("project_id"):
+        out["project_id"] = arguments["project_id"]
+    return out
+
+
+def servable(arguments: dict[str, Any]) -> bool:
+    """Whether a `search_items` question is a status (and tag) filter over open items."""
+    if not set(arguments) <= _SERVABLE_KEYS or arguments.get("status") not in OPEN:
+        return False
+    if arguments.get("fields") not in (None, "full"):
+        return False
+    tags = arguments.get("tags")
+    if tags is not None and not (isinstance(tags, list)
+                                 and all(isinstance(t, str) for t in tags)):
+        return False
+    try:
+        return int(arguments.get("limit", 25)) >= 0 and int(arguments.get("offset", 0)) >= 0
+    except (TypeError, ValueError):
+        return False
+
+
+def complete(reply: dict) -> list[dict] | None:
+    """The shared listing's rows, or None when it cannot stand in for the questions.
+
+    It stands in only when it is plainly the whole of the open items, as a server that pages
+    and versions its rows says: `total` equal to the rows it sent, nothing more to page, and a
+    `status` and a `version` on every row. A server older than GRPH-2795, or one that ignored
+    `statuses` and paged, is asked each question as before."""
+    rows = reply.get("results")
+    total = reply.get("total")
+    if not isinstance(rows, list) or reply.get("has_more") is not False \
+            or not isinstance(total, int) or total != len(rows):
+        return None
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("id") or not isinstance(
+                row.get("status"), str) or not isinstance(row.get("version"), str) \
+                or not row["version"]:
+            return None
+    return rows
+
+
+def from_listing(rows: list[dict], arguments: dict[str, Any]) -> dict:
+    """The page the server would answer `arguments` with, from the open items' full rows.
+
+    The server filters status in SQL and tags case-insensitively, keeps `sort_order`, then
+    pages; a lean row is `LEAN_FIELDS` (and `filed_from` where the item was filed from
+    elsewhere) plus its `version`, and the page's `fields` names them in that order."""
+    status = arguments.get("status")
+    want = {t.lower() for t in arguments.get("tags") or []}
+    matched = [r for r in rows if r.get("status") == status and (
+        not want or want & {str(t).lower() for t in r.get("tags") or []})]
+    limit, offset = int(arguments.get("limit", 25)), int(arguments.get("offset", 0))
+    page = copy.deepcopy(matched[offset:offset + limit])
+    out: dict[str, Any] = {"total": len(matched), "limit": limit, "offset": offset,
+                           "has_more": offset + limit < len(matched)}
+    if arguments.get("fields") != "full":
+        keep = (*LEAN_FIELDS, "filed_from", "version")
+        page = [{k: r[k] for k in keep if k in r} for r in page]
+        fields = list(LEAN_FIELDS)
+        if any(r.get("filed_from") for r in matched):
+            fields.append("filed_from")
+        # The server names `version` last, after it has put one on each row of the page.
+        fields.append("version")
+        out["fields"] = fields
+    out["results"] = page
+    return out
+
+
+def _named(arguments: dict[str, Any]) -> set[str]:
+    found: set[str] = set()
+    for key in ("id", "item", "item_id", "a", "b", "items"):
+        value = arguments.get(key)
+        for one in value if isinstance(value, (list, tuple)) else (value,):
+            if isinstance(one, str) and one:
+                found.add(one)
+    return found
+
 #: REST posts that land on an item: evidence the supervisor observed, and the attempt records
 #: its brief reports.
 ITEM_POSTS: frozenset[str] = frozenset({"/api/fleet/observations", "/api/fleet/attempts"})
@@ -88,6 +215,8 @@ class ItemCache:
         #: Moves on every loss of trust. A page asked for before a write and answered after it
         #: may show the board from before, so it is not recorded.
         self._epoch = 0
+        #: item id -> (version, when stored) for a held done answer that links to nothing
+        self._done: dict[str, tuple[str, float]] = {}
 
     @staticmethod
     def _key(arguments: dict[str, Any]) -> tuple[str, str]:
@@ -114,10 +243,17 @@ class ItemCache:
         key = self._key(arguments)
         with self._lock:
             held, row = self._answers.get(key), self._listed.get(key[0])
-            if held is None or row is None:
+            if held is None:
                 return None
-            if row[0] != held[0] or self._clock() - row[1] > TRUST_S:
-                return None
+            now = self._clock()
+            if row is not None and now - row[1] <= TRUST_S:
+                # A row read since vouches, or says the item moved.
+                if row[0] != held[0]:
+                    return None
+            else:
+                done = self._done.get(key[0])
+                if done is None or done[0] != held[0] or now - done[1] > DONE_TRUST_S:
+                    return None
             # A copy: callers edit what they were handed, and a shared dict would carry one
             # caller's edit into the next one's "server" answer.
             return copy.deepcopy(held[1])
@@ -130,8 +266,14 @@ class ItemCache:
         with self._lock:
             if not isinstance(version, str) or not version:
                 self._answers.pop(key, None)
+                self._done.pop(key[0], None)
                 return
             self._answers[key] = (version, copy.deepcopy(reply))
+            links = reply.get("links")
+            if reply.get("status") == "done" and isinstance(links, list) and not links:
+                self._done[key[0]] = (version, self._clock())
+            else:
+                self._done.pop(key[0], None)
 
     def listed(self, reply: dict, began: tuple[int, float]) -> None:
         rows = reply.get("results")
@@ -147,6 +289,17 @@ class ItemCache:
                     self._listed.pop(item, None)
                 else:
                     self._listed[item] = (version, asked)
+
+    def now(self) -> float:
+        """This cache's clock, for a shared listing's age."""
+        return self._clock()
+
+    @property
+    def epoch(self) -> int:
+        """Moves whenever trust is lost. A shared listing taken at one epoch is not used at
+        another (GRPH-3202)."""
+        with self._lock:
+            return self._epoch
 
     def note_absent(self, project: str, item: str) -> None:
         """The server answered `not_found` for `item`. Never call this for a read that failed
@@ -167,19 +320,27 @@ class ItemCache:
 
     def distrust(self, item: str | None = None) -> None:
         """No list row read so far vouches for `item` (every item when None). The answers stay:
-        the next page may show their version unchanged."""
+        the next page may show their version unchanged.
+
+        A done item's own standing ends only when it is named: a child exiting does not
+        reopen an item nothing links to."""
         with self._lock:
             self._epoch += 1
             if item is None:
                 self._listed.clear()
             else:
                 self._listed.pop(item, None)
+                self._done.pop(item, None)
 
     def wrote(self, tool: str, arguments: dict[str, Any]) -> None:
         if tool == "heartbeat":
             if arguments.get("id"):
                 self.distrust(str(arguments["id"]))
             return
+        named = _named(arguments)
+        with self._lock:
+            for item in named:
+                self._done.pop(item, None)
         self.distrust()
 
 
@@ -206,3 +367,8 @@ def distrust(client: Any, item: str | None = None) -> None:
     cache = getattr(client, "item_cache", None)
     if isinstance(cache, ItemCache):
         cache.distrust(item)
+    # What follows is decided from what just happened outside (a child's exit), not from
+    # the pass's shared listing: its rows are no longer what a write is checked against.
+    settle = getattr(getattr(client, "reads", None), "settle", None)
+    if callable(settle):
+        settle(None if item is None else [item])
