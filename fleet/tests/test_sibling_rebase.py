@@ -838,6 +838,32 @@ def test_a_conflict_resolved_in_a_merge_commit_is_not_handed_to_a_child_again(tm
     assert not propose.replays_clean(repo, f"{old}^1", tip, "origin/main")
 
 
+def test_a_recorded_resolution_git_stages_itself_does_not_read_as_a_failed_rebase(
+        tmp_path, monkeypatch):
+    """GRPH-3217: with `rerere.autoupdate` on in the operator's git config, the replay stops
+    with the recorded resolution staged and no unmerged file. A CI runner set that way failed
+    three tests here. Sabotage: drop `_NO_RERERE` from the rebase and the outcome is failed."""
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    for n, key in enumerate(("rerere.enabled", "rerere.autoupdate")):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{n}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{n}", "true")
+    _, repo, old = _resolved_by_merge(tmp_path)
+    _merge_to_main(repo, "shared.txt", _edit({5: "merged side\n", 15: "later\n"}))
+    # The premise: git replays the recorded resolution, stops, and leaves nothing unmerged.
+    git(repo, "checkout", "-q", "--detach", old)
+    assert subprocess.run(["git", *_CFG, "rebase", "origin/main"], cwd=repo,
+                          capture_output=True).returncode != 0
+    assert git(repo, "diff", "--name-only", "--diff-filter=U") == ""
+    git(repo, "rebase", "--abort")
+    git(repo, "checkout", "-q", "main")
+
+    outcome, head, _, _, why = ur.rebase_branch(repo, "gb/sib", "origin/main", old)
+
+    assert outcome == ur.REBASE_CLEAN, why
+    assert "conflicts in shared.txt" in why and _remote_tip(repo, "gb/sib") == head
+    assert git(repo, "show", f"{head}:shared.txt") + "\n" == _edit({**RESOLVED, 15: "later\n"})
+
+
 def test_a_branch_that_conflicts_under_a_replay_and_a_merge_goes_to_a_child(tmp_path):
     """The branch resolved line 5; the new merge changes line 12 against it."""
     _, repo, old = _resolved_by_merge(tmp_path, {**RESOLVED, 12: "sibling twelve\n"})
