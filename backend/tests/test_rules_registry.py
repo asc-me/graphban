@@ -67,6 +67,11 @@ def test_deleting_either_reach_raise_fails():
         assert R.raises_symbol(text, "Refused", rid), rid
         gutted = text.replace(f'rule_id="{rid}"', 'rule_id="gone"')
         assert not R.raises_symbol(gutted, "Refused", rid), rid
+    planner = (R.BACKEND_ROOT / "app/mcp_server.py").read_text()
+    rid = "reach.item_ack_planner_only"
+    assert R.raises_symbol(planner, "Refused", rid)
+    assert not R.raises_symbol(
+        planner.replace(f'rule_id="{rid}"', 'rule_id="gone"'), "Refused", rid)
 
 
 def test_enforced_rules_do_not_rest_on_a_non_refusing_function(monkeypatch):

@@ -4,7 +4,8 @@
  * has no entry here, so the Runs filter cannot fall behind the server again.
  */
 export const RUN_OUTCOMES = [
-  "running", "drained", "stalled", "idle", "exited", "stopped", "expired", "ended, no exit recorded",
+  "running", "drained", "stalled", "reach_refused", "idle", "exited", "stopped", "expired",
+  "ended, no exit recorded",
 ] as const;
 
 /** The filter's options: every known outcome, plus any a listed run carries that is not known yet. */
