@@ -282,3 +282,67 @@ def test_a_failed_or_never_made_download_changes_neither_the_record_nor_the_push
     assert _download(client, auth, "cs_nothere").status_code == 410
     assert _rows(db) == before_rows
     assert strip(pub.build_report(db, "core", head_sha="h1")) == before
+
+
+# ── GRPH-3190: totals only from a complete record; the newest kept; a safe filename ───────
+
+def _inv(db):
+    box_push._read_receipt(type("R", (), {"json": lambda self: {
+        "capabilities": ["scan_inventory"]}})())
+    return pub.build_report(db, "core", head_sha="h1")["health"]["repository"]["categories"][
+        "inventory"]
+
+
+@pytest.mark.parametrize("result", ["tool_missing", "incomplete"])
+def test_a_run_that_did_not_complete_is_sent_with_no_counts_with_or_without_a_kept_one(
+        client, auth, db, head, result):
+    key = _key(client, auth)
+    extra = ({"findings": [{"severity": "info", "summary": "did not finish"}]}
+             if result == "incomplete" else {})
+    assert _post(client, key, "h1", result=result, **extra).status_code == 200
+    inv = _inv(db)
+    assert inv["state"] == result and "counts" not in inv
+    # Now with an earlier inventory kept at another commit.
+    head["sha"] = "h0"
+    _complete(client, key, "h0", [LICENSED, UNLICENSED])
+    assert _post(client, key, "h1", result=result, **extra).status_code == 200
+    inv = _inv(db)
+    assert inv["state"] == result and "counts" not in inv
+
+
+def test_a_stale_complete_record_is_sent_with_its_own_totals(client, auth, db, head):
+    key = _key(client, auth)
+    _complete(client, key, "h1", [LICENSED, UNLICENSED])
+    head["sha"] = "h2"
+    inv = _inv(db)
+    assert inv["counts"] == {"components": 2, "no_licence": 1}
+
+
+def test_an_older_complete_record_is_stored_and_does_not_replace_the_kept_inventory(
+        client, auth, db, head, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import CodeScan, ScanInventory
+
+    key = _key(client, auth)
+    newer = _complete(client, key, "h1", [LICENSED])
+    # A late or replayed report: stamped before the kept inventory.
+    past = datetime.now(timezone.utc) - timedelta(hours=1)
+    monkeypatch.setattr(scans_svc, "_utcnow", lambda: past)
+    older = _complete(client, key, "h0", [LICENSED, UNLICENSED])
+    db.expire_all()
+    assert db.get(ScanInventory, "core").scan_id == newer["scan_id"]
+    assert _status(client, auth)["components"] == 1
+    assert db.get(CodeScan, older["scan_id"]) is not None
+
+
+def test_a_download_filename_holds_only_safe_characters(client, auth, head):
+    import re
+
+    key = _key(client, auth)
+    for sha in ['ab"cd', "ab\ncd", "коммит1"]:
+        out = _complete(client, key, sha, [LICENSED])
+        r = _download(client, auth, out["scan_id"])
+        assert r.status_code == 200, sha
+        name = re.search(r'filename="([^"]*)"', r.headers["content-disposition"]).group(1)
+        assert re.fullmatch(r"[A-Za-z0-9._-]+", name), name

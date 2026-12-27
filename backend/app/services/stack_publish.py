@@ -19,7 +19,8 @@ record is omitted, never sent as null.
 
 `inventory` is the exception to counts by severity (GRPH-3186, P152 S2 decision 11): its
 `counts` are two fixed totals, `components` and `no_licence`, of the latest complete
-inventory the box keeps (zeros when it keeps none). A change in what either means needs a
+inventory record the state describes; a `tool_missing` or `incomplete` state is sent
+with no `counts`. A change in what either means needs a
 new advertised capability.
 """
 from __future__ import annotations
@@ -155,7 +156,7 @@ def _repository_category(cat: str, cell: object) -> dict | None:
 
 
 def _repository(rows: list[dict], advertised: frozenset[str],
-                inventory_totals: dict | None = None) -> dict | None:
+                inventory_totals=None) -> dict | None:
     """`health.repository` from the repository root cell: each advertised category the box
     has a record for. `None` when there is nothing to send."""
     repo = next((r for r in rows if str(r.get("id") or "") == topo_svc.REPO_CELL_ID), None)
@@ -169,8 +170,13 @@ def _repository(rows: list[dict], advertised: frozenset[str],
         folded = _repository_category(cat, cells.get(cat))
         if folded is not None:
             if cat == inventory_svc.CATEGORY:
-                totals = inventory_totals or {}
-                folded["counts"] = {k: int(totals.get(k) or 0) for k in inventory_svc.TOTALS}
+                # Totals only from the complete record the state describes; none otherwise.
+                totals = (inventory_totals(folded.get("scanned_sha"))
+                          if callable(inventory_totals) else None)
+                if folded["state"] in ("has_findings", "clean_at_sha", "stale") and totals:
+                    folded["counts"] = {k: int(totals.get(k) or 0) for k in inventory_svc.TOTALS}
+                else:
+                    folded.pop("counts", None)
             cats[cat] = folded
     if not cats:
         return None
@@ -290,7 +296,7 @@ def build_report(
     ]
     health_doc: dict[str, Any] = {"generated_at": generated, "components": components}
     repository = _repository(rows, frozenset(advertised),
-                             inventory_svc.latest_totals(db, project_id))
+                             lambda sha: inventory_svc.latest_totals(db, project_id, sha))
     if repository is not None:
         health_doc["repository"] = repository
     return {

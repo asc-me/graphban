@@ -23,6 +23,7 @@ A producer (`gban scan`, wrapping syft) sends the components it read with a comp
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -124,7 +125,7 @@ def findings(doc: dict) -> list[dict]:
 
 
 def keep(db: Session, project_id: str, scan: CodeScan, doc: dict) -> None:
-    """Replace the project's kept inventory with `doc`, from the complete record `scan`.
+    """Replace the project's kept inventory with `doc` unless the kept one is newer, from the complete record `scan`.
 
     Adds to the session; the caller commits with the record, so a refused record never
     replaces anything."""
@@ -137,6 +138,9 @@ def keep(db: Session, project_id: str, scan: CodeScan, doc: dict) -> None:
     if row is None:
         row = ScanInventory(project_id=project_id)
         db.add(row)
+    elif _aware(scan.scanned_at) < _aware(row.scanned_at):
+        # A late or replayed report: its record is stored, the newer inventory stays.
+        return
     row.scan_id = scan.id
     row.scanned_sha = scan.scanned_sha
     row.scanned_at = scan.scanned_at
@@ -244,9 +248,27 @@ def download(db: Session, project_id: str, scan_id: str, *, head_sha: str = "") 
     }
 
 
-def latest_totals(db: Session, project_id: str) -> dict:
-    """The two totals the console gets: the kept inventory's, or zeros when none was kept."""
-    row = db.get(ScanInventory, project_id)
-    if row is None:
-        return {"components": 0, "no_licence": 0}
-    return {"components": row.components, "no_licence": row.no_licence}
+def latest_totals(db: Session, project_id: str, scanned_sha: str | None) -> dict | None:
+    """The two totals of the newest complete inventory record at `scanned_sha`, or None when
+    there is none: a run that did not complete has no totals to send."""
+    sha = (scanned_sha or "").strip()
+    if not sha:
+        return None
+    scan = db.scalars(
+        select(CodeScan).where(
+            CodeScan.project_id == project_id,
+            CodeScan.category == CATEGORY,
+            CodeScan.path == PATH,
+            CodeScan.result == "complete",
+            CodeScan.scanned_sha == sha,
+        ).order_by(CodeScan.scanned_at.desc()).limit(1)
+    ).first()
+    return record_totals(scan) if scan is not None else None
+
+
+_SAFE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def safe_name_part(raw: object, limit: int = 64) -> str:
+    """`raw` cut to letters, digits, dots, dashes and underscores, for a filename."""
+    return _SAFE.sub("", str(raw or ""))[:limit] or "unknown"

@@ -558,7 +558,7 @@ def test_each_advertised_category_is_sent_as_it_is_and_one_with_no_record_is_omi
     assert set(cats) == {"inventory", "config", "branch_protection"}
     assert cats["inventory"]["state"] == "tool_missing"
     # Inventory counts are its two totals, never counts by severity (GRPH-3186).
-    assert cats["inventory"]["counts"] == {"components": 0, "no_licence": 0}
+    assert "counts" not in cats["inventory"]
     assert cats["branch_protection"]["state"] == "not_applicable"
     cfg = cats["config"]
     assert set(cfg) == {"scanned_sha", "scanned_at", "sub_results"}
