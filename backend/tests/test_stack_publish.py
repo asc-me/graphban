@@ -939,3 +939,42 @@ def test_a_report_over_the_limit_is_logged_once_and_not_built_again(
     _new_scan(mapped)
     _due(mapped, 8, st)  # a new record for core only
     assert builds.count("core") == 2 and builds.count("side") == 1
+
+
+# ---- the five-minute limit on builds holds at the hourly resend too (GRPH-3197) ----
+
+def _failing_builds(monkeypatch, how):
+    builds: list[str] = []
+
+    def build(db, pid, **kw):
+        builds.append(pid)
+        if how == "raise":
+            raise RuntimeError("boom")
+        return None
+
+    monkeypatch.setattr(pub, "build_report", build)
+    return builds
+
+
+@pytest.mark.parametrize("how", ["raise", "none"])
+def test_a_build_that_fails_or_finds_nothing_at_the_hourly_resend_runs_once_in_five_minutes(
+        mapped, console, monkeypatch, how):
+    st = pub._Sent()
+    _due(mapped, 0, st)  # a real send; the marker never moves after it
+    builds = _failing_builds(monkeypatch, how)
+    for i in range(60):  # 60 passes five seconds apart, starting past the hour
+        _due(mapped, 61 + i * 5 / 60, st)
+    assert sorted(builds) == ["core", "side"]
+    _due(mapped, 66, st)  # the first pass after the five minutes
+    assert sorted(builds) == ["core", "core", "side", "side"]
+
+
+def test_a_normal_hourly_resend_builds_and_sends_once(mapped, console, monkeypatch):
+    st = pub._Sent()
+    _due(mapped, 0, st)
+    n = len(console.sent)
+    builds = _count_builds(monkeypatch)
+    for i in range(60):
+        _due(mapped, 60 + i * 5 / 60, st)
+    assert sorted(builds) == ["core", "side"]
+    assert len(console.sent) == 2 * n
