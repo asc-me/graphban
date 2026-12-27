@@ -1388,10 +1388,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "record_scan",
         "description": (
-            "Report a code-health scanner result for a path at a commit (GRPH-1035). "
+            "Report a scan for a path at a commit. "
             "Empty findings = CLEAN at scanned_sha only with result=complete. Same "
             "scanner_id+path keeps history. Write key suffices; planners refused. "
-            "Unknown scanner_id needs category (refused)."
+            "Unknown scanner_id needs category. config: sub_results."
         ),
         "inputSchema": {
             "type": "object",
@@ -6495,6 +6495,7 @@ def tool_record_scan(call: ToolCall) -> Any:
         reported_by=reported,
         tests=args.get("tests"),
         result=args.get("result"),
+        sub_results=args.get("sub_results"),
     )
 
 

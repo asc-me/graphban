@@ -843,6 +843,21 @@ def _report_every_topology_cell(db, *, findings, head_sha="h1"):
                 ),
                 result="complete", **kw,
             )
+    # The compliance categories' repo cell (GRPH-3159) at ".".
+    for sid in ("gitleaks", "syft", "branch-protection"):
+        scans_svc.record_scan(
+            db, project_id="core", scanner_id=sid, path=".", scanned_sha=head_sha,
+            findings=[{"severity": "crit", "summary": "bad", "path": "."}] if findings else [],
+            result="complete",
+        )
+    scans_svc.record_scan(
+        db, project_id="core", scanner_id="checkov", path=".", scanned_sha=head_sha,
+        findings=(
+            [{"severity": "crit", "summary": "bad", "path": ".", "sub_result": "encryption"}]
+            if findings else []
+        ),
+        sub_results={"settings": "complete", "encryption": "complete", "logging": "complete"},
+    )
 
 
 def _describe_every_source_dir(db, revision="h1"):
