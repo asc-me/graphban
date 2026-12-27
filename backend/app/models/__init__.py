@@ -3910,8 +3910,8 @@ class Delegation(Base):
     #: grow without losing what the resolver read.
     capabilities_at_delegate: Mapped[list | None] = mapped_column(JSON, nullable=True)
     #: GRPH-P105 D3: `decider` or `holdout` when this is the item's first delegation and the
-    #: tier asked is the one the `delegation.tier` decider suggested; an `s` delegation's basis (`S_BASES`);
-    #: `red_ci` when repeated red CI raised the tier (GRPH-3210); null otherwise. Copied
+    #: tier asked is the one the `delegation.tier` decider suggested; an `s`
+    #: delegation's basis (`S_BASES`); `red_ci` when repeated red CI raised the tier (GRPH-3210); null otherwise. Copied
     #: onto `AttemptTelemetry.tier_source` at derive.
     tier_basis: Mapped[str | None] = mapped_column(String(16), nullable=True)
     #: GRPH-2315: the tier scorer head (`tier_for(...)["head"]`) that routed this delegation,

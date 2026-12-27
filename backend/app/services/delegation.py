@@ -491,7 +491,7 @@ def _raised_by_red_ci(db: Session, item: Item, tier: str) -> bool:
     if not history:
         return False
     suggested = tier_for(history[-1], _fleet().bounce_needs_tier(item), db=db, item=item)
-    return suggested == {**suggested, "value": tier, "basis": RED_CI_BASIS}
+    return suggested["value"] == tier and suggested["basis"] == RED_CI_BASIS
 
 
 def marked_s(item: Item | None) -> bool:
