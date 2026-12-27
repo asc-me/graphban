@@ -1450,9 +1450,11 @@ def normalize_evidence_report(raw) -> tuple[list[dict], list[dict]]:
         elif kind == "note":
             # The one structured fact a note can carry (PRD-63 D2): `done: false` marks work
             # the builder says was NOT done. A bool and nothing else, so the observation
-            # ledger counts a flag and never reads the prose beside it.
-            if e.get("done") is False:
-                row["done"] = False
+            # ledger counts a flag and never reads the prose beside it. `done: true` is kept
+            # too: with the same detail it is the record that a noted gap was closed later
+            # (GRPH-3180, `open_gap_notes`).
+            if isinstance(e.get("done"), bool):
+                row["done"] = e["done"]
         elif kind == "url":
             # A `url` may name the COMMIT it points at (GRPH-846). The fleet's merge receipt
             # is the reason: after `gh pr merge --squash` the reviewed commit is not an
@@ -1724,7 +1726,9 @@ def append_evidence(existing, incoming, *, review_wait: dict | None = None,
     **An identical receipt is a retry, not a second receipt.** `update_item` has no
     idempotency key, so a call that times out after committing gets sent again; appending
     blindly would double every receipt on a flaky link. Equality is on the normalised dict,
-    so two genuinely different receipts of the same kind both survive.
+    so two genuinely different receipts of the same kind both survive. The one exception is a
+    note that flips a gap's `done` flag back: noted, closed, noted again is three statements,
+    and the last is only a retry of the first if nothing contradicted it (GRPH-3180).
     """
     out = list(existing or [])
     rows = normalize_evidence(incoming)
@@ -1758,7 +1762,7 @@ def append_evidence(existing, incoming, *, review_wait: dict | None = None,
                 stamp = utcnow().isoformat()
             seen.append(dict(row))
             out.append({**row, "recorded_at": stamp})
-        elif row not in out:
+        elif row not in out or _reverses_gap(out, row):
             out.append(row)
     return out
 
@@ -1769,6 +1773,44 @@ def _without_recorded_at(receipt):
             and "recorded_at" in receipt:
         return {k: v for k, v in receipt.items() if k != "recorded_at"}
     return receipt
+
+
+def gap_key(note: dict) -> str:
+    """What a `done`-flagged note is ABOUT: its detail, or its url when it has no detail.
+
+    The record only grows, so a gap is answered by a later note about the same gap, and the
+    words are the only identity a note has.
+    """
+    return " ".join(str(note.get("detail") or note.get("url") or "").split())
+
+
+def _done_notes(evidence) -> list[dict]:
+    return [e for e in (evidence or [])
+            if isinstance(e, dict) and e.get("kind") == "note"
+            and isinstance(e.get("done"), bool)]
+
+
+def _reverses_gap(existing: list, row: dict) -> bool:
+    """Whether `row` says the opposite of the latest `done`-flagged note about its gap."""
+    if not _done_notes([row]):
+        return False
+    latest = next((e for e in reversed(_done_notes(existing))
+                   if gap_key(e) == gap_key(row)), None)
+    return latest is not None and latest["done"] is not row["done"]
+
+
+def open_gap_notes(evidence) -> list[dict]:
+    """The `done: false` notes no LATER `done: true` note about the same gap has closed.
+
+    Order matters: a gap noted after it was called closed is open again (GRPH-3180).
+    """
+    still: list[dict] = []
+    for e in _done_notes(evidence):
+        if e["done"]:
+            still = [g for g in still if gap_key(g) != gap_key(e)]
+        else:
+            still.append(e)
+    return still
 
 
 def sabotage_receipts(evidence) -> list[dict]:

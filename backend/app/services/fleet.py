@@ -4510,6 +4510,10 @@ def require_gap_followups(db: Session, item: Item, merged: list) -> None:
     through the layered resolution; a rule absent from the loaded library, or off, is no gate.
     `merged` is the item's evidence with this call's appended, so a reviewer may link a gap
     in the sign-off itself by re-sending the note with the follow-up's key.
+
+    Evidence is append-only, so the unlinked original stays beside the re-sent note; the gap
+    is judged, not the row (GRPH-3180). A link on any note with the same detail covers them
+    all, and a later `done: true` note with that detail records the gap as closed.
     """
     from app.services import keys, rule_toggles
 
@@ -4517,13 +4521,10 @@ def require_gap_followups(db: Session, item: Item, merged: list) -> None:
         return
     if not rule_toggles.resolve(db, GAP_BLOCKS_RULE, item.project_id)["on"]["value"]:
         return
-    unlinked = []
-    for e in merged:
-        if e.get("kind") != "note" or e.get("done") is not False:
-            continue
-        followup = keys.resolve_item(db, e.get("url") or "")
-        if followup is None or followup == item.id:
-            unlinked.append(e.get("detail") or "(no detail)")
+    gaps = items_svc.open_gap_notes(merged)
+    linked = {items_svc.gap_key(e) for e in gaps
+              if keys.resolve_item(db, e.get("url") or "") not in (None, item.id)}
+    unlinked = [k for k in map(items_svc.gap_key, gaps) if k not in linked]
     if unlinked:
         raise GapUnlinked(
             f"{item.key} cannot be signed off while {GAP_BLOCKS_RULE} is on and "
