@@ -5300,7 +5300,8 @@ def tool_sign_off(call: ToolCall) -> Any:
             409, str(e), rule_id="review.gap_blocks_sign_off",
             meta={**_who, **fleet_svc.refused_work(e)}, hint=(
                 "create a follow-up item for each gap and put its key in the note's `url` "
-                "(a note with done:false); the builder or you may re-send the note"),
+                "(a note with done:false); the builder or you may re-send the note with the "
+                "same detail. If a later build closed the gap, send that detail with done:true"),
         ) from e
     except fleet_svc.HumanClauseBlocked as e:
         raise errors.Refused(
