@@ -1000,18 +1000,42 @@ def recorded_head(row: dict, fetched: str) -> str:
     return noted[-1] if noted else fetched
 
 
+_ACCEPTANCE_WORD = r"acceptance(?:[ \t]+criteria)?(?:[ \t]*\([^)\n]{1,60}\))?"
+#: The line that opens an item's acceptance, in the shapes the server's sign-off gate reads.
+#: The first one found is used: a heading, a bold or colon label, then a `Tests` heading.
+_ACCEPTANCE_AT = tuple(re.compile(shape, re.IGNORECASE | re.MULTILINE) for shape in (
+    rf"^[ \t]*#{{2,6}}[ \t]*[*_]*{_ACCEPTANCE_WORD}[*_]*[ \t]*[:.]?[*_]*",
+    rf"^[ \t]*(?:[*_]+{_ACCEPTANCE_WORD}[ \t]*[:.]?[*_]+[ \t]*[:.]?"
+    rf"|{_ACCEPTANCE_WORD}[ \t]*[:.])",
+    r"^[ \t]*#{2,6}[ \t]*tests[ \t]*:?[ \t]*$",
+))
+#: What the handoff says of an item whose full record has no acceptance, and of one whose
+#: full record could not be read. The second is not the first (GRPH-3216).
+ACCEPTANCE_NONE = "(none written)"
+ACCEPTANCE_UNREAD = ("(not read: the item could not be read in full. Read it with "
+                     "`get_item_details` before resolving the conflict)")
+
+
 def acceptance_of(row: dict) -> str:
-    """The `## Acceptance` block of an item's description, or "" when it has none."""
+    """The acceptance block of an item's description, or "" when it has none."""
     text = str((row or {}).get("description") or "")
-    at = text.find("## Acceptance")
-    if at < 0:
+    found = next((m for m in (shape.search(text) for shape in _ACCEPTANCE_AT) if m), None)
+    if not found:
         return ""
-    rest = text[at + len("## Acceptance"):]
+    rest = text[found.end():]
     for stop in ("\n## ", "\n---"):
         cut = rest.find(stop)
         if cut >= 0:
             rest = rest[:cut]
     return rest.strip()
+
+
+def _acceptance_said(full: dict | None) -> str:
+    """An item's acceptance as the handoff prints it. `full` is its `get_item_details`
+    answer. No answer, or one with no `description` (a listing row has none), was not read."""
+    if not full or "description" not in full:
+        return ACCEPTANCE_UNREAD
+    return acceptance_of(full) or ACCEPTANCE_NONE
 
 
 def _live_on(live: list, item: str, branch: str) -> bool:
@@ -1027,14 +1051,58 @@ def _live_on(live: list, item: str, branch: str) -> bool:
     return False
 
 
+def _merges_hold_changes(repo: Path, onto: str, head: str) -> bool:
+    """True when a merge commit `head` has and `onto` has not differs from what git makes
+    of that merge on its own: a resolution, or an edit, that a replay drops. Merge commits
+    that could not be read are taken to hold one."""
+    merges = _g(repo, "rev-list", "--merges", f"{onto}..{head}")
+    if merges.returncode == 0 and not (merges.stdout or "").strip():
+        return False
+    made = _g(repo, "log", "--merges", "--remerge-diff", "--format=", f"{onto}..{head}")
+    return made.returncode != 0 or bool((made.stdout or "").strip())
+
+
+def _merge_trunk(tree: Path, branch: str, onto: str, onto_sha: str, lease: str,
+                 env: dict) -> tuple[tuple[str, ...], str, str]:
+    """Merge the trunk into `lease` in the detached `tree`: `(files, hunks, failure)`.
+
+    All empty when the merge is clean, and `HEAD` is then the merge commit. `files` are the
+    conflicting ones. `--no-verify`: the repository's own hooks are not run on it.
+    """
+    back = _g(tree, "checkout", "-q", "-f", "--detach", lease)
+    if back.returncode != 0:
+        return (), "", f"could not return to {lease[:12]} to merge {onto}"
+    proc = _g(tree, "merge", "--no-ff", "--no-edit", "--no-verify", "-m",
+              f"Merge {onto} into {branch}", onto_sha, env=env)
+    if proc.returncode == 0:
+        return (), "", ""
+    files = tuple(_names(_g(tree, "diff", "--name-only", "--diff-filter=U")))
+    hunks = (_g(tree, "diff").stdout or "")[:HUNK_CAP] if files else ""
+    _g(tree, "merge", "--abort")
+    if files:
+        return files, hunks, ""
+    said = (proc.stderr or proc.stdout or "no reason given").strip()[:200]
+    return (), "", f"merging {onto} failed: {said}"
+
+
 def rebase_branch(repo: Path, branch: str, onto: str, lease: str, *,
                   remote: str = "origin") -> tuple[str, str, tuple[str, ...], str, str]:
-    """Replay `lease` (the recorded head of `branch`) onto `onto` and push it.
+    """Bring `lease` (the recorded head of `branch`) up to date with `onto` and push it.
 
-    Returns `(outcome, head, conflicting files, hunks, reason)`. The replay runs in a
-    detached worktree of `repo`, so no checkout anybody holds is touched. A conflict aborts
-    and pushes nothing: the branch stays at `lease`. A clean replay is pushed with
-    `--force-with-lease` against `lease`; a remote that is no longer there refuses it and
+    Returns `(outcome, head, conflicting files, hunks, reason)`. The work runs in a
+    detached worktree of `repo`, so no checkout anybody holds is touched.
+
+    The branch is replayed onto `onto`. `git rebase` drops merge commits, so a conflict a
+    child resolved by merging the trunk conflicts again on every replay, and a change made
+    only in a merge commit is lost by a replay that reports no conflict (GRPH-3216). In
+    either case `onto` is merged into `lease` instead, and a clean merge is what is pushed:
+    `reason` then says so. Its tree is what `propose.replays_clean` computes for `lease` on
+    that trunk, so a sign-off carries over by the same test as for a clean replay.
+
+    A merge that conflicts too aborts and pushes nothing: the branch stays at `lease`. The
+    files and hunks returned are then the merge's, so a conflict the branch has already
+    resolved is not named. The push is `--force-with-lease` against `lease`, for a merge as
+    well, where it is also a fast-forward; a remote that is no longer there refuses it and
     the branch is named as moved. A local branch of that name still at `lease`, checked out
     nowhere, follows the push.
     """
@@ -1059,15 +1127,23 @@ def rebase_branch(repo: Path, branch: str, onto: str, lease: str, *,
     env["GIT_SEQUENCE_EDITOR"] = "true"
     try:
         proc = _g(tree, "rebase", onto_sha, env=env)
+        unfit = ""
         if proc.returncode != 0:
-            files = tuple(_names(_g(tree, "diff", "--name-only", "--diff-filter=U")))
-            hunks = (_g(tree, "diff").stdout or "")[:HUNK_CAP] if files else ""
+            files = _names(_g(tree, "diff", "--name-only", "--diff-filter=U"))
             _g(tree, "rebase", "--abort")
+            if not files:
+                why = (proc.stderr or proc.stdout or "rebase failed").strip()[:200]
+                return REBASE_FAILED, "", (), "", why
+            unfit = f"rebase onto {onto} conflicts in {', '.join(files[:5])}"
+        elif _merges_hold_changes(repo, onto_sha, lease):
+            unfit = f"rebase onto {onto} drops changes made in {branch}'s merge commits"
+        if unfit:
+            files, hunks, why = _merge_trunk(tree, branch, onto, onto_sha, lease, env)
             if files:
                 return (REBASE_CONFLICT, lease, files, hunks,
-                        f"rebase onto {onto} conflicts in {', '.join(files[:5])}")
-            why = (proc.stderr or proc.stdout or "rebase failed").strip()[:200]
-            return REBASE_FAILED, "", (), "", why
+                        f"{unfit}; merging {onto} conflicts in {', '.join(files[:5])}")
+            if why:
+                return REBASE_FAILED, "", (), "", f"{unfit}; {why}"
         head = _sha(tree, "HEAD")
         if not head:
             return REBASE_FAILED, "", (), "", "rebase finished but its head could not be read"
@@ -1088,7 +1164,8 @@ def rebase_branch(repo: Path, branch: str, onto: str, lease: str, *,
         if _sha(repo, ref) == lease and wt_mod._checkout_of(repo, branch) is None:
             _g(repo, "update-ref", ref, head, lease)
         _g(repo, "update-ref", f"refs/remotes/{remote}/{branch}", head)
-        return REBASE_CLEAN, head, (), "", ""
+        return (REBASE_CLEAN, head, (), "",
+                f"{unfit}; {onto} merged into the branch with no conflict" if unfit else "")
     finally:
         _g(repo, "worktree", "remove", "--force", str(tree))
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1104,23 +1181,28 @@ def _handed_off(row: dict, merged: str, lease: str) -> bool:
     return False
 
 
-def conflict_handoff(row: dict, merged_row: dict | None, got: SiblingRebase,
+def conflict_handoff(full: dict | None, merged_full: dict | None, got: SiblingRebase,
                      base: str) -> str:
-    """The note a resolving child reads: files, hunks and both items' intent."""
+    """The note a resolving child reads: files, hunks and both items' intent.
+
+    `full` and `merged_full` are the two items as `get_item_details` gives them, or None
+    for one that could not be read. A listing row does not stand in for either.
+    """
     item, merged = got.item, got.merged
     lines = [
         f"{REBASE_CONFLICT_MARK} after {merged} merged: {item}'s branch {got.branch} at "
-        f"{got.old[:12]} does not replay onto {base}. The branch was left at that head, its "
-        "last good one, and nothing was pushed.",
+        f"{got.old[:12]} does not replay onto {base}, and merging {base} into it conflicts "
+        "too. The branch was left at that head, its last good one, and nothing was pushed.",
         f"Conflicting files: {', '.join(got.files) or 'none named'}.",
         # GRPH-2843. In full: the recheck of the resolved head is computed against it.
         f"{PRE_REBASE_MARK}{got.old}.",
-        "To the child resolving it: start from that head, rebase it onto the trunk keeping "
-        "both sides' intent, and push. If it cannot be resolved, say why in your evidence, "
+        "To the child resolving it: start from that head, bring it up to date with the trunk "
+        "keeping both sides' intent, and push. If it already holds a merge of the trunk, "
+        "merge again: a rebase drops what that commit resolved. If it cannot be resolved, say why in your evidence, "
         "name the conflicting files and hunks, leave your partial attempt on a salvage "
         "branch and link it, and move the item to `next`.",
-        f"{item}'s acceptance:\n{acceptance_of(row) or '(none written)'}",
-        f"{merged}'s acceptance:\n{acceptance_of(merged_row or {}) or '(none written)'}",
+        f"{item}'s acceptance:\n{_acceptance_said(full)}",
+        f"{merged}'s acceptance:\n{_acceptance_said(merged_full)}",
     ]
     if got.hunks:
         lines.append("Conflicting hunks:\n" + got.hunks)
@@ -1136,18 +1218,19 @@ def _say_unrecorded(got: SiblingRebase, detail: str, said: set | None) -> None:
     observe.emit("sibling_rebase_unrecorded", item=got.item, branch=got.branch, detail=detail)
 
 
-def _hand_to_child(planner: Graphban, row: dict, merged_row: dict | None,
+def _hand_to_child(planner: Graphban, full: dict | None, merged_full: dict | None,
                    got: SiblingRebase, base: str, agent_id: str,
                    said: set | None = None) -> bool:
     """Put the conflicted sibling in `next` with the handoff, for a child at its tier.
 
     `next` is what the drain spawns from, and the next build of this item is seated at the
     tier its last attempt ran at (the brief's `previous`). Its branch is still the last good
-    head, so that child starts there, reads this note and rebases first.
+    head, so that child starts there, reads this note and brings it up to date first.
+    `full` and `merged_full` are as `conflict_handoff` takes them.
     """
     args: dict = {"id": got.item, "status": "next",
                   "evidence": [{"kind": "note",
-                                "detail": conflict_handoff(row, merged_row, got, base)}]}
+                                "detail": conflict_handoff(full, merged_full, got, base)}]}
     if agent_id:
         args["agent_id"] = agent_id
     try:
@@ -1161,9 +1244,11 @@ def _hand_to_child(planner: Graphban, row: dict, merged_row: dict | None,
 def _note_clean(planner: Graphban, got: SiblingRebase, base: str, agent_id: str,
                 said: set | None = None) -> bool:
     """Record a clean rebase. Nothing else about the item changes: no status, no claim."""
-    detail = (f"gbfleet: rebased {got.branch} onto {base} after {got.merged} merged; every "
-              f"commit replayed with no conflict; was {got.old}; gbfleet: head is "
-              f"{got.head}. Review claim and evidence kept; CI runs on the new head.")
+    how = got.reason or "every commit replayed with no conflict"
+    did = (f"merged {base} into {got.branch}" if got.reason
+           else f"rebased {got.branch} onto {base}")
+    detail = (f"gbfleet: {did} after {got.merged} merged; {how}; was {got.old}; "
+              f"gbfleet: head is {got.head}. Review claim and evidence kept; CI runs on the new head.")
     args: dict = {"id": got.item, "evidence": [{"kind": "note", "detail": detail}]}
     if agent_id:
         args["agent_id"] = agent_id
@@ -1252,7 +1337,7 @@ def settle_owed(planner: Graphban, repo: Path, base: str, state: RebaseState, *,
                     # that hold. Handed off once it is open again.
                     continue
                 merged_row = owed.merged_row or _read_item(planner, got.merged)
-                if not _hand_to_child(planner, row, merged_row, got, base, agent_id,
+                if not _hand_to_child(planner, fresh, merged_row, got, base, agent_id,
                                       state.said):
                     continue
         del state.owed[pair]
@@ -1387,9 +1472,10 @@ def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
                         state.owed[pair] = OwedWrite(res, row)
                 elif outcome == REBASE_CONFLICT:
                     if merged_row is None:
-                        merged_row = _read_item(planner, merged_id) or {}
-                    if not _hand_to_child(planner, row, merged_row, res, base, agent_id,
-                                          state.said):
+                        merged_row = _read_item(planner, merged_id)
+                    # The board's rows carry no description: the item is read in full.
+                    if not _hand_to_child(planner, _read_item(planner, item), merged_row, res,
+                                          base, agent_id, state.said):
                         state.owed[pair] = OwedWrite(res, row, merged_row or None)
             if res.outcome == REBASE_FAILED:
                 # Not settled: said on the item once, and tried again on the next pass.
