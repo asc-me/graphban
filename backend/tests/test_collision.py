@@ -681,7 +681,9 @@ def _mixed_project(db, n: int, tag: str):
         elif i % 3 == 1 and i % 2:
             row.kind, row.line_id = "fix", line_id
     db.commit()
-    items_svc.update_item(db, made[1].id, status="review")
+    reviews = made[1::10]  # one in ten is in review, so held reviews grow with the project
+    for it in reviews:
+        items_svc.update_item(db, it.id, status="review")
     links_svc.create_link(db, a=made[2].id, b=made[3].id, type_="dependency", project_id="core")
     done = _item(db, f"{tag} done blocker", touchpoints=["backend/app/done.py"])
     db.get(Item, done.id).status = "done"  # the row, not the attested path to done
@@ -691,6 +693,15 @@ def _mixed_project(db, n: int, tag: str):
     agent = Agent(id=f"CORE-A{tag}", project_id="core", number=32060 + next(_AGENT_NUMBERS),
                   label=tag, active_role="worker")
     db.add(agent)
+    db.commit()
+    # Each review is held by its own live reviewer: a hold read asks for the holder's row.
+    for it in reviews:
+        reviewer = Agent(id=f"CORE-R{tag}{it.number}", project_id="core",
+                         number=32060 + next(_AGENT_NUMBERS), label="reviewer",
+                         active_role="worker", last_seen_at=items_svc.utcnow())
+        db.add(reviewer)
+        row = db.get(Item, it.id)
+        row.review_claimed_by, row.review_claimed_at = reviewer.id, items_svc.utcnow()
     db.commit()
     fleet_svc.reserve_areas(db, agent_id=agent.id, item_id=made[6].id,
                             areas=list(made[6].touchpoints or ["backend/app/held.py"]),
@@ -716,21 +727,27 @@ def test_clusters_load_the_open_items_once_and_without_their_bodies(db, monkeypa
     assert "items.evidence" not in loads[0] and "items.description" not in loads[0]
 
 
-def test_clusters_query_count_does_not_grow_with_open_items(db, monkeypatch):
+@pytest.mark.parametrize("kw", [{}, {"repo": "github.com/acme/app"}])
+def test_clusters_query_count_does_not_grow_with_open_items(db, monkeypatch, kw):
     """GRPH-3206. Deferring the bodies must not turn one slow select into one per row: the
-    touch-area prediction reads a description, and so does nothing else.
+    touch-area prediction reads a description, and so does nothing else. Nor does a held
+    review read its reviewer's row, or `repo=` the project's row, once per item.
 
     Sabotage: delete the `load_whole` call in `_areas_for`; the count grows with the items
-    that have no touchpoints."""
+    that have no touchpoints. Drop `holders=` at `_occupy_review_globs`; it grows with the
+    held reviews. Call `builds_in` without the repos; the `repo` case grows with the items."""
     _no_code_hits(monkeypatch)
-    _mixed_project(db, 10, "small")
+    _, _, made = _mixed_project(db, 10, "small")
+    _other_repo(db, made)
     db.expunge_all()
     with _statements(db) as small:
-        collision.clusters_for_project(db, "core")
-    _mixed_project(db, 40, "large")
+        few = collision.clusters_for_project(db, "core", **kw)
+    _, _, made = _mixed_project(db, 40, "large")
+    _other_repo(db, made)
     db.expunge_all()
     with _statements(db) as large:
-        collision.clusters_for_project(db, "core")
+        many = collision.clusters_for_project(db, "core", **kw)
+    assert sum(len(c["items"]) for c in many) > sum(len(c["items"]) for c in few) > 0
     assert len(large) == len(small), (len(small), len(large))
 
 
@@ -742,11 +759,20 @@ def test_clusters_answer_is_unchanged_by_the_single_light_load(db, monkeypatch):
     from app.services import prioritization as prio
 
     _no_code_hits(monkeypatch)
-    prd_id, line_id, _ = _mixed_project(db, 18, "same")
+    from app.services import fleet as fleet_svc
+
+    prd_id, line_id, made = _mixed_project(db, 18, "same")
+    _other_repo(db, made)
+    # One clock for both runs: a live review hold answers `lapses_in` in whole seconds.
+    at = items_svc.utcnow()
+    real_read = fleet_svc.review_hold_read
+    monkeypatch.setattr(fleet_svc, "review_hold_read",
+                        lambda item, **k: real_read(item, **{"now": at, **k}))
 
     def answers():
         out = []
-        for kw in ({}, {"prd_id": prd_id}, {"line_id": line_id}, {"status": "backlog"}):
+        for kw in ({}, {"prd_id": prd_id}, {"line_id": line_id}, {"status": "backlog"},
+                   {"repo": _REPO}, {"repo": "github.com/acme/elsewhere"}):
             db.expunge_all()
             out.append(collision.clusters_for_project(db, "core", **kw))
         return out
@@ -758,7 +784,100 @@ def test_clusters_answer_is_unchanged_by_the_single_light_load(db, monkeypatch):
     monkeypatch.setattr(prio, "context",
                         lambda db_, pid, *, open_only=False, items=None:
                         real_ctx(db_, pid, open_only=open_only))
+    # The base's readers: one project row per item for `repo=`, one agent row per hold read.
+    monkeypatch.setattr(items_svc, "project_repos", lambda db_, items: None)
+    monkeypatch.setattr(fleet_svc, "review_holder_agents", lambda db_, items: None)
     old = answers()
     assert new == old
+    assert new[4] != new[0] and new[5] != new[4], "`repo=` filters the fixture"
     assert any(c.get("held_by") for c in new[0]), "the fixture holds a reservation"
     assert any(len(c["items"]) for c in new[1]) and any(len(c["items"]) for c in new[2])
+
+
+# ---- GRPH-3206: the same bounds at the `collision_clusters` CALL, not only at the service ----
+
+_REPO = "github.com/acme/app"
+
+
+def _tool_key(client, auth) -> str:
+    return client.post("/api/api-keys", json={"name": "clusters", "project_id": "core",
+                                              "scopes": ["read", "write"]},
+                       headers=auth).json()["plaintext"]
+
+
+def _tool(client, key, args=None):
+    r = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": "collision_clusters",
+                                                 "arguments": args or {}}},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    res = r.json()["result"]
+    assert not res.get("isError"), res
+    return res["structuredContent"]
+
+
+def _other_repo(db, made):
+    """Every fourth item names a repository other than the project's, so `repo=` filters."""
+    from app.models import Item, Project
+
+    db.get(Project, "core").repo_url = _REPO
+    for it in made[::4]:
+        db.get(Item, it.id).repo = "github.com/acme/elsewhere"
+    db.commit()
+
+
+def _body_reads(seen: list[str]) -> list[str]:
+    """Statements that read an item's description or evidence and are not the one batched
+    fill for the named consumers (`load_whole`: `WHERE items.id IN (...)`)."""
+    return [s for s in seen if ("items.evidence" in s or "items.description" in s)
+            and s.startswith("SELECT") and "items.id IN" not in s]
+
+
+@pytest.mark.parametrize("args", [{}, {"repo": _REPO}, {"holds": True}])
+def test_the_tool_call_query_count_does_not_grow_with_open_items(client, auth, db, monkeypatch,
+                                                                 args):
+    """GRPH-3206, at the MCP call. The service was bounded and the tool was not: it rendered
+    each member's key with `db.get(Item, i).key`, a whole-row select per item with its
+    description and evidence, and `repo=` read the project row once per item.
+
+    Sabotage: render the keys with `db.get(Item, i).key` again in `tool_collision_clusters`
+    (every case fails), or call `builds_in` without the repos read once (`repo` case fails)."""
+    _no_code_hits(monkeypatch)
+    key = _tool_key(client, auth)
+    _, _, made = _mixed_project(db, 10, "tsmall")
+    _other_repo(db, made)
+    db.close()
+    _tool(client, key, args)  # the key's first call writes its first use
+    with _statements(db) as small:
+        few = _tool(client, key, args)
+    _, _, made = _mixed_project(db, 50, "tlarge")
+    _other_repo(db, made)
+    db.close()
+    with _statements(db) as large:
+        many = _tool(client, key, args)
+    n_few = sum(len(c["items"]) for c in few["clusters"])
+    assert sum(len(c["items"]) for c in many["clusters"]) > n_few > 0
+    assert len(large) == len(small), (len(small), len(large))
+    assert _body_reads(small) == [] and _body_reads(large) == []
+    assert not [s for s in large if "FROM items" in s and "WHERE items.id = " in s]
+
+
+def test_the_tool_call_renders_the_same_keys(client, auth, db, monkeypatch):
+    """GRPH-3206. The batched key read answers what `db.get(Item, i).key` answered: every
+    member's key, in the service's order, for every scope.
+
+    Sabotage: return the stored id instead of the rendered key in `rendered_keys`."""
+    from app.models import Item
+
+    _no_code_hits(monkeypatch)
+    key = _tool_key(client, auth)
+    prd_id, line_id, made = _mixed_project(db, 18, "tkeys")
+    _other_repo(db, made)
+    for args, kw in (({}, {}), ({"repo": _REPO}, {"repo": _REPO}),
+                     ({"status": "backlog"}, {"status": "backlog"})):
+        db.expunge_all()
+        want = collision.clusters_for_project(db, "core", **kw)
+        want = [[db.get(Item, i).key for i in c["items"]] for c in want]
+        got = [c["items"] for c in _tool(client, key, args)["clusters"]]
+        assert got == want and any(got), args
+        assert all(k.split("-")[-1].isdigit() for ks in got for k in ks)

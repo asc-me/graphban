@@ -5194,10 +5194,11 @@ def tool_collision_clusters(call: ToolCall) -> Any:
     # Rendered keys, not stored ids — an agent quotes these back and `services/keys`
     # resolves them (PRD-13). The service layer works in stored ids because that is what
     # is frozen; the boundary is where they become the tag-rendered form.
-    out = []
-    for c in clusters:
-        rows = [db.get(Item, i) for i in c.get("items") or []]
-        out.append({**c, "items": [r.key for r in rows if r is not None]})
+    # GRPH-3206: one narrow read for every key. `db.get(Item, i).key` per member was a
+    # whole-row select each, description and evidence included, and a project read.
+    keys = items_svc.rendered_keys(db, [i for c in clusters for i in c.get("items") or []])
+    out = [{**c, "items": [keys[i] for i in c.get("items") or [] if i in keys]}
+           for c in clusters]
     reply = {"clusters": out, "total": len(out)}
     if args.get("holds"):
         # Only when asked. Every wave polls this tool once a second, and a reservation

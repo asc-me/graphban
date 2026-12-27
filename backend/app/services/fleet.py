@@ -6238,7 +6238,8 @@ REVIEW_LAPSE_PRESENCE = ("offline", "quarantined")
 
 
 def review_claim_lapse(item: Item, *, now: datetime | None = None,
-                       lease_seconds: int = DEFAULT_LEASE_SECONDS) -> str | None:
+                       lease_seconds: int = DEFAULT_LEASE_SECONDS,
+                       holders: dict | None = None) -> str | None:
     """Why this item's review hold is NOT live, or None while it is (GRPH-991).
 
     One definition, because "is this claim live" is one question: `claim_review` decides
@@ -6272,7 +6273,7 @@ def review_claim_lapse(item: Item, *, now: datetime | None = None,
     # item forever. It now owns it for at most the ceiling, then the item goes back.
     if age > timedelta(seconds=review_hold_ceiling_seconds(lease_seconds)):
         return "age"
-    holder = _review_holder_agent(item)
+    holder = _review_holder_agent(item, holders)
     if holder is not None:
         state = presence_state(holder, lease_seconds=lease_seconds, now=now)
         if state in REVIEW_LAPSE_PRESENCE:
@@ -6303,20 +6304,35 @@ def review_hold_ceiling_seconds(lease_seconds: int = DEFAULT_LEASE_SECONDS) -> i
 REVIEW_HOLD_CEILING_LEASES = 6
 
 
-def _review_holder_agent(item: Item) -> Agent | None:
-    """The holder's Agent row, read through the item's own session; None when it has none."""
+def review_holder_agents(db: Session, items) -> dict[str, Agent | None]:
+    """`{review_claimed_by: its Agent row, or None when it has none}` for `items`, in one
+    statement (GRPH-3206). Hand it to `review_hold_read` when reading many holds: without it
+    each held review reads its holder's row twice, once for the lapse and once for the limit."""
+    ids = {h for it in items if (h := getattr(it, "review_claimed_by", None))}
+    if not ids:
+        return {}
+    found = {a.id: a for a in db.scalars(select(Agent).where(Agent.id.in_(ids)))}
+    return {i: found.get(i) for i in ids}
+
+
+def _review_holder_agent(item: Item, holders: dict | None = None) -> Agent | None:
+    """The holder's Agent row, read through the item's own session; None when it has none.
+    `holders` is `review_holder_agents`' answer when the caller has read it."""
+    if holders is not None and item.review_claimed_by in holders:
+        return holders[item.review_claimed_by]
     db = object_session(item)
     return db.get(Agent, item.review_claimed_by) if db is not None else None
 
 
 def review_hold_limit_seconds(item: Item, *,
-                              lease_seconds: int = DEFAULT_LEASE_SECONDS) -> int:
+                              lease_seconds: int = DEFAULT_LEASE_SECONDS,
+                              holders: dict | None = None) -> int:
     """How old this hold may grow before the age clock ends it (GRPH-2564).
 
     The ceiling for a holder with presence — it keeps the hold while it heartbeats — and
     the lease for one without, which is left to the clock.
     """
-    if item.review_claimed_by and _review_holder_agent(item) is not None:
+    if item.review_claimed_by and _review_holder_agent(item, holders) is not None:
         return review_hold_ceiling_seconds(lease_seconds)
     return lease_seconds
 
@@ -6339,7 +6355,8 @@ def review_claim_holder(item: Item, *, now: datetime | None = None,
 
 
 def review_hold_read(item: Item, *, now: datetime | None = None,
-                     lease_seconds: int = DEFAULT_LEASE_SECONDS) -> dict:
+                     lease_seconds: int = DEFAULT_LEASE_SECONDS,
+                     holders: dict | None = None) -> dict:
     """The review hold a reader is allowed to see (GRPH-1290).
 
     `holder` is `review_claim_holder`: None once the claim has lapsed, and None when
@@ -6360,14 +6377,14 @@ def review_hold_read(item: Item, *, now: datetime | None = None,
     """
     if not hasattr(item, "review_claimed_by"):
         return {"holder": None, "lapse": None, "lapses_in": None}
-    lapse = review_claim_lapse(item, now=now, lease_seconds=lease_seconds)
+    lapse = review_claim_lapse(item, now=now, lease_seconds=lease_seconds, holders=holders)
     holder = None if lapse is not None else item.review_claimed_by
     lapses_in = None
     if holder and item.review_claimed_at is not None:
         now = now or datetime.now(timezone.utc)
         elapsed = int((now - _aware(item.review_claimed_at)).total_seconds())
-        lapses_in = max(0, review_hold_limit_seconds(item, lease_seconds=lease_seconds)
-                        - elapsed)
+        lapses_in = max(0, review_hold_limit_seconds(item, lease_seconds=lease_seconds,
+                                                     holders=holders) - elapsed)
     return {"holder": holder, "lapse": lapse, "lapses_in": lapses_in}
 
 
