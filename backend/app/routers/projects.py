@@ -427,13 +427,13 @@ def set_arbiter(project_id: str, body: ArbiterWrite, db: Session = Depends(get_d
     """Turn the arbiter on or off (GRPH-3110), and its "Look up industry standards" switch
     (`standards`, GRPH-3200). Owner or admin of the project; an API key and any other member
     are refused (`project.arbiter_person_only`). Both are off by default."""
-    if body.on is None and body.standards is None:
-        raise HTTPException(422, "send `on`, `standards` or both")
     authz.require_writable(db, user.id, project_id)
     if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
         raise Refused(403, "turning the arbiter on or off requires the project owner or an admin",
                       rule_id=ARBITER_PERSON_RULE)
     project = _arbiter_project(db, project_id)
+    if body.on is None and body.standards is None:
+        raise HTTPException(422, "send `on`, `standards` or both")
     was, was_standards = bool(project.arbiter_on), bool(project.arbiter_standards)
     if body.on is not None:
         project.arbiter_on = bool(body.on)
