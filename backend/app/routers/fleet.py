@@ -4,13 +4,14 @@ One read that answers the view's whole question — who is out there, what is wa
 second pair of eyes, and which clusters are held back and why — plus the two writes that make
 a wave: mint a role-narrowed credential, and end the wave.
 
-Session-authenticated, unlike the MCP surface beside it. The caller here is a human deciding
-how to spend a fleet, not an agent working inside one.
+Most routes are session-authenticated, unlike the MCP surface beside it. The caller here is
+a human deciding how to spend a fleet. `POST /keys` also accepts an API key and copies that
+key's owner onto the mint (GRPH-2779).
 """
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -18,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import Agent, ApiKey, Enrolment, User
 from app.security import authz
+from app.security.apikey import is_api_key
 from app.security.deps import get_agent_key, get_current_user, get_user_or_agent_key
 from app.models import Project
 from app.schemas import ReservationDiff
@@ -51,6 +53,9 @@ def fleet_overview(project_id: str | None = None, db: Session = Depends(get_db),
     return {
         **status,
         "review_queue": fleet_svc.review_queue(db, project_id),
+        # GRPH-2844: builds that share a file with a review, and reviews waiting on the hunks
+        # of a conflicted rebase. Always present; empty lists mean it looked and found none.
+        "review_siblings": fleet_svc.review_siblings(db, project_id),
         "clusters": fleet_svc.cluster_board(db, project_id),
         # Seats ride with the roster because they are read together: "three agents online,
         # one seat still unused" is one question, and two calls would let the page render a
@@ -94,6 +99,16 @@ class FleetKeyIn(BaseModel):
     also: list[str] = []
     wave: str = "wave-1"
     label: str = ""
+    # GRPH-3087. A REVIEW-SEAT key: the id of one review-only seat the asking credential
+    # minted, and the one item it reviews. Both or neither; role must be `worker`. The key
+    # registers only on that seat and makes only a reviewer's calls on that item.
+    review_seat: str = ""
+    item: str = ""
+    # GRPH-3109. An ARBITER key: the id of one review-only seat the asking credential
+    # minted, and the one decision wait (question) it recommends on. Both or neither;
+    # role must be `worker`. Not with `review_seat`.
+    arbiter_seat: str = ""
+    question: str = ""
 
 
 @router.get("/presence")
@@ -114,26 +129,78 @@ def fleet_presence(project_id: str | None = None, db: Session = Depends(get_db),
     return fleet_svc.held_areas(db, project_id)
 
 
+def _mint_caller(
+    request: Request,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> User | ApiKey:
+    """JWT session or API key. `get_user_or_agent_key` drops `request`, so a session
+    mint would lose `session_id` and write an ownerless key."""
+    raw = x_api_key
+    if not raw and authorization and authorization.lower().startswith("bearer "):
+        candidate = authorization.split(" ", 1)[1]
+        if is_api_key(candidate):
+            raw = candidate
+    if raw:
+        return get_agent_key(request=request, authorization=authorization,
+                             x_api_key=x_api_key, db=db)
+    return get_current_user(request=request, authorization=authorization, db=db)
+
+
 @router.post("/keys", status_code=201)
-def mint_fleet_key(body: FleetKeyIn, db: Session = Depends(get_db),
-                   user: User = Depends(get_current_user)):
+def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get_db),
+                   caller: User | ApiKey = Depends(_mint_caller)):
     """A credential narrowed to a role — or, with `also`, to several — and tagged to this wave.
 
     Plaintext is returned ONCE, as everywhere else — keys are stored hashed and cannot be
     recovered, which is a property rather than an oversight.
+
+    A session mint records that session as owner. An API-key mint copies the asking key's
+    owner (session, person, or org) and is held inside what that key itself holds: its
+    roles, its scopes, its PRD and its expiry. A wave key cannot mint at all. A caller with
+    no owner is refused. The rules are `fleet_svc.mint_fleet_key`'s; this only maps them.
     """
-    authz.require_writable(db, user.id, body.project_id)
+    asking_key = caller if isinstance(caller, ApiKey) else None
+    session_id = None
+    if asking_key is not None:
+        if body.project_id not in authz.key_writable_ids(db, asking_key):
+            raise HTTPException(404, "project not found")
+        user_id = asking_key.user_id
+    else:
+        authz.require_writable(db, caller.id, body.project_id)
+        # A token from before sessions carries no `sid`. It used to mint an ownerless key
+        # here. `POST /api/api-keys` already refuses it for a session-owned origin, and
+        # this is the same answer (GRPH-2779).
+        session_id = getattr(request.state, "session_id", None)
+        if not session_id:
+            raise HTTPException(422, fleet_svc.MINT_NO_OWNER)
+        user_id = caller.id
     try:
         row, plaintext = fleet_svc.mint_fleet_key(
-            db, user_id=user.id, project_id=body.project_id, role=body.role,
-            wave=body.wave, label=body.label, also=body.also)
+            db, user_id=user_id, project_id=body.project_id, role=body.role,
+            wave=body.wave, label=body.label, also=body.also,
+            session_id=session_id, asking_key=asking_key,
+            review_seat=body.review_seat, review_item=body.item,
+            arbiter_seat=body.arbiter_seat, question=body.question)
     except ValueError as e:
         raise HTTPException(422, str(e))
-    events_svc.record_user(db, user, action="mint_fleet_key", target_type="apikey",
-                           target_id=row.id, project_id=body.project_id,
-                           meta={"role": body.role, "wave": body.wave})
+    except fleet_svc.FleetMintRefused as e:
+        # The one handler records the `Refused` event, so a key that asked for more than it
+        # holds leaves a row saying so.
+        from app.errors import Refused
+
+        raise Refused(403, str(e), rule_id=fleet_svc.FLEET_MINT_RULE, hint=e.hint)
+    record = events_svc.record_key if asking_key is not None else events_svc.record_user
+    record(db, caller, action="mint_fleet_key", target_type="apikey",
+           target_id=row.id, project_id=body.project_id,
+           meta={"role": body.role, "wave": body.wave,
+                 **({"review_seat": row.review_seat_id} if row.review_seat_id else {}),
+                 **({"arbiter_seat": row.arbiter_seat_id} if row.arbiter_seat_id else {})})
     return {"id": row.id, "plaintext": plaintext, "role": body.role, "roles": row.roles or [],
             "wave": body.wave,
+            "review_seat": row.review_seat_id, "item": body.item.strip() or None,
+            "arbiter_seat": row.arbiter_seat_id, "question": row.arbiter_question_id,
             "expires_at": row.expires_at, "prefix": row.prefix,
             "tool_tiers": row.tool_tiers or []}
 
@@ -637,6 +704,89 @@ def post_drain_host(body: DrainHostIn, db: Session = Depends(get_db),
         raise HTTPException(404, str(exc)) from exc
 
 
+class GithubTokenIn(BaseModel):
+    """A drain host's ask for a GitHub installation token (GRPH-2632, P134).
+
+    The repository is the drain's own pinned one — a host cannot ask for a repository its
+    drain does not cover. `host` is the hostname it declares with; `host_id` the saved id,
+    when it has one. Name `drain`, or `scope` when this key cannot name the drain.
+    """
+
+    project_id: str | None = None
+    agent_id: str
+    drain: str = ""
+    scope: str = ""
+    host: str
+    host_id: str | None = None
+
+
+@router.post("/github-token")
+def post_github_token(body: GithubTokenIn, db: Session = Depends(get_db),
+                      key: ApiKey = Depends(get_agent_key)):
+    """Mint one repository-scoped installation token for this drain host.
+
+    Authenticated by the drain credential, like `/drain-host`: the supervisor's coordination
+    with the box, not an agent's act (PRD-22 §4). No credential is a 401; a project this key
+    cannot write is a 404; an agent not on this key a 422. A box with no App, or a repository
+    the App does not reach, is a 422 naming which. The body's `holder` says whether the host may
+    fall back to the person's login: null (no holder at all) is the only answer that lets it;
+    a named holder that gave no token means `gh` is not run as the person (GRPH-2874).
+    The token is returned to the asking host only and recorded encrypted until it expires.
+    """
+    from app.services import drains as drains_svc
+
+    pid = _watcher_project(db, key, body.project_id)
+    try:
+        agent = fleet_svc.minter_for(db, body.agent_id or "", key)
+    except fleet_svc.NotYourAgent as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        return drains_svc.grant_github_token(
+            db, project_id=pid, agent_id=agent, api_key_id=key.id,
+            drain_ref=body.drain or "", scope_ref=body.scope or "", host=body.host,
+            host_id=body.host_id, allowed_project_ids=authz.key_writable_ids(db, key))
+    except drains_svc.HolderRefused as exc:
+        # GRPH-2874. A holder exists and gave no token: `holder` names it, and the host
+        # does not fall back to the person's `gh` login.
+        return JSONResponse(status_code=422,
+                            content={"detail": str(exc), "holder": exc.holder})
+    except drains_svc.DrainRefused as exc:
+        if str(exc) == drains_svc.NO_GITHUB_HOLDER:
+            # No holder at all: `holder: null` is the one answer the host may fall back on.
+            return JSONResponse(status_code=422, content={"detail": str(exc), "holder": None})
+        raise HTTPException(422, str(exc)) from exc
+    except drains_svc.DrainNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/gitlab-token")
+def post_gitlab_token(body: GithubTokenIn, db: Session = Depends(get_db),
+                      key: ApiKey = Depends(get_agent_key)):
+    """The installation holder's GitLab token for this drain host's repository (GRPH-2862).
+
+    Same credential and body as `/github-token`. A repository on no GitLab host, no GitLab
+    installation granted on it, or a holder that gives no token (`gitlab_token_missing`,
+    `gitlab_token_unavailable`, …) is a 422 naming the holder and why; the host does not fall
+    back to `gh`. The token is returned to the asking host only.
+    """
+    from app.services import drains as drains_svc
+
+    pid = _watcher_project(db, key, body.project_id)
+    try:
+        agent = fleet_svc.minter_for(db, body.agent_id or "", key)
+    except fleet_svc.NotYourAgent as exc:
+        raise HTTPException(422, str(exc)) from exc
+    try:
+        return drains_svc.grant_gitlab_token(
+            db, project_id=pid, agent_id=agent, api_key_id=key.id,
+            drain_ref=body.drain or "", scope_ref=body.scope or "", host=body.host,
+            host_id=body.host_id, allowed_project_ids=authz.key_writable_ids(db, key))
+    except drains_svc.DrainRefused as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except drains_svc.DrainNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 class DrainCycleIn(BaseModel):
     """One finished cycle on a host of a drain (GRPH-2627).
 
@@ -814,6 +964,9 @@ class AttemptIn(BaseModel):
     wall_seconds: int | None = None
     tokens_in: int | None = None
     tokens_out: int | None = None
+    #: GRPH-2715. `ledger` or `stream`. Anything else is stored as null, so a typo
+    #: cannot become a third source. Absent does not clear a value already stored.
+    token_source: str | None = Field(default=None, max_length=16)
     exit_meaning: str | None = None
     #: The supervisor put this attempt's branch on the remote (GRPH-754). Until it does, the
     #: server withholds the item from `claim_review` — an item is not reviewable until its
@@ -828,6 +981,9 @@ class AttemptIn(BaseModel):
     #: back on the item's brief as `session`.
     session_id: str | None = Field(default=None, max_length=128)
     last_turn_at: datetime | None = None
+    #: GRPH-3101: the saved host id of the machine that ran `session_id`. Read back as
+    #: `session.host`; absent from an older `gbfleet`, which reads as not recorded.
+    session_host: str | None = Field(default=None, max_length=64)
     #: GRPH-2447: on the LAUNCH shape, the adapter session this child was started to resume.
     #: The item's resume count is read from these, so a drain restart does not reset it.
     resumed_session: str | None = Field(default=None, max_length=128)
@@ -837,6 +993,13 @@ class AttemptIn(BaseModel):
     #: GRPH-2662. What the vendor's usage record says ran. Beside the declared model,
     #: which this post does not set. Absent is not the request.
     served_model: str | None = Field(default=None, max_length=64)
+    #: GRPH-2715. `gbfleet qwen-ledger` sets this so a days-later token fill does not
+    #: move `reported_at`. Absent or false is an ordinary exit post.
+    backfill: bool | None = None
+    #: GRPH-2981. Seconds spent preparing the worktree and running declared tests. Absent
+    #: from an older `gbfleet`, which reads as not measured.
+    setup_seconds: float | None = Field(default=None, ge=0, le=86400)
+    test_seconds: float | None = Field(default=None, ge=0, le=86400)
 
 
 @router.post("/attempts")
@@ -862,6 +1025,10 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
                                     delegation_id=body.delegation_id)
     if target is None or not authz.can_write(db, key.user_id, target.project_id):
         raise HTTPException(404, "no such attempt")
+    if key.review_seat_id and (target.seat is None or target.seat.id != key.review_seat_id):
+        # GRPH-3087. A review-seat key records only its own child's attempt; any other
+        # address answers as one that does not exist.
+        raise HTTPException(404, "no such attempt")
     if body.enrolment_code:
         row = harness_svc.record_launch(db, target=target, winner=body.winner,
                                         runner_up=body.runner_up, source=body.source,
@@ -872,15 +1039,20 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
             "binary_version": body.binary_version, "turns_used": body.turns_used,
             "turn_budget": body.turn_budget, "wall_seconds": body.wall_seconds,
             "tokens_in": body.tokens_in, "tokens_out": body.tokens_out,
+            "token_source": ((body.token_source or "").strip()
+                             if (body.token_source or "").strip() in {"ledger", "stream"}
+                             else None),
             "exit_meaning": body.exit_meaning, "adapter_launched": body.adapter,
             "branch_published_at": (harness_svc.published_now()
                                     if body.branch_published else None),
             "diff_shape": body.diff_shape, "tool_errors": body.tool_errors,
             "session_id": (body.session_id or "").strip() or None,
             "last_turn_at": harness_svc._aware(body.last_turn_at),
+            "session_host": (body.session_host or "").strip() or None,
             "context_full": body.context_full,
             "served_model": (body.served_model or "").strip() or None,
-        })
+            "setup_seconds": body.setup_seconds, "test_seconds": body.test_seconds,
+        }, backfill=bool(body.backfill))
     db.commit()
     # 202 means stored but not yet counted, and it is the honest answer to every post that
     # arrives before the outcome does — which a launch post always is. The runtime facts are
@@ -889,6 +1061,36 @@ def post_attempt(body: AttemptIn, db: Session = Depends(get_db),
     if row.derived_at is None:
         return JSONResponse(status_code=202, content=harness_svc.row_dict(row))
     return harness_svc.row_dict(row)
+
+
+@router.get("/spend-limits")
+def get_spend_limits(project_id: str | None = None, db: Session = Depends(get_db),
+                     who=Depends(get_user_or_agent_key)):
+    """The deployment and org ceilings a standing watcher reads once a cycle (GRPH-2746).
+
+    The same two numbers a drain's spend block is bound by (`project_spend_limits`). Null is
+    "looked, and none is stated", never "not read" — a failed call is the unread answer, and
+    the watcher starts nothing that cycle. This route reads no items: spend in the window
+    stays on `/watcher-attempts`. A drain run does not call it; drain limits still ride on
+    the drain record.
+
+    Same credential split as `GET /drain-cycles`: a person names `project_id` and needs read
+    on it; a key reads a project it can write, defaulting to its own. Either refusal is 404,
+    the same answer as a project that does not exist. API-key-only answered 401 to a session,
+    which the cross-org read sweep treats as a leak.
+    """
+    from app.services.drains import project_spend_limits
+
+    if isinstance(who, ApiKey):
+        pid = _watcher_project(db, who, project_id)
+    else:
+        if project_id is None:
+            raise HTTPException(422, "project_id is required")
+        authz.require_readable(db, who.id, project_id)
+        pid = project_id
+    got = project_spend_limits(db, pid)
+    return {"project_id": pid, "deployment": got["deployment"], "org": got["org"],
+            "org_basis": got["org_basis"]}
 
 
 @router.get("/watcher-attempts")
@@ -909,6 +1111,22 @@ def get_watcher_attempts(since: datetime, wave_prefix: str, db: Session = Depend
     if since.tzinfo is None:
         since = since.replace(tzinfo=timezone.utc)
     return {"attempts": harness_svc.watcher_attempts(db, key, since, wave_prefix)}
+
+
+@router.get("/qwen-unreported")
+def get_qwen_unreported(since: datetime, db: Session = Depends(get_db),
+                        key: ApiKey = Depends(get_agent_key)):
+    """qwen-code attempts on this key's project whose token counts are still null,
+    reported at or after `since` (GRPH-2715).
+
+    `gbfleet qwen-ledger` reads this and posts the sums through `POST /attempts`.
+    A key with no project gets an empty list: this looked, and that key is not
+    scoped to a project, which is a different answer from "nothing was unreported"
+    only in that nothing is listed. Null tokens stay null here.
+    """
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    return {"attempts": harness_svc.unreported_qwen_attempts(db, key, since)}
 
 
 class ObservationIn(BaseModel):
@@ -936,6 +1154,9 @@ class ObservationIn(BaseModel):
     outcome: str | None = None
     #: GRPH-2611. The pushed diff. Absent — not empty — means it could not be read.
     diff: ReservationDiff | None = None
+    #: `kind="pieces"` (GRPH-2840): attempts at a block's pieces, as `services/pieces.py`
+    #: documents them. Idempotent by attempt id.
+    pieces: list[dict] | None = None
 
 
 @router.post("/observations")
@@ -956,7 +1177,39 @@ def post_observation(body: ObservationIn, db: Session = Depends(get_db),
             agent_id=body.agent_id, seats=body.seats,
             rule_id=body.rule_id, outcome=body.outcome,
             diff=body.diff.model_dump() if body.diff is not None else None,
+            pieces=body.pieces,
         )
+    except fleet_svc.ObservationError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    db.commit()
+    return out
+
+
+class SeatLaunchIn(BaseModel):
+    """What a supervisor is about to start on one seat (GRPH-3117)."""
+
+    enrolment_code: str
+    vendor: str | None = Field(default=None, max_length=64)
+    model: str | None = Field(default=None, max_length=128)
+    tier: str | None = Field(default=None, max_length=32)
+    effort: str | None = Field(default=None, max_length=32)
+
+
+@router.post("/seat-launches")
+def post_seat_launch(body: SeatLaunchIn, db: Session = Depends(get_db),
+                     key: ApiKey = Depends(get_agent_key)):
+    """The vendor, model and tier `gbfleet` launches on a seat, before its child registers.
+
+    Authenticated by the key, like `/attempts`, and only the key of the seat's minter: any
+    other caller gets the 404 an unknown code gets. A seat already registered on is 409.
+    """
+    if not authz.can_write(db, key.user_id, fleet_svc.project_of_enrolment_code(
+            db, body.enrolment_code)):
+        raise HTTPException(404, "no such seat")
+    try:
+        out = fleet_svc.record_seat_launch(
+            db, key, code=body.enrolment_code,
+            launched=body.model_dump(include=set(fleet_svc.LAUNCH_FIELDS)))
     except fleet_svc.ObservationError as exc:
         raise HTTPException(exc.status, str(exc)) from exc
     db.commit()
@@ -968,6 +1221,14 @@ class DrainOpenItem(BaseModel):
     reason: str = ""
 
 
+class DrainHeldItem(BaseModel):
+    """A ready ticket the drain held back (GRPH-2935): the reason kind and one sentence."""
+
+    item: str
+    kind: str = ""
+    detail: str = ""
+
+
 class DrainNoticeIn(BaseModel):
     """A PRD drain's outcome, posted by `until` (GRPH-1913, P99 S3)."""
 
@@ -977,8 +1238,15 @@ class DrainNoticeIn(BaseModel):
     project_id: str | None = None
     #: For `stalled`: the open items and what holds each.
     open_items: list[DrainOpenItem] = []
+    #: GRPH-2935. The ready tickets the drain held back this cycle. Absent (an older
+    #: gbfleet) is "not reported", which the server keeps apart from `[]`.
+    held: list[DrainHeldItem] | None = None
     #: GRPH-2399. The multi-scope drain this PRD is a scope of, when a `--drain` run posts.
     drain: str | None = None
+    #: GRPH-3118. A drain's maintenance-line scope, in place of `prd`: a `working` post that
+    #: only reports the drain's held set. A line is never drained or stalled, so it writes
+    #: no alert.
+    line: str | None = None
     #: For `cap` (GRPH-2289): the watcher's wave tag, the condition it posts once per, and
     #: the sentence to show.
     watcher: str | None = None
@@ -1013,6 +1281,8 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
         raise HTTPException(422, "outcome is one of " + ", ".join(
             (*alerts_svc.DRAIN_OUTCOMES, CAP_OUTCOME, CAPABILITY_OUTCOME,
              RATE_LIMIT_OUTCOME, REFUSED_OUTCOME, *WATCHER_OUTCOMES)))
+    if not (body.prd or "").strip() and (body.line or "").strip():
+        return _post_line_held(body, db, key)
     if not (body.prd or "").strip():
         raise HTTPException(422, "prd names the drained PRD")
     writable = authz.key_writable_ids(db, key)
@@ -1027,7 +1297,9 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
         raise HTTPException(404, "no such PRD")
     out = alerts_svc.post_drain_notice(db, prd.project_id, prd, body.outcome,
                                        [o.model_dump() for o in body.open_items],
-                                       drain=(body.drain or "").strip()[:200])
+                                       drain=(body.drain or "").strip()[:200],
+                                       held=(None if body.held is None
+                                             else [h.model_dump() for h in body.held]))
     # After the commit; best-effort, so a push failure never fails the notice.
     try:
         push_svc.send_for_alerts(db, out["push"])
@@ -1037,6 +1309,35 @@ def post_drain_notice(body: DrainNoticeIn, db: Session = Depends(get_db),
     # `--on-notify` hook runs only when it is true (GRPH-1912).
     return {"prd": prd.id, "outcome": body.outcome, "alerts": len(out["alerts"]),
             "pushed": len(out["push"]), "changed": out["changed"]}
+
+
+def _post_line_held(body: DrainNoticeIn, db: Session, key: ApiKey) -> dict:
+    """A line scope's notice (GRPH-3118): stores the drain's held set and nothing else.
+
+    A line never finishes, so only `working` is taken, and it writes no drained or stalled
+    alert. The line resolves in a project this key can write, else 404, as a PRD does.
+    """
+    from app.models import Line
+    from app.services import hold_reasons as hold_svc
+    from app.services import keys as keys_svc
+
+    if body.outcome != "working":
+        raise HTTPException(422, "a line scope posts only working: a line is never drained "
+                                 "or stalled")
+    drain = (body.drain or "").strip()[:200]
+    if not drain:
+        raise HTTPException(422, "drain names the drain a line scope is in")
+    writable = authz.key_writable_ids(db, key)
+    line = keys_svc.find(db, (body.line or "").strip(), "line")
+    if not isinstance(line, Line) or line.project_id not in writable \
+            or (body.project_id is not None and line.project_id != body.project_id):
+        raise HTTPException(404, "no such line")
+    changed = hold_svc.record_changed(
+        db, line.project_id, prd_id=None, drain=drain,
+        held=None if body.held is None else [h.model_dump() for h in body.held])
+    db.commit()
+    return {"line": line.id, "outcome": body.outcome, "alerts": 0, "pushed": 0,
+            "changed": changed}
 
 
 #: A standing watcher's spend-cap notice (GRPH-2289, P115 D2): watcher-scoped, no PRD, and no

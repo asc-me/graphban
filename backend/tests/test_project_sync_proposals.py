@@ -351,6 +351,34 @@ def test_an_answer_is_attributed_to_the_cloud_proposer(db, fake, linked):
     assert events[0].meta["proposal_id"] == proposal["id"]
 
 
+@pytest.mark.parametrize("raises", [False, True])
+def test_the_judge_reads_a_cloud_answered_wait_after_the_commit(db, fake, linked, monkeypatch,
+                                                                raises):
+    """GRPH-3080. The judge ran inside the held transaction, on its own session, and was
+    handed a wait that still read blocked and unanswered."""
+    from app.services import links as links_svc
+
+    seen = []
+
+    def enrich(item_id):
+        with SessionLocal() as s:
+            row = s.get(Item, item_id)
+            seen.append((row.id, row.status, (row.decision or {}).get("answer", {}).get("choice")))
+        if raises:
+            raise RuntimeError("the model is gone")
+
+    monkeypatch.setattr("app.services.items.enrich_completed_item", enrich)
+    mapping = _mapping(db, linked.cloud_project_id)
+    wait = _item(db, title="Decide", status="blocked", question="Ship it?", options=["yes", "no"])
+    asker = _item(db, title="Asker", status="blocked")
+    links_svc.create_link(db, a=asker.id, b=wait.id, type_="dependency", project_id="core")
+    _enqueue(fake, mapping.cloud_project_id, kind="answer", target=_target(wait),
+             payload={"choice": "yes"}, proposer={"label": "Ada", "role": "member"})
+    outcome = proposals.pull_project(db, mapping, now=T0, transport=fake.transport())[-1]
+    assert outcome["status"] == "applied"
+    assert seen == [(wait.id, "done", "yes")]
+
+
 def test_sign_off_waiver_prd_close_and_rules_are_refused_by_name(db, fake, linked):
     mapping = _mapping(db, linked.cloud_project_id)
     item = _item(db)
@@ -605,3 +633,106 @@ def test_a_refused_outcome_post_backs_off_instead_of_going_every_poll(db, fake, 
     db.expire_all()
     assert all(r.reported is False for r in db.scalars(select(SyncProposal)).all())
 
+
+def test_a_create_outcome_names_the_item_only_after_the_capability_is_advertised(
+        db, fake, linked, monkeypatch):
+    from app.services import box_push
+    mapping = _mapping(db, linked.cloud_project_id)
+    first = _enqueue(fake, mapping.cloud_project_id, kind="create",
+                     payload={"title": "No cap", "tags": ["a"]})
+    out = proposals.pull_project(db, mapping, now=T0, transport=fake.transport())
+    assert "item_id" not in out[0]
+    # Nor does sending the stored outcome again, which is a second place the capability gates.
+    again = proposals.apply_proposal(db, mapping, first, transport=fake.transport(), now=T0)
+    assert again == {"id": first["id"], "status": "applied"}
+    monkeypatch.setattr(box_push, "_proposal_item_seen", True)
+    second = _enqueue(fake, mapping.cloud_project_id, kind="create",
+                      payload={"title": "With cap", "tags": ["keep"]})
+    out = proposals.pull_project(db, mapping, now=T0, transport=fake.transport())
+    row = db.scalars(select(Item).where(Item.title == "With cap")).one()
+    assert out[0]["id"] == second["id"] and out[0]["item_id"] == row.key
+    assert "keep" in row.tags
+    # A re-delivered create reports the same item.
+    again = proposals.apply_proposal(db, mapping, second, transport=fake.transport(), now=T0)
+    assert again["item_id"] == row.key
+    assert first["id"] != second["id"]
+
+
+def test_a_retried_create_outcome_still_names_the_item(db, fake, linked, monkeypatch):
+    """The first post fails, so the outcome goes out from the queue on the next pull."""
+    from app.services import box_push
+    monkeypatch.setattr(box_push, "_proposal_item_seen", True)
+    mapping = _mapping(db, linked.cloud_project_id)
+    old = _item(db, title="Edited")
+    create = _enqueue(fake, mapping.cloud_project_id, kind="create", payload={"title": "Made"})
+    comment = _enqueue(fake, mapping.cloud_project_id, kind="comment", target=_target(old),
+                       payload={"text": "hi"})
+    real = project_sync_client.report_outcomes
+    monkeypatch.setattr(project_sync_client, "report_outcomes",
+                        lambda db, **kw: SyncResult(status="unknown", reason="down"))
+    proposals.pull_project(db, mapping, now=T0, transport=fake.transport())
+    db.expire_all()
+    assert db.get(SyncProposal, create["id"]).reported is False
+    # A retag moves the key and not the stored id. The console knows the item by its key.
+    db.get(Project, "core").tag = "NEW"
+    db.commit()
+
+    sent = []
+
+    def _up(db, *, project, outcomes, transport=None):
+        sent.extend(dict(o) for o in outcomes)
+        return real(db, project=project, outcomes=outcomes, transport=transport)
+
+    monkeypatch.setattr(project_sync_client, "report_outcomes", _up)
+    proposals.pull_project(db, db.get(SyncProject, "core"), now=T0 + timedelta(seconds=11),
+                           transport=fake.transport())
+    made = db.scalars(select(Item).where(Item.title == "Made")).one()
+    assert made.key.startswith("NEW-") and made.key != made.id
+    assert sorted(sent, key=lambda o: o["id"]) == sorted([
+        {"id": create["id"], "status": "applied", "item_id": made.key},
+        {"id": comment["id"], "status": "applied"},
+    ], key=lambda o: o["id"])
+    db.expire_all()
+    assert db.get(SyncProposal, create["id"]).reported is True
+
+
+def test_the_box_push_receipt_turns_item_naming_on_and_off():
+    from app.services import box_push
+
+    class _Receipt:
+        def __init__(self, caps):
+            self.caps = caps
+
+        def json(self):
+            return {"capabilities": self.caps}
+
+    box_push.reset_refusal()
+    try:
+        assert box_push.proposal_item_seen() is False
+        box_push._read_receipt(_Receipt(["box_build", "proposal_item_id"]))
+        assert box_push.proposal_item_seen() is True
+        box_push._read_receipt(_Receipt(["box_build"]))
+        assert box_push.proposal_item_seen() is False
+    finally:
+        box_push.reset_refusal()
+
+
+def test_a_console_answer_on_an_answer_first_question_is_kept_and_counts_as_passed_on(
+        db, fake, linked, monkeypatch):
+    """GRPH-3111: the console cannot show the recommendation or ask whether they say the same, so
+    a free-text answer it sends is recorded, not refused, and counts as neither."""
+    from app.models import Ruling
+    from app.services import rulings
+
+    mapping = _mapping(db, linked.cloud_project_id)
+    wait = _item(db, title="Decide", status="blocked", question="Ship it?", options=["yes", "no"])
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: True)
+    row = rulings.recommend(db, wait.id, agent="GRPH-A9", text="ship on Friday",
+                            reason="r", nothing_recorded=True)["ruling"]
+    _enqueue(fake, mapping.cloud_project_id, kind="answer", target=_target(wait),
+             payload={"text": "wait a week"})
+    outcome = proposals.pull_project(db, mapping, now=T0, transport=fake.transport())[-1]
+    assert outcome["status"] == "applied", outcome
+    db.expire_all()
+    assert db.get(Item, wait.id).decision["answer"]["text"] == "wait a week"
+    assert db.get(Ruling, row["id"]).outcome == "passed_on"

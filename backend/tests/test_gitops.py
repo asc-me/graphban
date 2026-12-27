@@ -326,7 +326,9 @@ def test_github_connected_does_not_infer_main(client, auth):
 
     db = SessionLocal()
     try:
-        platform_svc.connect_github(db, "core", account="acme", repo="app")
+        cfg = platform_svc.get_config(db, "core")
+        cfg.github_connected, cfg.github_account, cfg.github_repo = True, "acme", "app"
+        db.commit()
     finally:
         db.close()
 
@@ -885,7 +887,9 @@ def test_omit_model_and_base_branch_stays_unmeasured_when_github_is_connected(cl
 
     db = SessionLocal()
     try:
-        platform_svc.connect_github(db, "core", account="acme", repo="app")
+        cfg = platform_svc.get_config(db, "core")
+        cfg.github_connected, cfg.github_account, cfg.github_repo = True, "acme", "app"
+        db.commit()
     finally:
         db.close()
 
@@ -907,7 +911,9 @@ def test_model_without_base_branch_is_422_and_does_not_write_main(client, auth):
 
     db = SessionLocal()
     try:
-        platform_svc.connect_github(db, "core", account="acme", repo="app")
+        cfg = platform_svc.get_config(db, "core")
+        cfg.github_connected, cfg.github_account, cfg.github_repo = True, "acme", "app"
+        db.commit()
     finally:
         db.close()
 
@@ -1374,7 +1380,9 @@ def test_github_repo_is_not_an_observe_answer(client, auth):
 
     db = SessionLocal()
     try:
-        platform_svc.connect_github(db, "core", account="acme", repo="app")
+        cfg = platform_svc.get_config(db, "core")
+        cfg.github_connected, cfg.github_account, cfg.github_repo = True, "acme", "app"
+        db.commit()
     finally:
         db.close()
 
@@ -1463,7 +1471,9 @@ def test_github_repo_does_not_write_already(client, auth):
 
     db = SessionLocal()
     try:
-        platform_svc.connect_github(db, "core", account="acme", repo="app")
+        cfg = platform_svc.get_config(db, "core")
+        cfg.github_connected, cfg.github_account, cfg.github_repo = True, "acme", "app"
+        db.commit()
     finally:
         db.close()
 

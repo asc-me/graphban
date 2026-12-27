@@ -209,6 +209,70 @@ def test_a_verb_without_dry_run_still_polls(tmp_path, monkeypatch, argv, verb):
     assert cli.main(["--server", URL, *argv]) == 0
     assert len(calls) == 1 and (root / ".claude" / "skills" / "SKILL.md").exists()
 
+
+# --- GRPH-3100: the poll line is shown only when the poll failed or changed something --------
+
+QUIET = {"polled": True, "note": "current at abc", "written": [], "kept": [], "gone": []}
+
+
+def _run_with_poll(tmp_path, monkeypatch, capsys, result, verb="scan", checkout=True):
+    if checkout:
+        _git_repo(tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    def fake_poll(url, repo, **kw):
+        if isinstance(result, Exception):
+            raise result
+        return result
+    monkeypatch.setattr(playbooks, "poll", fake_poll)
+    if verb != "update":
+        monkeypatch.setitem(cli.COMMANDS, verb, lambda args: 0)
+    assert cli.main(["--server", URL, verb]) == 0
+    return capsys.readouterr()
+
+
+@pytest.mark.parametrize("result", [
+    QUIET,
+    {"polled": True, "note": "current at abc"},
+    {"polled": False, "skipped": True, "note": "last poll 10:00; not checked again"},
+])
+def test_a_poll_that_changed_nothing_prints_no_line(tmp_path, monkeypatch, capsys, result):
+    got = _run_with_poll(tmp_path, monkeypatch, capsys, result)
+    assert result["note"] not in got.err + got.out
+
+
+@pytest.mark.parametrize("result", [
+    {"polled": False, "failed": True, "note": "could not poll /health: down"},
+    {**QUIET, "note": "applied abc: 1 file(s) written", "written": ["a"]},
+    {**QUIET, "note": "local edits left in place: a", "kept": ["a"]},
+    {**QUIET, "note": "no longer in the pack: a", "gone": ["a"]},
+])
+def test_a_poll_that_failed_or_changed_something_prints_its_line(tmp_path, monkeypatch, capsys,
+                                                                result):
+    got = _run_with_poll(tmp_path, monkeypatch, capsys, result)
+    assert f"gban: {result['note']}" in got.err.splitlines()
+    assert result["note"] not in got.out
+
+
+def test_a_poll_that_raises_is_a_failure_and_prints_its_line(tmp_path, monkeypatch, capsys):
+    got = _run_with_poll(tmp_path, monkeypatch, capsys, RuntimeError("boom"))
+    assert "gban: poll skipped: boom" in got.err.splitlines()
+
+
+def test_outside_a_checkout_only_update_says_so(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(playbooks, "checkout", lambda p: None)
+    got = _run_with_poll(tmp_path, monkeypatch, capsys, QUIET, checkout=False)
+    assert "not inside a git checkout" not in got.err + got.out
+    got = _run_with_poll(tmp_path, monkeypatch, capsys, QUIET, verb="update", checkout=False)
+    assert "not inside a git checkout" in got.out
+
+
+@pytest.mark.parametrize("result", [
+    QUIET, {"polled": False, "failed": True, "note": "could not poll /health: down"}])
+def test_update_always_prints_the_poll_line(tmp_path, monkeypatch, capsys, result):
+    got = _run_with_poll(tmp_path, monkeypatch, capsys, result, verb="update")
+    assert f"gban: {result['note']}" in got.out.splitlines()
+
 # --- GRPH-1493: applying the pack to the checkout -------------------------------------------
 
 SKILL = ".claude/skills/graphban-work/SKILL.md"
@@ -351,8 +415,12 @@ def test_gban_doctor_prints_the_playbooks_line(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli.doctor_mod, "run", lambda *a, **k: ([], 0))
     assert cli.main(["--server", URL, "doctor", "--no-report"]) == 0
     out = capsys.readouterr()
-    assert "playbooks" in out.out and "at abc" in out.out and "just now" not in out.out
+    # A poll that was not due is not in the default view (GRPH-P151), nor counted as a pass.
+    assert "playbooks" not in out.out and "Checks: 0 passed" in out.out
     assert "last poll" not in out.err
+    assert cli.main(["--server", URL, "doctor", "--no-report", "--verbose"]) == 0
+    out = capsys.readouterr()
+    assert "playbooks" in out.out and "at abc" in out.out and "just now" not in out.out
 
 
 # --- GRPH-1506: hook files ride the pack, each to its own path -------------------------------

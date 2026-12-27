@@ -281,3 +281,150 @@ def test_library_and_sync_storage_show_the_rendered_key_after_a_retag(client, au
     assert st["report"]["conflict_details"][0]["prd_id"] == key
     ids = [p["id"] for p in out["prds"]] + out["conflict_ids"] + [r["prd_id"] for r in st["rows"]]
     assert prd.id not in ids and prd.id not in st["report"]["conflicts"]
+
+
+def test_library_lists_reference_documents_and_live_link_contracts(client, auth, db, pid):
+    """GRPH-2997: `documents_other` carries the newest reference version and each contract."""
+    from app.services import documents as doc_svc
+    from app.services import project_links as links_svc
+
+    empty = client.get("/api/specs/library", params={"project_id": pid}, headers=auth)
+    assert empty.status_code == 200 and empty.json()["documents_other"] == []
+
+    doc_svc.put_reference(db, project_id=pid, title="Runbook", body="first text")
+    newer = doc_svc.put_reference(db, project_id=pid, title="Runbook", body="second text")
+    db.add(Project(id="prj_partner", name="Partner", tag="PTN"))
+    db.commit()
+    link, _ = links_svc.create(db, from_project_id="prj_partner", to_project_id=pid, key_id=KEY)
+    put = links_svc.put_contract(db, home_project_id=pid, counterparty_project_id="prj_partner",
+                                 body="We answer within a day.")
+    contract = put["contract"]
+
+    r = client.get("/api/specs/library", params={"project_id": pid}, headers=auth)
+    assert r.status_code == 200
+    rows = r.json()["documents_other"]
+    refs = [x for x in rows if x["kind"] == "reference"]
+    assert refs == [{"kind": "reference", "id": newer["id"], "title": "Runbook", "version": 2,
+                     "content_hash": content_hash("second text"), "prd_id": None}]
+    cons = [x for x in rows if x["kind"] == "contract"]
+    assert cons == [{"kind": "contract", "id": contract["id"], "title": "Contract", "version": 1,
+                     "content_hash": content_hash("We answer within a day."),
+                     "link_id": link.id, "from_project_id": "prj_partner",
+                     "to_project_id": pid, "owner": True}]
+    # The linking end lists the same contract and does not own it.
+    other = specs_library(db, "prj_partner")
+    assert [(x["kind"], x["owner"]) for x in other] == [("contract", False)]
+    # A removed link lists nothing, though the document is kept.
+    links_svc.remove(db, from_project_id="prj_partner", to_project_id=pid, key_id=KEY)
+    after = client.get("/api/specs/library", params={"project_id": pid}, headers=auth).json()
+    assert [x["kind"] for x in after["documents_other"]] == ["reference"]
+
+
+def test_library_reference_row_names_its_prd_by_rendered_key(client, auth, db, pid):
+    """GRPH-2999: a reference filed against a PRD carries that PRD's key, as its PRD row shows it.
+
+    Retagged so the rendered key is not the frozen id: the row must carry the key."""
+    from app.services import documents as doc_svc
+    from app.services import projects as project_svc
+
+    prd = _prd(db, pid, title="Has notes")
+    doc_svc.put_reference(db, project_id=pid, title="Notes", body="n", prd_id=prd.id)
+    project_svc.retag_project(db, pid, "ZQ")
+    db.expire_all()
+    out = client.get("/api/specs/library", params={"project_id": pid}, headers=auth).json()
+    key = next(p["id"] for p in out["prds"] if p["title"] == "Has notes")
+    refs = [x for x in out["documents_other"] if x["kind"] == "reference"]
+    assert key != prd.id and [(x["title"], x["prd_id"]) for x in refs] == [("Notes", key)]
+
+
+def test_specs_search_names_each_hit_kind_and_searches_contracts_only_when_named(
+        client, auth, db, pid):
+    """GRPH-3000: `GET /specs/search` is `search_docs` over REST. `kinds` defaults to PRD
+    baselines and draft PRDs; a contract is searched only when named, and says so."""
+    from app.services import project_links as links_svc
+
+    def search(**params):
+        r = client.get("/api/specs/search", params={"project_id": pid, **params}, headers=auth)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    base = _prd(db, pid, title="Visual system")
+    _prd(db, pid, baselined=False, title="Draft",
+         body="## Okapi notes\nThe okapi grid is a draft.\n")
+    db.add(Project(id="prj_partner", name="Partner", tag="PTN"))
+    db.commit()
+    links_svc.create(db, from_project_id="prj_partner", to_project_id=pid, key_id=KEY)
+    put = links_svc.put_contract(db, home_project_id=pid, counterparty_project_id="prj_partner",
+                                 body="## Turnaround\nWe answer okapi requests within a day.")
+    contract = put["contract"]
+    ds_svc.put_preamble(db, pid, "## Tone\nThe okapi is calm.", base.id, created_by=KEY)
+
+    default = search(q="okapi")
+    assert default["kinds"] == ["prd", "draft"]
+    kinds = {h["kind"] for h in default["results"]}
+    assert "contract" not in kinds and "preamble" not in kinds
+    assert [(h["kind"], h["status"], h["heading"]) for h in default["results"]] == [
+        ("prd", "draft", "Okapi notes")]
+
+    named = search(q="okapi", kinds="contract")
+    assert [(h["kind"], h["document_id"], h["heading"]) for h in named["results"]] == [
+        ("contract", contract["id"], "Turnaround")]
+    assert "within a day" in named["results"][0]["text"]
+
+    pre = search(q="okapi", kinds="preamble,prd")
+    assert [(h["kind"], h["heading"]) for h in pre["results"]] == [("preamble", "Tone")]
+    # A baseline hit: the teal accent lives in the approved PRD, opened at its heading.
+    teal = search(q="teal accent")["results"]
+    assert [(h["kind"], h["status"], h["prd_id"], h["heading"]) for h in teal] == [
+        ("prd", "baseline", base.id, "Tokens")]
+    # The page draws a hit beside the list: a PRD hit carries its rendered key and its title,
+    # a document hit its title.
+    assert (teal[0]["prd_key"], teal[0]["title"]) == (base.key, "Visual system")
+    assert named["results"][0]["title"] == "Contract" and "prd_key" not in named["results"][0]
+    assert named["results"][0]["link_id"]
+    # `status` filters by the hit's status.
+    assert search(q="okapi", status="baseline")["results"] == []
+
+    bad = client.get("/api/specs/search", headers=auth,
+                     params={"project_id": pid, "q": "okapi", "kinds": "everything"})
+    assert bad.status_code == 422 and "everything" in bad.text
+    empty = client.get("/api/specs/search", headers=auth, params={"project_id": pid, "q": " "})
+    assert empty.status_code == 422
+
+
+def test_specs_search_default_kinds_leave_out_a_retired_baseline(client, auth, db, pid):
+    """GRPH-3148: with no `kinds`, a rebaselined PRD whose old and new baselines both match
+    returns the governing baseline only. A draft PRD is still found, and `status=superseded`
+    still reaches the retired text, so history stays searchable on request."""
+    def search(**params):
+        r = client.get("/api/specs/search", params={"project_id": pid, **params}, headers=auth)
+        assert r.status_code == 200, r.text
+        return r.json()["results"]
+
+    prd = _prd(db, pid, title="Visual system")
+    prd_svc.request_rebaseline(db, prd, reason_type="correction",
+                               reason="The accent is a deeper teal.", requested_by="agent")
+    prd_svc.update_prd(db, prd.id, outside_baseline=True,
+                       body=BODY.replace("Use the teal accent everywhere.",
+                                         "Use the deep teal accent everywhere."))
+    approve(db, prd)
+    assert len(prd_svc.baseline_chain(db, prd.id)) == 2
+    _prd(db, pid, baselined=False, title="Draft",
+         body="## Accent draft\nA teal accent, still a draft.\n")
+
+    hits = search(q="teal accent")
+    assert hits and not [h for h in hits if h["status"] == "superseded"]
+    tokens = [h for h in hits if h.get("prd_id") == prd.id]
+    assert [(h["status"], h["heading"]) for h in tokens] == [("baseline", "Tokens")]
+    assert "deep teal" in tokens[0]["text"]
+    assert ("draft", "Accent draft") in {(h["status"], h["heading"]) for h in hits}
+
+    old = search(q="teal accent", status="superseded")
+    assert old and all(h["status"] == "superseded" and h["prd_id"] == prd.id for h in old)
+    assert any(h["heading"] == "Tokens" and "deep teal" not in h["text"] for h in old)
+
+
+def specs_library(db, project_id):
+    from app.services import specs as specs_svc
+
+    return specs_svc.library(db, project_id)["documents_other"]

@@ -13,5 +13,9 @@
  * 150s is past that recorded hang. The test cap in these files sits past this
  * wait (`test.describe.configure`), so the cap is not what fails the assertion.
  * This is not a global expect budget: every other assertion keeps 5s.
+ *
+ * A page still blank after this wait is not a slow compile: `page.goto` returned, so its
+ * modules had already loaded or failed. GRPH-3033 found the failed ones; `harness-test.ts`
+ * keeps the host's network changes away from them and prints any that still fail.
  */
 export const COMPILE = { timeout: 150_000 };

@@ -218,7 +218,17 @@ function MemoryPanel() {
   );
 }
 
-function AgentChat() {
+/** What the chat is scoped to on the Live page (GRPH-2941): the filter's label, and how many
+ *  alerts that need a person sit outside it. Absent everywhere else. */
+export interface ChatScope {
+  label: string;
+  outside: number;
+}
+
+/** The project chat. The shell's rail renders it unscoped; the Live side panel passes the
+ *  filter's project and a `scope`, and the header says it is filtered, with a badge counting
+ *  the alerts outside the filter that need a person. */
+export function AgentChat({ projectId, scope }: { projectId?: string; scope?: ChatScope } = {}) {
   const [messages, setMessages] = React.useState<{ role: "agent" | "user"; text: string }[]>([
     {
       role: "agent",
@@ -230,7 +240,10 @@ function AgentChat() {
   const scrollRef = React.useRef<HTMLDivElement>(null);
 
   React.useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
+    // `scrollTop`, not `scrollTo`: the same jump, and it works where `scrollTo` is missing
+    // (jsdom), now that the chat also mounts on Live rather than only behind the rail's tab.
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [messages]);
 
   async function send(e: React.FormEvent) {
@@ -242,15 +255,19 @@ function AgentChat() {
     setInput("");
     setBusy(true);
     try {
-      await api.chatStream(text, {
-        onDelta: (delta) =>
-          setMessages((m) => {
-            const copy = [...m];
-            const last = copy[copy.length - 1];
-            copy[copy.length - 1] = { ...last, text: last.text + delta };
-            return copy;
-          }),
-      });
+      await api.chatStream(
+        text,
+        {
+          onDelta: (delta) =>
+            setMessages((m) => {
+              const copy = [...m];
+              const last = copy[copy.length - 1];
+              copy[copy.length - 1] = { ...last, text: last.text + delta };
+              return copy;
+            }),
+        },
+        projectId,
+      );
     } catch {
       setMessages((m) => {
         const copy = [...m];
@@ -264,6 +281,29 @@ function AgentChat() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
+      {scope && (
+        <div
+          data-testid="chat-header"
+          className="flex flex-none items-center gap-2 border-b border-line px-4 py-2 text-small"
+        >
+          <span className="font-semibold text-fg">Chat</span>
+          <span className="text-muted">Filtered to {scope.label}</span>
+          {scope.outside > 0 && (
+            <>
+              <span
+                data-testid="chat-outside-badge"
+                title={`${scope.outside} ${scope.outside === 1 ? "needs" : "need"} a person outside the filter`}
+                className="ml-auto rounded-full border border-st-blocked/40 px-1.5 font-mono text-st-blocked"
+              >
+                {scope.outside}
+              </span>
+              <span className="sr-only">
+                {scope.outside === 1 ? "needs" : "need"} a person outside the filter
+              </span>
+            </>
+          )}
+        </div>
+      )}
       <div ref={scrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
         {messages.map((m, i) => (
           <div key={i} className={cn("flex gap-2.5", m.role === "user" && "flex-row-reverse")}>

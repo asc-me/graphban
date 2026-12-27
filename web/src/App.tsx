@@ -20,8 +20,10 @@ import { LinksGraphView } from "@/features/links/LinksGraphView";
 import { FleetPage } from "@/features/fleet/FleetPage";
 import { OutpostsView } from "@/features/fleet/OutpostsView";
 import { McpToolsView } from "@/features/mcp/McpToolsView";
+import { ConsentView } from "@/features/oauth/ConsentView";
 import { LessonsView } from "@/features/lessons/LessonsView";
 import { HarnessView } from "@/features/harness/HarnessView";
+import { FlowView } from "@/features/flow/FlowView";
 import { ImpactView } from "@/features/impact/ImpactView";
 import { LiveView } from "@/features/live/LiveView";
 import { RunsView } from "@/features/runs/RunsView";
@@ -31,7 +33,12 @@ import { InviteAcceptPage } from "@/features/onboarding/InviteAcceptPage";
 import { PrdEditorView } from "@/features/prds/PrdEditorView";
 import { ConflictRecordView } from "@/features/prds/ConflictRecordView";
 import { SpecsLibraryView } from "@/features/prds/SpecsLibraryView";
-import { PreambleReaderView, SetConstraintsReaderView } from "@/features/prds/SpecReaderView";
+import {
+  ContractReaderView,
+  PreambleReaderView,
+  ReferenceReaderView,
+  SetConstraintsReaderView,
+} from "@/features/prds/SpecReaderView";
 import { ProfileView } from "@/features/profile/ProfileView";
 import { ProjectHome } from "@/features/projecthome/ProjectHome";
 import { useProjectCtx } from "@/features/ProjectContext";
@@ -94,6 +101,7 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["outposts", <OutpostsView />],
   ["harness", <HarnessView />],
   ["impact", <ImpactView />],
+  ["flow", <FlowView />],
   ["activity", <ActivityView />],
   ["live", <LiveView />],
   ["runs", <RunsView />],
@@ -105,6 +113,8 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["prds/conflict/:id", <ConflictRecordView />],
   ["prds/preamble", <PreambleReaderView />],
   ["prds/constraints/:setId", <SetConstraintsReaderView />],
+  ["prds/documents/:docId", <ReferenceReaderView />],
+  ["prds/contracts/:linkId", <ContractReaderView />],
   ["prds/:id", <PrdEditorView />],
   ["feedback-kit", <FeedbackKitView />],
 ];
@@ -134,6 +144,8 @@ function AuthedApp() {
       {/* Operator console lives in graphban-control. A bookmark follows it. */}
       <Route path="/admin" element={<ConsoleRedirect />} />
       <Route path="/admin/*" element={<ConsoleRedirect />} />
+      {/* MCP client approval (GRPH-3070): a page of its own, outside the app frame. */}
+      <Route path="/oauth/authorize" element={<ConsentView />} />
 
       <Route element={<AppFrame />}>
         {/* ---- the project plane ---- */}

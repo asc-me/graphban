@@ -25,6 +25,11 @@ export interface DocEntry {
   related?: DocRelated[];
 }
 
+/** The worked sketch scene shown on the Specs help page. The same text is in the
+ *  `graphban-prd` skill and `docs/prds.md`; `backend/tests/test_spec_guidance.py` asserts all
+ *  three carry it and that it parses with the server's sketch check (GRPH-P142). */
+const SKETCH_EXAMPLE = '{"shapes":[{"id":"api","kind":"rectangle","x":0,"y":0,"w":120,"h":48,"label":"API","style":{}},{"id":"db","kind":"ellipse","x":200,"y":0,"w":120,"h":48,"label":"Database","style":{}}],"arrows":[{"from":"api","to":"db","label":"reads"}]}';
+
 /** Project home. The nav calls it Dashboard in both modes; `/dashboard` redirects here (GRPH-1066). */
 const DASHBOARD_DOC: DocEntry = {
   badge: "DASHBOARD",
@@ -93,16 +98,23 @@ const CONTENT: Record<string, DocEntry> = {
     sections: [
       { num: 1, h: "Create from a template", b: "New PRD offers a Standard skeleton or Blank. Each row shows status, version, and linked items." },
       { num: 2, h: "Open to edit", b: "Click a PRD to open the split markdown editor with live preview, version history, and AI commands." },
+      { num: 3, h: "Library and search", b: "Specs lists PRDs, the preamble, design-set documents, reference documents and contracts, each kind with its count. The search box matches PRD baselines and drafts by default; name preamble, reference or contract to search those too. Every hit names its kind and opens the reader at its heading. A contract opens in the contract reader: the owning project edits it, the linking side proposes a change." },
+      { num: 4, h: "Diagrams", b: "A ```mermaid fence holds Mermaid; its first line names the diagram type. A ```sketch fence holds a JSON scene: shapes (id, kind rectangle|ellipse|diamond|text|freehand, x, y, w, h, label, style) and arrows (from, to, optional label). Example: " + SKETCH_EXAMPLE },
+      { num: 5, h: "Citations and links", b: "Write a token in prose, a list item, a heading or a diagram label: @code:backend/app/services/prds.py, @item:GRPH-12, @prd:GRPH-P1, @prd:GRPH-P1#Goals, @stack:api, @doc:DOC-7. Each is drawn as a link: checking, resolved, unresolved with its reason, or could not check. Tokens in a code span are not read. A web link is [text](https://example.com); only http and https become links." },
+      { num: 6, h: "Write feedback", b: "An agent's write of a body returns diagram_problems ({block, lang, reason} per diagram that cannot be drawn) and unresolved_citations ({token, reason} per citation that does not resolve). Empty lists mean the body was checked and nothing was found. Neither refuses the write." },
+      { num: 7, h: "Storage", b: "SPEC_STORE picks where documents are kept: local (the default folder) or s3 (an S3-compatible store). The storage panel names the adapter and, for s3, the endpoint and bucket." },
     ],
   },
 
   "spec-reader": {
     badge: "SPEC READER",
     title: "Spec reader",
-    tagline: "The preamble or a design set's constraints, opened from Specs.",
+    tagline: "The preamble, a design set's constraints, a reference document or a link's contract.",
     sections: [
       { num: 1, h: "Preamble", b: "Edit and save writes the next preamble version. Design sets pinned to the old version show as stale until they are compiled again." },
       { num: 2, h: "Set constraints", b: "Not hand-edited: a candidate body is accepted as written, by the person in this session. Compile stays refused until then, and a later change to the body returns the set to not accepted." },
+      { num: 3, h: "Reference document", b: "Read-only. Preview draws the body, diagrams included; History lists every version of the title and opens any of them. A body that is pending is said as pending. When the row's sections do not rebuild its hash, the sections are shown with a line saying so." },
+      { num: 4, h: "Contract", b: "Read-only. Either end of a project link reads the same contract. A link with no contract says so with the reason, and History shows the governing version." },
     ],
   },
 
@@ -248,7 +260,7 @@ const CONTENT: Record<string, DocEntry> = {
     title: "MCP Tools",
     tagline: "The tool surface agents call — with live metrics.",
     sections: [
-      { num: 1, h: "The surface", b: "95 live tools over a JSON-RPC endpoint (POST /api/mcp) — 40 core, which is what a read+write key with no extra tiers is shown (a read-only key does not get the write tools), the rest by tier. Each card shows its params, description, and call count." },
+      { num: 1, h: "The surface", b: "98 live tools over a JSON-RPC endpoint (POST /api/mcp) — 40 core, which is what a read+write key with no extra tiers is shown (a read-only key does not get the write tools), the rest by tier. Each card shows its params, description, and call count." },
       { num: 2, h: "Authenticate agents", b: "Mint an API key in Settings → API keys, then call the endpoint with it. Looking for API keys? is that mint — Graphban keys, not an LLM secret. A seat on Fleet is a role for one session, not a key. Every call is metered here." },
       { num: 3, h: "Where keys come from", b: "Two paths, one key shape. Mint on Settings → API keys, or provision the first one without a browser: `graphban init` runs once on a virgin instance and creates the operator, the project, and its first key — `--key-scope` and `--key-tiers` are the same axes as the mint dialog. This page is the catalog; it does not mint keys." },
       { num: 4, h: "Scope and tiers", b: "A Project-scoped key points the agent's writes at one project; a Global key is unbound, so calls pass `project_id` (or fall back to the default). The connect snippets follow the key: where the harness supports scoping (Claude Code, Grok CLI), a project key gets `--scope project` and a global key `--scope user`. Tiers (prd / codegraph / fleet / misc) decide which specialist tools the agent can SEE in its manifest — visibility, not permission: scopes and roles decide what may be called. Keys are shown once and stored only as a hash; a lost key is a new mint." },
@@ -631,7 +643,7 @@ export function docFor(pathname: string): DocEntry {
   const { path, projectRoot } = hostedView(pathname);
   if (projectRoot) return CONTENT["project-home"];
 
-  if (path === "/prds/preamble" || /^\/prds\/constraints\/[^/]+$/.test(path)) return CONTENT["spec-reader"];
+  if (path === "/prds/preamble" || /^\/prds\/(constraints|documents|contracts)\/[^/]+$/.test(path)) return CONTENT["spec-reader"];
   if (/^\/prds\/[^/]+$/.test(path)) return CONTENT["prd-editor"];
   if (/^\/lessons(?:\/[^/]+)?$/.test(path)) return CONTENT["/lessons"];
   if (path === "/home") return CONTENT["/home"];

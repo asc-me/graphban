@@ -39,6 +39,9 @@ def _why(head: str = OLD, last: str = CI_WAIT) -> str:
 def _row(*reasons: str, head: str = OLD, why: str | None = None) -> dict:
     return {"id": "GRPH-2410", "status": "review", "claimed_by": "GRPH-A0",
             "review_claimed_by": "", "branch": "gb/x", "head_commit": head,
+            # A CI-wait hold is a pull request whose suite has not landed. A row
+            # with no PR is a different wait (GRPH-2776); these fixtures have one.
+            "pr": "https://github.com/o/r/pull/2410",
             "evidence": [_note(f"GRPH-A{i + 1}", r) for i, r in enumerate(reasons)],
             "review_needs_person": why if why is not None else _why(last=reasons[-1])}
 

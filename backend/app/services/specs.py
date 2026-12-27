@@ -1,8 +1,9 @@
 """What Specs shows (GRPH-P66).
 
-`library` is the one list the Specs page reads (GRPH-1318): PRD rows, the preamble, and
-design-set documents, with each PRD's sync fact and no document bodies. `prd_facts`,
-`preamble_view`, and `design_set_view` are the Spec reader (GRPH-1319). Every write goes
+`library` is the one list the Specs page reads (GRPH-1318): PRD rows, the preamble,
+design-set documents, and (GRPH-2997) reference documents and link contracts, with each PRD's sync fact and no document bodies. `prd_facts`,
+`preamble_view`, and `design_set_view` are the Spec reader (GRPH-1319), and `reference_view`
+is its read of one reference document (GRPH-2998). Every write goes
 through the owning service (`prds`, `design_sets`, `documents`); nothing here writes.
 `sync_storage.status` may create an empty config row on its first read. That is the only
 side effect, and this module never runs a sync.
@@ -14,13 +15,15 @@ body is never returned as an empty string, because a blank reader reads as an em
 """
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app import errors
 from app.hashing import content_hash
 from app.models import DesignAcceptance, DesignSet, Document
+from app.services import citations as citations_svc
 from app.services import design_sets as design_svc
+from app.services import documents as documents_svc
 from app.services import prds as prd_svc
 from app.services import spec_pull
 
@@ -47,12 +50,14 @@ def _reassemble(doc: Document) -> str:
 
 def prd_facts(db: Session, project_id: str, prd_id: str) -> dict:
     """Hashes for the reader's header, and the PRD's design set when one exists."""
-    prd = prd_svc.get_prd(db, prd_id)
+    # Inside the project: a stored id two projects share names nobody by itself (GRPH-2537).
+    prd = prd_svc.get_prd(db, prd_id, project_ids=[project_id])
     if prd is None or prd.project_id != project_id:
         raise errors.NotFound(f"prd not found in this project: {prd_id}")
-    base = prd_svc.baseline_of(db, prd.id)
-    ds = db.scalars(select(DesignSet).where(DesignSet.prd_id == prd.id)
-                    .order_by(DesignSet.created_at.desc())).first()
+    base = prd_svc.baseline_of(db, prd.id, project_id=project_id)
+    ds = db.scalars(select(DesignSet).where(
+        DesignSet.project_id == project_id, DesignSet.prd_id == prd.id)
+        .order_by(DesignSet.created_at.desc())).first()
     return {
         "prd_id": prd.id, "status": prd.status, "version": prd.version,
         "content_hash": content_hash(prd.body or ""),
@@ -94,6 +99,60 @@ def preamble_view(db: Session, project_id: str) -> dict | None:
         "history": [{"version": r.version, "content_hash": r.content_hash,
                      "created_by": r.created_by, "governing": r.governing} for r in rows],
         "stale_sets": pinned_old,
+    }
+
+
+def _reference_text(doc: Document) -> str | None:
+    """The reference document's text, when the row's chunks rebuild it; else None.
+
+    The row keeps `documents.extract`'s sections, not the text as written, and extraction
+    drops the spacing around a heading. So two shapes are tried, and a shape counts only
+    when it hashes to the row: `documents.body_text` (a heading directly over its text), and
+    a blank line after each heading with the pieces of one long section joined back.
+    Anything else is not guessed at: the caller says `unreadable` and returns the sections.
+    """
+    chunks = sorted(doc.chunks, key=lambda c: c.ordinal)
+    merged: list[tuple[str, str]] = []
+    for c in chunks:
+        if merged and c.heading and merged[-1][0] == c.heading:
+            merged[-1] = (c.heading, f"{merged[-1][1]}\n\n{c.text}")
+        else:
+            merged.append((c.heading, c.text))
+    spaced = "\n\n".join(f"## {h}\n\n{t}" if h else t for h, t in merged)
+    for text in (documents_svc.body_text(doc), spaced):
+        if content_hash(text) == doc.content_hash:
+            return text
+    return None
+
+
+def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
+    """One reference document as the reader shows it (GRPH-2998): the body state, the body
+    when it hashes to its row, the sections the row holds, and every version of its title.
+
+    `documents.get_document` is the agent read and returns any kind. This one is the person's
+    read and serves `reference` only: a contract is read through its link, and the preamble
+    and set constraints have their own views. Another project's id, or another kind, is
+    NotFound. `history` is oldest first; `current` marks the newest version, which is the one
+    search reads, and each row's `id` opens that version here.
+    """
+    doc = db.get(Document, doc_id)
+    if doc is None or doc.project_id != project_id or doc.kind != documents_svc.REFERENCE:
+        raise errors.NotFound(f"reference document not found in this project: {doc_id}")
+    rows = list(db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == documents_svc.REFERENCE,
+        Document.set_id == doc.set_id, Document.screen == doc.screen,
+    ).order_by(Document.version)))
+    newest = rows[-1].id if rows else doc.id
+    return {
+        "id": doc.id, "kind": doc.kind, "title": doc.title, "version": doc.version,
+        "content_hash": doc.content_hash, "created_by": doc.created_by,
+        "sections": [{"heading": c.heading, "text": c.text}
+                     for c in sorted(doc.chunks, key=lambda c: c.ordinal)],
+        **_body(_reference_text(doc), doc.content_hash, doc.blob_status),
+        "history": [{"id": r.id, "version": r.version, "content_hash": r.content_hash,
+                     "created_by": r.created_by, "current": r.id == newest} for r in rows],
+        # GRPH-3008: the same `cited_by` list `get_document` returns; null while not built.
+        **citations_svc.cited_by_document(db, doc),
     }
 
 
@@ -167,8 +226,10 @@ def library(db: Session, project_id: str) -> dict:
         for d in (report.get("conflict_details") or [])
     }
     prd_rows = []
+    prd_keys: dict[str, str] = {}
     for prd in prd_svc.list_prds(db, project_id=project_id):
-        base = prd_svc.baseline_of(db, prd.id)
+        prd_keys[prd.id] = prd.key
+        base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
         state = sync_by.get(prd.id, {}).get("sync_state", "unknown")
         prd_rows.append({
             "id": prd.key,
@@ -222,4 +283,86 @@ def library(db: Session, project_id: str) -> dict:
         "documents": documents,
         "conflict_ids": [p["id"] for p in prd_rows if p["sync_state"] == "conflict"],
         "remote_prds": spec_pull.list_remote(db, project_id),
+        "documents_other": _other_documents(db, project_id, prd_keys),
     }
+
+
+def _other_documents(db: Session, project_id: str, prd_keys: dict[str, str]) -> list[dict]:
+    """Reference documents and link contracts (GRPH-2997). No bodies.
+
+    A reference row is the newest version of each title. Its `prd_id` (GRPH-2999) is the
+    rendered key of the PRD it is filed against, as the PRD rows show it, or null when it is
+    filed against no PRD of this project; the Specs page counts a PRD's references from it. A contract row is the governing
+    contract on each live link this project is an end of; `owner` is true when this project
+    holds the document (the link's `to` side). A link with no contract adds no row. A removed
+    link adds no row, even though its document is kept.
+    """
+    from app.models import ProjectLink
+    from app.services import project_links as links_svc
+
+    latest: dict[str, Document] = {}
+    for doc in db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == "reference",
+    ).order_by(Document.version)):
+        latest[doc.title] = doc
+    rows = [{
+        "kind": "reference",
+        "id": doc.id,
+        "title": doc.title,
+        "version": doc.version,
+        "content_hash": doc.content_hash,
+        "prd_id": prd_keys.get(doc.prd_id) if doc.prd_id else None,
+    } for doc in sorted(latest.values(), key=lambda d: d.title)]
+    links = db.scalars(select(ProjectLink).where(
+        or_(ProjectLink.from_project_id == project_id,
+            ProjectLink.to_project_id == project_id),
+        ProjectLink.removed_at.is_(None),
+    ).order_by(ProjectLink.id)).all()
+    for link in links:
+        doc = links_svc.load_contract(db, link, missing="soft")
+        if doc is None:
+            continue
+        rows.append({
+            "kind": "contract",
+            "id": doc.id,
+            "title": doc.title or "Contract",
+            "version": doc.version,
+            "content_hash": doc.content_hash,
+            "link_id": link.id,
+            "from_project_id": link.from_project_id,
+            "to_project_id": link.to_project_id,
+            "owner": doc.project_id == project_id,
+        })
+    return rows
+
+
+def search(db: Session, project_id: str, q: str, kinds: str | None = None,
+           status: str | None = None, top_k: int = 20) -> dict:
+    """The Specs page search box (GRPH-3000): `documents.search_docs` over REST.
+
+    `kinds` defaults to PRD baselines and draft PRDs. `preamble`, `reference` and `contract`
+    are searched only when named, and every hit carries its `kind`, so a non-governing
+    document is never read as the spec. A hit carries the document id and the heading the
+    reader opens at, plus `title` and, for a PRD, `prd_key`.
+    """
+    named = documents_svc.parse_kinds(kinds) or documents_svc.DEFAULT_SEARCH_KINDS
+    out = documents_svc.search_docs(db, project_id, q, top_k=top_k, kinds=named, status=status)
+    # What the page needs to draw a hit beside the list: the PRD's rendered key (the id its
+    # row and its reader route use) and the document's title. `search_docs` carries neither.
+    from app.models import Prd
+
+    prds: dict[str, Prd | None] = {}
+    docs: dict[str, Document | None] = {}
+    for hit in out["results"]:
+        prd_id, doc_id = hit.get("prd_id"), hit.get("document_id")
+        if prd_id:
+            if prd_id not in prds:
+                prds[prd_id] = db.get(Prd, prd_id)
+            if prds[prd_id] is not None:
+                hit["prd_key"], hit["title"] = prds[prd_id].key, prds[prd_id].title
+        elif doc_id:
+            if doc_id not in docs:
+                docs[doc_id] = db.get(Document, doc_id)
+            if docs[doc_id] is not None:
+                hit["title"] = docs[doc_id].title
+    return out

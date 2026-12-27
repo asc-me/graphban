@@ -283,10 +283,11 @@ def test_no_doc_presents_the_railway_deployment_as_the_product(tmp_path):
 
 def test_the_remote_runbook_says_a_prd_watcher_starts_only_opted_in_prds():
     """GRPH-2558. `until --on prd-approved` exiting 0 is not a drain of every approved
-    PRD. The runbook's standing-watcher section has to say the three things an operator
-    misread: `--cap` is required, a cycle starts a drain only for an approved opted-in
-    PRD with tasks filed, and a cycle that starts nothing exits 0 into the `--every` gap
-    while the unit is not a live process.
+    PRD. The runbook's standing-watcher section has to say what an operator misread:
+    `--cap` is optional (GRPH-2750) and the lower of it and the org's limit binds, a
+    cycle starts a drain only for an approved opted-in PRD with tasks filed, and a
+    cycle that starts nothing exits 0 into the `--every` gap while the unit is not a
+    live process.
 
     The section is sliced out of the file. Phrases that also appear later (`idle between
     runs`) must not satisfy this on their own.
@@ -300,7 +301,13 @@ def test_the_remote_runbook_says_a_prd_watcher_starts_only_opted_in_prds():
     section = doc[start:end]
 
     assert "--on prd-approved" in section
-    assert "--cap TOKENS` is required with `--on`, and it has no default" in section
+    example = section[section.index("```bash"):section.index("```", section.index("```bash") + 3)]
+    assert "--cap" not in example
+    assert "50000000" not in section
+    prose = " ".join(section.split())
+    assert "--cap TOKENS` is optional" in prose
+    assert "the lower of it and the org's limit binds" in prose
+    assert "is required with `--on`" not in prose
     assert "has `watcher_opt_in` set, and" in section
     assert "has tasks filed" in section
     assert "A cycle that starts nothing exits 0." in section

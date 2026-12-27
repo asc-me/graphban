@@ -310,6 +310,8 @@ def test_this_repository_declares_how_a_fresh_worktree_is_built():
     commands = data["setup"]["commands"]
 
     assert isinstance(commands, list), "a list, because D4 means there is no shell"
+    # An entry may be `{run, cwd}` (GRPH-2974); the checks below read its command string.
+    commands = [c["run"] if isinstance(c, dict) else c for c in commands]
     assert any("uv venv" in c for c in commands), "nothing here creates the interpreter"
 
     # The path the test command needs, resolved the way `load` resolves it: relative to

@@ -20,15 +20,16 @@ from app.models import AssistantProposedAction, AssistantThread, Item, Prd, utcn
 from app.providers.toolcall import ToolCall, ToolResult
 from app.security import authz
 from app.services import assistant_tools as at
+from app.services import diagram_edit
 from app.services import events as events_svc
 
-_REVERTIBLE = {"update_item", "update_prd", "grill_apply"}  # tools whose prior_value can be re-applied
+_REVERTIBLE = {"update_item", "update_prd", "grill_apply", "edit_diagram"}  # prior_value can be re-applied
 
 
-def _ctx(db: Session, thread: AssistantThread, user_id: str) -> at.ToolContext:
+def _ctx(db: Session, thread: AssistantThread, user_id: str, defer=None) -> at.ToolContext:
     return at.ToolContext(db=db, user_id=user_id, project_id=thread.project_id,
                           entity_type=thread.entity_type, entity_id=thread.entity_id,
-                          thread_id=thread.id)
+                          thread_id=thread.id, defer=defer)
 
 
 def process_call(
@@ -49,6 +50,12 @@ def process_call(
                           content=f"{call.name} is not available on a {ctx.entity_type} thread"), None
     if not authz.can_write(db, user_id, thread.project_id):
         return ToolResult(id=call.id, content="not authorized to write in this project", is_error=True), None
+    # A diagram edit that cannot be drawn is not staged. An empty proposal would read as a
+    # change that is not there.
+    if call.name == "edit_diagram":
+        problem = diagram_edit.refusal(db, thread.entity_type, thread.entity_id, call.input or {})
+        if problem:
+            return ToolResult(id=call.id, content=problem, is_error=True), None
     action = stage(db, thread, call)
     return ToolResult(id=call.id, content=f"Proposed (awaiting your approval): {action.summary}"), action
 
@@ -85,7 +92,8 @@ def list_pending(db: Session, thread_id: str) -> list[AssistantProposedAction]:
     return [a for a in _thread_actions(db, thread_id) if a.status == "pending"]
 
 
-def apply(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantProposedAction | None, str]:
+def apply(db: Session, action_id: str, *, user_id: str,
+          defer=None) -> tuple[AssistantProposedAction | None, str]:
     """Execute a pending proposal: authz-re-checked, prior value captured, audited. Returns
     (action, result_text). Non-pending or unauthorized → an error string, no state change."""
     action = db.get(AssistantProposedAction, action_id)
@@ -94,7 +102,7 @@ def apply(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantPropos
     if action.status != "pending":
         return action, f"already {action.status}"
     thread = db.get(AssistantThread, action.thread_id)
-    ctx = _ctx(db, thread, user_id)
+    ctx = _ctx(db, thread, user_id, defer)
 
     prior = _capture_prior(db, ctx, action)  # snapshot BEFORE the change, for revert
     result = at.dispatch(ctx, ToolCall(id=action.id, name=action.tool, input=action.args))
@@ -136,8 +144,13 @@ def revert(db: Session, action_id: str, *, user_id: str) -> tuple[AssistantPropo
         return action, f"{action.tool} is not revertible"
     thread = db.get(AssistantThread, action.thread_id)
     ctx = _ctx(db, thread, user_id)
-    # grill_apply rewrote the body via synthesis; undo it with a plain body restore.
-    revert_tool = "update_prd" if action.tool == "grill_apply" else action.tool
+    # grill_apply and edit_diagram rewrote the body; undo them with a plain field restore.
+    if action.tool == "grill_apply":
+        revert_tool = "update_prd"
+    elif action.tool == "edit_diagram":
+        revert_tool = "update_prd" if thread.entity_type == "prd" else "update_item"
+    else:
+        revert_tool = action.tool
     result = at.dispatch(ctx, ToolCall(id=action.id, name=revert_tool, input=action.prior_value))
     if result.is_error:
         return action, result.content
@@ -177,6 +190,15 @@ def _capture_prior(db: Session, ctx: at.ToolContext, action: AssistantProposedAc
         prd = db.get(Prd, ctx.entity_id)
         if prd:
             return {"body": prd.body}
+    elif action.tool == "edit_diagram":
+        if ctx.entity_type == "prd":
+            prd = db.get(Prd, ctx.entity_id)
+            if prd:
+                return {"body": prd.body}
+        else:
+            item = db.get(Item, ctx.entity_id)
+            if item:
+                return {"description": item.description}
     return None
 
 
@@ -198,4 +220,12 @@ def _summarize(thread: AssistantThread, call: ToolCall) -> str:
         return f"Decompose PRD {thread.entity_id} into tracked tasks"
     if call.name == "grill_apply":
         return f"Rewrite PRD {thread.entity_id} body from this conversation"
+    if call.name == "edit_diagram":
+        convert = str(args.get("convert") or "").strip()
+        if convert == "sketch_to_mermaid":
+            return f"Convert the sketch in {thread.entity_id} to a Mermaid flowchart"
+        if convert == "mermaid_to_sketch":
+            return f"Convert the Mermaid diagram in {thread.entity_id} to a sketch"
+        lang = str(args.get("lang") or "diagram").strip() or "diagram"
+        return f"Change the {lang} diagram in {thread.entity_id}"
     return f"{call.name}({args})"

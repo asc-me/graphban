@@ -10,8 +10,8 @@
 import * as React from "react";
 
 import { Button } from "@/components/ui/button";
-import { useHttpsNames, useHttpsStatus } from "@/lib/queries";
-import type { HttpsStatus } from "@/lib/api";
+import { useHttpsNames, useHttpsSignin, useHttpsStatus } from "@/lib/queries";
+import type { HttpsStatus, McpSignin } from "@/lib/api";
 import { BringYourOwn, LetsEncrypt, RedirectSwitch } from "@/features/settings/https/CertificateSections";
 
 // There is no "untrusted" state on purpose. A browser gives a page no way to tell a refused
@@ -133,6 +133,7 @@ function HttpsBody({ data }: { data: HttpsStatus }) {
 
       <TrustDevice address={address} refused={refused} onCheck={check} caPath={data.ca_certificate_path} />
       <Names data={data} />
+      {data.signin ? <SigninAddress signin={data.signin} /> : null}
 
 <BringYourOwn custom={data.custom} />
       <LetsEncrypt custom={data.custom} />
@@ -232,6 +233,46 @@ function Names({ data }: { data: HttpsStatus }) {
           The certificate was reissued with the new list. Devices that trust the box keep trusting it.
         </p>
       ) : null}
+    </section>
+  );
+}
+
+/** The one address MCP clients sign in at (GRPH-3068, P148 Discovery). Every address the box
+ *  hands a signing-in client is built from it, never from the address a request came in on. */
+export function SigninAddress({ signin }: { signin: McpSignin }) {
+  const save = useHttpsSignin();
+  const [value, setValue] = React.useState(signin.chosen);
+  React.useEffect(() => setValue(signin.chosen), [signin.chosen]);
+  const err = save.error as Error | null;
+  return (
+    <section aria-label="MCP sign-in address" className="space-y-2">
+      <h3 className="text-lead font-semibold">MCP sign-in address</h3>
+      {signin.enabled ? (
+        <p className="text-[13px] text-fg-2" data-testid="signin-on">
+          MCP clients that connect by address sign in at{" "}
+          <code className="font-mono text-fg">{signin.mcp_url}</code>. API keys keep working over plain HTTP.
+        </p>
+      ) : (
+        <p className="text-[13px] text-fg-2" data-testid="signin-off">
+          Sign-in is off: {signin.reason}
+        </p>
+      )}
+      <form className="flex gap-2" onSubmit={(e) => {
+        e.preventDefault();
+        save.mutate(value.trim());
+      }}>
+        <input aria-label="Sign-in address" className="flex-1 rounded border border-control bg-transparent px-2 py-1 text-[13px]"
+          value={value} onChange={(e) => setValue(e.target.value)}
+          placeholder={signin.reported ?? "https://box.example.com:8443"} />
+        <Button type="submit" disabled={save.isPending}>Save</Button>
+      </form>
+      <p className="text-[12px] text-muted">
+        {signin.reported
+          ? <>Leave it empty to use the HTTPS address this box reports, {signin.reported}.</>
+          : <>Leave it empty to use the box's HTTPS address once it has one.</>}{" "}
+        With the box's own certificate, the machine that runs the client must trust it once.
+      </p>
+      {err ? <p role="alert" className="text-[13px] text-danger">{err.message}</p> : null}
     </section>
   );
 }

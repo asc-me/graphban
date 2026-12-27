@@ -105,7 +105,9 @@ class Coordinator:
         return cls(
             client=Graphban(
                 base_url=base_url, api_key=api_key,
-                allowed=allowed if allowed is not None else WORKER_TOOLS, **kw,
+                allowed=allowed if allowed is not None else WORKER_TOOLS,
+                # The model's own reads keep the brief (GRPH-2791).
+                light_reads=False, **kw,
             ),
             item_id=item_id,
             agent_id=agent_id,

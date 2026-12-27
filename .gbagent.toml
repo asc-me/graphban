@@ -27,5 +27,9 @@ commands = [
     # GRPH-870 added this hook to prevent — skips it and reports green from an unbuilt
     # tree. `--frozen-lockfile` because web/ is pnpm-locked and a plain install drifts
     # transitives. Measured 1s: pnpm hardlinks from its content-addressable store.
-    "pnpm --dir web install --frozen-lockfile",
+    # Runs IN web/ (GRPH-2991), not `pnpm --dir web` from the root: corepack reads the pnpm
+    # pin from the directory it starts in, and the root has no package.json. The `{run, cwd}`
+    # table form is read from graphban-fleet 0.18.78rc17 (GRPH-2974); an older gbfleet
+    # refuses this file.
+    { run = "pnpm install --frozen-lockfile", cwd = "web" },
 ]

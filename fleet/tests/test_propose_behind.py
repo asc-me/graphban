@@ -280,3 +280,63 @@ def test_a_split_branch_does_not_carry_the_behind_note_onto_its_per_item_prs(tmp
     assert len(opened) == 2, (wave.proposed, wave.failures)
     for body in opened:
         assert "behind" not in body, body
+
+
+def test_a_conflict_the_next_attempt_merged_away_no_longer_refuses(tmp_path, opened):
+    """GRPH-2839. One wave spans every attempt a drain makes at an item. The next attempt
+    merged the trunk and resolved the conflict; the old finding still refused its PR and
+    sent the item back to `next` for a conflict that was gone.
+
+    Sabotage: drop the `found.pop` loop in `_note_staleness` and this fails.
+    """
+    origin, repo, base = _remote_repo(tmp_path)
+    _on_branch(repo, {"a.txt": "BRANCH\nline2\nline3\n"}, "GRPH-1: edit line 1")
+    _trunk_moves(origin, tmp_path, {"a.txt": "MAIN\nline2\nline3\n"}, "edit line 1 too")
+    wave = _measured(repo, base)
+    assert "gb/w-1" in wave.behind_conflict
+
+    _git(repo, *_CFG, "merge", "-q", "-X", "ours", "origin/main")
+    trunk = _git(repo, "rev-parse", "origin/main").strip()
+    _note_staleness(wave, Worktree(path=repo, branch="gb/w-1", repo=repo, base=trunk))
+    ledger = _Ledger()
+    propose_branch(wave, repo, "gb/w-1", ["GRPH-1"], client=ledger)
+
+    assert opened, wave.proposed.get("gb/w-1")
+    assert "gb/w-1" not in wave.stale
+    assert not [p for p in ledger.posted if p["kind"] == "behind_conflict"]
+
+
+def test_a_new_conflict_is_refused_after_an_earlier_clean_finding(tmp_path, opened):
+    """The other direction: a "merges clean" note about an earlier trunk must not pass a
+    branch that conflicts with the trunk as it is now."""
+    origin, repo, base = _remote_repo(tmp_path)
+    _on_branch(repo, {"a.txt": "BRANCH\nline2\nline3\n"}, "GRPH-1: edit line 1")
+    _trunk_moves(origin, tmp_path, {"c.txt": "trunk\n"}, "unrelated")
+    wave = _measured(repo, base)
+    assert "gb/w-1" in wave.behind_clean
+
+    other = tmp_path / "other"
+    (other / "a.txt").write_text("MAIN\nline2\nline3\n")
+    _git(other, *_CFG, "commit", "-qam", "edit line 1 too")
+    _git(other, "push", "-q", "origin", "main")
+    _git(repo, "fetch", "-q", "origin")
+    _note_staleness(wave, Worktree(path=repo, branch="gb/w-1", repo=repo, base=base))
+    propose_branch(wave, repo, "gb/w-1", ["GRPH-1"], client=_Ledger())
+
+    assert opened == []
+    assert "merge-tree conflicts in a.txt" in wave.proposed["gb/w-1"].reason
+
+
+def test_a_finding_is_kept_when_the_trunk_cannot_be_asked(tmp_path, opened):
+    """"Could not ask" does not clear a known conflict."""
+    origin, repo, base = _remote_repo(tmp_path)
+    _on_branch(repo, {"a.txt": "BRANCH\nline2\nline3\n"}, "GRPH-1: edit line 1")
+    _trunk_moves(origin, tmp_path, {"a.txt": "MAIN\nline2\nline3\n"}, "edit line 1 too")
+    wave = _measured(repo, base)
+    wave.stale_unmeasured = "could not fetch origin/main"
+
+    _note_staleness(wave, Worktree(path=repo, branch="gb/w-1", repo=repo, base=base))
+
+    assert "gb/w-1" in wave.behind_conflict
+    propose_branch(wave, repo, "gb/w-1", ["GRPH-1"], client=_Ledger())
+    assert opened == []

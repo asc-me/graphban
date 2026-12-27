@@ -1,6 +1,6 @@
 """Shared fixtures.
 
-**The schema is built once per session. Each test is a snapshot restore, not a truncate.**
+**The schema is built once per session. Database tests restore a snapshot.**
 
 It used to be rebuilt per test — `drop_all` plus a dropped `alembic_version`, so the
 lifespan re-ran the entire migration chain for every test. Truncating instead cut that
@@ -20,6 +20,7 @@ seen the prototype dataset (the lifespan seeds). A test that does not has always
 an empty database. The copy also subsumes schema repair: a test that downgrades and
 fails used to leave the schema behind; the next test replaces the whole database.
 """
+import contextlib
 import os
 
 # Must be set before app modules import settings. setdefault so CI can point the
@@ -149,6 +150,29 @@ _database_per_worker()
 from tests.dbnames import claim_sqlite  # noqa: E402
 
 claim_sqlite(os.environ["DATABASE_URL"])
+
+
+# A test database is thrown away, so it never needs to survive a power cut. SQLite's default
+# (synchronous=FULL) waits for the disk on every commit, and the suite commits constantly.
+# Measured 2026-12-24 on ms-s1-ubt with 5-6 SQLite shards running: 63-152 ms a commit at FULL,
+# 0.02-0.03 ms at OFF. Every SQLite shard that started there between 21:04 and 21:22 UTC hit
+# its 15-minute bound. OFF skips only the wait: locking, transactions, rollback and
+# constraints are unchanged. Tests only — `app/db.py` leaves the default for a real database.
+def _sqlite_tests_do_not_wait_for_the_disk() -> None:
+    import sqlite3
+
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    # On the class, before `app.db` is imported: it covers the app's engine and any engine a
+    # test makes for itself.
+    @event.listens_for(Engine, "connect")
+    def _synchronous_off(dbapi_connection, _record):
+        if isinstance(dbapi_connection, sqlite3.Connection):
+            dbapi_connection.execute("PRAGMA synchronous=OFF")
+
+
+_sqlite_tests_do_not_wait_for_the_disk()
 import pytest
 from fastapi.testclient import TestClient
 
@@ -176,7 +200,11 @@ def pytest_configure(config):
     # stack and the running test. A no-op otherwise. See tests/stackdump.py.
     config.pluginmanager.import_plugin("tests.stackdump")
     config.addinivalue_line(
+        "markers", "pure: skip the per-test snapshot and refuse database connections")
+    config.addinivalue_line(
         "markers", "sign_off_gate: run `review.sign_off_before_done` as production does (on)")
+    config.addinivalue_line(
+        "markers", "outside_review_switch: run `review.outside_review` as production does (off)")
 
 
 def pytest_collection_modifyitems(config, items):
@@ -278,6 +306,17 @@ def _reset_rate_limit():
 
 
 @pytest.fixture(autouse=True)
+def _recommendations_shown_first(monkeypatch):
+    # GRPH-3111: one recommendation in five is hidden until the person answers, drawn at random
+    # when it is recorded. Tests that read the text must not flake on that draw; the ones that
+    # test answering first set `_draw_answer_first` themselves.
+    from app.services import rulings
+
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: False)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _forget_held_waiting():
     # GRPH-2352: the Triage waiting count is held in-process per project, keyed on a
     # fingerprint of the project's rows. Every test restores the same template, so two tests
@@ -285,6 +324,19 @@ def _forget_held_waiting():
     from app.services import triage
 
     triage.forget_held_waiting()
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _forget_measured_cache():
+    # GRPH-2792: `measured` and `probe_suggestions` are held in-process per project, keyed
+    # on a watermark of the project's attempts. Every test restores the same template, so
+    # two tests can share a watermark — drop the memo so one test never reads another's
+    # matrix. Rollups and priors are not in the watermark; a restored database must not
+    # keep the previous test's cells for the ceiling.
+    from app.services import delegation
+
+    delegation.forget_measured_cache()
     yield
 
 
@@ -311,6 +363,24 @@ def _no_sign_off_gate(monkeypatch, request):
         from app.services import rule_toggles
 
         monkeypatch.setattr(rule_toggles, "sign_off_before_done", lambda db, project_id: False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _outside_review_on(monkeypatch, request):
+    # GRPH-3053: production refuses `request_review` until a signed-in owner or admin turns on
+    # the project's `review.outside_review` rule, and a box whose pack does not carry the rule
+    # (this suite's) reads it as off. Most tests of outside review ask for one to exercise what
+    # happens after it is accepted, so the suite runs as a project that turned the rule on and
+    # listed no package sites. Tests ABOUT the switch mark themselves `outside_review_switch`
+    # and get the real default (off).
+    if request.node.get_closest_marker("outside_review_switch") is None:
+        from app.services import rule_toggles
+
+        monkeypatch.setattr(rule_toggles, "outside_review_on",
+                            lambda db, project_id: bool(project_id))
+        monkeypatch.setattr(rule_toggles, "outside_review_package_sites",
+                            lambda db, project_id: [])
     yield
 
 
@@ -551,9 +621,78 @@ def _schema():
     _drop_worker_database()
 
 
+_PURE_REFUSED = "Database access in a pure test"
+
+
+class _Refusals:
+    """The database calls one armed guard refused, each as `(seam, thread name)`."""
+
+    def __init__(self):
+        self._seen: list[tuple[str, str]] = []
+
+    def add(self, seam: str) -> None:
+        import threading
+
+        self._seen.append((seam, threading.current_thread().name))
+
+    def take(self) -> list[str]:
+        """The seams refused since the last call, in order, and forget them.
+
+        A test that provokes a refusal on purpose takes it; one left at the end of the
+        test fails it."""
+        seen, self._seen = self._seen, []
+        return [seam for seam, _ in seen]
+
+    def left(self) -> list[str]:
+        return [f"{seam} in {thread}" for seam, thread in self._seen]
+
+
+@contextlib.contextmanager
+def _database_refused():
+    """Refuse every database connection until exit, then fail for a refusal nobody took.
+
+    Blocks the pool and direct calls to either driver. `Pool.connect` is the one that
+    matters for a connection ALREADY in the pool: checking it out never calls a driver,
+    so without it a pure test reads the rows the test before it committed.
+
+    The refusal raises `pytest.fail` where the call was made. That fails the test only
+    when the caller is the test's own thread and nothing in between catches it: a worker
+    thread ends with a warning, and `decompose._work` catches BaseException, so the
+    mislabelled test stayed green (GRPH-2951 bounce). Each refusal is therefore recorded
+    too and the exit fails for any still there, as `noresolver.take()` does with
+    `_no_name_resolution` for a swallowed lookup.
+    """
+    import sqlite3
+
+    import psycopg
+    from sqlalchemy.pool import Pool
+
+    refusals = _Refusals()
+
+    def refuse(seam):
+        def refused(*args, **kwargs):
+            refusals.add(seam)
+            pytest.fail(f"{_PURE_REFUSED} ({seam}). Remove @pytest.mark.pure to restore a snapshot.")
+
+        return refused
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Pool, "connect", refuse("Pool.connect"))
+        patch.setattr(sqlite3, "connect", refuse("sqlite3.connect"))
+        patch.setattr(sqlite3.dbapi2, "connect", refuse("sqlite3.dbapi2.connect"))
+        patch.setattr(psycopg, "connect", refuse("psycopg.connect"))
+        yield refusals
+    left = refusals.left()
+    if left:
+        pytest.fail(
+            f"{_PURE_REFUSED}: {left} was refused and the refusal did not fail the test. "
+            "It was made off the test's thread, or something caught it. "
+            "Remove @pytest.mark.pure to restore a snapshot.", pytrace=False)
+
+
 @pytest.fixture(autouse=True)
 def _clean_database(_schema, request):
-    """Every test starts against a known database — not only the ones asking for `client`.
+    """Every test with database access starts against a known database.
 
     Autouse because the alternative is an invariant held by convention. Before the schema
     was hoisted, a test that reached the database WITHOUT `client` found no tables at all
@@ -577,10 +716,34 @@ def _clean_database(_schema, request):
     from app.db import engine
     from tests.dbnames import template_name
 
+    # GRPH-2951: only explicitly audited tests can skip the copy. Fixture names
+    # alone cannot tell us whether a test opens a session in its body, so database
+    # access is refused for the whole test, including dependent fixtures and their
+    # teardown, and a refusal the test did not take fails it here.
+    if request.node.get_closest_marker("pure"):
+        with _database_refused() as refusals:
+            yield refusals
+        return
+
     live = engine.url.database
     seeded = "client" in request.fixturenames
     _copy_database(template_name(live, _TMPL_SEEDED if seeded else _TMPL_EMPTY), live)
-    yield
+    yield None
+
+
+@pytest.fixture()
+def database_refusals(_clean_database):
+    """What the running pure test's guard refused. A test that provokes a refusal on
+    purpose calls `.take()`; any other refusal fails the test when it ends."""
+    assert _clean_database is not None, "database_refusals is for a @pytest.mark.pure test"
+    return _clean_database
+
+
+@pytest.fixture()
+def refuse_database():
+    """The pure guard as a context manager, for a test that has to reach the database
+    first (to leave a connection in the pool) or has to see the guard's exit fail."""
+    return _database_refused
 
 
 @pytest.fixture()

@@ -1,0 +1,8 @@
+exit 1
+--- stdout
+--- stderr
+gban setup changed nothing.
+
+Needs attention:
+  - project not found: 'nothing-here', from --project, is no project you can read
+    fix: set --project to a project's id or tag. You can read: core

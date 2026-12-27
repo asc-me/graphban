@@ -232,8 +232,8 @@ def test_the_byte_budget_holds_the_next_entity_until_the_window_moves(db, monkey
     _dirty(db, first, T0)
     _dirty(db, second, T0)
     records = [payload.entity(db, "item", item.key) for item in (first, second)]
-    alone = [flush.gzip_size([record]) for record in records]
-    pair = flush.gzip_size(records)
+    alone = [flush.body_size([record]) for record in records]
+    pair = flush.body_size(records)
     # The ceiling fits either entity on its own and does not fit the pair.
     # Pinning it to the smaller one leaves the larger dirty forever.
     limit = max(alone)
@@ -519,7 +519,7 @@ def test_an_entity_too_big_for_an_empty_minute_parks_and_the_rest_still_flush(db
     small = _item(db, "small")
     _dirty(db, big, T0)
     _dirty(db, small, T0)
-    assert flush.gzip_size([payload.entity(db, "item", big.key)]) > BYTE_BUDGET
+    assert flush.body_size([payload.entity(db, "item", big.key)]) > BYTE_BUDGET
     assert box.at(DUE) == 1
     assert _row(db, small) is None and _manifest(db, small) is not None
     parked = _row(db, big)

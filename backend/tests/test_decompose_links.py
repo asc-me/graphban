@@ -6,6 +6,7 @@ words on spaces, hyphens, underscores and slashes only, so the em dash between "
 "Per" stopped the match and both came back with `depends_on: []`.
 """
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 _S1 = "7. S1 — Per-job decider resolution"
 _S2 = "8. S2 — Grill grading on the decider"
@@ -25,7 +26,7 @@ def _body(s2_text: str) -> str:
 def _dry(client, auth, body):
     prd = client.post("/api/prds", json={"title": "Decider", "body": body},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}
 
 
@@ -134,7 +135,7 @@ def test_p106_shape_bridge_owns_the_harness_create_and_nothing_waits_on_scope(
         code_graph.describe_code(db, project_id=pid, nodes=_P106_GRAPH, edges=[])
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     # GRPH-2433: carried as framing, not filed blocked.
     assert _SCOPE not in by and dry["framing_carried"] == [_SCOPE]
@@ -230,7 +231,7 @@ def test_decompose_reports_an_unowned_create_rather_than_assigning_it(
     monkeypatch.setattr(prd_svc, "propose_touchpoints", fake)
     prd = client.post("/api/prds", json={"title": "Widgets", "body": _UNOWNED_PRD},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert {"Scope and decisions", "Notes"} <= set(dry["no_acceptance"])
     assert [(u["path"], sorted(u["sections"])) for u in dry["unowned_creates"]] == [
         ("cli/src/gban/widget.py", ["Notes", "Scope and decisions"])]
@@ -279,7 +280,7 @@ def test_a_clauseless_section_stating_the_path_still_never_owns_the_create(
         code_graph.describe_code(db, project_id=pid, nodes=_P106_GRAPH[:1], edges=[])
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     # GRPH-2433: a clause-less decisions list the other sections build is carried as
     # framing, never filed, so it cannot own the create either.
@@ -342,7 +343,7 @@ def test_a_section_whose_clauses_were_all_built_is_clauseless_for_links(
 
     prd = client.post("/api/prds", json={"title": "Widgets", "body": _BUILT_PRD},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert set(by) == {_STORE, "Reader"}
     assert by[_STORE]["blocked"] is True
@@ -386,7 +387,7 @@ def _p107_s3(client, auth, monkeypatch, s3_text):
         ], edges=[{"src": _TIER_TEST, "dst": _DELEGATION, "type": "imports"}])
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}[_SCORER]
 
 
@@ -522,26 +523,32 @@ _P2_LATER = ["Citations", "Rendering and failure states", "Editing as text",
 
 
 #: GRPH-2731. Approved specs names the three editors by role ("the text editor, the
-#: visual editor and an approved chat proposal", in its clause) and must depend on each,
+#: visual editor and an approved chat proposal", in its clause) and must wait on each,
 #: not only on Diagram blocks. Visual editor and Chat editing name "the text editor" /
 #: "the text diff" and depend on Editing as text.
 _P2_EXPECTED = {
     "Citations": ["Diagram blocks"],
-    "Rendering and failure states": ["Diagram blocks"],
-    "Editing as text": ["Diagram blocks"],
+    # GRPH-2751. Rendering shares `web/src/lib/markdown.tsx` with Citations and
+    # neither already depended on the other, so the later section waits.
+    "Rendering and failure states": ["Diagram blocks", "Citations"],
+    "Editing as text": ["Diagram blocks", "Citations", "Rendering and failure states"],
     "Visual editor": ["Editing as text", "Diagram blocks"],
-    "Chat editing": ["Editing as text", "Diagram blocks"],
-    "Approved specs": ["Editing as text", "Visual editor", "Chat editing", "Diagram blocks"],
+    "Chat editing": ["Editing as text", "Diagram blocks", "Visual editor"],
+    # GRPH-2894. "the visual editor" in lowercase prose is not a reference to the section,
+    # so Visual editor is waited on through Chat editing, which depends on it.
+    "Approved specs": ["Editing as text", "Chat editing", "Diagram blocks"],
 }
 
 
 def test_p2_every_later_section_depends_on_diagram_blocks(client, auth, monkeypatch):
     """Replay GRPH-P2: each section acting on a diagram block depends on Diagram blocks,
-    and Approved specs also depends on the three editor sections it builds on."""
+    and Approved specs also waits on the three editor sections it builds on.
+    Sections that share a file and were otherwise unordered also wait on the earlier
+    one (GRPH-2751)."""
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
     prd = client.post("/api/prds", json={"title": "Diagrams in specs", "body": _P2_BODY},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert "Diagram blocks" in by
     assert by["Diagram blocks"]["depends_on"] == []
@@ -551,9 +558,7 @@ def test_p2_every_later_section_depends_on_diagram_blocks(client, auth, monkeypa
         blocks = next(d for d in deps if d["section"] == "Diagram blocks")
         assert "introduces" in blocks["why"], blocks
     approved = {d["section"]: d for d in by["Approved specs"]["depends_on"]}
-    assert {"Editing as text", "Visual editor", "Chat editing"} <= set(approved)
     assert "subject" in approved["Editing as text"]["why"]
-    assert "heading" in approved["Visual editor"]["why"]
     assert "subject" in approved["Chat editing"]["why"]
     assert dry["link_cycles"] == []
 
@@ -592,7 +597,7 @@ def test_a_first_section_introducing_a_name_links_every_later_section(client, au
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
     prd = client.post("/api/prds", json={"title": "Diagrams", "body": _INTRO_PRD},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert by["Diagram blocks"]["depends_on"] == []
     for section in ("Citations", "Visual editor"):
@@ -768,3 +773,185 @@ def test_a_heading_inside_a_longer_heading_names_the_longer_section():
     edges, _ = prd_svc.propose_section_links(order, bodies, set(order))
     assert [(e["section"], e["depends_on"]) for e in edges] == [("Auth tokens", "Auth")]
 
+
+
+# GRPH-2808. GRPH-P136's connector sections are headed GitHub, GitLab and Origin.
+
+def _p136(client, auth, monkeypatch, edit=lambda body: body):
+    from pathlib import Path
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    path = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P136.md"
+    body = edit(path.read_text(encoding="utf-8").split("\n\n", 1)[1])
+    prd = client.post("/api/prds", json={"title": "P136", "body": body}, headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
+    return dry, {p["section"]: {d["section"]: d["why"] for d in p["depends_on"]}
+                 for p in dry["proposals"]}
+
+
+def test_p136_a_connector_named_in_passing_is_not_a_dependency(client, auth, monkeypatch):
+    """Sabotage: match a product heading with `_heading_matcher` again, and
+    "Publishing and pulling" depends on all three connectors with four cycles cut."""
+    dry, deps = _p136(client, auth, monkeypatch)
+    connectors = {"GitHub", "GitLab", "Origin"}
+    assert not connectors & set(deps["Publishing and pulling"]), deps
+    for section, on in deps.items():
+        named = {t for t, why in on.items() if t in connectors and "heading" in why}
+        assert not named, (section, on)
+    assert dry["link_cycles"] == []
+    # "This section seats that App on the installation record" is lowercase prose, so it is
+    # not a reference to the section headed `The installation` either (GRPH-2894).
+    assert "The installation" not in deps["GitHub"]
+
+
+def test_p136_a_reference_to_the_connector_section_still_links(client, auth, monkeypatch):
+    def edit(body):
+        old = "`gbfleet` and `ci_pull` are the callers."
+        assert old in body
+        return body.replace(old, f"{old} They use the token from the GitLab section.")
+
+    _dry_run, deps = _p136(client, auth, monkeypatch, edit)
+    assert deps["Drains and CI"]["GitLab"] == 'body names the section heading "GitLab"'
+    assert "Origin" not in deps["Drains and CI"]
+
+
+def _section_targets(texts):
+    edges, _skipped = prd_svc.propose_section_links(list(texts), texts, set(texts))
+    return {(e["section"], e["depends_on"]) for e in edges}
+
+
+def test_a_product_heading_links_only_where_the_section_is_cited():
+    base = {"Record": "The connector is `github` or `origin`.", "GitHub": "An App.",
+            "Origin": "A key.", "Auth tokens": "Issue them."}
+    for text in ("GitHub and Origin mint for one hour.", "It verifies, as GitHub does.",
+                 "The Origin API is called.", "`github` is the connector."):
+        assert not {t for s, t in _section_targets({**base, "Use": text}) if s == "Use"}, text
+    for text in ("It follows the GitHub section.", "The token is cached, as in GitHub.",
+                 "See GitHub.", 'It extends "GitHub".', "The App from GitHub above mints."):
+        got = {t for s, t in _section_targets({**base, "Use": text}) if s == "Use"}
+        assert got == {"GitHub"}, text
+    listed = _section_targets({**base, "Use": "See the GitHub, Origin and Auth tokens sections."})
+    assert {t for s, t in listed if s == "Use"} == {"GitHub", "Origin", "Auth tokens"}
+    assert not {t for s, t in listed if s == "Record"}
+
+
+def test_a_one_word_heading_that_is_no_product_still_links_on_its_name():
+    texts = {"Rendering": "Draw it.", "Export": "Export runs after Rendering."}
+    assert ("Export", "Rendering") in _section_targets(texts)
+    # GRPH-2894. In lowercase it is the ordinary word.
+    texts["Export"] = "Export runs after rendering."
+    assert _section_targets(texts) == set()
+
+
+# GRPH-2811. From a dry run of GRPH-P142.
+def test_a_bare_directory_shared_by_two_sections_orders_nothing():
+    """P142's "Stored layout", "Storage port" and "Contracts for people" were chained on
+    `web/src/features/` alone. A directory is where a file goes, not a file both edit.
+
+    Sabotage: count a path ending in `/` as a shared file in `propose_shared_file_links`.
+    """
+    order = ["Contracts for people", "Storage port", "Stored layout"]
+    touchpoints = {
+        "Contracts for people": ["web/src/features/"],
+        "Storage port": ["backend/app/services/sync_storage.py", "web/src/features/"],
+        "Stored layout": ["web/src/features/"],
+    }
+    assert prd_svc.propose_shared_file_links(order, touchpoints, []) == []
+    # The control: a real file shared still orders the later section.
+    touchpoints["Stored layout"] = ["backend/app/services/sync_storage.py",
+                                    "web/src/features/"]
+    edges = prd_svc.propose_shared_file_links(order, touchpoints, [])
+    assert [(e["section"], e["depends_on"]) for e in edges] == [
+        ("Stored layout", "Storage port")]
+    assert "web/src/features/" not in edges[0]["matched"]
+
+
+def test_a_route_path_is_not_a_use_of_an_introduced_name():
+    """P142's "Contracts for people" says `PUT /project-links/{link_id}/contract`, and
+    "project-links" was read as "project link", which an earlier section introduces.
+
+    Sabotage: stop blanking route paths in `propose_introduced_links`.
+    """
+    order = ["Citations", "Contracts"]
+    bodies = {
+        "Citations": "A project link is a row on the same box.",
+        "Contracts": "`PUT /project-links/{link_id}/contract` stores a new version.",
+    }
+    assert prd_svc.propose_introduced_links(order, bodies, set(order), []) == []
+    # The control: the name in prose is still a use.
+    bodies["Contracts"] = "Each project link carries one contract."
+    edges = prd_svc.propose_introduced_links(order, bodies, set(order), [])
+    assert [(e["section"], e["depends_on"]) for e in edges] == [("Contracts", "Citations")]
+
+
+def test_a_name_the_problem_already_uses_is_not_introduced_later():
+    """P142's Problem says "the one live project link". A grill note under "Citations in
+    every body" ("A project link is a row on the same box") describes that existing
+    thing, so "the project links panel" under "Contracts for people" does not wait on it.
+    Goals are not read: P2's Goals say "Mermaid diagrams" before Diagram blocks defines one.
+    """
+    order = ["Citations", "Contracts"]
+    bodies = {
+        "Citations": "A project link is a row on the same box.",
+        "Contracts": "The project links panel shows whether each link has a contract.",
+    }
+    problem = "The one live project link carries no contract."
+    assert prd_svc.propose_introduced_links(
+        order, bodies, set(order), [], framing=problem) == []
+    edges = prd_svc.propose_introduced_links(order, bodies, set(order), [])
+    assert [(e["section"], e["depends_on"]) for e in edges] == [("Contracts", "Citations")]
+
+
+def test_p142_contracts_does_not_wait_on_citations(client, auth, monkeypatch):
+    """Through `decompose`: the Problem is what passes `framing`.
+
+    Sabotage: pass no `framing` from `decompose` and the edge comes back on
+    "project links".
+    """
+    from pathlib import Path
+
+    monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
+    path = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P142.md"
+    body = path.read_text(encoding="utf-8").split("\n\n", 1)[1]
+    prd = client.post("/api/prds", json={"title": "P142", "body": body}, headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
+    by = {p["section"]: p for p in dry["proposals"]}
+    deps = [d["section"] for d in by["Contracts for people"]["depends_on"]]
+    assert "Citations in every body" not in deps, by["Contracts for people"]["depends_on"]
+
+
+# GRPH-3167. GRPH-P152's S1 adds the four categories; S2 writes a record per category and
+# S3 sends each new category. Neither names S1's heading, so both started beside it.
+def test_p152_sections_that_act_on_the_added_categories_depend_on_s1(client, auth):
+    """Sabotage: stop filling `added` in `propose_introduced_links` and S2 and S3 come back
+    with no dependency on S1 (asserted below)."""
+    from pathlib import Path
+
+    from tests.test_decompose_corpus import read_corpus
+
+    path = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P152.md"
+    _prd_id, _version, body = read_corpus(path)
+    by = _dry(client, auth, body)
+    s1 = "S1. Categories and the scan record"
+    for section in ("S2. Scanner scripts", "S3. Scan health in the stack report"):
+        deps = {d["section"]: d for d in by[section]["depends_on"]}
+        assert s1 in deps, by[section]["depends_on"]
+        assert "adds the categories" in deps[s1]["why"], deps[s1]
+    assert {d["section"] for d in by[s1]["depends_on"]} == set(), by[s1]["depends_on"]
+
+
+def test_an_added_noun_needs_the_heading_and_the_add_clause():
+    order = ["Categories", "Scripts", "Other"]
+    bodies = {"Categories": "- Add the four categories to `CATEGORIES`.",
+              "Scripts": "One script per category.",
+              "Other": "Nothing relevant here."}
+    edges = prd_svc.propose_introduced_links(order, bodies, set(order), [])
+    assert [(e["section"], e["depends_on"]) for e in edges] == [("Scripts", "Categories")]
+    # A heading that does not carry the noun adds nothing a later section waits on.
+    bodies2 = {**bodies}
+    edges = prd_svc.propose_introduced_links(["Setup", "Scripts"],
+                                             {"Setup": bodies2["Categories"],
+                                              "Scripts": bodies2["Scripts"]},
+                                             {"Setup", "Scripts"}, [])
+    assert edges == []
+    assert prd_svc._added_nouns("Add the categories as rows.") == []

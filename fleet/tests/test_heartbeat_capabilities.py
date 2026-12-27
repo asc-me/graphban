@@ -117,7 +117,7 @@ def test_gh_can_read_prs_fails_closed(monkeypatch):
 
     monkeypatch.setattr(wt.subprocess, "run", run)
     assert wt.gh_can_read_prs("/repo") is True
-    assert calls[-1][:3] == ["gh", "pr", "list"]
+    assert calls[-1] == ["gh", "api", "repos/{owner}/{repo}/pulls?per_page=1"]
     monkeypatch.setattr(wt.subprocess, "run", lambda *a, **k: _Done(1, "gh auth login"))
     assert wt.gh_can_read_prs("/repo") is False
     monkeypatch.setattr(wt.subprocess, "run", lambda *a, **k: _Done(1, "HTTP 404: Not Found"))

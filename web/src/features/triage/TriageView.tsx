@@ -8,11 +8,13 @@ import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { FETCH_FAILED, PlannerError, TriageQueueSkeleton } from "@/components/planner/PlannerStates";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { tagFromPath } from "@/lib/routes";
-import { useMaintenanceLine, useTriageFeed } from "@/lib/queries";
+import { errorDetail } from "@/lib/errors";
+import { keys, useArbiter, useMaintenanceLine, useSetArbiter, useTriageFeed } from "@/lib/queries";
 import type { DrainNote as DrainNoteData, TriageFeedRow } from "@/lib/types";
 
-import { TABS, actionsFor, answerTextAction, answeredMetaCopy, duplicateHintCopy, formatAge, inTab, rowTitle, type TriageAction, type Undo } from "./actions";
+import { SaysSameNeeded, TABS, actionsFor, answerTextAction, answeredMetaCopy, duplicateHintCopy, formatAge, inTab, rowTitle, type TriageAction, type Undo } from "./actions";
 import { DrainNote } from "./DrainNote";
+import { RulingsSummary } from "./RulingsSummary";
 import { OPEN_ANSWER_EVENT, TriageDetail, sourceHref } from "./TriageDetail";
 
 /**
@@ -49,6 +51,33 @@ const kindText = (r: TriageFeedRow) => KIND_TEXT[r.kind] ?? "text-muted";
 const kindDot = (r: TriageFeedRow) => KIND_DOT[r.kind] ?? "bg-faint-2";
 const kindWord = (r: TriageFeedRow) =>
   r.kind === "prd_link" ? "PRD link" : r.kind[0].toUpperCase() + r.kind.slice(1);
+
+/** The arbiter switch (GRPH-3110): off until a project owner or admin turns it on, and shown only to them.
+ * While on, a question that reaches a person gets an agent's recommended answer beside it; the alert is not
+ * delayed, and the person still decides. */
+export function ArbiterSwitch({ projectId }: { projectId: string }) {
+  const q = useArbiter(projectId);
+  const set = useSetArbiter(projectId);
+  if (!q.data?.can_change) return null;
+  const on = q.data.on;
+  return (
+    <span className="flex items-center gap-2" data-testid="arbiter-switch">
+      <button
+        type="button"
+        role="switch"
+        aria-checked={on}
+        aria-label="Arbiter recommends answers to questions handed to a person"
+        title="While on, an agent recommends an answer to each question handed to a person. The person still decides."
+        disabled={set.isPending}
+        onClick={() => set.mutate(!on)}
+        className="h-7 rounded-[6px] border border-control bg-surface-2 px-2 text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
+      >
+        Arbiter: <strong>{on ? "on" : "off"}</strong>
+      </button>
+      {set.isError && <span className="text-small text-red-500">{errorDetail(set.error, "Could not save")}</span>}
+    </span>
+  );
+}
 
 /** The tag and left edge a row wears. A question wears its state, not "Blocker". */
 function tagOf(r: TriageFeedRow): { word: string; text: string; edge: string } {
@@ -95,6 +124,9 @@ export function TriageView() {
   const [confirming, setConfirming] = useState<TriageAction | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // A question chosen to be answered first: the answer is held until the person says whether it
+  // means the same as the recommendation (GRPH-3111).
+  const [asking, setAsking] = useState<SaysSameNeeded | null>(null);
   const busy = useRef(false);
   // A second bell click while Triage is already open changes only the query string.
   useEffect(() => {
@@ -128,16 +160,21 @@ export function TriageView() {
   const sel = shown.find((r) => r.id === resolvedSel) ?? (linkMissing ? null : (shown[0] ?? null));
   // The create-the-line notice belongs to the row it was raised on.
   const selRowId = sel?.id ?? null;
-  useEffect(() => { setNotice(null); }, [selRowId]);
+  useEffect(() => { setNotice(null); setAsking(null); }, [selRowId]);
   const actions = useMemo(() => (sel ? actionsFor(sel, projectId, line) : []), [sel, projectId, line]);
 
+  // An answer or an undo moves the agreement numbers too; a closed panel has no
+  // query, so invalidating its key fetches nothing (GRPH-3112).
   const refresh = useCallback(
-    () => qc.invalidateQueries({ queryKey: ["triage-feed", projectId] }),
+    () => Promise.all([
+      qc.invalidateQueries({ queryKey: ["triage-feed", projectId] }),
+      qc.invalidateQueries({ queryKey: keys.rulingsSummary(projectId) }),
+    ]),
     [qc, projectId],
   );
 
   const run = useCallback(
-    async (action: TriageAction) => {
+    async (action: TriageAction, reason?: string) => {
       if (!sel || busy.current) return;
       busy.current = true;
       setConfirming(null);
@@ -145,7 +182,7 @@ export function TriageView() {
       const i = shown.indexOf(sel);
       const next = shown[i + 1] ?? shown[i - 1] ?? null;
       try {
-        const { result, undo, command, drain, itemId } = await action.run();
+        const { result, undo, command, drain, itemId } = await action.run(reason);
         if (action.stays) {
           // Create-the-line: the request stays `new` and selected.
           setNotice(result);
@@ -158,10 +195,19 @@ export function TriageView() {
         setSelId(action.answers ? sel.id : (next?.id ?? null));
         void refresh();
       } catch (e) {
+        if (e instanceof SaysSameNeeded) { setAsking(e); return; }
         // The row stays: a failed action must not look processed.
         setError(`${action.label} failed — ${e instanceof Error ? e.message : "the request failed"}`);
+        // Somebody else may have decided the link first: re-read rather than keep offering it.
+        if (sel.kind === "prd_link") void refresh();
+        // A question edited while it was read: show the new version (GRPH-3111).
+        if (sel.kind === "blocker" && sel.decision) void refresh();
       } finally {
         busy.current = false;
+        if (sel.kind === "prd_link") {
+          void qc.invalidateQueries({ queryKey: ["link-oversight"] });
+          void qc.invalidateQueries({ queryKey: ["my-alerts"] });
+        }
       }
     },
     [sel, shown, refresh, qc, projectId],
@@ -207,7 +253,7 @@ export function TriageView() {
       if (t && (/^(input|textarea|select)$/i.test(t.tagName) || t.isContentEditable)) return;
       const k = e.key.toLowerCase();
       if (confirming) {
-        if (e.key === "Enter") { if (t?.tagName !== "BUTTON") { e.preventDefault(); void run(confirming); } }
+        if (e.key === "Enter") { if (t?.tagName !== "BUTTON" && !confirming.asksReason) { e.preventDefault(); void run(confirming); } }
         else if (e.key === "Escape") setConfirming(null);
         return;
       }
@@ -328,10 +374,13 @@ export function TriageView() {
           />
         </div>
         <span className="flex-1" />
+        {projectId && <ArbiterSwitch projectId={projectId} />}
         <span className="flex items-center gap-1.5 font-mono text-meta text-faint-2">
           <Kbd>J</Kbd><Kbd>K</Kbd> move · <Kbd>1–5</Kbd> tabs · <Kbd>A…H</Kbd> answer · <Kbd>C</Kbd> type an answer · <Kbd>⌫</Kbd> undo
         </span>
       </div>
+
+      {projectId && <RulingsSummary projectId={projectId} />}
 
       {failedSources.length > 0 && (
         <div role="alert" className="border-b border-st-review/30 bg-st-review/[0.07] px-6 py-2 text-small text-st-review">
@@ -347,6 +396,23 @@ export function TriageView() {
       {error && (
         <div role="alert" className="border-b border-st-blocked/30 bg-st-blocked/[0.07] px-6 py-2 text-small text-st-blocked">
           {error}
+        </div>
+      )}
+
+      {asking && (
+        <div role="alertdialog" aria-label="Same answer?" data-testid="says-same"
+          className="flex items-center gap-3 border-b border-line px-6 py-2 text-small text-fg-2">
+          <span className="min-w-0 flex-1">
+            An agent recommended an answer, hidden until you answered. Do you say the same as the recommendation?
+          </span>
+          {([[true, "Yes, the same"], [false, "No, different"]] as const).map(([same, label]) => (
+            <button key={label}
+              onClick={() => { const a = asking; setAsking(null);
+                void run({ key: "", label: "Send answer", answers: true, run: () => a.retry(same) }); }}
+              className="rounded border border-control px-2 py-0.5 hover:bg-surface-3">
+              {label}
+            </button>
+          ))}
         </div>
       )}
 
@@ -458,7 +524,11 @@ export function TriageView() {
       )}
       </div>
 
-      {confirming && (
+      {confirming?.asksReason && (
+        <ReasonDialog action={confirming} onCancel={() => setConfirming(null)}
+          onSend={(reason) => void run(confirming, reason)} />
+      )}
+      {confirming && !confirming.asksReason && (
         <div role="dialog" aria-modal="true" aria-label={`Confirm ${confirming.label}`}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
           <div className="w-[380px] rounded-[13px] border border-line-2 bg-surface-2 p-5">
@@ -477,6 +547,50 @@ export function TriageView() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/** The confirm dialog for an action that needs a reason: an empty one is not sent. */
+function ReasonDialog({ action, onCancel, onSend }: {
+  action: TriageAction;
+  onCancel: () => void;
+  onSend: (reason: string) => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [err, setErr] = useState(false);
+  const send = () => (reason.trim() ? onSend(reason.trim()) : setErr(true));
+  return (
+    <div role="dialog" aria-modal="true" aria-label={`Confirm ${action.label}`}
+      // The page's key handler ignores text fields, so Escape is handled here.
+      onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); onCancel(); } }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+      <div className="w-[380px] rounded-[13px] border border-line-2 bg-surface-2 p-5">
+        <div className="text-lead font-semibold">{action.label}?</div>
+        <p className="mt-2 text-small leading-relaxed text-muted">{action.confirm}</p>
+        <label htmlFor="triage-reason" className="mt-3 block font-mono text-micro uppercase tracking-[0.07em] text-faint-2">
+          Reason
+        </label>
+        <textarea
+          id="triage-reason"
+          autoFocus
+          rows={3}
+          value={reason}
+          onChange={(e) => { setReason(e.target.value); setErr(false); }}
+          onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }}
+          className="mt-1 w-full rounded-md border border-control bg-surface px-2 py-1.5 text-small text-fg"
+        />
+        {err && <div role="alert" className="mt-1 text-small text-st-blocked">Type a reason first. The requester sees it.</div>}
+        <div className="mt-4 flex justify-end gap-2">
+          <button onClick={onCancel}
+            className="h-7 rounded-md border border-control px-3 text-small text-muted hover:text-fg">
+            Cancel <kbd className="font-mono">esc</kbd>
+          </button>
+          <button onClick={send} className="h-7 rounded-md bg-accent px-3 text-small font-semibold text-bg">
+            {action.label} <kbd className="font-mono">↵</kbd>
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

@@ -10,6 +10,7 @@ says "Files are read, never built", and the nearest-verb rule let that one "read
 every fixture mention below it in the section.
 """
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 _SCAN, _SCAN_TEST = "cli/src/gban/scan.py", "cli/tests/test_scan.py"
 _STACK, _STACK_TEST = "cli/src/gban/stackmap.py", "cli/tests/test_stackmap.py"
@@ -120,7 +121,7 @@ def _dry_run(client, auth, monkeypatch) -> dict[str, dict]:
             for p in (_SCAN, _SCAN_TEST, _STACK, _STACK_TEST, _MAP, _MAP_TEST)])
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}
 
 

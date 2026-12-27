@@ -62,7 +62,16 @@ def _status(report: Report, name: str) -> str:
     )
 
 
+def _grok_probe_answered(binary, reported):
+    """A stand-in for the headless MCP call. These tests are not about that call,
+    and the real one starts grok."""
+    from gbfleet.adapters.grok import McpProbe
+    return McpProbe(called=True)
+
+
 def _run(repo: Path, **kw) -> Report:
+    if kw.get("adapter") == "grok" and "grok_probe" not in kw:
+        kw["grok_probe"] = _grok_probe_answered
     return doctor.run(repo=repo, out=io.StringIO(), **kw)
 
 
@@ -887,6 +896,15 @@ def test_setup_executable_missing_fails_and_never_runs(tmp_path, monkeypatch):
     assert [f.status for f in r.findings] == [FAIL]
     assert "nosuchexe-xyz" in r.findings[0].detail
     assert not marker.exists()
+
+
+def test_setup_table_entry_with_missing_executable_fails(tmp_path):
+    # GRPH-2974: a `{run, cwd}` entry is checked like a string; it used to be skipped (PASS).
+    (tmp_path / ".gbagent.toml").write_text(
+        '[setup]\ncommands = [{ run = "nosuchexe-table install", cwd = "web" }]\n')
+    r = _host_report(doctor.check_setup_executables, tmp_path)
+    assert [f.status for f in r.findings] == [FAIL]
+    assert "nosuchexe-table" in r.findings[0].detail
 
 
 def test_no_config_adds_no_lines(tmp_path):

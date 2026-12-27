@@ -689,6 +689,50 @@ def _tier_id(t) -> str:
     return str(t)
 
 
+def _list_api_keys(client: Client) -> list[dict] | None:
+    """`GET /api/api-keys` as the session. None when the list cannot be read.
+
+    An unread list is not "every key has an owner": reuse and the copies guard both
+    treat None as unknown and refuse to keep an unowned key in place (GRPH-2722).
+    """
+    try:
+        listed = client.call("GET", "/api/api-keys")
+    except (Unreachable, Refused):
+        return None
+    if not isinstance(listed, list):
+        return None
+    return [row for row in listed if isinstance(row, dict)]
+
+
+def _key_ownership(listed: list[dict] | None, key: str) -> str:
+    """`owned`, `unowned`, `dead`, or `unknown` for `key`, matched by the list prefix.
+
+    The list never returns the plaintext. The prefix is the mint prefix plus four
+    characters (`backend/app/security/apikey.py`). An unread list, or a key the list
+    does not name, is `unknown` — treating that as owned would reuse a key minted
+    before owners.
+    """
+    if listed is None or not key:
+        return "unknown"
+    prefix = key[:10]
+    live: list[dict] = []
+    dead = False
+    for row in listed:
+        if str(row.get("prefix") or "") != prefix:
+            continue
+        if row.get("revoked"):
+            dead = True
+        else:
+            live.append(row)
+    if any(row.get("unowned") for row in live):
+        return "unowned"
+    if live:
+        return "owned"
+    if dead:
+        return "dead"
+    return "unknown"
+
+
 def existing_key(path: Path, scope: str, repo: Path) -> str:
     """The key already configured here, if any. Idempotence rests on this: a second run that
     re-minted would leave a live orphan credential behind on every invocation."""
@@ -918,6 +962,8 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
 
     key, reused, minted_id = "", False, None
     lacked: list[str] = []
+    unowned = False
+    listed = _list_api_keys(client) if seen else None
     for candidate in seen:
         checks = verify(url, candidate, project)
         if all(c["status"] == PASS for c in checks):
@@ -927,6 +973,12 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
             if gap:
                 lacked = gap
                 continue
+            # GRPH-2722: a key minted before owners still verifies. Reusing it is how
+            # `gban setup` kept the same unowned key in supervisor.json, the harness
+            # config and the drain env, and the copies guard then had nothing to swap.
+            if _key_ownership(listed, candidate) != "owned":
+                unowned = True
+                continue
             key, reused = candidate, True
             break
     if seen and not reused:
@@ -935,6 +987,12 @@ def run(client: Client, url: str, project: str, repo: Path, *, scope: str = "use
                 "config", UNKNOWN, "credential",
                 f"the configured credential works but lacks {_tier_phrase(lacked)}, "
                 "which is fixed at mint, so it is being replaced"))
+        elif unowned:
+            lines.append(_line(
+                "config", UNKNOWN, "credential",
+                "the configured credential has no owner (it was minted before sessions), "
+                "so a session-owned one is being minted; reload any drain still on the "
+                "old key"))
         else:
             # A key that cannot do the job is replaced, never patched: `tool_tiers` are fixed at
             # mint and there is no route that changes them. The observations refusal, when that
@@ -1216,6 +1274,126 @@ def stale_drain_lines(stored: str, project: str) -> list[dict]:
                          f"until reloaded: `gban fleet service install --name {owner}`"))
     if not out:
         out.append(_line("local", PASS, "stale drain", f"no installed drain for {project} is on an old key"))
+    return out
+
+
+#: A failed adoption is retried on a later run, but not on every keystroke: once an hour per
+#: key, the cadence the playbook poll already rides (GRPH-2722).
+ADOPTION_RETRY_S = 3600
+
+
+def _other_copies(project: str, key: str) -> list[str]:
+    """Where else on this machine `key` is written: harness configs in the repositories setup
+    recorded for `project`, and installed drains' env files. Swapping only `supervisor.json`
+    would leave those on a superseded key that lapses once unused, so adoption leaves such a
+    key to `gban setup`. Copies on OTHER machines are not visible from here: the box covers
+    those by keeping the old key valid while anything still calls with it (GRPH-2812)."""
+    found: list[str] = []
+    row = config.supervisor_projects().get(project) or {}
+    for repo in row.get("repos") or []:
+        path = Path(str(repo))
+        if path.is_dir():
+            try:
+                if key in doctor_mod._harness_supervisor_keys(path):
+                    found.append(f"a harness config for {path}")
+            except Exception:  # noqa: BLE001 — an unreadable config is a copy we cannot rule out
+                found.append(f"a harness config for {path} (unreadable)")
+    config_dir = Path.home() / ".config" / "gbfleet"
+    for name in _installed_drains():
+        if _env_file_key(config_dir / f"{name}.env") == key:
+            found.append(f"drain {name}")
+    return found
+
+
+def adopt_stored_keys(url: str, *, now: float | None = None) -> list[str]:
+    """Swap each key `supervisor.json` holds that was minted before owners for one owned by
+    this machine's session (GRPH-2722 owner decision 2026-12-21). Returns lines to print.
+
+    Order: refuse a key that is also written elsewhere (before any mint), mint the
+    successor, make its first call (after which the box revokes the old key once nothing has
+    used it for the idle window, GRPH-2812), and only then write it into `supervisor.json`. A failure keeps the old key, is recorded on the box
+    ("adoption failing" on the keys page), and is tried again on a later run — never a
+    retry loop, never a refusal of the command the person typed. No session here means
+    nothing is tried: the next run after `gban login` does it."""
+    from gban.client import NoSession, authenticated
+
+    now = time.time() if now is None else now
+    pending = {p: k for p, k in config.stored_supervisor_keys().items()
+               if not config.key_settled(k)
+               and now - config.adoption_tried_at(k) >= ADOPTION_RETRY_S}
+    if not pending or not config.session().get("refresh_token"):
+        return []
+    try:
+        session = authenticated(url)
+    except (NoSession, Unreachable, Refused):
+        return []
+    out: list[str] = []
+    listed: list[dict] | None = None
+    listed_read = False
+    for project, key in pending.items():
+        copies = _other_copies(project, key)
+        if copies:
+            # Copies first, as gbfleet does: minting here left an unused successor
+            # to idle out on every refused run (GRPH-2722).
+            if not listed_read:
+                listed = _list_api_keys(session)
+                listed_read = True
+            ownership = _key_ownership(listed, key)
+            if ownership in ("owned", "dead"):
+                config.settle_key(key)
+                continue
+            error = (f"this key is also written into {', '.join(copies)}; run `gban setup` "
+                     "there to replace it, then reload the drains")
+            config.note_adoption_tried(key, now)
+            try:
+                session.call("POST", "/api/api-keys/adopt/failed",
+                             {"key": key, "error": error}, timeout=15)
+            except (Refused, Unreachable):
+                pass  # the command carries on regardless; a later run tries again
+            out.append(f"key adoption failed for {project}: {error}")
+            continue
+        # Before the mint: the old key outlives the swap (GRPH-2812), so a machine that cannot
+        # write this file would otherwise mint another successor on every command.
+        config.note_adoption_tried(key, now)
+        try:
+            reply = session.call("POST", "/api/api-keys/adopt", {"key": key}, timeout=15)
+        except Unreachable:
+            return out
+        except Refused as exc:
+            if exc.status in (404, 410):
+                config.settle_key(key)  # dead on the box: nothing to adopt
+            else:
+                out.append(f"key adoption failed for {project}: {exc.detail}")
+            continue
+        if reply.get("state") != "minted" or not reply.get("plaintext"):
+            config.settle_key(key)
+            continue
+        new = str(reply["plaintext"])
+        error = ""
+        try:
+            Client(url, api_key=new).call("POST", "/api/api-keys/adopt/confirm", timeout=15)
+        except (Refused, Unreachable) as exc:
+            error = f"the new key's first call failed: {exc}"
+        if error:
+            try:
+                session.call("POST", "/api/api-keys/adopt/failed",
+                             {"key": key, "error": error}, timeout=15)
+            except (Refused, Unreachable):
+                pass  # the command carries on regardless; a later run tries again
+            out.append(f"key adoption failed for {project}: {error}")
+            continue
+        try:
+            swapped = config.replace_supervisor_key(project, key, new)
+        except OSError as exc:
+            out.append(f"key adoption for {project}: the new key could not be written ({exc}); "
+                       "the old key stays in use, and a later run tries again")
+            continue
+        if swapped:
+            out.append(f"adopted the {project} key (minted before owners) for this machine's "
+                       "session; supervisor.json now holds the new key")
+        else:
+            out.append(f"key adoption for {project}: supervisor.json changed meanwhile and was "
+                       "left as it is; run `gban setup` if its key no longer works")
     return out
 
 
@@ -1785,6 +1963,16 @@ def normalize_remote(raw: str) -> str:
     return f"{m.group(1) or m.group(2)}/{path}".lower() if "/" in path else ""
 
 
+def in_checkout(here: Path) -> bool:
+    """Whether `here` is inside a git work tree. False when git is absent or fails."""
+    try:
+        got = subprocess.run(["git", "-C", str(here), "rev-parse", "--is-inside-work-tree"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return got.returncode == 0 and got.stdout.strip() == "true"
+
+
 def git_remotes(here: Path) -> list[str]:
     """Normalized URLs of every remote of the checkout at `here`, `origin` first. [] when it is
     not a checkout or git is absent — which is "no signal", and falls through to the name match."""
@@ -1930,6 +2118,59 @@ def unarchive_project(client, project: str) -> str:
     return project
 
 
+class UnknownProject(Unresolved):
+    """A value named by `--project` or `$GRAPHBAN_PROJECT` that is no readable project's id or
+    tag (GRPH-3047). An `Unresolved` but never a `NoProject`: `gban adopt` must refuse it, not
+    plan to create a project from the directory as if nothing had been named."""
+
+
+def label(project: dict) -> str:
+    """`unbound (UNBD)`: the id a command takes, and the tag a person sees on every item."""
+    pid, tag = str(project.get("id") or ""), str(project.get("tag") or "")
+    return f"{pid} ({tag})" if tag and tag != pid else pid
+
+
+def label_of(rows, project: str) -> str:
+    """`label` of the row whose id is `project`; `project` itself when no row has it."""
+    for p in rows if isinstance(rows, list) else []:
+        if isinstance(p, dict) and str(p.get("id") or "") == project:
+            return label(p)
+    return project
+
+
+def find_named(rows, value: str) -> dict | None:
+    """The project `value` names, by id or tag (GRPH-3047); None when it names none.
+
+    An exact id wins over everything: a project whose id is another project's tag is still
+    reached by its id. Then the tag, in any letter case — `UNBD`, `unbd`, `Unbd` are one tag.
+    Directory matching does NOT come through here (see `names`): a tag is something a person
+    types, not something a directory is named after.
+    """
+    value = (value or "").strip()
+    projects = [p for p in (rows if isinstance(rows, list) else []) if isinstance(p, dict)]
+    if not value:
+        return None
+    for p in projects:
+        if str(p.get("id") or "") == value:
+            return p
+    folded = value.casefold()
+    tagged = [p for p in projects if str(p.get("tag") or "").casefold() == folded]
+    return tagged[0] if len(tagged) == 1 else None
+
+
+def named_project(rows, value: str) -> dict:
+    """`find_named`, refusing a value that names no readable project. The refusal names the
+    value and lists what could have been meant, id and tag, so the next try is a copy."""
+    found = find_named(rows, value)
+    if found is not None:
+        return found
+    projects = [p for p in (rows if isinstance(rows, list) else []) if isinstance(p, dict)]
+    known = ", ".join(sorted(label(p) for p in projects)) or "none"
+    raise UnknownProject(
+        f"no project you can read has the id or tag {value!r} (you can read: {known}). "
+        "Pass --project with one of those ids or tags")
+
+
 def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> tuple[str, str]:
     """Which project this directory belongs to. `(project_id, how)`.
 
@@ -1940,13 +2181,27 @@ def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> tu
     costs a person nothing next to the failure it prevents.
 
     So: an explicit `--project` or `$GRAPHBAN_PROJECT` wins, because naming one says the thing
-    this function exists to work out. Otherwise the directory is matched against the projects
+    this function exists to work out — once it is found among the readable projects, by id or
+    tag (`named_project`); one that is not raises `UnknownProject`. Otherwise the directory is matched against the projects
     the deployment says you can read, by name. Anything else is refused, including a stored
     default that happens to exist — which is named in the refusal so it does not look ignored.
     """
+    return resolve_rows(client.call("GET", "/api/projects"), here, asked, stored)
+
+
+def resolve_rows(rows, here: Path, asked: str = "", stored: str = "") -> tuple[str, str]:
+    """`resolve_project` over project rows the caller already read."""
     if asked:
-        return asked, "named"
-    rows = client.call("GET", "/api/projects")
+        # Checked, and turned into the id (GRPH-3047): a tag is accepted, and a value naming
+        # no project is refused here rather than shown in a plan as if it existed.
+        return str(named_project(rows, asked).get("id")), "named"
+    return match_directory(rows, here, stored)
+
+
+def match_directory(rows, here: Path, stored: str = "") -> tuple[str, str]:
+    """The half of `resolve_project` that needs no session: `here` against project rows the
+    caller already has. An agent key cannot read `/api/projects`, so `gban code map` with only
+    a key gets its rows over MCP and is held to the same rule (GRPH-2892)."""
     projects = [p for p in (rows if isinstance(rows, list) else []) if isinstance(p, dict)]
     # The git remote is the stronger signal: a directory can be renamed, a remote names the repo.
     remotes = git_remotes(here)
@@ -1972,5 +2227,7 @@ def resolve_project(client, here: Path, asked: str = "", stored: str = "") -> tu
         + (f". A default of {stored!r} is stored from `gban login`, and is deliberately NOT "
            f"used here — this directory is not its repository. Pass --project {stored} if you "
            "mean it" if stored else "")
-        + (". Name one with --project" if not stored else ""),
+        + (". Name one with --project" if not stored else "")
+        # GRPH-3038: a refusal that offered only --project read as "gban cannot make one".
+        + ". Or run `gban adopt` here to create a project for this checkout",
         here.name, remotes[0] if remotes else None)

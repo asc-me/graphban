@@ -276,3 +276,135 @@ def test_suggestion_shape_and_link_scope(world):
     db.commit()
     with pytest.raises(ValueError, match="your own PRD"):
         S.suggest(db, _a(), link.id, {"title": "T", "link": {"item": "bx", "direction": "blocks"}})
+
+
+# ---- GRPH-2805: an open project link accepts a PRD link between its projects --------------
+
+def _project_link(db, frm="pa", to="pb", pid="pjl_test00000001"):
+    from app.models import ProjectLink
+    pjl = ProjectLink(id=pid, from_project_id=frm, to_project_id=to, created_by_user_id="u1")
+    db.add(pjl)
+    db.commit()
+    return pjl
+
+
+def test_request_under_open_project_link_comes_back_accepted(world):
+    db, a, b, x = world
+    pjl = _project_link(db)
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="need console contract")
+    assert link.status == "accepted"
+    assert link.decided_by == L.PROJECT_LINK_DECIDER + pjl.id
+    assert pjl.id in link.decision_reason
+    out = L.render_prd_link(db, _a(), link)
+    assert out["accepted_by_project_link"] == pjl.id
+    # The far side is granted, as for any accepted link.
+    assert out["to"]["title"] == "B two"
+
+
+def test_project_link_counts_in_either_direction(world):
+    db, a, b, x = world
+    pjl = _project_link(db, frm="pb", to="pa")
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    assert link.status == "accepted"
+    assert L.accepted_by_project_link(link) == pjl.id
+
+
+def test_pending_before_the_project_link_is_accepted_by_the_receiving_agent(world):
+    # Replays plk_dcb4855da8d5: pending first, the project link created after.
+    db, a, b, x = world
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    assert link.status == "pending"
+    with _needs_person():
+        L.accept_prd_link(db, _b(agent=True), link.id)
+    pjl = _project_link(db)
+    assert not db.get(Organization, "o1").prd_link_accept_agents
+    done = L.accept_prd_link(db, _b(agent=True), link.id)
+    assert done.status == "accepted"
+    assert done.decided_by == "agent-b (Bob)"
+    assert pjl.id in done.decision_reason
+
+
+def test_pending_before_the_project_link_is_accepted_on_re_request(world):
+    db, a, b, x = world
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    pjl = _project_link(db)
+    again = L.request_prd_link(db, _a(), a.id, b.id, reason="again")
+    assert again.id == link.id and again.status == "accepted"
+    assert L.accepted_by_project_link(again) == pjl.id
+
+
+def test_removed_project_link_does_not_count(world):
+    from app.models import utcnow
+    db, a, b, x = world
+    pjl = _project_link(db)
+    first = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    assert first.status == "accepted"
+    c = prds_svc.create_prd(db, title="B three", project_id="pb", body="c")
+    pjl.removed_at = utcnow()
+    db.commit()
+    second = L.request_prd_link(db, _a(), a.id, c.id, reason="r")
+    assert second.status == "pending"
+    with _needs_person():
+        L.accept_prd_link(db, _b(agent=True), second.id)
+    # Accepted before the removal stays accepted.
+    db.refresh(first)
+    assert first.status == "accepted"
+
+
+def test_decline_and_unlink_unchanged_under_project_link(world):
+    db, a, b, x = world
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    _project_link(db)
+    with _needs_person():
+        L.decline_prd_link(db, _b(agent=True), link.id, reason="no")
+    assert L.decline_prd_link(db, _b(), link.id, reason="no").status == "declined"
+    c = prds_svc.create_prd(db, title="B three", project_id="pb", body="c")
+    auto = L.request_prd_link(db, _a(), a.id, c.id, reason="r")
+    assert auto.status == "accepted"
+    with _needs_person():
+        L.unlink_prd_link(db, _a(), auto.id)
+    person = Caller(readable=["pa"], writable=["pa"], label="Ann")
+    assert L.unlink_prd_link(db, person, auto.id).status == "unlinked"
+
+
+def _stays_for_a_person(db, a, b, link_id):
+    """Neither the requester (once or twice) nor the receiving agent gets past the refusal."""
+    for reason in ("please", "again"):
+        again = L.request_prd_link(db, _a(), a.id, b.id, reason=reason)
+        assert (again.id, again.status, again.decided_by) == (link_id, "pending", "")
+    with _needs_person():
+        L.accept_prd_link(db, _b(agent=True), link_id)
+    # From the other side too: the pair's row swaps direction, its history does not.
+    swapped = L.request_prd_link(db, _b(agent=True), b.id, a.id, reason="from b")
+    assert (swapped.id, swapped.status) == (link_id, "pending")
+    assert L.accept_prd_link(db, _b(), link_id).status == "accepted"
+
+
+def test_declined_pair_re_requested_stays_pending_under_project_link(world):
+    db, a, b, x = world
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    L.decline_prd_link(db, _b(), link.id, reason="no")
+    _project_link(db)
+    _stays_for_a_person(db, a, b, link.id)
+
+
+def test_unlinked_pair_re_requested_stays_pending_under_project_link(world):
+    db, a, b, x = world
+    _project_link(db)
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    assert link.status == "accepted"
+    L.unlink_prd_link(db, _b(), link.id)
+    _stays_for_a_person(db, a, b, link.id)
+
+
+def test_reopen_from_the_other_side_keeps_the_refusal(world):
+    # The decline is on pb's ledger; the reopen makes pa the receiving project.
+    db, a, b, x = world
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    L.decline_prd_link(db, _b(), link.id, reason="no")
+    _project_link(db)
+    for reason in ("from b", "again"):
+        again = L.request_prd_link(db, _b(agent=True), b.id, a.id, reason=reason)
+        assert (again.id, again.project_b_id, again.status) == (link.id, "pa", "pending")
+    with _needs_person():
+        L.accept_prd_link(db, _a(), link.id)

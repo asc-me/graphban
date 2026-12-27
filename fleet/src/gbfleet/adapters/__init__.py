@@ -29,6 +29,8 @@ all a per-adapter range needs.
 
 from __future__ import annotations
 
+import glob
+import os
 import re
 import shutil
 import subprocess
@@ -40,7 +42,7 @@ from typing import ClassVar
 from .. import seat as seat_mod
 from ..hostos import terminated_by_signal
 from ..seat import Seat
-from ..spawn import Launch
+from ..spawn import Launch, inherited_environment
 from ..worktree import Worktree
 
 _NUMERIC = re.compile(r"(\d+(?:\.\d+)*)")
@@ -437,6 +439,15 @@ class Adapter:
         """
         return None
 
+    def holds_session(self, session_id: str, env: dict[str, str]) -> bool | None:
+        """Is `session_id` stored on this host for a child started with `env`? (GRPH-3101)
+
+        None is "cannot tell": this vendor's store is not known, or could not be read. The
+        rework then resumes as it would have, and a session that is not there is the
+        "session gone" exit. False is only for a store that was read and lacks it.
+        """
+        return None
+
     def context_full(self, stdout: str, stderr: str) -> str:
         """What this vendor's CLI said when its context was full, or "" (GRPH-2447).
 
@@ -450,6 +461,16 @@ class Adapter:
         matches as its `CONTEXT_FULL`, measured off its CLI and pinned by
         `tests/test_warm_rework_signature.py`. Anything else a failed resume printed is
         "session gone" (`warm.resume_failed`), which starts a fresh child just the same.
+        """
+        return ""
+
+    def exit_detail(self, code: int, stdout: str) -> str:
+        """The CLI's OWN reason for a non-zero exit, read off what it printed, or "" (GRPH-2787).
+
+        Appended to `exit_meaning` so the attempt row says whose failure the number was: a
+        vendor CLI that exits 1 after its model API refused a request is not a build that
+        failed. The base class reads nothing; an adapter overrides it only for an exit
+        record its CLI is measured to print.
         """
         return ""
 
@@ -516,6 +537,26 @@ def result_facts(adapter: str, stdout: str) -> dict:
         return {}
 
 
+def refused_tools(adapter: str, stdout: str) -> list[str]:
+    """The tool calls a vendor's own result record says were refused, named, in order.
+
+    GRPH-3145. A headless child cannot ask anyone to approve a tool call, so a call that was
+    not granted is refused and the run still exits 0 with a result. A watcher reads this at
+    reap so that such a child is logged as refused, never as one that looked and found
+    nothing. Like `result_facts`, a vendor is added only after its record was measured; one
+    with no reader, or a record that could not be read, is [] — not known, which is not
+    "nothing was refused".
+    """
+    impl = ADAPTERS.get(adapter)
+    reader = getattr(impl, "refused_tools", None) if impl is not None else None
+    if reader is None:
+        return []
+    try:
+        return list(reader(stdout) or [])
+    except Exception:  # noqa: BLE001 — a vendor's malformed record is not this process's crash
+        return []
+
+
 def session_facts(adapter: str, stdout: str) -> dict:
     """`{"session_id": ...}` when the adapter's CLI reported its own session, else {}.
 
@@ -540,6 +581,50 @@ def supports_resume(adapter: str) -> bool:
     """Can a rework on this adapter resume the builder's own session? (GRPH-2447)"""
     impl = ADAPTERS.get(adapter.partition(":")[0]) if adapter else None
     return impl is not None and bool(getattr(impl, "resumes", False))
+
+
+def stored_under(root: Path, pattern: str, session_id: str) -> bool | None:
+    """Does `root` hold a path matching `pattern`, its `{id}` being `session_id`? (GRPH-3101)
+
+    None when `root` cannot be listed. A `root` that does not exist holds nothing: the CLI
+    creates it with its first session.
+    """
+    if not session_id or "/" in session_id or os.sep in session_id:
+        return False
+    try:
+        with os.scandir(root):
+            pass
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        return next(iter(root.glob(pattern.format(id=glob.escape(session_id)))), None) is not None
+    except OSError:
+        return None
+
+
+def home_dir(env: dict[str, str], variable: str, default: str) -> Path:
+    """The CLI's state directory for a child with `env`: `variable`, else `~/<default>`."""
+    named = (env.get(variable) or "").strip()
+    if named:
+        return Path(named)
+    home = (env.get("HOME") or "").strip()
+    return (Path(home) if home else Path.home()) / default
+
+
+def holds_session(launch: Launch, session_id: str) -> bool | None:
+    """Is `session_id` stored on this host where `launch`'s child would look? (GRPH-3101)
+
+    None when the adapter cannot tell, an adapter whose check raised included.
+    """
+    impl = ADAPTERS.get(launch.adapter.partition(":")[0]) if launch.adapter else None
+    if impl is None:
+        return None
+    try:
+        return impl.holds_session(session_id, inherited_environment(launch))
+    except Exception:  # noqa: BLE001 — a store that cannot be read is "cannot tell"
+        return None
 
 
 def resume_launch(adapter: str, launch: Launch, session_id: str, cwd: Path) -> Launch | None:
@@ -650,7 +735,7 @@ def vendor_api_error(stdout: str) -> str:
     return ""
 
 
-def result_record(stdout: str) -> dict | None:
+def result_record(stdout: str, kinds: tuple[str, ...] = ("result",)) -> dict | None:
     """The `{"type": "result", ...}` object a `--output-format json` run prints at exit.
 
     Claude Code and grok print the same shape (GRPH-2308) with different layout: claude puts
@@ -658,12 +743,18 @@ def result_record(stdout: str) -> dict | None:
     (a session-limit line printed before the record) is skipped rather than fatal; a stream
     with no complete record — a child killed mid-write, or one that never reached the
     model — is None.
+
+    `kinds` widens the `type` that counts. grok's json run that FAILS prints
+    `{"type": "error", ...}` in place of the result, and on 1.0.116 that object still
+    carries `usage` (GRPH-2787); its reader asks for `("result", "error")`. The default is
+    the result alone, so no other caller reads an error object as a finished run.
     """
-    found = result_record_span(stdout)
+    found = result_record_span(stdout, kinds)
     return found[0] if found else None
 
 
-def result_record_span(stdout: str) -> tuple[dict, int, int] | None:
+def result_record_span(stdout: str,
+                       kinds: tuple[str, ...] = ("result",)) -> tuple[dict, int, int] | None:
     """`(record, first, last)`: the result record and the stdout line range it spans.
 
     Scanned from the end, since the record that counts is the one printed at exit. Two
@@ -703,7 +794,7 @@ def result_record_span(stdout: str) -> tuple[dict, int, int] | None:
             except ValueError:
                 continue
             last = body.count("\n", offsets[first], end)
-            if isinstance(record, dict) and record.get("type") == "result":
+            if isinstance(record, dict) and record.get("type") in kinds:
                 return record, first, first + last
             continue
         if not line.rstrip().endswith("}"):
@@ -712,7 +803,7 @@ def result_record_span(stdout: str) -> tuple[dict, int, int] | None:
             record = _json.loads(line)
         except ValueError:
             continue
-        if isinstance(record, dict) and record.get("type") == "result":
+        if isinstance(record, dict) and record.get("type") in kinds:
             return record, first, first
     return None
 
@@ -781,6 +872,23 @@ def explain_exit(adapter: str, code: int | None) -> str | None:
     if impl is not None:
         return impl.exit_meaning(code)
     return default_exit_meaning(code)
+
+
+def exit_detail(adapter: str, code: int | None, stdout: str) -> str:
+    """`adapter`'s own words for why its CLI exited `code`, or "" (GRPH-2787).
+
+    "" for exit 0, an unknown adapter, and a reader that raised: a vendor's malformed
+    record is not this process's crash, and a guess is not the CLI's words.
+    """
+    if not code:
+        return ""
+    impl = ADAPTERS.get(adapter)
+    if impl is None:
+        return ""
+    try:
+        return str(impl.exit_detail(code, stdout) or "")
+    except Exception:  # noqa: BLE001 — a vendor's malformed record is not this process's crash
+        return ""
 
 
 def _run_version(binary: Path, argv: tuple[str, ...]) -> str:
@@ -1039,6 +1147,7 @@ __all__ = [
     "UnknownAdapter", "VersionUnsupported", "canonical_vendor", "checked_tuning",
     "default_exit_meaning", "explain_exit", "fit_version", "parse_version", "reports_tokens", "resolve",
     "session_facts",
+    "exit_detail",
     "supports_resume",
     "resume_launch",
     "context_full",

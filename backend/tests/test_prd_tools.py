@@ -2,6 +2,7 @@
 command (grill_prd) — the front half of the grill→PRD→decompose loop."""
 
 from app import tagging
+from tests.decompose_call import decompose_mcp
 
 
 def _login(client, email="alex@ascme-labs.com"):
@@ -39,7 +40,7 @@ def test_create_prd_via_mcp(client, auth):
     assert prd["project_id"] == "core"
     assert prd["sections"] == ["Overview", "Goals"]  # `## ` headings, in order
     # And it's real: decompose_prd sees its sections.
-    dec = _ok(_mcp(client, key, "decompose_prd", {"prd_id": prd["id"]}))
+    dec = _ok(decompose_mcp(client, key, {"prd_id": prd["id"]}))
     assert dec["prd_id"] == prd["id"]
 
 

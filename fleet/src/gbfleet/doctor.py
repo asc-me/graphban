@@ -7,9 +7,11 @@ commits `.grok/config.toml` refuses at worktree creation; a rejected api key arr
 mid-wave looking like a partition; an adapter that cannot honour `--debug` says so after
 it has already spawned.
 
-None of those needs a child running to be answerable, except one. `gbfleet doctor
+None of those needs a child running to be answerable, except two. `gbfleet doctor
 --adapter qwen-code --model <m>` runs a single minimal prompt and reads the model
-Qwen Code recorded for it (GRPH-2662). Every other check still spawns nothing.
+Qwen Code recorded for it (GRPH-2662). `gbfleet doctor --adapter grok` makes one
+harmless MCP call (`ping`) and fails with grok's own permission sentence when the
+call is refused (GRPH-2732). Every other check still spawns nothing.
 
 **Three outcomes, not two.** A check that could not run reports `UNKNOWN` with the
 reason, and `UNKNOWN` is neither counted as success nor left out of the summary. Two
@@ -33,18 +35,20 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import __version__, headroom, hostos, server_compat
+from . import __version__, headroom, hostos, server_compat, source_commit
 from . import service as service_mod
 from .adapters import ADAPTERS, AdapterError, resolve
+from .adapters.grok import McpProbe, probe_grok_mcp_call
 from .adapters.qwen_code import FREE_SIGN_IN_CAUSE, probe_served_model
 from .client import Graphban, ServerUnreachable
 from .lock import RepoLocked, probe
 from .seat import codes_from_text, parse_seat_line
 from .state import NotARepository, UnsupportedPlatform, repo_root, state_root
-from .worktree import SEAT_FILES, _tracked_at
+from .worktree import SEAT_FILES, _tracked_at, needs_workflow_scope
 
 PASS = "PASS"  # nosec B105 — a check verdict, not a password
 FAIL = "FAIL"
@@ -313,10 +317,19 @@ READ_ONLY_REMEDY = ("allow write access on the deploy key (repository Settings >
                     "https remote URL; see docs/fleet-remote.md")
 KEY_REMEDY = "check the deploy key is attached to this repository; see docs/fleet-remote.md"
 
+#: GRPH-2824. The fixed sentences for a push refused because it changes a workflow file and
+#: the token may not. The drain writes them as an item's blocker, so they must not read as a
+#: builder waiting on CI (`until_merge.is_builder_ci_blocker`), which reopens the item.
+WORKFLOW_SCOPE_DETAIL = ("the remote refuses this host's token for a branch that changes a "
+                         "workflow file (the token has no `workflow` scope)")
+WORKFLOW_SCOPE_REMEDY = ("give the drain's token the `workflow` scope (for a GitHub App, the "
+                         "Workflows write permission), or have a person push the branch")
+
 #: Causes `probe_push` names, in the words `until` logs on `push_denied`.
 PUSH_OK = "ok"
 PUSH_READ_ONLY = "read_only_deploy_key"
 PUSH_NO_CREDENTIAL = "no_credential"
+PUSH_WORKFLOW_SCOPE = "no_workflow_scope"
 PUSH_OTHER = "other"
 
 
@@ -327,10 +340,15 @@ def _read_only_answer(low: str) -> bool:
 
 
 def classify_push(returncode: int, text: str) -> tuple[str, str]:
-    """(status, detail) for a `git push --dry-run`. Fixed sentences only: git's own text can
-    carry a remote URL with a credential in it, so none of it is echoed."""
+    """(status, detail) for a `git push`. Fixed sentences only: git's own text can carry a
+    remote URL with a credential in it, so none of it is echoed.
+
+    The workflow-scope answer only comes from a real push: GitHub does not refuse a
+    `--dry-run` for it, so a passing probe does not rule it out (GRPH-2824)."""
     if returncode == 0:
         return PASS, "git push --dry-run succeeded"
+    if needs_workflow_scope(text):
+        return FAIL, WORKFLOW_SCOPE_DETAIL
     low = text.lower()
     if _read_only_answer(low):
         # GRPH-2640. Before the generic case: GitHub says "Permission to x denied to deploy
@@ -366,6 +384,8 @@ def check_push(report: Report, root: Path | None) -> None:
     remedy = ""
     if status == FAIL and detail == READ_ONLY_DETAIL:
         remedy = READ_ONLY_REMEDY
+    elif status == FAIL and detail == WORKFLOW_SCOPE_DETAIL:
+        remedy = WORKFLOW_SCOPE_REMEDY
     elif status == FAIL and "key" in detail:
         remedy = KEY_REMEDY
     elif status == FAIL:
@@ -381,6 +401,9 @@ class PushProbe:
     cause: str
     detail: str
     remedy: str = ""
+    #: How many times the remote was asked (GRPH-3037). More than one only when it answered
+    #: "denied to deploy key" and was asked again.
+    attempts: int = 1
 
     @property
     def ok(self) -> bool:
@@ -391,7 +414,8 @@ class PushProbe:
 PROBE_REF = "refs/heads/gbfleet/push-probe"
 
 
-def probe_push(root: Path, remote: str) -> PushProbe:
+def probe_push(root: Path, remote: str, *,
+               sleep: Callable[[float], None] | None = None) -> PushProbe:
     """GRPH-2640. Can this clone create a NEW branch on `remote`?
 
     A dry-run push of HEAD to a ref that does not exist, which is what every new-branch
@@ -399,8 +423,34 @@ def probe_push(root: Path, remote: str) -> PushProbe:
     has no upstream answers "no upstream" without asking the remote anything, and an
     up-to-date branch answers "Everything up-to-date". GitHub refuses a read-only deploy
     key at the receive-pack handshake, so a dry run is enough to hear it.
+
+    GRPH-3037. "denied to deploy key" is asked again, up to
+    `worktree.DEPLOY_KEY_RETRY_DELAYS`, before it is reported: GitHub has given that answer
+    for a key that may write, and six dry runs right after it passed. A key that really is
+    read-only is refused every time and still reported, with `attempts` saying how often
+    the remote was asked. Every other answer is reported on the first ask.
     """
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    from . import worktree as wt_mod
+    pause = sleep if sleep is not None else wt_mod._pause
+    attempts = 0
+    delays = iter(wt_mod.DEPLOY_KEY_RETRY_DELAYS)
+    while True:
+        attempts += 1
+        probe, text = _probe_push_once(root, remote)
+        delay = next(delays, None) if probe.cause == PUSH_READ_ONLY \
+            and wt_mod.deploy_key_refused(text) else None
+        if delay is None:
+            return replace(probe, attempts=attempts)
+        pause(delay)
+
+
+def _probe_push_once(root: Path, remote: str) -> tuple[PushProbe, str]:
+    """One dry-run push of HEAD to `PROBE_REF`: the probe and git's text (never echoed)."""
+    # GRPH-2632. The drain's push probe uses the same App token as the pushes that
+    # follow it: a host with no personal SSH key still builds when the App covers
+    # the repository. `git_env` is None when there is nothing to overlay.
+    from . import worktree as wt_mod
+    env = wt_mod.git_env(root) or {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     try:
         proc = subprocess.run(
             ["git", "push", "--dry-run", "--no-verify", remote, f"HEAD:{PROBE_REF}"],
@@ -409,12 +459,20 @@ def probe_push(root: Path, remote: str) -> PushProbe:
     except (OSError, subprocess.TimeoutExpired) as exc:
         return PushProbe(PUSH_OTHER,
                          f"git push --dry-run could not run ({type(exc).__name__})",
-                         "run `gbfleet doctor` in the clone")
-    status, detail = classify_push(proc.returncode, proc.stdout + proc.stderr)
+                         "run `gbfleet doctor` in the clone"), ""
+    text = proc.stdout + proc.stderr
+    return explain_push(proc.returncode, text), text
+
+
+def explain_push(returncode: int, text: str) -> PushProbe:
+    """The cause, sentence and remedy for a push that already ran."""
+    status, detail = classify_push(returncode, text)
     if status == PASS:
         return PushProbe(PUSH_OK, detail)
     if detail == READ_ONLY_DETAIL:
         return PushProbe(PUSH_READ_ONLY, detail, READ_ONLY_REMEDY)
+    if detail == WORKFLOW_SCOPE_DETAIL:
+        return PushProbe(PUSH_WORKFLOW_SCOPE, detail, WORKFLOW_SCOPE_REMEDY)
     if "rejected the key" in detail:
         return PushProbe(PUSH_NO_CREDENTIAL,
                          "the remote refused this host's credential (no key or login it accepts)",
@@ -488,6 +546,54 @@ def check_adapter(report: Report, name: str) -> None:
     detail = f"{found.binary} — {found.version}"
     compared = getattr(found, "compared", "")  # GRPH-2613: which banner token was compared
     report.add(f"adapter {name}", PASS, f"{detail} ({compared})" if compared else detail)
+
+
+def check_grok_headless_mcp(report: Report, *, probe=None) -> None:
+    """One harmless MCP call. FAIL carries grok's permission sentence when refused.
+
+    `probe` replaces the grok process in tests. Production leaves it unset and
+    runs `probe_grok_mcp_call`. A binary `resolve` will not run is UNKNOWN: the
+    adapter line above is already the version refusal, and a second FAIL would
+    say the call was refused when it was never made.
+    """
+    name = "adapter grok headless mcp"
+    if probe is not None:
+        binary, reported, runner = Path("grok"), "", probe
+    else:
+        try:
+            found = resolve("grok")
+        except AdapterError as exc:
+            report.add(
+                name, UNKNOWN, f"not probed: {exc}",
+                "the adapter line above is the version refusal; this check needs a binary it can run",
+            )
+            return
+        binary, reported, runner = found.binary, found.version, probe_grok_mcp_call
+    try:
+        outcome = runner(binary, reported)
+    except Exception as exc:  # noqa: BLE001 — a probe that could not run is not a pass
+        report.add(name, UNKNOWN, f"the probe could not run: {exc}",
+                   "an unreadable probe is not a pass")
+        return
+    if not isinstance(outcome, McpProbe):
+        report.add(name, UNKNOWN, "the probe returned nothing this check can read",
+                   "an unreadable probe is not a pass")
+        return
+    if outcome.permission:
+        report.add(
+            name, FAIL, outcome.permission,
+            "headless grok refuses a tool call unless the launch passes --allow "
+            "for Read, Edit, Grep, Bash and MCPTool(<server>__*); a banner older "
+            "than 1.0.116 is not handed that flag",
+        )
+        return
+    if outcome.called:
+        report.add(name, PASS, "one harmless MCP tool call was not refused")
+        return
+    report.add(
+        name, UNKNOWN, outcome.detail or "the probe did not see a tool call",
+        "a missing call is not a pass",
+    )
 
 
 def check_qwen_model(report: Report, model: str, *, probe=None) -> None:
@@ -767,12 +873,12 @@ def check_setup_executables(report: Report, repo: Path | None) -> None:
     raw = setup.get("commands") if isinstance(setup, dict) else None
     if not isinstance(raw, list):
         return
-    from gbagent.config import ConfigRefused, _argv_of
+    from gbagent.config import ConfigRefused, setup_entry
 
     missing: list[str] = []
     for entry in raw:
         try:
-            argv = _argv_of(entry)
+            argv, _ = setup_entry(entry)  # a `{run, cwd}` table too (GRPH-2974)
         except (ConfigRefused, ValueError):
             continue
         if argv and shutil.which(argv[0]) is None and argv[0] not in missing:
@@ -903,12 +1009,14 @@ def run(
     surface_scan=None,
     model: str = "",
     qwen_probe=None,
+    grok_probe=None,
 ) -> Report:
     """Every check that can be made without spawning anything.
 
-    Except `model` with `adapter="qwen-code"`, which runs one prompt and reads the
-    usage record. Without `model`, nothing is spawned. `qwen_probe` replaces that
-    prompt in tests; production leaves it unset and uses `probe_served_model`.
+    Except two. `model` with `adapter="qwen-code"` runs one prompt and reads the
+    usage record. `adapter="grok"` makes one harmless MCP call.
+    `qwen_probe` and `grok_probe` replace those processes in tests; production
+    leaves them unset.
 
     `out` resolves at CALL time, not as a default. `out=sys.stdout` in the signature
     binds whatever stdout was when this module was imported, so anything that redirects
@@ -921,7 +1029,8 @@ def run(
     """
     out = sys.stdout if out is None else out
     report = Report()
-    print(f"gbfleet {__version__} doctor\n", file=out)
+    print(f"gbfleet {__version__} doctor", file=out)
+    print(f"built from {source_commit.running().text}\n", file=out)
 
     check_host(report)
     check_memory(report)
@@ -941,6 +1050,8 @@ def run(
             check_claude_login(report)
         if adapter == "qwen-code" and str(model or "").strip():
             check_qwen_model(report, str(model).strip(), probe=qwen_probe)
+        if adapter == "grok":
+            check_grok_headless_mcp(report, probe=grok_probe)
     else:
         report.add("adapter", UNKNOWN, "none named",
                    "pass --adapter to check the vendor you intend to run")
@@ -980,12 +1091,14 @@ def _package_digest(root: Path) -> str | None:
 
     `__pycache__` and compiled artefacts are excluded because they are derived: an installed
     tree has them and a fresh checkout does not, so including them would report every install
-    as drifted and the check would be ignored within a day.
+    as drifted and the check would be ignored within a day. The build's commit stamp is
+    left out for the same reason (GRPH-2916).
     """
     try:
         files = sorted(q for q in root.rglob("*")
                        if q.is_file() and "__pycache__" not in q.parts
-                       and q.suffix not in (".pyc", ".pyo"))
+                       and q.suffix not in (".pyc", ".pyo")
+                       and q.name != source_commit.STAMP)
     except OSError:
         return None
     if not files:

@@ -15,6 +15,11 @@ what HEAD tracks and posts every non-binary file as a node, stamped `revision=HE
   aliases (`extends` followed one level) and package.json `imports` `#` aliases (GRPH-2172).
 - Rust: `mod x;` declarations and `use crate/self/super::` paths resolve to files of the crate
   (nearest Cargo.toml's src/); any other `use` is external (GRPH-2203).
+- Symbols: a Python file's functions, classes and public class fields, and a TS/JS file's
+  functions, classes and exported consts, go up as `owns` edges `file -> file::name`. A full
+  run counts, per language, the files that have some and the files that have none (GRPH-2923).
+- Python `calls` (`file::function -> file::name`) and `references` (`file -> file::Class.field`)
+  edges into other tracked files come from `py_refs` (GRPH-3141).
 - An import that is neither a bare external package nor resolved is counted per file in
   `unresolved` ({path: count}), so a consumer can see where the map is partial.
 - A file over MAX_BYTES (1 MB, the stack map's cap) is never read: it is recorded as a node
@@ -39,6 +44,9 @@ import re
 import subprocess
 from pathlib import Path
 
+from gban import ts_symbols
+from gban.py_refs import PyRefs
+
 BATCH = 80
 MAX_BYTES = 1_000_000  # matches stackmap._MAX_BYTES
 PIN_TOOL = "code_map_pin"  # routed by `mcp_caller` to POST /api/agent/code/map/pin
@@ -60,6 +68,12 @@ _LANG.update({".go": "go"})
 _LANG.update({".mjs": "js", ".cjs": "js", ".mts": "ts", ".cts": "ts", ".rs": "rust"})
 _LANG.update({".rb": "ruby", ".cs": "csharp", ".php": "php"})
 _LANG.update({".java": "java", ".kt": "kotlin", ".kts": "kotlin"})
+# The languages whose files hold functions or classes, by the name the status prints. One the
+# mapper cannot read symbols from is counted too: "go 0 with, 12 without" is the report that
+# every `file.go::Name` touchpoint reserves its whole file (GRPH-2923).
+_SYMBOL_LANGS = {"python": "python", "ts": "typescript", "js": "javascript", "go": "go",
+                 "rust": "rust", "ruby": "ruby", "csharp": "csharp", "php": "php",
+                 "java": "java", "kotlin": "kotlin", "shell": "shell"}
 # JVM sources: a package declaration, an import (Java `import static`, Kotlin `as` alias,
 # either's `.*`), and the top-level names a Kotlin file declares (GRPH-2204).
 _JVM_SUFFIXES = (".java", ".kt", ".kts")
@@ -185,6 +199,13 @@ def decode(data: bytes) -> str | None:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+def _text_at(repo: Path, sha: str) -> str | None:
+    """One blob's text; None when it is over the cap or not text, as a full run reads it."""
+    if blob_sizes(repo, [sha]).get(sha, 0) > MAX_BYTES:
+        return None
+    return decode(read_blobs(repo, [sha])[sha])
 
 
 def derive_summary(path: str, text: str) -> str:
@@ -348,8 +369,11 @@ def python_edges(path: str, text: str, roots: dict[str, str], known: set[str]) -
 
 
 def python_symbols(text: str) -> list[str]:
-    """The public names a Python file defines: top-level functions and classes, and each
-    class's fields as `Class.field` (GRPH-2514).
+    """The names a Python file defines: top-level functions and classes (private ones too,
+    GRPH-2817, so a change to `file.py::_name` places on that name and not the whole file),
+    and each public class's public fields as `Class.field` (GRPH-2514). A private class's
+    fields stay out: decompose places a bare `repo_url` on any file holding a field of that
+    name, and a helper's own field is not where that work goes.
 
     Sent as `owns` edges `file -> file::name`, never as nodes: the server's decompose reads
     them as the file's symbol list, so `resolve_project` places `cli/src/gban/setup.py` and
@@ -361,11 +385,10 @@ def python_symbols(text: str) -> list[str]:
         return []
     out: list[str] = []
     for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
-                or node.name.startswith("_"):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         out.append(node.name)
-        if not isinstance(node, ast.ClassDef):
+        if not isinstance(node, ast.ClassDef) or node.name.startswith("_"):
             continue
         for member in node.body:
             targets = ([member.target] if isinstance(member, ast.AnnAssign)
@@ -376,12 +399,43 @@ def python_symbols(text: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
+def ts_names(path: str, text: str) -> list[str]:
+    """The names a TS/JS file defines: top-level functions and classes, and exported consts
+    (GRPH-2923). [] for a file the scanner cannot follow, so its symbols stay unplaced."""
+    return list(dict.fromkeys(name for name, _, _ in ts_symbols.ranges(path, text) or []))
+
+
 def symbol_edges(path: str, text: str) -> list[dict]:
-    """`owns` edges from `path` to each name it defines; [] for a non-Python file."""
-    if posixpath.splitext(path)[1].lower() != ".py":
+    """`owns` edges from `path` to each name it defines; [] for a file that is neither Python
+    nor TS/JS, or that does not parse."""
+    suffix = posixpath.splitext(path)[1].lower()
+    if suffix == ".py":
+        names = python_symbols(text)
+    elif suffix in ts_symbols.SUFFIXES:
+        names = ts_names(path, text)
+    else:
         return []
-    return [{"src": path, "dst": f"{path}::{name}", "type": "owns"}
-            for name in python_symbols(text)]
+    return [{"src": path, "dst": f"{path}::{name}", "type": "owns"} for name in names]
+
+
+def symbol_counts(paths, edges: list[dict]) -> dict[str, list[int]]:
+    """`{language: [files with symbols, files with none]}` over mapped `paths`, read off the
+    edges that are posted. A file with none (nothing declared, not parsed, too large, or a
+    language with no reader) reserves whole for any `file::Name` touchpoint (GRPH-2923)."""
+    owners = {e["src"] for e in edges if e["type"] == "owns"}
+    out: dict[str, list[int]] = {}
+    for path in paths:
+        lang = _SYMBOL_LANGS.get(_LANG.get(posixpath.splitext(path)[1].lower(), ""))
+        if lang:
+            out.setdefault(lang, [0, 0])[path not in owners] += 1
+    return dict(sorted(out.items()))
+
+
+def symbol_line(counts: dict[str, list[int]]) -> str:
+    """`symbols by language: typescript 380 files with, 4 without; ...`"""
+    return "symbols by language: " + ("; ".join(
+        f"{lang} {have} files with, {none} without" for lang, (have, none) in counts.items())
+        or "no source files")
 
 
 def strip_jsonc(text: str) -> str:
@@ -963,6 +1017,7 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
     jvm = jvm_index(texts)
     dotnet = dotnet_index(texts)
     psr4 = php_psr4(texts)
+    py_refs = PyRefs(roots, known, texts.get)
     edges: list[dict] = []
     unresolved: dict[str, int] = {}
     for path, text in sorted(texts.items()):
@@ -972,6 +1027,8 @@ def build(repo: Path, rev: str = "HEAD") -> dict:
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
         edges.extend(symbol_edges(path, text))
+        if path.endswith(".py"):
+            edges.extend(py_refs.edges(path, text))
     return {"revision": rev, "tracked": len(rows), "paths": [p for p, _ in rows],
             "texts": texts, "large": large, "edges": edges, "unresolved": unresolved}
 
@@ -1041,7 +1098,8 @@ def plan(built: dict, existing: dict[str, dict]) -> dict:
     gone = sorted(p for p, n in existing.items()
                   if "::" not in p and n.get("fresh", True) and p.rstrip("/") not in alive)
     return {"nodes": nodes, "existing": len(existing), "new": new, "kept": kept, "gone": gone,
-            "edges": built["edges"], "unresolved": dict(built.get("unresolved", {}))}
+            "edges": built["edges"], "unresolved": dict(built.get("unresolved", {})),
+            "symbols": symbol_counts([*texts, *large], built["edges"])}
 
 
 def producer_marker() -> str:
@@ -1261,6 +1319,7 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
         cj_blobs = read_blobs(repo, [shas[p] for p in cj if cj_big.get(shas[p], 0) <= MAX_BYTES])
         psr4 = php_psr4({p: t for p in cj if shas[p] in cj_blobs
                          and (t := decode(cj_blobs[shas[p]])) is not None})
+    py_refs = PyRefs(roots, known, lambda p: _text_at(repo, shas[p]))
     unresolved: dict[str, int] = {}
     nodes: dict[str, dict] = {}
     edges: list[dict] = []
@@ -1301,6 +1360,8 @@ def plan_since(repo: Path, pinned: str, target: str, existing: dict[str, dict],
             unresolved[path] = missed
         edges.extend({"src": path, "dst": d, "type": "imports"} for d in sorted(dsts))
         edges.extend(symbol_edges(path, text))
+        if path.endswith(".py"):
+            edges.extend(py_refs.edges(path, text))
     gone_set = set(gone)
     stamps = restamp_nodes(existing, set(nodes) | gone_set) if restamp else []
     out = {"nodes": stamps + [nodes[p] for p in sorted(nodes)], "edges": edges,

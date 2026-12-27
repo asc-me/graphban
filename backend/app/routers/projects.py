@@ -1,9 +1,10 @@
 import re
+from datetime import datetime, timezone
 
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -12,21 +13,24 @@ from app import tagging
 from app.config import settings
 from app.db import get_db
 from app.errors import NotFound, Refused, Validation
-from app.models import Membership, Project, ProjectLink, User
+from app.models import ApiKey, Membership, Project, ProjectLink, User
 from app.schemas import (
     GitopsPatch, GitopsView, MemberOut, MemoryWriteModeWrite, ProjectArchiveIn, ProjectCreate, PublishToOrgWrite, ProjectOut, ProjectRetagIn, WatcherOptInOnApprovalWrite,
     ProjectSummaryOut, ProjectUpdate, UserOut,
 )
 from app.security import authz
 from app.security.apikey import is_api_key
-from app.security.deps import get_current_user
+from app.security.deps import get_agent_key, get_current_user
+from app.services import audit_export as audit_export_svc
 from app.services import code_sync
 from app.services import events as events_svc
 from app.services import gitops
+from app.services import handles
 from app.services import memory as memory_svc
 from app.services import project_links as project_links_svc
 from app.services import projects as projects_svc
 from app.services import quotas
+from app.services import rulings as rulings_svc
 from app.services import setup as setup_svc
 from app.services import triage as triage_svc
 
@@ -310,9 +314,10 @@ def set_watcher_opt_in_on_approval(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """"New approvals start opted in to the standing watcher" (GRPH-2406). A person's act:
-    `get_current_user` resolves a person's session only, so an agent credential cannot reach
-    this. Owner or admin; anyone else gets 403. Changes no PRD that already exists."""
+    """"New approvals start opted in to the standing watcher" (GRPH-2406), the project's own
+    override of the org default (GRPH-2726): `on` true/false, or null to inherit. A person's
+    act: `get_current_user` resolves a person's session only, so an agent credential cannot
+    reach this. Owner or admin; anyone else gets 403. Changes no PRD that already exists."""
     authz.require_writable(db, user.id, project_id)
     if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
         raise Refused(403, "changing the watcher opt-in on approval requires the project owner "
@@ -323,6 +328,130 @@ def set_watcher_opt_in_on_approval(
     projects_svc.set_watcher_opt_in_on_approval(db, project, body.on, actor=user)
     db.refresh(project)
     return project
+
+
+#: GRPH-3110. Turning the arbiter on or off is a signed-in owner's or admin's act.
+ARBITER_PERSON_RULE = "project.arbiter_person_only"
+
+
+class ArbiterWrite(BaseModel):
+    on: bool
+
+
+class ArbiterTryIn(BaseModel):
+    wait: str
+    model: str = ""
+    ended: str
+    detail: str = ""
+    #: The version of the question the child ran on, from `wanted` (bounce of GRPH-3110).
+    #: Absent (an older watcher): the version the question has when the try is recorded.
+    question_version: str = ""
+
+
+def _bearer(authorization: str | None) -> str:
+    return authorization.split(" ", 1)[1] if authorization and \
+        authorization.lower().startswith("bearer ") else ""
+
+
+def _arbiter_person(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> User:
+    """A signed-in person; an API key is refused by name, before any project is looked up."""
+    bearer = _bearer(authorization)
+    if x_api_key or (bearer and is_api_key(bearer)):
+        raise Refused(403, "turning the arbiter on or off is a person's act: an API key cannot "
+                      "do it", rule_id=ARBITER_PERSON_RULE,
+                      hint="a project owner or admin does it from the project's Triage page")
+    return get_current_user(request=request, authorization=authorization, db=db)
+
+
+def _arbiter_reader(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """A person's session (the Triage page) or an agent key (the `ruling-wanted` watcher).
+    An arbiter key is refused here by `get_agent_key`: it reaches `/api/mcp` only."""
+    bearer = _bearer(authorization)
+    if bearer and not is_api_key(bearer) and not x_api_key:
+        return get_current_user(request=request, authorization=authorization, db=db)
+    return get_agent_key(request=request, authorization=authorization, x_api_key=x_api_key,
+                         db=db)
+
+
+def _arbiter_project(db: Session, project_id: str) -> Project:
+    project = db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(404, "project not found")
+    return project
+
+
+@router.get("/{project_id}/arbiter")
+def get_arbiter(project_id: str, db: Session = Depends(get_db), who=Depends(_arbiter_reader)):
+    """The arbiter switch (GRPH-3110) and, while on, the questions an arbiter may be started
+    for now (`rulings.wanted`). `can_change` is true only for a signed-in owner or admin."""
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+        can_change = authz.project_role(db, who.id, project_id) in ("owner", "admin")
+    else:
+        if project_id not in authz.key_readable_ids(db, who):
+            raise HTTPException(404, "project not found")
+        can_change = False
+    return rulings_svc.arbiter_state(db, _arbiter_project(db, project_id), can_change=can_change)
+
+
+@router.get("/{project_id}/rulings/summary")
+def get_rulings_summary(project_id: str, db: Session = Depends(get_db),
+                        who=Depends(_arbiter_reader)):
+    """The agreement numbers (GRPH-3112): per question kind, what was done with the arbiter's
+    recommendations. Counts only. A person needs read access; an API key only for a project it
+    can read (404 otherwise)."""
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_readable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    _arbiter_project(db, project_id)
+    return rulings_svc.summary(db, project_id)
+
+
+@router.put("/{project_id}/arbiter")
+def set_arbiter(project_id: str, body: ArbiterWrite, db: Session = Depends(get_db),
+                user: User = Depends(_arbiter_person)):
+    """Turn the arbiter on or off (GRPH-3110). Owner or admin of the project; an API key and
+    any other member are refused (`project.arbiter_person_only`). Off is the default."""
+    authz.require_writable(db, user.id, project_id)
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(403, "turning the arbiter on or off requires the project owner or an admin",
+                      rule_id=ARBITER_PERSON_RULE)
+    project = _arbiter_project(db, project_id)
+    was = bool(project.arbiter_on)
+    project.arbiter_on = bool(body.on)
+    db.commit()
+    if was != bool(body.on):
+        events_svc.record_user(db, user, action="set_arbiter", target_type="project",
+                               target_id=project_id, project_id=project_id,
+                               meta={"from": was, "to": bool(body.on)})
+    return rulings_svc.arbiter_state(db, project, can_change=True)
+
+
+@router.post("/{project_id}/arbiter/tries", status_code=201)
+def record_arbiter_try(project_id: str, body: ArbiterTryIn, db: Session = Depends(get_db),
+                       key: ApiKey = Depends(get_agent_key)):
+    """The `ruling-wanted` watcher records one arbiter child on its question (GRPH-3110): the
+    model, how it ended, and — after the last try left nothing — why it is left to the person.
+    With the watcher's own key; a project this key cannot write answers 404."""
+    if project_id not in authz.key_writable_ids(db, key):
+        raise HTTPException(404, "project not found")
+    try:
+        return rulings_svc.record_try(db, project_id, body.wait, model=body.model,
+                                      ended=body.ended, detail=body.detail,
+                                      question_version=body.question_version)
+    except rulings_svc.ArbiterTryRefused as e:
+        raise HTTPException(422, str(e)) from e
 
 
 @router.post("/{project_id}/retag", response_model=ProjectOut)
@@ -530,7 +659,7 @@ def project_triage(project_id: str, db: Session = Depends(get_db),
     empty `rows` with a non-empty `failed_sources` means "could not look", not "nothing
     waiting"."""
     authz.require_readable(db, user.id, project_id)
-    return triage_svc.feed(db, project_id)
+    return triage_svc.feed(db, project_id, user)
 
 
 def _load_project(db: Session, project_id: str) -> Project:
@@ -587,3 +716,116 @@ def list_members(project_id: str, db: Session = Depends(get_db), user: User = De
         if user is not None:
             out.append(MemberOut(user=UserOut.model_validate(user), role=m.role, access=m.access))
     return out
+
+
+def _export_time(raw: str, name: str) -> datetime:
+    text = (raw or "").strip()
+    try:
+        dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    except ValueError:
+        raise HTTPException(422, f"{name} must be an ISO 8601 time, e.g. 2026-12-01T00:00:00Z") \
+            from None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+@router.get("/{project_id}/audit-export")
+def get_audit_export(project_id: str, start: str, end: str,
+                     format: Literal["json", "csv"] = "json",
+                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Auditor export (GRPH-P97 §4): every change merged in `[start, end)`, by merge time,
+    plus the merged changes whose merge time the box never recorded. JSON or CSV.
+
+    Owner or admin only (GRPH-3131): a member who is not is refused with an honest 403, and a
+    caller who cannot read the project gets the usual 404."""
+    authz.require_readable(db, user.id, project_id)
+    if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
+        raise Refused(403, "downloading the auditor export requires the project owner or an admin",
+                      rule_id="audit_export.needs_admin")
+    _load_project(db, project_id)
+    try:
+        export = audit_export_svc.build(db, project_id, _export_time(start, "start"),
+                                        _export_time(end, "end"))
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    if format == "csv":
+        return Response(audit_export_svc.to_csv(export), media_type="text/csv",
+                        headers={"Content-Disposition":
+                                 f'attachment; filename="audit-export-{project_id}.csv"'})
+    return JSONResponse(export)
+
+
+links_router = APIRouter(prefix="/project-links", tags=["project-links"])
+
+
+def _link_for_person(db: Session, user: User, link_id: str) -> ProjectLink:
+    """The link, or 404 when the person can read neither end."""
+    link = db.get(ProjectLink, link_id)
+    if link is None or not (
+        authz.can_read(db, user.id, link.from_project_id)
+        or authz.can_read(db, user.id, link.to_project_id)
+    ):
+        raise HTTPException(404, "link not found")
+    return link
+
+
+class ContractIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    body: str
+
+
+@links_router.get("/{link_id}/contract")
+def get_link_contract(
+    link_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """What `get_contract` returns, to a person who can read either end."""
+    link = _link_for_person(db, user, link_id)
+    # The owning side is not a read through the link, so a person who can read
+    # it is never refused by a link rule that drops `read`.
+    home = (link.to_project_id if authz.can_read(db, user.id, link.to_project_id)
+            else link.from_project_id)
+    other = link.to_project_id if home == link.from_project_id else link.from_project_id
+    try:
+        return project_links_svc.contract_between(db, home, other, link.id)
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+
+
+@links_router.put("/{link_id}/contract")
+def put_link_contract(
+    link_id: str,
+    body: ContractIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """A person who can write the owning project stores a version; one who can
+    write only the linking project files the text as a fix on the owner."""
+    link = _link_for_person(db, user, link_id)
+    if authz.can_write(db, user.id, link.to_project_id):
+        home, other = link.to_project_id, link.from_project_id
+    elif authz.can_write(db, user.id, link.from_project_id):
+        home, other = link.from_project_id, link.to_project_id
+    else:
+        authz.require_writable(db, user.id, link.to_project_id, "link")
+        raise HTTPException(404, "link not found")
+    try:
+        result = project_links_svc.put_contract(
+            db, home_project_id=home, counterparty_project_id=other,
+            body=body.body, link_id=link.id, user_id=user.id,
+            reporter={"name": user.name, "avatar": user.avatar,
+                      "handle": handles.project_handle(db, user, home)},
+        )
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except (Validation, ValueError) as e:
+        raise HTTPException(422, str(e)) from e
+    if result.get("audit"):
+        events_svc.record_user(
+            db, user, action=result["audit_action"], target_type="project_link",
+            target_id=link.id, project_id=home,
+            meta={"from": result["audit_from"], "to": result["audit_to"],
+                  "link_id": link.id})
+    return {k: v for k, v in result.items() if not k.startswith("audit")}

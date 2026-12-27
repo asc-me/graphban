@@ -1712,3 +1712,143 @@ describe("FleetView roster order (GRPH-2157)", () => {
     expect(rows[2]).toHaveTextContent("GB-OLD");
   });
 });
+
+/** GRPH-2844: builds beside a review, and reviews waiting on a conflicted rebase. */
+describe("Fleet view: review siblings", () => {
+  const SIBLINGS = {
+    building: [{ id: "i2", key: "GB-2", title: "Sibling", builder: "GB-A1",
+                 review_id: "i1", review_key: "GB-1", files: ["src/a.py", "src/b.py"] }],
+    rechecks: [
+      { id: "i3", key: "GB-3", title: "Resolved", commit: "c0ffee3", recheck_only: true,
+        hunks: ["src/a.py:4-9"] },
+      { id: "i4", key: "GB-4", title: "Never signed", commit: "c0ffee4", recheck_only: false,
+        hunks: ["src/b.py:1-2"] },
+    ],
+    undeclared: ["GB-5"],
+  };
+
+  it("lists items building on files held by an item in review", async () => {
+    fleet.data = { ...BASE, review_siblings: SIBLINGS };
+    const user = userEvent.setup();
+    renderView();
+    await openWork(user);
+    const list = within(screen.getByTestId("building-on-review"));
+    expect(list.getByText("GB-2")).toBeInTheDocument();
+    expect(list.getByText("shares files with GB-1")).toBeInTheDocument();
+    expect(list.getByText("src/a.py, src/b.py")).toBeInTheDocument();
+    expect(list.getByText(/Not known for GB-5/)).toBeInTheDocument();
+  });
+
+  it("lists items waiting for a recheck, and says when the review is a full one", async () => {
+    fleet.data = { ...BASE, review_siblings: SIBLINGS };
+    const user = userEvent.setup();
+    renderView();
+    await openWork(user);
+    const list = within(screen.getByTestId("waiting-for-recheck"));
+    expect(list.getByText("1 hunk to recheck")).toBeInTheDocument();
+    expect(list.getByText("src/a.py:4-9")).toBeInTheDocument();
+    expect(list.getByText(/full review/)).toBeInTheDocument();
+  });
+
+  it("does not read an older server's silence as nothing overlapping", async () => {
+    fleet.data = { ...BASE };
+    const user = userEvent.setup();
+    renderView();
+    await openWork(user);
+    expect(screen.getAllByText("This server does not report it.")).toHaveLength(2);
+    expect(screen.queryByText(/shares a declared file/)).not.toBeInTheDocument();
+  });
+
+  it("says so when it looked and found none", async () => {
+    fleet.data = { ...BASE, review_siblings: { building: [], rechecks: [], undeclared: [] } };
+    const user = userEvent.setup();
+    renderView();
+    await openWork(user);
+    expect(screen.getByText(/No item being built shares a declared file/)).toBeInTheDocument();
+    expect(screen.getByText(/No item in review is waiting/)).toBeInTheDocument();
+  });
+});
+
+describe("kit on the Fleet page (GRPH-2942)", () => {
+  beforeEach(() => {
+    fleet.isError = false;
+  });
+
+  it("renders a Ticket Chip per held ticket and the agent's face on a roster row", () => {
+    fleet.data = { ...BASE, online: 1, total: 1, agents: [{
+      ...AGENT, capabilities: { vendor: "anthropic", model: "opus" },
+      holdings: [
+        { id: "GB-1", title: "one", status: "in_progress", phase: "editing", phase_basis: "", bounced: false },
+        { id: "GB-2", title: "two", status: "in_progress", phase: "testing", phase_basis: "", bounced: false },
+      ],
+    }] };
+    renderView();
+    const row = screen.getByTestId("agent-row");
+    const chips = within(row).getAllByTestId("ticket-chip");
+    expect(chips).toHaveLength(2);
+    expect(chips.map((c) => within(c).getByTestId("ticket-chip-id").textContent)).toEqual(["GB-1", "GB-2"]);
+    // The row's own face, plus one on each chip — all the same family.
+    const faces = within(row).getAllByTestId("agent-face");
+    expect(faces).toHaveLength(3);
+    expect(new Set(faces.map((f) => f.getAttribute("data-family")))).toEqual(new Set(["Anthropic"]));
+  });
+
+  it("a review-queue row with no reviewer renders a Hand-off to no one yet", async () => {
+    fleet.data = { ...BASE, agents: [{ ...AGENT, capabilities: { vendor: "openai", model: "gpt-5" } }],
+                   review_queue: [{
+      id: "i1", key: "GB-12", title: "Add the guard", branch: "feat/x",
+      built_by: "GB-A1", built_by_label: "gpt @ box", reviewed_by: null,
+      held_for_seconds: null, holder_state: null, review_takes: 0, lapsed_holder: null,
+    }] };
+    renderView();
+    await openWork(userEvent.setup());
+    const handOff = screen.getByTestId("hand-off");
+    expect(within(handOff).getByTestId("hand-off-no-reviewer")).toHaveTextContent("no one yet");
+    expect(within(handOff).getByTestId("hand-off-builder").getAttribute("data-vendor")).toBe("OpenAI");
+  });
+
+  it("a review-queue row with no recorded builder still renders a Hand-off to no one yet", async () => {
+    // `built_by` is nullable. The row keeps its Hand-off: an undeclared builder, and no reviewer.
+    fleet.data = { ...BASE, review_queue: [{
+      id: "i1", key: "GB-12", title: "Add the guard", branch: "feat/x",
+      built_by: null, built_by_label: null, reviewed_by: null,
+      held_for_seconds: null, holder_state: null, review_takes: 0, lapsed_holder: null,
+    }] };
+    renderView();
+    await openWork(userEvent.setup());
+    const handOff = screen.getByTestId("hand-off");
+    expect(within(handOff).getByTestId("hand-off-builder").getAttribute("data-vendor")).toBe("undeclared");
+    expect(within(handOff).getByTestId("hand-off-no-reviewer")).toHaveTextContent("no one yet");
+    expect(within(handOff).queryByTestId("hand-off-same-vendor")).toBeNull();
+  });
+
+  it("every review-queue row gets a Hand-off, with or without a builder", async () => {
+    const row = { title: "t", branch: "b", reviewed_by: null, held_for_seconds: null,
+                  holder_state: null, review_takes: 0, lapsed_holder: null };
+    fleet.data = { ...BASE, review_queue: [
+      { ...row, id: "i1", key: "GB-1", built_by: "GB-A1", built_by_label: "opus @ box" },
+      { ...row, id: "i2", key: "GB-2", built_by: null, built_by_label: null },
+    ] };
+    renderView();
+    await openWork(userEvent.setup());
+    expect(screen.getAllByTestId("hand-off")).toHaveLength(2);
+    expect(screen.getAllByTestId("hand-off-no-reviewer")).toHaveLength(2);
+  });
+
+  it("a review-queue row with a reviewer draws both faces", async () => {
+    fleet.data = { ...BASE, agents: [
+      { ...AGENT, capabilities: { vendor: "openai", model: "gpt-5" } },
+      { ...AGENT, id: "GB-A2", key: "GB-A2", capabilities: { vendor: "anthropic", model: "opus" } },
+    ], review_queue: [{
+      id: "i1", key: "GB-12", title: "Add the guard", branch: "feat/x",
+      built_by: "GB-A1", built_by_label: null, reviewed_by: "GB-A2",
+      held_for_seconds: 60, holder_state: "reviewing", review_takes: 1, lapsed_holder: null,
+    }] };
+    renderView();
+    await openWork(userEvent.setup());
+    const handOff = screen.getByTestId("hand-off");
+    expect(within(handOff).queryByTestId("hand-off-no-reviewer")).toBeNull();
+    expect(within(handOff).getByTestId("hand-off-builder").getAttribute("data-vendor")).toBe("OpenAI");
+    expect(within(handOff).getByTestId("hand-off-reviewer").getAttribute("data-vendor")).toBe("Anthropic");
+  });
+});

@@ -74,7 +74,10 @@ def _capture_for_update(fn):
     seen: list[str] = []
 
     def before(conn, cursor, statement, params, ctx, many):
-        if "FOR UPDATE" in statement.upper():
+        # FOR NO KEY UPDATE is the row lock mint takes (GRPH-3139): two minters still
+        # exclude each other, and an insert that only references the project does not wait.
+        upper = statement.upper()
+        if "FOR UPDATE" in upper or "FOR NO KEY UPDATE" in upper:
             seen.append(statement)
 
     event.listen(engine, "before_cursor_execute", before)
@@ -95,7 +98,8 @@ def test_mint_really_takes_a_row_lock_on_postgres(client, auth):
             "/api/items", json={"title": "locked", "project_id": project_id}, headers=auth
         )
     )
-    assert seen, "mint must emit SELECT … FOR UPDATE on Postgres"
+    assert seen, "mint must emit a SELECT … FOR [NO KEY] UPDATE row lock on Postgres"
+    assert any("projects" in s.lower() and "FOR NO KEY UPDATE" in s.upper() for s in seen), seen
 
 
 @pytest.mark.skipif(not _IS_SQLITE, reason="the SQLite branch")

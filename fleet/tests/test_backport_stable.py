@@ -99,6 +99,11 @@ class _StableGh:
                 return subprocess.CompletedProcess(
                     argv, 1, "", "no pull requests found for branch")
             return subprocess.CompletedProcess(argv, 0, json.dumps(pr), "")
+        if args[:1] == ["api"] and "pulls?state=open" in " ".join(args):
+            # GRPH-2828: the open listing is a REST GET over every base; the base is
+            # compared by the caller.
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps(list(self.by_branch.values())), "")
         if args[:2] == ["pr", "list"]:
             # An unscoped list stays empty: `propose` uses one to decide
             # whether this head already has a PR, and a hit there skips create.
@@ -361,8 +366,8 @@ def test_a_conflict_is_rebuilt_on_stable_signed_off_and_merged(git_repo, forge):
     merger.asked_at.clear()
     merger.tick(Wave())
 
-    listed = [c for c in gh.calls if c[1:3] == ["pr", "list"] and "--base" in c]
-    assert listed and listed[-1][listed[-1].index("--base") + 1] == "stable"
+    listed = [c for c in gh.calls if "pulls?state=open" in " ".join(c)]
+    assert listed, "the open listing was never read for the stable PR"
     assert "pr merge" in gh.verbs()
     assert row["status"] == "done"
     assert row["backport"]["state"] == "on_stable"

@@ -10,6 +10,11 @@ The claims, and the sabotage that turns each red:
   `test_llm_meter.py` and `test_local_harness_provider.py`, through the conftest check.
 - A bare `HTTPServer` closed without `shutdown()` is found. Make `closed_but_serving()`
   return `[]` and `test_a_server_closed_without_shutdown_is_found_and_stopped` fails.
+- Both tests that leak on purpose get an answer from the server before closing it. Drop the
+  `httpx.get`, sleep 0.3s before the thread's `serve_forever` and 1s after `server_close()`,
+  and both fail with nothing found: the loop starts on a closed socket and dies instead of
+  spinning. The first sleep alone stays green, since a thread not yet in its loop is still
+  counted (GRPH-3067).
 - THE CALL: conftest runs the check after every test. Delete the body of
   `_no_serve_loop_on_a_closed_socket` in tests/conftest.py and
   `test_conftest_fails_the_test_that_leaves_one` fails.
@@ -86,6 +91,10 @@ def test_a_server_closed_without_shutdown_is_found_and_stopped():
     thread = threading.Thread(target=httpd.serve_forever, daemon=True, name="left-serving")
     thread.start()
     try:
+        # An answer proves the loop is past `selector.register`. Closed before that, the loop
+        # dies on fileno() == -1 instead of spinning, and there is nothing to find (GRPH-3067).
+        r = httpx.get(f"http://127.0.0.1:{httpd.server_address[1]}/", timeout=5)
+        assert (r.status_code, r.text) == (200, "ok")
         assert stubserver.closed_but_serving() == [], "an OPEN serving socket is not the defect"
         httpd.server_close()
         found = stubserver.closed_but_serving()
@@ -113,10 +122,15 @@ def test_conftest_fails_the_test_that_leaves_one(tmp_path):
         import threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
 
+        import httpx
+
 
         def test_leaves_a_serve_loop_on_a_closed_socket():
             httpd = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
             threading.Thread(target=httpd.serve_forever, daemon=True, name="leaked").start()
+            # Any answer (501 here: no do_GET) proves the loop is running before the close.
+            url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+            assert httpx.get(url, timeout=5).status_code == 501
             httpd.server_close()
 
 

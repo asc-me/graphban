@@ -74,6 +74,7 @@ def test_active_generated_files_lets_the_file_through_and_posts_nothing(monkeypa
 
 def _gate(server, monkeypatch):
     monkeypatch.setattr(tp_mod, "measure", lambda tree: ["backend/app/services/x.py", "z/other.py"])
+    monkeypatch.setattr(tp_mod, "own_base", lambda tree: "a" * 40)
     monkeypatch.setattr(tp_mod, "including_stream", lambda adapter, m, out: m)
     monkeypatch.setattr(observe, "emit", lambda *a, **k: None)
     wave = Wave()

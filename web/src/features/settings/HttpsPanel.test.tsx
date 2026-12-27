@@ -5,10 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { HttpsPanel, detectOs, httpsAddress, probeTrust } from "@/features/settings/HttpsPanel";
 import { api } from "@/lib/api";
-import type { HttpsStatus } from "@/lib/api";
+import type { HttpsStatus, McpSignin } from "@/lib/api";
 
 vi.mock("@/lib/api", () => ({
-  api: { httpsStatus: vi.fn(), httpsAddName: vi.fn(), httpsRemoveName: vi.fn() },
+  api: { httpsStatus: vi.fn(), httpsAddName: vi.fn(), httpsRemoveName: vi.fn(), httpsSignin: vi.fn() },
 }));
 
 const status = (over: Partial<HttpsStatus> = {}): HttpsStatus => ({
@@ -262,5 +262,41 @@ describe("HttpsPanel", () => {
     } finally {
       vi.restoreAllMocks();
     }
+  });
+});
+
+describe("MCP sign-in address (GRPH-3068)", () => {
+  const signin = (over: Partial<McpSignin> = {}): McpSignin => ({
+    enabled: true, address: "https://192.168.1.5:8443", chosen: "", reported: "https://192.168.1.5:8443",
+    reason: "", mcp_url: "https://192.168.1.5:8443/api/mcp",
+    metadata_url: "https://192.168.1.5:8443/.well-known/oauth-protected-resource/api/mcp", ...over,
+  });
+
+  it("names the address clients sign in at, starting from the reported one", async () => {
+    vi.mocked(api.httpsStatus).mockResolvedValue(status({ signin: signin() }));
+    mount();
+    expect(await screen.findByTestId("signin-on")).toHaveTextContent("https://192.168.1.5:8443/api/mcp");
+    expect(screen.getByText(/Leave it empty to use the HTTPS address this box reports, https:\/\/192.168.1.5:8443/))
+      .toBeInTheDocument();
+  });
+
+  it("says sign-in is off and why when the box has no HTTPS address", async () => {
+    vi.mocked(api.httpsStatus).mockResolvedValue(status({ signin: signin({
+      enabled: false, address: null, reported: null, mcp_url: null, metadata_url: null,
+      reason: "this box has no HTTPS address yet, and sign-in needs HTTPS",
+    }) }));
+    mount();
+    expect(await screen.findByTestId("signin-off")).toHaveTextContent(
+      "Sign-in is off: this box has no HTTPS address yet, and sign-in needs HTTPS");
+  });
+
+  it("saves a chosen address and shows a refusal as an alert", async () => {
+    vi.mocked(api.httpsStatus).mockResolvedValue(status({ signin: signin() }));
+    vi.mocked(api.httpsSignin).mockRejectedValue(new Error("the sign-in address must start with https://"));
+    mount();
+    await userEvent.type(await screen.findByLabelText("Sign-in address"), "http://nas.lan");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(vi.mocked(api.httpsSignin)).toHaveBeenCalledWith("http://nas.lan");
+    expect(await screen.findByRole("alert")).toHaveTextContent("must start with https://");
   });
 });

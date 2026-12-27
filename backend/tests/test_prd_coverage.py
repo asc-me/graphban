@@ -4,6 +4,7 @@ import json
 from app.db import SessionLocal
 from app.services import items as items_svc
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose, decompose_mcp
 
 
 def test_parse_sections_and_bodies(client):
@@ -21,14 +22,14 @@ def test_decompose_fills_gaps_and_links(client, auth):
     }, headers=auth).json()
 
     # Dry run proposes one task per section; nothing created yet.
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert [p["section"] for p in dry["proposals"]] == ["Ingest", "Transform"]
     assert dry["created"] == []
 
     # create=true creates linked backlog items.
     from tests.prd_approve import approve_id
     approve_id(prd["id"])
-    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    made = decompose(client, auth, prd["id"], create=True)
     assert len(made["created"]) == 2
     db = SessionLocal()
     it = db.get(items_svc.Item, made["created"][0])
@@ -38,7 +39,7 @@ def test_decompose_fills_gaps_and_links(client, auth):
     db.close()
 
     # Now those sections are covered — a second decompose finds no gaps.
-    again = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    again = decompose(client, auth, prd["id"])
     assert again["proposals"] == []
 
 
@@ -129,7 +130,7 @@ def test_mcp_decompose_and_coverage(client, auth):
     }, headers=auth).json()
     from tests.prd_approve import approve_id
     approve_id(prd["id"])
-    made = _mcp(client, key, "decompose_prd", {"prd_id": prd["id"], "create": True})["structuredContent"]
+    made = decompose_mcp(client, key, {"prd_id": prd["id"], "create": True})["structuredContent"]
     assert len(made["created"]) == 2
     cov = _mcp(client, key, "prd_coverage", {"prd_id": prd["id"]})["structuredContent"]
     assert cov["sections_with_tasks"] == 2 and cov["gaps"] == []
@@ -172,7 +173,7 @@ def test_decompose_carries_per_item_acceptance_past_framing_budget(client, auth)
         "- Orphan clause about nothing in particular\n"
     )
     prd = client.post("/api/prds", json={"title": "AC Spec", "body": body}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert "Not carried" not in by["Ingest"]["description"]
     ingest, _ = parse_acceptance(by["Ingest"]["description"])
@@ -183,7 +184,7 @@ def test_decompose_carries_per_item_acceptance_past_framing_budget(client, auth)
     assert by["Export"]["blocked"] and "acceptance" in by["Export"]["blocker"]
 
     approve_id(prd["id"])
-    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    made = decompose(client, auth, prd["id"], create=True)
     db = SessionLocal()
     statuses = {db.get(items_svc.Item, i).prd_section: db.get(items_svc.Item, i).status
                 for i in made["created"]}
@@ -207,7 +208,7 @@ def test_decompose_proposes_touchpoints_from_code_graph(client, auth):
         {"path": "backend/app/widgets.py", "kind": "file", "summary": "widgets"}])
     db.close()
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert by["Fix the parser"]["touchpoints"] == ["backend/app/widgets.py"]
     assert by["Fix the parser"]["touchpoint_evidence"][0]["evidence"]
@@ -216,7 +217,7 @@ def test_decompose_proposes_touchpoints_from_code_graph(client, auth):
     assert by["Elsewhere"]["blocked"] is True
 
     approve_id(prd["id"])
-    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    made = decompose(client, auth, prd["id"], create=True)
     db = SessionLocal()
     its = {i.prd_section: i for i in (db.get(items_svc.Item, x) for x in made["created"])}
     assert its["Fix the parser"].touchpoints == ["backend/app/widgets.py"]
@@ -259,7 +260,7 @@ def test_file_name_touchpoint_is_a_whole_token_not_a_substring(client, auth):
     ])
     db.close()
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     api = by["API"]["touchpoints"]
     assert "web/src/lib/graph" not in api
@@ -301,7 +302,7 @@ def test_decompose_flags_an_oversized_section_and_splits_three_ways(client, auth
     )
     prd = client.post("/api/prds", json={"title": "Split Spec", "body": body, "project_id": "core"},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert set(by) == {"Small", "Work"}
     assert by["Small"]["oversized"] is False
@@ -340,7 +341,7 @@ def test_decompose_flags_an_oversized_section_and_splits_three_ways(client, auth
     try:
         key = client.post("/api/api-keys", json={"name": "split-agent", "project_id": "core"},
                           headers=auth).json()["plaintext"]
-        made = _mcp(client, key, "decompose_prd", {
+        made = decompose_mcp(client, key, {
             "prd_id": prd["id"], "create": True,
             "splits": {"Work": ["One", "Two", "Three"]},
             "touchpoints": {"Work": ["backend/app/work.py"], "Small": ["backend/app/small.py"]},
@@ -370,7 +371,7 @@ def test_decompose_flags_an_oversized_section_and_splits_three_ways(client, auth
     assert {lnk.a for lnk in links} | {lnk.b for lnk in links} == ids
     db.close()
 
-    again = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    again = decompose(client, auth, prd["id"])
     assert again["proposals"] == []
 
 
@@ -400,7 +401,7 @@ def test_partial_split_files_the_omitted_pieces_as_a_remainder(client, auth):
     prd = client.post("/api/prds", json={
         "title": "Partial Split", "body": body, "project_id": "core",
     }, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     work = next(p for p in dry["proposals"] if p["section"] == "Work")
     assert [s["heading"] for s in work["sub_items"]] == ["One", "Two", "Three"]
     assert "_gbody" not in work["sub_items"][0] and "_preamble" not in work
@@ -410,7 +411,7 @@ def test_partial_split_files_the_omitted_pieces_as_a_remainder(client, auth):
     approve_id(prd["id"])
     key = client.post("/api/api-keys", json={"name": "partial-split", "project_id": "core"},
                       headers=auth).json()["plaintext"]
-    out = _mcp(client, key, "decompose_prd", {
+    out = decompose_mcp(client, key, {
         "prd_id": prd["id"], "create": True,
         "splits": {"Work": ["One"]},
         "touchpoints": {"Work": ["backend/app/work.py"], "Small": ["backend/app/small.py"]},
@@ -446,7 +447,7 @@ def test_partial_split_files_the_omitted_pieces_as_a_remainder(client, auth):
     assert {links[0].a, links[0].b} == {one.id, rem.id}
     db.close()
 
-    again = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    again = decompose(client, auth, prd["id"])
     assert again["proposals"] == []
     assert again["unfiled_pieces"] is None
     assert again["split_remainders"] == []
@@ -468,7 +469,17 @@ def test_named_design_pages_become_a_design_block_and_a_ui_item(client, auth):
             "## Acceptance criteria\n### The line\n- unscoped fixes are listed\n"
         ),
     }, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    # GRPH-2893. The UI item's directory is read from the project's own frontend
+    # files. With none in the graph it carries no path (tests/test_decompose.py).
+    from app.services import code_graph
+    db = SessionLocal()
+    code_graph.describe_code(db, project_id=prd_svc.get_prd(db, prd["id"]).project_id, nodes=[
+        {"path": "web/src/App.tsx", "kind": "file", "summary": "App shell."},
+        {"path": "web/src/features/tracker/TrackerView.tsx", "kind": "file",
+         "summary": "Tracker."},
+    ])
+    db.close()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     described = by["The line"]["description"]
     assert "## Design" in described
@@ -477,18 +488,18 @@ def test_named_design_pages_become_a_design_block_and_a_ui_item(client, auth):
     assert len(dry["ui_items"]) == 1
     ui = dry["ui_items"][0]
     assert ui["section"] == "The line" and ui["depends_on"] == "The line"
-    assert ui["touchpoints"] == ["web/"]
+    assert ui["touchpoints"] == ["web/src/"]
     assert "Fix Dialog" in ui["description"] and "Tracker - File a Fix" in ui["description"]
     assert dry["ui_without_design"] == [] and dry["ui_skipped"] == []
 
     approve_id(prd["id"])
-    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    made = decompose(client, auth, prd["id"], create=True)
     assert len(made["created"]) == 2
     db = SessionLocal()
     items = {db.get(items_svc.Item, i).title: db.get(items_svc.Item, i) for i in made["created"]}
     behaviour, ui_item = items["Implement: The line"], items["Implement: The line UI"]
     assert "Fix Dialog" in behaviour.description and "Tracker - File a Fix" in behaviour.description
-    assert ui_item.touchpoints == ["web/"] and ui_item.prd_section == "The line"
+    assert ui_item.touchpoints == ["web/src/"] and ui_item.prd_section == "The line"
     assert ui_item.status == "backlog"
     link = db.scalars(select(Link).where(Link.a == ui_item.id, Link.b == behaviour.id)).first()
     assert link is not None and link.type == "dependency"
@@ -500,7 +511,7 @@ def test_ui_mention_without_a_design_page_is_listed(client, auth):
         "title": "Bare UI",
         "body": "# Bare\n\n## The screen\nThe UI shows the count.\n\n## The line\nStore the count.\n",
     }, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert dry["ui_without_design"] == ["The screen"]
     assert dry["ui_items"] == []
 
@@ -540,7 +551,7 @@ def test_a_framed_section_with_design_pages_says_why_no_ui_item(client, auth):
             "## The line\nStore the count.\n"
         ),
     }, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert dry["ui_items"] == []
     assert dry["ui_skipped"] == [{
         "section": "Goals",
@@ -568,7 +579,7 @@ def test_a_split_section_carries_the_design_block_and_files_a_ui_item(client, au
         "### One\n- first is done\n### Two\n- second is done\n### Three\n- third is done\n"
     )
     prd = client.post("/api/prds", json={"title": "Split Design", "body": body}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     work = next(p for p in dry["proposals"] if p["section"] == "Work")
     assert "## Design" in work["description"]
     assert "Fix Dialog" in work["description"] and "Tracker - File a Fix" in work["description"]
@@ -626,7 +637,7 @@ _LINE_PRD = (
     "## The line\n"
     "A rolling queue of fixes.\n\n"
     "## Draining the line\n"
-    "Walk the line and merge each fix; the line has to exist first.\n\n"
+    "Walk The line and merge each fix; it has to exist first.\n\n"
     "## Acceptance criteria\n"
     "### The line\n- a line can be opened\n"
     "### Draining the line\n- the drain merges each fix\n"
@@ -645,13 +656,14 @@ def test_decompose_proposes_depends_on_in_the_direction_the_body_says(client, au
     """Section B names section A's heading, so B depends on A."""
     prd = client.post("/api/prds", json={"title": "Line", "body": _LINE_PRD},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert [d["section"] for d in by["Draining the line"]["depends_on"]] == ["The line"]
     assert by["The line"]["depends_on"] == []
     only = by["Draining the line"]["depends_on"][0]
     assert only["why"] == 'body names the section heading "The line"'
-    assert only["matched"] == "the line"
+    assert only["matched"] == "The line"
+    assert only["reference"] == "capitalised"
     assert dry["link_cycles"] == [] and dry["links_skipped"] == []
     assert dry["links"] == []
 
@@ -664,7 +676,7 @@ def test_decompose_create_writes_the_link_in_the_same_direction(client, auth):
     prd = client.post("/api/prds", json={"title": "Line 2", "body": _LINE_PRD},
                       headers=auth).json()
     approve_id(prd["id"])
-    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    made = decompose(client, auth, prd["id"], create=True)
     assert [(row["section"], row["depends_on"]) for row in made["links"]] == [
         ("Draining the line", "The line")]
     db = SessionLocal()
@@ -696,7 +708,7 @@ def test_decompose_links_a_record_or_route_and_not_a_command(client, auth):
         "### Supervisor\n- the drain runs\n### Wave runner\n- a wave drains\n"
     )
     prd = client.post("/api/prds", json={"title": "Fleet", "body": body}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert [d["section"] for d in by["Wave runner"]["depends_on"]] == ["Supervisor"]
     assert by["Supervisor"]["depends_on"] == []
@@ -712,7 +724,7 @@ def test_decompose_reports_a_cycle_instead_of_creating_it(client, auth):
     body = ("# Cycle\n\n## Alpha\nReads the Beta output.\n\n## Beta\nReads the Alpha output.\n\n"
             "## Acceptance criteria\n### Alpha\n- alpha works\n### Beta\n- beta works\n")
     prd = client.post("/api/prds", json={"title": "Cycle", "body": body}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert dry["link_cycles"][0]["cycle"] == ["Alpha", "Beta", "Alpha"]
     cut = dry["link_cycles"][0]["cut"]
@@ -722,7 +734,7 @@ def test_decompose_reports_a_cycle_instead_of_creating_it(client, auth):
     assert by["Alpha"]["depends_on"] == []
 
     approve_id(prd["id"])
-    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    made = decompose(client, auth, prd["id"], create=True)
     db = SessionLocal()
     by_section = {db.get(items_svc.Item, i).prd_section: i for i in made["created"]}
     rows = _dep_links(db, made["created"])
@@ -744,14 +756,14 @@ def test_decompose_links_a_reference_to_a_section_already_covered(client, auth):
     prd = client.post("/api/prds", json={"title": "Part", "body": body}, headers=auth).json()
     built = client.post("/api/items", json={"title": "ingest, already built", "prd_id": prd["id"],
                                             "prd_section": "Ingest"}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert [p["section"] for p in dry["proposals"]] == ["Export"]
     assert [(d["section"], d["items"]) for d in dry["proposals"][0]["depends_on"]] == [
         ("Ingest", [built["key"] if "key" in built else built["id"]])]
     assert dry["links_skipped"] == []
 
     approve_id(prd["id"])
-    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    made = decompose(client, auth, prd["id"], create=True)
     db = SessionLocal()
     assert _dep_links(db, made["created"]) == [(made["created"][0], built["id"])]
     db.close()
@@ -771,12 +783,12 @@ def test_mcp_caller_can_drop_and_add_links_per_section(client, auth):
     )
     prd = client.post("/api/prds", json={"title": "Chain", "body": body, "project_id": "core"},
                       headers=auth).json()
-    plain = _mcp(client, key, "decompose_prd", {"prd_id": prd["id"]})["structuredContent"]
+    plain = decompose_mcp(client, key, {"prd_id": prd["id"]})["structuredContent"]
     by = {p["section"]: p for p in plain["proposals"]}
     assert [d["section"] for d in by["Index"]["depends_on"]] == ["Store"]
     assert by["Serve"]["depends_on"] == []
 
-    fixed = _mcp(client, key, "decompose_prd", {
+    fixed = decompose_mcp(client, key, {
         "prd_id": prd["id"],
         "drop_links": [{"section": "Index", "depends_on": "Store"}],
         "add_links": [{"section": "Serve", "depends_on": "Index"}],
@@ -786,7 +798,7 @@ def test_mcp_caller_can_drop_and_add_links_per_section(client, auth):
     assert [d["section"] for d in by["Serve"]["depends_on"]] == ["Index"]
     assert by["Serve"]["depends_on"][0]["why"] == "added by the caller"
 
-    missed = _mcp(client, key, "decompose_prd", {
+    missed = decompose_mcp(client, key, {
         "prd_id": prd["id"],
         "drop_links": [{"section": "Serve", "depends_on": "Store"}],
         "add_links": [{"section": "Nope", "depends_on": "Store"}],
@@ -813,8 +825,7 @@ def test_mcp_decompose_create_writes_the_links_it_proposed(client, auth):
     prd = client.post("/api/prds", json={"title": "MCP Line", "body": _LINE_PRD,
                                          "project_id": "core"}, headers=auth).json()
     approve_id(prd["id"])
-    made = _mcp(client, key, "decompose_prd",
-                {"prd_id": prd["id"], "create": True})["structuredContent"]
+    made = decompose_mcp(client, key, {"prd_id": prd["id"], "create": True})["structuredContent"]
     assert [(row["section"], row["depends_on"]) for row in made["links"]] == [
         ("Draining the line", "The line")]
     db = SessionLocal()
@@ -841,7 +852,7 @@ def test_a_slice_label_mention_is_not_a_dependency(client, auth):
         "### S2 — Draining\n- the drain merges each fix\n"
     )
     prd = client.post("/api/prds", json={"title": "Slices", "body": body}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert by["S2 — Draining"]["depends_on"] == []
     assert by["S1 — The line"]["depends_on"] == []
@@ -880,7 +891,7 @@ def test_flat_clause_maps_to_a_numbered_heading_by_name(client, auth):
         "- The export writes one file\n"
     )
     prd = client.post("/api/prds", json={"title": "Numbered", "body": body}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = {p["section"]: p for p in dry["proposals"]}
     assert by["4. Data model"]["acceptance"] == ["The data model migration rewrites nothing"]
     assert by["5. API"]["acceptance"] == ["The API refuses anonymous callers"]
@@ -958,10 +969,63 @@ def test_goals_and_non_goals_is_framing_not_a_proposal(client, auth):
         "Goals and non-goals",
     }
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert [p["section"] for p in dry["proposals"]] == [
         "Decisions and data model",
         "Problem and goals and data model",
         "Goals and non-goals",
     ]
     assert not any(p["title"] == "Implement: 2. Goals and non-goals" for p in dry["proposals"])
+
+
+def test_dependencies_and_pending_decisions_are_framing(client, auth):
+    """GRPH-2793: GBC-P28 and GBC-P29 were refused by `add_to_drain` for gaps on
+    `Dependencies` and `Decisions (proposed, to be settled in the grill)`. Neither is work.
+    Plain `Decisions` stays buildable — it may be design decisions that need building.
+    """
+    framing = {
+        "Dependencies": "a conventional framing heading",
+        "7. Dependencies": "a conventional framing heading",
+        "Depends on": "a conventional framing heading",
+        "Dependencies and risks": "framing headings joined by and or &: dependencies, risks",
+        "Decisions (proposed, to be settled in the grill)":
+            "decisions proposed for the grill, not yet settled",
+        "Decisions proposed": "decisions proposed for the grill, not yet settled",
+        "3. Decisions (pending grill)": "decisions proposed for the grill, not yet settled",
+        "Decisions to be settled": "decisions proposed for the grill, not yet settled",
+    }
+    for title, basis in framing.items():
+        assert prd_svc.classify_section(title, "prose") == (False, basis), title
+    buildable = "no framing marker and not a conventional framing heading"
+    for title in ("Decisions", "Decisions (v1)", "Decisions and data model",
+                  "Proposed decisions log"):
+        assert prd_svc.classify_section(title, "the schema") == (True, buildable), title
+    assert prd_svc.classify_section(
+        "Dependencies", "<!-- buildable -->\nvendor the client") == (
+        True, "marked <!-- buildable -->")
+
+    # Bodies shaped like GBC-P28 and GBC-P29: those headings are no gap.
+    p28 = (
+        "# P28\n\n## Problem\nWhy.\n\n## Build the thing\n- [ ] it works\n\n"
+        "## Dependencies\nNeeds GBC-P12's endpoint.\n"
+    )
+    p29 = (
+        "# P29\n\n## Problem\nWhy.\n\n## Build the other thing\n- [ ] it works\n\n"
+        "## Decisions (proposed, to be settled in the grill)\n- D1: use X.\n\n"
+        "## Dependencies\nNeeds P28.\n\n## Decisions\nThe cache key is the work.\n"
+    )
+    for body, expect_gaps in (
+        (p28, {"Build the thing"}),
+        (p29, {"Build the other thing", "Decisions"}),
+    ):
+        prd = client.post("/api/prds", json={"title": "Shaped", "body": body},
+                          headers=auth).json()
+        cov = client.get(f"/api/prds/{prd['id']}/coverage", headers=auth).json()
+        by = {s["section"]: s for s in cov["sections"]}
+        assert by["Dependencies"]["implementable"] is False
+        assert by["Dependencies"]["gap"] is False
+        assert set(cov["gaps"]) == expect_gaps
+        dry = decompose(client, auth, prd["id"])
+        assert {p["section"] for p in dry["proposals"]} == expect_gaps
+    pending = by["Decisions (proposed, to be settled in the grill)"]
+    assert pending["implementable"] is False and pending["gap"] is False

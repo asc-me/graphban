@@ -201,28 +201,15 @@ def _globally_unique(db: Session, old: str) -> bool:
     return len(rows) == 1
 
 
-def _move_sync_state(db: Session, old: str, new: str, unique: bool) -> None:
-    """``sync_state`` is keyed by the PRD id alone. A shared id is not stolen; a taken
-    new id drops the old row rather than overwriting the other project's snapshot."""
-    if not unique:
-        row = db.get(SyncState, old)
-        if row is not None:
-            db.delete(row)
-            db.flush()
-        return
-    if db.get(SyncState, new) is not None:
-        row = db.get(SyncState, old)
-        if row is not None:
-            db.delete(row)
-            db.flush()
-        return
-    row = db.get(SyncState, old)
-    if row is None:
-        return
-    file_name, last_hash, updated_at = row.file_name, row.last_hash, row.updated_at
-    db.delete(row)
-    db.flush()
-    db.add(SyncState(prd_id=new, file_name=file_name, last_hash=last_hash, updated_at=updated_at))
+def _move_sync_state(db: Session, project_id: str, old: str, new: str) -> None:
+    """The folder-sync snapshot follows the id. A row left under ``new`` belongs to no PRD and
+    goes. ``object_hash`` is cleared so the next sync reads the file, whose front matter still
+    names ``old``, and writes it again under the same name."""
+    db.execute(delete(SyncState).where(
+        SyncState.project_id == project_id, SyncState.prd_id == new))
+    db.execute(update(SyncState).where(
+        SyncState.project_id == project_id, SyncState.prd_id == old,
+    ).values(prd_id=new, object_hash=""))
 
 
 def _rewrite_columns(db: Session, project_id: str, old: str, new: str, unique: bool) -> None:
@@ -297,7 +284,7 @@ def rewrite_prd_id(db: Session, project_id: str, old: str, new: str) -> list[dic
     # write the old id back over the rewrite.
     db.expire_all()
     citations = _rewrite_text(db, project_id, old, new)
-    _move_sync_state(db, old, new, unique)
+    _move_sync_state(db, project_id, old, new)
     _rewrite_columns(db, project_id, old, new, unique)
     db.execute(update(Prd.__table__).where(
         Prd.project_id == project_id, Prd.id == old,

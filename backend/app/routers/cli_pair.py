@@ -11,6 +11,7 @@ from app.security.jwt import create_access_token, create_refresh_token
 from app.security.net import client_ip
 from app.services import cli_pair as svc
 from app.services import ratelimit
+from app.services import sessions as sessions_svc
 
 router = APIRouter(prefix="/cli/pair", tags=["cli"])
 
@@ -21,6 +22,10 @@ class ApproveIn(BaseModel):
 
 class RedeemIn(BaseModel):
     device_code: str
+    # The machine `gban` keeps in its home directory (GRPH-P137 Sessions): the redeemed
+    # sign-in is a CLI session naming it. An older gban sends neither and still redeems.
+    machine_id: str = ""
+    label: str = ""
 
 
 def _guard(request: Request, scope: str) -> None:
@@ -54,7 +59,9 @@ def token(body: RedeemIn, request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "this sign-in code is invalid or has expired")
     if user is None:
         return {"status": "pending"}
+    # redeem() spends the pair exactly once, so exactly one session row per pair sign-in.
+    ses = sessions_svc.start(db, user, kind="cli", machine_id=body.machine_id, label=body.label)
     return {"status": "approved",
-            "access_token": create_access_token(user.id, user.token_version),
-            "refresh_token": create_refresh_token(user.id, user.token_version),
+            "access_token": create_access_token(user.id, user.token_version, ses.id),
+            "refresh_token": create_refresh_token(user.id, user.token_version, ses.id),
             "email": user.email}

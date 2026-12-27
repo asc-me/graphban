@@ -87,6 +87,20 @@ describe("tier map panel", () => {
     api.clearFleetTierMap.mockReset();
   });
 
+  it("draws an Agent Face per cell, for the model family that cell runs (GRPH-2942)", async () => {
+    api.fleetTierMap.mockResolvedValue(map([
+      cell({ harness: "claude", tier: "cheap", models: ["sonnet"], packaged_model: "sonnet",
+             effective_model: "sonnet", graded_model: null }),
+      cell({ harness: "codex", tier: "frontier", models: ["gpt-5"], packaged_model: "gpt-5",
+             effective_model: "gpt-5", graded_model: null }),
+    ]));
+    show();
+    await loaded();
+    const faces = screen.getAllByTestId("agent-face");
+    expect(faces.map((f) => f.getAttribute("data-family"))).toEqual(["Anthropic", "OpenAI"]);
+    expect(faces[0].getAttribute("data-shape")).not.toBe(faces[1].getAttribute("data-shape"));
+  });
+
   it("fills the meta line from measured, and says not measured when it is null", async () => {
     api.fleetTierMap.mockResolvedValue(map([
       cell({ measured: { runs: 212, signed_off: 199, pass_rate: 0.94, below_floor: false, grade: "A" } }),

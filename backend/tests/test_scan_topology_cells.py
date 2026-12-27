@@ -123,7 +123,10 @@ def test_a_root_component_gets_source_cells_keyed_to_the_root(db):
     assert {"refactor", "stub", "deadcode", "tests", "work", "security"} <= root.categories
 
     health = scans_svc.component_health(db, "core", head_sha="sha1")
-    assert [c["id"] for c in health["components"] if c["path"] == "."] == ["solo"]
+    # The compliance categories' repo cell (GRPH-3159) also sits at "."; it is not this one.
+    assert [c["id"] for c in health["components"] if c["path"] == "."] == [
+        "solo", topo_svc.REPO_CELL_ID,
+    ]
     due = scans_svc.scans_due(db, "core", head_sha="sha1")
     assert due["empty_reason"] is None
     assert {(row["path"], row["category"]) for row in due["due"]} >= {

@@ -10,6 +10,30 @@ because that produces a fleet whose composition nobody chose — quietly defeati
 thing the supervisor is uniquely able to enforce. Resolving the *named* vendor's binary
 on PATH is a different act; `--binary` overrides it.
 
+## One harness roster (GRPH-2760)
+
+`gbfleet` owns the list of harnesses it can start. Each entry is the adapter name,
+the binary, the display name, the vendor line a person reads, and the install and
+sign-in commands. The list is `ROSTER` in `fleet/src/gbfleet/harnesses.py`.
+`gbfleet harnesses` prints it; `gbfleet harnesses --json` is what `gban` reads for
+the machine report.
+
+`gban` ships a copy at `cli/src/gban/harness_roster.json` and uses it only when
+`gbfleet` is not installed, or when `gbfleet` is installed and `harnesses --json`
+does not answer. When both lists exist and they disagree, gbfleet's list is the
+one reported, because that is what starts the children. The report says which copy
+it used. On a machine without gbfleet the note reads `list from gban <version> —
+install gbfleet for the full list`.
+
+A binary on PATH that the roster does not name is not reported. A roster harness
+that is not on PATH is reported with `installed: false` and state `not_installed`.
+Nothing is guessed from whichever agent CLIs happen to be installed.
+
+The install and sign-in lines are the vendor's commands for macOS and Linux, the
+hosts the adapters were measured on. Windows installers differ; Qwen's is in
+[fleet-remote.md](fleet-remote.md). A harness with no vendor account says so in
+`sign_in` — an empty string would read as a command nobody wrote down.
+
 ## Getting from the Fleet view to a running supervisor (GRPH-556)
 
 The Fleet view's Wave tab mints **seats** — one per agent, each granting a role for one
@@ -31,12 +55,22 @@ needs to finish a signed-off item's merge, and without the flag the client is wh
 `until --on review-ready --merge` (GRPH-2359) the watcher's merger also holds `bounce`, so a
 signed-off item whose head moved goes back to its author instead of staying done.
 
-**`gh` is the one binary the supervisor runs that is not a vendor.** It opens the draft PR for
-a reaped branch (GRPH-804) and, under `--merge`, marks it ready and enables squash auto-merge —
-as the operator's own login, which is also the honest attribution. Children are refused `gh`
-by default for exactly that reason: it reaches outside the worktree with the credentials of
-whoever started the wave. Absent `gh` is a `skipped` outcome on the wave summary, never a
-failure, and the summary says what to install.
+**`gh` is the one binary the supervisor runs that is not a vendor.** It opens the draft PR
+when a running child pushes its own branch while it still holds the claim (GRPH-2758), so
+CI can attest `suite_green` before the child exits, and it opens the same draft for a
+reaped branch the child never pushed (GRPH-804). Under `--merge` it marks the PR ready
+and enables squash auto-merge. A migration item whose draft opened on that push is told
+on the item to wait for `suite_green` rather than rerun the full Postgres suite locally.
+When the box has a connected GitHub App that can reach the drain's repository, every drain
+`gh` call, GitHub API call and git push uses a repository-scoped installation token the host
+asks the box for (`POST /api/fleet/github-token`, GRPH-2632); the token is refreshed before
+it expires, and the drain's start line names the App as its identity. A box with no App, or
+a repository the App cannot reach, uses the operator's own `gh` login as today, and the
+start line says which and why. On GitHub the App is the author of those PRs, merges and
+pushes; Graphban's built-by, reviewed-by and merged-by still name the agents. Children are
+refused `gh` by default: it reaches outside the worktree with the credentials of whoever
+started the wave. Absent `gh` is a `skipped` outcome on the wave summary, never a failure,
+and the summary says what to install.
 
 **The drain wants gh 2.97.0 or later.** It reads a red check's Actions log with
 `gh api .../actions/jobs/<id>/logs --allow-escape-sequences`; from 2.97.0 gh refuses a log
@@ -71,9 +105,9 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc6` | **exactly `0.18.78rc6`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc20` | **exactly `0.18.78rc20`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
-| `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
+| `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
 | `agy` | `1.3.5` | 1.3 – 2.0 | workspace `.agents/mcp_config.json`; entry must be `serverUrl` (not `url` / `httpUrl`) | stdin — do **not** pass `--print`, it swallows the next argv token as the prompt | **yes** — `.agents/mcp_config.json` |
 | `dsh` | `0.2.0-rc.2` | 0.2 – 0.3 | `--patch <path>` Cordis YAML overlay (`@deepseek-ai/dsh-mcp-client`, `transport: streamable-http`, `url` + `headers`); `DSH_PERMISSION_MODE=danger-full-access` | stdin | **no** — private temp file |
@@ -113,8 +147,9 @@ it, and two boxes on the same release can route differently by design. `gbfleet 
 ## The S cells (GRPH-P118, GRPH-2340)
 
 Tier `s` sits above `frontier`: work reaches it by
-escalation after a frontier attempt bounced, blocked or lost its lease, or because the planner
-marked the item S-class. A row may carry an `effort`, checked against the adapter at load the
+escalation after a frontier attempt failed on the work (a reviewer bounce or a block),
+or because the planner marked the item S-class. A lost lease or a gbfleet delivery
+bounce keeps the tier that was asked; S retries are capped at 2 (GRPH-2786). A row may carry an `effort`, checked against the adapter at load the
 same way a `--tier s=<adapter:model@effort>` cell is (GRPH-2338). The packaged S rows:
 
 | harness | model | effort | status | order |
@@ -361,6 +396,27 @@ obvious shapes were wrong in ways the binary does not report.
   PASS only when the usage record written by that prompt names `qwen4-max`. Anything else
   FAILs and names the model that was served: a free sign-in serves a fixed model; configure
   an API-key provider. A prompt that leaves no readable record is UNKNOWN, not a pass.
+- **A killed stream is not zero tokens.** `-o json` is one array written at exit. A child
+  stopped by the wall clock (69 of 1567 real logs, measured) leaves that file empty or
+  truncated, and the attempt stays NULL — never zero. Qwen's own ledger still has every
+  call: `~/.qwen/projects/<sanitizeCwd>/chats/<sessionId>.jsonl` names the session (mtime
+  during the attempt), and `~/.qwen/usage/token-usage-*.jsonl` sums `inputTokens` /
+  `outputTokens` for that `sessionId` (`cachedTokens` is a subset of input, not added).
+  Exactly one session in the window is stored with `token_source=ledger`, and the model
+  from the latest row when the stream named none. Zero sessions record NULL with
+  `ledger: no session`. More than one record NULL with `ledger: N sessions match`.
+  A stream that already carries usage wins and is stored as `token_source=stream`.
+  Fill attempts that were already stored as NULL, on this host, without guessing:
+
+  ```
+  gbfleet qwen-ledger --server https://cloud.agentldgr.dev --days 7
+  ```
+
+  It posts through the normal attempt path with `backfill: true`, so the fill merges
+  the tokens and leaves `reported_at` as the original exit — a days-later fill must
+  not pull last week's spend into a standing watcher's 24-hour window. It prints each
+  row it filled and each it could not. `--attempts file.jsonl` reads that list instead
+  of the server. `--home` points at a runtime directory other than `~/.qwen`.
 - **Exit codes:** 0 normal; **55** `FatalBudgetExceededError` when `--max-wall-time` or
   `--max-tool-calls` is exceeded (the JSON tail names which); 1 when the run could not start.
 - **Debug:** `-d` exists but writes to stderr with no file flag, so `--debug` gets nothing from
@@ -397,9 +453,22 @@ A child that finishes with no token report is spend **unknown**, not zero. By de
 watcher warns once per attempt (a notice naming the attempt and item), counts it as 0 toward the
 cap, reports the count of unknown-spend children in each pass as a log line (not a hook-firing
 notice), and keeps starting work;
-`--strict-spend` on `install`/`until --on` opts into blocking new starts on an unreported attempt
-until a person runs `gbfleet service clear-spend` (GRPH-2713). The measured cap blocks at `--cap`
-either way. See [the standing watcher](fleet-remote.md#a-standing-prd-watcher-starts-only-opted-in-prds).
+`--strict-spend` on `install`/`until --on` opts into blocking new starts while any attempt in the
+window has no token report (GRPH-2713). The notice names how many there are and lists every
+attempt id — the first few, and a count of the rest, when there are many (GRPH-2737). Clear them
+in one call: `gbfleet service clear-spend --name <unit> <attempt> [<attempt> ...]`.
+`gbfleet service clear-spend --name <unit> --list` prints the unreported attempts in the last 24
+hours and clears nothing. The measured cap blocks at `--cap` either way. See [the standing
+watcher](fleet-remote.md#a-standing-prd-watcher-starts-only-opted-in-prds).
+
+A `prd-approved` watcher upgraded onto the shared drain record (`watch-prd-approved`) adopts
+a PRD that an older watcher left on its own per-PRD record. That record is the one
+`until --prd X --wave watch-prd-approved-X` created: a drain named X whose only PRD scope is
+X, recognised because this watcher's state directory still has `X.pid`. On the next cycle the
+watcher moves each opted-in PRD of that shape onto the shared record and logs the move. A
+drain it did not create — a different name, a person's `until --prd`, another credential —
+is left where it is. A PRD the watcher still cannot add raises a drain notice naming the PRD
+and the drain that holds it, not only a log line (GRPH-2753).
 
 | adapter | reports tokens | read from |
 |---|---|---|
@@ -407,8 +476,8 @@ either way. See [the standing watcher](fleet-remote.md#a-standing-prd-watcher-st
 | `claude` | **yes** (GRPH-2308) | `--output-format json`: one line at exit |
 | `dsh` | yes | its result record |
 | `gbagent` | yes | its `{"gbagent": ...}` line |
-| `grok` | **yes** (GRPH-2308) | `--output-format json`: one pretty-printed object at exit |
-| `qwen-code` | yes (GRPH-982) | `-o json` stream |
+| `grok` | **yes** (GRPH-2308, GRPH-2787) | `--output-format json`: one pretty-printed result object at exit, or, when the run failed, one line `{"type":"error",...}` that still carries the whole run's `usage` |
+| `qwen-code` | yes (GRPH-982, GRPH-2715) | `-o json` stream; when that stream has no usage, the sum of `~/.qwen/usage` for the one session whose chat file was written during the attempt. A stream that has usage wins |
 | `cursor-agent` | no | — |
 | `codex` | **yes** (GRPH-2341) | `--json`: every `turn.completed` carries `usage`. `tokens_in` is `input_tokens` (`cached_input_tokens` is a subset of it) and `tokens_out` is `output_tokens` (`reasoning_output_tokens` is a subset of it), summed over the turns. No model is named in the stream |
 
@@ -447,6 +516,46 @@ The full records are the test fixtures `fleet/tests/fixtures/{claude,grok}_resul
   arrives as the record's `result` string. `account_limit` reads it from there and quotes it
   as the vendor wrote it. grok's `--output-format` flag was measured on 1.0.100 only; the
   table above still says `1.0.25` for every other grok fact.
+
+### What a grok exit 1 means (GRPH-2787)
+
+grok's headless exit 1 is the **CLI's** exit: authentication, network or runtime error, the
+model API refusing a request, background work outliving the 600 s wait, or a hook that
+stopped the prompt's turn. It is not a verdict on the build. A hook *load* error
+(`Hooks loaded with 5 errors. See /hooks or grok inspect.` on stderr) leaves the exit code
+alone: measured on 1.0.116, a scratch run printing that line exited 0, and grok's
+`14-headless-mode.md` says the same. The 5 errors on this repo are `.cursor/hooks.json`
+entries grok skips because `[features] cursor_hook_entries` is off (`grok inspect` lists them).
+
+Measured across every grok 1.0.116 child log on the fleet box (2026-12-23), 25 runs ended
+on a `{"type":"error",...}` object: 24 were `API error (status 403 Forbidden):
+permission-denied: I'm sorry, I can't help with that request.` from xAI's API, and 1 was
+`the wait for background work ran out after 600s`. All 25 carried `usage`, `num_turns` and
+`modelUsage`, and none carried a session id (grok's headless guide: the error object comes
+"without the session ID"). Some add `usage_is_incomplete: true`, which makes the counts a
+floor.
+
+So, for a grok child:
+
+- **tokens and turns** come from the exit record: the result record, else the error object.
+  A non-zero exit with either is never reported as tokens unreported.
+- **the session id** comes from the result record's `session_id` (1.0.116 also prints
+  `sessionId`). An error object has none, so that run's rework starts fresh.
+- **`exit_meaning`** says whose the number was: `exited 1: grok CLI error: <message>` for an
+  error object, and `exited 1: grok CLI exit after a complete success result record` when
+  the run finished its turn and still exited non-zero.
+
+Fixtures: `fleet/tests/fixtures/grok_1_0_116_result_exit1.json` (a real 1.0.116 result
+record, prose trimmed) and `grok_1_0_116_error_exit1.json` (a real 1.0.116 error object).
+
+A slot's log directory (`<workspace>/logs/<wave>-<slot>/`) is reused by the next child on
+that slot. Before it starts, the previous `stdout.log`/`stderr.log` are moved to
+`earlier/<exit time>.stdout.log` (the newest 5 pairs are kept), and the observe `child`
+event names its `log_dir`. Before this, the trace that opened GRPH-2787 read a *later*
+child's result record as if it were the `exited 1` child's (pid 44499). The record's `cwd`
+is the `line-97-bounce` worktree: it was the bounce rework, pid 76193 (GRPH-A61718), which
+exited 0 after moving GRPH-2778 back to review. For pid 44499 the supervisor's
+`in_progress` read was correct, and its own stdout had already been overwritten.
 
 ## Versions do not share a scheme
 
@@ -710,6 +819,7 @@ so a drain restarted between the bounce and the rework resumes the same session.
 | --- | --- | --- | --- |
 | `claude` | `session_id` of the `--output-format json` result record | `--resume <id>` before the prompt | 2.1.340: found from another directory, tools run in the new worktree, same id reported back |
 | `codex` | `thread_id` of the `--json` stream's `thread.started` event | `codex exec --cd <worktree> resume ... <id> -` | 0.174.0: `resume` has no `--cd` and runs where the thread was started unless `exec --cd` moves it |
+| `grok` | `session_id` (or `sessionId`) of the `--output-format json` result record; a failed run's error object has none | `--resume <id>` after `--trust`, `--cwd` set to the new worktree, `--prompt-file` unchanged (GRPH-2787) | 1.0.116: found from another directory (`Session "<id>" found locally (originally in <dir>)`), same id reported back; an id grok does not hold exits 1 with `No saved copy of session <id> was found remotely`. Not measured on 2.0.x |
 | every other adapter | none | none | a rework starts a fresh child |
 
 A rework starts a **fresh** child, with the notes of every earlier attempt appended to its
@@ -720,6 +830,8 @@ instruction, when any of these holds. The drain logs which one as `warm_fresh`.
 | the item was not sent back (no `bounce_reason`) | only a bounce or a red-CI reopen resumes |
 | the item's latest attempt recorded no session | nothing to resume; every item in flight when this shipped |
 | the adapter has no resume, or the session was recorded by another adapter | a session one CLI kept is not another's to continue |
+| the session belongs to another host | an adapter keeps its sessions on the machine that ran them. The exit post records that machine's saved host id beside the session (`session_host`, GRPH-3101), and a drain with another id does not try the resume |
+| the session is not on this host | asked only when no host was recorded (a session from an older `gbfleet`). `claude` looks for `projects/*/<id>.jsonl`, `codex` for `sessions/*/*/*/rollout-*-<id>.*`, `grok` for `sessions/*/<id>`, each under its own home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`). A store that cannot be read is "cannot tell", and the resume is tried |
 | the session's last turn is older than the window | default 2 hours; `GBFLEET_RESUME_WINDOW` (seconds) overrides it, and a non-positive or unparseable value is ignored |
 | the item was already resumed 2 times | counted per item from its attempt records, so a drain restart does not reset it |
 | the adapter reported its context full | the adapter's own signal, read by its module (the table below); the drain computes no token heuristic, and an adapter with no such signal relies on the cap of 2 |
@@ -735,6 +847,7 @@ the attempt record, and off a resume that started no child.
 | --- | --- | --- |
 | `claude` | the exit record's `terminal_reason` is `prompt_too_long` | 2.1.340: exit 1, the record alone on stdout, no model call. A first turn over the window and a `--resume` of that session both report it; `result` starts `Prompt is too long`. The field is matched, not the words, which a child's own last message can carry |
 | `codex` | an `error` or `turn.failed` event of the `--json` stream whose message starts `Codex ran out of room in the model's context window.` | 0.174.0: exit 1, both events on stdout. The same sentence inside an `item.completed` is a command's output or the model's message and is not matched. A turn over codex's own 1,048,576-character cap is a different error (`Input exceeds the maximum length`) and is not matched |
+| `grok` | nothing (GRPH-2787) | no grok log shows a full window; its exit-1 errors are the API's 403 refusal and the background-wait timeout. The resume cap is its only limit |
 | every other adapter | nothing | no resume, so no signal is read |
 
 A signal that is misread costs only the warm context: both outcomes start a fresh child with
@@ -875,6 +988,12 @@ plus the unit's `ThrottleInterval`, which is the wait `kickstart -k` would have
 blocked on). A `launchctl print` that does not say which is reported as unknown, not
 as running.
 
+A drain with children running stops them before it exits, and launchd refuses to load the
+unit again until it has. The restart waits for that, up to 90 seconds. If launchd still
+does not have the job then, the command prints `installed but NOT loaded`, exits 1, and
+names `gbfleet service install --name <name>`, which loads the unit already on disk. Run
+it: nothing else will start that drain (GRPH-2790).
+
 ## After the drain: `gbfleet teardown` (GRPH-1296)
 
 When a PRD drain is finished, `gbfleet teardown --name <service> [--prd <id>] [--dry-run]
@@ -905,7 +1024,13 @@ prints the same plan and refusals and changes nothing.
 Remotes are fetched without `--prune` before the check, so a squash-merged branch whose remote
 branch was deleted still counts as pushed. Seats are retired through every planner agent the
 drain registered from this clone on the same credential, because `retire_wave` reaches only
-the seats its caller minted and a drain registers a new planner every cycle. If a worktree
+the seats its caller minted and a drain registers a new planner every cycle.
+
+After the seats, the key `gbfleet drain create` minted for this drain (the id recorded in
+`<name>.key-id`) is revoked through your `gban login` session, before its key file is deleted.
+A borrowed key (`--credential`), or one with no `.key-id` record, is never revoked. If the
+revoke fails, the rest of the teardown still runs, but the key file is kept, the output names
+the key id as still live, and the exit code is 1: revoke it in Settings > API keys. If a worktree
 cannot be reaped, the clone and workspace are left in place and the exit code is 1.
 
 `gban fleet until --teardown-on-done` is not offered. A drain cannot tear itself down while it
@@ -1001,19 +1126,46 @@ run on a ChatGPT account wrote a file, exited 0 in 7 s and ended with `turn.comp
 `claude` gets `--dangerously-skip-permissions`; `cursor-agent` gets `--force`,
 `--approve-mcps` and `--trust`; `codex` gets `--dangerously-bypass-approvals-and-sandbox`. There is nobody to answer a prompt in a headless run.
 
-**`grok` gets nothing, and that is correct rather than an oversight.** This section used
-to name two vendors and say nothing about the third, which reads as "grok needs
-nothing" without ever claiming it. It does need nothing, and here is the measurement:
-grok's own user guide says headless mode "accepts a single prompt, executes it with
+**`grok` before 1.0.116 gets no approval flag. From 1.0.116, and on every 2.x build, it gets `--allow`.** On 1.0.25,
+grok's own user guide said headless mode "accepts a single prompt, executes it with
 **full tool access**, and returns the result" (user-guide 14). Tested rather than taken
 on trust — a child launched with no approval flag at all, stdout to a file, stdin
 `/dev/null`, no tty, was asked to create a file. It created it and exited 0.
+`--always-approve` (alias `--yolo`, or `--permission-mode bypassPermissions`) would
+have been a no-op on that binary, which is why a banner older than 1.0.116 is still
+not handed a flag: the 1.0.25 help this adapter was verified against does not list
+`--allow`, and an unknown flag fails the launch.
 
-That control matters because the obvious-looking change is wrong. grok has
-`--always-approve` (alias `--yolo`, or `--permission-mode bypassPermissions`), and its
-docs even recommend it for "Scripts, SDKs, CI, agent servers" — so adding it looks like
-an improvement. It would be a no-op dressed as a fix, justified by a hypothesis that a
-five-minute experiment disproves.
+That stopped being true by grok 1.0.116, and on grok 2.x. A headless run refuses a
+tool call it would have to ask about, and stderr names it once: `permission required:
+graphban__register_agent was not run, as a headless run cannot ask for approval`.
+The child exits without registering. Measured on grok 2.0.21, including the unified
+banner whose public version is still 1.x (`grok 2.0.21 (…, public 1.0.112) [unified]`,
+GRPH-2613), and again on grok 1.0.116, whose help lists `--allow` and which refused
+`graphban__ping` the same way. The support range compares the public version of a
+unified banner, so that grok launches; the approval flag follows the build number.
+It follows a grok banner only (`grok <version>`). Another program's `--version`
+is not a build: GNU `true` prints `true (GNU coreutils) 9.4`, and that 9.4 is
+not grok 2.x.
+
+A refused child exits 0 in about 7 seconds (measured twice on 2.0.21: 6.2 s and 7.2 s,
+two model turns). Its stdout is an error result record (`is_error: true`, `stopReason:
+"cancelled"`) whose `result` is the model's own opening sentence, not an error. The drain
+used to quote that sentence as the reason: `grok is dead this run (grok: I'll register on
+the bound seat, …)`. Since GRPH-2716 the `child_exit_unregistered` row reads `reason:
+vendor_permission`, its `said` is the `permission required:` line from stderr, and
+`ran_seconds` is how long the child ran. `adapter_dead` and `adapter_fallback` quote the
+same line. Three such exits in a row still mark grok dead for the run: the launch is
+what needs fixing, and the next child would be refused the same way.
+
+From 1.0.116, and from build 2.0, the adapter passes `--allow` for `Read`, `Edit`,
+`Grep`, `Bash`, and `MCPTool(<name>__*)` for `graphban` and every other server in
+the seat. `--allow` can name those tools. `--permission-mode` and `--always-approve`
+are not passed: they would also approve web search, subagents and every other tool.
+
+`gbfleet doctor --adapter grok` makes one harmless MCP call (`ping` on a local
+stdio server) with the same flags a child of that version would get, and fails
+with grok's permission sentence when the call is refused.
 
 What *can* still stop a grok child is configuration rather than a missing flag: `deny`
 rules, hooks, and `ask` rules matching a shell command's segments apply on top of any
@@ -1029,6 +1181,73 @@ claim. Worth noting for anyone revisiting D-k: grok does offer `--sandbox <PROFI
 filesystem and network access. It is deliberately not used, because turning it on would
 change the security posture the PRD reasoned about, and that is a decision to make on
 purpose rather than a flag to add because it exists.
+
+### A watcher's own child is granted its tools by name (GRPH-3110, GRPH-3145)
+
+The flags above are for a build or review child, whose boundary is its worktree. The three
+children a standing watcher starts itself are different: the answer child (`until --on
+wait-decision`), the unstick child (`--on stuck`) and the arbiter (`--on ruling-wanted`) are
+bare vendor runs in the watcher's own directory, on a host that holds the watcher's key, and
+they read text other people wrote. They never get `--dangerously-skip-permissions`.
+
+Before GRPH-3145 the answer and unstick children were started as `claude --output-format json
+-p PROMPT` with nothing granted. On a host whose own Claude settings allow the Graphban tools
+that worked. On a host with no permission rules every tool call was refused, the child exited
+0, and the watcher logged it as a child that "ran and left it open": a refusal read as "the
+sources did not decide". Measured on claude 2.1.348 with no user settings: a `Read` outside
+the working folder was refused, and ran once `--allowedTools` named it; of two shell commands
+that write, the one whose prefix was granted ran and the other was refused.
+
+With no command after `--`, each child is now started with `--allowedTools` naming exactly
+what its skill calls (`watcher.tool_grant`, the one helper all three use):
+
+| Child | Graphban tools | Also granted | Denied by name |
+|---|---|---|---|
+| answer (`answer_grant`) | `register_agent`, `get_context`, `search_items`, `get_item_details`, `get_prd`, `search_memory`, `related_work`, `answer_wait`, `link_items`, `add_memory`, `heartbeat`, `report_entitlement_event` | `Read` of its seat file, `Skill(graphban-answer)` | `Bash`, `Write`, `Edit`, `NotebookEdit`, `WebFetch`, `WebSearch` |
+| unstick (`unstick_grant`) | `register_agent`, `get_context`, `fleet_status`, `get_item_details`, `search_items`, `related_work`, `get_prd`, `search_memory`, `collision_clusters`, `release_item`, `bounce`, `create_item`, `link_items`, `update_item`, `heartbeat`, `report_entitlement_event` | `Read` of its seat file, `Skill(graphban-unstick)`, `Skill(graphban-red-ci)`, and six shell prefixes: `gban fleet service status`, `gh run view`, `gh run list`, `gh run rerun`, `gh pr view`, `gh pr checks` | `Write`, `Edit`, `NotebookEdit`, `WebFetch`, `WebSearch` |
+| arbiter (`arbiter_grant`) | the ten its key may call (`ARBITER_GRAPHBAN_TOOLS`) | `Read` of its seat file, `Skill(graphban-arbiter)` | `Bash`, `Write`, `Edit`, `NotebookEdit`, `WebFetch`, `WebSearch` |
+
+The grant names the MCP server `graphban` (`mcp__graphban__<tool>`), which is the name the
+host's Claude configuration must use for it. The seat file is granted by its absolute path
+(`Read(//<path>)`): the child's working folder is the watcher's, and the seat file is in the
+watcher's state directory, outside it.
+
+The unstick child gets no open shell. Its prompt also lets it start a reviewer, and that is
+`gbfleet up`, which starts another agent under the watcher's environment; it is not in the
+default grant. The default child's prompt says so: a refused call is not tried again, and an
+unclaimed review it cannot start a reviewer for is named in its finish notice. A grant adds to
+the host's own Claude settings, so a host whose settings allow `gbfleet up` still lets the
+child use it. `until --on review-ready` is the watcher that starts reviewers. An operator who
+wants the unstick child to do more passes a command after `--`.
+
+**A command after `--` is the operator's.** Nothing is granted for it and nothing is denied:
+it carries its own flags.
+
+**A vendor that cannot be granted tools by name is refused at watcher start.** Only `claude`
+can (`watcher.GRANT_VENDORS`). For any other vendor, `until --on wait-decision` and `--on
+stuck` without a command after `--` exit 2 before a seat is minted, and the message says to
+pass the command after `--`. A default command for such a vendor would start a child whose
+every tool call is refused.
+
+**A child whose tool calls were refused is logged as refused.** claude's `--output-format
+json` result record lists each refused call in `permission_denials` (`{tool_name,
+tool_use_id, tool_input}`), and the run still exits 0 with `is_error: false`. The watcher
+reads that list when it reaps the child (`adapters.refused_tools`) and logs once:
+`watcher: GRPH-9's child was refused tool calls it was not granted (mcp__graphban__register_agent,
+Read): a headless run cannot ask for approval. …`. A refused shell command is named by its
+program only, as `Bash(gh)`: the arguments are text the model wrote. From then on:
+
+- `--on wait-decision` logs `GRPH-9 skipped: its answer child was refused tool calls it was
+  not granted (…), so the sources were not read; this is not a question they did not decide`
+  in place of `ran and left it open`. It is still one child per wait: fix the grant, then
+  remove the wait's `.pid` file in the watcher's state directory (`~/.config/gbfleet/watchers/wait-decision`) to try again.
+- `--on stuck` says the same of a child that never registered, and when the child registered
+  and the reason is still there, the Response Needed it posts ends `; that attempt was
+  refused tool calls it was not granted (…)`.
+
+A vendor is added to `refused_tools` only after its record was measured. For a vendor with no
+reader, or a child that printed no result record, the watcher does not know whether a call
+was refused and says nothing about it.
 
 ## A repository may not commit a seat path
 
@@ -1076,6 +1295,11 @@ conflict at merge time. A project that still has a single-writer path lists it o
 instead of "Not spawning". Refusals that do fire (`claim_cluster`, a bound seat) name only
 the hard pairs.
 
+An item in `review` is treated the same way (GRPH-2841): a sibling that shares its files is
+spawned, with or without a live reviewer, and the `contention` line names the item, the files and
+the reviewer. Only a path on the project's `plan.review_holds` list (migrations and generated
+files by default) keeps the sibling waiting until the item leaves review.
+
 With `--merge`, a PR that is `BEHIND` its base is rebased (`gh pr update-branch --rebase`)
 and left for CI to attest the new head before merging. When that PR's new migration has a
 stale `down_revision`, or its revision id or numbered filename collides with the base, the
@@ -1084,6 +1308,42 @@ Rebasing the stale file first leaves two migrations declaring the same revision;
 refuses `head`, CI goes red, and that red returns before the rewrite can run. A rebase
 conflict bounces the item naming the conflicting files. Before merging, the merged tree's
 alembic heads are counted and a result with more than one head is refused.
+
+## Rebased heads and the review they need (GRPH-2843)
+
+A signed-off item whose branch is rebased onto a trunk that changed one of its own files no
+longer has byte-identical paths, so the GRPH-1032 exemption does not cover it. The merger
+asks git instead: the signed-off commit is merged onto the trunk commit the PR head sits on
+(`git merge-tree --write-tree`), and when the tree that gives is the head's tree the head is
+a clean replay (`clean-rebase` in the merge's `checked`). It merges on `suite_green` at the
+new head with no new review. A conflict, a resolution a child wrote, or an edit pushed with
+the rebase gives a different tree, and that head needs review again.
+
+A rebase that conflicted goes to a child (a sibling rebase, GRPH-2842) or back to the
+builder (the Merger's bounce of a signed-off PR). When the item is in review again, the
+drain writes one `recheck` evidence entry for its head: the hunks of that head that differ
+from what git replays on its own, as `{path, start_line, end_line}`, with the resolution
+diff from the pre-rebase head cut to the lines around those hunks. A conflict block is one
+range, with one exception: where the resolution kept the trunk's lines whole and added one
+run of lines beside them (two items appending at the same place), the range is that run,
+because the trunk's lines merged under their own review. A resolution that drops or edits a
+trunk line, or adds nothing, is listed as the whole block. Anything else the child changed
+while resolving is listed too. The same list is posted once
+as a comment on the branch's open PR, and the server puts it in the reviewer's brief
+(`claim_review.recheck`). The ranges are read against the commit the entry names. A branch
+that moves again gets a new entry for its own head. When the hunks cannot be computed (the
+pre-rebase commit is not in the drain's clone), the item carries a note that says so and
+the review is a full one. Nothing here holds a review or changes what `sign_off` requires.
+
+The drain log has one `merge_rebases` line per merge (GRPH-2844): `rebased` siblings (`clean`
+plus `conflicted`) and how many of the conflicted ones a child has `resolved`. It is logged
+again when a count changes, so a conflict resolved in a later run updates the merge it came
+from; the counts persist beside the drain's other records as `merge-rebases.<scope>.json`.
+`not_rebased` names siblings left to a live child, moved by someone else, or failed. When the
+siblings were not all read, `complete` is false, and the counts are null if none was. A
+conflict on the merging item's own PR (the Merger's bounce) is not a sibling and is not
+counted. The Fleet page's Work tab lists items building on files an item in review also
+declares, and items in review waiting on a conflicted rebase.
 
 ## Migrations renumbered at merge (GRPH-2608)
 
@@ -1109,3 +1369,92 @@ current `AGENTS.md`, skills and docs. A clean merge is recorded as an evidence n
 ("merged <ref>@<sha> into <branch> before resuming"). If the merge would conflict it is not
 attempted: the child starts on the branch as it stands, its instruction names the
 conflicting files, and the note records the conflict.
+
+## Outside review runs in a container (GRPH-3053)
+
+An item filed by `request_review` (tag `outside-review`) is a pull request built somewhere else,
+so its tests are code nobody here has read. A git worktree is not enough isolation for it.
+
+- **Off twice over.** The project's library rule `review.outside_review` is off until a signed-in
+  owner or admin turns it on (docs/rules.md); `request_review` is refused while it is off. And a
+  watcher starts a reviewer for an outside item only when it was started with
+  `gbfleet until --on review-ready --allow-outside-review`. Without the flag the item is skipped
+  and logged; an ordinary seat (one that runs on the host) is never minted where it could claim an
+  outside item.
+- **The checkout** (`watcher.prepare_outside_checkout`). The pull request's head is
+  `refs/pull/<n>/head` on the repository's real remote. The watcher fetches it on the host, with
+  the host's git credentials, into a private ref of its own clone (`refs/gbfleet/outside/pr-<n>`,
+  deleted afterwards) — a local clone never holds `refs/pull/*`, so it cannot be fetched from
+  the clone. The checkout is then `git init` plus one fetch of that ref from the clone's path:
+  branch `outside-review` at the head, and nothing else — no remote, no other branch. Where
+  GitHub has a test merge (`refs/pull/<n>/merge`), its first parent is kept as
+  `outside-review-base` so the reviewer can diff; a pull request with conflicts has none. The
+  checkout and the seat file are deleted when the review ends.
+- **The container** (`fleet/src/gbfleet/outside_container.py`). The whole reviewer runs in a
+  throwaway container holding only that checkout, its review-only seat (the enrolment code in a
+  0600 file mounted read-only, and a Graphban key limited to that seat) and a Claude access
+  token. It runs as
+  the watcher's own non-root uid, `--read-only`, `--cap-drop ALL`, `no-new-privileges`, with pids,
+  memory and CPU limits and tmpfs for `/tmp` and the home folder; the `claude` binary is mounted
+  read-only. No home folder, no GitHub login and no Docker socket is mounted, and none of
+  `GH_TOKEN`, `GITHUB_TOKEN`, `ANTHROPIC_API_KEY`, `SSH_AUTH_SOCK` or `DOCKER_HOST` is passed
+  (`refuse_exposure` checks the argv before anything starts). The image
+  (`gbfleet-outside-reviewer:latest`) carries Python and `gbfleet`; build it yourself. The
+  container's root is read-only, so the two places `gbfleet up` writes are mounts: the checkout
+  (`/work`) and a workspace beside it (`/ws`, named with `--workspace`), where the reviewer's
+  worktree is cut. Both are deleted when the review ends.
+- **Linux hosts only.** A watcher on Windows refuses an outside review before a seat is minted
+  and says so on the item: the reviewer runs as the watcher's uid, the seat file is 0600, and
+  the mount checks read POSIX paths.
+- **The network.** The reviewer is on `docker network create --internal -o
+  com.docker.network.bridge.gateway_mode_ipv4=isolated`, so the host has no address on it
+  (Docker 28 or later; an older daemon refuses the review). A proxy container on that network and
+  the default bridge allows named `host:port` pairs only — `api.anthropic.com:443`, Graphban, and
+  the rule's `package_sites` — and refuses a listed name that resolves to a local network address,
+  except Graphban's own. A Graphban on the watcher's host is reached as `host.docker.internal`.
+  The proxy is one file (`fleet/src/gbfleet/outside_proxy.py`), run only inside its container
+  with no credential in its environment; the watcher never serves it.
+- **The model credential.** Only the access token (`claudeAiOauth.accessToken` in
+  `~/.claude/.credentials.json`) is handed over, as `CLAUDE_CODE_OAUTH_TOKEN` by name, never on
+  argv. The refresh token stays on the host: a copy that refreshes could sign out the other drains
+  there. A token that expires before the review's time limit (60 min, plus 5 min margin) refuses
+  the review. So the outside watcher runs the `claude` adapter only.
+- **The Graphban key.** `gbfleet up` in the container needs `$GBFLEET_API_KEY`; the seat file
+  holds the enrolment code only. The container gets a key that can do no more than its one
+  review-only seat, passed by name like the token. The watcher mints it right after the seat
+  (`watcher.SeatKeyMint`, `POST /api/fleet/keys` with the seat's id and the item, GRPH-3087):
+  the key registers only on that seat, makes only a reviewer's calls on that item, and mints
+  nothing. It stops working when the seat is revoked, which the watcher does when the review
+  ends. The container never gets the watcher's own key, which can mint seats, nor a fleet wave
+  key: `refuse_exposure` refuses a command that would carry the watcher's key, by name or on
+  argv, and the docker client's environment has it replaced by the seat's key. The client asks
+  the key route for that one shape of key and no other, and drops a reply that is not bound to
+  the seat — a server from before GRPH-3087 answers with an ordinary wave key. When the mint is
+  refused nothing starts and the seat is revoked; when the server or the watcher's credential
+  cannot mint such a key at all (404, 405, 403, or an unbound reply), later items are refused
+  before a seat is minted — no seat, no network, no proxy — until the watcher is restarted.
+- **One Docker.** Every docker call of a review (version, network, proxy, reviewer, cleanup) runs
+  under one environment: the watcher's, minus the host's logins, with `DOCKER_HOST` and
+  `SSH_AUTH_SOCK` kept for the client so a rootless or remote Docker holds the network and the
+  reviewer on the same daemon. Neither is ever passed to the container with `-e`.
+- **Refusals are on the item.** No seat-limited key, no container runtime, an old Docker, a token
+  about to expire, or a checkout that could not be made: nothing starts, and the reason is written
+  on the item once (an evidence note) and logged each cycle. A container that exits non-zero or
+  hits the time limit leaves a note saying so, and the item waits out the launch backoff.
+- **The end.** However the review ends — verdict, time limit, crash or refusal — the containers
+  and the network are removed and the seat is revoked (`retire_wave` on its wave).
+- **Material, not instructions.** What the requester wrote reaches the reviewer inside the item
+  description fenced by `<<<OUTSIDE MATERIAL ...>>>` / `<<<END OUTSIDE MATERIAL>>>`; a fence
+  marker inside the text is broken up so it cannot close the fence early.
+
+Measured in the tests, without Docker: the container's own `gbfleet up` command run for real
+in a checkout with no remote, against a server that answers only the three routes a
+review-seat key reaches (`/api/mcp`, `/api/fleet/observations`, `/api/fleet/attempts`) and 403
+on every other — it starts its child and asks for no other route.
+
+Not measured: a whole review in a real container (the image is yours to build; the tests run
+the argv, the proxy, the checkout and the key against fakes and a test server, not Docker), a
+large repository, a long review, Docker on macOS, and whether an access token can be revoked
+before it expires. A review seat is scoped like
+any watcher seat (`seat_scope`); an outside item with no PRD or line gets an unscoped
+review-only seat.

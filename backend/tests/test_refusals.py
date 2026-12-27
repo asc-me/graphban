@@ -1,4 +1,5 @@
 """Refusals name the rule that refused them (GRPH-1158 / PRD-P61 §6)."""
+import copy
 import importlib.util
 from pathlib import Path
 
@@ -14,10 +15,29 @@ from app.services import rules as R
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "refusal_ratchet.py"
 
 
+_REAL_TREE_SCAN: dict | None = None
+
+
 def _ratchet():
+    """A fresh copy of the script, whose scan of the REAL tree is computed once per module.
+
+    That scan parses every file under the repo root and took ~5 s; a dozen tests here read it
+    (directly or through `main`) and the tree does not change under them (GRPH-2968). A scan
+    of any other root — every `tmp_path` fixture tree — still runs for real."""
     spec = importlib.util.spec_from_file_location("refusal_ratchet", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    real_scan, real_root = mod.scan, mod.ROOT
+
+    def scan(root=real_root):
+        global _REAL_TREE_SCAN
+        if Path(root) != real_root:
+            return real_scan(root)
+        if _REAL_TREE_SCAN is None:
+            _REAL_TREE_SCAN = real_scan(root)
+        return copy.deepcopy(_REAL_TREE_SCAN)
+
+    mod.scan = scan
     return mod
 
 

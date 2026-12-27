@@ -130,8 +130,9 @@ def test_clusters_for_project_withholds_items_with_manual_blocker(db, monkeypatc
 
 def test_review_occupies_the_glob_after_its_reservation_drops(db, monkeypatch):
     """GRPH-886 CALL. Move the seed to review and drop its reservation. The sibling
-    that shares the glob must not be startable: not in an unheld cluster, and not a
-    member `claim_cluster` can take.
+    that shares a path git cannot merge must not be startable: not in an unheld cluster,
+    and not a member `claim_cluster` can take. (Any other shared file is an overlap since
+    GRPH-2841, so the shared path here is a migration.)
 
     Sabotage: delete the `_occupy_review_globs` call in `clusters_for_project`. This
     fails — the sibling is back in a free cluster and until would seed it.
@@ -142,9 +143,16 @@ def test_review_occupies_the_glob_after_its_reservation_drops(db, monkeypatch):
     from app.services import fleet as fleet_svc
 
     _no_code_hits(monkeypatch)
-    review_item = _item(db, "In Review", touchpoints=["backend/app/spanner.py"])
-    sibling = _item(db, "Sibling", touchpoints=["backend/app/spanner.py"])
+    path = "backend/alembic/versions/0886_spanner.py"
+    review_item = _item(db, "In Review", touchpoints=[path])
+    sibling = _item(db, "Sibling", touchpoints=[path])
+    _item(db, "Elsewhere", touchpoints=["backend/app/elsewhere886.py"])
     items_svc.update_item(db, review_item.id, status="review")
+    from app.models import Item
+    row = db.get(Item, review_item.id)
+    row.review_claimed_by = "CORE-A886R"
+    row.review_claimed_at = items_svc.utcnow()
+    db.commit()
 
     agent = Agent(id="CORE-A886", project_id="core", number=1886, label="886",
                   active_role="worker")
@@ -152,7 +160,7 @@ def test_review_occupies_the_glob_after_its_reservation_drops(db, monkeypatch):
     db.commit()
     fleet_svc.reserve_areas(
         db, agent_id=agent.id, item_id=review_item.id,
-        areas=["backend/app/spanner.py"],
+        areas=[path],
         expires_at=items_svc.utcnow() + timedelta(seconds=600),
         predicted=False,
     )
@@ -430,6 +438,28 @@ def test_disjoint_symbols_of_one_file_are_different_clusters_and_seat_together(
     assert seated == {foo.id, bar.id}
 
 
+def test_two_private_functions_of_one_file_are_two_clusters(client, auth, db, monkeypatch):
+    """GRPH-2817. `gban codemap` lists a private function as an `owns` edge and no node
+    (cli/tests/test_codemap.py pins that shape), and that alone places `path::_name`.
+
+    Without the edges, the map GRPH-2796 was seated on, both read as the whole file.
+    """
+    _no_code_hits(monkeypatch)
+    path = "backend/app/services/links.py"
+    names = ("_far_meta", "_touching")
+    for title, edges, apart in (
+        ("PrivOwned", [{"src": path, "dst": f"{path}::{n}", "type": "owns"} for n in names], True),
+        ("PrivUnlisted", [], False),
+    ):
+        pid, _agents = _symbol_project(client, auth, db, title)
+        code_graph.describe_code(db, project_id=pid, nodes=[{"path": path, "kind": "file"}],
+                                 edges=edges, prune=False)
+        far, touching = (_next(db, pid, f"edit {n}", [f"{path}::{n}"]) for n in names)
+        want = ({frozenset([far.id]), frozenset([touching.id])} if apart
+                else {frozenset([far.id, touching.id])})
+        assert _cluster_sets(db, pid) == want, title
+
+
 def test_the_same_symbol_or_the_whole_file_stays_one_cluster(client, auth, db, monkeypatch):
     """Same function, case aside, or one side naming the file: one cluster, one seat."""
     from app.services import fleet as fleet_svc
@@ -547,6 +577,38 @@ def test_an_unplaced_symbol_reserves_the_file_and_only_that_file(client, auth, d
     assert _cluster_sets(db, none_pid) == {
         frozenset([n_foo.id, n_bar.id]), frozenset([n_other.id]),
     }
+
+
+def test_tsx_symbols_from_the_code_map_producer_split_a_file(client, auth, db, monkeypatch):
+    """GRPH-2923. `gban code map`'s own edges for a `.tsx` file place its functions, so two
+    items on two components are two clusters. A file it cannot parse still reserves whole."""
+    import importlib
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[2] / "cli" / "src"
+    if not src.exists():
+        pytest.skip("the CLI source is not in this checkout")
+    monkeypatch.syspath_prepend(str(src))
+    codemap = importlib.import_module("gban.codemap")
+    good = ("import x from 'x'\nexport function Foo() {\n  return <p>Don't</p>\n}\n"
+            "function Bar() {}\nexport const useBaz = () => 1\n")
+    texts = {"a.tsx": good, "bad.tsx": good.replace("</p>", "</q>")}
+    edges = [e for path, text in texts.items() for e in codemap.symbol_edges(path, text)]
+
+    _no_code_hits(monkeypatch)
+    pid, _agents = _symbol_project(client, auth, db, "SymTsx")
+    code_graph.describe_code(db, project_id=pid, prune=False, edges=edges,
+                             nodes=[{"path": p, "kind": "file"} for p in texts])
+    index = code_graph.symbol_index(db, pid)
+    for name in ("Foo", "Bar", "useBaz"):
+        assert code_graph.resolve_symbol_areas([f"a.tsx::{name}"], index) == [f"a.tsx::{name}"]
+    assert code_graph.resolve_symbol_areas(["bad.tsx::Foo"], index) == ["bad.tsx"]
+    foo = _next(db, pid, "foo", ["a.tsx::Foo"])
+    bar = _next(db, pid, "bar", ["a.tsx::Bar"])
+    bad_foo = _next(db, pid, "bad foo", ["bad.tsx::Foo"])
+    bad_bar = _next(db, pid, "bad bar", ["bad.tsx::Bar"])
+    assert _cluster_sets(db, pid) == {
+        frozenset([foo.id]), frozenset([bar.id]), frozenset([bad_foo.id, bad_bar.id])}
 
 
 def test_a_symbol_touchpoint_warns_as_its_file():

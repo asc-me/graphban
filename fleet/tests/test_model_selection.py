@@ -11,6 +11,7 @@ is why the flag lives per-adapter beside `seat_path` and `exit_meaning`.
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ import pytest
 from gbfleet.adapters import (
     ADAPTERS,
     Adapter,
+    AdapterUnavailable,
     ModelUnsupported,
     Support,
     resolve,
@@ -240,6 +242,50 @@ def _installed(name: str) -> Path | None:
     return Path(found) if found else None
 
 
+def _listing(adapter: Adapter, found: Path) -> frozenset[str] | None:
+    """`known_models`, with a listing that did not arrive in time read as "could not ask".
+
+    A vendor CLI that did not answer inside `_run_version`'s timeout has said nothing about
+    its listing: on a loaded shared host that is the HOST's speed, not the parser's. Three
+    subprocess tests went red together on a swapping CI runner that way (GRPH-2947). It is
+    the same answer as None. Any other failure to run the binary is still a failure.
+    """
+    try:
+        return adapter.known_models(found)
+    except AdapterUnavailable as exc:
+        if not isinstance(exc.__cause__, subprocess.TimeoutExpired):
+            raise
+        return None
+
+
+def test_a_listing_that_did_not_arrive_in_time_is_could_not_ask(monkeypatch, tmp_path):
+    """The real-binary test below must not go red on a slow host. No clock involved: the
+    timeout is raised, not waited for."""
+    from gbfleet import adapters
+
+    def stalled(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+    monkeypatch.setattr(adapters.subprocess, "run", stalled)
+
+    assert _listing(Grok(), tmp_path / "grok") is None
+    assert _listing(CursorAgent(), tmp_path / "cursor-agent") is None
+
+
+def test_a_binary_that_will_not_run_is_still_a_failure(monkeypatch, tmp_path):
+    """Only the timeout is forgiven: a binary that cannot be executed is a broken install,
+    and reading it as "could not ask" would hide it."""
+    from gbfleet import adapters
+
+    def broken(argv, **kwargs):
+        raise PermissionError(13, "Permission denied", argv[0])
+
+    monkeypatch.setattr(adapters.subprocess, "run", broken)
+
+    with pytest.raises(AdapterUnavailable):
+        _listing(Grok(), tmp_path / "grok")
+
+
 @pytest.mark.parametrize("name", sorted(ADAPTERS))
 def test_a_real_binary_lists_or_says_it_cannot(name):
     """Against the installed CLI, because a listing parser written from a docstring is a
@@ -254,7 +300,7 @@ def test_a_real_binary_lists_or_says_it_cannot(name):
         )
         pytest.skip(f"{ADAPTERS[name].binary} is not installed on this machine")
 
-    known = ADAPTERS[name].known_models(found)
+    known = _listing(ADAPTERS[name], found)
 
     # Either it enumerated something real, or it said it could not. Never an empty set.
     assert known is None or (known and all(known)), known

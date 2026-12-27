@@ -51,9 +51,9 @@ export function WatcherOptInBand({ prdId }: { prdId: string }) {
         />
         Watcher may merge
       </label>
-      {state.opt_in && state.source === "project_setting" && (
+      {state.opt_in && (state.source === "project_setting" || state.source === "org_setting") && (
         <span data-testid="watcher-opt-in-source" className="text-faint">
-          Opted in at approval by the project setting.
+          Opted in at approval by the {state.source === "org_setting" ? "org default" : "project setting"}.
         </span>
       )}
       {!state.can_set && state.reason && (

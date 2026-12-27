@@ -5,18 +5,28 @@ It files a small item tagged `wait:merge` (or decision / secret / access /
 deploy), blocks the original on that item, and leaves. Free-text `blocker`
 without a type is not a wait — "please look" is stuck, not a human act.
 
-A wait comes in two shapes, and answering a decision treats them differently (GRPH-1714):
+A wait comes in two shapes, and answering a decision treats them differently
+(GRPH-1714, GRPH-2775):
 
-- A STANDALONE wait is a small item that other items depend on and that carries no build
-  acceptance of its own. Answering it marks it `done` and releases its dependents.
-- An item that ASKS ITS OWN QUESTION (`create_item(question=…)` on the work itself) is the
-  work. It is that shape when it carries build acceptance (`## Acceptance` or any shape
-  `fleet.parse_acceptance` reads, readable or not) or when nothing depends on it. Answering it
-  records the answer, removes `wait:decision`, clears the blocker and returns it to `next`
-  (`in_progress` while its lease is live). It never reaches `done`: an answer is not proof the
-  work was built, and `done` without an attestation is the "absence reads as clean" class.
-  Its holder is also its asker, so that holder is named in `notify` directly — and because the
-  item never reaches `done`, `pending_answers` reads the stored answer rather than the status.
+- A STANDALONE wait is an item another item depends on in order to hear the
+  decision. That dependence is a `dependency` link whose reason is `wait:decision`
+  (how a child files the wait, and how `attach_to_claim` writes it). An
+  `## Acceptance` list on that wait describes the decision — what the answer must
+  settle — and does not make the wait a build. Answering it marks the wait `done`
+  and releases the dependent. The older shape is the same outcome: a dependency
+  target with no acceptance of its own, whatever the link's reason.
+- An item that ASKS ITS OWN QUESTION (`create_item(question=…)` on the work itself)
+  is the work. It is that shape when no `wait:decision` dependency points at it, and
+  it carries build acceptance (`## Acceptance` or any shape `fleet.parse_acceptance`
+  reads, readable or not) or nothing depends on it. A plain build dependency (any
+  other reason) does not turn it into a standalone wait: those dependents stay
+  blocked, because the answer is not the build. Answering it records the answer,
+  removes `wait:decision`, clears the blocker and returns it to `next`
+  (`in_progress` while its lease is live). It never reaches `done`: an answer is not
+  proof the work was built, and `done` without an attestation is the "absence reads
+  as clean" class. Its holder is also its asker, so that holder is named in `notify`
+  directly — and because the item never reaches `done`, `pending_answers` reads the
+  stored answer rather than the status.
 
 `carries_own_work` is the one rule that tells them apart.
 
@@ -325,25 +335,131 @@ def _get(db: Session, item_id: str) -> Item:
 
 
 def decision_dict(item: Item) -> dict | None:
-    """The question/options/answer an item read carries. None when it is not a decision."""
+    """The question/options/answer an item read carries. None when it is not a decision.
+
+    `question_kind` is always there: a question filed before kinds existed, or with none, is
+    `other` (GRPH-3108). `subject` only when one was filed.
+    """
     d = item.decision
     if not d:
         return None
-    out = {"question": d.get("question", ""), "options": d.get("options") or []}
+    out = {"question": d.get("question", ""), "options": d.get("options") or [],
+           "question_kind": d.get("question_kind") or DEFAULT_QUESTION_KIND}
+    if d.get("subject"):
+        out["subject"] = d["subject"]
     if d.get("answer"):
         out["answer"] = d["answer"]
     return out
 
 
-def set_decision(item: Item, question: str | None, options: list | None) -> None:
-    """Attach a question/options to a freshly filed wait. Tags it `wait:decision`."""
+# ---- Question kinds and subjects (GRPH-3108, P153 "Question kinds and subjects") ---------------
+#
+# A question may name what kind of decision it asks for, and a short `subject` for what it is
+# about. A subject belongs to ONE project: while a question on it is open there, another is
+# refused and the refusal names the open one, so the asker depends on it instead of asking a
+# person the same thing twice. An answered one is handed back with the new question.
+
+QUESTION_KINDS = ("merge-order", "send-back", "scope", "priority", "release", "other")
+DEFAULT_QUESTION_KIND = "other"
+SUBJECT_MAX_LEN = 80
+
+
+class SubjectOpen(ValueError):
+    """A question on this subject is already open in the project (`decision.one_open_per_subject`)."""
+
+    def __init__(self, subject: str, open_item: Item):
+        self.subject, self.open_item = subject, open_item
+        q = ((open_item.decision or {}).get("question") or open_item.title or "").strip()
+        super().__init__(
+            f"a question on subject {subject!r} is already open in this project: "
+            f"{open_item.key} ({q!r}). Depend on it instead of filing another: "
+            f"link_items type=dependency a=<your item> b={open_item.key}")
+
+
+def check_question_kind(kind: str | None) -> str:
+    """The stored kind: unset is `other`; one outside `QUESTION_KINDS` is refused, listing them."""
+    k = (kind or "").strip()
+    if not k:
+        return DEFAULT_QUESTION_KIND
+    if k not in QUESTION_KINDS:
+        raise ValueError(f"unknown question_kind {k!r}: one of {', '.join(QUESTION_KINDS)}")
+    return k
+
+
+def normalize_subject(subject: str | None) -> str:
+    """The stored subject, stripped; "" when none. Refused past `SUBJECT_MAX_LEN` characters."""
+    s = " ".join(str(subject or "").split())
+    if len(s) > SUBJECT_MAX_LEN:
+        raise ValueError(f"subject is a short name (at most {SUBJECT_MAX_LEN} characters), "
+                         f"got {len(s)}")
+    return s
+
+
+def _same_subject(item: Item, subject: str) -> bool:
+    d = item.decision if isinstance(item.decision, dict) else {}
+    return bool(d.get("subject")) and str(d["subject"]).casefold() == subject.casefold()
+
+
+def subject_questions(db: Session, project_id: str, subject: str) -> tuple[Item | None, Item | None]:
+    """`(open, last_answered)` among this project's questions on `subject`.
+
+    Open is an unanswered decision wait that is not done. Last answered is the one whose answer
+    was recorded most recently. Only this project: the same subject elsewhere is another question.
+    """
+    from sqlalchemy import select
+
+    rows = db.scalars(select(Item).where(Item.project_id == project_id,
+                                         Item.decision.is_not(None))).all()
+    open_item: Item | None = None
+    answered: Item | None = None
+    for item in rows:
+        if not _same_subject(item, subject):
+            continue
+        d = item.decision
+        if d.get("answer"):
+            at = (d["answer"] or {}).get("at") or 0
+            if answered is None or at >= ((answered.decision.get("answer") or {}).get("at") or 0):
+                answered = item
+        elif item.status != "done" and is_decision_wait(item) and open_item is None:
+            open_item = item
+    return open_item, answered
+
+
+def earlier_answer(item: Item) -> dict:
+    """What a reply says about an answered question on the same subject."""
+    d = item.decision or {}
+    return {"question": item.key, "text": d.get("question", ""), "subject": d.get("subject", ""),
+            "question_kind": d.get("question_kind") or DEFAULT_QUESTION_KIND,
+            "answer": d.get("answer")}
+
+
+def set_decision(item: Item, question: str | None, options: list | None, *,
+                 question_kind: str | None = None, subject: str | None = None,
+                 asked_by: str | None = None) -> None:
+    """Attach a question/options to a freshly filed wait. Tags it `wait:decision`.
+
+    `question_kind` and `subject` are checked and stored by `create_item` first; here they ride
+    the same dict. A kind or subject with no question is refused: they describe a question.
+    `asked_by` is the agent that filed it (GRPH-3109): stored for `rulings.parties`, and not
+    part of what `decision_dict` returns.
+    """
     question = (question or "").strip()
     opts = [str(o).strip() for o in (options or []) if str(o).strip()]
+    subject = normalize_subject(subject)
     if not question and not opts:
+        if question_kind or subject:
+            raise ValueError("`question_kind` and `subject` describe a question: send `question`")
         return
     if opts and not question:
         raise ValueError("`options` need a `question`")
     item.decision = {"question": question, "options": opts}
+    if (question_kind or "").strip():
+        # Unsent stays unstored, so a question filed as today stores what it did; reads say `other`.
+        item.decision["question_kind"] = check_question_kind(question_kind)
+    if subject:
+        item.decision["subject"] = subject
+    if (asked_by or "").strip():
+        item.decision["asked_by"] = asked_by.strip()
     tags = list(item.tags or [])
     if "wait:decision" not in {str(t).lower() for t in tags}:
         tags.append("wait:decision")
@@ -548,18 +664,30 @@ def sweep_questions(db: Session, *, grace_seconds: int | None = None, now=None) 
 
 
 def carries_own_work(db: Session, item: Item) -> bool:
-    """True when a decision item is itself the work, not a standalone wait (GRPH-1714).
+    """True when a decision item is itself the work, not a standalone wait.
 
-    It is the work when its description carries build acceptance (a clause `parse_acceptance`
-    reads, or acceptance text it cannot read: written acceptance is work either way), or when
-    no item depends on it, since a wait nothing waits on releases nothing by being `done`.
-    Only a dependency target with no acceptance of its own is a standalone wait.
+    A `dependency` whose reason is `wait:decision` means another item is waiting on
+    this decision (GRPH-2775). Acceptance text on that item describes the decision,
+    so the item is a standalone wait even when `parse_acceptance` finds clauses.
+    Answering marks it `done` and releases that dependent.
+
+    Otherwise it is the work when its description carries build acceptance (a clause
+    `parse_acceptance` reads, or acceptance text it cannot read), or when no item
+    depends on it, since a wait nothing waits on releases nothing by being `done`
+    (GRPH-1714). A plain dependency plus build acceptance is still the work:
+    answering does not finish the build, and those dependents stay blocked.
     """
     from sqlalchemy import select
 
     from app.models import Link
     from app.services.fleet import parse_acceptance
 
+    # Reason written by `attach_to_claim` and by `link_items` when a child files the wait.
+    waited_on = db.scalar(select(Link.a).where(
+        Link.type == "dependency", Link.b == item.id,
+        Link.reason == "wait:decision").limit(1))
+    if waited_on is not None:
+        return False
     clauses, unreadable = parse_acceptance(item.description or "")
     if clauses or unreadable:
         return True
@@ -570,7 +698,9 @@ def carries_own_work(db: Session, item: Item) -> bool:
 def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: str | None = None,
                 actor=None, surface: str = "rest", agent: str | None = None,
                 source: dict | None = None, needs_person: bool = False,
-                proposal_id: str | None = None) -> dict:
+                proposal_id: str | None = None, defer=None,
+                accept_ruling: int | None = None, shown_version: str | None = None,
+                says_same: bool | None = None) -> dict:
     """Record the answer on a decision wait, mark it done, and release what waited on it.
 
     An item that asks its own question (`carries_own_work`) is not marked done: the answer is
@@ -579,6 +709,9 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
 
     An agent (`agent` set) must name a `source`; a person's answer carries none. `needs_person`
     records no answer: it only stamps `decision.needs_person_at` (S4 hands it to a person).
+
+    `defer` schedules the judge and the lesson extractor that `done` triggers. A request handler
+    must pass one: inline, the caller times out on an answer that was recorded (GRPH-3080).
     """
     from sqlalchemy import select
 
@@ -602,6 +735,14 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
         handed = hand_to_person(db, wait)
         return {"wait": wait.key, "needs_person": True, "released": [], "handed": handed["handed"]}
     src = _resolve_source(db, source) if agent else None
+    accepted = None
+    if accept_ruling is not None:
+        # Accept answers with the recommendation's own words (GRPH-3111). The version check is
+        # made below, under the row lock; this only reads which answer is being accepted.
+        from app.services import rulings as rulings_svc
+
+        accepted = rulings_svc.accept_target(db, wait, accept_ruling, agent=agent)
+        choice, text = accepted.option, accepted.text
     choice, text = (choice or "").strip(), (text or "").strip()
     if not choice and not text:
         raise ValueError("an answer needs a chosen `option` or free `text`")
@@ -637,6 +778,27 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     else:
         answer = {"choice": choice, "text": text, "by": {"user": user},
                   "at": int(utcnow().timestamp())}
+    # Re-read under a row lock and write from THAT row (GRPH-3110): a field another session
+    # committed since the read above (an arbiter try, `needs_person_at`) is kept, and an answer
+    # recorded meanwhile refuses this one instead of being overwritten.
+    locked = db.execute(select(Item).where(Item.id == wait.id).with_for_update()
+                        .execution_options(populate_existing=True)).scalar_one()
+    decision = locked.decision if isinstance(locked.decision, dict) else {}
+    if locked.status == "done" or decision.get("answer"):
+        db.rollback()
+        raise ActionRefused(f"{wait.key} is already answered")
+    from app.services import rulings as rulings_svc
+
+    try:
+        if accepted is not None:
+            rulings_svc.check_version(locked, accepted, shown_version)
+            answer["recommendation"] = {"id": accepted.id,
+                                        "question_version": accepted.question_version}
+        settled = rulings_svc.settle(db, locked, answer, accepted=accepted, agent=agent,
+                                     says_same=says_same, can_ask=surface != "sync")
+    except rulings_svc.RulingRefused:
+        db.rollback()
+        raise
     wait.decision = {**decision, "answer": answer, "notify": notify, "notified": []}
     # Through `update_item`, the one gated writer of `done`: it clears a typed wait without an
     # attestation and releases its dependents (`release_waiters`).
@@ -653,13 +815,15 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
                 wait.claimed_by, wait.claimed_at, wait.assignee = None, None, ""
         db.flush()
     else:
-        items_svc.update_item(db, wait.id, status="done", blocker="")
+        items_svc.update_item(db, wait.id, defer=defer, status="done", blocker="")
     db.refresh(wait)
     for dep, _ in touched.values():
         db.refresh(dep)
     released = [d.key for d, b in touched.values()
                 if d is not wait and b["status"] == "blocked" and d.status != "blocked"]
     answer_meta = {"released": released}
+    if settled is not None:
+        answer_meta["ruling"] = settled.id
     if proposal_id:
         # The cloud proposal that answered this wait. The actor type is cloud
         # only for that path; a person answering from the box stays `user`.
@@ -875,6 +1039,10 @@ def undo(db: Session, item_id: str, *, actor=None, surface: str = "rest") -> dic
                 f"{item.key} changed after `{last.action}`; undo is only for the latest change")
     for i, row in rows.items():
         _restore(row, snaps[i]["before"])
+    if last.action == "blocker.answer":
+        from app.services import rulings as rulings_svc
+
+        rulings_svc.unsettle(db, (last.meta or {}).get("ruling"))
     ev = Event(
         actor_type="user", actor_id=getattr(actor, "id", "") or "",
         actor_label=getattr(actor, "handle", "") or getattr(actor, "name", "") or "",
@@ -906,7 +1074,8 @@ def triage_blockers(db: Session, project_id: str | None = None,
     cands = list(items_svc.list_items(db, project_id=project_id, status="blocked"))
     if include_open_questions:
         seen = {it.id for it in cands}
-        cands += [it for it in items_svc.list_items(db, project_id=project_id)
+        # Open items only: a finished item holds no open decision (GRPH-3063).
+        cands += [it for it in items_svc.list_items(db, project_id=project_id, open_only=True)
                   if it.id not in seen and _open_decision_state(it) is not None]
     for it in cands:
         until = _aware(it.snoozed_until)

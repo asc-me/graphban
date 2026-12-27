@@ -22,40 +22,47 @@ import ast
 import re
 import subprocess
 from dataclasses import replace
+from pathlib import Path
 
-from .worktree import Worktree, default_ref, is_seat_relative, remote_for
+from . import ts_symbols
+from .worktree import Worktree, default_ref, is_ancestor, is_seat_relative, remote_for
 
 # New-side hunk: `@@ -old +start[,count] @@`. A count of 0 is a deletion.
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
-def _own_base(tree: Worktree) -> str:
-    """The commit this branch's own work is counted from (GRPH-1376).
+def _git_merge_base(repo, a: str, b: str) -> str:
+    proc = subprocess.run(["git", "merge-base", a, b],
+                          cwd=str(repo), capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
 
-    `tree.base` is where the branch was cut. Once the branch has merged the trunk, a diff
-    from there also holds every file the trunk changed in between, none of it this worker's.
-    The merge-base with the trunk ref is the newest commit the branch shares with trunk, so
-    diffing from it leaves trunk's own changes out. It is used only when it is a descendant
-    of `tree.base`, i.e. the branch really did take trunk commits; otherwise (no remote, no
-    trunk ref, trunk not merged) the cut point stands.
+
+def own_base(tree: Worktree) -> str:
+    """The commit this branch's own work is counted from (GRPH-1376, GRPH-2888).
+
+    `tree.base` is where the branch was cut, or, on a resumed branch, the trunk commit the
+    resume meant to merge. Where that merge would conflict it is left to the child, so until
+    the child commits it `tree.base` is not in the branch at all, and a diff from it lists
+    everything the trunk changed as though this branch had reverted it. So the start is the
+    newest commit of `tree.base` the branch really holds.
+
+    Once the branch has merged the trunk, a diff from there also holds every file the trunk
+    changed in between, none of it this worker's. The merge-base with the trunk ref is the
+    newest commit the branch shares with trunk, and it is used unless the start already
+    contains it, i.e. unless the branch took no trunk commit since. That covers a base that
+    is the branch's own earlier head (a salvage resume), which no trunk commit descends from.
+    With no remote, no trunk ref or no merge-base, the start stands.
     """
+    start = _git_merge_base(tree.repo, tree.base, tree.branch) or tree.base
     ref = default_ref(tree.repo, remote_for(tree.repo))
-    if not ref:
-        return tree.base
-    proc = subprocess.run(["git", "merge-base", ref, tree.branch],
-                          cwd=str(tree.repo), capture_output=True, text=True)
-    mb = proc.stdout.strip() if proc.returncode == 0 else ""
-    if not mb or mb == tree.base:
-        return tree.base
-    ancestor = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", tree.base, mb],
-        cwd=str(tree.repo), capture_output=True, text=True,
-    )
-    return mb if ancestor.returncode == 0 else tree.base
+    shared = _git_merge_base(tree.repo, ref, tree.branch) if ref else ""
+    if not shared or is_ancestor(tree.repo, shared, start):
+        return start
+    return shared
 
 
 def measure(tree: Worktree) -> list[str]:
-    """Files this worker changed, from the commit its worktree was cut from.
+    """Files this worker changed, from the commit its own work starts at (`own_base`).
 
     Read from the BRANCH rather than the working directory, so it still answers after
     the worktree has been reaped — which is when the answer is wanted, and after salvage
@@ -73,7 +80,7 @@ def measure(tree: Worktree) -> list[str]:
         )
 
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"{_own_base(tree)}..{tree.branch}"],
+        ["git", "diff", "--name-only", f"{own_base(tree)}..{tree.branch}"],
         cwd=str(tree.repo),
         capture_output=True,
         text=True,
@@ -92,7 +99,7 @@ def pushed_diff(tree: Worktree, branch: str = "") -> dict | None:
     whole: a failed read must never free a file (GRPH-2611). An empty `files` list
     is a diff that was read and changed nothing of this branch's own.
 
-    The left side is the trunk merge-base (`_own_base`), the same point
+    The left side is the trunk merge-base (`own_base`), the same point
     `gbfleet check-touchpoints` measures from. `cut...head` would count commits the
     branch picked up by merging main. Seat files are excluded. A deletion is stored
     as `[start, start - 1]` so the server treats that line as unplaced and keeps
@@ -109,7 +116,7 @@ def _pushed_diff(tree: Worktree, branch: str) -> dict | None:
     if not tree.base or not branch:
         return None
     stand = tree if branch == tree.branch else replace(tree, branch=branch)
-    left = _own_base(stand)
+    left = own_base(stand)
     if not left:
         return None
     spec = f"{left}...{branch}"
@@ -196,20 +203,27 @@ def _new_side_lines(diff: str) -> list[int]:
         start = int(match.group(1))
         count = int(match.group(2)) if match.group(2) is not None else 1
         if count <= 0:
-            if start > 0:
-                lines.append(start)
+            # 0 when the file's first lines went: outside every symbol, so the whole file.
+            # Dropping it let an import removed beside an edit in `foo` read as `foo` alone.
+            lines.append(start)
             continue
         lines.extend(range(start, start + count))
     return lines
 
 
-def _public_ranges(text: str) -> list[tuple[str, int, int]] | None:
-    """Public top-level functions and classes as `(name, start, end)`, or None on a parse error.
+def _symbol_ranges(path: str, text: str) -> list[tuple[str, int, int]] | None:
+    """Top-level functions and classes as `(name, start, end)`, or None on a parse error.
 
-    Same names the code map sends (`cli` `python_symbols`): skip a leading `_`. The range
-    is the whole def, so a method change belongs to its class. None means the file could
-    not be parsed, which the caller records as the whole file.
+    A TS/JS file is read by `ts_symbols`, which also names exported consts (GRPH-2923).
+
+    Private ones count too (GRPH-2813): skipping a leading `_` made a change in one private
+    helper reserve its whole file. This records what changed; whether the code map can place
+    the name is the server's question. The range is the whole def, so a method change
+    belongs to its class. None means the file could not be parsed, which the caller records
+    as the whole file.
     """
+    if path.lower().endswith(ts_symbols.SUFFIXES):
+        return ts_symbols.ranges(path, text)
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError):
@@ -218,30 +232,29 @@ def _public_ranges(text: str) -> list[tuple[str, int, int]] | None:
     for node in tree.body:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
-        if node.name.startswith("_"):
-            continue
         end = node.end_lineno or node.lineno
         out.append((node.name, node.lineno, end))
     return out
 
 
 def diff_symbols(tree: Worktree) -> list[str] | None:
-    """`path::name` (or the whole file) for each Python file this branch changed.
+    """`path::name` (or the whole file) for each Python, TypeScript or JavaScript file this
+    branch changed.
 
     None when the diff cannot be read. The caller records nothing then: a failed read
     must not look like "no symbols changed" (GRPH-2609). An empty list means the diff
-    was read and no Python file in it changed a symbol — non-Python files are the file
-    measure's job, not this one's.
+    was read and no such file is in it — every other file is the file measure's job, not
+    this one's.
 
-    A changed line inside a public top-level function or class records `path::name`,
-    the tightest such range. A changed line outside every one of them, a file that does
-    not parse, or a file with no public symbol records the whole file. The code map has
-    no line numbers, so the mapping is local; a name the map cannot place is the whole
-    file again when the server clusters.
+    A changed line inside a top-level function or class, private or not, or an exported TS/JS
+    const, records `path::name`, the tightest such range. A changed line outside every one of
+    them, a file that does not parse, or a file with no such symbol records the whole file.
+    The code map has no line numbers, so the mapping is local; a name the map cannot place is
+    the whole file again when the server clusters.
     """
     if not tree.base:
         return None
-    base = _own_base(tree)
+    base = own_base(tree)
     spec = f"{base}..{tree.branch}"
     names = subprocess.run(
         ["git", "diff", "--name-only", spec],
@@ -259,7 +272,8 @@ def diff_symbols(tree: Worktree) -> list[str] | None:
             out.append(path)
 
     for path in changed:
-        if is_seat_relative(path) or not path.endswith(".py"):
+        if is_seat_relative(path) or not path.lower().endswith(
+                (".py", *ts_symbols.SUFFIXES)):
             continue
         diff = subprocess.run(
             ["git", "diff", "-U0", spec, "--", path],
@@ -274,7 +288,7 @@ def diff_symbols(tree: Worktree) -> list[str] | None:
         if show.returncode != 0:
             add(path)
             continue
-        ranges = _public_ranges(show.stdout)
+        ranges = _symbol_ranges(path, show.stdout)
         lines = _new_side_lines(diff.stdout)
         if ranges is None or not ranges or not lines:
             add(path)
@@ -314,7 +328,19 @@ def covers(area: str, path: str) -> bool:
     import fnmatch
     import posixpath
 
-    area = (area or "").strip().rstrip("/").lower()
+    area = (area or "").strip()
+    path = (path or "").strip()
+    # A measured `path::name` (a `diff_symbols` entry) is covered by that same declared
+    # symbol, or by whatever covers its file (GRPH-2958).
+    if "::" in path:
+        if "::" in area:
+            return area.lower() == path.lower()
+        path = path.split("::", 1)[0]
+    # A `file::symbol` declaration (block decomposition) covers its file here: a path says
+    # nothing of which symbol changed. Which symbols did is `undeclared(symbols=...)`'s job.
+    if "::" in area:
+        area = area.split("::", 1)[0]
+    area = area.rstrip("/").lower()
     path = (path or "").strip().lower()
     if not area or not path:
         return False
@@ -502,9 +528,9 @@ def collide(a: list[str], b: list[str]) -> list[str]:
 
     Used by `until` to decide which siblings a merged-but-unsigned member holds. The server
     cannot see that case (it does not know the base), so the loop has to judge it, and it
-    judges it by the server's rule: equal, one under the other, a glob match, or a shared
-    parent directory when at least one side is not a named file. A filename pattern is not
-    its parent directory (GRPH-1848): it matches names, not every file beside it. Either
+    judges it by the server's rule: equal, one under the other, a glob match, a symbol and
+    its own file, or a shared parent directory when at least one side is not a named file.
+    A filename pattern is not its parent directory (GRPH-1848): it matches names, not every file beside it. Either
     side EMPTY collides with everything: "declared nothing" is not "disjoint".
     """
     import fnmatch
@@ -537,13 +563,16 @@ def collide(a: list[str], b: list[str]) -> list[str]:
                 continue
             if (nx == ny or nx.startswith(ny + "/") or ny.startswith(nx + "/")
                     or glob_hit(nx, ny)
+                    # The server's `symbol-file`: the whole file reserves every symbol in it.
+                    or _symbol_file(nx) == ny or _symbol_file(ny) == nx
                     or _directory_clause(x, nx, y, ny)):
                 out.append(x)
                 break
     return out
 
 
-def undeclared(measured: list[str], declared: list[str]) -> list[str]:
+def undeclared(measured: list[str], declared: list[str],
+               symbols: list[str] | None = None) -> list[str]:
     """Measured paths that no declared touch-area covers (GRPH-785).
 
     The partition that keeps two workers off the same file is computed from `touchpoints`.
@@ -554,10 +583,46 @@ def undeclared(measured: list[str], declared: list[str]) -> list[str]:
     An item that declared NOTHING is not drift: its areas were predicted server-side, which
     is a known-lower-confidence state the board already marks, and reporting every file it
     touched would bury the real cases.
+
+    `symbols` (`diff_symbols` of the same branch) adds `off_symbol`: an edit outside the
+    declared symbols of a file declared only by symbol. None leaves it at the file.
     """
     if not declared:
         return []
-    return sorted(p for p in (measured or []) if not any(covers(a, p) for a in declared))
+    out = {p for p in (measured or []) if not any(covers(a, p) for a in declared)}
+    if symbols is not None:
+        out |= set(off_symbol(measured, declared, symbols))
+    return sorted(out)
+
+
+def off_symbol(measured: list[str], declared: list[str], symbols: list[str]) -> list[str]:
+    """Changes outside the declared symbols of a file declared ONLY by `file::symbol`
+    (GRPH-2958).
+
+    `symbols` is `diff_symbols` for the same branch. For each measured file that a symbol
+    declaration covers and no file, directory or glob declaration does, every entry it has
+    there must be a declared symbol: `path::other` is reported as it is, and a bare `path`
+    (a change outside every symbol, or a file that does not parse) is reported as the file.
+    A file with no entry was not read by symbol (an uncommitted change, a language
+    `diff_symbols` does not parse) and stays covered by its file, as `covers` says.
+    """
+    syms = [a.strip() for a in declared if "::" in (a or "")]
+    if not syms:
+        return []
+    plain = [a for a in declared if "::" not in (a or "")]
+    entries: dict[str, list[str]] = {}
+    for e in symbols or []:
+        entries.setdefault(e.split("::", 1)[0], []).append(e)
+    out: list[str] = []
+    for p in measured or []:
+        if any(covers(a, p) for a in plain) or not any(covers(a, p) for a in syms):
+            continue
+        for e in entries.get(p, []):
+            if "::" not in e:
+                out.append(p)
+            elif not any(covers(a, e) for a in syms):
+                out.append(e)
+    return sorted(set(out))
 
 
 def overlaps(touched_by_branch: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -576,6 +641,12 @@ def overlaps(touched_by_branch: dict[str, list[str]]) -> dict[str, list[str]]:
     return {path: sorted(bs) for path, bs in sorted(seen.items()) if len(bs) > 1}
 
 
+def checkout_base(path: str) -> str:
+    """The trunk commit `measure_checkout` counts from, or "" when there is no trunk ref."""
+    ref = default_ref(path, remote_for(path))
+    return _git_merge_base(path, ref, "HEAD") if ref else ""
+
+
 def measure_checkout(path: str) -> list[str]:
     """Files the checkout at `path` has changed since it left the trunk — committed or not.
 
@@ -590,15 +661,87 @@ def measure_checkout(path: str) -> list[str]:
             raise ValueError(f"git {' '.join(a)}: {proc.stderr.strip()}")
         return proc.stdout
 
-    top = git("rev-parse", "--show-toplevel").strip()
-    ref = default_ref(top, remote_for(top))
-    base = git("merge-base", ref, "HEAD").strip() if ref else ""
+    git("rev-parse", "--show-toplevel")
+    base = checkout_base(path)
     names = set(git("diff", "--name-only", base or "HEAD").split())
     names |= set(git("ls-files", "--others", "--exclude-standard").split())
     return sorted(f for f in names if not is_seat_relative(f))
 
 
-def gate_missing(measured: list[str], declared: list[str], *, ignore=None) -> list[str]:
+def checkout_symbols(path: str) -> list[str] | None:
+    """`diff_symbols` for the checkout at `path`, from its merge-base with the trunk to HEAD
+    (GRPH-2958). Committed work only, as the supervisor's gate reads it. None when unread."""
+    import subprocess
+
+    def git(*a: str) -> str:
+        proc = subprocess.run(["git", *a], cwd=path, capture_output=True, text=True)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    top = git("rev-parse", "--show-toplevel")
+    head = git("rev-parse", "HEAD")
+    if not top or not head:
+        return None
+    ref = default_ref(top, remote_for(top))
+    base = git("merge-base", ref, "HEAD") if ref else ""
+    if not base:
+        return None
+    return diff_symbols(Worktree(path=Path(path), branch=head, repo=Path(top), base=base))
+
+
+def foreign_in_checkout(path: str, item: str) -> tuple[list[tuple[str, list[str]]], set[str]]:
+    """`(commits, files)` the checkout carries for an item other than `item` (GRPH-2832).
+
+    `commits` are first-parent commits since the trunk whose subjects name another id of
+    `item`'s project and not `item`. `files` are the paths ONLY those commits changed: a path
+    the item's own commits, unattributed commits or the uncommitted tree also touch is the
+    item's to declare. On GRPH-2823 the branch held GRPH-2824's two commits and the remedy
+    printed was to declare their ten files on GRPH-2823. `([], set())` when nothing is
+    attributed elsewhere, `item` is empty, or the history cannot be read.
+    """
+    from .worktree import attributed_commits
+
+    if not item:
+        return [], set()
+
+    def git(*a: str) -> str:
+        proc = subprocess.run(["git", *a], cwd=path, capture_output=True, text=True, check=False)
+        return proc.stdout if proc.returncode == 0 else ""
+
+    top = git("rev-parse", "--show-toplevel").strip()
+    if not top:
+        return [], set()
+    ref = default_ref(top, remote_for(top))
+    base = git("merge-base", ref, "HEAD").strip() if ref else ""
+    if not base:
+        return [], set()
+    rows = attributed_commits(top, "HEAD", base, [item])
+    foreign = [(sha, ids) for sha, ids in rows if ids and item not in ids]
+    if not foreign:
+        return [], set()
+
+    def touched(sha: str) -> set[str]:
+        return set(git("diff-tree", "--no-commit-id", "--name-only", "-r", "--root",
+                       sha).split())
+
+    theirs: set[str] = set()
+    for sha, _ids in foreign:
+        theirs |= touched(sha)
+    ours: set[str] = set()
+    foreign_shas = {sha for sha, _ids in foreign}
+    for sha, _ids in rows:
+        if sha not in foreign_shas:
+            # A trunk merge on the first-parent line names nothing; its first-parent diff
+            # is the trunk's files, which `measure_checkout` does not count either.
+            if len(git("rev-list", "--parents", "-n", "1", sha).split()) > 2:
+                continue
+            ours |= touched(sha)
+    ours |= set(git("diff", "--name-only", "HEAD").split())
+    ours |= set(git("ls-files", "--others", "--exclude-standard").split())
+    return foreign, theirs - ours
+
+
+def gate_missing(measured: list[str], declared: list[str], *, ignore=None,
+                 symbols: list[str] | None = None) -> list[str]:
     """The files the PR gate will refuse this branch for, told while the child can still act
     (GRPH-1393). The supervisor's gate runs after the child exits, so its refusal reached nobody
     who could fix it; this is the same comparison (`undeclared`), runnable by the child.
@@ -607,7 +750,7 @@ def gate_missing(measured: list[str], declared: list[str], *, ignore=None) -> li
     The message that tells the child how to declare lives in the CLI: this module reports and
     never writes an item.
     """
-    missing = undeclared(measured, declared)
+    missing = undeclared(measured, declared, symbols)
     if ignore is not None:
         missing = [f for f in missing if not ignore(f)]
     return missing

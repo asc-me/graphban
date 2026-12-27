@@ -103,7 +103,17 @@ def test_agents_md_states_the_live_migration_range():
 # and correct as history — `acceptance-prd20.md` says 53 because 53 is what was shipped that
 # day. A sweep that "fixed" them would falsify the record to make a test pass, which is worse
 # than the drift this file exists to catch.
-_HISTORICAL = ("docs/acceptance-", "docs/prd-", "docs/IMPLEMENTATION_PLAN.md", "docs/spikes/")
+# `backend/tests/fixtures/prds/` is the same kind of record: a frozen approved baseline
+# (GRPH-2768). GRPH-P104 says 82 because that is what the baseline said on the day it was
+# copied. Rewriting the copy to today's count would make the corpus a different document
+# from the one decompose is tested on.
+_HISTORICAL = (
+    "docs/acceptance-",
+    "docs/prd-",
+    "docs/IMPLEMENTATION_PLAN.md",
+    "docs/spikes/",
+    "backend/tests/fixtures/prds/",
+)
 
 _COUNT_CLAIM = re.compile(r"\b(\d{1,3})\s+(?:MCP\s+)?tools\b", re.I)
 

@@ -63,8 +63,41 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0297"]
-    assert script.get_revision("0297").down_revision == "0296"  # GRPH-2727, item reach acknowledgement
+    assert script.get_heads() == ["0333"]
+    assert script.get_revision("0333").down_revision == "0332"  # GRPH-2727, item reach acknowledgement
+    assert script.get_revision("0332").down_revision == "0331"  # GRPH-3182, publish_stack_health
+    assert script.get_revision("0331").down_revision == "0330"  # GRPH-3159, scan sub-results
+    assert script.get_revision("0329").down_revision == "0328"  # GRPH-3149, sync_state project
+    assert script.get_revision("0326").down_revision == "0325"  # GRPH-3109, arbiter keys
+    assert script.get_revision("0328").down_revision == "0327"  # GRPH-3111, ruling outcome
+    assert script.get_revision("0325").down_revision == "0324"  # GRPH-3117, enrolments.launched
+    assert script.get_revision("0324").down_revision == "0323"  # GRPH-3107, rulings
+    assert script.get_revision("0323").down_revision == "0322"  # GRPH-3101, session host
+    assert script.get_revision("0322").down_revision == "0321"  # GRPH-3052, project no-CI
+    assert script.get_revision("0321").down_revision == "0320"  # GRPH-3087, review-seat keys
+    assert script.get_revision("0320").down_revision == "0319"  # GRPH-3069, oauth clients
+    assert script.get_revision("0319").down_revision == "0318"  # GRPH-3068, mcp_signin
+    assert script.get_revision("0318").down_revision == "0317"  # GRPH-3007, stored citations
+    assert script.get_revision("0317").down_revision == "0316"  # GRPH-2859, gitlab_service_accounts
+    assert script.get_revision("0316").down_revision == "0315"  # GRPH-2981, attempt step timings
+    assert script.get_revision("0315").down_revision == "0314"  # GRPH-3017, sync_state.object_hash
+    assert script.get_revision("0314").down_revision == "0313"  # GRPH-2979, flow_ci_jobs
+    assert script.get_revision("0313").down_revision == "0312"  # GRPH-2935, drain held sets
+    assert script.get_revision("0312").down_revision == "0311"  # GRPH-2852, publish conflict
+    assert script.get_revision("0311").down_revision == "0310"  # GRPH-2870, installation tokens
+    assert script.get_revision("0310").down_revision == "0309"  # GRPH-2976, flow_stages
+    assert script.get_revision("0309").down_revision == "0308"  # GRPH-2840, block pieces
+    assert script.get_revision("0308").down_revision == "0307"  # GRPH-2864, origin_app_keys
+    assert script.get_revision("0307").down_revision == "0306"  # GRPH-2914, prds.filed_from
+    assert script.get_revision("0306").down_revision == "0305"  # GRPH-2846, installations catalog
+    assert script.get_revision("0305").down_revision == "0304"  # GRPH-2845, installations
+    assert script.get_revision("0304").down_revision == "0303"  # GRPH-2786, failure class
+    assert script.get_revision("0302").down_revision == "0301"  # GRPH-2726, watcher opt-in org default
+    assert script.get_revision("0301").down_revision == "0300"  # GRPH-2722, key adoption
+    assert script.get_revision("0300").down_revision == "0299"  # GRPH-2720, key owners
+    assert script.get_revision("0299").down_revision == "0298"  # GRPH-2719, sign-in sessions
+    assert script.get_revision("0298").down_revision == "0297"  # GRPH-2715, attempt token source
+    assert script.get_revision("0297").down_revision == "0296"  # GRPH-2632, drain installation tokens
     assert script.get_revision("0296").down_revision == "0295"  # GRPH-2656, archive posted bench scratch
     assert script.get_revision("0295").down_revision == "0294"  # GRPH-2689, project repositories
     assert script.get_revision("0294").down_revision == "0293"  # GRPH-2690, item repo

@@ -123,3 +123,82 @@ def test_the_tool_description_states_the_projection():
         t = next(t for t in TOOLS if t["name"] == name)
         desc = json.dumps(t["inputSchema"]["properties"]["fields"])
         assert "fields" in desc and "unreported" in desc, desc
+
+
+# ---- GRPH-2964: related_work answers small rows except for a dependency ----
+
+_HUB = "backend/app/grph2964_hub.py"
+_SMALL = {"id", "title", "status", "project_id", "tags", "score", "shared", "link_types"}
+
+
+def _neighbourhood(n: int, evidence_bytes: int):
+    """`n` items on one hub file, each holding `evidence_bytes` of evidence, inserted in one
+    statement — `create_item` would link each new item to every earlier one."""
+    from app.db import SessionLocal
+    from app.models import Item
+    from app.services import items as items_svc
+
+    db = SessionLocal()
+    seed = items_svc.create_item(db, title="seed", project_id="core", status="next",
+                                 touchpoints=[_HUB])
+    base = db.query(Item.number).filter(Item.project_id == "core").order_by(
+        Item.number.desc()).limit(1).scalar()
+    blob = [{"kind": "note", "detail": "x" * evidence_bytes, "url": ""}]
+    db.add_all([Item(id=f"GRPH2964-{i}", project_id="core", number=base + 1 + i,
+                     title=f"hub {i}", status="done", touchpoints=[_HUB], evidence=blob,
+                     bounce_reason="bounced once", sort_order=i)
+                for i in range(n)])
+    db.commit()
+    seed_key, seed_id = seed.key, seed.id
+    db.close()
+    return seed_key, seed_id
+
+
+def test_related_work_on_a_hub_file_stays_small(client, key):
+    seed, _ = _neighbourhood(300, 10_000)
+    r = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": "related_work", "arguments": {"id": seed}}},
+                    headers={"X-API-Key": key})
+    rows = json.loads(r.json()["result"]["content"][0]["text"])["results"]
+    assert len(rows) == 300
+    assert len(r.content) < 300_000, len(r.content)
+    for row in rows:
+        assert set(row) == _SMALL, row
+        assert row["shared"] == [_HUB] and row["link_types"] == [] and row["score"] == 2
+
+
+def test_a_dependency_row_stays_full_and_order_is_unchanged(client, key):
+    from app.db import SessionLocal
+    from app.models import Link
+    from app.services import clustering as cluster_svc
+    from app.services import items as items_svc
+
+    seed, seed_id = _neighbourhood(5, 100)
+    db = SessionLocal()
+    dep = items_svc.create_item(db, title="the dependency", project_id="core", status="review",
+                                touchpoints=["elsewhere.py"])
+    db.add(Link(project_id="core", a=seed_id, b=dep.id, type="dependency"))
+    db.add(Link(project_id="core", a=seed_id, b="GRPH2964-3", type="semantic"))
+    items_svc.update_item(db, dep.id, evidence=[{"kind": "note", "detail": "commit abc", "url": ""}])
+    db.commit()
+    expected = [(r["item"].key, r["score"], r["shared"], r["link_types"])
+                for r in cluster_svc.related_items(db, db.get(items_svc.Item, seed_id), "core")]
+    full = items_svc.item_dict(db.get(items_svc.Item, dep.id))
+    db.close()
+
+    rows = _call(client, key, "related_work", {"id": seed})["results"]
+    assert [(r["id"], r["score"], r["shared"], r["link_types"]) for r in rows] == expected
+    by_id = {r["id"]: r for r in rows}
+    dep_row = by_id[full["id"]]
+    assert dep_row["link_types"] == ["dependency"]
+    assert {k: v for k, v in dep_row.items() if k not in ("score", "shared", "link_types")} == full
+    assert dep_row["evidence"] == [{"kind": "note", "detail": "commit abc", "url": ""}]
+    semantic = next(r for r in rows if r["link_types"] == ["semantic"])
+    assert set(semantic) == _SMALL
+
+
+def test_related_work_description_names_the_full_rows():
+    from app.mcp_server import TOOLS
+
+    desc = next(t for t in TOOLS if t["name"] == "related_work")["description"]
+    assert "dependency" in desc and "full" in desc

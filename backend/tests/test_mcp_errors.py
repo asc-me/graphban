@@ -1,5 +1,6 @@
 """AL-47: the MCP dispatcher validates args and speaks a typed error taxonomy
 with repair hints — the platform's core agent-facing UX (review finding F6)."""
+import threading
 
 
 def _key(client, auth):
@@ -95,6 +96,145 @@ def test_idempotency_same_tool_returns_original(client, auth):
     assert a["structuredContent"]["id"] == b["structuredContent"]["id"]
 
 
+_FIX_BODY = "Closes the gap.\n\n## Acceptance\n- a retry returns the first item\n"
+_GAP_TOUCH = ["backend/app/idem_gap_sentinel.py"]
+
+
+def _project_key(client, auth, name):
+    proj = client.post("/api/projects", json={"name": name}, headers=auth).json()["id"]
+    made = client.post(
+        "/api/api-keys",
+        json={"name": name, "project_id": proj, "scopes": ["read", "write"]},
+        headers=auth,
+    ).json()
+    return proj, made["id"], made["plaintext"]
+
+
+def test_retry_during_link_inference_returns_the_first_item(client, auth, monkeypatch):
+    """A retry that arrives while post-commit link inference is still running gets the
+    first item, not a duplicate refusal and not a second row (GRPH-2788).
+
+    The hold rolls back the read transaction `refresh` left open. Otherwise SQLite keeps
+    that lock until the first call finishes, and the retry cannot run during the window
+    the bug lives in. Rollback does not publish a key that was only staged: the key has
+    to already be committed, in the same transaction as the item.
+    """
+    from app.db import SessionLocal
+    from app.mcp_server import _call_tool
+    from app.models import ApiKey, IdempotencyKey, Item
+    from app.services import clustering
+
+    proj, key_id, _plaintext = _project_key(client, auth, "IdemGap")
+    line = _call(client, _plaintext, "create_line", {"project_id": proj})["result"]
+    assert not line.get("isError"), line
+    args = {
+        "title": "gap retry",
+        "kind": "fix",
+        "description": _FIX_BODY,
+        "line_id": line["structuredContent"]["id"],
+        "touchpoints": list(_GAP_TOUCH),
+        "idempotency_key": "gap-key",
+        "project_id": proj,
+    }
+    entered = threading.Event()
+    release = threading.Event()
+    real = clustering.sync_code_links
+
+    def hold(db, item, project_id=None, **kw):
+        db.rollback()
+        entered.set()
+        assert release.wait(5), "link step was not released"
+        return real(db, item, project_id, **kw)
+
+    monkeypatch.setattr(clustering, "sync_code_links", hold)
+    results: dict = {}
+
+    def run(slot):
+        db = SessionLocal()
+        try:
+            call_args = {**args, "touchpoints": list(args["touchpoints"])}
+            results[slot] = _call_tool(
+                db, "create_item", call_args, db.get(ApiKey, key_id), scope_out={})
+        except Exception as exc:  # the assertion below names it
+            results[slot] = exc
+        finally:
+            db.close()
+
+    first = threading.Thread(target=run, args=("first",))
+    second = threading.Thread(target=run, args=("second",))
+    first.start()
+    try:
+        assert entered.wait(5), f"link step never started: {results.get('first')!r}"
+        with SessionLocal() as db:
+            stored = db.get(IdempotencyKey, "gap-key")
+            assert stored is not None and stored.tool == "create_item"
+            assert db.get(Item, stored.resource_id) is not None
+        second.start()
+        second.join(5)
+        assert not second.is_alive(), "retry blocked for the whole link step"
+        assert not isinstance(results["second"], Exception), results["second"]
+        assert "possible duplicate" not in str(results["second"])
+        with SessionLocal() as db:
+            assert results["second"]["id"] == db.get(Item, db.get(IdempotencyKey, "gap-key").resource_id).key
+            made = [it for it in db.query(Item).filter(Item.project_id == proj, Item.title == "gap retry")]
+        assert len(made) == 1
+    finally:
+        release.set()
+        if second.ident is not None:
+            second.join(5)
+        first.join(5)
+    assert not isinstance(results["first"], Exception), results["first"]
+    assert results["first"]["id"] == results["second"]["id"]
+
+
+def test_decision_wait_commits_the_idempotency_key_with_the_item(client, auth, monkeypatch):
+    """The wait stays uncommitted until attach_to_claim, and that commit carries the key.
+
+    Remembering the key after attach_to_claim leaves the item visible with no key.
+    """
+    from app.db import SessionLocal
+    from app.models import IdempotencyKey, Item
+    from app.services import waits as waits_svc
+
+    _proj, _key_id, plaintext = _project_key(client, auth, "IdemWait")
+    seen: dict = {}
+    real = waits_svc.attach_to_claim
+
+    def spy(db, wait, agent_id):
+        other = SessionLocal()
+        try:
+            seen["before_item"] = other.get(Item, wait.id) is not None
+            seen["before_key"] = other.get(IdempotencyKey, "wait-key") is not None
+        finally:
+            other.close()
+        out = real(db, wait, agent_id)
+        other = SessionLocal()
+        try:
+            item = other.get(Item, wait.id)
+            key = other.get(IdempotencyKey, "wait-key")
+            seen["after_item"] = item.id if item is not None else None
+            seen["after_key"] = key.resource_id if key is not None else None
+        finally:
+            other.close()
+        return out
+
+    monkeypatch.setattr(waits_svc, "attach_to_claim", spy)
+    first = _call(client, plaintext, "create_item", {
+        "title": "ask", "question": "ship it?", "idempotency_key": "wait-key",
+        "project_id": _proj,
+    })["result"]
+    assert not first.get("isError"), first
+    assert seen["before_item"] is False and seen["before_key"] is False
+    assert seen["after_item"] is not None
+    assert seen["after_key"] == seen["after_item"]
+    again = _call(client, plaintext, "create_item", {
+        "title": "ask again", "question": "ship it?", "idempotency_key": "wait-key",
+        "project_id": _proj,
+    })["result"]
+    assert not again.get("isError"), again
+    assert again["structuredContent"]["id"] == first["structuredContent"]["id"]
+
+
 # ---- stable shapes / receipts ----
 
 def test_suggest_next_wraps_item(client, auth):
@@ -134,7 +274,7 @@ _FILTERS = {
     "collision_clusters",
     "fleet_status", "get_code_map", "graph_query", "search_code", "scan_status",
     "scans_due", "prd_acceptance", "learning_loop", "search_docs", "list_threads",
-    "tier_savings", "list_project_links",
+    "tier_savings", "get_flow", "list_project_links",
 }
 # One subject, named by a required id. A dropped extra cannot widen a page.
 _IDENTITY = {
@@ -156,6 +296,7 @@ _WRITES = {
     "report_utilization", "request_rebaseline", "resolve_finding", "retire_wave",
     "review_recommendation", "set_entitlement", "sign_off", "submit_verdict",
     "unlink_code", "unlink_items", "update_item", "update_prd",
+    "request_review", "recommend_ruling",
     "request_prd_link", "decide_prd_link", "post_comment", "file_suggested_item",
     # GRPH-2394: unknown `settings` keys are refused in the service, by name.
     "add_to_drain", "remove_from_drain",
@@ -350,3 +491,64 @@ def test_delegate_still_works_once_the_connection_has_registered(client, auth):
                  "agent_id": me["agent_id"]})["result"]
     assert res.get("isError") is not True, res
     assert res["structuredContent"]["brief"]
+
+
+# ---- a cross-project filing and its reads agree (GRPH-2896) ----
+
+def test_a_fix_filed_back_across_a_link_is_readable_and_its_duplicates_described(client, auth):
+    """A key scoped to B files a fix on A through the link A→B. The filing is allowed,
+    so the read of what it filed must be too, and a duplicate it is told to distinguish
+    must be described in the refusal. A read of another A item is refused without
+    claiming no link exists (sabotage: drop the reverse branch in `missing_link_hint`,
+    or `describe=` in `create_item`, and this fails)."""
+    from tests.test_project_link_reach import _back, _fix, _ok, world
+
+    w = world(client, auth, source="Dup Back Source", target="Dup Back Target")
+    key, _key_id, agent, line_id = _back(client, auth, w)
+    touch = "backend/app/security/authz.py"
+    theirs = _ok(client, w.worker_key, "create_item", {
+        "agent_id": w.worker, **_fix("Already on the linker's line", touch),
+    })
+    assert theirs["line_id"] == line_id
+
+    refused = _err(client, key, "create_item", {
+        "project_id": w.source, "agent_id": agent, **_fix("Same files", touch),
+    })
+    assert "possible duplicate" in refused["message"], refused
+    assert theirs["id"] in refused["message"]
+    assert "Already on the linker's line" in refused["message"]
+    assert touch in refused["message"]
+
+    # The read of the named duplicate is refused under the reverse reach, and the
+    # refusal names the link the filing went through, not a missing one.
+    read = _err(client, key, "get_item_details", {"id": theirs["id"], "agent_id": agent})
+    assert read["code"] == "unauthorized", read
+    hint = read.get("hint") or ""
+    assert "there is no project link" not in hint
+    assert f"the project link from {w.source} to {w.target}" in hint
+
+    filed = _ok(client, key, "create_item", {
+        "project_id": w.source, "agent_id": agent,
+        **_fix("Same files", touch,
+               distinct_from=[{"id": theirs["id"], "reason": "a different gate"}]),
+    })
+    assert filed["project_id"] == w.source
+    back = _ok(client, key, "get_item_details", {"id": filed["id"], "agent_id": agent})
+    assert back["id"] == filed["id"]
+
+
+def test_a_same_project_duplicate_refusal_stays_a_list_of_keys(client, auth):
+    from tests.test_project_link_reach import _back, _fix, _ok, world
+
+    w = world(client, auth, source="Dup Home Source", target="Dup Home Target")
+    _back(client, auth, w)  # A's maintenance line
+    touch = "backend/app/services/items.py"
+    first = _ok(client, w.worker_key, "create_item", {
+        "agent_id": w.worker, **_fix("First on the line", touch),
+    })
+    refused = _err(client, w.worker_key, "create_item", {
+        "agent_id": w.worker, **_fix("Second on the line", touch),
+    })
+    assert "possible duplicate" in refused["message"], refused
+    assert first["id"] in refused["message"]
+    assert "First on the line" not in refused["message"]

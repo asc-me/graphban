@@ -145,7 +145,8 @@ def test_with_no_credential_at_all_the_message_is_the_plain_one(home, monkeypatc
     has no key it would be noise about a thing they never did."""
     config.clear_session()
     assert main(["agents"]) == EXIT_NO_SESSION
-    assert "session expired" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "\n  gban login" in err and "Needs attention:" in err
 
 
 # ---- 12: every verb names a route that exists -------------------------------------------------
@@ -164,6 +165,7 @@ INVOCATIONS = {
     "agents role": ["agents", "role", "a1", "planner"],
     "keys mint": ["keys", "mint", "--role", "worker"],
     "rules import": ["rules", "import", "--prose"],
+    "flow": ["flow"],
 }
 #: Driven separately: `login` sends a password (its own test), `doctor` and `fleet` are PR 2,
 #: `setup` writes config files and so needs a repository and a target of its own
@@ -176,7 +178,8 @@ NOT_DRIVEN_HERE = {"login", "doctor", "fleet", "setup", "swamp", "stack", "code"
                    "server",  # server: installs a stack; test_server_install.py drives it
                    "clean",  # clean: git and gh only, no server call — test_clean.py drives it
                    "mcp",  # mcp: stdio proxy, test_mcp.py drives it
-                   "adopt"}  # adopt: setup inside a manifest — test_adopt.py drives it
+                   "adopt",  # adopt: setup inside a manifest — test_adopt.py drives it
+                   "prd"}  # prd export: one baseline GET — test_prd_export.py drives it
 
 
 def _documented() -> list[re.Pattern]:
@@ -258,9 +261,9 @@ def test_the_needs_a_project_refusal_quotes_a_command_the_parser_accepts(home, c
     with pytest.raises(SystemExit):
         main(["seats", "issue", "worker"])
     err = capsys.readouterr().err
-    quoted = re.search(r"run `(gban [^`]+)`", err)
+    quoted = re.search(r"--project to `(gban [^`]+)`", err)
     assert quoted, err
-    argv = shlex.split(quoted.group(1).replace("…", "core"))
+    argv = shlex.split(quoted.group(1)) + ["--project", "core"]
     ns = cli_mod._parser().parse_args(argv[1:])  # SystemExit(2) on the old text
     assert ns.command == "login" and ns.project == "core"
 

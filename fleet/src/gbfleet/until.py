@@ -30,25 +30,31 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+from . import __version__
 from . import adopt as adopt_mod
+from . import cycle_ledger as ledger_mod
 from . import drain_cycle as drain_cycle_mod
 from . import deps
 from . import drain_outcome as outcome_mod
 from . import events as events_mod
 from . import github_rate
+from . import github_token
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
 from . import watchdog as watchdog_mod
 from .client import (
-    ALLOWED_TOOLS, Graphban, NotPermitted, OBSERVATION_PROBE, ObservationRefused,
-    ServerUnreachable, ToolFailed,
+    ALLOWED_TOOLS, Graphban, KeyDead, NotPermitted, OBSERVATION_PROBE, ObservationRefused,
+    ServerUnreachable, ToolFailed, current_key, is_restarting, share_reads,
 )
+
+if TYPE_CHECKING:
+    from . import doctor as doctor_mod
 from .lock import hold
 from .state import repo_key, repo_root, state_root
 from .seat import Seat
-from .tiers import TierTable
+from .tiers import LaneTiers, TierTable
 from . import matrix as matrix_mod
 from .spawn import Child, Reason, build_holdings, stop
 from . import heartbeat as heartbeat_mod
@@ -61,6 +67,8 @@ from .adapters import AdapterError
 from .headroom import Headroom
 from . import headroom as headroom_mod
 from . import scheduler as sched
+from . import source_commit
+from .outage import RestartWait
 from . import server_compat
 from . import watcher as watcher_mod
 from .supervisor import (
@@ -105,9 +113,13 @@ from .until_review import (
     _offer_merged_for_review, _exited_build_items, _track_exits, _hand_exited_to_review,
     _renew_review_hold, _release_empty_review, _release_empty_branches, review_held,
     review_needs_person, review_held_for_ci, CI_HELD_MARK, ci_held_line, review_hold_withheld,
+    MISSING_PR_MARK, missing_pr_line,
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
-    forget_review_reads, REVIEW_REFUSED,
+    _return_unfinished_blocks,
+    forget_review_reads, REVIEW_REFUSED, rebase_siblings, RebaseState,
+    record_rechecks, RecheckState, MergeRebases, merge_rebases_path,
+    settle_owed,
 )
 from .until_merge import (
     verified_merges_path, _attested_here, _tip, _names_token, _url_text_names_item,
@@ -133,8 +145,9 @@ from .until_merge import (
     _BUILDER_CI_STATUSES, _BUILDER_CI_LIMIT, _BUILDER_CI_BLOCKER, _in_wave_scope, _has_wait_tag,
     is_builder_ci_blocker, _builder_ci_misblocked_rows, _apply_builder_ci_blockers,
 )
+from .pieces import lanes_for as piece_lanes
 from .until_delegate import (
-    CLAIM_WINDOW, _item_brief, _skip_exhausted, _live_lane, _effort_of, _fall_back,
+    CLAIM_WINDOW, _item_brief, _skip_exhausted, _live_lane, block_lane, _effort_of, _fall_back,
     notify_adapter_dead, notify_model_limited, _records_for, _ENTITLEMENT_LADDER,
     _ENTITLEMENT_USABLE, _aware, _rung_of,
     _adapter_vendors, _refresh_entitlement_registry, _ledger_row_for_record, _budget_spent_row,
@@ -203,16 +216,19 @@ def _claim_is_live(row: dict) -> bool:
     return (time.time() - float(raw)) < _LEASE_S
 
 
-def seed_awaits_own_ci(planner, seed: str) -> bool:
+def seed_awaits_own_ci(planner, seed: str, *, brief: bool = False) -> bool:
     """Whether spawning `seed` would be a second builder on its own unreported push (GRPH-2637).
 
     ``items.awaiting_own_ci`` is canonical; ``awaiting_own_ci`` is the fleet copy.
     Unreadable is not a wait: a row this client cannot fetch still spawns. A wait
     with no live claim does not hold either — the holder is gone, and CI that never
     reports must not keep the item out of the drain.
+
+    `brief` is set when this spawn goes on to resolve the matrix from the item's brief: one
+    read then answers both (GRPH-2791).
     """
     try:
-        row = planner.call("get_item_details", id=seed)
+        row = planner.call("get_item_details", id=seed, include_brief=brief)
     except Exception:  # noqa: BLE001 — unknown is not a hold; the spawn proceeds
         return False
     return isinstance(row, dict) and awaiting_own_ci(row) and _claim_is_live(row)
@@ -426,6 +442,11 @@ def cross_project_covers(wave, unfinished: dict) -> bool:
     return all(item in waiting for item in unfinished)
 
 
+#: GRPH-2721. The run's key idled out and this machine has no session that can renew it
+#: (sysexits EX_NOPERM). The fix is `gban login` on this machine, which the line names.
+EXIT_KEY_DEAD = 77
+
+
 def run(
     repo: Path,
     launch_factory: LaunchFactory,
@@ -435,6 +456,7 @@ def run(
     api_key: str,
     server: str,
     adapter: str,
+    model: str = "",
     seats: list[Seat] | None = None,
     wave_name: str = "wave",
     limits: Limits = Limits(),
@@ -452,9 +474,12 @@ def run(
     budget: int | None = None,
     shared: dict | None = None,
     tiers: TierTable | None = None,
+    lane_tiers: LaneTiers | None = None,
     launch_for: Callable[..., LaunchFactory] | None = None,
     matrix: "matrix_mod.Matrix | None" = None,
     merge: bool = False,
+    merge_prds: "frozenset[str] | None" = None,
+    follow_watcher_merge: bool = False,
     base_branch: str | None = None,
     entitlements: dict[str, list[str]] | None = None,
     records: "list[ent_mod.Entitlement] | None" = None,
@@ -474,11 +499,22 @@ def run(
 
     `merge` (GRPH-846, default OFF) makes the loop finish the merge of each item it sees
     reach `done` — see `supervisor.Merger` for the preconditions, every one of them checked.
+    `merge_prds` (GRPH-2729) narrows a `--drain` run's merger to those PRD keys, frozen for
+    the process: a one-shot `--prd-merge`. None merges every PRD scope the record holds.
+    `follow_watcher_merge` ignores that list and re-reads each PRD scope's `watcher_merge`
+    every cycle, which is what a standing watcher passes — the child lives as long as the
+    record has work, and an owner can turn the opt-in on or off while it runs.
 
     `request` is what every delegation this loop writes will REQUEST (PRD-35 D5). None means
     follow the brief's suggestion — a stated policy of this program, not a server default.
+    `lane_tiers` (GRPH-2913) is `--lane-tier`: a lane named there is requested at its tier
+    and outranks `request`; every other lane keeps `request`, else the brief's suggestion.
     `tiers` is the operator's tier table (PRD-36 D6): when the requested tier is mapped,
     `launch_for(adapter, model)` builds the child's launch; otherwise `launch_factory` does.
+
+    `model` (GRPH-3117) is `--model`: what `adapter` runs when no tier lane names a model,
+    which is every review child. "" is the vendor's own default, and that child's model is
+    unknown here, so it is recorded as undeclared rather than guessed.
 
     `base_branch` (GRPH-847) is the operator's `--base`, and cuts children from
     `origin/<branch>` for PRDs whose slices are sequential. Refuses at startup when the
@@ -508,6 +544,12 @@ def run(
         raise ConfigError("until needs a planner client, not the supervisor allowlist")
 
     repo, workspace = _rooted(repo, workspace)
+    # GRPH-2721 (P137 Idle expiry and renewal). A key that idled out between runs is renewed
+    # from this machine's gban session on the first call the box refuses, and written where
+    # it was; children are handed `current_key(api_key)`, never the dead one. A key that
+    # cannot be renewed ends the run on one line (`key_dead`) instead of retrying it.
+    planner.renew_on_idle = True
+    supervisor.renew_on_idle = True
     # GRPH-2690. Never a previous run's repository: set again below once the record is read.
     set_wave_repo("")
     pool = list(seats or [])
@@ -559,6 +601,10 @@ def run(
     # still fires when a child is live. `poll` is the interval the loop actually sleeps.
     silence = watchdog_mod.SilenceWatch(poll=poll)
     silence.start()
+    # GRPH-3024. A server that is restarting is waited for, not exited on.
+    outage = RestartWait(
+        lambda: planner.server_info(), lambda event, detail: observe.emit(event, detail=detail),
+        clock=clock, sleep=sleep, alive=observe.touch_loop)
 
     try:
         if budget:
@@ -606,6 +652,10 @@ def run(
         # one, never an older box. Inside the try, so the refusal is the same
         # `{"ok": false, "reason": "config"}` (exit 2) every other startup refusal is, and it
         # names both versions. A box whose version cannot be read is said as that and run.
+        if cycle_wait is not None or service_drain() is not None:
+            # An installed service only. A person's one-off `until` against a wrong --server
+            # still fails at once rather than waiting ten minutes on a name that is a typo.
+            outage.wait_at_start()
         box = server_compat.check(planner)
         if box.refused:
             raise ConfigError(box.detail)
@@ -643,6 +693,11 @@ def run(
             # `--drain` stays `server_error`; a join exits `server_unreachable` (or
             # `config` when the record is gone, which `refresh` raises).
             view.refresh(planner)
+            while view.error and view.restarting and outage.wait(
+                    ServerUnreachable(view.error, restarting=True)):
+                view.refresh(planner)
+            if not view.error:
+                outage.recovered()
             if view.error:
                 reason = "server_unreachable" if view.joined else "server_error"
                 raise CapError(reason,
@@ -665,6 +720,12 @@ def run(
         chosen_base = resolve_wave_base(repo, planner, base_branch=base_branch or "")
         wave.base = chosen_base
         observe.emit("base", detail=chosen_base.note)
+        # GRPH-2916. The version string is the same for every commit between two releases, so
+        # the drain names the commit it runs, and says when the trunk it drains is newer.
+        trunk_watch = source_commit.TrunkWatch(repo, chosen_base.ref)
+        observe.emit("gbfleet_source",
+                     detail=f"gbfleet {__version__} from {trunk_watch.source.text}")
+        _say_stale(trunk_watch)
         with hold(repo, state) as acquired:
             wave.lock = acquired
             leftover: list[Child] = []
@@ -717,6 +778,30 @@ def run(
             identity = _identify(planner, repo, adapter, wave, prd, line,
                                  drain_record=view.ref if view is not None else None)
             wave.planner_agent_id = str(identity.get("agent_id") or identity.get("id") or "")
+            # GRPH-2632. Bind the App token before the first GitHub or push call:
+            # push_preflight, propose._gh and worktree.git_env all consult it. The start
+            # line names which identity this run uses and why — an unasked fallback
+            # must not read as a box that said no.
+            github_token.bind(
+                planner,
+                agent_id=wave.planner_agent_id,
+                drain=str(drain or (view.ref if view is not None else "") or ""),
+                scope=str(prd or (line if line is not None else "") or ""),
+                host=str(registration_capabilities(None).get("host") or ""),
+            )
+            observe.emit("github_identity", detail=github_token.start_line())
+            # GRPH-2862. The GitLab connector is bound the same way; it asks the box only
+            # when a repository is on GitLab, so a GitHub drain makes no extra call.
+            from . import gitlab_remote
+            gitlab_remote.bind(
+                planner,
+                agent_id=wave.planner_agent_id,
+                drain=str(drain or (view.ref if view is not None else "") or ""),
+                scope=str(prd or (line if line is not None else "") or ""),
+                host=str(registration_capabilities(None).get("host") or ""),
+            )
+            if gitlab_remote.remote(repo) is not None:
+                observe.emit("gitlab_identity", detail=gitlab_remote.start_line())
             _refresh_entitlement_registry(planner, wave)
             _preflight_observations(supervisor)
             # GRPH-1648. The seats file's seats were minted by somebody else's planner; a
@@ -729,7 +814,7 @@ def run(
             # here; on a refusal this run spawns no builder and still reviews and merges.
             if limits.max_workers > 0 and push_preflight(
                     repo, wave, planner, prd=None if line else prd,
-                    on_notice=on_notice) is not None:
+                    on_notice=on_notice, sleep=sleep) is not None:
                 limits = replace(limits, max_workers=0)
             # GRPH-2426. A run of passes whose children never claimed anything waits
             # before starting again, longer each time, instead of repeating at the
@@ -819,6 +904,17 @@ def run(
 
             def _cycle() -> Report:
               nonlocal loop_minted, stall, mark, cycles
+              from . import github_budget
+              with github_budget.meter(repo):
+                try:
+                  return _one_cycle()
+                finally:
+                  # However the cycle ended, what follows it (the hold, the exit) reads
+                  # the server and not the last tick's answers (GRPH-2791).
+                  share_reads(planner, supervisor).end()
+
+            def _one_cycle() -> Report:
+              nonlocal loop_minted, stall, mark, cycles
               if cycles:
                 # A later pass of this process starts as a new process would: a stop a
                 # person lifted during the wait is read, and nothing is carried over from
@@ -828,9 +924,46 @@ def run(
                                 stopped=outcome_mod.stopped_items(stall))
                 mark = PassMark(wave)
               cycles += 1
+              wave.cycle = ledger = ledger_mod.CycleLedger()
+              try:
+                with observe.listening(ledger.heard):
+                  return _looped()
+              finally:
+                # GRPH-2816. However the cycle ended: a ready item it leaves at `next` has
+                # one event saying why.
+                ledger.report_left()
+
+            def _looped() -> Report:
+              # GRPH-3024. The loop raises on a server it cannot read only when no child is
+              # live, so there is nothing here to reap while this waits. Entering it again
+              # is what `hold_cycles` does between cycles: every fact is read afresh.
+              nonlocal loop_minted
+              while True:
+                try:
+                  got = _pass()
+                except (ServerUnreachable, CapError) as exc:
+                  loop_minted = progress.get("minted", loop_minted)
+                  cause = exc if isinstance(exc, ServerUnreachable) else exc.__cause__
+                  if not is_restarting(cause):
+                    raise
+                  if any(c.running for c in children):
+                    # A call nothing in the loop guards, or a mint. The live child is the
+                    # loop's to watch, so it goes straight back rather than waiting here.
+                    sleep(poll)
+                    continue
+                  if outage.wait(cause):
+                    # The wait is not the loop stalling.
+                    watchdog_mod.current.progress("server back")
+                    continue
+                  raise CapError("server_unreachable", str(exc)) from exc
+                outage.recovered()
+                return got
+
+            def _pass() -> Report:
+              nonlocal loop_minted
               got = _loop(
                 wave, children, occupied, persist,
-                repo, workspace, wave_name, api_key, server,
+                repo, workspace, wave_name, current_key(api_key), server,
                 launch_factory, planner, supervisor, identity, pool,
                 limits, poll, sleep, debug,
                 empty_ticks=empty_ticks,
@@ -843,10 +976,14 @@ def run(
                 budget=budget,
                 shared=shared or {},
                 tiers=tiers or TierTable(),
+                lane_tiers=lane_tiers or LaneTiers(),
                 launch_for=launch_for,
                 matrix=matrix,
                 adapter=adapter,
+                model=model,
                 merge=merge,
+                merge_prds=merge_prds,
+                follow_watcher_merge=follow_watcher_merge,
                 wave_base=chosen_base,
                 acknowledge_reach=acknowledge_reach,
                 verified_merges=verified_merges_path(repo, state),
@@ -854,6 +991,10 @@ def run(
                 drain=view,
                 progress=progress,
                 state=state,
+                rebase_log=merge_rebases_path(repo, state,
+                                              scope=drain or line or prd or ""),
+                trunk_watch=trunk_watch,
+                outage=outage,
               )
               loop_minted = got.minted
               return got
@@ -896,6 +1037,12 @@ def run(
                 # still running. Design chosen: wait here, keep reaping, and exit only after
                 # the last live child is reaped and its branch published (not a hand-off to
                 # a successor through the children file).
+                # GRPH-2993: said before the wait, which can last a whole build. Until this
+                # line the only sign was free seats beside ready work.
+                live_n = sum(1 for c in children if c.running)
+                observe.emit("spawning_stopped", reason=exc.reason, live=live_n, detail=(
+                    f"{exc}; no more children are started"
+                    + (f", waiting for {live_n} live child(ren) to finish" if live_n else "")))
                 waited = _drain_live(wave, children, persist, planner, supervisor,
                                      limits, poll, sleep, debug, chosen_base.ref,
                                      prd=prd, line=line, drain=view)
@@ -952,6 +1099,12 @@ def run(
             detail = _spend_cap_final(view, planner, detail)
         return _stamp(Report(ok=False, reason=exc.reason, exit=1, detail=detail, wave=wave,
                       minted=minted, spawned=len(wave.spawned)))
+    except KeyDead as exc:
+        # GRPH-2721. The key idled out and this machine cannot renew it: one line naming why
+        # and `gban login`, and an exit no restart will cure until a person signs in.
+        wave.reason = "key_dead"
+        return _stamp(Report(ok=False, reason="key_dead", exit=EXIT_KEY_DEAD, detail=str(exc),
+                      wave=wave, minted=minted, spawned=len(wave.spawned)))
     except ToolFailed as exc:
         # GRPH-1669. One FAILED line naming the tool and the server's message, not a
         # traceback. Recorded here too for an error raised before the loop had children.
@@ -1142,7 +1295,9 @@ def _drain_live(wave, children, persist, planner, supervisor, limits, poll, slee
     remote. Bounded by `watch_tick`, which stops a child past its wall-clock limit.
     """
     waited = sum(1 for c in children if c.running)
+    reads = share_reads(planner, supervisor)
     while any(c.running for c in children):
+        reads.begin()
         try:
             watch_tick(wave, children, limits, planner, debug=debug, persist=persist,
                        base_branch=base)
@@ -1159,6 +1314,7 @@ def _drain_live(wave, children, persist, planner, supervisor, limits, poll, slee
             persist()
         if any(c.running for c in children):
             sleep(poll)
+    reads.end()
     return waited
 
 
@@ -1384,6 +1540,12 @@ def _done_item_ids(planner) -> set[str]:
     return _done_for_prune(planner)[0]
 
 
+def _say_stale(watch: "source_commit.TrunkWatch") -> None:
+    said = watch.look()
+    if said:
+        observe.emit("gbfleet_stale", detail=said)
+
+
 def _loop(
     wave: Wave,
     children: list[Child],
@@ -1414,10 +1576,14 @@ def _loop(
     budget: int | None = None,
     shared: dict | None = None,
     tiers: TierTable | None = None,
+    lane_tiers: LaneTiers | None = None,
     launch_for: Callable[..., LaunchFactory] | None = None,
     matrix: "matrix_mod.Matrix | None" = None,
     adapter: str = "",
+    model: str = "",
     merge: bool = False,
+    merge_prds: "frozenset[str] | None" = None,
+    follow_watcher_merge: bool = False,
     wave_base: "WaveBase | None" = None,
     acknowledge_reach: set[str] | None = None,
     verified_merges: Path | None = None,
@@ -1425,10 +1591,17 @@ def _loop(
     drain: "DrainView | None" = None,
     progress: dict | None = None,
     state: Path | None = None,
+    rebase_log: Path | None = None,
+    trunk_watch: "source_commit.TrunkWatch | None" = None,
+    outage: RestartWait | None = None,
 ) -> Report:
     from .mcp import _runner_up, read_preferences
     profile, policy, pref_note, measured, cap_measured, tier_map = read_preferences(supervisor)
     observe.emit("preferences", detail=pref_note)
+    # GRPH-2913. The lane preference in force, said once at startup — `none` included, so
+    # a frontend item briefed cheap is traceable to "no preference was set".
+    lane_tiers = lane_tiers or LaneTiers()
+    observe.emit("preferences", detail=lane_tiers.describe())
     # GRPH-1003: this deployment's tier map layers onto the packaged matrix at WAVE START, on
     # the fleet_status call already made — not per spawn, and not inferred from the wheel. Only
     # when a matrix was handed in: `matrix=None` means "no matrix resolution, --tier only", and
@@ -1530,7 +1703,12 @@ def _loop(
     # have it — that refusal now happens in `resolve_wave_base`, before the lock.
     base = wave_base.ref if wave_base is not None else ""
 
+    reads = share_reads(planner, supervisor)
+
     def _leave(reason: str, code: int, **kw) -> Report:
+        # GRPH-2791. The exit stops children by what they hold, so it asks the server and
+        # not this tick's earlier answer: a child may have claimed since.
+        reads.end()
         # GRPH-1401. The process is exiting, so a child that registered and holds
         # nothing must not be left for the next cycle to adopt. A child that holds
         # an item stays; its lease is the work.
@@ -1541,8 +1719,8 @@ def _loop(
         # GRPH-2118. A failing exit while every configured adapter is dead is the adapter's
         # doing: `review-unsigned` or `spawn_failed` would send the operator to the items.
         if code != 0 and wave.adapters.dead and _live_lane(
-                wave, (adapter, ""), launch_factory, adapter=adapter, tiers=tiers,
-                launch_for=launch_for, launch_factory=launch_factory) is None:
+                wave, (adapter, model), launch_factory, adapter=adapter, model=model,
+                tiers=tiers, launch_for=launch_for, launch_factory=launch_factory) is None:
             reason = outcome_mod.ADAPTER_DEAD
         if drain is not None and reason != "config":
             # GRPH-2399. A run that stops still asks every scope, so a scope that finished
@@ -1710,6 +1888,30 @@ def _loop(
     #: the seat count, its re-read before a mint and the delegation share one sweep.
     cycle_owner: sched.CycleOwners | None = None
 
+    def _set_merger_scopes() -> None:
+        """Land the PRDs this cycle's merge choice names (GRPH-2729).
+
+        `--prd-merge` is frozen at spawn. `--follow-watcher-merge` asks each PRD scope's
+        `watcher_merge` again: a PRD added with the opt-in while this process runs is
+        landed on the next cycle, and one whose owner turns it off is not. A PRD the
+        read did not answer for is left out and named — unread is not an opt-in and
+        not a withdrawal.
+        """
+        if drain is None:
+            return
+        if follow_watcher_merge:
+            chosen, unread = drain.watcher_merge_choice(planner)
+            merger.scopes = drain.merge_scopes(chosen)
+            if unread:
+                observe.emit(
+                    "drain",
+                    detail=("merge choice unread for "
+                            + ", ".join(unread)
+                            + "; not landing them this cycle"),
+                )
+            return
+        merger.scopes = drain.merge_scopes(merge_prds)
+
     def _scope_pass(*, force: bool = False) -> list[str]:
         """GRPH-2399. Each PRD scope asked whether it is finished; the finished ones leave."""
         nonlocal cycle_owner
@@ -1723,7 +1925,7 @@ def _loop(
                                 merging=merging, on_notice=on_notice, force=force,
                                 agent_id=agent_id)
         if left:
-            merger.scopes = (drain.keys("prd"), drain.keys("line"))
+            _set_merger_scopes()
             # The cycle's owner map (GRPH-2410) was made for the scopes the record had when
             # this cycle read it. One that just left is seated no more, in this cycle too: a
             # map still naming its items would hand one to `_delegate_next` as a member of
@@ -1732,7 +1934,8 @@ def _loop(
         return left
 
     if drain is not None:
-        merger.scopes = (drain.keys("prd"), drain.keys("line"))
+        _set_merger_scopes()
+        wave.cycle.only = drain.seat_only or None
     # GRPH-2411 (P122 "Outposts"). A `--drain` run is one of possibly several hosts attached to
     # its record: it leases each cluster from the server before it seats it, and declares its
     # capacity, adapters and seats every cycle, renewing the leases its live seats still build.
@@ -1743,6 +1946,7 @@ def _loop(
         planner, drain=drain.ref, agent_id=agent_id,
         host=str(registration_capabilities(None).get("host") or ""),
         tip=heartbeat_mod.remote_tip(repo), landed=heartbeat_mod.merged_landed(repo),
+        behind=heartbeat_mod.remote_behind(repo), place=heartbeat_mod.continue_at(repo),
         state_dir=CONFIG_DIR,
         scopes=sorted(drain.seat_only) if drain.seat_only else None)
         # A stand-in client with no REST surface (the in-process test fakes) has nothing to
@@ -1752,6 +1956,14 @@ def _loop(
     # Items the GRPH-798 check HELD, with the finished dependencies they wait on. A merge
     # changes the answer, so these are lifted out of `delegated` when one lands.
     held: dict[str, list[str]] = {}
+    #: GRPH-2994. The (rows, reason) the last `review_passed_over` event named.
+    passed_over_said: tuple | None = None
+    #: GRPH-2842. The sibling rebases this run already made, and the ones to try again.
+    rebased = RebaseState()
+    #: GRPH-2843. The recheck entries this run already wrote for a resolved rebase.
+    rechecks = RecheckState()
+    #: GRPH-2844. Per merge: siblings rebased, clean, conflicted and resolved, in the log.
+    merge_counts = MergeRebases(rebase_log)
     #: GRPH-2633. The last rate-limit notice text this run landed (None: never posted).
     rate_notice: str | None = None
     # GRPH-950: holds are blockers on the server, so they outlive the wave that wrote them.
@@ -1786,6 +1998,19 @@ def _loop(
         return (launch_for(res.winner.harness, res.winner.model,
                            **matrix_mod.cell_launch(res.winner.effort)),
                 (res.winner.harness, res.winner.model, res.winner.effort))
+
+    def piece_lane(tier: str):
+        """The matrix's `(adapter, model, effort)` for a piece's subagent at `tier`, or None
+        (GRPH-2838). Read with no item's capabilities: a piece has no brief of its own yet.
+        Nothing is logged or recorded as a resolution, because nothing is spawned here."""
+        if launch_for is None or matrix is None:
+            return None
+        res = matrix.resolve(tier=tier, profile=profile, policy=policy, measured=measured,
+                             installed=_skip_exhausted(wave, matrix_mod.installed_checker()),
+                             cap_measured=cap_measured)
+        if res.winner is None:
+            return None
+        return res.winner.harness, res.winner.model, res.winner.effort
 
     def _record_spawn_failed(seed: str, exc: BaseException) -> None:
         """One spawn exception, class and message, on the summary and the log."""
@@ -1823,6 +2048,18 @@ def _loop(
             )
         except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
             observe.emit("withdraw_failed", item=seed, detail=str(exc))
+
+    def _cap_or_withdraw(seed: str, want: str) -> None:
+        """`_cap_children` for an item this pass already delegated (GRPH-2993).
+
+        At the cap no child starts, so the delegation is closed on the way out. Left open it
+        refuses the next run's delegation of the same item until it expires.
+        """
+        try:
+            _cap_children(wave, limits, item=seed)
+        except CapError:
+            _withdraw_spawn(seed, want or "cheap")
+            raise
 
     def failover(seat, seed, want, factory, chosen):
         """GRPH-1247, GRPH-1372. Spawn; on a vendor limit, take the next record or vendor.
@@ -2007,6 +2244,8 @@ def _loop(
                         retry.discard(seed)
                         _note_left(seed, exc)
                     return "failed"
+                except KeyDead:
+                    raise  # GRPH-2721: a dead key ends the run, not one item's spawn
                 except Exception as exc:
                     # GRPH-1753. One item's spawn failure is not the wave's death.
                     # Withdraw the delegation this pass opened and cool the item so
@@ -2058,11 +2297,22 @@ def _loop(
         sentence = outcome_mod.hold_sentence(hold)
         wave.model_holds[_candidate] = sentence
         return sentence
+    #: GRPH-3024: the last pass read the server all the way to its worker count.
+    answered = False
     prune_state: dict = {}
     while True:
+        if answered and outage is not None:
+            outage.recovered()
+        answered = False
+        progress["minted"] = minted
+        # GRPH-2791. One tick reads the roster once and each item once, whoever asks; what
+        # the last tick read is forgotten here.
+        reads.begin()
         # GRPH-1786. A pass that is still running is not a silence, even when it has
         # nothing new to log. A pass blocked inside the next call never reaches here.
         observe.touch_loop()
+        if trunk_watch is not None:
+            _say_stale(trunk_watch)
         # GRPH-2665. A reset that arrived between polls puts the item back on offer.
         # Sentences are rewritten by the next delegate pass, so a lifted hold is not
         # still reported as the reason the run is waiting.
@@ -2084,7 +2334,7 @@ def _loop(
                 return gone
             if changed:
                 observe.emit("drain", detail=drain.sentence())
-            merger.scopes = (drain.keys("prd"), drain.keys("line"))
+            _set_merger_scopes()
             # GRPH-2410. Never carried from the last cycle: a moved item or an added scope
             # is read afresh here, once.
             cycle_owner = sched.CycleOwners(drain.scopes)
@@ -2110,7 +2360,9 @@ def _loop(
             wave.capabilities = cap_cache.current(
                 _offer_names([c for c in children if getattr(c, "running", False)]))
         # GRPH-869: planner, not supervisor. `watch_tick` → `_reap_exited` → `_publish`
-        # → `propose_branch` → `update_item`. The supervisor allowlist is two reads;
+        # → `propose_branch` → `update_item`. The same tick also proposes a draft when a
+        # running child pushes its own branch (GRPH-2758), so CI can attest `suite_green`
+        # while the claim is still held. The supervisor allowlist is two reads;
         # `update_item` is on the planner. Passing supervisor here opened the PR and
         # then logged "PR opened but not recorded" on every item.
         watch_tick(wave, children, limits, planner, debug=debug, persist=persist,
@@ -2205,7 +2457,8 @@ def _loop(
                 continue
             raise CapError(
                 "server_unreachable",
-                f"the drain record {drain.ref!r} could not be read: {drain.error}")
+                f"the drain record {drain.ref!r} could not be read: {drain.error}",
+            ) from ServerUnreachable(drain.error, restarting=drain.restarting)
         if drain is not None:
             # GRPH-2399. A finished scope leaves while the run goes on for the others.
             _scope_pass()
@@ -2216,6 +2469,9 @@ def _loop(
             # the run `review-unsigned` over an item it was never able to review.
             staff_all = _staff_every_row(planner)
             rows, rows_outside = _split(_review_rows(planner))
+            # Capture only this run's rows, before staffing can widen the pass.
+            verification = sched.Verification.start(
+                getattr(planner, "project_id", ""), agent_id, base, rows)
             if staff_all:
                 # GRPH-1273, narrowed by GRPH-1697: other PRDs' rows are this run's to staff;
                 # line rows and rows with neither scope never are, and a line run never widens.
@@ -2230,6 +2486,12 @@ def _loop(
             # report it unreadable. Taken out of what can spawn a reviewer unless its merge
             # commit is in the base, in which case that commit is what gets reviewed.
             rows, gone_waits = _gone_branches(planner, rows, repo, base, gone_seen, agent_id)
+            # GRPH-2843. A row back from a conflicted rebase gets its `recheck` entry (the
+            # hunks the resolution changed) before a reviewer is started for it. No row is
+            # removed: a review never waits on this.
+            record_rechecks(planner, repo, base, rows, remote=remote, agent_id=agent_id,
+                            state=rechecks)
+            merge_counts.resolved(repo, rows, wave.merged, remote=remote)
             # GRPH-1830. A blocker on a review row, or NOT YET twice on an unchanged head: the
             # server withholds it from `claim_review`, so a reviewer spawned for it can only
             # exit holding nothing. It waits on a person and starts no review child.
@@ -2240,8 +2502,11 @@ def _loop(
             ci_held = [r for r in rows if review_held_for_ci(r)]
             # GRPH-2591. A hold that only waits on CI never ends when the PR
             # conflicts, or when no run was registered for the head. Bounce
-            # those on this pass. An unreadable PR stays the wait it was.
+            # those on this pass. A recorded URL whose PR cannot be read stays
+            # the CI wait it was. A row with no pull request at all is not that
+            # wait (GRPH-2776): CI never starts, and the line names the missing PR.
             kept_held: list[dict] = []
+            missing_pr: list[dict] = []
             for held_row in ci_held:
                 held_branch, held_head = review_ci_branch(repo, held_row, ci_logged)
                 if _release_if_ci_will_not_run(
@@ -2251,7 +2516,10 @@ def _loop(
                         logged=ci_logged, planner=planner, agent_id=agent_id,
                         allow_no_run=True):
                     continue
-                kept_held.append(held_row)
+                if _recorded_pr_url(held_row):
+                    kept_held.append(held_row)
+                else:
+                    missing_pr.append(held_row)
             ci_held = kept_held
             progress["ci_held"] = [{"item": str(r.get("id") or ""),
                                     "branch": str(r.get("branch") or "")} for r in ci_held]
@@ -2312,14 +2580,22 @@ def _loop(
             # GRPH-2444: `run` starts that cycle on the CI event, in this process, when it
             # holds between cycles (`hold_cycles`); otherwise the service's restart does.
             ci_held_now = {ci_held_line(r) for r in ci_held}
+            missing_now = {missing_pr_line(r) for r in missing_pr}
             wave.review_waits[:] = [w for w in wave.review_waits
-                                    if CI_HELD_MARK not in w or w in ci_held_now]
+                                    if ((CI_HELD_MARK not in w and MISSING_PR_MARK not in w)
+                                        or w in ci_held_now or w in missing_now)]
             for wait_line in sorted(ci_held_now):
                 if wait_line not in waits:
                     waits.append(wait_line)
                 if wait_line not in wave.review_waits:
                     wave.review_waits.append(wait_line)
                     observe.emit("review_waits_on_ci", detail=wait_line)
+            for wait_line in sorted(missing_now):
+                if wait_line not in waits:
+                    waits.append(wait_line)
+                if wait_line not in wave.review_waits:
+                    wave.review_waits.append(wait_line)
+                    observe.emit("review_waits_on_pr", detail=wait_line)
             for rid, running in ci_pending.items():
                 wait_line = f"{rid}: review_waits_on_ci ({running})"
                 if wait_line not in waits:
@@ -2337,11 +2613,19 @@ def _loop(
             if live or busy:
                 sleep(poll)
                 continue
+            # GRPH-2759. Nothing is live, so this is not `--max-children`. A restart
+            # that answers 502 (or refuses the connection) on `search_items` used to
+            # exit `cap`, and the no-progress counter counts a `cap` exit as a pass
+            # (GRPH-2428). Name the unread call and keep the error. `cap` stays the
+            # exit where spawned reached the operator's own limit.
+            wave.reason = "server_unreachable"
             raise CapError(
-                "cap",
+                "server_unreachable",
                 f"search_items unreachable; leftover review is unknown, not empty ({exc})",
             ) from exc
         wd.progress("review/waits read")
+        for item_id, why in stopped.items():
+            wave.cycle.note_skip(item_id, f"held: {why}")
         # GRPH-1919. An item its child left in_progress is not an empty board: it is
         # handed to review once its head is green, or named under the gate holding it.
         exit_lines, exit_ci_pending = _settle_exited(planner, exited, wave, repo, agent_id)
@@ -2357,7 +2641,25 @@ def _loop(
         if drain is not None:
             wave.capabilities = cap_cache.current(_offer_names(live))
         _declare_capabilities(live)
-        if merger.tick(wave):
+        merger.gh_unread = cap_cache.gh_unread
+        landed = merger.tick(wave)
+        if rebased.owed and not landed:
+            # GRPH-2899. A handoff or a head note the server refused is written again on
+            # the next pass, not only when another merge lands. `rebase_siblings` does it
+            # itself on a pass that has one.
+            settle_owed(planner, repo, base, rebased, live=live, remote=remote,
+                        agent_id=agent_id)
+        if landed:
+            # GRPH-2842. Every open sibling that shares a file with what just merged is
+            # rebased onto the new trunk before its next CI run. One with a live child is
+            # left to that child; a conflict goes to a child with the hunks.
+            # `base` is the wave's ref as resolved, `origin/<branch>`, and is passed as is.
+            siblings = rebase_siblings(
+                planner, repo, base, wave.merged, live=live, remote=remote,
+                owns=(drain.owns if drain is not None
+                      else (lambda r: _in_wave_scope(r, prd, line))),
+                agent_id=agent_id, state=rebased)
+            merge_counts.landed(wave.merged, siblings, rebased)
             # The base moved. A hold whose dependency is done is offered again — the
             # check re-runs against the freshly fetched ref and either lets it through
             # or holds it on whatever is still missing. A dependency that is not done
@@ -2408,7 +2710,7 @@ def _loop(
                 raise CapError(
                     "roster_unreadable",
                     f"fleet_status unreadable in wanted_workers: {exc}",
-                )
+                ) from exc
             if not live and isinstance(exc, ServerUnreachable):
                 # collision_clusters runs before fleet_status. Its timeout is the
                 # same lie as the roster one: spawned is still 0, so this is not
@@ -2418,12 +2720,17 @@ def _loop(
                 raise CapError(
                     "server_unreachable",
                     f"{tool} unreachable in wanted_workers: {exc}",
-                )
+                ) from exc
             if isinstance(exc, ToolFailed):
                 raise
             sleep(poll)
             continue
+        answered = True
 
+        if need <= 0:
+            # Nothing to delegate, on a divvy that answered: what the last delegation pass
+            # could not read is not what holds this one (GRPH-2816).
+            wave.cycle.note_unread(ledger_mod.DELEGATION, ())
         if line is not None and not prd:
             # GRPH-2263. Here, before the spawn and busy branches `continue`: a pass that skips
             # the bench for a child or a build never reaches the tick below.
@@ -2448,6 +2755,7 @@ def _loop(
             # Before the mint, not after it. A seat minted into a machine with no room is a
             # consumed enrolment nothing registers on, and `--mint-tries` is finite.
             if _no_room(wave, room, len(live)):
+                wave.cycle.note_divvy(stopped="no slot: no memory room for another child")
                 sleep(poll)
                 continue
             # PRD-36 D9: the delegation mints the BOUND seat the child will register on, so
@@ -2471,12 +2779,14 @@ def _loop(
                                               leases=host_leases,
                                               refused_text=refused_text,
                                               model_hold=_model_hold_reason,
+                                              lane_tiers=lane_tiers,
                                               **{k: v for k, v in _drain_args(live).items()
                                                  if k != "capacity"})
             # GRPH-2395. The scope this seed was seated under: `(prd, line)` of its seat,
             # and the key the scope's ceiling counts it against. The wave's own on a
             # one-scope run.
             seat_prd, seat_line = flags.get("bind") or (prd, line)
+            _note_delegation(wave, flags)
             if drain is not None and seed is not None:
                 seated_under[seed] = str(seat_line or seat_prd or "")
             for refused_item, why in flags.get("refused", ()):
@@ -2507,7 +2817,8 @@ def _loop(
                     observe.emit("s_tier_fallback", item=seed, detail=s_notice)
             if (seed is None and (cooled or flags.get("refused") or stopped
                                   or flags.get("outside_repo")
-                                  or flags.get("touchpoints_missing"))
+                                  or flags.get("touchpoints_missing")
+                                  or flags.get("lease_refused"))
                     and not flags.get("pinned_until")
                     and _unreviewed_rows(rows, live, reviewing_seen)
                     and not _review_busy(live, review_spawned)):
@@ -2535,6 +2846,11 @@ def _loop(
                 # GRPH-2701. A path that names no file in this repo is the same shape:
                 # the item stays ready, the cluster stays free, and nothing else names
                 # the skip. `touchpoints_missing` is how the loop hears it.
+                #
+                # GRPH-2994. A cluster whose lease this host was not granted (another host
+                # holds it, or a lapsed one is held for a person) is the same shape: the
+                # item stays ready and `_wanted_workers` keeps counting it, but this host
+                # can seat nothing there. `lease_refused` is how the loop hears it.
                 need = 0
             elif seed is None and cooled and not flags.get("pinned_until"):
                 # Every remaining candidate already failed this pass. A live child
@@ -2570,7 +2886,10 @@ def _loop(
                 wd.progress("pinned")
                 sleep(poll)
                 continue
-            if seed is not None and seed_awaits_own_ci(planner, seed):
+            if seed is not None and seed_awaits_own_ci(
+                    planner, seed,
+                    brief=bool(want and want not in tiers.lanes
+                               and launch_for is not None and matrix is not None)):
                 # GRPH-2637. The server should already refuse the claim. This is the
                 # drain's own check: withdraw the seat and do not start the child.
                 observe.emit(
@@ -2586,18 +2905,34 @@ def _loop(
                 # GRPH-1458: a reopen_on_red item reaches its next child with the failing
                 # tests named, not just the failing jobs.
                 name_red_tests(planner, repo, seed, agent_id)
+            block = flags.get("block")
+            if seed is not None and block is not None and not code:
+                # GRPH-2837. An unbound child claims what the divvy gives it, so it might not
+                # hold this block. Not spawned.
+                why = "the server returned no bound seat, which a block parent needs"
+                observe.emit("delegate_refused", item=seed, detail=why)
+                _remember_refused(wave, seed, why, "bound_seat_refused")
+                _note_refused(wave, seed, why)
+                _withdraw_spawn(seed, want or "frontier")
+                sleep(poll)
+                continue
             if seed is None:
                 # No takeable work this tick. Fall through to the idle counter below.
                 pass
             elif code:
                 empty = 0
                 seat = Seat(shared=dict(shared or {}),
-                            code=code, server_url=server, api_key=api_key, role="worker",
+                            code=code, server_url=server, api_key=current_key(api_key),
+                            role="worker",
                             item=seed, bound_only=bool(flags.get("bound_only")),
-                            batch=tuple(tuple(pair) for pair in flags.get("batch") or ()))
+                            batch=tuple(tuple(pair) for pair in flags.get("batch") or ()),
+                            block=block,
+                            lanes=(piece_lanes(tiers, piece_lane) if block is not None
+                                   else ()))
                 minted += 1
                 factory = launch_factory
-                chosen = (adapter, "")
+                chosen = (adapter, model)
+                gone = ""
                 if want and want in tiers.lanes and launch_for is not None:
                     lane = tiers.resolve(want)
                     factory = launch_for(lane.adapter, lane.model, **lane.launch_kwargs())
@@ -2638,9 +2973,23 @@ def _loop(
                         )
                     else:
                         observe.emit("resolve_refused", item=seed, detail=res.refused)
+                        if block is not None:
+                            # GRPH-2837. A plain item goes on to this run's own adapter. A
+                            # block does not: nothing says that adapter is frontier.
+                            gone = f"no model at tier {want} for a block parent: {res.refused}"
                 # GRPH-2118. Never spawn on an adapter this run called dead.
-                live_lane = _live_lane(wave, chosen, factory, adapter=adapter, tiers=tiers,
-                                       launch_for=launch_for, launch_factory=launch_factory)
+                if block is not None:
+                    live_lane = block_lane(chosen, factory, wave=wave, tiers=tiers,
+                                           launch_for=launch_for)
+                    if live_lane is None:
+                        # This item cannot be staffed; the run's plain items still can.
+                        gone = gone or (f"{chosen[0]} is dead this run and no other lane at "
+                                        "frontier or above can take a block parent")
+                        live_lane = (factory, chosen)
+                else:
+                    live_lane = _live_lane(wave, chosen, factory, adapter=adapter, model=model,
+                                           tiers=tiers, launch_for=launch_for,
+                                           launch_factory=launch_factory)
                 if live_lane is None:
                     _withdraw_spawn(seed, want or "cheap")
                     return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
@@ -2648,7 +2997,7 @@ def _loop(
                 factory, chosen = live_lane
                 # GRPH-2281. A row the box knows its harness no longer offers is refused here,
                 # before any spawn, with the reason. No other model is tried in its place.
-                gone = _unavailable_reason(planner, chosen)
+                gone = gone or _unavailable_reason(planner, chosen)
                 if gone:
                     observe.emit("delegate_refused", item=seed, detail=gone)
                     _remember_refused(wave, seed, gone, "unavailable")
@@ -2662,7 +3011,7 @@ def _loop(
                 if chosen[0]:
                     seat = replace(seat, declare=matrix_mod.declaration(
                         chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
-                _cap_children(wave, limits, item=seed)
+                _cap_or_withdraw(seed, want)
                 spawned_for.setdefault(seed, "")
                 if failover(seat, seed, want, factory, chosen) in ("failed", "unstaffed"):
                     continue
@@ -2672,7 +3021,7 @@ def _loop(
             else:
                 empty = 0
                 seat, minted_one = _take_seat(
-                    pool, planner, agent_id, wave_name, server, api_key,
+                    pool, planner, agent_id, wave_name, server, current_key(api_key),
                     mint_left=mint_left, mint_deadline=mint_deadline, sleep=sleep,
                     role="worker", prd=seat_prd, line=seat_line,
                 )
@@ -2680,7 +3029,7 @@ def _loop(
                     minted += 1
                     mint_left -= 1
                 factory = launch_factory
-                chosen = (adapter, "")
+                chosen = (adapter, model)
                 if want and want in tiers.lanes and launch_for is not None:
                     lane = tiers.resolve(want)
                     factory = launch_for(lane.adapter, lane.model, **lane.launch_kwargs())
@@ -2722,8 +3071,9 @@ def _loop(
                     else:
                         observe.emit("resolve_refused", item=seed, detail=res.refused)
                 # GRPH-2118. Never spawn on an adapter this run called dead.
-                live_lane = _live_lane(wave, chosen, factory, adapter=adapter, tiers=tiers,
-                                       launch_for=launch_for, launch_factory=launch_factory)
+                live_lane = _live_lane(wave, chosen, factory, adapter=adapter, model=model,
+                                       tiers=tiers, launch_for=launch_for,
+                                       launch_factory=launch_factory)
                 if live_lane is None:
                     _withdraw_spawn(seed, want or "cheap")
                     return _leave(outcome_mod.ADAPTER_DEAD, 1, waits=waits)
@@ -2733,7 +3083,7 @@ def _loop(
                 if chosen[0]:
                     seat = replace(seat, declare=matrix_mod.declaration(
                         chosen[0], chosen[1], want or None, matrix, effort=_effort_of(chosen)))
-                _cap_children(wave, limits, item=seed)
+                _cap_or_withdraw(seed, want)
                 spawned_for.setdefault(seed, "")
                 if failover(seat, seed, want, factory, chosen) in ("failed", "unstaffed"):
                     continue
@@ -2800,6 +3150,9 @@ def _loop(
         # the row (`pr_unlinked`) until the PR is linked, so the spawned seat cannot
         # take it; the skip on the seat names the same ids.
         if unheld_review and need <= 0:
+            unheld_review = _return_unfinished_blocks(
+                planner, unheld_review, repo, waits, agent_id)
+        if unheld_review and need <= 0:
             unheld_review, pr_waiting = _pr_opened(
                 unheld_review, repo, base, ci_logged, planner=planner,
                 agent_id=agent_id)
@@ -2812,10 +3165,30 @@ def _loop(
         if unheld_review and need <= 0 and not review_busy:
             unheld_review, ci_waiting, ci_blocked = _ci_attested(
                 unheld_review, repo, ci_logged, planner=planner, agent_id=agent_id,
-                base=base)
+                base=base, observed=verification.checked if verification else None)
             if ci_blocked:
                 rows = [r for r in rows if r not in ci_blocked]
                 reviews = [str(r["id"]) for r in rows + ci_stuck]
+        if verification is not None:
+            # Only inspect this tick's cache. A miss costs no RPC and cannot
+            # manufacture an owner. Never feed the replay back into the gate.
+            try:
+                roster = reads.get("fleet_status", {"project_id": verification.project,
+                                                     "view": "roster"})
+                verification.drains = (roster or {}).get("drains") or []
+                verification.read_capacity(state)
+                verification.delegated = delegated
+                verification.withheld = withheld
+                if drain is not None:
+                    scopes = list(drain.scopes)
+                    verification.spend = drain.spend.verdict()
+                else:
+                    scopes = [sched.Scope(line, "line")] if line else [sched.Scope(prd)] if prd else []
+                replay = sched.cycle(planner, scopes, verification=verification)
+                for decision in replay["verification"]:
+                    observe.emit("verification_observation", **decision)
+            except Exception as exc:  # noqa: BLE001 — observation must never delay P143
+                observe.emit("verification_unread", capacity="unknown", detail=str(exc))
         # GRPH-1387: the gate's reason is kept so the wait below names it, read once per poll
         # and only when this branch would otherwise spawn.
         review_gate = None
@@ -2843,7 +3216,7 @@ def _loop(
                 # the record. The next scope's rows get the next reviewer.
                 review_prd, review_line = drain.bind(unheld_review[0])
             seat, minted_one = _take_seat(
-                pool, planner, agent_id, wave_name, server, api_key,
+                pool, planner, agent_id, wave_name, server, current_key(api_key),
                 mint_left=mint_left, mint_deadline=mint_deadline, sleep=sleep,
                 role="worker", prd=None if staff_all else review_prd, review_only=True,
                 line=review_line,
@@ -2852,13 +3225,13 @@ def _loop(
                 minted += 1
                 mint_left -= 1
             # GRPH-2118. A dead review adapter falls back to another configured lane.
-            review_lane = _live_lane(wave, (adapter, ""), launch_factory, adapter=adapter,
-                                     tiers=tiers, launch_for=launch_for,
+            review_lane = _live_lane(wave, (adapter, model), launch_factory, adapter=adapter,
+                                     model=model, tiers=tiers, launch_for=launch_for,
                                      launch_factory=launch_factory)
             if review_lane is None:
                 return _leave(outcome_mod.ADAPTER_DEAD, 1, review=reviews, waits=waits,
                               outside=outside)
-            _fall_back(wave, (adapter, ""), review_lane[1], "")
+            _fall_back(wave, (adapter, model), review_lane[1], "")
             review_factory, review_chosen = review_lane
             if review_chosen[0]:
                 seat = replace(seat, declare=matrix_mod.declaration(
@@ -2881,6 +3254,14 @@ def _loop(
             if len(wave.spawned) == before:
                 review_fails += 1
             continue
+
+        # GRPH-2994. An unheld review row this pass did not start a reviewer for is said, with
+        # why. Before this, nothing named the row passed over, and the exit's
+        # `review-unsigned` read as if a reviewer had tried.
+        if unheld_review:
+            passed_over_said = _say_review_passed_over(
+                unheld_review, need=need, review_busy=review_busy, gate=review_gate,
+                said=passed_over_said)
 
         if busy:
             if unheld_review and live:
@@ -2955,7 +3336,8 @@ def _loop(
                                          refused=wave.delegate_refused)
         if (_line_idle_for_bench(line=line, prd=prd, need=bench_need, live=live, rows=rows)
                 and _bench_request_tick(planner, agent_id=agent_id, line_id=line or "",
-                                        matrix=matrix, server=server, api_key=api_key,
+                                        matrix=matrix, server=server,
+                                        api_key=current_key(api_key),
                                         repo=repo)):
             empty = 0
             # Sleep even after a bench tick: a request the box hands back to this same agent
@@ -3045,6 +3427,55 @@ def _unreviewed_rows(rows: list[dict], live: list, seen: dict[str, set[str]]) ->
             and str(r.get("id") or "") not in mine and str(r.get("key") or "") not in mine]
 
 
+def _say_review_passed_over(rows: list[dict], *, need: int, review_busy: bool,
+                            gate: str | None, said: tuple | None) -> tuple | None:
+    """Emit `review_passed_over` for unheld review rows a pass started no reviewer for.
+
+    Said once per change of (rows, reason), so a drain that polls fast does not repeat it:
+    `said` is the key the last call returned, and the return is the key to pass next time.
+    """
+    ids = sorted({str(r.get("id") or r.get("key") or "") for r in rows} - {""})
+    if not ids:
+        return said
+    if need > 0:
+        why = (f"{need} build seat(s) still wanted this pass; the review branch runs only "
+               "when no build can be delegated")
+    elif review_busy:
+        why = "a review child this run started has not claimed yet"
+    elif gate:
+        why = str(gate)
+    else:
+        why = "no reviewer was started"
+    key = (tuple(ids), why)
+    if said == key:
+        return said
+    for item in ids:
+        observe.emit("review_passed_over", item=item,
+                     detail=f"{item}: in review, unheld; no reviewer started: {why}")
+    return key
+
+
+def _note_delegation(wave: Wave, flags: dict) -> None:
+    """Put one `_delegate_next` pass's silent skips on the cycle's ledger (GRPH-2816).
+
+    `outside_repo` and `touchpoints_missing` events are said once per change, and the lease's
+    refusal once per change with no item, so a later cycle would have no event to go by.
+    """
+    ledger = ledger_mod.of(wave)
+    if ledger is None:
+        return
+    known = sorted({i for ids in ledger.ready.values() for i in ids})
+    ledger.note_unread(ledger_mod.DELEGATION, [
+        {**row, "items": row.get("items") or known} for row in flags.get("unread") or ()])
+    for item in flags.get("outside_repo") or ():
+        ledger.note_skip(item, "held: none of its touchpoints is in this repository")
+    for row in flags.get("touchpoints_missing") or ():
+        ledger.note_skip(row["item"], "held: "
+                         + outcome_mod.touchpoints_name_no_file(row.get("paths") or []))
+    for item in flags.get("lease_refused") or ():
+        ledger.note_skip(item, "held: this host was not granted its cluster's lease")
+
+
 def _stamp_service_exit(planner: Graphban, wave: Wave) -> None:
     """A service's last word this cycle: one call carrying its agent id (GRPH-1649).
 
@@ -3125,6 +3556,27 @@ def _finish(
                 reason = outcome_mod.REACH_REFUSED_EXIT
                 exit_code = 0
                 stuck = [{"item": i, "reason": why} for i, why in sorted(unfinished.items())]
+    if reason in ("idle", "idle-with-waits") and wave.touchpoints_missing:
+        # GRPH-2912. A ready item skipped because its touchpoints name no file in this
+        # repo is never built until someone edits it. On a `--line` or whole-board drain
+        # nothing above reads the items, so the pass ended `idle` and exit 0 over it: a
+        # healthy idle for an item that will never move. `stuck`, naming each one.
+        reason = outcome_mod.STUCK
+        exit_code = 1
+        stuck = [{"item": str(row.get("item") or ""),
+                  "reason": outcome_mod.touchpoints_name_no_file(list(row.get("paths") or []))}
+                 for row in wave.touchpoints_missing if row.get("item")]
+    ledger = ledger_mod.of(wave)
+    if ledger is not None and ledger.unread_rows() and (
+            reason in ("idle", "idle-with-waits")
+            or (stuck and {row["item"] for row in stuck} <= ledger.unread_items())):
+        # GRPH-2816. A read the server never answered found nothing out. `idle` over it is
+        # how a ready item waited for hours with the drain reporting itself healthy. `stuck`
+        # stands when an item that WAS read is stuck too.
+        reason = "server_unreachable"
+        exit_code = 1
+        stuck = None
+        waiting_detail = ledger.unread_sentence()
     wave.reason = reason
     if review is None:
         try:
@@ -3164,6 +3616,7 @@ def _finish(
 
 def push_preflight(repo: Path, wave: Wave, planner: Graphban, *, prd: str | None,
                    on_notice: Callable[[dict], None] | None = None,
+                   sleep: Callable[[float], None] | None = None,
                    ) -> "doctor_mod.PushProbe | None":
     """GRPH-2640. Ask origin whether this clone may create a branch. None when it may.
 
@@ -3174,18 +3627,24 @@ def push_preflight(repo: Path, wave: Wave, planner: Graphban, *, prd: str | None
     notice. The caller stops spawning builders; review and merge need no push from here.
 
     No remote is not a refusal: there is nothing to push to and nothing a probe can say.
+
+    GRPH-3037. One "denied to deploy key" is not a read-only key: GitHub has given it for a
+    key that may write. `probe_push` asks again within `worktree.DEPLOY_KEY_RETRY_DELAYS`
+    (sleeping with `sleep`) and the `push_denied` detail says how many times it asked.
     """
     from . import doctor as doctor_mod
 
     remote = wt_mod.remote_for(repo)
     if not remote:
         return None
-    probe = doctor_mod.probe_push(repo, remote)
+    probe = doctor_mod.probe_push(repo, remote, sleep=sleep)
     if probe.ok:
         return None
-    wave.push_denied = {"cause": probe.cause, "detail": probe.detail, "remedy": probe.remedy}
-    reason = (f"push_denied ({probe.cause}): {probe.detail}; this host spawns no builder "
-              f"until it can push. {probe.remedy}")
+    wave.push_denied = {"cause": probe.cause, "detail": probe.detail, "remedy": probe.remedy,
+                        "attempts": probe.attempts}
+    asked = "once" if probe.attempts == 1 else f"{probe.attempts} times"
+    reason = (f"push_denied ({probe.cause}): {probe.detail} (asked the remote {asked}); "
+              f"this host spawns no builder until it can push. {probe.remedy}")
     observe.emit("push_denied", detail=reason)
     notify_push_denied(planner, prd, reason, on_notice=on_notice)
     return probe

@@ -4,6 +4,7 @@ import os
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -354,6 +355,33 @@ def no_host_vendor_binaries(request):
 
 
 @pytest.fixture(autouse=True)
+def pr_reads_as_the_fakes_speak(request, monkeypatch):
+    """Keep a test's PR status reads on the `gh pr view` / `gh pr list --head` argv its fake answers.
+
+    GRPH-2828 moved those reads to REST (`gbfleet.github_pulls`) and reuses them within a
+    cycle. Hundreds of merge, review and propose tests fake `gh` at the `pr view` argv and
+    assert the exact call sequence; what they test is the decision made on the answer, not the
+    transport. They keep that argv here, without reuse. The transport — REST endpoints, the
+    reuse, the shapes, and that no GraphQL read is made — is pinned in
+    `tests/test_github_graphql_budget.py`, which opts out with `@pytest.mark.rest_pr_reads`.
+    """
+    if request.node.get_closest_marker("rest_pr_reads"):
+        return
+    from gbfleet import github_pulls
+
+    def view(repo, selector, fields, run, *, timeout=60.0):
+        extra = {} if timeout == 60.0 else {"timeout": timeout}
+        return run(repo, "pr", "view", selector, "--json", fields, **extra)
+
+    def list_head(repo, branch, fields, run, *, limit=20, timeout=60.0):
+        return run(repo, "pr", "list", "--head", branch, "--state", "all",
+                   "--json", fields, "--limit", str(limit))
+
+    monkeypatch.setattr(github_pulls, "view", view)
+    monkeypatch.setattr(github_pulls, "list_head", list_head)
+
+
+@pytest.fixture(autouse=True)
 def roomy_machine(request, monkeypatch):
     """Pin `hostos.available_memory` unless a test asks for the real one.
 
@@ -420,6 +448,25 @@ def no_asking_the_real_forge_about_ci(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_asking_the_real_forge_about_a_pr(request, monkeypatch):
+    """No wave in the suite may ask the real `gh` for a review PR's merge state (GRPH-2831).
+
+    Since GRPH-2591 the drain reads `propose.pr_head_state` for a review row whose CI is not
+    green, so a test that stubs only `ci_verdict` still ran `gh pr view` in the checkout. On
+    a CI runner whose GitHub budget was spent, that call emitted a rate-limit `wait` event
+    and turned an exact event list red. An unreadable PR is what a host with no `gh`
+    answers, and it bounces nothing. A test that wants a PR state patches
+    `propose.pr_head_state` itself. `rest_pr_reads` tests keep the real reader: they test
+    it, over a `gh` they fake at `subprocess.run`.
+    """
+    if request.node.get_closest_marker("rest_pr_reads"):
+        return
+    from gbfleet import propose
+
+    monkeypatch.setattr(propose, "pr_head_state", lambda *a, **k: propose.PrHead(False))
+
+
+@pytest.fixture(autouse=True)
 def no_probing_the_real_github_login(monkeypatch):
     """No test asks the real GitHub which login this host acts as, or when a spent
     budget resets (GRPH-2633).
@@ -445,6 +492,27 @@ def _clean_github_budget():
     github_rate.reset()
     yield
     github_rate.reset()
+
+
+@pytest.fixture(autouse=True)
+def _clean_github_token():
+    """The App token is process state (GRPH-2632): a grant one test binds must not
+    overlay the next test's gh or git calls."""
+    from gbfleet import github_token
+
+    github_token.reset()
+    yield
+    github_token.reset()
+
+
+@pytest.fixture(autouse=True)
+def _clean_gitlab_token():
+    """The GitLab grant is process state too (GRPH-2862)."""
+    from gbfleet import gitlab_remote
+
+    gitlab_remote.reset()
+    yield
+    gitlab_remote.reset()
 
 
 @pytest.fixture(autouse=True)
@@ -551,6 +619,65 @@ def console_script(name: str) -> Path:
     nothing to do with what it was checking (GRPH-588).
     """
     return Path(sys.executable).parent / (f"{name}.exe" if os.name == "nt" else name)
+
+
+# How many fresh interpreters may start and exit in a row while the command under test
+# shows no sign of life, and the pause before each one.
+STALL_CONTROLS = 30
+CONTROL_PAUSE_S = 1.0
+
+
+def fresh_interpreter() -> None:
+    """One unit of "what this host can do right now": start Python, exit."""
+    subprocess.run([sys.executable, "-c", "pass"], check=True)
+
+
+def run_to_exit(
+    argv: list[str],
+    out_dir: Path,
+    *,
+    pause: float = CONTROL_PAUSE_S,
+    control: Callable[[], None] = fresh_interpreter,
+) -> subprocess.CompletedProcess[str]:
+    """Run a real process to its exit; fail only when it is stuck, not when the host is slow.
+
+    GRPH-3066: `subprocess.run(timeout=30)` failed on a loaded CI host and could not say
+    whether the command had hung or was just not being scheduled. So there is no limit on total
+    time here. PYTHONVERBOSE makes the child write a line per import, which is its progress,
+    and the yardstick is other processes on the same host: a child that writes nothing while
+    `STALL_CONTROLS` fresh interpreters each start and finish is stalled. A slow host slows
+    the yardstick too. The suite's per-test ceiling still bounds everything.
+    """
+    out, err = out_dir / "stdout", out_dir / "stderr"
+    env = {**os.environ, "PYTHONVERBOSE": "1"}
+    with out.open("wb") as o, err.open("wb") as e:
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=o, stderr=e, env=env)
+    seen, idle = -1, 0
+    try:
+        while True:
+            try:
+                child.wait(timeout=pause)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            written = out.stat().st_size + err.stat().st_size
+            seen, idle = written, (idle + 1 if written == seen else 0)
+            if idle >= STALL_CONTROLS:
+                tail = err.read_text(encoding="utf-8", errors="replace")[-600:]
+                pytest.fail(
+                    f"{argv} stalled: {idle} fresh interpreters started and exited on this "
+                    f"host while it made no progress. The last it wrote:\n{tail}"
+                )
+            control()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    return subprocess.CompletedProcess(
+        argv, child.returncode,
+        out.read_text(encoding="utf-8", errors="replace"),
+        err.read_text(encoding="utf-8", errors="replace"),
+    )
 
 
 def make_stub_script(
@@ -887,3 +1014,18 @@ def scripts(tmp_path: Path) -> dict[str, Path]:
     )
 
     return {"python": Path(sys.executable), **made}
+
+
+@pytest.fixture(autouse=True)
+def _quiet_github_budget(monkeypatch):
+    """No test asks `gh api rate_limit`, and no auth or listing cache leaks across tests.
+
+    An unread snapshot is None. A cycle that did not read the limit must not log a
+    spend of zero (GRPH-2635).
+    """
+    from gbfleet import github_budget
+
+    github_budget.reset()
+    monkeypatch.setattr(github_budget, "snapshot", lambda _repo: None)
+    yield
+    github_budget.reset()

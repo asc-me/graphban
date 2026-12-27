@@ -112,7 +112,8 @@ def test_a_finished_scope_leaves_the_record_and_its_notice_names_the_drain():
     assert fake.holder(P1) is None and fake.holder(P2) == "main"
     assert view.keys("prd") == {P2}
     drained = [n for n in fake.notices if n["outcome"] == "drained"]
-    assert drained == [{"prd": P1, "outcome": "drained", "open_items": [], "drain": "main"}]
+    assert drained == [{"prd": P1, "outcome": "drained", "open_items": [], "drain": "main",
+                        "held": []}]
     assert [h["prd"] for h in hooked] == [P1]
 
 
@@ -179,12 +180,17 @@ def test_an_empty_or_failed_listing_is_unknown_not_finished():
     assert fake.holder(P1) == "main" and fake.notices == []
 
 
-def test_a_line_never_leaves_and_posts_nothing():
+def test_a_line_never_leaves_and_posts_only_its_held_set():
+    """GRPH-3118: a line reports the drain's held set, never a drained or stalled outcome."""
     fake = Fake([_scope(LINE, "line")], {})
     view = _view(fake)
-    assert drain_scope_pass(fake, view, Wave(), view.watch, now=0) == []
+    wave = Wave()
+    assert drain_scope_pass(fake, view, wave, view.watch, now=0) == []
+    assert drain_scope_pass(fake, view, wave, view.watch, now=0, force=True) == []
     assert fake.holder(LINE) == "main"
-    assert fake.tools("search_items") == [] and fake.notices == []
+    assert fake.tools("search_items") == []
+    assert fake.notices == [{"line": LINE, "outcome": "working", "open_items": [],
+                             "drain": "main", "held": []}]
 
 
 def test_a_pass_is_throttled_unless_forced():

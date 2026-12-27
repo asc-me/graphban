@@ -658,7 +658,10 @@ def test_the_blocker_rows_are_the_ones_a_row_at_a_time_render_builds(
         wait, ticket, gate = batched[u["wait"]], batched[u["ticket"]], batched[u["gate"]]
         assert wait["question_state"] == u["state"]
         assert ticket["question_state"] == u["state"]
-        assert wait["decision"] == {"question": u["question"], "options": ["a", "b"]}
+        # GRPH-3111: a decision row also carries the current version's recommendations and tries.
+        assert {k: wait["decision"][k] for k in ("question", "options")} == {
+            "question": u["question"], "options": ["a", "b"]}
+        assert wait["decision"]["rulings"] == [] and wait["decision"]["arbiter_tries"] == []
         # The wait names the ticket that depends on it, the lower-numbered one first, and how
         # many more there are.
         assert wait["blocks"] == {"id": u["ticket"], "title": f"ticket {u['i']}"}

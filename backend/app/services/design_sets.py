@@ -19,7 +19,7 @@ from app import errors
 from app.hashing import content_hash
 from app.models import (
     Agent, CodeNode, DesignAcceptance, DesignCanvas, DesignCorrection, DesignFinding, DesignScreen,
-    DesignSet, Document, PlatformConfig,
+    DesignSet, Document, PlatformConfig, Prd,
 )
 from app.services import prds as prd_svc
 from app.services import spec_alignment
@@ -45,9 +45,23 @@ def _preamble(db: Session, project_id: str) -> Document | None:
         Document.set_id == "", Document.governing.is_(True))).first()
 
 
+def _set_prd(db: Session, ds: DesignSet) -> Prd | None:
+    """The set's own PRD.
+
+    A stored PRD id is unique per project only (GRPH-2537). A set is opened inside its PRD's
+    project, so the pair is exact where the bare id names nobody once two projects hold it.
+    """
+    return db.get(Prd, (ds.project_id, ds.prd_id))
+
+
+def _set_baseline(db: Session, ds: DesignSet):
+    """The current baseline of the set's own PRD, never the newest one filed under its id."""
+    return prd_svc.baseline_of(db, ds.prd_id, project_id=ds.project_id)
+
+
 def _prd_hash(db: Session, prd) -> tuple[str, bool]:
     """(hash, baselined): the baseline body hash, or the live body hash when none exists."""
-    base = prd_svc.baseline_of(db, prd.id)
+    base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
     if base is not None:
         return content_hash(base.body), True
     return content_hash(prd.body), False
@@ -94,13 +108,13 @@ def _stale_cite(db: Session, ds: DesignSet) -> bool:
 
 
 def open_design(db: Session, project_id: str, prd_id: str, created_by: str = "") -> dict:
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = prd_svc.get_prd(db, prd_id, project_ids=[project_id])
     if prd is None or prd.project_id != project_id:
         raise errors.NotFound(f"prd not found in this project: {prd_id}")
     if prd.status == "closed":
         raise errors.Validation(f"{prd.id} is closed", hint="a closed PRD takes no design set")
-    existing = db.scalars(select(DesignSet).where(
-        DesignSet.prd_id == prd.id, DesignSet.status != "frozen")).first()
+    # Another project's set on the same stored id is not this PRD's set.
+    existing = _live_set(db, prd.id, project_id=project_id)
     if existing is not None:
         # A stale set is the existing set, not a second one.
         raise errors.Validation(
@@ -147,8 +161,7 @@ def put_set_constraints(db: Session, project_id: str, set_id: str, body: str,
     if not (body or "").strip():
         raise errors.Validation("body is empty", hint="constraints need text")
     old_sections = list(ds.sections or [])
-    prd = prd_svc.get_prd(db, ds.prd_id)
-    ds.prd_hash, ds.prd_baselined = _prd_hash(db, prd)
+    ds.prd_hash, ds.prd_baselined = _prd_hash(db, _set_prd(db, ds))
     _pin_preamble(db, ds)
     ds.constraints_body, ds.constraints_hash = body, content_hash(body)
     ds.constraints_accepted = False
@@ -348,11 +361,34 @@ def get_design_set(db: Session, project_id: str, set_id: str) -> dict:
     return to_dict(db, _get(db, project_id, set_id))
 
 
+def _cited_project(db: Session, pre: Document) -> str | None:
+    """The project whose PRD `pre` cites, when its stored id alone does not say.
+
+    A preamble may cite another project's PRD (GRPH-1307), and the row keeps only the stored
+    id and the baseline hash it pinned. One holder: None, the bare id is exact. Several: the
+    preamble's own project, unless the pinned hash was never a baseline there and was one in
+    another holder.
+    """
+    holders = set(db.scalars(select(Prd.project_id).where(Prd.id == pre.prd_id)))
+    if len(holders) < 2:
+        return None
+
+    def pinned(project_id: str) -> bool:
+        return pre.prd_hash in {content_hash(v.body) for v in prd_svc.baseline_chain(
+            db, pre.prd_id, project_id=project_id)}
+
+    own = pre.project_id in holders
+    if own and pinned(pre.project_id):
+        return pre.project_id
+    cited = next((p for p in sorted(holders - {pre.project_id}) if pinned(p)), None)
+    return cited or (pre.project_id if own else None)
+
+
 def _cited_hash(db: Session, pre: Document | None) -> str:
     """The current baseline hash of the PRD the preamble cites ("" when it has none now)."""
     if pre is None or not pre.prd_id:
         return ""
-    base = prd_svc.baseline_of(db, pre.prd_id)
+    base = prd_svc.baseline_of(db, pre.prd_id, project_id=_cited_project(db, pre))
     return content_hash(base.body) if base is not None else ""
 
 
@@ -393,7 +429,7 @@ def refresh(db: Session, project_id: str, prd_id: str | None = None) -> int:
         if _stale_cite(db, ds):
             n += 1
             continue
-        prd = prd_svc.get_prd(db, ds.prd_id)
+        prd = _set_prd(db, ds)
         if prd is None or (prd_id and ds.prd_id != prd_id):
             continue
         digest, baselined = _prd_hash(db, prd)
@@ -410,11 +446,19 @@ def refresh(db: Session, project_id: str, prd_id: str | None = None) -> int:
     return n
 
 
-def freeze_for_prd(db: Session, prd_id: str) -> int:
+def _of_prd(prd_id: str, project_id: str | None):
+    """The filter for one PRD's sets. With the project, another holder of the stored id keeps
+    its own sets; without it the old id-only match stands for a caller that holds no project."""
+    if project_id:
+        return (DesignSet.prd_id == prd_id, DesignSet.project_id == project_id)
+    return (DesignSet.prd_id == prd_id,)
+
+
+def freeze_for_prd(db: Session, prd_id: str, *, project_id: str | None = None) -> int:
     """A closed PRD freezes its design set: readable, no further writes."""
     n = 0
     for ds in db.scalars(select(DesignSet).where(
-            DesignSet.prd_id == prd_id, DesignSet.status != "frozen")):
+            *_of_prd(prd_id, project_id), DesignSet.status != "frozen")):
         ds.status = "frozen"
         n += 1
     db.commit()
@@ -614,13 +658,12 @@ def compile_prompts(db: Session, project_id: str, set_id: str, screen: str | Non
         raise errors.Validation(f"{ds.id} has no screens", hint="put_set_constraints lists them")
     if ds.status == "stale":
         # Recompiling is what re-pins a stale set to the current hashes.
-        prd = prd_svc.get_prd(db, ds.prd_id)
-        ds.prd_hash, ds.prd_baselined = _prd_hash(db, prd)
+        ds.prd_hash, ds.prd_baselined = _prd_hash(db, _set_prd(db, ds))
         _pin_preamble(db, ds)
         ds.status, ds.stale_reason, ds.stale_detail = "open", "", None
         _stale_cite(db, ds)
-    prd = prd_svc.get_prd(db, ds.prd_id)
-    base = prd_svc.baseline_of(db, prd.id)
+    prd = _set_prd(db, ds)
+    base = _set_baseline(db, ds)
     out = []
     for row in rows:
         text = _compile_text(db, ds, row, prd, base)
@@ -695,7 +738,7 @@ def accept_prompts(db: Session, project_id: str, set_id: str, accepts: list[dict
     if not accepts:
         raise errors.Validation("nothing to accept", hint="list [{screen, prompt_hash}]")
     person, relayed = _person(db, actor, on_behalf_of)
-    base = prd_svc.baseline_of(db, ds.prd_id)
+    base = _set_baseline(db, ds)
     plan = []
     seen = set()
     for a in accepts:
@@ -741,7 +784,7 @@ def accept_prompt(db: Session, project_id: str, set_id: str, screen: str, actor:
         raise errors.Validation(f"{screen!r} has no compiled prompt", hint="compile_prompts first")
     person, relayed = _person(db, actor, on_behalf_of)
     _not_compiler(cand, person)
-    base = prd_svc.baseline_of(db, ds.prd_id)
+    base = _set_baseline(db, ds)
     if base is None or content_hash(base.body) != cand.prd_hash:
         raise errors.Validation(
             "this prompt is not acceptable: its PRD is not the current baseline",
@@ -1003,8 +1046,8 @@ def file_finding(db: Session, project_id: str, set_id: str, screen: str, kind: s
         raise errors.Validation(f"winner must be one of {', '.join(WINNERS)}",
                                 hint="shipped decision, then the PRD, then the design")
     if kind == "spec_gap":
-        prd = prd_svc.get_prd(db, ds.prd_id)
-        base = prd_svc.baseline_of(db, ds.prd_id)
+        prd = _set_prd(db, ds)
+        base = _set_baseline(db, ds)
         heads = _headings(base.body if base is not None else prd.body)
         if not any(h.lower() in text.lower() for h in heads):
             raise errors.Validation(
@@ -1084,12 +1127,12 @@ def resolve_finding(db: Session, project_id: str, finding_id: str, status: str, 
     return finding_dict(f)
 
 
-def withdraw_spec_gaps(db: Session, prd_id: str) -> int:
+def withdraw_spec_gaps(db: Session, prd_id: str, *, project_id: str | None = None) -> int:
     """A rebaseline was requested on the PRD: its open spec gaps stay open no longer."""
     n = 0
     for f in db.scalars(select(DesignFinding).join(
             DesignSet, DesignSet.id == DesignFinding.design_set_id).where(
-            DesignSet.prd_id == prd_id, DesignFinding.kind == "spec_gap",
+            *_of_prd(prd_id, project_id), DesignFinding.kind == "spec_gap",
             DesignFinding.status == "open")):
         f.status, f.reason = "withdrawn", "request_rebaseline on the PRD"
         n += 1
@@ -1116,7 +1159,7 @@ def accept_design(db: Session, project_id: str, set_id: str, actor: str,
     _writable(ds)
     person, relayed = _person(db, actor, on_behalf_of)
     why = list(acceptance_blockers(ds))
-    base = prd_svc.baseline_of(db, ds.prd_id)
+    base = _set_baseline(db, ds)
     if base is not None and content_hash(base.body) != ds.prd_hash:
         why.append("the set's PRD hash is not the current baseline hash")
     pre = _preamble(db, project_id)
@@ -1193,9 +1236,10 @@ REVISION_MARK = "Design revision: "
 _BLOCK_PREFIX = "design: "
 
 
-def gating_set(db: Session, prd_id: str, section: str) -> DesignSet | None:
+def gating_set(db: Session, prd_id: str, section: str, *,
+               project_id: str | None = None) -> DesignSet | None:
     """The design set of `prd_id` that lists `section` among the headings it gates."""
-    for ds in db.scalars(select(DesignSet).where(DesignSet.prd_id == prd_id)
+    for ds in db.scalars(select(DesignSet).where(*_of_prd(prd_id, project_id))
                          .order_by(DesignSet.created_at.desc())):
         if section in (ds.sections or []):
             return ds
@@ -1264,7 +1308,7 @@ def _block_citing_items(db: Session, ds: DesignSet, reason: str) -> None:
     if not revs:
         return
     for it in db.scalars(select(Item).where(
-            Item.prd_id == ds.prd_id, Item.status != "done")):
+            Item.project_id == ds.project_id, Item.prd_id == ds.prd_id, Item.status != "done")):
         cited = next((r for r in revs if f"{REVISION_MARK}{r}" in (it.description or "")), None)
         if cited is None:
             continue
@@ -1283,7 +1327,7 @@ def _unblock_removed(db: Session, ds: DesignSet, removed: set[str]) -> None:
         return
     db.flush()
     for it in db.scalars(select(Item).where(
-            Item.prd_id == ds.prd_id, Item.status == "blocked",
+            Item.project_id == ds.project_id, Item.prd_id == ds.prd_id, Item.status == "blocked",
             Item.prd_section.in_(sorted(removed)))):
         if (it.blocker or "").startswith(_BLOCK_PREFIX):
             it.status, it.blocker = "backlog", ""
@@ -1417,14 +1461,15 @@ def design_block(ref: dict) -> str:
     return "\n".join(lines)
 
 
-def _live_set(db: Session, prd_id: str) -> DesignSet | None:
+def _live_set(db: Session, prd_id: str, *, project_id: str | None = None) -> DesignSet | None:
     return db.scalars(select(DesignSet).where(
-        DesignSet.prd_id == prd_id, DesignSet.status != "frozen")
+        *_of_prd(prd_id, project_id), DesignSet.status != "frozen")
         .order_by(DesignSet.created_at.desc())).first()
 
 
-def _external_pages(db: Session, prd_id: str, section: str) -> dict | None:
-    ds = _live_set(db, prd_id)
+def _external_pages(db: Session, prd_id: str, section: str, *,
+                    project_id: str | None = None) -> dict | None:
+    ds = _live_set(db, prd_id, project_id=project_id)
     art = ds.external_artifact if ds is not None else None
     if not art:
         return None
@@ -1440,7 +1485,8 @@ def _external_pages(db: Session, prd_id: str, section: str) -> dict | None:
     return {"url": url, "pages": cleaned}
 
 
-def named_design(db: Session, prd_id: str, section: str, body: str) -> dict | None:
+def named_design(db: Session, prd_id: str, section: str, body: str, *,
+                 project_id: str | None = None) -> dict | None:
     """The design pages for one section: the section's own lines, else the set's artifact.
 
     Inline wins. A section that names its pages is not overwritten by a set registered
@@ -1449,7 +1495,7 @@ def named_design(db: Session, prd_id: str, section: str, body: str) -> dict | No
     inline = parse_inline_design(body or "")
     if inline is not None:
         return inline
-    return _external_pages(db, prd_id, section)
+    return _external_pages(db, prd_id, section, project_id=project_id)
 
 
 def register_external_artifact(
@@ -1481,12 +1527,12 @@ def register_external_artifact(
         raise errors.Validation(
             "no design pages",
             hint="pass pages as {section title: [page name, ...]} and a link")
-    prd = prd_svc.get_prd(db, prd_id)
+    prd = prd_svc.get_prd(db, prd_id, project_ids=[project_id])
     if prd is None or prd.project_id != project_id:
         raise errors.NotFound(f"prd not found in this project: {prd_id}")
     if prd.status == "closed":
         raise errors.Validation(f"{prd.id} is closed", hint="a closed PRD takes no design set")
-    ds = _live_set(db, prd.id)
+    ds = _live_set(db, prd.id, project_id=project_id)
     if ds is None:
         opened = open_design(db, project_id, prd.id, created_by=created_by)
         ds = db.get(DesignSet, opened["id"])

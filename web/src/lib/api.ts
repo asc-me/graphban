@@ -1,5 +1,5 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice } from "@/lib/types";
-import type { Machine, ConnectedRepos, HarnessOffer, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
+import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat } from "@/lib/types";
+import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
  * localStorage so a reload can silently re-auth. On a 401 the client attempts one
@@ -213,6 +213,52 @@ export function hasSession(): boolean {
 
 /** GET /me/push. `subscription_origins` (the origins this user has push subscriptions at) is read when present. */
 export type PushStatusWithOrigins = PushStatus & { subscription_origins?: string[] };
+/** GRPH-3110: one arbiter try on a question, as the ruling-wanted watcher recorded it. */
+export interface ArbiterTry {
+  n: number;
+  question_version: string;
+  model: string;
+  asker_model: string;
+  same_model: boolean;
+  ended: string;
+  recommended: boolean;
+  detail: string;
+  at: string;
+}
+/** GRPH-3110: the project's arbiter switch (off by default) and, while on, the questions it is started for. */
+export interface ArbiterState {
+  project_id: string;
+  on: boolean;
+  /** Only a signed-in project owner or admin may turn it on or off. */
+  can_change: boolean;
+  max_tries: number;
+  wanted: { id: string; question_version: string; tries: ArbiterTry[]; asker_model: string }[];
+}
+/** GRPH-3112: what was done with the arbiter's recommendations on one kind of question. Counts only.
+ * `agreement` is accepted / (accepted + answered_differently); passed_on is in neither; null with no such answers. */
+export interface RulingOutcomes {
+  accepted: number;
+  answered_differently: number;
+  passed_on: number;
+  agreement: number | null;
+}
+export interface RulingKindSummary extends RulingOutcomes {
+  kind: string;
+  recommendations: number;
+  declined: number;
+  open: number;
+  out_of_date: number;
+  not_recorded: number;
+  /** Median seconds from the question's creation to its answer; null with none answered. */
+  middle_seconds: number | null;
+  /** Those the person answered before seeing the recommendation (also in the totals). */
+  answer_first: RulingOutcomes;
+}
+export interface RulingsSummary {
+  project_id: string;
+  kinds: RulingKindSummary[];
+  decides_nothing: string;
+}
 export interface HttpsName { name: string; source: string; origin: string }
 export interface HttpsCustom {
   kind: "upload" | "letsencrypt"; state: "active" | "expiring-soon" | "expired" | "pending" | "failed";
@@ -226,6 +272,13 @@ export interface HttpsStatus {
   max_names: number; covered_names: string[]; leaf_not_after: string | null;
   ca_not_after: string | null; ca_certificate_path: string;
   https_port?: number; https_url?: string | null;
+  signin?: McpSignin;
+}
+/** The one address MCP clients sign in at (GRPH-3068, P148). `address` is null when sign-in is
+ *  off, and `reason` then says why. `chosen` is "" while the box's reported address is used. */
+export interface McpSignin {
+  enabled: boolean; address: string | null; chosen: string; reported: string | null;
+  reason: string; mcp_url: string | null; metadata_url: string | null;
 }
 
 /** The org's GitHub App (GRPH-2631). `unknown` is "GitHub could not be asked", which is a
@@ -248,6 +301,69 @@ export interface GitHubAppView {
   projects: GitHubAppProject[];
   reach_checked_at: string | null;
   reach_problem: string;
+}
+/** One installation on this box (GRPH-P136 "The installation"). `supported` is worked out
+ *  from the box's known list when the row is shown, never stored. An unsupported row is
+ *  `read_only` and carries `unsupported_label`: the box shows it, and never mints, calls or
+ *  saves for it (GRPH-2848). */
+/** A tracker grant (GRPH-2879) also names the Linear team whose issues reach the project. */
+export interface InstallationGrant {
+  project_id: string; repo_url: string; reach: string; team_id?: string; team_name?: string;
+}
+export interface InstallationView {
+  id: string; shelf: string; connector: string; supported: boolean; read_only: boolean;
+  unsupported_label: string | null; account_label: string; permissions: string[];
+  key_fingerprint: string | null; holder: string; holder_deployment_id: string | null;
+  local_copy: boolean; holders: string[]; grants: InstallationGrant[]; base_hash: string | null;
+  token_stop: { reason: string; detail: string; at: string | null } | null;
+  /** GitLab rows on the installations page only (GRPH-2859): the service account's token as
+   *  the page shows it — never the token. `null` when this box holds no token for the row. */
+  gitlab?: GitLabAccountView | null;
+  /** `linear_link`: the existing Linear OAuth link shown on the tracker shelf (GRPH-2879).
+   *  Derived on read — never saved, published or transferred from this page. */
+  derived?: string;
+  /** A `linear` row whose token another deployment holds (GRPH-2882): read-only here, names
+   *  that deployment, and `actions` is empty — this deployment makes no Linear call for it. */
+  held_elsewhere?: { reason: string; deployment_id: string; detail: string } | null;
+  actions?: string[];
+}
+export interface GitLabAccountView {
+  base_url: string; group: string; account_username: string; token_fingerprint: string;
+  /** `null`: GitLab named no expiry for the token. */
+  token_expires_at: string | null; token_expired: boolean;
+  /** Project tokens this box handed out and has not yet seen revoked at GitLab. */
+  minted_tokens_outstanding: number;
+  /** Of those, the ones past their window whose revocation GitLab has not accepted: each is
+   *  still live at GitLab until GitLab's own expiry, the next midnight UTC. */
+  minted_revocations_failed: number;
+  /** Reach per granted project, GitLab's answer (GRPH-2863). `reason` is null when
+   *  `reachable`; an `unreachable` project says why, never an empty pipeline list. */
+  projects?: { project_id: string; repo_url: string; reach: string; reason: string | null }[];
+}
+/** POST /api/settings/installations/{id}/gitlab/rotate. Rotation names the current token by
+ *  its fingerprint; without `token`, GitLab rotates the stored token itself. */
+export interface GitLabRotateBody { current_fingerprint: string; token?: string }
+/** POST /api/settings/installations/gitlab — the box-held GitLab consent (GRPH-2861). The
+ *  group, the projects and the token are all mandatory; GitLab checks the token's kind and
+ *  the service account's membership of each project before anything is saved. */
+export interface GitLabConsentBody {
+  group: string;
+  projects: { project_id: string; repo_url: string }[];
+  token: string;
+  base_url?: string;
+  account_label?: string;
+}
+/** `catalog.state` is `unknown` until a pull succeeds and after one fails; the cached rows are
+ *  still listed then, so an empty shelf under `unknown` is not "nothing installed". */
+/** POST /api/settings/installations/origin-app. `private_key` is sent once and never read back. */
+export interface OriginAppInstallBody {
+  app_id: string; origin_installation_id: string; private_key: string; account_label?: string;
+}
+export interface InstallationsPage {
+  catalog: { state: "known" | "unknown"; reason: string | null; revision: number | null;
+             pulled_at: string | null; failed_at: string | null };
+  shelves: Record<string, InstallationView[]>;
+  other: InstallationView[];
 }
 export interface GitHubAppManifest {
   url: string; manifest: Record<string, unknown>; state: string;
@@ -273,6 +389,16 @@ export function errorDetail(status: number, body: string): string {
       : `the API returned an unreadable ${status} response`;
   }
   return t.split("\n")[0].slice(0, 200);
+}
+
+/** The registry rule a refused request names (`rule_id` in the JSON body), or null. */
+export function refusalRule(e: unknown): string | null {
+  try {
+    const body = JSON.parse(e instanceof Error ? e.message : "") as { rule_id?: unknown };
+    return typeof body.rule_id === "string" ? body.rule_id : null;
+  } catch {
+    return null;
+  }
 }
 
 async function refresh(): Promise<boolean> {
@@ -355,6 +481,18 @@ async function requestText(path: string, retry = true): Promise<string> {
   return res.text();
 }
 
+/** One row of POST /documents/citations/resolve. `unresolved` is a finished check. */
+export interface DiagramCitation {
+  token: string;
+  status: "resolved" | "unresolved";
+  reason: string;
+}
+
+/** The whole document's citations, in the order sent. Empty means the document had none. */
+export interface DiagramCitationBatch {
+  citations: DiagramCitation[];
+}
+
 /** GRPH-1529: what `POST /items/{id}/answer` says about who answered and whether a drain is live. */
 export interface AnswerWaitResult {
   answered_by?: string;
@@ -396,6 +534,9 @@ export interface ProjectLinkView extends ProjectLink {
   /** `out` when this project is the source; `in` when it is the target. */
   direction: "out" | "in";
 }
+
+/** The three things an upstream report can be about (GRPH-P87). */
+export type UpstreamComponent = "grph" | "gbc" | "gbr";
 
 export const api = {
   async login(email: string, password: string): Promise<User> {
@@ -440,8 +581,9 @@ export const api = {
     return this.me();
   },
   async logout() {
-    // Best-effort server-side revocation (AL-59): bumps token_version so this
-    // session's refresh token can't outlive the logout. Clear locally regardless.
+    // Best-effort server-side revocation (AL-59): bumps token_version and revokes every
+    // session row (GRPH-P137), so no refresh token outlives the logout. Clear locally
+    // regardless.
     try {
       await request<void>("/auth/logout", { method: "POST" }, false);
     } catch {
@@ -563,6 +705,10 @@ export const api = {
     if (user) q.set("user", user);
     return request<LiveBoard>(`/live?${q.toString()}`);
   },
+  liveRooms: (projectId: string) =>
+    request<LiveRooms>(`/live/rooms?${new URLSearchParams({ project_id: projectId }).toString()}`),
+  liveStages: (projectId: string) =>
+    request<LiveStages>(`/live/stages?${new URLSearchParams({ project_id: projectId }).toString()}`),
   mintFleetKey: (body: { project_id: string; role: string; wave: string; label?: string }) =>
     request<{ id: string; plaintext: string; role: string; wave: string; prefix: string }>(
       "/fleet/keys", { method: "POST", body: JSON.stringify(body) }),
@@ -717,6 +863,18 @@ export const api = {
       { method: "POST" }),
   removeMachine: (id: string) =>
     request<void>(`/machines/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  /** GRPH-P137 Sessions: the caller's sign-ins, newest first, with live-key counts. */
+  sessions: () => request<Session[]>("/auth/sessions"),
+  /** Sign out ONE session (a Settings row). 404 for a session that is not the caller's. */
+  revokeSession: (id: string) =>
+    request<void>(`/auth/sessions/${encodeURIComponent(id)}/revoke`, { method: "POST" }),
+  /** GRPH-2763: one test through that machine's bridge. `reachable: false` comes back at
+   *  once and leaves the last stored result alone. */
+  testMachineHarness: (id: string, name: string) =>
+    request<HarnessTestResult>(
+      `/machines/${encodeURIComponent(id)}/harnesses/${encodeURIComponent(name)}/test`,
+      { method: "POST" },
+    ),
   tagCheck: (tag: string) =>
     request<{ tag: string; available: boolean; reason: string }>(
       `/projects/tag-check?tag=${encodeURIComponent(tag)}`,
@@ -752,6 +910,12 @@ export const api = {
   deployments: (orgId: string) => request<Deployment[]>(`/orgs/${orgId}/deployments`),
   orgOverview: (orgId: string) => request<OrgOverview>(`/orgs/${orgId}/overview`),
   orgGitops: (orgId: string) => request<GitopsView>(`/orgs/${orgId}/gitops`),
+  /** GRPH-2726: the org default every inheriting project's watcher opt-in follows. Owner or admin. */
+  setOrgWatcherOptIn: (orgId: string, on: boolean) =>
+    request<{ on: boolean }>(`/orgs/${encodeURIComponent(orgId)}/watcher-opt-in-on-approval`, {
+      method: "PUT",
+      body: JSON.stringify({ on }),
+    }),
   updateOrgGitops: (orgId: string, body: GitopsPatch) =>
     request<GitopsView>(`/orgs/${orgId}/gitops`, {
       method: "PATCH",
@@ -770,6 +934,21 @@ export const api = {
   httpsStopUsing: () => request<HttpsStatus>("/https/certificate", { method: "DELETE" }),
   httpsRedirect: (enabled: boolean) =>
     request<HttpsStatus>("/https/redirect", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  httpsSignin: (address: string) =>
+    request<HttpsStatus>("/https/signin", { method: "PUT", body: JSON.stringify({ address }) }),
+  // GRPH-3070, P148 Approval: the page a signed-in person approves an MCP client on.
+  oauthDescribe: (req: OAuthAuthorizeRequest) =>
+    request<OAuthConsent>("/oauth/authorize/request", { method: "POST", body: JSON.stringify(req) }),
+  oauthApprove: (req: OAuthAuthorizeRequest, projectId: string, access: OAuthAccess) =>
+    request<{ redirect_to: string }>("/oauth/authorize", {
+      method: "POST", body: JSON.stringify({ ...req, project_id: projectId, access }),
+    }),
+  oauthDeny: (req: OAuthAuthorizeRequest) =>
+    request<{ redirect_to: string }>("/oauth/authorize/deny", { method: "POST", body: JSON.stringify(req) }),
+  /** GRPH-3076: connected MCP clients the signed-in person may manage, and ending one. */
+  oauthConnections: () => request<{ connections: OAuthConnection[] }>("/oauth/connections"),
+  endOAuthConnection: (id: string) =>
+    request<{ ended: string }>(`/oauth/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
   httpsRemoveName: (name: string) =>
     request<HttpsStatus>(`/https/names/${encodeURIComponent(name)}`, { method: "DELETE" }),
   // `refresh` bypasses the server's one-minute cache (the Check button).
@@ -855,6 +1034,32 @@ export const api = {
   // The org's own GitHub App (GRPH-2631). One App for the whole box, so none of these takes a
   // project id. The private key is write-only: no method here reads one back.
   githubApp: () => request<GitHubAppView>("/settings/github-app"),
+  installations: () => request<InstallationsPage>("/settings/installations"),
+  installationsPull: () =>
+    request<InstallationsPage>("/settings/installations/pull", { method: "POST" }),
+  /** Install the Origin App on this box (GRPH-2866/2867). One test token is minted with the
+   *  uploaded key before anything is saved; a failed mint saves nothing. The key is
+   *  write-only: nothing returns it. */
+  installOriginApp: (body: OriginAppInstallBody) =>
+    request<InstallationsPage>("/settings/installations/origin-app", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  /** The box-held GitLab consent (GRPH-2861): a new GitLab installation held by this box.
+   *  A missing field, a token that is not a service account's, or a project the account is
+   *  not a member of is refused with 422 naming it, and nothing is saved. */
+  gitlabConsent: (body: GitLabConsentBody) =>
+    request<InstallationsPage>("/settings/installations/gitlab", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  /** Rotate a box-held GitLab service-account token (GRPH-2859). Refused with 409 unless
+   *  `current_fingerprint` is the stored token's. */
+  rotateGitLabToken: (installationId: string, body: GitLabRotateBody) =>
+    request<InstallationsPage>(
+      `/settings/installations/${encodeURIComponent(installationId)}/gitlab/rotate`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   githubAppManifest: (body: { org: string; name: string }) =>
     request<GitHubAppManifest>("/settings/github-app/manifest", {
       method: "POST",
@@ -873,6 +1078,13 @@ export const api = {
     request<UsageAggregate>(`/usage?range_days=${rangeDays}`),
   usageCsv: (rangeDays = 30) =>
     requestText(`/usage?range_days=${rangeDays}&format=csv`),
+  /** The auditor export (GRPH-P97 §4) for `[start, end)` by merge time, as the file's text.
+   *  Owner or admin only (GRPH-3131); anyone else gets a 403. */
+  auditExport: (projectId: string, start: string, end: string, format: AuditExportFormat) =>
+    requestText(
+      `/projects/${encodeURIComponent(projectId)}/audit-export?start=${encodeURIComponent(start)}` +
+        `&end=${encodeURIComponent(end)}&format=${format}`,
+    ),
   // Is this box paying to reload models between calls? The reading behind
   // OLLAMA_KEEP_ALIVE — see the panel for why the setting is not a field.
   modelLoads: (projectId: string) =>
@@ -1081,6 +1293,21 @@ export const api = {
     const q = new URLSearchParams({ project_id: projectId, from: day(from), to: day(to) });
     return request<import("@/lib/types").ImpactReport>(`/harness/impact?${q.toString()}`);
   },
+  /** GRPH-2984: the Flow page for the last `days` days, with its filters and comparison. */
+  flowPage: (projectId: string, query: import("@/lib/types").FlowPageQuery) => {
+    const end = new Date();
+    const start = new Date(end.getTime() - query.days * 86_400_000);
+    const q = new URLSearchParams({ project_id: projectId, start: start.toISOString(), end: end.toISOString() });
+    for (const k of ["prd", "line", "kind", "compare", "at", "label"] as const) {
+      const v = query[k];
+      if (v) q.set(k, v);
+    }
+    return request<import("@/lib/types").FlowPage>(`/flow?${q.toString()}`);
+  },
+  /** GRPH-2984: one item's timeline, as the slowest-items table opens it. */
+  flowItem: (projectId: string, itemKey: string) =>
+    request<import("@/lib/types").FlowItemTimeline>(
+      `/flow/items/${encodeURIComponent(itemKey)}?${new URLSearchParams({ project_id: projectId }).toString()}`),
   /** GRPH-P108: the open bench request, else the latest, else null. */
   benchRequest: (projectId: string) =>
     request<{ request: import("@/lib/types").BenchRequest | null }>(
@@ -1116,6 +1343,8 @@ export const api = {
   harnessLadder: (projectId: string) =>
     request<import("@/lib/types").HarnessLadder>(
       `/harness/ladder?project_id=${encodeURIComponent(projectId)}`),
+  itemPieces: (itemId: string) =>
+    request<import("@/lib/types").ItemPieces>(`/items/${encodeURIComponent(itemId)}/pieces`),
   harnessRouting: (itemId: string) =>
     request<import("@/lib/types").HarnessRoutingReason>(`/harness/routing/${encodeURIComponent(itemId)}`),
   harnessRecommendations: (projectId: string, opts: { windowDays?: number; orgId?: string } = {}) => {
@@ -1196,15 +1425,23 @@ export const api = {
       body: JSON.stringify({ action_id: actionId }),
     }),
   /** Blocker actions (GRPH-1137). `undoBlocker` reverses the newest one on the item. */
-  answerBlocker: (itemId: string, option: string) =>
+  /** `saysSame` answers "do you say the same as the recommendation?" on a question to be answered first. */
+  answerBlocker: (itemId: string, option: string, saysSame?: boolean) =>
     request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
       method: "POST",
-      body: JSON.stringify({ option }),
+      body: JSON.stringify({ option, ...(saysSame === undefined ? {} : { says_same: saysSame }) }),
     }),
-  answerBlockerText: (itemId: string, text: string) =>
+  answerBlockerText: (itemId: string, text: string, saysSame?: boolean) =>
     request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
       method: "POST",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, ...(saysSame === undefined ? {} : { says_same: saysSame }) }),
+    }),
+  /** Accept an arbiter's recommendation as the person's own answer (GRPH-3111). `questionVersion`
+   *  is the version this page showed; the server checks it when Accept is pressed. */
+  acceptRuling: (itemId: string, rulingId: number, questionVersion: string | undefined) =>
+    request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
+      method: "POST",
+      body: JSON.stringify({ accept_ruling: rulingId, question_version: questionVersion }),
     }),
   blockerAction: (itemId: string, action: "unblock" | "escalate" | "release-claim") =>
     request<unknown>(`/items/${encodeURIComponent(itemId)}/${action}`, { method: "POST" }),
@@ -1288,6 +1525,14 @@ export const api = {
     }),
   revokeApiKey: (id: string) => request<void>(`/api-keys/${id}`, { method: "DELETE" }),
 
+  /** One check for every diagram citation in a document (GRPH-2705). A non-2xx is
+   *  "could not check", which the caller must not read as resolved or unresolved. */
+  resolveDiagramCitations: (projectId: string, citations: string[]) =>
+    request<DiagramCitationBatch>("/documents/citations/resolve", {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId, citations }),
+    }),
+
   prds: (projectId?: string) =>
     request<PrdSummary[]>(`/prds${projectId ? `?project_id=${projectId}` : ""}`),
   prd: (id: string) => request<Prd>(`/prds/${id}`),
@@ -1338,10 +1583,21 @@ export const api = {
     }),
   updatePrd: (id: string, body: { title?: string; status?: PrdStatus; body?: string }) =>
     request<Prd>(`/prds/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
+  requestRebaseline: (id: string, body: { reason_type: string; reason: string }) =>
+    request<Prd>(`/prds/${encodeURIComponent(id)}/rebaseline`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   prdVersions: (id: string) => request<PrdVersion[]>(`/prds/${id}/versions`),
   // The Specs library (GRPH-1318). One list. The text filter is not this call.
   specLibrary: (projectId: string) =>
     request<SpecLibrary>(`/specs/library?project_id=${encodeURIComponent(projectId)}`),
+  /** Full-text search over the library (GRPH-3000): the REST form of `search_docs`. No
+   *  `kinds` means the server default, PRD baselines and draft PRDs. */
+  specSearch: (projectId: string, q: string, kinds: SpecSearchKind[] = []) =>
+    request<SpecSearch>(
+      `/specs/search?project_id=${encodeURIComponent(projectId)}&q=${encodeURIComponent(q)}` +
+        (kinds.length ? `&kinds=${encodeURIComponent(kinds.join(","))}` : "")),
   // The Spec reader (GRPH-1319). Writes go to the services that own each record.
   specPrd: (projectId: string, id: string) =>
     request<SpecPrdFacts>(`/specs/prds/${id}?project_id=${encodeURIComponent(projectId)}`),
@@ -1351,6 +1607,20 @@ export const api = {
     request<SpecPreamble>("/specs/preamble", {
       method: "PUT",
       body: JSON.stringify({ project_id: projectId, body, cites_prd_id: citesPrdId }),
+    }),
+  /** One reference document for the reader (GRPH-2998). Read-only; 404 outside this project. */
+  specDocument: (projectId: string, docId: string) =>
+    request<SpecReferenceDocument>(
+      `/specs/documents/${encodeURIComponent(docId)}?project_id=${encodeURIComponent(projectId)}`),
+  /** The contract on one project link, as `get_contract` returns it. Either end may read it. */
+  linkContract: (linkId: string) =>
+    request<SpecContract>(`/project-links/${encodeURIComponent(linkId)}/contract`),
+  /** Write the contract on a link (GRPH-3014). The owning end stores a version; the linking
+   *  end files the text as a fix on the owner, and `filed` names that item. */
+  putLinkContract: (linkId: string, body: string) =>
+    request<ContractWriteResult>(`/project-links/${encodeURIComponent(linkId)}/contract`, {
+      method: "PUT",
+      body: JSON.stringify({ body }),
     }),
   specDesignSet: (setId: string) => request<SpecDesignSet>(`/specs/design-sets/${setId}`),
   compileScreen: (setId: string, screen?: string) =>
@@ -1733,10 +2003,11 @@ export const api = {
     request<ReindexStatus>(`/platform/reindex${projectQuery(projectId)}`),
   saveProviders: (projectId: string, body: { active_chat_provider?: string; providers?: Record<string, ProviderConfigUpdate> }) =>
     request<PlatformConfig>(`/platform${projectQuery(projectId)}`, { method: "PATCH", body: JSON.stringify(body) }),
-  githubConnect: (projectId: string, account: string, repo: string) =>
-    request<PlatformConfig>(`/platform/github/connect${projectQuery(projectId)}`, { method: "POST", body: JSON.stringify({ account, repo }) }),
-  githubDisconnect: (projectId: string) =>
-    request<PlatformConfig>(`/platform/github/disconnect${projectQuery(projectId)}`, { method: "POST" }),
+  /** The installations granted onto one project (GRPH-P136). GitHub is connected for a
+   *  project only when a GitHub installation is listed here — never from the old
+   *  `github_connected` / `github_account` strings, which no longer have a form. */
+  projectInstallations: (projectId: string) =>
+    request<{ project_id: string; installations: InstallationView[] }>(`/platform/installations${projectQuery(projectId)}`),
   gdriveConnect: (projectId: string, account: string, folder: string) =>
     request<PlatformConfig>(`/platform/gdrive/connect${projectQuery(projectId)}`, { method: "POST", body: JSON.stringify({ account, folder }) }),
   gdriveDisconnect: (projectId: string) =>
@@ -1751,8 +2022,12 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
-  runSyncStorage: (projectId: string) =>
-    request<SyncStorageStatus>(`/platform/sync-storage/run${projectQuery(projectId)}`, { method: "POST" }),
+  /** `exportPaths` names export-only files a person chose to export again over a store edit. */
+  runSyncStorage: (projectId: string, exportPaths?: string[]) =>
+    request<SyncStorageStatus>(`/platform/sync-storage/run${projectQuery(projectId)}`, {
+      method: "POST",
+      ...(exportPaths && exportPaths.length ? { body: JSON.stringify({ export: exportPaths }) } : {}),
+    }),
   // The box's publish destination (GRPH-1761). One pair for the deployment. The org admin
   // owns it while the box is linked; this save is the unlinked local path and branch.
   saveDestination: (body: { path: string; branch: string }) =>
@@ -1837,14 +2112,26 @@ export const api = {
       `/projects/${encodeURIComponent(id)}/links/${encodeURIComponent(linkId)}`,
       { method: "DELETE" },
     ),
-  setPublishToOrg: (id: string, body: { specs?: boolean; item_digests?: boolean }) =>
+  setPublishToOrg: (id: string, body: { specs?: boolean; item_digests?: boolean; stack_health?: boolean }) =>
     request<Project>(`/projects/${id}/publish-to-org`, { method: "PUT", body: JSON.stringify(body) }),
-  /** GRPH-2406: new approvals start opted in to the standing watcher. Owner or admin; changes no existing PRD. */
-  setWatcherOptInOnApproval: (id: string, on: boolean) =>
+  /** GRPH-2406, GRPH-2726: the project's override for opting new approvals in to the standing watcher —
+   * true, false, or null to inherit the org default. Owner or admin; changes no existing PRD. */
+  setWatcherOptInOnApproval: (id: string, on: boolean | null) =>
     request<Project>(`/projects/${encodeURIComponent(id)}/watcher-opt-in-on-approval`, {
       method: "PUT",
       body: JSON.stringify({ on }),
     }),
+  /** GRPH-3110: the arbiter switch and the questions it is started for. */
+  arbiter: (id: string) => request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`),
+  /** GRPH-3110: turn the arbiter on or off. Owner or admin, signed in; an API key is refused. */
+  setArbiter: (id: string, on: boolean) =>
+    request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`, {
+      method: "PUT",
+      body: JSON.stringify({ on }),
+    }),
+  /** GRPH-3112: the agreement numbers, per question kind. */
+  rulingsSummary: (id: string) =>
+    request<RulingsSummary>(`/projects/${encodeURIComponent(id)}/rulings/summary`),
   members: (id: string) => request<Member[]>(`/projects/${id}/members`),
 
   chat: (message: string, projectId?: string) =>
@@ -1931,7 +2218,9 @@ export const api = {
 
   // ── upstream "report an issue with Graphban" ───────────────────────
   upstreamConfig: () => request<{ enabled: boolean; target: string }>("/reports/upstream"),
-  upstreamReport: (body: { type: string; title: string; detail?: string }) =>
+  // `component` is required by the route (grph | gbc | gbr) — it names what the report is
+  // about; a missing or unknown one answers 400 and nothing is sent.
+  upstreamReport: (body: { component: UpstreamComponent; type: string; title: string; detail?: string }) =>
     request<{ ok: boolean; request_id: string | null; duplicates: unknown[] }>("/reports/upstream", {
       method: "POST",
       body: JSON.stringify(body),
@@ -2048,8 +2337,9 @@ export interface SpecPreamble {
   id: string;
   version: number;
   title: string;
-  cites_prd_id: string;
-  prd_hash: string;
+  /** Null when the preamble cites no PRD; `prd_hash` is then null too. */
+  cites_prd_id: string | null;
+  prd_hash: string | null;
   content_hash: string;
   created_by: string;
   sections: { heading: string; text: string }[];
@@ -2088,6 +2378,49 @@ export interface SpecLibraryPreamble {
   version: number;
   content_hash: string;
 }
+/** One reference document as the reader shows it (GRPH-2998). `body` is the text only when it
+ *  hashes to the row; `sections` is what the row holds either way. `history` is every version
+ *  of this title, oldest first; `current` marks the newest and `id` opens that version. */
+export interface SpecReferenceDocument {
+  id: string;
+  kind: "reference";
+  title: string;
+  version: number;
+  content_hash: string;
+  created_by: string;
+  sections: { heading: string; text: string }[];
+  body_state: SpecBodyState;
+  body: string | null;
+  history: { id: string; version: number; content_hash: string; created_by: string; current: boolean }[];
+  /** GRPH-3008: what cites this document (any version). Null while the citation table is not
+   *  built. Older servers leave both out. */
+  cited_by?: CitedBy[] | null;
+  cited_by_state?: CitedByState;
+}
+
+/** The contract on a project link, as `get_contract` returns it. `attached` false is "this link
+ *  carries no contract" with a `reason`, and every document field is then null. The read
+ *  carries the governing version only. `project_id` is the owning project. */
+export interface SpecContract {
+  attached: boolean;
+  reason: string;
+  id: string | null;
+  version: number | null;
+  content_hash: string | null;
+  body: string | null;
+  project_id: string | null;
+  link_id: string | null;
+}
+
+/** What `PUT /project-links/{id}/contract` replies (GRPH-3014). `edited` is a new version
+ *  stored by the owner; `filed` is the fix a proposal from the linking side became, else null. */
+export interface ContractWriteResult {
+  edited: boolean;
+  reason: string;
+  contract: SpecContract;
+  filed: { id: string; project_id: string; title: string } | null;
+}
+
 
 /** A set-constraints row or a screen-prompt row. `status` is acceptance, or the prompt word. */
 export interface SpecLibraryDocument {
@@ -2101,6 +2434,23 @@ export interface SpecLibraryDocument {
   set_status: string;
 }
 
+/** A reference document or a link contract on the Specs list (GRPH-2997). No body. A
+ *  reference's `prd_id` is the key of the PRD it is filed against, or null (GRPH-2999). A
+ *  contract carries its link's ends and `owner`, true when this project holds the document. */
+export type SpecLibraryOtherDocument =
+  | { kind: "reference"; id: string; title: string; version: number; content_hash: string; prd_id: string | null }
+  | {
+      kind: "contract";
+      id: string;
+      title: string;
+      version: number;
+      content_hash: string;
+      link_id: string;
+      from_project_id: string;
+      to_project_id: string;
+      owner: boolean;
+    };
+
 /** The Specs page's one read. `conflict_ids` is sync conflicts only, not export or read failures. */
 export interface SpecLibrary {
   prds: SpecLibraryPrd[];
@@ -2109,6 +2459,41 @@ export interface SpecLibrary {
   conflict_ids: string[];
   /** Specs whose home is another deployment (GRPH-1677): read-only here. Absent on an older box. */
   remote_prds?: SpecLibraryRemotePrd[];
+  /** Reference documents and link contracts (GRPH-2997). Absent on an older box. */
+  documents_other?: SpecLibraryOtherDocument[];
+}
+
+/** What `GET /specs/search` can be asked to search (GRPH-3000). `prd` is PRD baselines and
+ *  `draft` is draft PRDs. `preamble`, `reference` and `contract` are searched only when named. */
+export type SpecSearchKind = "prd" | "draft" | "design" | "preamble" | "reference" | "contract";
+
+/** One search hit. `kind` says what the text is, so a reference document or a contract is
+ *  never read as the spec. A PRD hit carries `prd_id` and `prd_key` (the key its row shows);
+ *  any other hit carries `document_id`, and a contract hit its `link_id`. `heading` is the
+ *  section the reader opens at, empty for text before the first heading. */
+export interface SpecSearchHit {
+  kind: string;
+  status: string;
+  heading: string;
+  text: string;
+  match: "vector" | "text";
+  score: number;
+  source_id: string;
+  title?: string;
+  prd_id?: string;
+  prd_key?: string;
+  document_id?: string;
+  link_id?: string;
+}
+
+export interface SpecSearch {
+  results: SpecSearchHit[];
+  /** The kinds the server searched. */
+  kinds: string[];
+  /** Text matches `top_k` left out. */
+  text_matches_cut: number;
+  /** Set when nothing matched: what was excluded, in the server's words. */
+  note?: string;
 }
 
 /** A spec owned by another deployment. `home` names it; `version` is the published hash. */
@@ -2135,6 +2520,22 @@ export interface SyncReport {
   in_sync: number;
   /** Files the box could not read (permissions, corrupt bytes). Not conflicts, never blank bodies. */
   read_failures?: SyncReadFailure[];
+  /** Export-only files (everything but PRDs/) a person edited in the store: not imported, and
+   * not written over until a person exports them again (GRPH-3022). */
+  store_changed?: SyncStoreChanged[];
+}
+
+export interface SyncStoreChanged {
+  path: string;
+  id: string;
+  kind: string;
+  title: string;
+  version: number;
+  ledger_hash: string;
+  file_hash: string | null;
+  /** Why the file could not be read, when it could not; empty otherwise. */
+  error: string;
+  state: "changed in the store, not imported";
 }
 
 export interface SyncReadFailure {
@@ -2145,7 +2546,7 @@ export interface SyncReadFailure {
   prd_id: string | null;
 }
 
-/** One sync-storage path fact. `ok` false means the box cannot read it; `error` says why. */
+/** One sync-storage path fact. `ok` false means the box cannot use it; `error` says why. */
 export interface SyncPathFact {
   path: string;
   /** False: the default under SYNC_DIR is in effect. */
@@ -2155,6 +2556,9 @@ export interface SyncPathFact {
   error: string;
   /** Folder only: where this project's files go, `<folder>/<project>`. */
   project_path?: string;
+  /** Blob directory only: the default does not exist yet, and the first stored file creates it.
+   *  `ok` is true then. Absent from a box older than GRPH-3155. */
+  created_on_first_store?: boolean;
 }
 
 export type RowSyncState =
@@ -2196,7 +2600,17 @@ export interface PublishDestination {
   code_remote_match: { checked: boolean; projects: { project_id: string; repo_url: string }[] };
 }
 
+/** The adapter that holds this box's documents (GRPH-3018), picked by `SPEC_STORE`: `local` or
+ * `s3`. `endpoint` and `bucket` are present for `s3` only. It never carries a credential. */
+export interface SyncStoreFact {
+  adapter: string;
+  endpoint?: string;
+  bucket?: string;
+}
+
 export interface SyncStorageStatus {
+  /** Omitted when this response did not name the store. That is "not reported", not local. */
+  store?: SyncStoreFact;
   folder: SyncPathFact;
   blob_dir: SyncPathFact;
   index: { available: boolean; reason: string; chunks: number | null; mode: "vector" | "lexical" | null };
@@ -2248,4 +2662,49 @@ export interface ConflictDetail {
   file_name: string;
   byte_length: number;
   path: string;
+}
+
+/** An MCP client's authorization request, as the approval page read it from its web address
+ *  (GRPH-3070). Passed back unchanged with the person's choice. */
+export interface OAuthAuthorizeRequest {
+  client_id: string;
+  redirect_uri: string;
+  response_type: string;
+  scope: string;
+  state: string | null;
+  code_challenge: string | null;
+  code_challenge_method: string | null;
+  resource: string | null;
+}
+
+export type OAuthAccess = "read" | "write";
+
+/** One connected MCP client (GRPH-3076): every row listed, the caller can end. */
+export interface OAuthConnection {
+  id: string;
+  client_id: string;
+  client_name: string;
+  user_id: string;
+  user_name: string;
+  project_id: string;
+  project_name: string;
+  access: OAuthAccess;
+  scope: string;
+  created_at: string | null;
+  last_used_at: string | null;
+  approved_by_you: boolean;
+}
+
+/** What the approval page shows. `client_name` is the client's own and never verified. */
+export interface OAuthConsent {
+  client_id: string;
+  client_name: string;
+  client_name_verified: false;
+  client_name_note: string;
+  client_uri: string | null;
+  redirect_uri: string;
+  scopes_requested: string[];
+  write_offered: boolean;
+  default_access: OAuthAccess;
+  projects: { id: string; name: string; tag: string; can_write: boolean }[];
 }

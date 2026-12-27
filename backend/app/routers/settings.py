@@ -18,20 +18,23 @@ only fail.
 """
 from __future__ import annotations
 
+import dataclasses
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app import errors
 from app.config import settings
 from app.db import get_db
-from app.models import User
+from app.models import Installation, User
 from app.security.deps import get_current_user
 from app.services import events as events_svc
-from app.services import github_app, logexport
+from app.services import github_app, gitlab, installation_sync, logexport, origin_app
+from app.services import linear as linear_svc
+from app.services import projects as projects_svc
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
@@ -148,6 +151,25 @@ def get_log_export_sample(redact_summaries: bool | None = None,
     return {"sample": logexport.sample_record(db, red), "redaction": red.dict()}
 
 
+# ---- Key idle windows (GRPH-P137 "Idle expiry and renewal") --------------------------------
+
+
+@router.get("/key-idle")
+def get_key_idle(user: User = Depends(get_current_user)):
+    """The box's idle windows: how long an agent key and a person's or the org's key may go
+    unused before they are revoked, and when the owner is told. Read-only here — the agent
+    window is the deployment's `AGENT_KEY_IDLE_HOURS` (12 or 24), set where the box is run.
+
+    Any signed-in person may read it, hosted included: it is how long THEIR keys live."""
+    del user
+    from app.security import apikey
+
+    return {"agent_key_idle_hours": settings.agent_key_idle_hours,
+            "agent_key_idle_hours_choices": [12, 24],
+            "owner_key_idle_days": apikey.OWNER_IDLE_DAYS,
+            "owner_key_notice_days": apikey.OWNER_NOTICE_DAYS}
+
+
 # ---- The org's GitHub App (GRPH-2631, PRD-134) ----------------------------------------------
 
 APP_HOSTED_REFUSED = ("This is a hosted instance: its operator connects the box's GitHub App, "
@@ -162,8 +184,11 @@ class AppManifestIn(BaseModel):
     that could widen it would defeat the point of the App being the least drains need.
     """
 
-    org: str
+    #: Blank when `account` is "user": the App is created under the signed-in personal account.
+    org: str = ""
     name: str
+    #: "org" (default) or "user" — a personal account (GRPH-3051).
+    account: str = "org"
 
 
 class AppKeyIn(BaseModel):
@@ -193,11 +218,12 @@ def start_github_app_manifest(body: AppManifestIn, db: Session = Depends(get_db)
     box prepared. That is what keeps a self-hosted box from holding a key someone else owns.
     """
     try:
-        out = github_app.manifest(db, org=body.org, name=body.name, started_by=user.id)
+        out = github_app.manifest(db, org=body.org, name=body.name, started_by=user.id,
+                                  account=body.account)
     except github_app.GitHubAppError as exc:
         raise HTTPException(422, str(exc)) from None
     events_svc.record_user(db, user, action="github_app_manifest", target_type="deployment",
-                           target_id=github_app.SINGLETON_ID, meta={"org": body.org})
+                           target_id=github_app.SINGLETON_ID, meta={"org": body.org, "account": body.account})
     db.commit()
     return out
 
@@ -273,3 +299,452 @@ def disconnect_github_app(db: Session = Depends(get_db), user: User = Depends(_o
                            target_id=github_app.SINGLETON_ID, meta={})
     db.commit()
     return github_app.view(db)
+
+
+# ---- installations (GRPH-2846 / GRPH-P136 "The installation") ------------------------------
+
+@router.get("/installations")
+def get_installations(db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """The installations on this box by shelf, with what the box knows about the org's catalog.
+
+    Reads the cache; it does not call the console. `catalog.state` is `unknown` until a pull
+    succeeds and after one fails, with the reason, and the cached rows are still listed."""
+    del user
+    return installation_sync.catalog_view(db)
+
+
+@router.post("/installations/pull")
+def pull_installations(db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Pull the org's catalog once.
+
+    Always 200 with the same view: a pull that failed is `unknown` with its reason and the
+    installations that were there before, never an error page and never an empty shelf."""
+    out = installation_sync.pull_catalog(db)
+    events_svc.record_user(db, user, action="installations_pulled", target_type="deployment",
+                           target_id=installation_sync.CATALOG_ID,
+                           meta={"state": out["catalog"]["state"],
+                                 "reason": out["catalog"]["reason"]})
+    db.commit()
+    return out
+
+
+class InstallationIn(BaseModel):
+    """A local save of one installation (GRPH-2848). `installation_id` edits an existing row."""
+
+    connector: str
+    shelf: str
+    account_label: str = ""
+    permissions: list[str] = []
+    holder: str = "box"
+    local_copy: bool = False
+    grants: list[dict] = []
+    installation_id: str | None = None
+
+
+#: What a save says when it would leave a box-held Origin installation with no App key.
+ORIGIN_NEEDS_TEST_MINT = (
+    "a box-held Origin installation is saved with its Origin App key, after one test token "
+    "mint succeeds. Send the app id, the Origin installation id and the private key to "
+    "POST /api/settings/installations/origin-app; nothing was saved here.")
+
+
+@router.post("/installations")
+def save_installation(body: InstallationIn, db: Session = Depends(get_db),
+                      user: User = Depends(_operator)):
+    """Save one installation on this box and return the installations view.
+
+    A connector this box does not know is refused with 422 and the refusal names it; nothing
+    is written. A cached catalog row whose connector this box does not know is read-only:
+    saving over it is refused with 409, naming the connector. A box-held `origin`
+    installation whose App key this box does not hold is refused with 422: that installation
+    is saved by the Origin App install, after its test mint (GRPH-2866)."""
+    if (body.connector.strip() == "origin" and body.holder == "box"
+            and not (body.installation_id
+                     and origin_app.holds_key(db, body.installation_id))):
+        raise errors.Refused(422, ORIGIN_NEEDS_TEST_MINT,
+                             rule_id="installation.origin_test_mint")
+    try:
+        inst = projects_svc.save_installation(
+            db, connector=body.connector, shelf=body.shelf, account_label=body.account_label,
+            permissions=body.permissions, holder=body.holder, local_copy=body.local_copy,
+            grants=body.grants, installation_id=body.installation_id)
+    except projects_svc.ReadOnlyInstallation as exc:
+        db.rollback()
+        raise errors.Refused(409, str(exc),
+                             rule_id="installation.unsupported_read_only") from None
+    except ValueError as exc:  # UnknownConnector names the connector in its message
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    events_svc.record_user(db, user, action="installation_saved", target_type="installation",
+                           target_id=inst.id,
+                           meta={"connector": inst.connector, "shelf": inst.shelf})
+    db.commit()
+    return installation_sync.catalog_view(db)
+
+
+# ---- publishing an installation (GRPH-2852 / GRPH-P136 "Publishing and pulling") -----------
+
+def _result(obj) -> dict:
+    return dataclasses.asdict(obj)
+
+
+class PublishIn(BaseModel):
+    """`over_current`: after a `stale_base_hash`, publish this box's change over the console's
+    version. Without it a refused publish is never pushed again."""
+
+    over_current: bool = False
+
+
+#: What publishing the Linear row says when this box holds no Linear link to seat.
+LINEAR_NOT_LINKED = "this box has no Linear link to publish; connect Linear on this box first"
+
+
+@router.post("/installations/linear/publish")
+def publish_linear_installation(body: PublishIn | None = None, db: Session = Depends(get_db),
+                                user: User = Depends(_operator)):
+    """Publish this box's Linear link to the org's catalog (GRPH-P136 "Linear on the record").
+
+    The row is seated from the link this box already holds — workspace, the linked teams as
+    grants, the token's fingerprint — with no call to Linear, then published like any other
+    row. The Linear token is not sent: the catalog row carries no secret, no credential call
+    is made, and the token stays on this box. Registered before the generic publish route, so
+    `linear` is never read as an installation id."""
+    inst = linear_svc.seat_installation(db)
+    elsewhere = linear_svc.held_elsewhere_row(db) if inst is None else None
+    if elsewhere is not None:
+        # The token is another deployment's: this one offers no action on its row (GRPH-2882).
+        db.rollback()
+        out = installation_sync.PublishResult(
+            status="refused", reason=linear_svc.HELD_ELSEWHERE,
+            detail=linear_svc.held_elsewhere_detail(linear_svc.holding_deployment(db, elsewhere)))
+    elif inst is None:
+        db.rollback()
+        out = installation_sync.PublishResult(status="refused", reason="linear_not_linked",
+                                              detail=LINEAR_NOT_LINKED)
+    else:
+        db.commit()
+        out = installation_sync.publish_installation(
+            db, installation_id=inst.id, over_current=bool(body and body.over_current))
+    events_svc.record_user(db, user, action="installation_published",
+                           target_type="installation", target_id=out.id or "linear",
+                           meta={"status": out.status, "reason": out.reason,
+                                 "connector": "linear", "current_hash": out.current_hash})
+    db.commit()
+    return {"result": _result(out), **installation_sync.catalog_view(db)}
+
+
+@router.post("/installations/{installation_id}/publish")
+def publish_installation(installation_id: str, body: PublishIn | None = None,
+                         db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Publish one installation to the org's catalog. The body sent carries no secret.
+
+    Always 200 with `result` and the installations view: a conflict, a refusal and no answer
+    are results a person reads, and each leaves both versions as they were."""
+    out = installation_sync.publish_installation(
+        db, installation_id=installation_id, over_current=bool(body and body.over_current))
+    events_svc.record_user(db, user, action="installation_published",
+                           target_type="installation", target_id=out.id or installation_id,
+                           meta={"status": out.status, "reason": out.reason,
+                                 "current_hash": out.current_hash})
+    db.commit()
+    return {"result": _result(out), **installation_sync.catalog_view(db)}
+
+
+@router.post("/installations/{installation_id}/discard-local-change")
+def discard_installation_change(installation_id: str, db: Session = Depends(get_db),
+                                user: User = Depends(_operator)):
+    """Give up this box's refused change. The next pull is a snapshot and takes the console's
+    row; until it lands the row still shows this box's change.
+
+    Always 200 with `result` and the installations view. `result.status` is `discarded`, or
+    `no_conflict` when the console had refused no publish of this row and nothing changed."""
+    if not installation_sync.discard_local_change(db, installation_id=installation_id):
+        return {"result": {"status": "no_conflict"}, **installation_sync.catalog_view(db)}
+    events_svc.record_user(db, user, action="installation_change_discarded",
+                           target_type="installation", target_id=installation_id, meta={})
+    db.commit()
+    return {"result": {"status": "discarded"}, **installation_sync.catalog_view(db)}
+
+
+class CredentialIn(BaseModel):
+    """The secret this box holds, sent once to the org. Never stored or echoed by this box."""
+
+    secret: str = Field(repr=False)
+    local_copy: bool = False
+
+
+@router.post("/installations/{installation_id}/credential")
+def transfer_installation_credential(installation_id: str, body: CredentialIn,
+                                     db: Session = Depends(get_db),
+                                     user: User = Depends(_operator)):
+    """Transfer the key to the org, or rotate the org-held one. The answer never carries the
+    secret: `result.fingerprint` names it, and `result.drop_local_copy` says whether the copy
+    sent should now be deleted from this box."""
+    out = installation_sync.transfer_credential(
+        db, installation_id=installation_id, secret=body.secret, local_copy=body.local_copy)
+    events_svc.record_user(db, user, action="installation_credential_sent",
+                           target_type="installation", target_id=installation_id,
+                           meta={"status": out.status, "reason": out.reason,
+                                 "rotation": out.rotation, "fingerprint": out.fingerprint})
+    db.commit()
+    return {"result": _result(out), **installation_sync.catalog_view(db)}
+
+
+@router.delete("/installations/{installation_id}/publish")
+def unpublish_installation(installation_id: str, db: Session = Depends(get_db),
+                           user: User = Depends(_operator)):
+    """Remove the row from the org's catalog and delete the org-held secret. A key this box
+    still holds is kept."""
+    out = installation_sync.unpublish_installation(db, installation_id=installation_id)
+    events_svc.record_user(db, user, action="installation_unpublished",
+                           target_type="installation", target_id=installation_id,
+                           meta={"status": out.status, "reason": out.reason})
+    db.commit()
+    return {"result": _result(out), **installation_sync.catalog_view(db)}
+
+
+class OriginAppKeyIn(BaseModel):
+    """The Origin App installed in the customer's namespace (GRPH-2864): its app id, Origin's
+    id for the installation, and its Ed25519 private key. Never returned.
+
+    Every field defaults to empty so a missing one is refused by the install itself, naming
+    what is missing (GRPH-2867). A required field would be refused by request validation,
+    whose 422 echoes the whole request body back — the uploaded key with it."""
+
+    app_id: str = ""
+    origin_installation_id: str = ""
+    private_key: str = ""
+
+
+class OriginAppInstallIn(OriginAppKeyIn):
+    """A new box-held Origin installation and its App key in one call (GRPH-2866)."""
+
+    account_label: str = ""
+    permissions: list[str] = []
+    grants: list[dict] = []
+
+
+#: What an upload that did not parse is told after the reason: the check came before Origin.
+ORIGIN_NOT_ASKED = "Origin was not asked, and nothing was saved."
+
+
+def _install_origin_app(db: Session, user: User, body: OriginAppKeyIn, *,
+                        installation_id: str | None = None, **new_installation):
+    """Mint one test token with the uploaded key, then save; return the installations view.
+
+    The upload is parsed before Origin is called (GRPH-2868): one that does not parse as an
+    Ed25519 private key is refused with 422, the refusal says the key is malformed, and no
+    request to Origin is made. Once the key parses, a failed test mint shows Origin's own
+    error text. A test mint Origin never judged (a timeout, a 5xx) is worded apart from that
+    rejection: it says Origin could not be reached and to try again (GRPH-2869). Every
+    refusal rolls back, so a refused install leaves no installation and no key."""
+    try:
+        row = origin_app.install(db, app_id=body.app_id,
+                                 origin_installation_id=body.origin_installation_id,
+                                 secret=body.private_key, installation_id=installation_id,
+                                 **new_installation)
+    except origin_app.OriginTestMintFailed as exc:
+        db.rollback()
+        meta = {"code": exc.code, "origin_error": exc.origin_error}
+        if exc.reset_at is not None:
+            meta["reset_at"] = exc.reset_at.isoformat()
+        if exc.code == origin_app.UNREACHABLE:
+            detail = (f"{exc.detail} Nothing was saved, and Origin did not reject the app id "
+                      f"or the key.")
+        else:
+            detail = f"The test token mint failed, so nothing was saved. {exc.detail}"
+        raise errors.Refused(422, detail, rule_id="installation.origin_test_mint",
+                             meta=meta) from None
+    except origin_app.OriginAppError as exc:
+        db.rollback()
+        if exc.code == origin_app.INSTALLATION_REQUIRED:
+            raise errors.Refused(422, f"{exc.detail} {ORIGIN_NOT_ASKED}",
+                                 rule_id="installation.origin_installation_required") from None
+        if exc.code == origin_app.KEY_MALFORMED:
+            # Malformed input, not a policy refusal: a plain 422 that says the key is malformed.
+            raise HTTPException(422, f"{exc.detail} {ORIGIN_NOT_ASKED}") from None
+        raise HTTPException(404 if exc.code == "not_installed" else 422, exc.detail) from None
+    except ValueError as exc:  # grants a local save refuses
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    events_svc.record_user(db, user, action="origin_app_key_stored", target_type="installation",
+                           target_id=row.installation_id,
+                           meta={"app_id": row.app_id, "fingerprint": row.key_fingerprint,
+                                 "test_mint": "ok",
+                                 "new_installation": installation_id is None})
+    db.commit()
+    return installation_sync.catalog_view(db)
+
+
+@router.post("/installations/origin-app")
+def install_new_origin_app(body: OriginAppInstallIn, db: Session = Depends(get_db),
+                           user: User = Depends(_operator)):
+    """Install the Origin App on this box, the holder: one test token is minted with the
+    uploaded key, and only then are the installation and its key saved. A test mint that
+    fails is refused with 422 naming Origin's error, and no installation is saved. An upload
+    that does not parse as an Ed25519 private key is refused with 422 as malformed before
+    Origin is asked — a user API key or a team admin key included. Returns the installations
+    view; the key and the test token are never returned."""
+    return _install_origin_app(db, user, body, account_label=body.account_label,
+                               permissions=body.permissions, grants=body.grants)
+
+
+@router.post("/installations/{installation_id}/origin-app")
+def install_origin_app(installation_id: str, body: OriginAppKeyIn,
+                       db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Store the Origin App's private key on this box, the holder, and return the installations
+    view. One test token is minted with the uploaded key first: a test mint that fails is
+    refused with 422 naming Origin's error and the key is not stored. A key file that does not
+    parse as an Ed25519 private key is refused with 422 saying the key is malformed, and
+    Origin is not asked. A user API key or a team admin key is refused with 422
+    (`origin_installation_required`): those do not act as the installation, and the refusal
+    says so. Nothing is written on a refusal."""
+    return _install_origin_app(db, user, body, installation_id=installation_id)
+
+
+# ---- the GitLab service account (GRPH-2859 / GRPH-P136 "GitLab") ---------------------------
+
+
+class GitLabTokenIn(BaseModel):
+    """The GitLab service account on the top-level group: the group, the account's token, and
+    the GitLab URL (gitlab.com when omitted). The token is never returned."""
+
+    group: str = ""
+    token: str = ""
+    base_url: str | None = None
+
+
+class GitLabRotateIn(BaseModel):
+    """Rotation names the token it replaces by its fingerprint. With `token`, that token
+    replaces the stored one; without, GitLab rotates the stored token itself."""
+
+    current_fingerprint: str
+    token: str | None = None
+
+
+def _gitlab_refusal(db: Session, exc: gitlab.GitLabError) -> Exception:
+    db.rollback()
+    if exc.code == "not_installed":
+        return HTTPException(404, exc.detail)
+    if exc.code in (gitlab.UNREACHABLE, gitlab.RATE_LIMITED):
+        return HTTPException(502, exc.detail)
+    return HTTPException(422, exc.detail)
+
+
+class GitLabProjectIn(BaseModel):
+    """One project the consent names: this box's project and the GitLab project
+    (`group/project`, or `host/group/project`)."""
+
+    project_id: str = ""
+    repo_url: str = ""
+
+
+class GitLabConsentIn(BaseModel):
+    """The box-held GitLab consent form (GRPH-2861): the top-level group, the projects, and
+    the service account's token, all mandatory. Every field defaults to empty so a missing one
+    is refused by the consent itself, naming it — request validation's 422 would echo the
+    pasted token back."""
+
+    group: str = ""
+    projects: list[GitLabProjectIn] = []
+    token: str = ""
+    base_url: str | None = None
+    account_label: str = ""
+
+
+@router.post("/installations/gitlab")
+def gitlab_consent(body: GitLabConsentIn, db: Session = Depends(get_db),
+                   user: User = Depends(_operator)):
+    """The box-held GitLab consent: a new GitLab installation held by this box, on the named
+    group and projects, with the service account's token. A missing group, projects or token is
+    422 (rule `installation.gitlab_consent_complete`) naming the missing field, and GitLab is not
+    asked. There is no token-format check: GitLab is asked what kind of token it is (anything
+    but a service account's is 422, rule `installation.gitlab_service_account_only`) and
+    whether the account is a member of each named project. A project GitLab says it is not a
+    member of is 422 (rule `installation.gitlab_consent_membership`) naming that project. A
+    refusal saves nothing. Returns the installations view; the token is never returned."""
+    try:
+        row = gitlab.consent(db, group=body.group,
+                             projects_named=[p.model_dump() for p in body.projects],
+                             token=body.token, base_url=body.base_url,
+                             account_label=body.account_label)
+    except gitlab.GitLabError as exc:
+        db.rollback()
+        if exc.code == gitlab.CONSENT_INCOMPLETE:
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_consent_complete") from None
+        if exc.code == gitlab.NOT_A_MEMBER:
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_consent_membership") from None
+        if exc.code == gitlab.NOT_SERVICE_ACCOUNT:
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_service_account_only") from None
+        if exc.code == gitlab.MEMBERSHIP_UNKNOWN:
+            raise HTTPException(502, exc.detail) from None
+        raise _gitlab_refusal(db, exc) from None
+    except ValueError as exc:  # grants a local save refuses
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    events_svc.record_user(db, user, action="gitlab_consent_stored", target_type="installation",
+                           target_id=row.installation_id,
+                           meta={"group": row.group_path, "account": row.account_username,
+                                 "fingerprint": row.token_fingerprint,
+                                 "projects": sorted(g.repo_url for g in
+                                                    db.get(Installation, row.installation_id).grants)})
+    db.commit()
+    return installation_sync.catalog_view(db)
+
+
+@router.post("/installations/{installation_id}/gitlab")
+def store_gitlab_token(installation_id: str, body: GitLabTokenIn,
+                       db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Store the GitLab service account's token on this box, the holder of a box-held `gitlab`
+    installation. GitLab is asked which account it is and when the token expires, and each
+    granted project's membership is checked with GitLab (`reachable` / `unreachable`). A
+    token GitLab refuses is 422 and nothing is written. A group access token, a project
+    access token or a person's PAT is 422 too (rule
+    `installation.gitlab_service_account_only`), naming the kind offered. Returns the installations view; the
+    token is never returned — the view carries its fingerprint and expiry."""
+    try:
+        row = gitlab.store_token(db, installation_id=installation_id, group=body.group,
+                                 token=body.token, base_url=body.base_url)
+    except gitlab.GitLabError as exc:
+        if exc.code == gitlab.NOT_SERVICE_ACCOUNT:
+            db.rollback()
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_service_account_only") from None
+        raise _gitlab_refusal(db, exc) from None
+    events_svc.record_user(db, user, action="gitlab_token_stored", target_type="installation",
+                           target_id=installation_id,
+                           meta={"group": row.group_path, "account": row.account_username,
+                                 "fingerprint": row.token_fingerprint})
+    db.commit()
+    return installation_sync.catalog_view(db)
+
+
+@router.post("/installations/{installation_id}/gitlab/rotate")
+def rotate_gitlab_token(installation_id: str, body: GitLabRotateIn,
+                        db: Session = Depends(get_db), user: User = Depends(_operator)):
+    """Rotate the stored GitLab service-account token. `current_fingerprint` must be the
+    stored token's fingerprint, else 409 (rule
+    `installation.gitlab_rotation_needs_fingerprint`) and nothing changes. Returns the
+    installations view with the new fingerprint and expiry."""
+    try:
+        row = gitlab.rotate(db, installation_id=installation_id,
+                            current_fingerprint=body.current_fingerprint, token=body.token)
+    except gitlab.GitLabError as exc:
+        if exc.code == gitlab.FINGERPRINT_MISMATCH:
+            db.rollback()
+            raise errors.Refused(409, exc.detail,
+                                 rule_id="installation.gitlab_rotation_needs_fingerprint") from None
+        if exc.code == gitlab.NOT_SERVICE_ACCOUNT:
+            db.rollback()
+            raise errors.Refused(422, exc.detail,
+                                 rule_id="installation.gitlab_service_account_only") from None
+        raise _gitlab_refusal(db, exc) from None
+    events_svc.record_user(db, user, action="gitlab_token_rotated", target_type="installation",
+                           target_id=installation_id,
+                           meta={"previous_fingerprint": body.current_fingerprint,
+                                 "fingerprint": row.token_fingerprint})
+    db.commit()
+    return installation_sync.catalog_view(db)

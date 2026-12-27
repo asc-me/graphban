@@ -24,10 +24,14 @@ reach for no reason but sharing a transport.
 
 from __future__ import annotations
 
+import base64
+import copy
 import itertools
 import json
 import logging
 import os
+import re
+import ssl
 import threading
 import time
 from dataclasses import dataclass, field
@@ -38,6 +42,7 @@ from urllib.parse import quote
 import httpx
 
 from . import __version__
+from . import item_cache as item_cache_mod
 from . import observe
 
 #: Every Graphban tool the supervisor is permitted to call. Pinned exactly by
@@ -57,6 +62,9 @@ ALLOWED_TOOLS: frozenset[str] = frozenset({"fleet_status", "propose_allocation"}
 #: surface on a credential with authority, reached by whoever thought of it first. Pinned by
 #: exact equality in `test_client.py` for the same reason the tool set is.
 ATTEMPTS_PATH = "/api/fleet/attempts"
+#: What this supervisor is about to start on a seat (GRPH-3117), so the child's agent record
+#: names its model and tier whether or not the child repeats them.
+SEAT_LAUNCHES_PATH = "/api/fleet/seat-launches"
 #: Names of skills and MCP servers, so the Harness page can show where harnesses differ.
 #: The same rule as attempts: a REST route on this credential is a deliberate widening,
 #: and the body is names only — the scanner drops URLs, headers and paths before posting.
@@ -93,8 +101,18 @@ CLUSTER_LEASE_PATH = "/api/fleet/cluster-lease"
 DRAIN_HOST_PATH = "/api/fleet/drain-host"
 #: One finished cycle: the versions it ran and whether it stalled (GRPH-2627).
 DRAIN_CYCLE_PATH = "/api/fleet/drain-cycle"
+#: A drain host's ask for a GitHub installation token (GRPH-2632): the supervisor's
+#: coordination with the box on the drain credential, like DRAIN_HOST_PATH — not an
+#: agent's act, so a REST route and not a tool.
+GITHUB_TOKEN_PATH = "/api/fleet/github-token"  # nosec B105 — a REST path, not a credential
+GITLAB_TOKEN_PATH = "/api/fleet/gitlab-token"  # nosec B105 — a REST path, not a credential
 TIER_MAP_PATH = "/api/fleet/tier-map"
 WATCHER_ATTEMPTS_PATH = "/api/fleet/watcher-attempts"
+#: The deployment and org ceilings, one read per watcher cycle (GRPH-2746). Not a drain
+#: read: a `--prd` / `--line` / `--drain` run still takes its limits from the drain record.
+SPEND_LIMITS_PATH = "/api/fleet/spend-limits"
+#: GRPH-2715. qwen-code attempts whose token counts are still null. One fixed path.
+QWEN_UNREPORTED_PATH = "/api/fleet/qwen-unreported"
 # GRPH-1346: the start-up probe of that route. It must be a body the route VALIDATES, or
 # FastAPI answers 422 before `record_observation` reaches its credential check and the probe
 # reads every key as fine. A real kind and an item id no key can resolve: a key that cannot
@@ -104,11 +122,48 @@ OBSERVATION_PROBE_ITEM = "__gbfleet_probe_no_such_item__"
 OBSERVATION_PROBE = {"item_id": OBSERVATION_PROBE_ITEM, "kind": "cut_from"}
 BENCH_REQUESTS_PATH = "/api/bench/requests"
 ALLOWED_PATHS: frozenset[str] = frozenset(
-    {ATTEMPTS_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
+    {ATTEMPTS_PATH, SEAT_LAUNCHES_PATH, SURFACE_PATH, OBSERVATIONS_PATH, DRAIN_NOTICES_PATH, MODEL_INVENTORY_PATH,
      UNSTICK_PATH, WATCHER_REPORT_PATH, MERGER_LEASE_PATH, CLUSTER_LEASE_PATH,
-     DRAIN_HOST_PATH, DRAIN_CYCLE_PATH, SUITE_ADOPT_PATH,
+     DRAIN_HOST_PATH, DRAIN_CYCLE_PATH, GITHUB_TOKEN_PATH, GITLAB_TOKEN_PATH,
+     SUITE_ADOPT_PATH,
      BENCH_RUNS_PATH, BENCH_RESULTS_PATH, BENCH_SEAT_PATH,
      BENCH_REQUESTS_PATH + "/claim", BENCH_REQUESTS_PATH + "/claim-task"})
+
+
+#: Where a key bound to ONE review-only seat and ONE item is minted (GRPH-3087), for the
+#: container an outside review runs in (GRPH-3053). Deliberately NOT in `ALLOWED_PATHS`: the
+#: same route mints wave keys with a planner's reach, and this client asks for none of
+#: those — `_is_review_seat_key_mint` admits the one bound shape and nothing else.
+FLEET_KEYS_PATH = "/api/fleet/keys"
+
+
+def _is_review_seat_key_mint(path: str, payload: dict) -> bool:
+    """A POST to the key route that can only yield a review-seat key: a `worker` key naming
+    its seat and its item, with no extra role. Any other body to that path is refused."""
+    return (path == FLEET_KEYS_PATH and payload.get("role") == "worker"
+            and not payload.get("also")
+            and bool(str(payload.get("review_seat") or "").strip())
+            and bool(str(payload.get("item") or "").strip()))
+
+
+def _is_arbiter_key_mint(path: str, payload: dict) -> bool:
+    """A POST to the key route that can only yield an arbiter key (GRPH-3109, GRPH-3110): a
+    `worker` key naming its review-only seat and its one question, with no extra role."""
+    return (path == FLEET_KEYS_PATH and payload.get("role") == "worker"
+            and not payload.get("also") and not payload.get("review_seat")
+            and bool(str(payload.get("arbiter_seat") or "").strip())
+            and bool(str(payload.get("question") or "").strip()))
+
+
+#: Where the `ruling-wanted` watcher reads the arbiter switch and the questions wanted, and
+#: records each arbiter child it ran (GRPH-3110). The project id is part of the path.
+ARBITER_PATH = "/api/projects/{project}/arbiter"
+ARBITER_TRIES_PATH = ARBITER_PATH + "/tries"
+_ARBITER_TRIES_RE = re.compile(r"^/api/projects/[^/]+/arbiter/tries$")
+
+
+def _is_arbiter_try(path: str) -> bool:
+    return bool(_ARBITER_TRIES_RE.match(path))
 
 
 def _is_bench_request_act(path: str) -> bool:
@@ -121,6 +176,45 @@ def _is_bench_request_act(path: str) -> bool:
 #: Short on purpose. This is a measurement posted beside real work; a supervisor waiting on it
 #: is a supervisor not starting a child.
 ATTEMPT_TIMEOUT = 2.0
+
+
+#: What a proxy answers while the server behind it restarts (GRPH-3024). A 500 is not here: a
+#: server that is up and failing does not get better by waiting.
+RESTART_HTTP = (502, 503, 504)
+
+
+def is_restarting(exc: BaseException | None) -> bool:
+    """Whether `exc` is what a restarting server looks like, so waiting is the right answer
+    (GRPH-3024, `outage.RestartWait`): the connection was refused or dropped, the name did not
+    resolve, or a proxy answered 502, 503 or 504. A timeout is not one: a server that accepts
+    and does not answer is up."""
+    return bool(getattr(exc, "restarting", False))
+
+
+def is_timeout(exc: BaseException | None) -> bool:
+    """Whether `exc` is a server read that did not answer within its deadline (GRPH-3058). Not
+    a restart (`is_restarting`), and a one-off run still fails on it at once. A standing
+    watcher waits it out instead (`outage.RestartWait(timeouts=True)`): its cycle only reads,
+    so one cut short loses nothing, and exiting stops the drain it started."""
+    return bool(getattr(exc, "timed_out", False))
+
+
+def _timed_out(exc: BaseException) -> bool:
+    """httpx's half of `is_timeout`. `_Abandoned` (our own deadline) is a ReadTimeout too."""
+    return isinstance(exc, httpx.TimeoutException)
+
+
+def _connection_lost(exc: BaseException) -> bool:
+    """httpx's half of `is_restarting`. A failed TLS check also arrives as a ConnectError, and
+    no wait fixes a certificate."""
+    if not isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)):
+        return False
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, ssl.SSLError):
+            return False
+        seen = seen.__cause__ or seen.__context__
+    return True
 
 
 class NotPermitted(RuntimeError):
@@ -140,11 +234,27 @@ class ObservationRefused(RuntimeError):
     "this credential cannot supervise" and a dropped connection is not.
     """
 
-    def __init__(self, message: str = "", status: int | None = None, body: str = "") -> None:
+    def __init__(self, message: str = "", status: int | None = None, body: str = "",
+                 restarting: bool = False, timed_out: bool = False) -> None:
         super().__init__(message)
+        #: See `is_timeout`.
+        self.timed_out = timed_out
         self.status = status
+        #: See `is_restarting`.
+        self.restarting = restarting or status in RESTART_HTTP
         #: The reply body when the server answered (a 409 carries `current_version`).
         self.body = body
+
+
+class ReviewSeatKeyUnsupported(ObservationRefused):
+    """The server answered the review-seat key mint with a key that is NOT bound to the seat
+    (GRPH-3053): it is from before GRPH-3087 and ignored the binding. The key is dropped."""
+
+
+class ArbiterKeyUnsupported(ObservationRefused):
+    """The server answered the arbiter key mint with a key that is NOT bound to the seat and
+    the question (GRPH-3110): it is from before GRPH-3109 and ignored the binding. The key is
+    dropped and no arbiter child starts."""
 
 
 class ServerUnreachable(RuntimeError):
@@ -155,13 +265,29 @@ class ServerUnreachable(RuntimeError):
     tool error means the server is fine and answered.
     """
 
-    def __init__(self, message: str = "", tool: str = "") -> None:
+    def __init__(self, message: str = "", tool: str = "", restarting: bool = False,
+                 timed_out: bool = False) -> None:
         super().__init__(message)
         self.tool = tool
+        #: See `is_timeout`.
+        self.timed_out = timed_out
+        #: See `is_restarting`.
+        self.restarting = restarting
 
 
 class ProtocolError(RuntimeError):
     """A reply that was not the JSON-RPC exchange we asked for."""
+
+
+class KeyIdled(ProtocolError):
+    """The box refused this key as idled out (`revoked_act: idle`, GRPH-P137). A
+    `ProtocolError`, so a holder that does not renew sees the same failure as before."""
+
+
+class KeyDead(RuntimeError):
+    """An idled-out key this machine cannot renew: no gban session here, a session the box
+    will not refresh, or a renewal it refused. `str()` is the one line a drain stops on,
+    naming why and `gban login`."""
 
 
 class ToolFailed(RuntimeError):
@@ -172,6 +298,175 @@ class ToolFailed(RuntimeError):
         self.code = code
         self.hint = hint
         super().__init__(f"{tool}: {code}: {message}" + (f" ({hint})" if hint else ""))
+
+
+#: The reads one `until` tick reuses (GRPH-2791).
+ITEM_READ = "get_item_details"
+ROSTER_READ = "fleet_status"
+
+#: Tools that change no item and no roster row, so they drop nothing a tick has read.
+#: A tool that is not here is treated as a write: a new one costs a re-read until somebody
+#: lists it, never a stale answer.
+_KEEPS_READS: frozenset[str] = frozenset({
+    ITEM_READ, ROSTER_READ, "search_items", "collision_clusters", "propose_allocation",
+    "related_work", "get_backlog", "get_context", "get_prd", "get_rule_toggles",
+    "list_entitlements", "list_project_links", "prd_coverage", "report_entitlement_event",
+    "report_utilization", "mint_enrolment",
+})
+
+#: Writes that change the roster itself. Every other write drops item rows only.
+_ROSTER_WRITES: frozenset[str] = frozenset({
+    "register_agent", "retire_wave", "add_to_drain", "remove_from_drain",
+})
+
+
+def _named_items(arguments: dict) -> set[str]:
+    """The item ids a write names, whichever argument carries them."""
+    found: set[str] = set()
+    for key in ("id", "item", "item_id", "a", "b", "items"):
+        value = arguments.get(key)
+        for one in value if isinstance(value, (list, tuple)) else (value,):
+            if isinstance(one, str) and one:
+                found.add(one)
+    return found
+
+
+class TickReads:
+    """What one `until` tick has already read: the roster, and each item (GRPH-2791).
+
+    Off until `begin`, so `up`, `mcp`, the watchers and every CLI command read the server
+    each time, as they always have. `begin` starts a tick and forgets the last one: nothing
+    is reused across ticks. A write drops the rows it names, so a read after this
+    supervisor's own write is fresh. Only a successful read is kept.
+
+    The planner and the supervisor client of one run share one of these (`share_reads`).
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = False
+        #: Moves on every begin, end and drop. A reply is stored only if this has not moved
+        #: since its request was sent: an answer from before a write is not one from after.
+        self._stamp = 0
+        self._items: dict[str, tuple[str, bool, dict]] = {}
+        self._rosters: dict[str, dict] = {}
+
+    def begin(self) -> None:
+        self._reset(True)
+
+    def end(self) -> None:
+        self._reset(False)
+
+    def _reset(self, active: bool) -> None:
+        with self._lock:
+            self._active = active
+            self._stamp += 1
+            self._items.clear()
+            self._rosters.clear()
+
+    @property
+    def stamp(self) -> int:
+        return self._stamp
+
+    def get(self, tool: str, arguments: dict) -> dict | None:
+        """A copy of this tick's answer to the same question, or None when it was not asked.
+
+        A row read WITH its brief answers a light read; a light row never answers a brief.
+        """
+        with self._lock:
+            found = None
+            if tool == ROSTER_READ:
+                found = self._rosters.get(_question(arguments))
+            elif tool == ITEM_READ:
+                question, full, row = self._items.get(
+                    str(arguments.get("id") or ""), ("", False, None))
+                if row is not None and question == _question(arguments) \
+                        and (full or arguments.get("include_brief") is False):
+                    found = row
+            return copy.deepcopy(found)
+
+    def put(self, tool: str, arguments: dict, reply: dict, stamp: int) -> None:
+        if tool not in (ITEM_READ, ROSTER_READ):
+            return
+        with self._lock:
+            if tool == ROSTER_READ:
+                # The read runs the server's offline sweep, which clears claims. A row read
+                # before it still shows the dead holder.
+                for item in reply.get("requeued") or []:
+                    self._items.pop(str(item), None)
+            if not self._active or stamp != self._stamp:
+                return
+            if tool == ROSTER_READ:
+                self._rosters[_question(arguments)] = copy.deepcopy(reply)
+            elif arguments.get("id"):
+                self._items[str(arguments["id"])] = (
+                    _question(arguments), arguments.get("include_brief") is not False,
+                    copy.deepcopy(reply))
+
+    def wrote(self, tool: str, arguments: dict) -> None:
+        """Forget what this call may have changed. A write that names no item drops them all."""
+        if tool in _KEEPS_READS:
+            return
+        with self._lock:
+            self._stamp += 1
+            named = _named_items(arguments)
+            for item in named:
+                self._items.pop(item, None)
+            if not named:
+                self._items.clear()
+            if tool in _ROSTER_WRITES:
+                self._rosters.clear()
+
+    def forget_roster(self) -> None:
+        with self._lock:
+            self._stamp += 1
+            self._rosters.clear()
+
+    def forget_briefs(self) -> None:
+        with self._lock:
+            self._stamp += 1
+            self._items = {k: v for k, v in self._items.items() if not v[1]}
+
+    def seen_item(self, item_id: str) -> dict | None:
+        """This tick's row for `item_id`, brief or not, without asking anybody."""
+        with self._lock:
+            got = self._items.get(str(item_id))
+            return copy.deepcopy(got[2]) if got else None
+
+
+def _question(arguments: dict) -> str:
+    """The arguments that decide the answer. `include_brief` is judged by `TickReads.get`."""
+    return json.dumps({k: v for k, v in arguments.items() if k != "include_brief"},
+                      sort_keys=True, default=str)
+
+
+def share_reads(*clients: Any) -> TickReads:
+    """One tick cache for every client of a run that is the same reader, and return it.
+
+    Two clients on another key, server or project may be told different things, so they are
+    left with their own. A stand-in with no `reads` is left alone.
+    """
+    first = clients[0]
+    reads = getattr(first, "reads", None)
+    if not isinstance(reads, TickReads):
+        return TickReads()
+    for other in clients[1:]:
+        if isinstance(getattr(other, "reads", None), TickReads) and all(
+                getattr(other, k) == getattr(first, k)
+                for k in ("base_url", "api_key", "project_id")):
+            other.reads = reads
+    return reads
+
+
+def forget_roster(client: Any) -> None:
+    """Make this client's next roster read ask the server.
+
+    For a poll that waits for the roster to CHANGE (a child registering): this tick's
+    earlier answer would be the same answer until the window closed.
+    """
+    reads = getattr(client, "reads", None)
+    if isinstance(reads, TickReads):
+        reads.forget_roster()
 
 
 @dataclass
@@ -206,12 +501,29 @@ class Graphban:
     #: call and does not count. A `--line` cycle reports this before its first delegation
     #: (GRPH-2639).
     server_s: float = 0.0
+    #: Renew this key from the machine's gban session when the box refuses it as idled out
+    #: (GRPH-P137), then retry the call once. Off unless the holder opts in: `until.run`
+    #: does, for its planner and supervisor. A key that cannot be renewed raises `KeyDead`.
+    renew_on_idle: bool = False
+    #: Ask for the cheap form of the two reads a supervisor repeats (GRPH-2791): no brief on
+    #: `get_item_details`, `view=roster` on `fleet_status`. Each skips the whole measured
+    #: matrix on the server. A caller that reads the brief passes `include_brief=True`, and
+    #: one that reads `measured` passes a `view`. `gbagent` turns this off: its reads are
+    #: the model's own, and the brief is what the model is asking for.
+    light_reads: bool = True
+    #: What the current `until` tick has already read. Inactive outside `until`.
+    reads: TickReads = field(default_factory=TickReads, repr=False, compare=False)
     _ids: Iterator[int] = field(default_factory=lambda: itertools.count(1), repr=False)
     _http: httpx.Client | None = field(default=None, repr=False)
 
     @property
     def endpoint(self) -> str:
         return self.base_url.rstrip("/") + "/api/mcp"
+
+    @property
+    def item_cache(self) -> "item_cache_mod.ItemCache":
+        """Shared by every client in this process on this server and key (GRPH-2795)."""
+        return item_cache_mod.shared(self.base_url, self.api_key, self.transport)
 
     def _client(self) -> httpx.Client:
         # One connection pool for the life of the supervisor. It polls; opening a new
@@ -253,11 +565,36 @@ class Graphban:
                 "`gbagent.coord.WORKER_TOOLS` for the agent. Say why in the same commit."
             )
 
+        if self.light_reads:
+            if tool == ITEM_READ:
+                arguments.setdefault("include_brief", False)
+            elif tool == ROSTER_READ:
+                arguments.setdefault("view", "roster")
+        if self.project_id and "project_id" not in arguments:
+            arguments = {**arguments, "project_id": self.project_id}
+        known = self.reads.get(tool, arguments)
+        if known is not None:
+            return known
+        stamp = self.reads.stamp
+        # Across ticks (GRPH-2795): the answer held from an earlier one, while a list row
+        # read since says the item's version has not moved.
+        cache = self.item_cache
+        if tool == item_cache_mod.DETAILS:
+            held = cache.answer(arguments)
+            if held is not None:
+                self.reads.put(tool, arguments, held, stamp)
+                return held
+
         started = time.perf_counter()
         try:
-            if self.project_id and "project_id" not in arguments:
-                arguments = {**arguments, "project_id": self.project_id}
-            result = self._rpc("tools/call", {"name": tool, "arguments": arguments}, label=tool)
+            began = cache.begin()
+            try:
+                result = self._rpc("tools/call", {"name": tool, "arguments": arguments},
+                                   label=tool)
+            finally:
+                # Whatever came back: a write that timed out may still have landed.
+                if item_cache_mod.writes(tool):
+                    cache.wrote(tool, arguments)
 
             if result.get("isError"):
                 err = (result.get("structuredContent") or {}).get("error") or {}
@@ -270,9 +607,19 @@ class Graphban:
 
             structured = result.get("structuredContent")
             if isinstance(structured, dict):
+                self.reads.put(tool, arguments, structured, stamp)
+                if tool == item_cache_mod.DETAILS:
+                    cache.store(arguments, structured)
+                elif tool == item_cache_mod.LIST:
+                    cache.listed(structured, began)
+                elif structured.get("requeued"):
+                    # A roster read whose sweep freed claims: a read that wrote (GRPH-2675).
+                    cache.distrust()
                 return structured
             raise ProtocolError(f"{tool}: reply carried no structuredContent")
         finally:
+            # Dropped on a failure too: a write that timed out may still have landed.
+            self.reads.wrote(tool, arguments)
             self.server_s += time.perf_counter() - started
 
     def post_attempt(self, **payload: Any) -> dict | None:
@@ -288,7 +635,21 @@ class Graphban:
         land returns None, and the server then reads `sampled` as `unknown`, which is a value
         the page shows rather than a gap it hides.
         """
-        return self._post(ATTEMPTS_PATH, payload, timeout=ATTEMPT_TIMEOUT)
+        try:
+            return self._post(ATTEMPTS_PATH, payload, timeout=ATTEMPT_TIMEOUT)
+        finally:
+            # The attempt is in the item's brief (its session), and the payload names a
+            # seat, not the item.
+            self.reads.forget_briefs()
+
+    def post_seat_launch(self, code: str, launched: dict) -> dict | None:
+        """Record the vendor, model and tier about to run on this seat (GRPH-3117).
+
+        Never raises, as `post_attempt` does not: a server without the route, or a seat this
+        key did not mint, leaves the child's own declaration as it was before.
+        """
+        return self._post(SEAT_LAUNCHES_PATH, {"enrolment_code": code, **launched},
+                          timeout=ATTEMPT_TIMEOUT)
 
     def post_surface(self, **payload: Any) -> dict | None:
         """The skill and MCP names a child on this machine would load.
@@ -365,6 +726,55 @@ class Graphban:
         rows = parsed.get("attempts") if isinstance(parsed, dict) else None
         if not isinstance(rows, list):
             raise ObservationRefused(f"{WATCHER_ATTEMPTS_PATH}: reply had no attempts list")
+        return rows
+
+    def get_spend_limits(self, *, timeout: float = 20.0) -> dict:
+        """The deployment and org ceilings for this project, one GET (GRPH-2746).
+
+        `{deployment, org, org_basis, project_id}`. Null is "looked, and none is stated",
+        never "not read". A reply that omits `deployment` or `org` is a refusal: a missing
+        field would otherwise read as no ceiling. Raises ObservationRefused on any failure.
+        """
+        url = self.base_url.rstrip("/") + SPEND_LIMITS_PATH
+        params = {"project_id": self.project_id} if self.project_id else None
+        try:
+            reply = self._client().get(url, params=params, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{SPEND_LIMITS_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{SPEND_LIMITS_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{SPEND_LIMITS_PATH}: reply was not JSON")
+        if not isinstance(parsed, dict) or "deployment" not in parsed or "org" not in parsed:
+            raise ObservationRefused(
+                f"{SPEND_LIMITS_PATH}: reply did not say deployment and org")
+        return parsed
+
+    def get_unreported_qwen_attempts(self, since, *, timeout: float = 20.0) -> list[dict]:
+        """qwen-code attempts on this project whose tokens are still null, reported at or
+        after `since` (GRPH-2715). A GET of one fixed path. Raises ObservationRefused on
+        any failure: an unreadable list is not an empty ledger."""
+        url = self.base_url.rstrip("/") + QWEN_UNREPORTED_PATH
+        stamp = since.isoformat() if hasattr(since, "isoformat") else str(since)
+        try:
+            reply = self._client().get(url, params={"since": stamp}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{QWEN_UNREPORTED_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{QWEN_UNREPORTED_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{QWEN_UNREPORTED_PATH}: reply was not JSON")
+        rows = parsed.get("attempts") if isinstance(parsed, dict) else None
+        if not isinstance(rows, list):
+            raise ObservationRefused(f"{QWEN_UNREPORTED_PATH}: reply had no attempts list")
         return rows
 
     def get_cap_notice(self, watcher: str, *, timeout: float = 10.0) -> dict:
@@ -580,7 +990,11 @@ class Graphban:
         Goes through `_post` (strict). A second method that called `.post` itself would
         be a third door, which `test_client.py` pins shut.
         """
-        got = self._post(OBSERVATIONS_PATH, payload, timeout=timeout, strict=True)
+        try:
+            got = self._post(OBSERVATIONS_PATH, payload, timeout=timeout, strict=True)
+        finally:
+            if payload.get("item_id"):
+                self.reads.wrote("post_observation", payload)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{OBSERVATIONS_PATH}: empty reply")
         return got
@@ -705,6 +1119,142 @@ class Graphban:
             raise ObservationRefused(f"{DRAIN_CYCLE_PATH}: empty reply")
         return got
 
+    def post_github_token(self, *, agent_id: str, drain: str = "", scope: str = "",
+                          host: str, host_id: str | None = None,
+                          timeout: float = 15.0) -> dict:
+        """A drain host's ask for a GitHub installation token (GRPH-2632, P134).
+
+        The box mints one scoped to the drain's repository, valid at most an hour, on the
+        drain credential this client already holds — the supervisor's coordination with
+        the box, like `post_drain_host`, not an agent's act. `drain` names the record, or
+        `scope` the PRD or line when this host cannot name it. Raises ObservationRefused
+        when the ask did not land: a 422 is the box's refusal (no App, a repository the
+        App does not reach) and its `body` carries the reason; the caller falls back to
+        the person's gh login and says why. The reply's `token` is a credential: it goes
+        to the calls that need it and nowhere else — never logged, never posted back.
+        """
+        payload = {"agent_id": agent_id, "drain": drain or None, "scope": scope or None,
+                   "host": host, "host_id": host_id,
+                   "project_id": self.project_id or None}
+        got = self._post(GITHUB_TOKEN_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{GITHUB_TOKEN_PATH}: empty reply")
+        return got
+
+    def mint_review_seat_key(self, *, seat: str, item: str, wave: str,
+                             project_id: str = "", label: str = "",
+                             timeout: float = 20.0) -> str:
+        """Mint the key an outside reviewer's container reaches Graphban with (GRPH-3053):
+        one bound to the review-only seat `seat` (its id, not its code) and to `item`, so
+        it registers on that seat and makes a reviewer's calls on that item and no others
+        (GRPH-3087). Asked on the credential whose agent minted the seat — the watcher's.
+
+        Returns the key. It is a credential: it goes to the container's environment by
+        name and nowhere else — never logged, never on a command line. Raises
+        ObservationRefused when the server refused, and ALSO when the reply is not bound
+        to this seat and item: a server from before GRPH-3087 ignores the two fields and
+        answers with an ordinary wave key, which must never reach the container.
+        """
+        project = project_id or self.project_id
+        if not (seat and item and project):
+            raise ObservationRefused(
+                f"{FLEET_KEYS_PATH}: a review-seat key needs its seat, its item and the "
+                "project; nothing was asked")
+        payload = {"project_id": project, "role": "worker", "wave": wave,
+                   "label": label or f"outside review of {item}",
+                   "review_seat": seat, "item": item}
+        got = self._post(FLEET_KEYS_PATH, payload, timeout=timeout, strict=True)
+        key = str((got or {}).get("plaintext") or "")
+        bound = (isinstance(got, dict) and got.get("review_seat") == seat
+                 and got.get("item") == item and got.get("role") == "worker"
+                 and set(got.get("roles") or []) <= {"worker"})
+        if not key or not bound:
+            raise ReviewSeatKeyUnsupported(
+                f"{FLEET_KEYS_PATH}: the reply is not a key bound to seat {seat} — this "
+                "server does not mint review-seat keys (GRPH-3087); the key it returned "
+                "is not used")
+        return key
+
+    def mint_arbiter_key(self, *, seat: str, question: str, wave: str,
+                         project_id: str = "", timeout: float = 20.0) -> str:
+        """Mint the key one arbiter child holds (GRPH-3110): bound to the review-only seat
+        `seat` (its id) and to the decision wait `question` (GRPH-3109), so it registers on that
+        seat, reads in the question's project and recommends on that question only. Asked on
+        the credential whose agent minted the seat — the watcher's.
+
+        Returns the key: it goes to the child's environment and its MCP config, never a log or
+        a command line. Raises ObservationRefused when the server refused, and
+        ArbiterKeyUnsupported when the reply is not bound to this seat and question."""
+        project = project_id or self.project_id
+        if not (seat and question and project):
+            raise ObservationRefused(
+                f"{FLEET_KEYS_PATH}: an arbiter key needs its seat, its question and the "
+                "project; nothing was asked")
+        payload = {"project_id": project, "role": "worker", "wave": wave,
+                   "label": f"arbiter for {question}", "arbiter_seat": seat,
+                   "question": question}
+        got = self._post(FLEET_KEYS_PATH, payload, timeout=timeout, strict=True)
+        key = str((got or {}).get("plaintext") or "")
+        bound = (isinstance(got, dict) and got.get("arbiter_seat") == seat
+                 and got.get("role") == "worker"
+                 and set(got.get("roles") or []) <= {"worker"})
+        if not key or not bound:
+            raise ArbiterKeyUnsupported(
+                f"{FLEET_KEYS_PATH}: the reply is not a key bound to seat {seat} and its "
+                "question — this server does not mint arbiter keys (GRPH-3109); the key it "
+                "returned is not used")
+        return key
+
+    def get_arbiter(self, project_id: str = "", *, timeout: float = 20.0) -> dict:
+        """The project's arbiter switch and the questions an arbiter may start for (GRPH-3110).
+        Raises ObservationRefused on any failure; `status` 404 or 405 is a box without it."""
+        project = project_id or self.project_id
+        path = ARBITER_PATH.format(project=project)
+        try:
+            reply = self._client().get(self.base_url.rstrip("/") + path, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict):
+            raise ObservationRefused(f"{path}: reply was not an object")
+        return parsed
+
+    def post_arbiter_try(self, *, wait: str, model: str, ended: str, detail: str = "",
+                         question_version: str = "", project_id: str = "", timeout: float = 20.0,
+                         strict: bool = False) -> dict | None:
+        """Record one arbiter child on its question (GRPH-3110), with the watcher's own key.
+        None when it did not land, or with `strict` an ObservationRefused naming the status:
+        the watcher keeps the record and posts it next cycle unless the server refused it."""
+        project = project_id or self.project_id
+        return self._post(ARBITER_TRIES_PATH.format(project=project),
+                          {"wait": wait, "model": model, "ended": ended, "detail": detail,
+                           "question_version": question_version},
+                          timeout=timeout, strict=strict)
+
+    def post_gitlab_token(self, *, agent_id: str, drain: str = "", scope: str = "",
+                          host: str, host_id: str | None = None,
+                          timeout: float = 15.0) -> dict:
+        """A drain host's ask for the installation holder's GitLab token (GRPH-2862).
+
+        Same credential and body as `post_github_token`. Raises ObservationRefused when the
+        ask did not land: a 422 is the box's refusal, naming the holder and its reason
+        (`gitlab_token_missing`, `gitlab_token_unavailable`, no installation); there is no
+        fallback to `gh`. The reply's `token` is a credential and goes nowhere else.
+        """
+        payload = {"agent_id": agent_id, "drain": drain or None, "scope": scope or None,
+                   "host": host, "host_id": host_id,
+                   "project_id": self.project_id or None}
+        got = self._post(GITLAB_TOKEN_PATH, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{GITLAB_TOKEN_PATH}: empty reply")
+        return got
+
     def post_watcher_report(self, *, watcher: str, event: str, every: int,
                             timeout: float = 10.0) -> dict:
         """One watcher cycle (GRPH-2342): tag, event and interval, in the client's project.
@@ -729,7 +1279,9 @@ class Graphban:
 
     def _post(self, path: str, payload: dict, *, timeout: float,
               strict: bool = False) -> dict | None:
-        if path not in ALLOWED_PATHS and not _is_bench_request_act(path):
+        if (path not in ALLOWED_PATHS and not _is_bench_request_act(path)
+                and not _is_review_seat_key_mint(path, payload)
+                and not _is_arbiter_key_mint(path, payload) and not _is_arbiter_try(path)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "
                 "A REST surface on a credential with authority is widened deliberately or "
@@ -746,13 +1298,18 @@ class Graphban:
             self._http = None
             if strict:
                 raise ObservationRefused(
-                    f"{path}: no complete reply within {timeout:g}s"
+                    f"{path}: no complete reply within {timeout:g}s", timed_out=True,
                 ) from exc
             return None
         except httpx.HTTPError as exc:
             if strict:
-                raise ObservationRefused(f"{path}: {exc}") from exc
+                raise ObservationRefused(
+                    f"{path}: {exc}", restarting=_connection_lost(exc),
+                    timed_out=_timed_out(exc)) from exc
             return None
+        finally:
+            if path in item_cache_mod.ITEM_POSTS:
+                self.item_cache.distrust()
         if reply.status_code >= 400:
             if strict:
                 raise ObservationRefused(
@@ -804,8 +1361,12 @@ class Graphban:
         info = result.get("serverInfo")
         return dict(info) if isinstance(info, dict) else {}
 
-    def _rpc(self, method: str, params: dict, *, label: str) -> dict:
-        """The single outbound request. `call` checks the allowlist before reaching here."""
+    def _rpc(self, method: str, params: dict, *, label: str, renew: bool = True) -> dict:
+        """The single outbound request. `call` checks the allowlist before reaching here.
+
+        `renew` is whether an idled-out key may still be renewed on this call: once, then the
+        retry with the new key runs with it off, so a box that keeps refusing is not looped on.
+        """
         request_id = next(self._ids)
         body = {
             "jsonrpc": "2.0",
@@ -821,14 +1382,25 @@ class Graphban:
                 # the caller's thread, so the next call cannot pick it up before that close
                 # lands and get httpx's RuntimeError mid-request (the GRPH-1235 hazard).
                 self._http = None
-            raise ServerUnreachable(f"{self.endpoint}: {exc!r}", tool=label) from exc
+            raise ServerUnreachable(f"{self.endpoint}: {exc!r}", tool=label,
+                                    restarting=_connection_lost(exc),
+                                    timed_out=_timed_out(exc)) from exc
 
         if response.status_code >= 500:
             # A 5xx is the server failing to answer, which for D-i's purposes is the
             # same situation as not reaching it: retrying is the right move and
             # spawning is not. A 4xx is an answer — a bad credential does not become
             # true by waiting — so it stays a ProtocolError below.
-            raise ServerUnreachable(f"{self.endpoint}: HTTP {response.status_code}", tool=label)
+            raise ServerUnreachable(f"{self.endpoint}: HTTP {response.status_code}", tool=label,
+                                    restarting=response.status_code in RESTART_HTTP)
+        if response.status_code == 401 and _revoked_act(response) == "idle":
+            if self.renew_on_idle and renew:
+                self.api_key = renew_idle_key(self.base_url, self.api_key,
+                                              transport=self.transport)
+                self.close()  # the pooled client carries the old key in its default headers
+                return self._rpc(method, params, label=label, renew=False)
+            raise KeyIdled(
+                f"{self.endpoint}: HTTP 401: the agent key idled out ({response.text[:200]})")
         if response.status_code != 200:
             raise ProtocolError(
                 f"{self.endpoint}: HTTP {response.status_code}: {response.text[:200]}"
@@ -1229,7 +1801,20 @@ def _json_reply(response: httpx.Response) -> dict | None:
 SESSION_REFRESH_PATH = "/api/auth/refresh"
 #: Mints a key. Called once per `drain create`.
 SESSION_API_KEYS_PATH = "/api/api-keys"
-SESSION_PATHS: frozenset[str] = frozenset({SESSION_REFRESH_PATH, SESSION_API_KEYS_PATH})
+#: Adoption of a key minted before owners (GRPH-2722): the session mints a successor for the
+#: key the machine holds, and records why a swap failed. Both POSTs, both about a key the
+#: caller proves it holds by sending it.
+SESSION_ADOPT_PATH = "/api/api-keys/adopt"
+SESSION_ADOPT_FAILED_PATH = "/api/api-keys/adopt/failed"
+#: Renews an idled-out agent key from the session (GRPH-P137). The box refuses a live key,
+#: so this cannot rotate a key something is using.
+SESSION_RENEW_PATH = "/api/api-keys/renew"
+SESSION_PATHS: frozenset[str] = frozenset({
+    SESSION_REFRESH_PATH, SESSION_API_KEYS_PATH, SESSION_ADOPT_PATH,
+    SESSION_ADOPT_FAILED_PATH, SESSION_RENEW_PATH})
+#: The successor's first call, made WITH the successor key (not the session). Once answered,
+#: the server revokes the adopted key when nothing has used it for the idle window (GRPH-2812).
+ADOPT_CONFIRM_PATH = "/api/api-keys/adopt/confirm"
 #: The one READ the session makes: a PRD's coverage (status and `shaped`), which
 #: `drain create` checks before it mints (GRPH-1975). A GET, so it cannot write.
 SESSION_COVERAGE_PATH = "/api/prds/{prd}/coverage"
@@ -1319,6 +1904,15 @@ class LedgerSession:
         return [row for row in payload if isinstance(row, dict)] \
             if isinstance(payload, list) else []
 
+    def adopt_key(self, key: str) -> dict:
+        """Ask for a session-owned successor of `key` (GRPH-2722). `{state: owned}` or
+        `{state: minted, id, adopts_key_id, plaintext}`; the old key stays live."""
+        return self._post(SESSION_ADOPT_PATH, {"key": key})
+
+    def report_adoption_failure(self, key: str, error: str) -> dict:
+        """Mark `key` 'adoption failing' with `error` on the keys page. Nothing retries."""
+        return self._post(SESSION_ADOPT_FAILED_PATH, {"key": key, "error": error[:2000]})
+
     def revoke_key(self, key_id: str) -> None:
         """`DELETE /api/api-keys/{id}`: soft and idempotent on the server (GRPH-788)."""
         self._request("DELETE", SESSION_REVOKE_PATH.format(id=quote(key_id, safe="")))
@@ -1364,3 +1958,238 @@ class LedgerSession:
             raise ToolFailed(path, code=str(response.status_code),
                              message=str(detail or f"HTTP {response.status_code}"))
         return payload if isinstance(payload, dict) else {}
+
+
+# ---- adoption of keys minted before owners (GRPH-2722) ----------------------------------------
+
+
+@dataclass
+class Adoption:
+    """What one adoption attempt did. `key` is the key this run should use from here on.
+
+    `state`:
+    - `adopted` — the successor answered its first call and was written where the old one was.
+    - `unsaved` — the successor answered but writing it failed, so the file keeps the old key;
+      `key` is the successor, good for this run, and `detail` says what to do.
+    - `failed` — the successor did not answer, or the server refused; the old key is still
+      live and in use, and the failure was recorded on it where the server could be told.
+    - `owned` — the key already has an owner: nothing to adopt.
+    - `dead` — the server holds no live key by that value: nothing to adopt.
+    - `skipped` — no session here, or no server reachable: nothing was tried.
+    """
+
+    state: str
+    key: str
+    detail: str = ""
+
+
+def _confirm_successor(base_url: str, key: str, *, transport: httpx.BaseTransport | None,
+                       timeout: float) -> str:
+    """The successor's first call. "" on success, else why it failed."""
+    try:
+        with httpx.Client(timeout=timeout, transport=transport) as http:
+            response = http.post(base_url.rstrip("/") + ADOPT_CONFIRM_PATH,
+                                 headers={"X-API-Key": key})
+    except httpx.HTTPError as exc:
+        return f"the new key's first call did not reach {base_url}: {exc}"
+    if response.status_code != 200:
+        return (f"the new key's first call was refused: HTTP {response.status_code} "
+                f"{response.text[:200]}")
+    return ""
+
+
+def adopt_in_place(base_url: str, key: str, write, *,
+                   transport: httpx.BaseTransport | None = None,
+                   open_session=None, timeout: float = 15.0) -> Adoption:
+    """Swap `key`, if it was minted before owners, for one owned by this machine's session.
+
+    The order is the owner decision (2026-12-21): mint the successor, make its first call
+    (after which the server revokes the old key once it has gone unused for the idle window,
+    so another machine holding it keeps working — GRPH-2812), and only then `write(new_key)`
+    into the key file — so until the swap is proven every call uses the old key. A failure is never a
+    retry loop and never blocks: the run keeps the old key, the server is told why, and the
+    next run tries again (owner decision 2026-12-22). Never raises for a network problem.
+    """
+    key = (key or "").strip()
+    if not key.startswith("gb_sk_"):
+        return Adoption("skipped", key, "not a minted agent key")
+    opener = open_session or LedgerSession.open
+    try:
+        session = opener(base_url, transport=transport)
+    except NoSession as exc:
+        return Adoption("skipped", key, f"no gban session on this machine ({exc})")
+    except (ServerUnreachable, ToolFailed) as exc:
+        return Adoption("skipped", key, str(exc))
+    try:
+        out = session.adopt_key(key)
+    except ServerUnreachable as exc:
+        return Adoption("skipped", key, str(exc))
+    except ToolFailed as exc:
+        if exc.code in ("404", "410"):
+            return Adoption("dead", key, str(exc))
+        # 401/422 were recorded on the old key by the server itself.
+        return Adoption("failed", key, str(exc))
+    if out.get("state") != "minted" or not out.get("plaintext"):
+        return Adoption("owned", key)
+    successor = str(out["plaintext"])
+    error = _confirm_successor(base_url, successor, transport=transport, timeout=timeout)
+    if error:
+        try:
+            session.report_adoption_failure(key, error)
+        except (ServerUnreachable, ToolFailed):
+            pass  # the run carries on regardless; the next run tries again
+        return Adoption("failed", key, error)
+    try:
+        write(successor)
+    except OSError as exc:
+        return Adoption("unsaved", successor,
+                        f"the new key could not be written ({exc}); this run uses it, the next "
+                        "start tries again, and `gban setup` mints a fresh one")
+    return Adoption("adopted", successor, str(out.get("id") or ""))
+
+
+# ---- Idle expiry and renewal (GRPH-P137, GRPH-2721) ------------------------------------------
+#
+# An agent key a session owns is revoked once nothing has used it for the box's idle window
+# (12 or 24 hours). The box says so in a field (`detail.revoked_act == "idle"`), and the holder
+# renews it from this machine's gban session: one refresh, one `POST /api/api-keys/renew`, the
+# new key written where the old one was. A live key is never rotated — the box refuses — so a
+# process cannot be caught holding a key that changed under it.
+
+#: old key -> its successor, for this process. The planner and the supervisor share one key;
+#: whichever is refused first renews it, and the other reads the successor from here rather
+#: than asking the box to renew a key that already has one.
+_renewed: dict[str, str] = {}
+_renew_lock = threading.Lock()
+
+#: `gbfleet service install` writes the key to `<name>.env`, which a unit names this way.
+_SERVICE_NAME_ENV = "GBFLEET_SERVICE_NAME"
+_SERVICE_CREDENTIAL_ENV = "GBFLEET_SERVICE_CREDENTIAL"
+_FLEET_KEY_ENV = "GBFLEET_API_KEY"
+
+
+def _revoked_act(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        return ""
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    return str(detail.get("revoked_act") or "") if isinstance(detail, dict) else ""
+
+
+def current_key(key: str) -> str:
+    """The key to hand on now: `key`, or what it was renewed to in this process (followed
+    along the chain). A child spawned after a renewal must not be given the dead key."""
+    seen = set()
+    while key in _renewed and key not in seen:
+        seen.add(key)
+        key = _renewed[key]
+    return key
+
+
+def _session_sid() -> str:
+    stored = str(_gban_file("session.json").get("refresh_token") or "")
+    try:
+        part = stored.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+    except (IndexError, ValueError):
+        return ""
+    return str(claims.get("sid") or "") if isinstance(claims, dict) else ""
+
+
+def renew_idle_key(base_url: str, old_key: str, *,
+                   transport: httpx.BaseTransport | None = None) -> str:
+    """The successor of an idled-out key, minted from this machine's gban session.
+
+    Raises `KeyDead` with one line naming why and `gban login` when it cannot be renewed.
+    """
+    with _renew_lock:
+        if old_key in _renewed:
+            return current_key(old_key)
+        sid = _session_sid()
+        named = f"gban session {sid}" if sid else "gban session"
+        try:
+            session = LedgerSession.open(base_url, transport=transport)
+        except NoSession as exc:
+            if not _gban_file("session.json").get("refresh_token"):
+                raise KeyDead("gbfleet: the agent key idled out and this machine has no gban "
+                              "session to renew it from; run `gban login` on this machine") \
+                    from exc
+            raise KeyDead(f"gbfleet: the agent key idled out and the {named} on this machine "
+                          "is signed out; run `gban login` on this machine") from exc
+        except ToolFailed as exc:
+            raise KeyDead(f"gbfleet: the agent key idled out and the {named} could not be "
+                          f"refreshed ({exc}); run `gban login` on this machine") from exc
+        try:
+            got = session._post(SESSION_RENEW_PATH, {"key": old_key})
+        except ToolFailed as exc:
+            raise KeyDead(f"gbfleet: the agent key idled out and the {named} could not renew "
+                          f"it ({exc}); run `gban login` on this machine") from exc
+        new_key = str(got.get("plaintext") or "")
+        if not new_key:
+            raise KeyDead(f"gbfleet: the agent key idled out and the {named} returned no key; "
+                          "run `gban login` on this machine")
+        _renewed[old_key] = new_key
+        write_renewed_key(old_key, new_key)
+        logging.getLogger(__name__).warning(
+            "gbfleet: the agent key idled out and was renewed from the %s", named)
+        return new_key
+
+
+def write_renewed_key(old_key: str, new_key: str) -> list[str]:
+    """Put the new key where the old one was. Returns the places written.
+
+    - this process's `$GBFLEET_API_KEY`, which every child it spawns inherits;
+    - the service's `<name>.env` (or the one it borrows) when it holds the old key;
+    - `$GRAPHBAN_HOME/supervisor.json`, for every project `gban setup` stored it under.
+    A place that does not hold the old key is left alone.
+    """
+    written: list[str] = []
+    if os.environ.get(_FLEET_KEY_ENV) == old_key:
+        os.environ[_FLEET_KEY_ENV] = new_key
+        written.append(f"${_FLEET_KEY_ENV}")
+    name = os.environ.get(_SERVICE_CREDENTIAL_ENV) or os.environ.get(_SERVICE_NAME_ENV) or ""
+    if name and not any(c in name for c in "/\\") and not name.startswith("."):
+        from . import service as service_mod
+
+        env_path = service_mod.env_path_for(name)
+        try:
+            held = env_path.read_text(encoding="utf-8")
+        except OSError:
+            held = ""
+        if f"{_FLEET_KEY_ENV}={old_key}" in held.splitlines():
+            from types import SimpleNamespace
+
+            service_mod.write_env(SimpleNamespace(env_path=env_path), new_key)  # type: ignore[arg-type]
+            written.append(str(env_path))
+    path = gban_home() / "supervisor.json"
+    blob = _gban_file("supervisor.json")
+    keys = blob.get("keys") if isinstance(blob.get("keys"), dict) else {}
+    hit = [project for project, value in keys.items() if value == old_key]
+    if hit:
+        for project in hit:
+            keys[project] = new_key
+        _write_private_json(path, {**blob, "keys": keys})
+        written.append(str(path))
+    return written
+
+
+def _write_private_json(path: Path, payload: dict) -> None:
+    """Atomic and owner-only, the way `gban` writes this file (fleet cannot import gban)."""
+    from .hostos import restrict_to_owner
+
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+        restrict_to_owner(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    restrict_to_owner(path)

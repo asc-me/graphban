@@ -41,7 +41,8 @@ def _events(db, action):
 def test_question_and_options_ride_the_item_read(db):
     _, wait = _pair(db)
     d = items_svc.item_dict(wait)["decision"]
-    assert d == {"question": "Which store?", "options": ["redis", "postgres"]}
+    assert d == {"question": "Which store?", "options": ["redis", "postgres"],
+                 "question_kind": "other"}
     assert "wait:decision" in wait.tags
     assert wait in waits.waiting(db, "core")
     feed = {r["id"]: r for r in waits.triage_blockers(db, "core")}
@@ -175,7 +176,8 @@ def test_rest_files_answers_and_undoes(client, auth):
         "question": "Which?", "options": ["a", "b"]})
     assert made.status_code == 201, made.text
     body = made.json()
-    assert body["decision"] == {"question": "Which?", "options": ["a", "b"]}
+    assert body["decision"] == {"question": "Which?", "options": ["a", "b"],
+                                "question_kind": "other"}
     wid = body["id"]
     assert any(r["id"] == wid and r["decision"] for r in
                client.get("/api/items/blockers?project_id=core", headers=auth).json()["blockers"])
@@ -371,6 +373,23 @@ def test_the_graphban_answer_skill_uses_answer_wait_not_update_item_done():
         assert "then `status=done`" not in text, rel
 
 
+
+def _flat(rel: str) -> str:
+    from pathlib import Path
+
+    return " ".join((Path(__file__).resolve().parents[2] / rel).read_text().split())
+
+
+def test_triage_doc_says_the_arbiter_only_recommends_and_an_admin_turns_it_on():
+    """GRPH-P153 "Skill and docs": docs/triage.md states that the arbiter only recommends and
+    that a signed-in project admin turns it on (an API key cannot)."""
+    text = _flat("docs/triage.md")
+    assert "## The arbiter" in text
+    assert "It only recommends." in text
+    assert "off for every project until a signed-in project admin" in text
+    assert "An API key cannot turn it on" in text
+    assert "project.arbiter_person_only" in text
+
 def _mcp_answer(client, auth, args):
     key = client.post("/api/api-keys", json={"name": "answerer", "project_id": "core",
                                              "scopes": ["read", "write"]},
@@ -532,6 +551,46 @@ def test_a_standalone_wait_is_not_its_own_work_and_still_reaches_done(db):
     db.refresh(wait)
     db.refresh(original)
     assert wait.status == "done" and original.status == "next"
+
+
+# ---- GRPH-2775: acceptance on a decision wait is the decision, not a build -------------------
+
+_DECISION_ACCEPTANCE = (
+    "Which store the cache uses.\n\n## Acceptance\n"
+    "- The answer names which of the options the cache follows.\n"
+    "- The feature is released from this wait.\n"
+)
+
+
+def test_answering_a_wait_with_acceptance_closes_it_and_releases_the_dependent(db):
+    """A decision wait another item depends on through a `wait:decision` link is
+    closed by the answer, even when its description has an `## Acceptance` list.
+    Those clauses describe the decision. Returning the wait to `next` would hand
+    a drain a build that was only a question."""
+    feature = items_svc.create_item(db, project_id="core", title="cache feature",
+                                    status="in_progress")
+    wait = items_svc.create_item(
+        db, project_id="core", title="which store?", status="blocked",
+        description=_DECISION_ACCEPTANCE, question="Which store?",
+        options=["redis", "postgres"])
+    links_svc.create_link(db, a=feature.id, b=wait.id, type_="dependency",
+                          reason="wait:decision", project_id="core")
+    items_svc.update_item(db, feature.id, status="blocked")
+    assert not waits.carries_own_work(db, wait)
+    out = waits.answer_wait(db, wait.id, choice="redis")
+    db.refresh(wait)
+    db.refresh(feature)
+    assert wait.status == "done" and out["status"] == "done"
+    assert wait.decision["answer"]["choice"] == "redis"
+    assert feature.status == "next" and out["released"] == [feature.key]
+
+
+def test_the_module_docstring_tells_the_decision_wait_from_the_work():
+    """The two shapes are named where the next reader looks, not only in the function."""
+    text = waits.__doc__ or ""
+    assert "wait:decision" in text
+    assert "does not make the wait a build" in text
+    assert "ASKS ITS OWN QUESTION" in text
 
 
 def test_undo_of_a_self_decision_answer_puts_the_question_back(db):

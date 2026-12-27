@@ -266,7 +266,8 @@ def _rows_in_window(db: Session, project_ids: list[str],
     rows = db.scalars(select(AttemptTelemetry).where(
         AttemptTelemetry.project_id.in_(project_ids),
         AttemptTelemetry.derived_at.is_not(None))).all()
-    return [r for r in rows if harness_svc._aware(r.derived_at) >= cutoff]
+    return [r for r in rows if harness_svc.in_a_cell(r)
+            and harness_svc._aware(r.derived_at) >= cutoff]
 
 
 def _status_seen(rows: list[AttemptTelemetry]) -> dict[str, str]:

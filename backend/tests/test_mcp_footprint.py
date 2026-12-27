@@ -24,7 +24,7 @@ from app.services import tool_tiers
 #
 # Raising CEILING is a decision, not a fix. The history below is a series of raises that the
 # docstring itself argues should have been trims.
-CEILING = 20643
+CEILING = 21179
 # 13592 -> 13595 (GRPH-146). `get_code_map` gained `limit`/`offset` so a bounded read is
 # possible at all, and that two-property addition did NOT fit: it cost ~73 tokens against 8 of
 # headroom. It was paid for inside the manifest rather than by raising the ceiling — four
@@ -293,7 +293,29 @@ CEILING = 20643
 # `get_contract`, both on the opt-in `misc` tier (TIER_TOKENS["misc"] 2331 -> 2789).
 # CORE_TOKENS does not move. One-line descriptions. The owning side writes a version;
 # the linking side files the change. Headroom 15.
-MEASURED_TOKENS = 20628  # P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# 20628 -> 20636 (GRPH-2914): `update_prd` gains `withdraw`, a bare boolean, for the PRD a
+# project filed on another through a link. CEILING does not move. Headroom 7.
+# 20636 -> 20635 (GRPH-2964): `related_work` says which rows are full items. Headroom 8.
+# 20635 -> 20821, and CEILING 20643 -> 20836 with it (GRPH-2986, P146 "Agent and command line
+# access"): one read tool, `get_flow`, on the opt-in `misc` tier (TIER_TOKENS["misc"]
+# 2789 -> 2975). CORE_TOKENS does not move. One-line description, seven string properties,
+# a one-field outputSchema. Subtracting the tool leaves 20635, under the old ceiling: the
+# raise is the new tool, which this guard permits. Headroom 15.
+# 20821 -> 20826 (GRPH-3000): `search_docs` takes `kinds` and `status`, two bare strings, paid
+# partly by a shorter description. On the opt-in `prd` tier (TIER_TOKENS["prd"] 3884 -> 3890);
+# CORE_TOKENS and CEILING do not move. Headroom 10.
+# 20826 -> 20966, and CEILING 20836 -> 20976 with it (GRPH-3048): one tool, `request_review`, on
+# the opt-in `misc` tier (TIER_TOKENS["misc"] 2975 -> 3114). One-line description, three
+# properties, a one-field outputSchema. CORE_TOKENS does not move. Headroom 10.
+# 20966 -> 20965 (GRPH-3049): `request_review` takes `summary`, paid by a shorter description
+# and `acceptance` leaving `required` (the handler refuses it, showing the shape). misc
+# 3114 -> 3113. Headroom 11.
+# 20965 -> 21168, and CEILING 20976 -> 21179 with it (GRPH-3107, P153 "Recommendation record"):
+# one tool, `recommend_ruling`, on the opt-in `misc` tier (TIER_TOKENS["misc"] 3113 -> 3317).
+# CORE_TOKENS does not move. Three-line description, nine properties, a one-field
+# outputSchema. Subtracting the tool leaves 20965, under the old ceiling: the raise is the
+# new tool, which this guard permits. Headroom 11.
+MEASURED_TOKENS = 21177  # GRPH-3159: +8, record_scan category enum gains secrets/inventory/config/branch_protection, paid partly by trimming its description; was 21169. GRPH-3156: +1, recommend_ruling gains `purpose_conflict`, paid by trimming its own description; was 21168. GRPH-3113: -5, search_items also matches a question subject; its description trimmed; was 21173. GRPH-3123: +10, report_graphban_issue gains `component` (grph/gbc/gbr) paid partly by trimming its own description and `detail`; was 21163. GRPH-3108: -5, create_item question_kind + subject paid by trimming setup_project; was 21168. P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming
@@ -396,7 +418,7 @@ def test_search_items_is_lean_by_default(client, auth):
     page = _call(client, key, "search_items", {"query": "footprint fixture"})
     assert page["results"], "fixture item should be found"
     row = page["results"][0]
-    assert set(row) == {"id", "title", "status"}
+    assert set(row) == {"id", "title", "status", "version"}
     # the fat fields are absent by default
     for fat in ("touchpoints", "assignee", "claimed_by", "prd_id", "fidelity", "effort"):
         assert fat not in row
@@ -825,16 +847,18 @@ def test_a_planner_session_still_narrows(client, auth):
                         "sign_off"}, names
 
 def _dispatch_blocks() -> dict[str, str]:
-    """Each tool's dispatch branch, from its `if name == "x"` to the next one."""
+    """Each tool's handler, from its `def tool_x(` to the end of that function."""
     import pathlib
     import re
 
     src = (pathlib.Path(__file__).resolve().parent.parent
            / "app" / "mcp_server.py").read_text(encoding="utf-8")
-    starts = [(m.group(1), m.start()) for m in re.finditer(r'if name == "(\w+)"', src)]
-    assert len(starts) > 20, "found almost no dispatch branches — this test is reading nothing"
-    return {n: src[s:(starts[i + 1][1] if i + 1 < len(starts) else len(src))]
-            for i, (n, s) in enumerate(starts)}
+    blocks = {m.group(1): m.group(0)
+              for m in re.finditer(r"^def tool_(\w+)\(.*\n(?:(?:[ \t].*)?\n)*", src, re.M)}
+    from app import mcp_server as m
+
+    assert set(blocks) == set(m.TOOL_HANDLERS), "a handler this test cannot read"
+    return blocks
 
 
 def test_a_tool_that_reads_the_resolved_project_declares_it():

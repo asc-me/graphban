@@ -17,12 +17,15 @@ read model from a row the server already holds, so it writes nothing and is skip
 from __future__ import annotations
 
 import ast
+import shutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from app.errors import Refused
+from app.services.delegation import PUSH_HOLD_MARK, push_hold_block
 from app.services.items import blocker_names_person_or_decision, refuse_unnamed_blocker
 
 FLEET = Path(__file__).resolve().parents[2] / "fleet" / "src" / "gbfleet"
@@ -38,6 +41,7 @@ KNOWN_WRITERS = {
     # sentence to the server rule.
     ("supervisor.py", "text"),
     ("until_merge.py", "external_hold_text(checks)"),
+    ("until_merge.py", "push_hold_text(probe.detail, probe.remedy)"),
     ("until_delegate.py", "text"),
     ("until_notices.py", "text"),
     ("until_review.py", "f'planner decision: duplicate or superseded — {detail}'"),
@@ -140,6 +144,17 @@ def test_every_blocker_writer_is_known():
         f"check in this file. new={seen - KNOWN_WRITERS} gone={KNOWN_WRITERS - seen}")
 
 
+def test_a_new_module_writing_a_blocker_fails_the_contract(tmp_path, monkeypatch):
+    """Exercise the same inventory assertion CI selects, including discovery of a new file."""
+    for module in {name for name, _ in KNOWN_WRITERS}:
+        shutil.copyfile(FLEET / module, tmp_path / module)
+    monkeypatch.setattr(sys.modules[__name__], "FLEET", tmp_path)
+    test_every_blocker_writer_is_known()
+    (tmp_path / "new_writer.py").write_text("update_item(blocker='waiting')\n")
+    with pytest.raises(AssertionError, match="new_writer.py"):
+        test_every_blocker_writer_is_known()
+
+
 def test_merge_blocker_prefix_names_a_person():
     prefix = _module_str("supervisor.py", "MERGE_BLOCKER_PREFIX")
     assert blocker_names_person_or_decision(prefix), prefix
@@ -229,6 +244,18 @@ def test_external_check_hold_mark_is_a_gbfleet_hold():
     mark = _module_str("until_merge.py", "EXTERNAL_HOLD_MARK")
     assert _accepted(mark), mark
     assert _returns_use(_function("until_merge.py", "external_hold_text"), "EXTERNAL_HOLD_MARK")
+
+
+def test_push_hold_is_accepted_and_carries_the_mark_the_server_reads():
+    """GRPH-2824. `delegation.push_hold_block` keeps the builder's attempt open on this mark.
+    Two spellings would leave both suites green and record a failed attempt again."""
+    mark = _module_str("until_merge.py", "PUSH_HOLD_MARK")
+    assert mark == PUSH_HOLD_MARK
+    assert _returns_use(_function("until_merge.py", "push_hold_text"), "PUSH_HOLD_MARK")
+    text = _rendered("until_merge.py", "push_hold_text", {"PUSH_HOLD_MARK": mark})
+    assert blocker_names_person_or_decision(text), text
+    assert _accepted(text), text
+    assert push_hold_block(text), text
 
 
 def test_planner_decision_blocker_names_a_decision():

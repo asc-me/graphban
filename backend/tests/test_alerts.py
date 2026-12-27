@@ -222,3 +222,23 @@ def test_alert_dict_carries_title_tag_and_derived_impact(db):
         assert alerts_svc.alert_dict(db, rows[1])["impact"] == "question"
     finally:
         fleet_svc.drain_status = orig
+
+
+def test_question_state_reads_checking_then_response_needed_for_the_side_panel(db):
+    """GRPH-2941: the Live side panel groups by `question_state` — `checking` is being handled,
+    `response_needed` needs a person. The single read and the batched read agree at each step."""
+    ticket, wait = _pair(db)
+    plain = items_svc.create_item(db, project_id="core", title="plain", status="blocked")
+    assert waits.question_state(db, wait) == waits.CHECKING
+    assert waits.question_state(db, ticket) == waits.CHECKING
+    assert waits.question_state(db, plain) is None
+    assert waits.question_states(db, [ticket, wait, plain]) == {
+        ticket.id: waits.CHECKING, wait.id: waits.CHECKING, plain.id: None}
+
+    waits.answer_wait(db, wait.id, needs_person=True)
+    db.refresh(wait)
+    db.refresh(ticket)
+    assert waits.question_state(db, wait) == waits.RESPONSE_NEEDED
+    assert waits.question_state(db, ticket) == waits.RESPONSE_NEEDED
+    assert waits.question_states(db, [ticket, wait]) == {
+        ticket.id: waits.RESPONSE_NEEDED, wait.id: waits.RESPONSE_NEEDED}

@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
 import { UsageView } from "@/features/usage/UsageView";
+import { faceColor, modelVendor } from "@/lib/modelFamily";
 import type { UsageAggregate } from "@/lib/types";
 
 const SAMPLE: UsageAggregate = {
@@ -271,5 +272,40 @@ describe("UsageView · Model usage", () => {
     await screen.findByTestId("usage-view");
 
     expect(screen.queryByTestId("usage-models-harness-link")).not.toBeInTheDocument();
+  });
+});
+
+describe("UsageView · Agent Face (PRD-144, GRPH-2943)", () => {
+  it("renders one face per harness and model row, with the family from the shared module", async () => {
+    vi.mocked(api.usage).mockResolvedValue(SAMPLE);
+    show();
+    await screen.findByTestId("usage-view");
+
+    const rows = within(screen.getByTestId("usage-models")).getAllByTestId(/^usage-model-row-/);
+    expect(rows.length).toBe(SAMPLE.model_usage.rows.length);
+    for (const [i, row] of rows.entries()) {
+      const faces = within(row).getAllByTestId("agent-face");
+      expect(faces).toHaveLength(1);
+      const { vendor, model } = SAMPLE.model_usage.rows[i]!;
+      expect(faces[0]).toHaveAttribute("data-family", modelVendor(vendor, model));
+    }
+    expect(within(screen.getByTestId("usage-model-row-anthropic")).getByTestId("agent-face")).toHaveAttribute(
+      "data-family",
+      "Anthropic",
+    );
+  });
+
+  it("colours a token bar by its family, the same colour as the row's face, and grows it once", async () => {
+    vi.mocked(api.usage).mockResolvedValue(SAMPLE);
+    show();
+    await screen.findByTestId("usage-view");
+
+    const row = screen.getByTestId("usage-model-row-anthropic");
+    const bar = within(row).getByTestId("usage-model-bar");
+    expect(bar).toHaveAttribute("data-family", "Anthropic");
+    expect(bar.style.backgroundColor).toBe(faceColor("anthropic", "claude-sonnet-4"));
+    expect(bar.className).toContain("kit-grow");
+    const facePath = within(row).getByTestId("agent-face-shape");
+    expect(facePath).toHaveAttribute("fill", faceColor("anthropic", "claude-sonnet-4"));
   });
 });

@@ -21,6 +21,7 @@ so a crash before that commit re-delivers stored ids as no-ops.
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -29,11 +30,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import Event, Item, SyncProject, SyncProposal
+from app.services import box_push
 from app.services import items as items_svc
 from app.services import project_sync_client as sync_client
 from app.services import project_sync_outbox as outbox
 from app.services import project_sync_payload as payload
 from app.services import waits
+
+logger = logging.getLogger(__name__)
 
 # D11's max delay is the normal poll. D5 drops it while a decision is open.
 NORMAL_POLL_SECONDS = 60
@@ -236,7 +240,7 @@ def apply_proposal(db: Session, project: SyncProject, proposal: dict, *,
 
     existing = db.get(SyncProposal, proposal_id)
     if existing is not None:
-        outcome = _outcome_dict(existing)
+        outcome = _stored_outcomes(db, project.local_project_id, [existing])[0]
         _send(db, project, [outcome], transport, now=now)
         return outcome
 
@@ -400,15 +404,23 @@ def _apply_answer(db: Session, project: SyncProject, proposal_id: str, proposal:
         choice = body["option"]
     text = _text(body, "text", "body")
     actor = SimpleNamespace(handle=_actor_label(proposal), id="", name=_actor_label(proposal))
+    # Held until the commit: the judge and the extractor read the wait on their own session,
+    # which inside `_HoldCommit` still shows it blocked and unanswered (GRPH-3080).
+    after_commit: list = []
     with _HoldCommit(db):
         waits.answer_wait(
             db, item.id, choice=choice, text=text, actor=actor, surface="sync",
-            proposal_id=proposal_id,
+            proposal_id=proposal_id, defer=after_commit.append,
         )
         outcome = _persist(
             db, project.local_project_id, proposal_id, "applied", None, None,
         )
     db.commit()
+    for job in after_commit:
+        try:
+            job()
+        except Exception:  # noqa: BLE001 - the answer is applied; this cannot undo it
+            logger.exception("post-answer enrichment failed for proposal %s", proposal_id)
     return outcome
 
 
@@ -433,8 +445,38 @@ def _apply_create(db: Session, project: SyncProject, proposal_id: str, proposal:
         outcome = _persist(
             db, project.local_project_id, proposal_id, "applied", None, None,
         )
+        if box_push.proposal_item_seen():
+            outcome["item_id"] = item.key
     db.commit()
     return outcome
+
+
+def _stored_outcomes(db: Session, project_id: str, rows: list[SyncProposal]) -> list[dict]:
+    """Stored receipts as outcomes to send again. An `applied` create names its item here too.
+
+    The receipt does not hold the item, so it is read from the history row the apply wrote
+    in the same transaction. ``item_id`` is the item's current key, the id the console
+    already has for it as a synced entity. An item that is gone, or that has since moved to
+    another project, is not named.
+    """
+    outcomes = [_outcome_dict(row) for row in rows]
+    applied = [row.id for row in rows if row.status == "applied"]
+    if not applied or not box_push.proposal_item_seen():
+        return outcomes
+    created = {
+        event.meta["proposal_id"]: event.target_id
+        for event in db.scalars(select(Event).where(
+            Event.project_id == project_id,
+            Event.action == "create_item",
+            Event.meta["proposal_id"].as_string().in_(applied),
+        ))
+    }
+    for outcome in outcomes:
+        target = created.get(outcome["id"])
+        item = items_svc.get_item(db, target) if target else None
+        if item is not None and item.project_id == project_id:
+            outcome["item_id"] = item.key
+    return outcomes
 
 
 def _target(proposal: dict) -> dict | None:
@@ -573,4 +615,4 @@ def _report_pending(db: Session, project_id: str,
         SyncProposal.project_id == project_id,
         SyncProposal.reported.is_(False),
     )).all()
-    _send(db, project, [_outcome_dict(row) for row in rows], transport, now=now)
+    _send(db, project, _stored_outcomes(db, project_id, list(rows)), transport, now=now)

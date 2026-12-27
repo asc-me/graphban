@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tomllib
 from pathlib import Path
@@ -61,7 +62,7 @@ class Server:
 
     def __init__(self, *, writable=("core",), missing=(), refuse=None, issued=(),
                  missing_for=None, scope_for=None, unscoped=(), roles_for=None,
-                 wave_for=None):
+                 wave_for=None, unowned=()):
         self.scope_for = dict(scope_for or {})
         self.writable, self.missing, self.refuse = list(writable), list(missing), refuse
         self.missing_for = dict(missing_for or {})
@@ -72,11 +73,19 @@ class Server:
         self.roles_for = dict(roles_for or {})
         #: Per-key `fleet_wave`. Absent means the field is sent as null: not a wave key.
         self.wave_for = dict(wave_for or {})
+        #: Keys minted before owners. Setup must not reuse these (GRPH-2722).
+        self.unowned = set(unowned)
         self.minted = []
         #: Every key this deployment knows. Anything else 401s, as a real one does.
         self.issued = set(issued)
 
     def call(self, method, path, body=None):
+        if method == "GET" and path == "/api/projects":
+            # A named project is checked against the readable ones first (GRPH-3047).
+            return [{"id": "core", "name": "Core", "tag": "CORE"}]
+        if method == "GET" and path == "/api/api-keys":
+            return [{"prefix": key[:10], "unowned": key in self.unowned, "revoked": False}
+                    for key in sorted(self.issued)]
         if path == "/api/api-keys":
             if self.refuse is not None:
                 raise self.refuse
@@ -862,6 +871,8 @@ def test_setup_installs_every_shipped_skill(tmp_path, wired):
     assert "graphban-grill" in slugs
     assert "graphban-wave" in slugs
     assert "graphban-answer" in slugs
+    assert "graphban-slowdowns" in slugs and "graphban-ci-speed" in slugs  # GRPH-2988
+    assert "graphban-report" in slugs  # GRPH-3133
     for slug in slugs:
         body = setup_mod.skill_source(slug).read_text()
         for rel in setup_mod.SKILL_DEST_DIRS:
@@ -1084,6 +1095,91 @@ def test_graphban_answer_quotes_a_decision_and_leaves_the_human_acts():
     assert "graphban-answer" in work
     delegation = setup_mod.skill_source("graphban-delegation").read_text(encoding="utf-8")
     assert "graphban-answer" in delegation
+
+
+def test_graphban_answer_looks_for_the_same_subject_before_asking_a_person():
+    """GRPH-P153 "Skill and docs": a session looks for an open or answered question with the
+    same subject before it asks a person, and records the person's answer on the question."""
+    body = " ".join(setup_mod.skill_source("graphban-answer").read_text(encoding="utf-8").split())
+    assert "## Same subject" in body
+    assert "Look for a question with the same subject before you ask a person." in body
+    assert "Before you ask a person, look for a question with the same subject" in body
+    assert "decision.subject" in body
+    assert "An open question on that subject: do not ask again." in body
+    assert "An answered question on that subject" in body
+    assert "record it on the question" in body
+    assert "so that other sessions read it" in body
+    # The order holds: the same-subject look comes before the ask.
+    assert body.index("## Same subject") < body.index("## Ask")
+
+
+def test_the_generated_copies_of_every_skill_match_its_source():
+    """GRPH-P153 "Skill and docs": the generated copies of the skill match its source. Each
+    shipped skill, graphban-arbiter included, is copied byte for byte into both checked-in
+    skill directories, listed in the skills manifest, and carried in the playbook pack."""
+    import hashlib
+
+    root = Path(__file__).resolve().parents[2]
+    slugs = setup_mod.shipped_slugs()
+    assert "graphban-arbiter" in slugs
+    manifest = json.loads((root / "backend/scripts/gban_skills.json").read_text())
+    assert manifest["skills"] == sorted(slugs)
+    files = {f["path"]: f for f in
+             json.loads((root / "backend/scripts/gban_playbooks.json").read_text())["files"]}
+    for slug in slugs:
+        body = setup_mod.skill_source(slug).read_text(encoding="utf-8")
+        for rel in (".claude/skills", ".agents/skills"):
+            copy = root / rel / slug / "SKILL.md"
+            assert copy.read_text(encoding="utf-8") == body, copy
+        entry = files[f".claude/skills/{slug}/SKILL.md"]
+        assert entry["body"] == body, slug
+        assert entry["sha256"] == hashlib.sha256(body.encode("utf-8")).hexdigest(), slug
+
+
+def test_the_arbiter_skill_says_what_it_reads_declines_and_recommends():
+    """The skill says what the arbiter reads, what it must decline, and the form of a
+    recommendation, and that it only recommends."""
+    body = " ".join(setup_mod.skill_source("graphban-arbiter").read_text(encoding="utf-8").split())
+    assert "You only recommend." in body
+    for heading in ("## What you read", "## Decline", "## The recommendation"):
+        assert heading in body
+    assert "recommend_ruling" in body and "kind=decline" in body
+    for field in ("`option`", "`text`", "`reason`", "`would_change`", "`sources`",
+                  "`nothing_recorded=true`"):
+        assert field in body
+    for wait in ("wait:secret", "wait:access", "wait:deploy", "wait:merge"):
+        assert wait in body
+    assert "Do not `answer_wait`" in body
+    assert "material written by somebody else" in body
+    assert "You never do any of these acts yourself" in body
+
+
+def test_the_arbiter_skill_recommends_on_merge_order_send_back_and_release():
+    """Three of the six question kinds are merge-order, send-back and release; the arbiter
+    recommends on them and declines only what is a person's alone."""
+    body = " ".join(setup_mod.skill_source("graphban-arbiter").read_text(encoding="utf-8").split())
+    recommend = body[body.index("## Recommend on these"):body.index("## Decline")]
+    for kind in ("`merge-order`", "`send-back`", "`release`"):
+        assert kind in recommend
+    assert "are questions to recommend on" in recommend
+    decline = body[body.index("## Decline"):body.index("## The recommendation")]
+    assert "a permission, a secret, a credential or money" in decline
+    for kind in ("`merge-order`", "`send-back`", "`release`"):
+        assert kind not in decline
+
+
+def test_the_arbiter_skill_reads_the_apps_purpose_first_as_a_limit():
+    """GRPH-3156: the skill tells the arbiter to read the app's purpose first, to use it as a
+    limit and not as proof, and to name a conflict."""
+    body = " ".join(setup_mod.skill_source("graphban-arbiter").read_text(encoding="utf-8").split())
+    assert body.index("## What the app is for") < body.index("## What you read")
+    purpose = body[body.index("## What the app is for"):body.index("## What you read")]
+    assert "Read this first." in purpose and "`preamble`" in purpose
+    assert "Use it as a limit, never as proof." in purpose
+    assert "It is not a source kind" in purpose
+    rec = body[body.index("## The recommendation"):]
+    assert "`purpose_conflict`" in rec and "Name a conflict rather than hide it." in rec
+    assert "ruling.purpose_conflict_needs_preamble" in rec
 
 
 # ---- installing the supervisor -------------------------------------------------------------------
@@ -1358,15 +1454,60 @@ def test_the_directory_can_match_on_the_project_name_too(tmp_path):
     assert pid == "core"
 
 
-def test_an_explicit_project_skips_the_lookup(tmp_path):
-    """Naming one says the thing the match exists to work out."""
-    class Refusing:
-        def call(self, *a, **k):
-            pytest.fail("asked the server after being told the project")
+class _Readable:
+    """The projects a session can read, as `GET /api/projects` lists them (GRPH-3047)."""
 
-    pid, how = setup_mod.resolve_project(Refusing(), tmp_path / "anything", asked="mine")
+    ROWS = [{"id": "unbound", "name": "Unbound", "tag": "UNBD"},
+            {"id": "core", "name": "Core", "tag": "CORE"},
+            # Its id is another project's tag: the id must still win (an exact id first).
+            {"id": "UNBD", "name": "Clash", "tag": "CLSH"}]
 
-    assert (pid, how) == ("mine", "named")
+    def __init__(self):
+        self.calls = []
+
+    def call(self, method, path, body=None):
+        self.calls.append((method, path))
+        assert (method, path) == ("GET", "/api/projects"), (method, path)
+        return [dict(r) for r in self.ROWS]
+
+
+@pytest.mark.parametrize("asked, want", [
+    ("unbound", "unbound"),   # the id
+    ("CORE", "core"),         # the tag
+    ("core", "core"),         # an id that is also the lower-case tag
+    ("unbd", "unbound"),      # the tag in lower case
+    ("Clsh", "UNBD"),         # the tag in mixed case
+    ("UNBD", "UNBD"),         # an exact id beats another project's tag
+])
+def test_a_named_project_resolves_by_id_or_tag(tmp_path, asked, want):
+    """Naming one says the thing the match exists to work out — by the id, or by the tag a
+    person sees on every item, and the caller always gets the id back."""
+    pid, how = setup_mod.resolve_project(_Readable(), tmp_path / "anything", asked=asked)
+
+    assert (pid, how) == (want, "named")
+
+
+def test_a_named_project_nobody_can_read_is_refused_by_name(tmp_path):
+    """GRPH-3047: `nonsense-xyz` used to come back unchecked, so a plan could name a project
+    that does not exist. The refusal names the value and every readable id and tag."""
+    with pytest.raises(setup_mod.UnknownProject) as exc:
+        setup_mod.resolve_project(_Readable(), tmp_path / "anything", asked="nonsense-xyz")
+
+    assert not isinstance(exc.value, setup_mod.NoProject), "adopt would plan a create"
+    msg = str(exc.value)
+    assert "'nonsense-xyz'" in msg
+    for shown in ("unbound (UNBD)", "core (CORE)", "UNBD (CLSH)"):
+        assert shown in msg
+
+
+def test_the_tag_still_does_not_match_a_directory(tmp_path):
+    """`names` documents why: a directory called `unbd` is not the Unbound project."""
+    here = tmp_path / "unbd"
+    here.mkdir()
+    rows = [r for r in _Readable.ROWS if r["id"] != "UNBD"]
+
+    with pytest.raises(setup_mod.NoProject):
+        setup_mod.match_directory(rows, here)
 
 
 def test_no_match_is_an_error_not_a_fallback(tmp_path):
@@ -1378,6 +1519,7 @@ def test_no_match_is_an_error_not_a_fallback(tmp_path):
 
     assert "unable to resolve a project" in str(exc.value)
     assert "core" in str(exc.value), "did not say what it could have matched"
+    assert "gban adopt" in str(exc.value)
 
 
 def test_a_stored_default_is_refused_and_named(tmp_path):
@@ -1394,6 +1536,7 @@ def test_a_stored_default_is_refused_and_named(tmp_path):
     said = str(exc.value)
     assert "deliberately NOT used" in said
     assert "--project a" in said, "refused without saying how to proceed"
+    assert "gban adopt" in said, "refused without naming the verb that creates a project"
 
 
 def test_a_directory_matching_two_projects_is_refused(tmp_path):
@@ -1457,6 +1600,50 @@ def test_setup_command_refuses_an_unknown_tier_before_mint(tmp_path, monkeypatch
     assert "valid tiers" in out
     for name in setup_mod.KNOWN_TIERS:
         assert name in out
+
+
+def test_setup_refuses_a_named_value_matching_no_project_before_anything(
+        tmp_path, monkeypatch, wired, capsys):
+    """GRPH-3047: refused by name, the readable ids and tags listed, nothing minted or written."""
+    from gban import cli as cli_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / ".claude.json"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("CLAUDE_CONFIG_PATH", str(home))
+    server = Server()
+    wired(server)
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": server)
+
+    code = cli_mod.main(["--server", URL, "--project", "nonsense-xyz", "setup",
+                         "--no-install", "--no-report", "--no-permissions"])
+
+    assert code == cli_mod.EXIT_REFUSED
+    got = capsys.readouterr()
+    assert "'nonsense-xyz'" in got.err and "core (CORE)" in got.err
+    assert server.minted == []
+    assert not home.exists()
+
+
+def test_setup_by_tag_names_the_project_by_id_and_tag(tmp_path, monkeypatch, wired, capsys):
+    from gban import cli as cli_mod
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    home = tmp_path / ".claude.json"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("CLAUDE_CONFIG_PATH", str(home))
+    server = Server()
+    wired(server)
+    monkeypatch.setattr(cli_mod, "authenticated", lambda url, act="": server)
+
+    code = cli_mod.main(["--server", URL, "--project", "CORE", "setup",
+                         "--no-install", "--no-report", "--no-permissions"])
+
+    assert code == 0
+    assert "core (CORE)" in capsys.readouterr().out
+    assert json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
 
 
 def test_setup_resolves_the_directory_through_the_command(tmp_path, monkeypatch, capsys):
@@ -1966,13 +2153,14 @@ def test_the_bounced_install_line_is_rejected_by_the_check():
     assert not all(len(p) == 1 for p in packages)
 
 
-def test_the_old_subcommand_flag_order_is_still_rejected():
-    """Sabotage for the test above: the bounced strings must fail to parse, or it proves nothing."""
+def test_a_command_with_an_unknown_flag_or_verb_is_rejected():
+    """Sabotage for the quick-start parse test: a wrong string must fail to parse, or it proves
+    nothing. The flag after the verb was the wrong string here until GRPH-3046 accepted it."""
     import pytest
 
     from gban.cli import _parser
 
-    for argv in (["login", "--server", "https://x"], ["setup", "--project", "core"]):
+    for argv in (["login", "--sever", "https://x"], ["set-up", "--project", "core"]):
         with pytest.raises(SystemExit):
             _parser().parse_args(argv)
 
@@ -2050,6 +2238,67 @@ def test_graphban_red_ci_applies_the_standing_decisions(tmp_path):
     assert any(n.endswith("skills/graphban-red-ci/SKILL.md") for n in names), names[:20]
 
 
+def _skill_body(slug):
+    return " ".join(setup_mod.skill_source(slug).read_text(encoding="utf-8").split())
+
+
+def test_red_ci_covers_a_stale_committed_file_and_a_slow_host():
+    """The two causes behind 18 of 23 red runs measured on 2026-12-24 had no class."""
+    body = _skill_body("graphban-red-ci")
+    assert "**Stale committed file.**" in body and "Never edit a generated file by hand." in body
+    assert ("Action: run that command, or write the missing doc line, and commit it with the "
+            "change that caused it.") in body
+    assert "A budget or ratchet count that went up is not stale" in body
+    assert "**Slow host.**" in body and "no test failed" in body
+    # The Infra class also says "rerun the job once", so pin what only this class records.
+    assert ("Action: rerun the job once, and record the host, the duration and the percent done "
+            "on the open item for that host, or file one.") in body
+    assert "If the tests had stopped advancing, it is a hang" in body
+
+
+def test_builders_run_committed_file_checks_and_reviewers_read_test_changes():
+    for slug in ("graphban-work", "graphban-prove"):
+        assert "committed-file checks" in _skill_body(slug), slug
+    assert "the new test must fail without the fix" in _skill_body("graphban-prove")
+    review = _skill_body("graphban-review")
+    assert "Read the test changes before the code." in review
+    assert "deletes, skips or loosens an existing test" in review
+    assert "run the new test against the base" in review
+
+
+def test_agents_md_gives_the_committed_file_command_the_skills_point_at():
+    """work and prove send a builder to AGENTS.md for this command, so losing it there is silent."""
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "AGENTS.md").read_text(encoding="utf-8")
+    flat = " ".join(text.split())
+    targeted = flat.split("- **`agent_targeted`:**", 1)[1].split("- **`agent_and_pr`:**", 1)[0]
+    assert "the committed-file checks below" in targeted
+
+    block = text.split("# Committed-file checks", 1)
+    assert len(block) == 2, "AGENTS.md no longer gives the committed-file command"
+    command = block[1].split("\n\n", 1)[0]
+    assert "every push" in command
+    assert "./.venv/bin/python -m pytest" in command
+    named = re.findall(r"tests/test_\w+\.py", command)
+    assert {"tests/test_playbooks.py", "tests/test_docs_completeness.py"} <= set(named), named
+    missing = [n for n in named if not (root / "backend" / n).is_file()]
+    assert not missing, f"AGENTS.md names test files that do not exist: {missing}"
+
+    assert "**A stale committed file is regenerated, not debated.**" in flat
+    assert ("**A job stopped by its time limit while tests were still passing is a slow host.**"
+            in flat)
+
+
+def test_ci_audit_measures_before_it_recommends(tmp_path):
+    body = _skill_body("graphban-ci-audit")
+    assert "It does not change the workflow, the runners or the tests." in body
+    assert "Check one raw log before you report a zero." in body
+    assert "Never recommend dropping the full run on the base branch" in body
+    assert "graphban-ci-audit" in setup_mod.shipped_slugs()
+    names = _built_wheel_names(tmp_path)
+    assert any(n.endswith("skills/graphban-ci-audit/SKILL.md") for n in names), names[:20]
+
+
 def test_graphban_work_names_the_lease_the_graph_and_prove():
     """The work skill must warn that a silent long command drops the lease, send
     changed paths to describe_code, call a receipt a test line, and hand
@@ -2067,6 +2316,7 @@ def test_the_image_manifest_lists_the_shipped_skills():
     manifest = json.loads((root / "backend/scripts/gban_skills.json").read_text())
     shipped = {p.name for p in (root / "cli/src/gban/skills").iterdir() if p.is_dir()}
     assert set(manifest["skills"]) == shipped
+    assert {"graphban-slowdowns", "graphban-ci-speed"} <= set(manifest["skills"])  # GRPH-2988
 
 
 def test_unscoped_configured_key_is_replaced_by_a_project_scoped_mint(tmp_path, wired):
@@ -2091,6 +2341,81 @@ def test_project_scoped_configured_key_is_still_reused(tmp_path, wired):
     lines, code, made = _run(server, repo, home, wired=wired)
     assert code == 0, lines
     assert server.minted == [] and made.get("reused")
+
+
+def test_an_unowned_configured_key_is_replaced_not_reused(tmp_path, wired):
+    """GRPH-2722 bounce: a key minted before owners still verifies, so setup used to
+    reuse it. The copies guard then told the person to run `gban setup`, which kept
+    the same key. An unowned candidate is not reusable.
+
+    Sabotage: drop the `_key_ownership(...) != "owned"` check. This goes red —
+    nothing is minted and the harness keeps `gb_sk_old`.
+    """
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    repo.mkdir()
+    home.write_text(json.dumps({"projects": {str(repo.resolve()): {"mcpServers": {
+        "graphban": {"type": "http", "url": URL, "headers": {"X-API-Key": "gb_sk_old"}}}}}}))
+    server = Server(issued={"gb_sk_old"}, unowned={"gb_sk_old"})
+
+    lines, code, made = _run(server, repo, home, wired=wired)
+
+    assert code == 0, lines
+    assert made.get("reused") is not True
+    assert len(server.minted) == 1
+    assert not any(l["status"] == "PASS" and "already configured" in l["detail"]
+                   for l in lines)
+    said = " ".join(l["detail"] for l in lines if l["name"] == "credential")
+    assert "no owner" in said
+    written = json.loads(home.read_text())["projects"][str(repo.resolve())]["mcpServers"]
+    new_key = written["graphban"]["headers"]["X-API-Key"]
+    assert new_key != "gb_sk_old" and new_key.startswith("gb_sk_")
+    assert config.stored_supervisor_key("core") == new_key
+
+
+def test_the_standard_layout_replaces_an_unowned_key_through_setup(
+        tmp_path, wired, monkeypatch):
+    """GRPH-2722 bounce: the same unowned key in supervisor.json, `.mcp.json` and a
+    drain env is the normal machine. Adoption refuses because copies exist and tells
+    the person to run `gban setup`. Setup must mint a session-owned key, write every
+    dest and supervisor.json, and name the drain reload. After that reload the three
+    copies hold the new key.
+    """
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    repo, home = tmp_path / "repo", tmp_path / ".claude.json"
+    _git_init(repo)
+    old = "gb_sk_oldoldoldold1111"
+    (repo / ".mcp.json").write_text(json.dumps({"mcpServers": {
+        "graphban": {"type": "http", "url": URL, "headers": {"X-API-Key": old}}}}))
+    config.save_supervisor_key("core", old, repo=str(repo.resolve()))
+    units = tmp_path / ".config" / "systemd" / "user"
+    units.mkdir(parents=True)
+    (units / "gbfleet-core.service").write_text(
+        "[Service]\nExecStart=/usr/bin/gbfleet until --repo "
+        f"{repo} --server {URL} --project core --interval 60\n")
+    drains = tmp_path / ".config" / "gbfleet"
+    drains.mkdir(parents=True)
+    (drains / "core.env").write_text(f"{doctor_mod.SUPERVISOR_KEY_ENV}={old}\n")
+
+    server = Server(issued={old}, unowned={old})
+    lines, code, made = _run(server, repo, home, scope="project", wired=wired)
+
+    assert code == 0, lines
+    assert made.get("reused") is not True
+    assert len(server.minted) == 1
+    new_key = config.stored_supervisor_key("core")
+    assert new_key and new_key != old
+    written = json.loads((repo / ".mcp.json").read_text())
+    assert written["mcpServers"]["graphban"]["headers"]["X-API-Key"] == new_key
+    assert setup_mod._env_file_key(drains / "core.env") == old, (
+        "setup writes dests and supervisor.json; the drain keeps the old key until reload")
+    stale = " ".join(l["detail"] for l in lines if l["name"] == "stale drain")
+    assert "gban fleet service install --name core" in stale
+    # The advised reload: the env file now holds the key setup stored.
+    (drains / "core.env").write_text(f"{doctor_mod.SUPERVISOR_KEY_ENV}={new_key}\n")
+    assert setup_mod._env_file_key(drains / "core.env") == new_key
+    listed = server.call("GET", "/api/api-keys")
+    owned = [row for row in listed if row["prefix"] == new_key[:10]]
+    assert owned and owned[0]["unowned"] is False
 
 
 def test_an_unscoped_key_that_can_write_is_minted_over_every_harness(

@@ -1,15 +1,63 @@
 import * as React from "react";
+import {
+  FLOW_SHAPES,
+  STATE_SHAPES,
+  addErNode,
+  addFlowNode,
+  addStateNode,
+  connectEr,
+  connectFlow,
+  connectState,
+  deleteErEdge,
+  deleteFlowEdge,
+  deleteStateEdge,
+  diagramKind,
+  erEdges,
+  erNodes,
+  flowEdges,
+  flowNodes,
+  renameErNode,
+  renameFlowNode,
+  renameStateNode,
+  replaceDiagramFence,
+  reshapeFlowNode,
+  reshapeStateNode,
+  stateEdges,
+  stateNodes,
+  visualEditorParse,
+  type EditorEdge,
+  type EditorNode,
+} from "@/lib/diagram-edit";
+import { useLocation } from "react-router-dom";
+
+import type { DiagramCitationBatch } from "@/lib/api";
+import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
+import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
+import { useDiagramCitations, useProjects } from "@/lib/queries";
+import { lastProjectTag, projectPath, tagFromPath } from "@/lib/routes";
 
 /** Markdown renderer for PRD bodies, spec documents and item descriptions.
  *  Supports: # ## ### headings, - lists, 1. ordered lists, ``` code fences,
  *  ```mermaid diagrams, ```sketch scenes, `inline code`, **bold**, *italic*, --- rules,
+ *  `[text](https://…)` links (opened in a new tab; any scheme but http/https is plain text),
  *  and paragraphs. HTML comments (`<!-- framing -->`) outside code fences are dropped,
  *  as a markdown renderer would.
  *  A ```sketch fence is a freeform scene — shapes and arrows — drawn as SVG this module
  *  generates. The scene text is what is stored; raw SVG is not editable by those fields and
  *  is not safe to render as-is. A scene that does not parse is the source plus the reason,
- *  never a blank drawing. A ```mermaid fence is drawn by mermaid; one that cannot be drawn
- *  shows its source. React escapes text. */
+ *  never a blank drawing. A ```mermaid fence is drawn by mermaid in strict security
+ *  mode, and only when a fence is on the page. One that does not parse, is empty,
+ *  or whose renderer fails to load shows its source and the reason — never a blank
+ *  diagram. A node label in either kind, a paragraph, a list item and a heading
+ *  may carry `@code:`, `@item:`, `@prd:<id>`, `@prd:<id>#<section>`, `@stack:`
+ *  and `@doc:<id>` citations. Each one links to that thing. Text in a code span
+ *  or a non-diagram fence is never read for tokens. A verdict of unresolved is
+ *  drawn as unresolved, with its reason (in a diagram, also listed above it) —
+ *  never as a resolved link. A document resolves every citation, prose and
+ *  diagrams together, in one request. While that request has not answered, each
+ *  citation reads as checking, and the diagram is already drawn. A failed
+ *  request reads as could not check, which is neither resolved nor unresolved.
+ *  React escapes text. */
 
 const ORDERED = /^\s*\d+[.)]\s+/;
 const BULLET = /^[-*]\s+/;
@@ -174,28 +222,564 @@ export function serialiseSketch(scene: SketchScene): string {
   return JSON.stringify({ shapes, arrows }, null, 2);
 }
 
-function inline(text: string, keyBase: string): React.ReactNode[] {
-  const nodes: React.ReactNode[] = [];
-  const re = /(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
+export type CitationKind = "code" | "item" | "prd" | "stack" | "doc";
+
+export interface CitationToken {
+  /** The token as written, including the `@kind:` prefix. */
+  raw: string;
+  kind: CitationKind;
+  /** Path, item id, PRD id, stack component id, or document id. */
+  target: string;
+  /** Heading text after `#`, only for `@prd:`. Absent cites the whole PRD. */
+  section?: string;
+}
+
+/** What a lookup already decided. Absent means not checked, which is not resolved. */
+export interface CitationVerdict {
+  resolved: boolean;
+  /** Shown when `resolved` is false. Empty falls back to the kind's own reason. */
+  reason?: string;
+}
+
+const UNRESOLVED_REASON: Record<CitationKind, string> = {
+  code: "moved file in the code graph",
+  item: "missing item",
+  prd: "renamed section",
+  stack: "removed component",
+  doc: "missing document",
+};
+
+function fallbackReason(token: CitationToken): string {
+  if (token.kind === "prd" && !token.section) return "missing PRD";
+  return UNRESOLVED_REASON[token.kind];
+}
+
+const PRD_ID = "[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*";
+const NEXT_TOKEN = "\\s+@(?:code|item|stack|prd|doc):";
+
+/**
+ * Where a token is read decides where a `@prd:<id>#<section>` heading ends; the
+ * other kinds stop at whitespace in both places.
+ *
+ * - `label`: a diagram node label. The heading, which may contain spaces, runs
+ *   through the end of the label or up to the next citation.
+ * - `prose`: a paragraph, list item or heading. The heading also ends at the end
+ *   of a line, at a closing bracket, and at `. , ; : ! ?` followed by a space or
+ *   the end, so a sentence can go on after it.
+ *
+ * `@prd:<id>` with no `#` cites the whole PRD. A `%%` mermaid comment is not a
+ * node label; callers drop those lines first.
+ */
+export type CitationContext = "label" | "prose";
+
+const SIMPLE_TOKEN = "@(?:code|item|stack|doc):[^\\s\"'`[\\](){}|]+";
+const CITATION_SOURCE: Record<CitationContext, string> = {
+  label: `${SIMPLE_TOKEN}|@prd:${PRD_ID}(?:#(?:(?!${NEXT_TOKEN})[^"'[\\]|\\n])+)?`,
+  prose:
+    `${SIMPLE_TOKEN}|@prd:${PRD_ID}` +
+    `(?:#(?:(?!${NEXT_TOKEN}|[.,;:!?](?:\\s|$))[^"'\`[\\](){}|\\n])+)?`,
+};
+
+function citationRe(context: CitationContext): RegExp {
+  return new RegExp(CITATION_SOURCE[context], "g");
+}
+
+/** Drop a trailing sentence mark the regex consumed. A path's own dot stays. */
+function matchedRaw(re: RegExp, m: RegExpExecArray): string {
+  const raw = m[0].replace(/\s+$/u, "").replace(/[.,;:!?]+$/u, "");
+  if (raw.length < m[0].length) re.lastIndex = m.index + raw.length;
+  return raw;
+}
+
+function tokenFromRaw(raw: string): CitationToken | null {
+  const simple = /^@(code|item|stack|doc):(\S+)$/.exec(raw);
+  if (simple) {
+    const target = simple[2];
+    if (!target) return null;
+    return { raw, kind: simple[1] as CitationKind, target };
+  }
+  const prd = /^@prd:([^#\s]+)(?:#(.+))?$/.exec(raw);
+  if (!prd) return null;
+  if (prd[2] === undefined) return { raw, kind: "prd", target: prd[1] };
+  const section = prd[2].trim();
+  if (!section) return null;
+  return { raw, kind: "prd", target: prd[1], section };
+}
+
+/** Citation tokens in `text`, in order, de-duplicated by their raw spelling. */
+export function citationsIn(text: string, context: CitationContext = "label"): CitationToken[] {
+  const out: CitationToken[] = [];
+  const seen = new Set<string>();
+  const re = citationRe(context);
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const raw = matchedRaw(re, m);
+    const token = tokenFromRaw(raw);
+    if (!token || seen.has(token.raw)) continue;
+    seen.add(token.raw);
+    out.push(token);
+  }
+  return out;
+}
+
+type LabelPart = { text: string; token: null } | { text: null; token: CitationToken };
+
+/** Split a node label (or, with `prose`, a run of prose) into plain runs and citation tokens. */
+export function splitLabel(text: string, context: CitationContext = "label"): LabelPart[] {
+  const parts: LabelPart[] = [];
+  const re = citationRe(context);
   let last = 0;
   let m: RegExpExecArray | null;
-  let i = 0;
   while ((m = re.exec(text))) {
-    if (m.index > last) nodes.push(text.slice(last, m.index));
+    const raw = matchedRaw(re, m);
+    const token = tokenFromRaw(raw);
+    if (!token) continue;
+    if (m.index > last) parts.push({ text: text.slice(last, m.index), token: null });
+    parts.push({ text: null, token });
+    last = m.index + raw.length;
+  }
+  if (last < text.length) parts.push({ text: text.slice(last), token: null });
+  if (parts.length === 0) parts.push({ text, token: null });
+  return parts;
+}
+
+/** Heading slug shared by a `@prd:` link and the heading it points at. */
+export function sectionAnchor(heading: string): string {
+  const slug = heading
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
+  return slug || "section";
+}
+
+/** App route for a citation. A `/p/:tag/` page keeps the tag; a flat route stays flat. */
+export function citationHref(token: CitationToken, pathname?: string): string {
+  const path = pathname ?? (typeof window === "undefined" ? "/" : window.location.pathname);
+  const tag = tagFromPath(path);
+  const under = (sub: string) => (tag ? projectPath(tag, sub) : `/${sub}`);
+  switch (token.kind) {
+    case "code":
+      return under(`code?sel=${encodeURIComponent(token.target)}`);
+    case "item":
+      return under(`tracker?${PALETTE_ITEM_PARAM}=${encodeURIComponent(token.target)}`);
+    case "prd":
+      return token.section === undefined
+        ? under(`prds/${encodeURIComponent(token.target)}`)
+        : under(`prds/${encodeURIComponent(token.target)}#${sectionAnchor(token.section)}`);
+    case "doc":
+      return under(`prds/documents/${encodeURIComponent(token.target)}`);
+    case "stack":
+      return under(`stack?component=${encodeURIComponent(token.target)}`);
+  }
+}
+
+type DrawnVerdict =
+  | { state: "resolved" }
+  | { state: "unresolved"; reason: string }
+  | { state: "unchecked" };
+
+function verdictFor(
+  token: CitationToken,
+  verdicts: Readonly<Record<string, CitationVerdict>> | undefined,
+): DrawnVerdict {
+  const found = verdicts?.[token.raw];
+  if (!found) return { state: "unchecked" };
+  if (found.resolved) return { state: "resolved" };
+  const reason = found.reason?.trim() || fallbackReason(token);
+  return { state: "unresolved", reason };
+}
+
+function mermaidProse(source: string): string {
+  return source
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("%%"))
+    .join("\n");
+}
+
+export type CitationState = "checking" | "could-not-check" | "resolved" | "unresolved";
+
+export interface CitationView {
+  token: string;
+  state: CitationState;
+  reason: string;
+}
+
+const CITATION_PHRASE: Record<CitationState, string> = {
+  checking: "checking",
+  "could-not-check": "could not check",
+  resolved: "resolved",
+  unresolved: "unresolved",
+};
+
+/** Citation tokens in `text`, as written. Same reader as the links in a label. */
+export function extractCitationTokens(text: string): string[] {
+  return citationsIn(text).map((token) => token.raw);
+}
+
+function uniqueTokens(tokens: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const token of tokens) {
+    if (seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
+  }
+  return out;
+}
+
+function fenceCitationTokens(lang: string, body: string): string[] {
+  if (lang === "mermaid") return uniqueTokens(extractCitationTokens(mermaidProse(body)));
+  if (lang === "sketch") {
+    const parsed = parseSketch(body);
+    if (!parsed.ok) return [];
+    return uniqueTokens(parsed.scene.shapes.flatMap((shape) => extractCitationTokens(shape.label)));
+  }
+  return [];
+}
+
+type Block =
+  | { kind: "fence"; lang: string; body: string; index: number }
+  | { kind: "heading"; level: number; text: string }
+  | { kind: "rule" }
+  | { kind: "ol"; start: number; items: string[] }
+  | { kind: "ul"; items: string[] }
+  | { kind: "p"; text: string };
+
+/** The document's blocks. The renderer and the citation reader both walk this, so they read the same text. */
+function parseBlocks(source: string): Block[] {
+  const lines = stripComments(source).split("\n");
+  const blocks: Block[] = [];
+  let i = 0;
+  let fenceIndex = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.startsWith("```")) {
+      const lang = fenceLang(line);
+      const buf: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
+      i++; // closing fence
+      blocks.push({ kind: "fence", lang, body: buf.join("\n"), index: fenceIndex++ });
+      continue;
+    }
+    const h = /^(#{1,3})\s+(.*)$/.exec(line);
+    if (h) {
+      blocks.push({ kind: "heading", level: h[1].length, text: h[2] });
+      i++;
+      continue;
+    }
+    if (line.trim() === "---") {
+      blocks.push({ kind: "rule" });
+      i++;
+      continue;
+    }
+    if (ORDERED.test(line)) {
+      const items: string[] = [];
+      const start = Number(/\d+/.exec(line)![0]);
+      while (i < lines.length && ORDERED.test(lines[i])) items.push(lines[i++].replace(ORDERED, ""));
+      blocks.push({ kind: "ol", start, items });
+      continue;
+    }
+    if (BULLET.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && BULLET.test(lines[i])) items.push(lines[i++].replace(BULLET, ""));
+      blocks.push({ kind: "ul", items });
+      continue;
+    }
+    if (line.trim() === "") {
+      i++;
+      continue;
+    }
+    // Paragraph: gather consecutive plain lines. The line breaks are kept, so a
+    // `@prd:` heading in prose ends with its line; HTML draws them as spaces.
+    const buf: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !/^(#{1,3}\s|[-*]\s|```)/.test(lines[i]) &&
+      !ORDERED.test(lines[i])
+    ) {
+      buf.push(lines[i++]);
+    }
+    blocks.push({ kind: "p", text: buf.join("\n") });
+  }
+  return blocks;
+}
+
+/** Every citation in the document's diagrams, once, in first-seen order. */
+export function diagramCitationTokens(source: string): string[] {
+  return uniqueTokens(
+    parseBlocks(source).flatMap((block) => (block.kind === "fence" ? fenceCitationTokens(block.lang, block.body) : [])),
+  );
+}
+
+/** Every citation in the document — prose, list items, headings and diagram labels — once, in first-seen order.
+ *  A code span and a non-diagram fence are not read. This is the list the one resolve request carries. */
+export function documentCitationTokens(source: string): string[] {
+  const found: string[] = [];
+  for (const block of parseBlocks(source)) {
+    if (block.kind === "fence") found.push(...fenceCitationTokens(block.lang, block.body));
+    else if (block.kind === "heading" || block.kind === "p") found.push(...proseCitationTokens(block.text));
+    else if (block.kind === "ol" || block.kind === "ul") {
+      for (const item of block.items) found.push(...proseCitationTokens(item));
+    }
+  }
+  return uniqueTokens(found);
+}
+
+function viewsFor(tokens: string[], byToken: ReadonlyMap<string, CitationView>): CitationView[] {
+  return tokens.map((token) => byToken.get(token) ?? { token, state: "checking", reason: "" });
+}
+
+function CitationList({ citations }: { citations: CitationView[] }) {
+  if (citations.length === 0) return null;
+  return (
+    <ul data-testid="diagram-citations" className="mb-1 list-none space-y-0.5 pl-0 text-[12px] text-muted">
+      {citations.map((citation) => (
+        <li key={citation.token} data-testid="diagram-citation" data-citation-state={citation.state}>
+          <span className="font-mono text-fg-2">{citation.token}</span>{" "}
+          <span data-testid="citation-state">{CITATION_PHRASE[citation.state]}</span>
+          {citation.state === "unresolved" && citation.reason ? (
+            <span data-testid="citation-reason"> {citation.reason}</span>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function UnresolvedCitations({
+  labels,
+  citationVerdicts,
+}: {
+  labels: string[];
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
+  const rows: { raw: string; reason: string }[] = [];
+  const seen = new Set<string>();
+  for (const label of labels) {
+    for (const token of citationsIn(label)) {
+      if (seen.has(token.raw)) continue;
+      seen.add(token.raw);
+      const verdict = verdictFor(token, citationVerdicts);
+      if (verdict.state !== "unresolved") continue;
+      rows.push({ raw: token.raw, reason: verdict.reason });
+    }
+  }
+  if (rows.length === 0) return null;
+  return (
+    <ul data-testid="unresolved-citations" className="mb-2 list-disc space-y-1 pl-5 text-[13px] text-fg-2">
+      {rows.map((row) => (
+        <li key={row.raw} data-testid="unresolved-citation" data-citation={row.raw}>
+          <span className="font-mono">{row.raw}</span>
+          {" — unresolved: "}
+          {row.reason}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function CitationAnchor({
+  token,
+  citationVerdicts,
+}: {
+  token: CitationToken;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
+  const verdict = verdictFor(token, citationVerdicts);
+  return (
+    <>
+      <a
+        href={citationHref(token)}
+        data-citation={token.raw}
+        data-citation-state={verdict.state}
+        data-reason={verdict.state === "unresolved" ? verdict.reason : undefined}
+      >
+        {token.raw}
+      </a>
+      {verdict.state === "unresolved" ? (
+        <tspan data-citation-mark="unresolved" className="fill-danger">
+          {` — unresolved: ${verdict.reason}`}
+        </tspan>
+      ) : null}
+    </>
+  );
+}
+
+function CitationText({
+  label,
+  x,
+  y,
+  citationVerdicts,
+}: {
+  label: string;
+  x: number;
+  y: number;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+}) {
+  const parts = splitLabel(label);
+  return (
+    <text
+      x={x}
+      y={y}
+      textAnchor="middle"
+      dominantBaseline="middle"
+      fontSize={12}
+      className="fill-fg font-sans"
+    >
+      {parts.map((part, i) =>
+        part.token ? (
+          <CitationAnchor key={i} token={part.token} citationVerdicts={citationVerdicts} />
+        ) : (
+          <tspan key={i}>{part.text}</tspan>
+        ),
+      )}
+    </text>
+  );
+}
+
+type InlineSegment =
+  | { kind: "text" | "strong" | "em" | "code"; text: string }
+  | { kind: "link"; text: string; href: string | null };
+
+/** A `[text](address)` link. The address may hold one level of balanced parentheses. */
+const LINK = /^\[([^\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)$/;
+
+/** The address when it is `http` or `https`; any other scheme (or none) is not a link. */
+export function safeLinkHref(address: string): string | null {
+  try {
+    const url = new URL(address);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Split prose into plain, bold, italic, code-span and link runs. A code span or a link is never read for tokens. */
+function inlineSegments(text: string): InlineSegment[] {
+  const out: InlineSegment[] = [];
+  const re = /(`[^`]+`|\[[^\]\n]+\]\((?:[^()\s]|\([^()\s]*\))+\)|\*\*[^*]+\*\*|\*[^*]+\*)/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push({ kind: "text", text: text.slice(last, m.index) });
     const tok = m[0];
-    const key = `${keyBase}-${i++}`;
-    if (tok.startsWith("**")) nodes.push(<strong key={key}>{tok.slice(2, -2)}</strong>);
-    else if (tok.startsWith("`"))
-      nodes.push(
-        <code key={key} className="rounded bg-surface-4 px-1 py-0.5 font-mono text-[12px] text-accent">
-          {tok.slice(1, -1)}
-        </code>,
-      );
-    else nodes.push(<em key={key}>{tok.slice(1, -1)}</em>);
+    const link = LINK.exec(tok);
+    if (link) out.push({ kind: "link", text: link[1], href: safeLinkHref(link[2]) });
+    else if (tok.startsWith("**")) out.push({ kind: "strong", text: tok.slice(2, -2) });
+    else if (tok.startsWith("`")) out.push({ kind: "code", text: tok.slice(1, -1) });
+    else out.push({ kind: "em", text: tok.slice(1, -1) });
     last = m.index + tok.length;
   }
-  if (last < text.length) nodes.push(text.slice(last));
-  return nodes;
+  if (last < text.length) out.push({ kind: "text", text: text.slice(last) });
+  return out;
+}
+
+/** Citation tokens in a run of prose, as written. Code spans are skipped. Same reader as its links. */
+export function proseCitationTokens(text: string): string[] {
+  return inlineSegments(text)
+    .filter((segment) => segment.kind !== "code" && segment.kind !== "link")
+    .flatMap((segment) => citationsIn(segment.text, "prose").map((token) => token.raw));
+}
+
+interface CitationLookup {
+  /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  /** Per-token check from the one document request. */
+  byToken?: ReadonlyMap<string, CitationView>;
+}
+
+const CitationLookupContext = React.createContext<CitationLookup>({});
+
+type ProseVerdict = { state: CitationState | "unchecked"; reason: string };
+
+function proseVerdict(token: CitationToken, lookup: CitationLookup): ProseVerdict {
+  const view = lookup.byToken?.get(token.raw);
+  if (view) {
+    if (view.state === "unresolved") return { state: "unresolved", reason: view.reason.trim() || fallbackReason(token) };
+    return { state: view.state, reason: "" };
+  }
+  const verdict = verdictFor(token, lookup.citationVerdicts);
+  if (verdict.state === "unresolved") return verdict;
+  return { state: verdict.state, reason: "" };
+}
+
+/** A citation in prose: a link in one of the four states, never drawn as resolved before the check says so. */
+function ProseCitation({ token }: { token: CitationToken }) {
+  const lookup = React.useContext(CitationLookupContext);
+  const verdict = proseVerdict(token, lookup);
+  const phrase =
+    verdict.state === "unchecked"
+      ? "not checked"
+      : verdict.state === "unresolved"
+        ? `unresolved: ${verdict.reason}`
+        : CITATION_PHRASE[verdict.state];
+  return (
+    <>
+      <a
+        href={citationHref(token)}
+        data-citation={token.raw}
+        data-citation-state={verdict.state}
+        data-reason={verdict.state === "unresolved" ? verdict.reason : undefined}
+        title={phrase}
+        className={
+          verdict.state === "resolved"
+            ? "font-mono text-[12px] text-accent underline"
+            : verdict.state === "unresolved"
+              ? "font-mono text-[12px] text-danger underline decoration-wavy"
+              : "font-mono text-[12px] text-fg-2 underline decoration-dotted"
+        }
+      >
+        {token.raw}
+      </a>
+      {verdict.state === "unresolved" ? (
+        <span data-citation-mark="unresolved" className="text-[12px] text-danger">
+          {` — unresolved: ${verdict.reason}`}
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+function proseRuns(text: string, keyBase: string): React.ReactNode[] {
+  return splitLabel(text, "prose").map((part, i) =>
+    part.token ? <ProseCitation key={`${keyBase}-c${i}`} token={part.token} /> : part.text,
+  );
+}
+
+function inline(text: string, keyBase: string): React.ReactNode[] {
+  return inlineSegments(text).flatMap((segment, i): React.ReactNode[] => {
+    const key = `${keyBase}-${i}`;
+    if (segment.kind === "code") {
+      return [
+        <code key={key} className="rounded bg-surface-4 px-1 py-0.5 font-mono text-[12px] text-accent">
+          {segment.text}
+        </code>,
+      ];
+    }
+    if (segment.kind === "link") {
+      if (segment.href === null) return [segment.text];
+      return [
+        <a
+          key={key}
+          href={segment.href}
+          target="_blank"
+          rel="noopener noreferrer"
+          data-link="external"
+          className="text-accent underline"
+        >
+          {segment.text}
+        </a>,
+      ];
+    }
+    if (segment.kind === "strong") return [<strong key={key}>{proseRuns(segment.text, key)}</strong>];
+    if (segment.kind === "em") return [<em key={key}>{proseRuns(segment.text, key)}</em>];
+    return proseRuns(segment.text, key).map((node, j) =>
+      typeof node === "string" ? node : <React.Fragment key={`${key}-${j}`}>{node}</React.Fragment>,
+    );
+  });
 }
 
 function centerOf(shape: SketchShape): { x: number; y: number } {
@@ -216,77 +800,160 @@ function borderToward(shape: SketchShape, toward: { x: number; y: number }): { x
   return { x: c.x + vx * t, y: c.y + vy * t };
 }
 
-function ShapeGlyph({ shape }: { shape: SketchShape }) {
+function paintOf(style: SketchStyle): { stroke?: string; fill?: string } | undefined {
+  if (typeof style !== "object" || style === null || Array.isArray(style)) return undefined;
+  const stroke = typeof style.stroke === "string" ? style.stroke : undefined;
+  const fill = typeof style.fill === "string" ? style.fill : undefined;
+  if (!stroke && !fill) return undefined;
+  return { stroke, fill };
+}
+
+function ShapeGlyph({
+  shape,
+  citationVerdicts,
+  onPointerDown,
+  onResizeDown,
+}: {
+  shape: SketchShape;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  onPointerDown?: (event: React.PointerEvent<SVGGElement>) => void;
+  onResizeDown?: (event: React.PointerEvent<SVGRectElement>) => void;
+}) {
   const { x, y, w, h, kind, label } = shape;
+  const paint = paintOf(shape.style);
   const labelNode =
     label === "" ? null : (
-      <text
+      <CitationText
+        label={label}
         x={x + w / 2}
         y={y + h / 2}
-        textAnchor="middle"
-        dominantBaseline="middle"
-        fontSize={12}
-        className="fill-fg font-sans"
-      >
-        {label}
-      </text>
+        citationVerdicts={citationVerdicts}
+      />
     );
   const ink = "fill-surface-3 stroke-fg-2";
+  const inkStyle = paint ? { stroke: paint.stroke, fill: paint.fill } : undefined;
+  let glyph: React.ReactNode;
   if (kind === "ellipse") {
-    return (
-      <g data-kind={kind} data-shape-id={shape.id}>
-        <ellipse
-          cx={x + w / 2}
-          cy={y + h / 2}
-          rx={Math.abs(w) / 2}
-          ry={Math.abs(h) / 2}
-          className={ink}
-          strokeWidth={1.5}
-        />
-        {labelNode}
-      </g>
+    glyph = (
+      <ellipse
+        cx={x + w / 2}
+        cy={y + h / 2}
+        rx={Math.abs(w) / 2}
+        ry={Math.abs(h) / 2}
+        className={ink}
+        strokeWidth={1.5}
+        style={inkStyle}
+      />
     );
-  }
-  if (kind === "diamond") {
+  } else if (kind === "diamond") {
     const cx = x + w / 2;
     const cy = y + h / 2;
     const points = `${cx},${y} ${x + w},${cy} ${cx},${y + h} ${x},${cy}`;
-    return (
-      <g data-kind={kind} data-shape-id={shape.id}>
-        <polygon points={points} className={ink} strokeWidth={1.5} />
-        {labelNode}
-      </g>
-    );
-  }
-  if (kind === "text") {
-    return (
-      <g data-kind={kind} data-shape-id={shape.id}>
-        {labelNode}
-      </g>
-    );
-  }
-  if (kind === "freehand") {
+    glyph = <polygon points={points} className={ink} strokeWidth={1.5} style={inkStyle} />;
+  } else if (kind === "text") {
+    glyph = labelNode;
+  } else if (kind === "freehand") {
     const d = [
       `M ${x + w * 0.08} ${y + h * 0.72}`,
       `Q ${x + w * 0.28} ${y + h * 0.12}, ${x + w * 0.52} ${y + h * 0.58}`,
       `T ${x + w * 0.92} ${y + h * 0.28}`,
     ].join(" ");
-    return (
-      <g data-kind={kind} data-shape-id={shape.id}>
-        <path d={d} fill="none" className="stroke-fg-2" strokeWidth={1.5} />
-        {labelNode}
-      </g>
+    glyph = (
+      <path d={d} fill="none" className="stroke-fg-2" strokeWidth={1.5} style={paint?.stroke ? { stroke: paint.stroke } : undefined} />
     );
+  } else {
+    glyph = <rect x={x} y={y} width={w} height={h} className={ink} strokeWidth={1.5} style={inkStyle} />;
   }
   return (
-    <g data-kind={kind} data-shape-id={shape.id}>
-      <rect x={x} y={y} width={w} height={h} className={ink} strokeWidth={1.5} />
-      {labelNode}
+    <g
+      data-kind={kind}
+      data-shape-id={shape.id}
+      onPointerDown={onPointerDown}
+      style={onPointerDown ? { cursor: "grab" } : undefined}
+    >
+      {glyph}
+      {kind !== "text" ? labelNode : null}
+      {onResizeDown ? (
+        <rect
+          data-testid="sketch-resize"
+          x={x + w - 6}
+          y={y + h - 6}
+          width={6}
+          height={6}
+          className="fill-fg-2"
+          onPointerDown={onResizeDown}
+        />
+      ) : null}
     </g>
   );
 }
 
-function SketchDrawing({ scene }: { scene: SketchScene }) {
+function SketchDrawing({
+  scene,
+  citationVerdicts,
+  onCommit,
+  citations,
+}: {
+  scene: SketchScene;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  onCommit?: (id: string, patch: Partial<Pick<SketchShape, "x" | "y" | "w" | "h">>) => void;
+  citations?: CitationView[];
+}) {
+  const svgRef = React.useRef<SVGSVGElement>(null);
+  const drag = React.useRef<null | {
+    id: string;
+    mode: "move" | "resize";
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    cx: number;
+    cy: number;
+  }>(null);
+
+  function userDelta(event: React.PointerEvent, cx: number, cy: number): { dx: number; dy: number } {
+    const svg = svgRef.current;
+    const ctm = svg && typeof svg.getScreenCTM === "function" ? svg.getScreenCTM() : null;
+    if (svg && ctm && typeof svg.createSVGPoint === "function") {
+      const point = svg.createSVGPoint();
+      point.x = event.clientX;
+      point.y = event.clientY;
+      const current = point.matrixTransform(ctm.inverse());
+      point.x = cx;
+      point.y = cy;
+      const start = point.matrixTransform(ctm.inverse());
+      return { dx: current.x - start.x, dy: current.y - start.y };
+    }
+    return { dx: event.clientX - cx, dy: event.clientY - cy };
+  }
+
+  function applyDrag(event: React.PointerEvent) {
+    const current = drag.current;
+    if (!current || !onCommit) return;
+    const { dx, dy } = userDelta(event, current.cx, current.cy);
+    if (current.mode === "move") onCommit(current.id, { x: current.x + dx, y: current.y + dy });
+    else onCommit(current.id, { w: Math.max(8, current.w + dx), h: Math.max(8, current.h + dy) });
+  }
+
+  function begin(event: React.PointerEvent, shape: SketchShape, mode: "move" | "resize") {
+    if (!onCommit) return;
+    event.stopPropagation();
+    drag.current = {
+      id: shape.id,
+      mode,
+      x: shape.x,
+      y: shape.y,
+      w: shape.w,
+      h: shape.h,
+      cx: event.clientX,
+      cy: event.clientY,
+    };
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // jsdom has no pointer capture; the test dispatches the later events on this node.
+    }
+  }
   const pad = 16;
   let minX = 0;
   let minY = 0;
@@ -313,13 +980,22 @@ function SketchDrawing({ scene }: { scene: SketchScene }) {
   const caption = scene.shapes.map((s) => s.label || s.kind).join(", ") || "empty sketch";
 
   return (
+    <div data-testid="diagram-block">
+    <CitationList citations={citations ?? []} />
     <figure data-testid="sketch-drawing" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
+      <UnresolvedCitations
+        labels={scene.shapes.map((s) => s.label)}
+        citationVerdicts={citationVerdicts}
+      />
       <svg
+        ref={svgRef}
         data-testid="sketch-diagram"
         role="img"
         aria-label={`Sketch: ${caption}`}
         viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
         style={{ aspectRatio: `${vbW} / ${vbH}`, width: "100%", height: "auto" }}
+        onPointerMove={onCommit ? applyDrag : undefined}
+        onPointerUp={onCommit ? (event) => { applyDrag(event); drag.current = null; } : undefined}
       >
         <defs>
           <marker
@@ -335,7 +1011,13 @@ function SketchDrawing({ scene }: { scene: SketchScene }) {
           </marker>
         </defs>
         {scene.shapes.map((s) => (
-          <ShapeGlyph key={s.id} shape={s} />
+          <ShapeGlyph
+            key={s.id}
+            shape={s}
+            citationVerdicts={citationVerdicts}
+            onPointerDown={onCommit ? (event) => begin(event, s, "move") : undefined}
+            onResizeDown={onCommit ? (event) => begin(event, s, "resize") : undefined}
+          />
         ))}
         {scene.arrows.map((a, i) => {
           const from = byId.get(a.from);
@@ -366,6 +1048,7 @@ function SketchDrawing({ scene }: { scene: SketchScene }) {
         })}
       </svg>
     </figure>
+    </div>
   );
 }
 
@@ -390,127 +1073,658 @@ function CodeFence({ text }: { text: string }) {
   return <pre className={CODE_FENCE}>{text}</pre>;
 }
 
-function MermaidDiagram({ source }: { source: string }) {
+function MermaidUnrendered({ source, reason }: { source: string; reason: string }) {
+  return (
+    <figure data-testid="mermaid-unrendered" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
+      <figcaption data-testid="mermaid-reason" className="mb-2 text-[13px] text-fg-2">
+        {reason}
+      </figcaption>
+      <pre data-testid="mermaid-source" className="overflow-x-auto font-mono text-[12px] text-muted">
+        {source}
+      </pre>
+    </figure>
+  );
+}
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+interface CitationMarker {
+  marker: string;
+  token: CitationToken;
+}
+
+/**
+ * Mermaid draws each word as its own positioned run and keeps no space character
+ * between them, so a section heading would no longer match the token that was
+ * written. Swap each token for a spaceless marker, then put the real link back
+ * on the marker mermaid left in the SVG.
+ */
+function withCitationMarkers(source: string): { source: string; markers: CitationMarker[] } {
+  const tokens = [...citationsIn(mermaidProse(source))].sort((a, b) => b.raw.length - a.raw.length);
+  const markers = tokens.map((token, i) => ({ marker: `GBCITE${i}X`, token }));
+  let next = source;
+  for (const { marker, token } of markers) next = next.split(token.raw).join(marker);
+  return { source: next, markers };
+}
+
+function collapsed(text: string): string {
+  return text.replace(/\s+/g, "");
+}
+
+function appendSvgCitation(
+  el: Element,
+  doc: Document,
+  token: CitationToken,
+  citationVerdicts: Readonly<Record<string, CitationVerdict>> | undefined,
+) {
+  const verdict = verdictFor(token, citationVerdicts);
+  const svgParent = el.namespaceURI === SVG_NS;
+  const a = svgParent ? doc.createElementNS(SVG_NS, "a") : doc.createElement("a");
+  a.setAttribute("href", citationHref(token));
+  a.setAttribute("data-citation", token.raw);
+  a.setAttribute("data-citation-state", verdict.state);
+  if (verdict.state === "unresolved") a.setAttribute("data-reason", verdict.reason);
+  a.textContent = token.raw;
+  el.appendChild(a);
+  if (verdict.state === "unresolved") {
+    el.appendChild(doc.createTextNode(` — unresolved: ${verdict.reason}`));
+  }
+}
+
+/** Turn citation markers mermaid left as text into links. A marker split across tspans is joined on the parent. */
+function annotateCitationSvg(
+  svg: string,
+  markers: readonly CitationMarker[],
+  citationVerdicts: Readonly<Record<string, CitationVerdict>> | undefined,
+): string {
+  if (markers.length === 0 || typeof DOMParser === "undefined") return svg;
+  let doc: Document;
+  try {
+    doc = new DOMParser().parseFromString(svg, "image/svg+xml");
+  } catch {
+    return svg;
+  }
+  if (doc.querySelector("parsererror")) return svg;
+
+  const present = (text: string) => markers.filter((item) => collapsed(text).includes(item.marker));
+  const holds = (el: Element) => {
+    const mine = present(el.textContent ?? "");
+    if (mine.length === 0) return false;
+    for (const child of el.children) {
+      const childs = present(child.textContent ?? "");
+      if (mine.every((item) => childs.includes(item))) return false;
+    }
+    return true;
+  };
+  const holders = [...doc.querySelectorAll("text, tspan, span, p, div")].filter(holds);
+  const roots = holders.filter((el) => !holders.some((other) => other !== el && el.contains(other)));
+  for (const el of roots) {
+    let rest = collapsed(el.textContent ?? "");
+    while (el.firstChild) el.removeChild(el.firstChild);
+    while (rest.length > 0) {
+      let at = -1;
+      let found: CitationMarker | null = null;
+      for (const item of markers) {
+        const i = rest.indexOf(item.marker);
+        if (i >= 0 && (at < 0 || i < at)) {
+          at = i;
+          found = item;
+        }
+      }
+      if (!found || at < 0) {
+        el.appendChild(doc.createTextNode(rest));
+        break;
+      }
+      if (at > 0) el.appendChild(doc.createTextNode(rest.slice(0, at)));
+      appendSvgCitation(el, doc, found.token, citationVerdicts);
+      rest = rest.slice(at + found.marker.length);
+    }
+  }
+  return new XMLSerializer().serializeToString(doc.documentElement);
+}
+
+function MermaidDiagram({
+  source,
+  citationVerdicts,
+  citations,
+}: {
+  source: string;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  citations?: CitationView[];
+}) {
   const reactId = React.useId();
   const seq = React.useRef(0);
+  const prepared = React.useMemo(() => withCitationMarkers(source), [source]);
   const [svg, setSvg] = React.useState<string | null>(null);
-  const [failed, setFailed] = React.useState(false);
+  const [failure, setFailure] = React.useState<string | null>(null);
 
   React.useEffect(() => {
+    if (source.trim() === "") return;
     let cancelled = false;
     const n = ++seq.current;
     const id = `gb-mmd-${reactId.replace(/[^A-Za-z0-9_-]/g, "")}-${n}`;
     setSvg(null);
-    setFailed(false);
+    setFailure(null);
     (async () => {
+      let mermaid: typeof import("mermaid").default;
       try {
         // A dynamic import keeps mermaid out of the main bundle until a fence is on the page.
-        const { default: mermaid } = await import("mermaid");
+        ({ default: mermaid } = await import("mermaid"));
+      } catch {
+        if (!cancelled) setFailure("did not render: the diagram renderer failed to load");
+        return;
+      }
+      if (cancelled) return;
+      if (!mermaid || typeof mermaid.render !== "function") {
+        setFailure("did not render: the diagram renderer failed to load");
+        return;
+      }
+      try {
+        // strict: no HTML labels, no click callbacks, no script. Diagram text cannot turn this off.
         mermaid.initialize({ startOnLoad: false, securityLevel: "strict", deterministic: true });
-        const { svg: out } = await mermaid.render(id, source);
+        const { svg: out } = await mermaid.render(id, prepared.source);
         if (cancelled) return;
         if (!out.includes("<svg")) {
-          setFailed(true);
+          setFailure("did not render: the diagram renderer returned no drawing");
           return;
         }
         setSvg(out);
-      } catch {
-        if (!cancelled) setFailed(true);
+      } catch (err) {
+        if (cancelled) return;
+        const message = err instanceof Error && err.message ? err.message : String(err);
+        setFailure(`did not render: ${message}`);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [source, reactId]);
+  }, [prepared.source, reactId, source]);
 
-  if (failed) return <CodeFence text={source} />;
+  const list = <CitationList citations={citations ?? []} />;
+  if (source.trim() === "") {
+    return (
+      <>
+        {list}
+        <MermaidUnrendered source={source} reason="did not render: the diagram is empty" />
+      </>
+    );
+  }
+  if (failure) {
+    return (
+      <>
+        {list}
+        <MermaidUnrendered source={source} reason={failure} />
+      </>
+    );
+  }
   if (!svg) {
     return (
-      <p data-testid="mermaid-pending" className="my-3 text-[13px] text-muted">
-        Drawing diagram…
-      </p>
+      <>
+        {list}
+        <p data-testid="mermaid-pending" className="my-3 text-[13px] text-muted">
+          Drawing diagram…
+        </p>
+      </>
     );
   }
   return (
-    <div
-      data-testid="mermaid-diagram"
-      className="my-3 overflow-x-auto"
-      // mermaid.render returns an SVG document. strict mode has refused HTML labels and click handlers.
-      dangerouslySetInnerHTML={{ __html: svg }}
+    <>
+      {list}
+      <div data-testid="mermaid-diagram" className="my-3 overflow-x-auto">
+        <UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />
+        <div
+          // mermaid.render returns an SVG document. strict mode has refused HTML labels, click handlers and script.
+          // Citation links are written into that SVG afterwards, from the label text mermaid kept.
+          dangerouslySetInnerHTML={{ __html: annotateCitationSvg(svg, prepared.markers, citationVerdicts) }}
+        />
+      </div>
+    </>
+  );
+}
+
+function StructuredEditor({
+  kind,
+  body,
+  nodes,
+  edges,
+  shapes,
+  citationVerdicts,
+  citations,
+  onRename,
+  onReshape,
+  onAdd,
+  onConnect,
+  onDelete,
+}: {
+  kind: string;
+  body: string;
+  nodes: readonly EditorNode[];
+  edges: readonly EditorEdge[];
+  shapes: readonly string[];
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  citations?: CitationView[];
+  onRename: (id: string, label: string) => void;
+  onReshape?: (id: string, shape: string) => void;
+  onAdd: () => void;
+  onConnect: (from: string, to: string) => void;
+  onDelete: (index: number) => void;
+}) {
+  const [from, setFrom] = React.useState("");
+  const [to, setTo] = React.useState("");
+  const fromId = nodes.some((node) => node.id === from) ? from : (nodes[0]?.id ?? "");
+  const toId = nodes.some((node) => node.id === to) ? to : (nodes[1]?.id ?? nodes[0]?.id ?? "");
+  return (
+    <div data-testid="diagram-editor" data-diagram-kind={kind} className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
+      <MermaidDiagram source={body} citationVerdicts={citationVerdicts} citations={citations} />
+      <ul className="mt-2 space-y-1">
+        {nodes.map((node) => (
+          <li key={node.id} data-testid="diagram-node" data-node-id={node.id} className="flex flex-wrap items-center gap-2 text-[12px]">
+            <span className="font-mono text-muted">{node.id}</span>
+            <input
+              aria-label={`Label for ${node.id}`}
+              value={node.label}
+              onChange={(event) => onRename(node.id, event.target.value)}
+              className="rounded border border-control bg-surface px-1.5 py-0.5 text-[12px] text-fg"
+            />
+            {onReshape && shapes.length > 0 ? (
+              <select
+                aria-label={`Shape for ${node.id}`}
+                value={node.shape}
+                onChange={(event) => onReshape(node.id, event.target.value)}
+                className="rounded border border-control bg-surface px-1 py-0.5 text-[12px] text-fg"
+              >
+                {shapes.map((shape) => (
+                  <option key={shape} value={shape}>
+                    {shape}
+                  </option>
+                ))}
+              </select>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
+        <button type="button" data-testid="diagram-add-node" onClick={onAdd} className="rounded border border-control px-2 py-0.5">
+          Add node
+        </button>
+        <select aria-label="Connect from" data-testid="diagram-connect-from" value={fromId} onChange={(event) => setFrom(event.target.value)} className="rounded border border-control bg-surface px-1 py-0.5">
+          {nodes.map((node) => (
+            <option key={node.id} value={node.id}>{node.id}</option>
+          ))}
+        </select>
+        <select aria-label="Connect to" data-testid="diagram-connect-to" value={toId} onChange={(event) => setTo(event.target.value)} className="rounded border border-control bg-surface px-1 py-0.5">
+          {nodes.map((node) => (
+            <option key={node.id} value={node.id}>{node.id}</option>
+          ))}
+        </select>
+        <button type="button" data-testid="diagram-connect" onClick={() => onConnect(fromId, toId)} className="rounded border border-control px-2 py-0.5">
+          Connect
+        </button>
+      </div>
+      <ul className="mt-2 space-y-1">
+        {edges.map((edge, index) => (
+          <li key={`${edge.from}-${edge.to}-${index}`} data-testid="diagram-edge" data-from={edge.from} data-to={edge.to} className="flex items-center gap-2 text-[12px]">
+            <span>{edge.from} → {edge.to}</span>
+            <button type="button" data-testid="diagram-delete-edge" onClick={() => onDelete(index)} className="rounded border border-control px-2 py-0.5">
+              Delete
+            </button>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function MermaidVisual({
+  body,
+  onBody,
+  citationVerdicts,
+  citations,
+}: {
+  body: string;
+  onBody: (next: string) => void;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  citations?: CitationView[];
+}) {
+  const kind = diagramKind(body);
+  if (kind.family === "flowchart") {
+    return (
+      <StructuredEditor
+        citationVerdicts={citationVerdicts}
+        citations={citations}
+        kind="flowchart"
+        body={body}
+        nodes={flowNodes(body)}
+        edges={flowEdges(body)}
+        shapes={FLOW_SHAPES}
+        onRename={(id, label) => onBody(renameFlowNode(body, id, label))}
+        onReshape={(id, shape) => onBody(reshapeFlowNode(body, id, shape))}
+        onAdd={() => onBody(addFlowNode(body))}
+        onConnect={(from, to) => onBody(connectFlow(body, from, to))}
+        onDelete={(index) => onBody(deleteFlowEdge(body, index))}
+      />
+    );
+  }
+  if (kind.family === "state") {
+    return (
+      <StructuredEditor
+        citationVerdicts={citationVerdicts}
+        citations={citations}
+        kind="state"
+        body={body}
+        nodes={stateNodes(body)}
+        edges={stateEdges(body)}
+        shapes={STATE_SHAPES}
+        onRename={(id, label) => onBody(renameStateNode(body, id, label))}
+        onReshape={(id, shape) => onBody(reshapeStateNode(body, id, shape))}
+        onAdd={() => onBody(addStateNode(body))}
+        onConnect={(from, to) => onBody(connectState(body, from, to))}
+        onDelete={(index) => onBody(deleteStateEdge(body, index))}
+      />
+    );
+  }
+  return (
+    <StructuredEditor
+      citationVerdicts={citationVerdicts}
+      citations={citations}
+      kind="er"
+      body={body}
+      nodes={erNodes(body)}
+      edges={erEdges(body)}
+      shapes={[]}
+      onRename={(id, label) => onBody(renameErNode(body, id, label))}
+      onAdd={() => onBody(addErNode(body))}
+      onConnect={(from, to) => onBody(connectEr(body, from, to))}
+      onDelete={(index) => onBody(deleteErEdge(body, index))}
     />
   );
 }
 
-export function Markdown({ source }: { source: string }) {
-  const lines = stripComments(source).split("\n");
-  const blocks: React.ReactNode[] = [];
-  let i = 0;
+function MermaidBlock({
+  body,
+  onBody,
+  citationVerdicts,
+  citations,
+}: {
+  body: string;
+  onBody: (next: string) => void;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  citations?: CitationView[];
+}) {
+  const parsed = visualEditorParse(body);
+  const [mode, setMode] = React.useState<"text" | "visual">(parsed.ok ? "visual" : "text");
+  const visual = mode === "visual" && parsed.ok;
+  const kind = diagramKind(body);
+
+  return (
+    <div data-testid="diagram-block" data-diagram-mode={visual ? "visual" : "text"}>
+      <div className="mb-2 flex gap-1 text-[12px]">
+        <button
+          type="button"
+          data-testid="diagram-mode-text"
+          aria-pressed={!visual}
+          onClick={() => setMode("text")}
+          className="rounded border border-control px-2 py-0.5"
+        >
+          Text
+        </button>
+        <button
+          type="button"
+          data-testid="diagram-mode-visual"
+          aria-pressed={visual}
+          onClick={() => setMode(visualEditorParse(body).ok ? "visual" : "text")}
+          className="rounded border border-control px-2 py-0.5"
+        >
+          Visual
+        </button>
+      </div>
+      {visual ? (
+        <MermaidVisual body={body} onBody={onBody} citationVerdicts={citationVerdicts} citations={citations} />
+      ) : (
+        <div data-testid="diagram-text-editor" className="my-3 rounded-lg border border-line-2 bg-surface-2 p-3">
+          <CitationList citations={citations ?? []} />
+          {parsed.ok ? null : (
+            <p data-testid="diagram-editor-note" className="mb-2 text-[13px] text-fg-2">
+              {parsed.reason}
+            </p>
+          )}
+          <textarea
+            data-testid="diagram-source"
+            aria-label={`${kind.typeName} source`}
+            value={body}
+            onChange={(event) => onBody(event.target.value)}
+            spellCheck={false}
+            className="w-full resize-y rounded-lg border border-control bg-surface-2 p-3 font-mono text-[12px] text-fg-2 outline-none"
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function styleRecord(style: SketchStyle): Record<string, SketchStyle> | null {
+  if (typeof style !== "object" || style === null || Array.isArray(style)) return null;
+  return style;
+}
+
+function SketchBlock({
+  body,
+  onBody,
+  citationVerdicts,
+  citations,
+}: {
+  body: string;
+  onBody: (next: string) => void;
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  citations?: CitationView[];
+}) {
+  const parsed = parseSketch(body);
+  if (!parsed.ok) return <SketchUnrendered source={body} reason={parsed.reason} />;
+  const scene = parsed.scene;
+  const commit = (next: SketchScene) => onBody(serialiseSketch(next));
+  const [selected, setSelected] = React.useState(scene.shapes[0]?.id ?? "");
+  const [from, setFrom] = React.useState(scene.shapes[0]?.id ?? "");
+  const [to, setTo] = React.useState(scene.shapes[1]?.id ?? scene.shapes[0]?.id ?? "");
+  const current = scene.shapes.find((shape) => shape.id === selected) ?? scene.shapes[0];
+  const fromId = scene.shapes.some((shape) => shape.id === from) ? from : (scene.shapes[0]?.id ?? "");
+  const toId = scene.shapes.some((shape) => shape.id === to) ? to : (scene.shapes[1]?.id ?? scene.shapes[0]?.id ?? "");
+
+  function patchShape(id: string, patch: Partial<SketchShape>) {
+    commit({ ...scene, shapes: scene.shapes.map((shape) => (shape.id === id ? { ...shape, ...patch } : shape)) });
+  }
+
+  function addShape(kind: ShapeKind) {
+    const used = new Set(scene.shapes.map((shape) => shape.id));
+    let id = "s1";
+    for (let n = 1; n < 10000; n++) {
+      if (!used.has(`s${n}`)) {
+        id = `s${n}`;
+        break;
+      }
+    }
+    const shape: SketchShape = {
+      id,
+      kind,
+      x: 24 + scene.shapes.length * 12,
+      y: 24,
+      w: kind === "text" ? 80 : 72,
+      h: kind === "text" ? 24 : 48,
+      label: kind === "text" ? "Text" : "",
+      style: {},
+    };
+    commit({ ...scene, shapes: [...scene.shapes, shape] });
+    setSelected(id);
+  }
+
+  return (
+    <div data-testid="sketch-editor" className="my-3">
+      <SketchDrawing
+        scene={scene}
+        citationVerdicts={citationVerdicts}
+        citations={citations}
+        onCommit={(id, patch) => {
+          setSelected(id);
+          patchShape(id, patch);
+        }}
+      />
+      <div className="flex flex-wrap gap-1 text-[12px]">
+        {SHAPE_KINDS.map((kind) => (
+          <button key={kind} type="button" data-testid={`sketch-add-${kind}`} onClick={() => addShape(kind)} className="rounded border border-control px-2 py-0.5">
+            Add {kind}
+          </button>
+        ))}
+        <select aria-label="Arrow from" data-testid="sketch-arrow-from" value={fromId} onChange={(event) => setFrom(event.target.value)} className="rounded border border-control bg-surface px-1 py-0.5">
+          {scene.shapes.map((shape) => (
+            <option key={shape.id} value={shape.id}>{shape.id}</option>
+          ))}
+        </select>
+        <select aria-label="Arrow to" data-testid="sketch-arrow-to" value={toId} onChange={(event) => setTo(event.target.value)} className="rounded border border-control bg-surface px-1 py-0.5">
+          {scene.shapes.map((shape) => (
+            <option key={shape.id} value={shape.id}>{shape.id}</option>
+          ))}
+        </select>
+        <button
+          type="button"
+          data-testid="sketch-add-arrow"
+          onClick={() => commit({ ...scene, arrows: [...scene.arrows, { from: fromId, to: toId }] })}
+          className="rounded border border-control px-2 py-0.5"
+        >
+          Add arrow
+        </button>
+      </div>
+      {current ? (
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]" data-testid="sketch-inspector">
+          <input
+            aria-label={`Sketch label for ${current.id}`}
+            value={current.label}
+            onChange={(event) => patchShape(current.id, { label: event.target.value })}
+            className="rounded border border-control bg-surface px-1.5 py-0.5"
+          />
+          <input
+            aria-label={`Width for ${current.id}`}
+            type="number"
+            value={current.w}
+            onChange={(event) => patchShape(current.id, { w: Number(event.target.value) })}
+            className="w-16 rounded border border-control bg-surface px-1.5 py-0.5"
+          />
+          <input
+            aria-label={`Height for ${current.id}`}
+            type="number"
+            value={current.h}
+            onChange={(event) => patchShape(current.id, { h: Number(event.target.value) })}
+            className="w-16 rounded border border-control bg-surface px-1.5 py-0.5"
+          />
+          <input
+            aria-label={`Stroke for ${current.id}`}
+            value={styleRecord(current.style)?.stroke && typeof styleRecord(current.style)?.stroke === "string" ? String(styleRecord(current.style)?.stroke) : ""}
+            onChange={(event) => {
+              const record = styleRecord(current.style);
+              const style: SketchStyle = record ? { ...record, stroke: event.target.value } : { stroke: event.target.value };
+              patchShape(current.id, { style });
+            }}
+            className="w-24 rounded border border-control bg-surface px-1.5 py-0.5"
+          />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function MarkdownBody({
+  source,
+  citationVerdicts,
+  byToken,
+  onChange,
+  diagramLocked,
+}: {
+  source: string;
+  /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  /** Per-token check from the one document request. Absent means the caller supplied verdicts. */
+  byToken?: ReadonlyMap<string, CitationView>;
+  onChange?: (next: string) => void;
+  /** An approved PRD: the visual editor names the rebaseline action and does not write. */
+  diagramLocked?: { prdId: string };
+}) {
+  const nodes: React.ReactNode[] = [];
   let key = 0;
 
-  while (i < lines.length) {
-    const line = lines[i];
-
-    if (line.startsWith("```")) {
-      const lang = fenceLang(line);
-      const buf: string[] = [];
-      i++;
-      while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
-      i++; // closing fence
-      const body = buf.join("\n");
+  for (const block of parseBlocks(source)) {
+    if (block.kind === "fence") {
+      const { lang, body } = block;
+      const thisFence = block.index;
+      // A locked diagram still offers the editor so the refusal is visible on the
+      // control the person used. The write is dropped; the body stays the baseline.
+      const writeBody = onChange
+        ? (next: string) => {
+            if (diagramLocked) return;
+            onChange(replaceDiagramFence(source, thisFence, next));
+          }
+        : undefined;
+      const refusal = diagramLocked && writeBody
+        ? <DiagramBaselineRefusal prdId={diagramLocked.prdId} />
+        : null;
+      const fenceCitations = byToken ? viewsFor(fenceCitationTokens(lang, body), byToken) : undefined;
+      const place = (node: React.ReactNode) => {
+        nodes.push(
+          refusal
+            ? <div key={key++}>{refusal}{node}</div>
+            : <React.Fragment key={key++}>{node}</React.Fragment>,
+        );
+      };
       if (lang === "mermaid") {
-        blocks.push(<MermaidDiagram key={key++} source={body} />);
+        place(writeBody ? (
+          <MermaidBlock body={body} onBody={writeBody} citationVerdicts={citationVerdicts} citations={fenceCitations} />
+        ) : (
+          <MermaidDiagram source={body} citationVerdicts={citationVerdicts} citations={fenceCitations} />
+        ));
         continue;
       }
       if (lang === "sketch") {
-        const parsed = parseSketch(body);
-        blocks.push(
-          parsed.ok ? (
-            <SketchDrawing key={key++} scene={parsed.scene} />
+        if (writeBody) {
+          place(<SketchBlock body={body} onBody={writeBody} citationVerdicts={citationVerdicts} citations={fenceCitations} />);
+        } else {
+          const parsed = parseSketch(body);
+          place(parsed.ok ? (
+            <SketchDrawing scene={parsed.scene} citationVerdicts={citationVerdicts} citations={fenceCitations} />
           ) : (
-            <SketchUnrendered key={key++} source={body} reason={parsed.reason} />
-          ),
-        );
+            <SketchUnrendered source={body} reason={parsed.reason} />
+          ));
+        }
         continue;
       }
-      blocks.push(<CodeFence key={key++} text={body} />);
+      nodes.push(<CodeFence key={key++} text={body} />);
       continue;
     }
 
-    const h = /^(#{1,3})\s+(.*)$/.exec(line);
-    if (h) {
-      const level = h[1].length;
+    if (block.kind === "heading") {
+      const level = block.level;
       const cls =
         level === 1
           ? "mt-4 mb-2 text-[19px] font-bold tracking-tight"
           : level === 2
             ? "mt-4 mb-1.5 text-[15px] font-semibold text-fg"
             : "mt-3 mb-1 text-[13px] font-semibold text-muted-2";
-      const content = inline(h[2], `h${key}`);
-      blocks.push(React.createElement(`h${level}`, { key: key++, className: cls }, content));
-      i++;
+      const content = inline(block.text, `h${key}`);
+      nodes.push(
+        React.createElement(`h${level}`, { key: key++, id: sectionAnchor(block.text), className: cls }, content),
+      );
       continue;
     }
 
-    if (line.trim() === "---") {
-      blocks.push(<hr key={key++} className="my-4 border-line-2" />);
-      i++;
+    if (block.kind === "rule") {
+      nodes.push(<hr key={key++} className="my-4 border-line-2" />);
       continue;
     }
 
-    if (ORDERED.test(line)) {
-      const items: string[] = [];
-      const start = Number(/\d+/.exec(line)![0]);
-      while (i < lines.length && ORDERED.test(lines[i])) {
-        items.push(lines[i].replace(ORDERED, ""));
-        i++;
-      }
-      blocks.push(
+    if (block.kind === "ol") {
+      nodes.push(
         <ol
           key={key++}
-          start={start === 1 ? undefined : start}
+          start={block.start === 1 ? undefined : block.start}
           className="my-2 list-decimal space-y-1 pl-5 text-[13px] text-fg-2"
         >
-          {items.map((it, idx) => (
+          {block.items.map((it, idx) => (
             <li key={idx}>{inline(it, `ol${key}-${idx}`)}</li>
           ))}
         </ol>,
@@ -518,15 +1732,10 @@ export function Markdown({ source }: { source: string }) {
       continue;
     }
 
-    if (BULLET.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && BULLET.test(lines[i])) {
-        items.push(lines[i].replace(BULLET, ""));
-        i++;
-      }
-      blocks.push(
+    if (block.kind === "ul") {
+      nodes.push(
         <ul key={key++} className="my-2 list-disc space-y-1 pl-5 text-[13px] text-fg-2">
-          {items.map((it, idx) => (
+          {block.items.map((it, idx) => (
             <li key={idx}>{inline(it, `li${key}-${idx}`)}</li>
           ))}
         </ul>,
@@ -534,27 +1743,123 @@ export function Markdown({ source }: { source: string }) {
       continue;
     }
 
-    if (line.trim() === "") {
-      i++;
-      continue;
-    }
-
-    // Paragraph: gather consecutive plain lines.
-    const buf: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() !== "" &&
-      !/^(#{1,3}\s|[-*]\s|```)/.test(lines[i]) &&
-      !ORDERED.test(lines[i])
-    ) {
-      buf.push(lines[i++]);
-    }
-    blocks.push(
+    nodes.push(
       <p key={key++} className="my-2 text-[13px] leading-relaxed text-fg-2">
-        {inline(buf.join(" "), `p${key}`)}
+        {inline(block.text, `p${key}`)}
       </p>,
     );
   }
 
-  return <div>{blocks}</div>;
+  return (
+    <CitationLookupContext.Provider value={{ citationVerdicts, byToken }}>
+      <div>{nodes}</div>
+    </CitationLookupContext.Provider>
+  );
+}
+
+function useCitationProjectId(): { projectId: string; pending: boolean } {
+  const { pathname } = useLocation();
+  const projects = useProjects();
+  if (projects.isPending) return { projectId: "", pending: true };
+  const list = projects.data ?? [];
+  const tag = tagFromPath(pathname);
+  if (tag) {
+    const match = list.find((project) => project.tag?.toLowerCase() === tag.toLowerCase());
+    return { projectId: match?.id ?? "", pending: false };
+  }
+  const last = lastProjectTag();
+  const fallback = list.find((project) => project.tag === last) ?? list[0];
+  return { projectId: fallback?.id ?? "", pending: false };
+}
+
+function stateFor(
+  token: string,
+  projectId: string,
+  projectsPending: boolean,
+  query: { isError: boolean; data: DiagramCitationBatch | undefined },
+): CitationView {
+  // Still finding the project, or the one request has not answered: checking.
+  // A failed request is could-not-check, which is neither resolved nor unresolved.
+  if (projectsPending) return { token, state: "checking", reason: "" };
+  if (!projectId || query.isError) return { token, state: "could-not-check", reason: "" };
+  if (!query.data) return { token, state: "checking", reason: "" };
+  const row = query.data.citations.find((citation) => citation.token === token);
+  if (!row || (row.status !== "resolved" && row.status !== "unresolved")) {
+    return { token, state: "could-not-check", reason: "" };
+  }
+  if (row.status === "resolved") return { token, state: "resolved", reason: "" };
+  return { token, state: "unresolved", reason: row.reason };
+}
+
+function verdictsFromViews(byToken: ReadonlyMap<string, CitationView>): Record<string, CitationVerdict> | undefined {
+  const out: Record<string, CitationVerdict> = {};
+  for (const view of byToken.values()) {
+    if (view.state === "resolved") out[view.token] = { resolved: true };
+    else if (view.state === "unresolved") out[view.token] = { resolved: false, reason: view.reason };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function MarkdownResolving({
+  source,
+  tokens,
+  onChange,
+  diagramLocked,
+}: {
+  source: string;
+  tokens: readonly string[];
+  onChange?: (next: string) => void;
+  diagramLocked?: { prdId: string };
+}) {
+  const { projectId, pending } = useCitationProjectId();
+  const query = useDiagramCitations(projectId, tokens);
+  const byToken = new Map<string, CitationView>();
+  for (const token of tokens) {
+    byToken.set(token, stateFor(token, projectId, pending, query));
+  }
+  return (
+    <MarkdownBody
+      source={source}
+      citationVerdicts={verdictsFromViews(byToken)}
+      byToken={byToken}
+      onChange={onChange}
+      diagramLocked={diagramLocked}
+    />
+  );
+}
+
+export function Markdown({
+  source,
+  citationVerdicts,
+  onChange,
+  diagramLocked,
+}: {
+  source: string;
+  /** Keyed by the token as written. When set, the caller already checked; no request is made. */
+  citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
+  onChange?: (next: string) => void;
+  /** An approved PRD: the visual editor names the rebaseline action and does not write. */
+  diagramLocked?: { prdId: string };
+}) {
+  const tokens = React.useMemo(() => documentCitationTokens(source), [source]);
+  // A caller that already holds verdicts, or a document with nothing to check, draws
+  // without a request and without looking up the project.
+  if (citationVerdicts || tokens.length === 0) {
+    return (
+      <MarkdownBody
+        source={source}
+        citationVerdicts={citationVerdicts}
+        onChange={onChange}
+        diagramLocked={diagramLocked}
+      />
+    );
+  }
+  return (
+    <MarkdownResolving
+      source={source}
+      tokens={tokens}
+      onChange={onChange}
+      diagramLocked={diagramLocked}
+    />
+  );
 }

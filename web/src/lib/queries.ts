@@ -1,9 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type OwnerCloseBody } from "./api";
+import { api, type GitLabConsentBody, type OAuthAccess, type OAuthAuthorizeRequest, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type SpecSearchKind } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
-import type { CountsInclude, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
+import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
 
 export const keys = {
@@ -11,6 +11,8 @@ export const keys = {
   onboarding: ["onboarding"] as const,
   setup: (projectId: string) => ["setup", projectId] as const,
   waitingOnYou: (projectId: string) => ["waiting-on-you", projectId] as const,
+  arbiter: (projectId: string) => ["arbiter", projectId] as const,
+  rulingsSummary: (projectId: string) => ["rulings-summary", projectId] as const,
   config: ["config"] as const,
   projects: ["projects"] as const,
   projectSummaries: ["projects", "summaries"] as const,
@@ -27,6 +29,8 @@ export const keys = {
     ["harness-guidance", projectId, windowDays ?? null] as const,
   harnessCapacity: (projectId: string) => ["harness-capacity", projectId] as const,
   harnessImpact: (projectId: string, days: number) => ["harness-impact", projectId, days] as const,
+  flowPage: (projectId: string, query: FlowPageQuery) => ["flow-page", projectId, query] as const,
+  flowItem: (projectId: string, itemKey: string) => ["flow-item", projectId, itemKey] as const,
   harnessSavings: (projectId: string, windowDays?: number) =>
     ["harness-savings", projectId, windowDays ?? null] as const,
   harnessLadder: (projectId: string) => ["harness-ladder", projectId] as const,
@@ -40,6 +44,7 @@ export const keys = {
   events: (q: EventsQuery) => ["events", q.projectId ?? "", q] as const,
   requests: ["requests"] as const,
   apiKeys: ["api-keys"] as const,
+  oauthConnections: ["oauth-connections"] as const,
   prds: ["prds"] as const,
   prd: (id: string) => ["prd", id] as const,
   prdWatcherOptIn: (id: string) => ["prd-watcher-opt-in", id] as const,
@@ -49,6 +54,10 @@ export const keys = {
   specPreamble: (projectId: string) => ["spec-preamble", projectId] as const,
   specDesignSet: (setId: string) => ["spec-design-set", setId] as const,
   specLibrary: (projectId: string) => ["spec-library", projectId] as const,
+  specDocument: (projectId: string, docId: string) => ["spec-document", projectId, docId] as const,
+  specSearch: (projectId: string, q: string, kinds: readonly string[]) =>
+    ["spec-search", projectId, q, kinds.join(",")] as const,
+  linkContract: (projectId: string, linkId: string) => ["link-contract", projectId, linkId] as const,
   prdRequests: (id: string) => ["prd-requests", id] as const,
   prdSuggestions: (id: string) => ["prd-request-suggestions", id] as const,
   closeReport: (id: string) => ["close-report", id] as const,
@@ -68,6 +77,8 @@ export const keys = {
   logExport: ["log-export"] as const,
   /** No project id: one GitHub App for the whole box (GRPH-2631). */
   githubApp: ["github-app"] as const,
+  /** No project id: the installations catalog is one per box (GRPH-P136). */
+  installations: ["installations"] as const,
   registrationStatus: ["registration-status"] as const,
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
 };
@@ -142,9 +153,17 @@ export function useInstancePosture(enabled = true) {
   return useQuery({ queryKey: ["setup-instance"], queryFn: () => api.instancePosture(), enabled, retry: false });
 }
 
-/** Settings → Machines and the dashboard Setup status card (GRPH-1442). */
+/** Settings → Machines and the dashboard Setup status card (GRPH-1442).
+
+ *  The machines page has no live push (GRPH-2763). Regaining focus refetches, and the
+ *  app-wide 15s stale window would swallow a result that arrived while the tab was away. */
 export function useMachines() {
-  return useQuery({ queryKey: ["machines"], queryFn: () => api.machines() });
+  return useQuery({
+    queryKey: ["machines"],
+    queryFn: () => api.machines(),
+    refetchOnWindowFocus: true,
+    staleTime: 0,
+  });
 }
 
 /** The project page's connected repositories (GRPH-2692). Keyed under `machines` so a machine
@@ -181,6 +200,37 @@ export function useRemoveMachine() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["machines"] });
       qc.invalidateQueries({ queryKey: ["setup"] });
+    },
+  });
+}
+
+/** Settings → Machines: the caller's sign-ins (GRPH-P137 Sessions). User-scoped like
+ *  `machines` — no project id belongs in the key. */
+export function useSessions() {
+  return useQuery({ queryKey: ["sessions"], queryFn: () => api.sessions() });
+}
+
+/** Sign out one session row. Invalidates the list so the row reads revoked at once —
+ *  and the key registry, because signing out revokes every key the session owns
+ *  (GRPH-2724): a Keys tab left on the pre-sign-out list would count dead keys as live. */
+export function useRevokeSession() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.revokeSession(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["sessions"] });
+      qc.invalidateQueries({ queryKey: keys.apiKeys });
+    },
+  });
+}
+
+/** One web Test (GRPH-2763). The list refetches when it returns, focus or not. */
+export function useTestMachineHarness() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { id: string; name: string }) => api.testMachineHarness(v.id, v.name),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["machines"] });
     },
   });
 }
@@ -636,12 +686,58 @@ export function useSpecDesignSet(setId: string) {
   });
 }
 
+/** One reference document (GRPH-2998). A 404 is "not found", which the reader says. */
+export function useSpecDocument(projectId: string, docId: string) {
+  return useQuery({
+    queryKey: keys.specDocument(projectId, docId),
+    queryFn: () => api.specDocument(projectId, docId),
+    enabled: !!projectId && !!docId,
+    retry: false,
+  });
+}
+
+/** The contract on one project link (GRPH-2998). Keyed on the project the reader is in: the
+ *  same link reads from either end, and each end has its own cache. */
+export function useLinkContract(projectId: string, linkId: string) {
+  return useQuery({
+    queryKey: keys.linkContract(projectId, linkId),
+    queryFn: () => api.linkContract(linkId),
+    enabled: !!projectId && !!linkId,
+    retry: false,
+  });
+}
+
+/** Write or propose the contract on one link (GRPH-3014). A stored version refreshes the
+ *  reader and the Specs list; a proposal changes neither, but the read is refetched anyway. */
+export function usePutLinkContract(projectId: string, linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: string) => api.putLinkContract(linkId, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.linkContract(projectId, linkId) });
+      qc.invalidateQueries({ queryKey: keys.specLibrary(projectId) });
+      qc.invalidateQueries({ queryKey: ["project-links", projectId] });
+    },
+  });
+}
+
 /** The Specs list (GRPH-1318). One read; the page filters it. A missing preamble is null, not an error. */
 export function useSpecLibrary(projectId?: string) {
   return useQuery({
     queryKey: keys.specLibrary(projectId ?? ""),
     queryFn: () => api.specLibrary(projectId!),
     enabled: !!projectId,
+  });
+}
+
+/** Full-text search for the Specs page search box (GRPH-3000). Idle until there is a query
+ *  and at least one kind to search. */
+export function useSpecSearch(projectId: string, q: string, kinds: SpecSearchKind[]) {
+  return useQuery({
+    queryKey: keys.specSearch(projectId, q, kinds),
+    queryFn: () => api.specSearch(projectId, q, kinds),
+    enabled: !!projectId && q.trim() !== "" && kinds.length > 0,
+    retry: false,
   });
 }
 
@@ -856,7 +952,7 @@ export function useSetPublishing() {
 export function useRunSyncStorage(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => api.runSyncStorage(projectId),
+    mutationFn: (exportPaths?: string[]) => api.runSyncStorage(projectId, exportPaths),
     onSuccess: (data) => {
       qc.setQueryData(["sync-storage", projectId], data);
       // A run can import a draft or pull a file edit into a draft body, and it moves sync state.
@@ -1511,6 +1607,67 @@ export function useGitHubApp() {
   });
 }
 
+/** The box's installations by shelf (GRPH-2848). Reads the cache; it never calls the console. */
+export function useInstallations() {
+  return useQuery({
+    queryKey: keys.installations,
+    queryFn: () => api.installations(),
+    staleTime: 0,
+    retry: false,
+  });
+}
+
+/** The installations granted onto one project (GRPH-P136). Readable by project members. */
+export function useProjectInstallations(projectId: string) {
+  return useQuery({
+    queryKey: ["installations", "project", projectId],
+    queryFn: () => api.projectInstallations(projectId),
+    enabled: !!projectId,
+    staleTime: 0,
+    retry: false,
+  });
+}
+
+/** Pull the org's catalog once. A failed pull still answers the page, as `unknown`. */
+export function usePullInstallations() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.installationsPull(),
+    onSuccess: (page) => qc.setQueryData(keys.installations, page),
+  });
+}
+
+/** Install the Origin App with an uploaded key (GRPH-2867). The caller resets the mutation
+ *  once it settles, so the key does not stay behind in the mutation's variables. */
+export function useInstallOriginApp() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: OriginAppInstallBody) => api.installOriginApp(body),
+    onSuccess: (page) => qc.setQueryData(keys.installations, page),
+  });
+}
+
+/** The box-held GitLab consent (GRPH-2861): saves a new GitLab installation only once GitLab
+ *  has confirmed the token's kind and the account's membership of every named project. */
+export function useGitLabConsent() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: GitLabConsentBody) => api.gitlabConsent(body),
+    onSuccess: (page) => qc.setQueryData(keys.installations, page),
+  });
+}
+
+/** Rotate a box-held GitLab service-account token, naming the current one by its
+ *  fingerprint (GRPH-2859). */
+export function useRotateGitLabToken() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ installationId, body }: { installationId: string; body: GitLabRotateBody }) =>
+      api.rotateGitLabToken(installationId, body),
+    onSuccess: (page) => qc.setQueryData(keys.installations, page),
+  });
+}
+
 export function useGitHubAppManifest() {
   const qc = useQueryClient();
   return useMutation({
@@ -1573,17 +1730,53 @@ export function useUpdateGitops(projectId: string) {
 export function useSetPublishToOrg(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: { specs?: boolean; item_digests?: boolean }) => api.setPublishToOrg(projectId, body),
+    mutationFn: (body: { specs?: boolean; item_digests?: boolean; stack_health?: boolean }) => api.setPublishToOrg(projectId, body),
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.projects }),
   });
 }
 
-/** GRPH-2406: the project setting that opts PRDs in to the standing watcher as they are approved. */
+/** GRPH-2406, GRPH-2726: the project override (true/false, or null to inherit the org default) that opts
+ * PRDs in to the standing watcher as they are approved. */
 export function useSetWatcherOptInOnApproval(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (on: boolean) => api.setWatcherOptInOnApproval(projectId, on),
+    mutationFn: (on: boolean | null) => api.setWatcherOptInOnApproval(projectId, on),
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.projects }),
+  });
+}
+
+/** GRPH-3110: the project's arbiter switch, and whether this person may change it. */
+export function useArbiter(projectId: string) {
+  return useQuery({ queryKey: keys.arbiter(projectId), queryFn: () => api.arbiter(projectId), enabled: !!projectId });
+}
+
+/** GRPH-3112: the agreement numbers for the arbiter's recommendations, per question kind. */
+export function useRulingsSummary(projectId: string, enabled = true) {
+  return useQuery({
+    queryKey: keys.rulingsSummary(projectId),
+    queryFn: () => api.rulingsSummary(projectId),
+    enabled: !!projectId && enabled,
+  });
+}
+
+/** GRPH-3110: turn the arbiter on or off (owner or admin). */
+export function useSetArbiter(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (on: boolean) => api.setArbiter(projectId, on),
+    onSuccess: (state) => qc.setQueryData(keys.arbiter(projectId), state),
+  });
+}
+
+/** GRPH-2726: the org default; every project that inherits resolves to it, so projects refetch too. */
+export function useSetOrgWatcherOptIn(orgId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (on: boolean) => api.setOrgWatcherOptIn(orgId, on),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.orgs });
+      void qc.invalidateQueries({ queryKey: keys.projects });
+    },
   });
 }
 
@@ -1629,6 +1822,23 @@ export function useAcceptLicense() {
 
 export function useProjects() {
   return useQuery({ queryKey: keys.projects, queryFn: () => api.projects() });
+}
+
+/** Every diagram citation in one document, one request (GRPH-2705).
+ *
+ *  `retry` is off: a failed check is "could not check", and a retry that later
+ *  succeeded would show resolved for a request that had already failed. No refetch
+ *  on focus either — the document's tokens are the key, so a new body is a new request.
+ */
+export function useDiagramCitations(projectId: string, tokens: readonly string[]) {
+  return useQuery({
+    queryKey: ["diagram-citations", projectId, tokens],
+    queryFn: () => api.resolveDiagramCitations(projectId, [...tokens]),
+    enabled: projectId !== "" && tokens.length > 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+    staleTime: Infinity,
+  });
 }
 
 /** The caller's seats, including `access` (`write` | `read` | `none`). */
@@ -2034,6 +2244,24 @@ export function useHarnessImpact(projectId: string | undefined, days: number) {
   });
 }
 
+/** GRPH-2984: the Flow page; the period, filters and comparison are part of the key. */
+export function useFlowPage(projectId: string | undefined, query: FlowPageQuery) {
+  return useQuery({
+    queryKey: keys.flowPage(projectId ?? "", query),
+    queryFn: () => api.flowPage(projectId!, query),
+    enabled: !!projectId,
+  });
+}
+
+/** GRPH-2984: one item's timeline; fetched only once the row is opened. */
+export function useFlowItem(projectId: string | undefined, itemKey: string | null) {
+  return useQuery({
+    queryKey: keys.flowItem(projectId ?? "", itemKey ?? ""),
+    queryFn: () => api.flowItem(projectId!, itemKey!),
+    enabled: !!projectId && !!itemKey,
+  });
+}
+
 /** GRPH-P117: the savings measure for the chosen window. A below-floor row is still served
  *  with its n — the panel greys it; it is never a saving. */
 export function useHarnessSavings(projectId?: string, opts: { windowDays?: number } = {}) {
@@ -2072,6 +2300,16 @@ export function useHarnessReplay(projectId: string | undefined, proposal: Routin
     queryFn: () => api.harnessReplay(projectId!, proposal),
     enabled: !!projectId,
     retry: false,
+  });
+}
+
+/** A block's pieces (GRPH-2840). A drain moves them while the panel is open, so it re-reads. */
+export function useItemPieces(itemId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["item-pieces", itemId] as const,
+    queryFn: () => api.itemPieces(itemId),
+    enabled,
+    refetchInterval: 15_000,
   });
 }
 
@@ -2331,7 +2569,7 @@ function readFleet(projectId?: string): FleetRead {
   return slot.queued;
 }
 
-export function useFleet(projectId?: string) {
+export function useFleet(projectId?: string, paused = false) {
   // Polled: presence is derived from last contact, so the roster only changes when time
   // passes. Without a refetch an agent that died stays green until somebody navigates away.
   return useQuery({
@@ -2341,7 +2579,8 @@ export function useFleet(projectId?: string) {
     // so an ungated call renders another project's fleet for a frame before the real
     // one arrives. Harmless-looking, and exactly the class of thing D1 deleted.
     enabled: !!projectId,
-    refetchInterval: 15000,
+    // `paused` (GRPH-2937): Live's Pause stops this observer's poll.
+    refetchInterval: paused ? false : 15000,
   });
 }
 
@@ -2399,7 +2638,7 @@ export function useClearFleetTierMap(projectId: string) {
  * Observe Live board (PRD-33 D7). Polls at the interval the SERVER reports — same
  * contract as presence. Asking faster than agents heartbeat is fake freshness.
  */
-export function useLive(projectId?: string, user?: string | null) {
+export function useLive(projectId?: string, user?: string | null, paused = false) {
   const [intervalMs, setIntervalMs] = React.useState(50_000);
   return useQuery({
     queryKey: ["live", projectId, user ?? ""],
@@ -2410,7 +2649,51 @@ export function useLive(projectId?: string, user?: string | null) {
       }
       return res;
     },
-    refetchInterval: intervalMs,
+    // `paused` (GRPH-2937): Live's Pause stops this observer's poll. The sidebar's own
+    // observer of the same key is not Live's to stop.
+    refetchInterval: paused ? false : intervalMs,
+    enabled: !!projectId,
+  });
+}
+
+/** The Live rooms (GRPH-P144): one project and its linked projects, each with its board.
+ *  Polls at the interval the server reports, like the single board. */
+export function useLiveRooms(projectId?: string, paused = false) {
+  const [intervalMs, setIntervalMs] = React.useState(50_000);
+  return useQuery({
+    queryKey: ["live-rooms", projectId],
+    queryFn: async () => {
+      const res = await api.liveRooms(projectId!);
+      const secs = res.rooms[0]?.board.heartbeat_interval_seconds ?? 0;
+      if (secs > 0) setIntervalMs(secs * 1000);
+      return res;
+    },
+    // GRPH-2937: Pause stops polling; it does not only freeze what is drawn.
+    refetchInterval: paused ? false : intervalMs,
+    enabled: !!projectId,
+  });
+}
+
+/** Live "All projects" (GRPH-2937): each readable project's own room, one rooms read per
+ *  project, keeping only the `self` room so a linked project is not drawn twice. */
+export function useLiveRoomsAll(projectIds: string[], enabled: boolean, paused = false) {
+  return useQueries({
+    queries: projectIds.map((id) => ({
+      queryKey: ["live-rooms", id],
+      queryFn: () => api.liveRooms(id),
+      refetchInterval: paused ? (false as const) : 50_000,
+      enabled,
+    })),
+  });
+}
+
+/** The Stage Strip for one project (GRPH-P144): agents working at each stage now. Polled at
+ *  heartbeat cadence like the board it is read from. */
+export function useLiveStages(projectId?: string) {
+  return useQuery({
+    queryKey: ["live-stages", projectId],
+    queryFn: () => api.liveStages(projectId!),
+    refetchInterval: 50_000,
     enabled: !!projectId,
   });
 }
@@ -2479,13 +2762,15 @@ export function useApiKeys() {
 }
 
 /** The bell's feed. Polled so a hand-off shows up without a reload; a failure stays an error. */
-export function useMyAlerts() {
+export function useMyAlerts(paused = false) {
   return useQuery({
     queryKey: ["my-alerts"],
     queryFn: () => api.myAlerts(),
-    refetchInterval: 30_000,
+    // `paused` (GRPH-2937): Live's Pause stops this observer's poll; the bell's own observer
+    // of the same key keeps its interval.
+    refetchInterval: paused ? false : 30_000,
     // A backgrounded tab pauses the interval; refetch on return (this query only, GRPH-1654).
-    refetchOnWindowFocus: true,
+    refetchOnWindowFocus: !paused,
   });
 }
 
@@ -2517,6 +2802,53 @@ export function useHttpsNames() {
     add: useMutation({ mutationFn: (n: string) => api.httpsAddName(n), onSuccess: done }),
     remove: useMutation({ mutationFn: (n: string) => api.httpsRemoveName(n), onSuccess: done }),
   };
+}
+
+/** The MCP sign-in address (GRPH-3068). An empty value goes back to the reported HTTPS address. */
+export function useHttpsSignin() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (address: string) => api.httpsSignin(address),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.https }),
+  });
+}
+
+/** GRPH-3070: what the MCP client approval page shows for one authorization request. */
+export function useOAuthConsent(req: OAuthAuthorizeRequest) {
+  return useQuery({
+    queryKey: ["oauth-consent", req],
+    queryFn: () => api.oauthDescribe(req),
+    staleTime: Infinity,
+    retry: false,
+  });
+}
+
+/** Approve or decline; each answers where to send the browser next (the client's address). */
+export function useOAuthDecision(req: OAuthAuthorizeRequest) {
+  return {
+    approve: useMutation({
+      mutationFn: (v: { projectId: string; access: OAuthAccess }) =>
+        api.oauthApprove(req, v.projectId, v.access),
+    }),
+    deny: useMutation({ mutationFn: () => api.oauthDeny(req) }),
+  };
+}
+
+/** GRPH-3076: connected MCP clients beside the API keys. */
+export function useOAuthConnections() {
+  return useQuery({ queryKey: keys.oauthConnections, queryFn: async () => (await api.oauthConnections()).connections });
+}
+
+/** End one connection; its tokens stop working at once, and its key leaves the key list. */
+export function useEndOAuthConnection() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.endOAuthConnection(id),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: keys.oauthConnections });
+      void qc.invalidateQueries({ queryKey: keys.apiKeys });
+    },
+  });
 }
 
 /** Tier 2/3: upload, Let's Encrypt, stop using, and the redirect switch. Each returns the new status. */

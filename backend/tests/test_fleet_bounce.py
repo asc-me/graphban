@@ -230,3 +230,50 @@ def test_a_return_that_is_not_a_reviewers_bounce_drops_the_last_kind(
     assert row.bounce_kind is None
     detail = _mcp(client, key, "get_item_details", {"id": item_id})["structuredContent"]
     assert "bounce_kind" not in detail and "bounce_risk" not in detail, detail
+
+
+# ---- a block's bounce names its pieces (GRPH-2839) -------------------------------------------
+
+BLOCK = ('Build it.\n\n```block\n{"id": "B1", "pieces": [{"id": "P1", "job": "a"}, '
+         '{"id": "P2", "job": "b"}]}\n```\n')
+
+
+def _block_in_review(client, auth, db, proj, text=BLOCK) -> str:
+    item_id = _in_review(client, auth, db, proj)
+    db.get(Item, item_id).description = text
+    db.commit()
+    return item_id
+
+
+@pytest.mark.parametrize("reason,says", [
+    ("P2 is wrong", "names its pieces"),
+    ("Pieces: P9\nwrong", "P9 is not a piece"),
+    ("Pieces: P2 because it is wrong", "piece ids only"),
+])
+def test_a_bounce_of_a_block_that_names_no_piece_is_refused(client, auth, db, proj, key,
+                                                            reason, says):
+    """Sabotage: drop the `bounce_refusal` call in `fleet.bounce` and this fails."""
+    item_id = _block_in_review(client, auth, db, proj)
+    got = _mcp(client, key, "bounce", {"id": item_id, "reason": reason})
+    text = got["content"][0]["text"]
+    assert got.get("isError") and says in text and "P1, P2" in text, got
+    db.expire_all()
+    row = db.get(Item, item_id)
+    assert row.status == "review" and not row.bounce_reason
+
+
+@pytest.mark.parametrize("extra", [{}, {"needs_tier": "frontier"}])
+def test_a_bounce_that_names_a_piece_lands_with_the_line_kept(client, auth, db, proj, extra):
+    item_id = _block_in_review(client, auth, db, proj)
+    item = fleet_svc.bounce(db, item_id=item_id, agent_id="reviewer-1",
+                            reason="Pieces: P2\nthe test cannot fail", **extra)
+    assert item.status == "next" and "Pieces: P2\n" in item.bounce_reason
+
+
+def test_a_delivery_bounce_and_a_plain_items_bounce_name_no_piece(client, auth, db, proj):
+    red = _block_in_review(client, auth, db, proj)
+    one = _block_in_review(client, auth, db, proj,
+                           '```block\n{"pieces": [{"id": "P1", "job": "a"}]}\n```\n')
+    assert fleet_svc.bounce(db, item_id=red, agent_id="g", reason="gbfleet CI red: x",
+                            failure_class="delivery").status == "next"
+    assert fleet_svc.bounce(db, item_id=one, agent_id="r", reason="wrong").status == "next"

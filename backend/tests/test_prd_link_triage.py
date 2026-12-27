@@ -143,3 +143,55 @@ def test_waiting_and_held_counts_include_pending_links_and_move_on_a_decision(wo
     assert triage_svc.held_waiting_count(db, "pb") == page
     L.accept_prd_link(db, _b(), link.id)
     assert triage_svc.held_waiting_count(db, "pb") == triage_svc.feed(db, "pb")["counts"]["all"]
+
+
+def _sign_in(client, db, uid, access):
+    from app.models import Membership
+    from app.security.passwords import hash_password
+
+    db.add(User(id=uid, name=uid, handle=uid, email=f"{uid}@example.com",
+                password_hash=hash_password("graphban")))
+    db.flush()
+    db.add(OrgMembership(org_id="o1", user_id=uid, role="member"))
+    db.add(Membership(user_id=uid, project_id="pb", role="member", access=access))
+    db.commit()
+    r = client.post("/api/auth/login",
+                    json={"email": f"{uid}@example.com", "password": "graphban"})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def _link_rows(client, headers):
+    r = client.get("/api/projects/pb/triage", headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["failed_sources"] == []
+    return [row for row in r.json()["rows"] if row["kind"] == "prd_link"]
+
+
+@pytest.mark.parametrize("decision,body", [("accept", None), ("decline", {"reason": "not now"})])
+def test_the_row_says_who_can_decide_and_the_decide_route_agrees(world, client, decision, body):
+    """GRPH-2810: `can_decide` on the Triage row is the viewer's write access on the receiving
+    project — the flag Link oversight carries, and what the decide route enforces."""
+    db, a, b = world
+    link = L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    writer = _sign_in(client, db, "u_writer", "write")
+    reader = _sign_in(client, db, "u_reader", "read")
+
+    for uid, headers, may in (("u_writer", writer, True), ("u_reader", reader, False)):
+        [row] = _link_rows(client, headers)
+        assert row["id"] == link.id and row["can_decide"] is may
+        [seen] = O.overview(db, db.get(User, uid), "o1")["threads"]
+        assert seen["can_decide"] is may
+
+    url = f"/api/prd-links/{link.id}/{decision}"
+    assert client.post(url, json=body, headers=reader).status_code == 403
+    assert len(_link_rows(client, writer)) == 1  # the refusal decided nothing
+    assert client.post(url, json=body, headers=writer).status_code == 200
+    assert _link_rows(client, writer) == []
+
+
+def test_a_feed_read_for_nobody_offers_no_decision(world):
+    db, a, b = world
+    L.request_prd_link(db, _a(), a.id, b.id, reason="r")
+    [row] = [r for r in triage_svc.feed(db, "pb")["rows"] if r["kind"] == "prd_link"]
+    assert row["can_decide"] is False

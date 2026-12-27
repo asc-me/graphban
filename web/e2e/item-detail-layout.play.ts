@@ -1,6 +1,7 @@
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
 
 import { COMPILE } from "./compile-wait";
+import { test } from "./harness-test";
 import { LAYOUT_ORIGIN } from "./ports";
 
 /**

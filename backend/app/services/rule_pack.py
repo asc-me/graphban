@@ -51,7 +51,7 @@ from app.version import __version__
 
 #: The primitive API this server provides. Bump the minor for additive changes, the major for
 #: a removed primitive or a new required param; the pinned fixtures then fail the PR (below).
-PRIMITIVE_API = "1.14.0"
+PRIMITIVE_API = "1.16.0"
 
 #: Raw Ed25519 public keys (hex) whose signatures are trusted. The graphban-rules signing job
 #: holds the matching private key; it never enters this repo. An empty tuple would refuse every pack.
@@ -190,6 +190,12 @@ register_primitive(Primitive(
     {"paths": Param("list", comparator="superset_loosens"),
      "generator": Param("str")},
     stage="Plan", on_direction="loosen"))
+# GRPH-2841. `checked`: clustering withholds a sibling that shares one of these paths with an item
+# in review. A longer `paths` list keeps more work waiting, so it tightens.
+register_primitive(Primitive(
+    "review_holds", "checked",
+    Enforcer("graphban_source", "app/services/collision.py"),
+    {"paths": Param("list", comparator="superset_tightens")}, stage="Plan"))
 # GRPH-1496. `checked`: the delegation brief reads one glob list per path class for its lane
 # and task class and names the glob that matched; the server refuses nothing on it.
 register_primitive(Primitive(
@@ -222,6 +228,15 @@ register_primitive(Primitive(
     "evidence_attached", "checked",
     Enforcer("graphban_source", "app/services/items.py"),
     {"kinds": Param("str")}, stage="Review"))
+# GRPH-3053 (P149 "Running code from outside"). `enforced`: `outside_review.request_review`
+# refuses while the rule is off, and the item it files carries `package_sites`, the hosts the
+# reviewer's container may reach besides the model provider and Graphban. Off is the default:
+# a person turns it on. Turning it on, or listing more sites, lets more in, so both loosen.
+register_primitive(Primitive(
+    "outside_review", "enforced",
+    Enforcer("graphban_source", "app/services/outside_review.py"),
+    {"package_sites": Param("list", comparator="superset_loosens")},
+    stage="Review", on_direction="loosen"))
 # GRPH-2580. `enforced`: an adopted link rule narrows what a live link allows.
 # A smaller `allow` tightens. `to_project_id` has no comparator, so retargeting
 # is not a proposal. `on_direction` stays tighten: proposing the rule on is a tighten.

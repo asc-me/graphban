@@ -78,6 +78,8 @@ class _Pulls:
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
         verb = " ".join(argv[1:3])
+        if argv[1:2] == ["api"] and "pulls?state=open" in " ".join(argv):
+            verb = "pr list"  # GRPH-2828: the open listing is a REST GET.
         if verb == "pr list":
             seen: list[int] = []
             rows = []
@@ -192,6 +194,6 @@ def test_a_draft_the_ledger_never_recorded_is_still_the_one_merged(monkeypatch, 
     assert landed is True
     _assert_the_draft_merged(pulls, signed, got)
     assert ledger.wrote("bounce") == []
-    listed = [c for c in pulls.calls if c[1:3] == ["pr", "list"]]
+    listed = [c for c in pulls.calls if "pulls?state=open" in " ".join(c)]
     merged_at = next(i for i, c in enumerate(pulls.calls) if c[1:3] == ["pr", "merge"])
     assert listed and pulls.calls.index(listed[0]) < merged_at

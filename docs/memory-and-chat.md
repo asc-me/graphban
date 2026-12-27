@@ -148,6 +148,8 @@ audit that is not the spec. A person or any agent key with write on the project 
 | reference | never     | excluded (response says so) | a person or an agent key |
 
 - `search_docs(include_reference=true)` returns reference chunks, each with `kind: "reference"`.
+- `search_docs(kinds="reference")` is the same request by kind (GRPH-3000). `kinds` also names
+  `preamble` and `contract`, which are matched by text and never returned unless named.
 - A new body for the same title is a new version; earlier versions stay readable by id through
   `get_document`. Search reads only the newest version of each title.
 - `prd_id` / `item_id` must exist in the project or the write is refused (422). `get_prd` and

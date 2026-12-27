@@ -3,15 +3,14 @@ import os
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import get_db
-from app.models import ApiKey, User
+from app.models import ApiKey, Project, User
 from app.schemas import (
     GdriveConnectIn,
-    GithubConnectIn,
     GithubIssueIn,
     PlatformConfigOut,
     PlatformUpdate,
@@ -32,6 +31,7 @@ from app.services import plan_grant as plan_grant_svc
 from app.services import auto_update as auto_update_svc
 from app.services import instance_update
 from app.services import platform as platform_svc
+from app.services import projects as projects_svc
 from app.services import harness as harness_svc
 from app.services import stack as stack_svc
 from app.services import scans as scans_svc
@@ -634,6 +634,8 @@ class StackScanIn(BaseModel):
     note: str = ""
     tests: dict | None = None
     result: str | None = None
+    # A config record's settings/encryption/logging results (GRPH-3159).
+    sub_results: dict | None = None
 
 
 @router.post("/stack/scans")
@@ -662,7 +664,7 @@ def record_stack_scan(body: StackScanIn, db: Session = Depends(get_db),
             path=body.path, scanned_sha=body.scanned_sha,
             findings=list(body.findings or []), scanner_version=body.scanner_version,
             category=body.category, note=body.note, tests=body.tests,
-            result=body.result,
+            result=body.result, sub_results=body.sub_results,
             reported_by=fleet_svc.caller_identity(None, key),
         )
     except ValueError as e:
@@ -725,16 +727,19 @@ def update_platform(body: PlatformUpdate, project_id: str = "core", db: Session 
         raise HTTPException(422, str(e))
 
 
-@router.post("/github/connect", response_model=PlatformConfigOut)
-def github_connect(body: GithubConnectIn, project_id: str = "core", db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    authz.require_writable(db, user.id, project_id)
-    return platform_svc.connect_github(db, project_id, account=body.account, repo=body.repo)
+@router.get("/installations")
+def project_installations(project_id: str = "core", db: Session = Depends(get_db),
+                          user: User = Depends(get_current_user)):
+    """The installations granted onto this project (GRPH-P136 "The installation").
 
-
-@router.post("/github/disconnect", response_model=PlatformConfigOut)
-def github_disconnect(project_id: str = "core", db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    authz.require_writable(db, user.id, project_id)
-    return platform_svc.disconnect_github(db, project_id)
+    An installation replaced the per-project account-and-repo connection: `github` is listed
+    here only when a GitHub installation has a grant onto the project. A project whose only
+    GitHub data is the old `github_connected` / `github_account` / `github_repo` strings lists
+    none. Reads this box's rows; it never calls the console."""
+    authz.require_readable(db, user.id, project_id)
+    return {"project_id": project_id,
+            "installations": [projects_svc.installation_view(i)
+                              for i in projects_svc.project_installations(db, project_id)]}
 
 
 @router.post("/github/create-issue")
@@ -747,7 +752,7 @@ def github_create_issue(
     GitHub API requires a connected account with a token (out of scope offline).
     """
     authz.require_writable(db, user.id, project_id)
-    cfg = platform_svc.get_config(db, project_id)
+    repo = projects_svc.project_repo_slug(db, project_id, "github")
     item = items_svc.create_item(
         db, title=body.title, description=body.body, tags=["github", body.type],
         project_id=project_id, reporter={"name": user.name, "handle": handles.project_handle(db, user, project_id), "avatar": user.avatar},
@@ -756,8 +761,8 @@ def github_create_issue(
         "item": {"id": item.id, "title": item.title},
         "pushed_to_github": False,
         "detail": (
-            f"Would open an issue in {cfg.github_repo}" if cfg.github_connected
-            else "GitHub not connected — item created locally only"
+            f"Would open an issue in {repo}" if repo
+            else "No GitHub installation is granted onto this project — item created locally only"
         ),
     }
 
@@ -837,13 +842,23 @@ def put_sync_storage(body: SyncStorageIn, project_id: str = "core", db: Session 
     return _with_destination(db, user, sync_storage_svc.status(db, project_id))
 
 
+class SyncRunIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Export-only paths a person chose to export again over a file changed in the store.
+    export: list[str] = Field(default_factory=list, max_length=256)
+
+
 @router.post("/sync-storage/run")
-def run_sync_storage(project_id: str = "core", db: Session = Depends(get_db),
-                     user: User = Depends(get_current_user)):
-    """Run sync, then return the refreshed facts and row states plus the run's report."""
+def run_sync_storage(body: SyncRunIn | None = None, project_id: str = "core",
+                     db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Run sync, then return the refreshed facts and row states plus the run's report.
+
+    `export` names export-only files to write over even though they were changed in the store;
+    without it such a file is reported `changed in the store, not imported` and left alone."""
     authz.require_writable(db, user.id, project_id)
     _require_self_hosted_box()
-    return _with_destination(db, user, sync_storage_svc.run(db, project_id))
+    export = (body.export if body else [])
+    return _with_destination(db, user, sync_storage_svc.run(db, project_id, export=export))
 
 
 PUBLISHING_RULE = "sync.publishing_needs_box_admin"

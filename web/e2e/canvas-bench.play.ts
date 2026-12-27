@@ -1,4 +1,6 @@
-import { expect, test } from "@playwright/test";
+import { expect } from "@playwright/test";
+
+import { test } from "./harness-test";
 
 interface BenchResult {
   paintMs: number;
@@ -37,6 +39,20 @@ function budget(label: string, value: number, max: number): void {
   console.log(`[bench] OVER ${line}`);
   test.info().annotations.push({ type: "bench-over-budget", description: line });
 }
+
+/**
+ * GRPH-3034. Chrome on Linux aborts its in-flight requests, loopback included, when the host
+ * gains a network interface, and a container starting does that. `harness-test.ts` answers
+ * the page's requests from Node instead. Offline is the same condition held for the whole
+ * load: a request Chrome sends itself fails, so the page boots only if Chrome sends none.
+ */
+test("the bench page loads with Chrome's own network switched off", async ({ page, context }) => {
+  await context.setOffline(true);
+  await page.goto("/");
+  await page.waitForFunction(
+    () => typeof (window as unknown as { __bench?: BenchFn }).__bench === "function",
+  );
+});
 
 /**
  * D9 budgets are Canvas 2D on `sparse` only. Dense is loaded so a paint that

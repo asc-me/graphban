@@ -111,6 +111,7 @@ const VIEW_PLACE: Record<string, Place> = {
   activity: { section: "Observe", page: "Activity" },
   live: { section: "Observe", page: "Live" },
   harness: { section: "Observe", page: "Harness" },
+  flow: { section: "Observe", page: "Flow" },
   "feedback-kit": { section: "Project", page: "Feedback Kit" },
   home: { section: "Dashboard", page: "Dashboard" },
   usage: { section: "Deployment", page: "Usage" },

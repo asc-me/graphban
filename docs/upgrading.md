@@ -113,6 +113,13 @@ children are not in the terminal's process group, so they keep running — upgra
 the identical `gbfleet until …` command again from the same clone. Its startup log carries
 one `adopt` line per child it attached.
 
+**Is this drain running the code you think it is?** Two installs can report one version and
+hold different code, because `main` moves without a version bump. A drain's first lines carry
+a `gbfleet_source` event naming the commit its gbfleet was built from, and `gbfleet doctor`
+prints the same. When the repository it drains is gbfleet's own, a `gbfleet_stale` event says
+that the trunk has newer gbfleet source and names both commits, at start and each time a fetch
+moves the trunk. Reinstall from the trunk and restart the drain when you see it.
+
 Do not run the new supervisor *beside* the old one: there is one lock per clone, and the
 second is refused with `RepoLocked` until the first has exited.
 

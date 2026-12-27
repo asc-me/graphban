@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import re
 import uuid
+from itertools import zip_longest
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -30,8 +31,10 @@ from sqlalchemy.orm import Session
 from app import errors
 from app.hashing import content_hash
 from app.models import Document, DocumentChunk, Prd, Project
+from app.services import citations as citations_svc
 from app.services import prds as prd_svc
 from app.services import spec_alignment
+from app.spec_store import Unreadable
 
 KINDS = ("preamble", "set_constraints", "design_prompt", "design_review", "canvas", "reference",
          "contract")
@@ -51,6 +54,9 @@ REFERENCE = "reference"
 BLOB_STATUSES = ("none", "pending", "stored")
 # Bumped when chunking changes. Stored on every chunk; re-extraction is explicit.
 EXTRACTOR_VERSION = "1"
+# A vector match below this cosine is a weak neighbour, not a hit: a chunk whose text holds
+# every query term ranks ahead of it (GRPH-3001).
+SIMILARITY_FLOOR = 0.3
 
 
 def new_id() -> str:
@@ -149,18 +155,26 @@ def embed_document(db: Session, doc: Document) -> int:
     return len(doc.chunks)
 
 
-def index_prd_baseline(db: Session, prd_id: str) -> int:
+def _prd_chunks(prd: Prd):
+    """This PRD's chunks. A stored id is unique per project only (GRPH-2537), so the project
+    is part of the match: another project's `PRD-2` keeps its own chunks."""
+    return select(DocumentChunk).where(
+        DocumentChunk.kind == "prd", DocumentChunk.project_id == prd.project_id,
+        DocumentChunk.prd_id == prd.id)
+
+
+def index_prd_baseline(db: Session, prd: Prd) -> int:
     """(Re)index the PRD's governing baseline as chunks. Runs when a baseline is frozen — not
     on a draft save. Idempotent for an unchanged baseline; an older baseline's chunks stay as
-    `superseded`. Returns the number of chunks written."""
-    prd = prd_svc.get_prd(db, prd_id)
-    base = prd_svc.baseline_of(db, prd_id) if prd is not None else None
+    `superseded`. Returns the number of chunks written.
+
+    Takes the row, not an id: looking up a stored id two projects share finds nobody, and the
+    baseline was then never indexed (GRPH-2804)."""
+    base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
     if base is None:
         return 0
     digest = content_hash(base.body)
-    live = list(db.scalars(select(DocumentChunk).where(
-        DocumentChunk.kind == "prd", DocumentChunk.prd_id == prd_id,
-        DocumentChunk.governing.is_(True))))
+    live = list(db.scalars(_prd_chunks(prd).where(DocumentChunk.governing.is_(True))))
     if live and live[0].content_hash == digest:
         return 0
     for c in live:
@@ -168,28 +182,23 @@ def index_prd_baseline(db: Session, prd_id: str) -> int:
     pieces = extract(base.body) or [("", base.body or "")]
     for i, (heading, text) in enumerate(pieces):
         db.add(DocumentChunk(
-            project_id=prd.project_id, kind="prd", prd_id=prd_id, ordinal=i, heading=heading,
+            project_id=prd.project_id, kind="prd", prd_id=prd.id, ordinal=i, heading=heading,
             text=text, version=base.version, content_hash=digest,
             extractor_version=EXTRACTOR_VERSION, governing=True, embedding=_vector(text)))
     db.commit()
     return len(pieces)
 
 
-def drop_prd_chunks(db: Session, prd_id: str) -> None:
+def drop_prd_chunks(db: Session, prd: Prd) -> None:
     """The baseline was removed (approval invalidated): its chunks no longer govern anything."""
-    for c in db.scalars(select(DocumentChunk).where(
-            DocumentChunk.kind == "prd", DocumentChunk.prd_id == prd_id)):
+    for c in db.scalars(_prd_chunks(prd)):
         db.delete(c)
     db.commit()
 
 
 def index_missing_baselines(db: Session) -> int:
-    """Index every PRD whose baseline was frozen before the chunk index existed."""
-    n = 0
-    for prd in db.scalars(select(Prd)):
-        if prd_svc.baseline_of(db, prd.id) is not None:
-            n += index_prd_baseline(db, prd.id)
-    return n
+    """Index every PRD whose baseline the index has not seen."""
+    return sum(index_prd_baseline(db, prd) for prd in db.scalars(select(Prd)).all())
 
 
 def backfill_embeddings(db: Session) -> int:
@@ -234,10 +243,10 @@ def put_reference(
         raise errors.Validation("body is empty", hint="a reference document needs text")
     rid = None
     if prd_id:
-        rid = keys.resolve_prd(db, prd_id) or prd_id
-        prd = prd_svc.get_prd(db, rid)
+        prd = prd_svc.get_prd(db, prd_id, project_ids=[project_id])
         if prd is None or prd.project_id != project_id:
             raise errors.Validation(f"prd not found in this project: {prd_id}")
+        rid = prd.id
     iid = None
     if item_id:
         iid = keys.resolve_item(db, item_id) or item_id
@@ -263,6 +272,7 @@ def put_reference(
     for c in doc.chunks:
         c.governing = False
     db.add(doc)
+    citations_svc.record_document(db, doc)  # GRPH-3007; never refuses the write
     db.commit()
     return to_dict(doc)
 
@@ -279,6 +289,18 @@ def references_for(db: Session, *, prd_id: str | None = None, item_id: str | Non
 
 
 def put_document(
+    db: Session, *, project_id: str, kind: str, body: str, prd_id: str | None,
+    title: str = "", created_by: str = "", item_id: str | None = None,
+) -> dict:
+    """Write a preamble or reference row. The reply carries `diagram_problems` and
+    `unresolved_citations` for the body (GRPH-3011): always present, empty when the body was
+    checked and nothing was found, and never a reason to refuse the write."""
+    out = _put_document_row(db, project_id=project_id, kind=kind, body=body, prd_id=prd_id,
+                            title=title, created_by=created_by, item_id=item_id)
+    return out | citations_svc.write_feedback(db, project_id, body)
+
+
+def _put_document_row(
     db: Session, *, project_id: str, kind: str, body: str, prd_id: str | None,
     title: str = "", created_by: str = "", item_id: str | None = None,
 ) -> dict:
@@ -305,12 +327,12 @@ def put_document(
         raise errors.Validation("body is empty", hint="a preamble needs text")
     prd = base = None
     if prd_id:
-        prd = prd_svc.get_prd(db, prd_id)
+        prd = prd_svc.get_prd(db, prd_id, project_ids=[project_id])
         if prd is None or not _may_cite(db, project_id, prd.project_id):
             # One message for "no such PRD" and "a PRD you may not cite", so a refusal never
             # tells the caller that a PRD id exists in another tenant.
             raise errors.NotFound(f"prd not found in this project: {prd_id}")
-        base = prd_svc.baseline_of(db, prd.id)
+        base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
         if base is None:
             # A precondition on the cited PRD, not a policy refusal: a Validation, so it stays
             # out of the bare-409 ratchet (scripts/refusal_ratchet.py).
@@ -336,6 +358,7 @@ def put_document(
         status="active", content_hash=digest, governing=True, created_by=created_by)
     _chunk(doc, body)
     db.add(doc)
+    citations_svc.record_document(db, doc)  # GRPH-3007; never refuses the write
     db.commit()
     from app.services import design_sets as design_svc
 
@@ -390,6 +413,7 @@ def write_contract_version(
     _chunk(doc, text)
     db.add(doc)
     db.flush()
+    citations_svc.record_document(db, doc)  # GRPH-3007; never refuses the write
     return doc, True
 
 
@@ -414,8 +438,9 @@ def to_dict(doc: Document) -> dict:
 
 
 def default_backend(db: Session | None = None):
-    """The box's blob directory (GRPH-1320: `sync_storage_config.blob_dir`, default
-    `<SYNC_DIR>/blobs`). Changing it does not move bytes already stored."""
+    """The blob store of the configured adapter (GRPH-3017): `SPEC_STORE=s3`, the bucket at
+    `blobs/<sha256>`; `local`, the box's blob directory (GRPH-1320: `sync_storage_config.blob_dir`,
+    default `<SYNC_DIR>/blobs`). Changing either does not move bytes already stored."""
     from app.services.sync_storage import blob_backend
 
     return blob_backend(db)
@@ -478,17 +503,41 @@ def read_blob(db: Session, project_id: str, doc_id: str, backend=None) -> tuple[
             hint=f"blob {doc.content_hash} is pending; a retry of the put stores that same hash")
     if doc.blob_status != "stored":
         raise errors.NotFound(f"document has no bytes: {doc_id}")
-    data = (backend or default_backend(db)).get_bytes(doc.blob_key)
+    store = backend or default_backend(db)
+    name = getattr(store, "name", type(store).__name__)
+    try:
+        data = store.get_bytes(doc.blob_key)
+    except Unreadable as e:
+        # The object is there and cannot be read: not the same answer as absent.
+        raise errors.Unavailable(f"blob {doc.blob_key} is in store {name} but unreadable: {e}") from e
     if data is None:
-        raise errors.NotFound(f"blob {doc.blob_key} missing from the backend")
+        # The row says stored; the configured store does not hold the object. Never empty bytes.
+        raise errors.NotFound(
+            f"blob {doc.blob_key} is not in this store ({name})",
+            hint="the row says stored, but the configured store has no object at that hash; "
+                 "copy the blob into this store or point the box back at the store that holds it")
     return data, doc.blob_mime
+
+
+def resolve_citations(db: Session, project_id: str, tokens: list[str]) -> dict:
+    """Every citation in one document — prose and every diagram together — in one call.
+
+    The reader sends the whole document's tokens at once (GRPH-3005): prose, list
+    items, headings and each diagram's node labels share this one batch, so a
+    document with several diagrams still makes one request. One row per token, in
+    the order sent, duplicates included; a token is looked up once however many
+    times the document repeats it. A miss is `unresolved` with a reason.
+    """
+    return prd_svc.resolve_diagram_citations(db, project_id, list(tokens or []))
 
 
 def get_document(db: Session, project_id: str, doc_id: str) -> dict:
     doc = db.get(Document, doc_id)
     if doc is None or doc.project_id != project_id:
         raise errors.NotFound(f"document not found: {doc_id}")
-    return to_dict(doc) | {"alignment": spec_alignment.for_document(db, doc)}
+    # GRPH-3008: `cited_by` / `cited_by_state` from the stored citations.
+    return (to_dict(doc) | {"alignment": spec_alignment.for_document(db, doc)}
+            | citations_svc.cited_by_document(db, doc))
 
 
 def _doc_status(doc: Document, chunk: DocumentChunk, approved: bool) -> str:
@@ -499,14 +548,82 @@ def _doc_status(doc: Document, chunk: DocumentChunk, approved: bool) -> str:
     return "approved" if approved else "draft"
 
 
+# `search_docs(kinds=...)` (GRPH-3000). `prd` is PRD baselines, `draft` is draft PRDs (and
+# draft design rows), `design` is approved design documents. `preamble`, `reference` and
+# `contract` are never the spec: searched only when named, and every hit names its kind.
+SEARCH_KINDS = ("prd", "draft", "design", "preamble", "reference", "contract")
+# What the Specs page search box reads when it names no kinds.
+DEFAULT_SEARCH_KINDS = ("prd", "draft")
+
+
+def parse_kinds(raw: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...] | None:
+    """`kinds` as given (comma-separated or a list), or None when it names none. An unknown
+    kind is refused, never silently dropped."""
+    if raw is None:
+        return None
+    parts = raw.split(",") if isinstance(raw, str) else list(raw)
+    kinds = tuple(dict.fromkeys(k.strip() for k in parts if k and k.strip()))
+    bad = [k for k in kinds if k not in SEARCH_KINDS]
+    if bad:
+        raise errors.Validation(f"unknown search kind(s): {', '.join(bad)}",
+                                hint=f"one of {', '.join(SEARCH_KINDS)}")
+    return kinds or None
+
+
+def _text_only_cands(db: Session, project_id: str, kinds: tuple[str, ...]) -> list[dict]:
+    """Preamble and contract chunks: stored, never embedded, so matched by text only.
+
+    The preamble is this project's governing one. A contract is the governing contract on each
+    live link this project is an end of — the same rows the Specs library lists — wherever
+    the document is held."""
+    out: list[dict] = []
+    docs: list[tuple[Document, dict]] = []
+    if "preamble" in kinds:
+        pre = db.scalars(select(Document).where(
+            Document.project_id == project_id, Document.kind == "preamble",
+            Document.set_id == "", Document.screen == "", Document.governing.is_(True),
+        ).order_by(Document.version.desc())).first()
+        if pre is not None:
+            docs.append((pre, {}))
+    if "contract" in kinds:
+        from sqlalchemy import or_
+
+        from app.models import ProjectLink
+        from app.services import project_links as links_svc
+
+        for link in db.scalars(select(ProjectLink).where(
+                or_(ProjectLink.from_project_id == project_id,
+                    ProjectLink.to_project_id == project_id),
+                ProjectLink.removed_at.is_(None)).order_by(ProjectLink.id)):
+            doc = links_svc.load_contract(db, link, missing="soft")
+            if doc is not None:
+                docs.append((doc, {"link_id": link.id}))
+    for doc, extra in docs:
+        for c in sorted(doc.chunks, key=lambda c: c.ordinal):
+            if not c.governing:
+                continue
+            out.append({"source_id": doc.id, "document_id": doc.id, "kind": doc.kind,
+                        "status": doc.kind, **extra, "version": doc.version,
+                        "heading": c.heading, "text": c.text, "content_hash": c.content_hash})
+    return out
+
+
 def search_docs(
     db: Session, project_id: str, query: str, *, top_k: int = 10, include_drafts: bool = False,
     include_design: bool = False, include_reference: bool = False,
+    kinds: str | list[str] | tuple[str, ...] | None = None, status: str | None = None,
 ) -> dict:
     """Search the governing text: baselined PRD chunks, plus design chunks on request.
 
+    `kinds` (GRPH-3000), when given, decides what is searched and the `include_*` flags are
+    ignored; when absent the flags decide, as before. `status`, when given, keeps only hits
+    whose `status` it names (comma-separated).
+
     Ranked by vector when the query and a chunk both have one; a chunk stored without a vector
-    is matched by substring and the response says so. A hit is not the spec: open the section
+    is matched by substring (`match: "text"`). A cosine and a term count do not compare, so
+    the two rankings alternate: appending one to the other cut every text match off at `top_k`
+    (GRPH-2804). A chunk whose text holds every query term ranks ahead of any vector match
+    below `SIMILARITY_FLOOR` (GRPH-3001). `text_matches_cut` counts the text matches `top_k` still left out. A hit is not the spec: open the section
     with `get_prd` / `get_document`.
     """
     from app.embeddings import cosine_similarity
@@ -514,10 +631,29 @@ def search_docs(
     terms = [t for t in re.findall(r"\w+", (query or "").lower()) if t]
     if not terms:
         raise errors.Validation("query is empty")
+    named = parse_kinds(kinds)
+    if named is not None:
+        include_drafts, include_design = "draft" in named, "design" in named
+        include_reference = "reference" in named
+        search = named
+    else:
+        search = ("prd",) + (("draft",) if include_drafts else ()) + (
+            ("design",) if include_design else ()) + (
+            ("reference",) if include_reference else ())
+    include_baselines = "prd" in search
+    statuses = {x.strip() for x in (status or "").split(",") if x.strip()}
+    # A retired baseline is history, not the spec, and its text may not be in the document a
+    # hit opens (GRPH-3148). Under `kinds` it is searched only when `status` names
+    # `superseded`; `draft` does not let it in. The older `include_drafts` flag keeps its
+    # coupling when no kinds are named.
+    include_superseded = "superseded" in statuses if named is not None else include_drafts
 
-    def lexical(text: str) -> int:
-        low = text.lower()
-        return sum(low.count(t) for t in terms)
+    def lexical(hit: dict) -> tuple[int, int]:
+        """(distinct query terms present, total occurrences). Distinct terms come first, so a
+        chunk repeating one common word does not outrank the chunk that has all of them."""
+        low = f"{hit['heading']}\n{hit['text']}".lower()
+        counts = [low.count(t) for t in set(terms)]
+        return sum(1 for n in counts if n), sum(counts)
 
     unbaselined = 0
     cands: list[tuple[dict, list[float] | None]] = []
@@ -525,7 +661,7 @@ def search_docs(
         DocumentChunk.project_id == project_id, DocumentChunk.kind == "prd",
         DocumentChunk.governing.is_(True))))
     for prd in db.scalars(select(Prd).where(Prd.project_id == project_id)):
-        base = prd_svc.baseline_of(db, prd.id)
+        base = prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
         if base is None:
             unbaselined += 1
             if include_drafts:
@@ -534,7 +670,7 @@ def search_docs(
                                    "version": prd.version, "status": "draft", "heading": heading,
                                    "text": text, "content_hash": content_hash(prd.body)}, None))
             continue
-        if prd.id not in indexed_prds:
+        if prd.id not in indexed_prds and include_baselines:
             # A baseline frozen before the index existed. Search is a read: match its body
             # lexically here and leave the write (and the embedding) to `/memory/backfill`.
             digest = content_hash(base.body)
@@ -550,10 +686,12 @@ def search_docs(
     latest_ref: dict[str, int] = {}
     for c, doc in rows:
         if doc is None:  # PRD baseline chunk
-            status = "baseline" if c.governing else "superseded"
-            if status == "superseded" and not include_drafts:
+            st = "baseline" if c.governing else "superseded"
+            if st == "superseded" and not include_superseded:
                 continue
-            hit = {"source_id": c.prd_id, "prd_id": c.prd_id, "kind": "prd", "status": status}
+            if st == "baseline" and not include_baselines:
+                continue
+            hit = {"source_id": c.prd_id, "prd_id": c.prd_id, "kind": "prd", "status": st}
         else:
             if doc.kind == REFERENCE and not doc.governing:
                 # Never the spec: only on request, only the newest version of each title
@@ -574,17 +712,20 @@ def search_docs(
                 continue
             if doc.id not in verdicts:
                 verdicts[doc.id] = spec_alignment.approved(db, doc)
-            status = _doc_status(doc, c, verdicts[doc.id])
-            if status in ("draft", "superseded"):
-                if not include_drafts:
+            st = _doc_status(doc, c, verdicts[doc.id])
+            if st in ("draft", "superseded"):
+                if not include_drafts or (st == "superseded" and not include_superseded):
                     continue
             elif not include_design:
                 continue
-            hit = {"source_id": doc.id, "document_id": doc.id, "kind": doc.kind, "status": status}
-            if status == "stale" and doc.stale_reason in ("preamble", "prd_baseline"):
+            hit = {"source_id": doc.id, "document_id": doc.id, "kind": doc.kind, "status": st}
+            if st == "stale" and doc.stale_reason in ("preamble", "prd_baseline"):
                 hit["stale_reason"] = doc.stale_reason
         hit.update(version=c.version, heading=c.heading, text=c.text, content_hash=c.content_hash)
         cands.append((hit, c.embedding))
+    cands.extend((hit, None) for hit in _text_only_cands(db, project_id, search))
+    if statuses:
+        cands = [(h, v) for h, v in cands if h["status"] in statuses]
 
     from app.config import settings
     qvec = None
@@ -592,19 +733,51 @@ def search_docs(
         from app.embeddings import safe_embed
         qvec = safe_embed(query)
     semantic: list[dict] = []
-    lexical_hits: list[dict] = []
+    text_ranked: list[tuple[tuple[int, int], dict]] = []
+    vector_terms = 0  # the most distinct query terms any vector-ranked chunk contains
     for hit, vec in cands:
+        rank = lexical(hit)
         if qvec is not None and vec is not None:
-            semantic.append({**hit, "score": round(cosine_similarity(qvec, vec), 6)})
-        elif (s := lexical(f"{hit['heading']}\n{hit['text']}")):
-            lexical_hits.append({**hit, "score": s})
+            vector_terms = max(vector_terms, rank[0])
+            semantic.append({**hit, "match": "vector",
+                             "score": round(cosine_similarity(qvec, vec), 6)})
+        elif rank[0]:
+            text_ranked.append((rank, {**hit, "match": "text", "score": rank[1]}))
     semantic.sort(key=lambda h: -h["score"])
-    lexical_hits.sort(key=lambda h: -h["score"])
-    hits = (semantic + lexical_hits)[:max(1, int(top_k))]
+    text_ranked.sort(key=lambda r: r[0], reverse=True)
+    lexical_hits = [h for _, h in text_ranked]
+    # The text side leads only when it holds more of the query's words than any embedded chunk
+    # does; then the exact match is returned even at top_k=1.
+    text_leads = bool(text_ranked) and text_ranked[0][0][0] > vector_terms
+    first, second = (lexical_hits, semantic) if text_leads else (semantic, lexical_hits)
+    alternated = [h for pair in zip_longest(first, second) for h in pair if h is not None]
+    # A vector match below the floor waits until every chunk holding all the query's terms
+    # has been placed; a partial text match still alternates with it.
+    n_terms = len(set(terms))
+    full_left = sum(1 for r, _ in text_ranked if r[0] == n_terms)
+    merged: list[dict] = []
+    weak: list[dict] = []
+    for h in alternated:
+        if h["match"] == "vector" and h["score"] < SIMILARITY_FLOOR and full_left:
+            weak.append(h)
+            continue
+        merged.append(h)
+        if h["match"] == "text" and lexical(h)[0] == n_terms:
+            full_left -= 1
+            if not full_left:
+                merged.extend(weak)
+                weak = []
+    merged.extend(weak)
+    k = max(1, int(top_k))
+    hits = merged[:k]
+    text_cut = sum(1 for h in merged[k:] if h["match"] == "text")
     ranking = ("lexical" if not semantic else "semantic" if not lexical_hits else "mixed")
-    out = {"results": hits, "ranking": ranking,
+    out = {"results": hits, "ranking": ranking, "text_matches_cut": text_cut,
+           "similarity_floor": SIMILARITY_FLOOR,
            "include_drafts": include_drafts, "include_design": include_design,
-           "include_reference": include_reference}
+           "include_reference": include_reference, "kinds": list(search)}
+    if status is not None:
+        out["status"] = sorted(statuses)
     if not include_reference:
         out["reference_note"] = ("reference documents were excluded; pass include_reference "
                                  "to search reviews, analyses and audits")
@@ -612,7 +785,12 @@ def search_docs(
         out["ranking_note"] = ("ranking is lexical (substring match over stored text)"
                                if ranking == "lexical" else
                                "some chunks have no vector; those were matched by substring "
-                               "and listed after the vector-ranked ones")
+                               "(match: text, score: occurrences) and alternate with the "
+                               "vector-ranked ones (match: vector, score: cosine); a chunk "
+                               f"holding every query term ranks ahead of a vector match "
+                               f"below cosine {SIMILARITY_FLOOR}")
+        if text_cut:
+            out["ranking_note"] += f"; {text_cut} substring match(es) were cut by top_k"
     if not hits:
         # Empty is not "no draft exists".
         out["note"] = ("no match; draft PRDs were excluded" if not include_drafts

@@ -6,14 +6,22 @@ import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useProjectCtx } from "@/features/ProjectContext";
-import type { SpecLibrary, SpecLibraryDocument, SpecLibraryPrd, SpecScreen, SyncReport } from "@/lib/api";
+import type {
+  SpecLibrary,
+  SpecLibraryDocument,
+  SpecLibraryOtherDocument,
+  SpecLibraryPrd,
+  SpecScreen,
+  SyncReport,
+} from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { useSpecLibrary, useSyncStorage } from "@/lib/queries";
 
 import type { ConflictRecordState } from "./ConflictRecordView";
-import { prdStatusMeta } from "./meta";
-import { HashChip, PROMPT_WORD } from "./SpecReaderView";
+import { PRD_STATUS_ORDER, prdStatusMeta } from "./meta";
+import { HashChip, PREAMBLE_PURPOSE, PROMPT_WORD, useCanWriteProject } from "./SpecReaderView";
 import { PublicationPanel } from "./PublicationPanel";
+import { SpecSearch } from "./SpecSearch";
 import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
 
 /**
@@ -26,6 +34,11 @@ import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
  * GRPH-2156: the PRD list has a header row and a named sort. The server lists PRDs by last
  * update, newest first (`prds.list_prds`), and that is the default order, said in the header.
  * One hash shows when the baseline equals the live body; both, marked changed, when they differ.
+ *
+ * GRPH-2999: reference documents and link contracts list under their own headings, each with
+ * its count, and open in the Spec reader. A PRD row with reference documents says how many.
+ *
+ * GRPH-3000: the search box under the filter searches the text of specs (`SpecSearch`).
  */
 
 /** The selected row's highlight. Shared by every row so the panel's subject is never in doubt. */
@@ -121,6 +134,7 @@ export function SpecsLibraryView() {
   const sync = useSyncStorage(activeId);
   const navigate = useNavigate();
   const [filter, setFilter] = React.useState("");
+  const [status, setStatus] = React.useState<string>("all");
   const [selected, setSelected] = React.useState<Selection | null>(null);
   const [sort, setSort] = React.useState<PrdSort>("updated");
   const data = lib.data;
@@ -138,11 +152,16 @@ export function SpecsLibraryView() {
     body = <PrdListSkeleton rows={6} />;
   } else if (lib.isError || !data) {
     body = <PlannerError title="Specs unavailable" onRetry={() => lib.refetch()} />;
-  } else if (data.prds.length === 0 && data.preamble == null && data.documents.length === 0) {
+  } else if (
+    data.prds.length === 0 &&
+    data.preamble == null &&
+    data.documents.length === 0 &&
+    (data.documents_other ?? []).length === 0
+  ) {
     body = (
       <PlannerEmpty
         title="No specs yet"
-        description="PRDs, the preamble, and design-set documents will list here."
+        description="PRDs, the preamble, design-set documents, reference documents and contracts will list here."
         action={
           <Link to="/prds/new" className={cn(buttonVariants({ size: "sm" }))}>
             New PRD
@@ -155,6 +174,7 @@ export function SpecsLibraryView() {
       <LibraryBody
         data={data}
         filter={filter}
+        status={status}
         selected={selected}
         onSelect={setSelected}
         sort={sort}
@@ -165,10 +185,10 @@ export function SpecsLibraryView() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col" data-testid="specs-library">
+    <div className="flex h-full min-h-0 flex-col overflow-y-auto" data-testid="specs-library">
       <PlaceHeader
         viewName="Specs"
-        purpose="PRDs, the preamble, and design-set documents. The filter narrows this list by id and title."
+        purpose="PRDs, the preamble, design-set documents, reference documents and contracts. The filter narrows this list by id and title; the status chips narrow the PRDs; the search box searches their text."
         action={
           <div className="flex items-center gap-3">
             {data && (
@@ -190,8 +210,16 @@ export function SpecsLibraryView() {
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
         />
+        {data && data.prds.length > 0 && (
+          <StatusChips prds={data.prds} value={status} onChange={setStatus} />
+        )}
+        {activeId && (
+          <div className="mt-2.5">
+            <SpecSearch projectId={activeId} />
+          </div>
+        )}
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div className="min-h-[24rem] flex-1 overflow-y-auto">
         {body}
         {activeId && !lib.isLoading && (
           <SyncStoragePanel
@@ -218,6 +246,7 @@ export function SpecsLibraryView() {
 function LibraryBody({
   data,
   filter,
+  status = "all",
   selected,
   onSelect,
   sort,
@@ -226,23 +255,46 @@ function LibraryBody({
 }: {
   data: SpecLibrary;
   filter: string;
+  status?: string;
   selected: Selection | null;
   onSelect: (s: Selection) => void;
   sort: PrdSort;
   onSort: (s: PrdSort) => void;
   onOpenConflict: (id: string) => void;
 }) {
+  const { activeId } = useProjectCtx();
+  const canWrite = useCanWriteProject(activeId);
   const q = filter.trim();
   const preambleHit = data.preamble != null && hit(q, data.preamble.title, [data.preamble.id]);
   const showPreambleAbsence = data.preamble == null && !q;
-  const prds = sortPrds(data.prds.filter((p) => hit(q, p.title, [p.id])), sort);
+  const prds = sortPrds(
+    data.prds.filter((p) => (status === "all" || p.status === status) && hit(q, p.title, [p.id])),
+    sort,
+  );
   const constraints = data.documents.filter(
     (d) => d.kind === "constraints" && hit(q, d.title, [d.set_id, d.prd_id]),
   );
   const screens = data.documents.filter(
     (d) => d.kind === "screen" && hit(q, d.title, [d.set_id, d.prd_id, d.screen]),
   );
-  const any = preambleHit || showPreambleAbsence || prds.length > 0 || constraints.length > 0 || screens.length > 0;
+  const others = data.documents_other ?? [];
+  const references = others.filter((d) => d.kind === "reference" && hit(q, d.title, [d.id, d.prd_id ?? ""]));
+  const contracts = others.filter(
+    (d) => d.kind === "contract" && hit(q, d.title, [d.id, d.link_id, d.from_project_id, d.to_project_id]),
+  );
+  // Counted from the whole list, not the filtered one: a PRD's references are a fact of the PRD.
+  const refsByPrd = new Map<string, number>();
+  for (const d of others) {
+    if (d.kind === "reference" && d.prd_id) refsByPrd.set(d.prd_id, (refsByPrd.get(d.prd_id) ?? 0) + 1);
+  }
+  const any =
+    preambleHit ||
+    showPreambleAbsence ||
+    prds.length > 0 ||
+    constraints.length > 0 ||
+    screens.length > 0 ||
+    references.length > 0 ||
+    contracts.length > 0;
 
   return (
     <div className="grid items-start gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_minmax(280px,360px)]">
@@ -251,9 +303,18 @@ function LibraryBody({
         {(preambleHit || showPreambleAbsence) && (
           <Group heading="Preamble">
             {showPreambleAbsence ? (
-              <p className="text-body text-muted" data-testid="no-preamble">
-                No preamble in this project.
-              </p>
+              <div className="space-y-1.5" data-testid="no-preamble">
+                <p className="text-body text-muted">No preamble in this project.</p>
+                {/* Only a person who may write is offered the first one (GRPH-3157). */}
+                {canWrite && (
+                  <>
+                    <p className="text-small text-muted">{PREAMBLE_PURPOSE}</p>
+                    <Link to="/prds/preamble" className={buttonVariants({ variant: "outline", size: "sm" })} data-testid="preamble-write-link">
+                      Write the preamble
+                    </Link>
+                  </>
+                )}
+              </div>
             ) : data.preamble ? (
               <RowButton
                 testId="spec-row-preamble"
@@ -276,6 +337,7 @@ function LibraryBody({
                 <PrdRow
                   key={p.id}
                   prd={p}
+                  references={refsByPrd.get(p.id) ?? 0}
                   selected={selected?.kind === "prd" && selected.id === p.id}
                   onSelect={() => onSelect({ kind: "prd", id: p.id })}
                   onOpenConflict={onOpenConflict}
@@ -332,18 +394,83 @@ function LibraryBody({
             </ul>
           </Group>
         )}
+        {references.length > 0 && (
+          <Group heading="Reference documents" count={references.length}>
+            <ul className="space-y-1.5">
+              {references.map((d) => (
+                <li key={d.id}>
+                  <OtherRow doc={d} />
+                </li>
+              ))}
+            </ul>
+          </Group>
+        )}
+        {contracts.length > 0 && (
+          <Group heading="Contracts" count={contracts.length}>
+            <ul className="space-y-1.5">
+              {contracts.map((d) => (
+                <li key={d.kind === "contract" ? d.link_id : d.id}>
+                  <OtherRow doc={d} />
+                </li>
+              ))}
+            </ul>
+          </Group>
+        )}
       </div>
       <Detail data={data} selected={selected} onOpenConflict={onOpenConflict} />
     </div>
   );
 }
 
-function Group({ heading, children }: { heading: string; children: React.ReactNode }) {
+/** The PRD status filter (GRPH-3002). It narrows the PRD list only: the preamble, design-set
+ *  documents, references and contracts carry statuses of their own kind, not a PRD's. */
+function StatusChips({
+  prds,
+  value,
+  onChange,
+}: {
+  prds: SpecLibraryPrd[];
+  value: string;
+  onChange: (s: string) => void;
+}) {
+  const count = (st: string) => prds.filter((p) => st === "all" || p.status === st).length;
+  return (
+    <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Filter PRDs by status">
+      {["all", ...PRD_STATUS_ORDER].map((st) => (
+        <button
+          key={st}
+          type="button"
+          aria-pressed={value === st}
+          onClick={() => onChange(st)}
+          className={cn(
+            "inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1 text-[12px] transition-colors",
+            value === st
+              ? "border-control-hover bg-surface-4 text-fg"
+              : "border-control bg-surface-2 text-muted hover:text-fg-2",
+          )}
+        >
+          {st !== "all" && (
+            <span className="h-1.5 w-1.5 rounded-full" style={{ background: prdStatusMeta(st).color }} />
+          )}
+          {st === "all" ? "All" : prdStatusMeta(st).label}
+          <span className="font-mono text-meta text-faint">{count(st)}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Group({ heading, count, children }: { heading: string; count?: number; children: React.ReactNode }) {
   const id = `specs-group-${heading.replace(/\s+/g, "-").toLowerCase()}`;
   return (
     <section aria-labelledby={id}>
       <h2 id={id} className="mb-1.5 font-mono text-[10px] uppercase tracking-wide text-faint">
         {heading}
+        {count != null && (
+          <span data-testid={`${id}-count`} className="ml-1.5 text-muted-2">
+            {count}
+          </span>
+        )}
       </h2>
       {children}
     </section>
@@ -451,11 +578,13 @@ function PrdHashes({ prd }: { prd: SpecLibraryPrd }) {
 
 function PrdRow({
   prd,
+  references,
   selected,
   onSelect,
   onOpenConflict,
 }: {
   prd: SpecLibraryPrd;
+  references: number;
   selected: boolean;
   onSelect: () => void;
   onOpenConflict: (id: string) => void;
@@ -488,6 +617,11 @@ function PrdRow({
       </span>
       <span role="gridcell" className="min-w-0 truncate text-[13.5px] text-fg-2">
         {prd.title}
+        {references > 0 && (
+          <span data-testid={`row-refs-${prd.id}`} className="ml-2 font-mono text-[10px] text-muted-2">
+            {references} {references === 1 ? "reference" : "references"}
+          </span>
+        )}
       </span>
       <span role="gridcell" className="font-mono text-[10px] text-muted-2">
         {prd.version}
@@ -541,6 +675,31 @@ function DocRow({ doc, pressed, onSelect }: { doc: SpecLibraryDocument; pressed:
       <span className="font-mono text-[10.5px] text-muted">{word}</span>
       {doc.hash ? <HashChip label="hash" hash={doc.hash} /> : <span className="font-mono text-[10.5px] text-faint">no hash yet</span>}
     </RowButton>
+  );
+}
+
+/** A reference document or a contract. The row opens the read-only Spec reader (GRPH-2998). */
+function OtherRow({ doc }: { doc: SpecLibraryOtherDocument }) {
+  const contract = doc.kind === "contract";
+  const to = contract ? `/prds/contracts/${encodeURIComponent(doc.link_id)}` : `/prds/documents/${encodeURIComponent(doc.id)}`;
+  return (
+    <Link
+      to={to}
+      data-testid={contract ? `spec-row-contract-${doc.link_id}` : `spec-row-reference-${doc.id}`}
+      className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-[12px] border border-control bg-surface-2 px-3 py-2 text-left hover:border-control-hover"
+    >
+      <Id title={contract ? doc.link_id : doc.id} />
+      <Title>{doc.title}</Title>
+      {contract ? (
+        <span className="font-mono text-[10px] text-faint">
+          {doc.from_project_id} → {doc.to_project_id} · {doc.owner ? "owned here" : "owned by the other end"}
+        </span>
+      ) : (
+        doc.prd_id && <span className="font-mono text-[10px] text-faint">{doc.prd_id}</span>
+      )}
+      <span className="font-mono text-[10px] text-muted-2">v{doc.version}</span>
+      <HashChip label="hash" hash={doc.content_hash} />
+    </Link>
   );
 }
 

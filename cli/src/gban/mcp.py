@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from gban import config, setup as setup_mod
+from gban import config, output, setup as setup_mod
 
 PROG = "gban"
 
@@ -132,7 +132,8 @@ def serve_fleet(url: str, here: Path, extra: list[str]) -> int:
     try:
         project, key = resolve(here)
     except Unresolved as exc:
-        print(f"{PROG}: {exc}", file=sys.stderr)
+        output.fail(f"{PROG} mcp did not start.", str(exc),
+                    "fix what it names, then start it again")
         return 2
     binary = doctor_mod.find_supervisor() or "gbfleet"
     argv = [binary, "mcp", "--repo", str(repo_root(here)), "--server", url.rstrip("/"),

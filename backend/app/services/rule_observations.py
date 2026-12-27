@@ -31,7 +31,8 @@ OUTCOMES = ("would_hold", "would_refuse", "would_allow")
 #: GRPH-1778 (S6): rules whose primitive is READ by a brief or a doc, not enforced by anything
 #: that can measure a refusal. Observing, they are stated as "observing, not applied" and their
 #: would-have count is UNMEASURED (None), never 0.
-UNMEASURED_RULES = ("build.test_scope", "plan.path_classes", "review.staff_every_row")
+UNMEASURED_RULES = ("build.test_scope", "plan.path_classes", "plan.review_holds",
+                    "review.staff_every_row")
 #: Supervisor-enforced rules whose would-have outcome `gbfleet` posts to the observations route,
 #: with the outcomes each may post: a loosening would have let a file through, a tightening
 #: would have held. `review.staff_every_row` widens staffing to rows this wave did not cut, which the

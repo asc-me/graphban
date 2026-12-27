@@ -16,7 +16,7 @@ import { api, setAccessToken } from "@/lib/api";
  * row that was already written to the wrong project.
  *
  * The structural fix is what makes them cheap: `createItem`, `updatePlatform` and
- * `githubConnect` now take the project as a required first argument, so a call site cannot
+ * `gdriveConnect` now take the project as a required first argument, so a call site cannot
  * silently inherit an ambient one. AC 1 is the grep; these are the behaviour behind it.
  */
 type Captured = { url: string; body: unknown };
@@ -65,13 +65,14 @@ describe("a write names its project explicitly", () => {
   });
 
   it("connects an integration to the project in the request, never a remembered one", async () => {
-    // The worst case in D1.1: `github/connect` writes into a project's PlatformConfig, and
-    // in hosted mode a user who belongs to two orgs has access to both — so the backend
-    // has nothing to reject and the mistake is silent.
-    await api.githubConnect("prj_a", "acme", "rocket");
+    // The worst case in D1.1: a connect writes into a project's PlatformConfig, and in
+    // hosted mode a user who belongs to two orgs has access to both — so the backend has
+    // nothing to reject and the mistake is silent. (`github/connect` is gone: GitHub is an
+    // installation now, GRPH-P136; `gdrive/connect` is the same shape of write.)
+    await api.gdriveConnect("prj_a", "acme", "/rocket");
 
     expect(calls[0].url).toContain("project_id=prj_a");
-    expect(calls[0].url).toContain("/platform/github/connect");
+    expect(calls[0].url).toContain("/platform/gdrive/connect");
   });
 
   it("cannot be called without a project at all", () => {

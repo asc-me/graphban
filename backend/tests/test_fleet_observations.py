@@ -48,6 +48,7 @@ from app.models import Agent, ApiKey, Item  # noqa: E402
 from app.services import fleet as fleet_svc  # noqa: E402
 from app.services.items import (  # noqa: E402
     COMMITTED_MARKER, CUT_FROM_MARKER, DEFAULT_LEASE_SECONDS, _aware, claimable,
+    cut_from_commits,
 )
 
 BASE = "7ea90ebebe2b88d263dcae8ca77f84b69cb00300"
@@ -1120,6 +1121,44 @@ def test_an_undeclared_hold_names_its_files_and_leaves_done_alone(client, auth, 
     assert db.get(Item, item).status == "done"
 
 
+def test_a_block_hold_returns_a_review_item_and_only_notes_any_other(client, auth, db):
+    """GRPH-2839. Sabotage: drop the `block_held` branch in `record_observation` and the item
+    stays in `review`; drop its status check and the second hold rewrites the reason."""
+    proj, hand, planner = _project(client, auth)
+    worker, item = _in_review(client, hand, planner, db)
+    _bind(db, proj, item, wave="wave-1")
+    why = "GRPH-1 is a block of 3 pieces and P3 is not finished on its branch."
+    got = _post(client, planner, item_id=item, kind="block_held", branch="gb/b", reason=why)
+    assert got.status_code == 200, got.text
+    db.expire_all()
+    row = db.get(Item, item)
+    assert row.status == "in_progress" and row.claimed_by == worker["agent_id"]
+    assert row.bounce_reason == why
+    beat = _ok(client, hand, "heartbeat", {"agent_id": worker["agent_id"], "id": item})
+    assert beat["directive"]["type"] == "block_gate" and "P3" in beat["directive"]["reason"]
+    assert "touchpoints" not in beat["directive"]["next"]
+
+    assert _post(client, planner, item_id=item, kind="block_held", branch="gb/b",
+                 reason="later").status_code == 200
+    db.expire_all()
+    assert db.get(Item, item).bounce_reason == why
+
+
+def test_a_blocks_pieces_are_a_note_and_move_nothing(client, auth, db):
+    proj, hand, planner = _project(client, auth)
+    _worker, item = _in_review(client, hand, planner, db)
+    _bind(db, proj, item, wave="wave-1")
+    assert _post(client, planner, item_id=item, kind="block_pieces",
+                 branch="gb/b").status_code == 422
+    got = _post(client, planner, item_id=item, kind="block_pieces", branch="gb/b",
+                reason="P1 (add the model): abc123")
+    assert got.status_code == 200, got.text
+    db.expire_all()
+    assert db.get(Item, item).status == "review"
+    assert any(n["detail"] == "gbfleet: `gb/b` block pieces — P1 (add the model): abc123"
+               for n in _notes(client, hand, item))
+
+
 # ---- GRPH-1648: the start-up seat check and the mint-time warning ---------------------------
 
 
@@ -1318,3 +1357,25 @@ def test_get_context_reports_the_roles_the_observations_route_decides_on(client,
     refused = _post(client, created["plaintext"],
                     item_id="__gbfleet_probe_no_such_item__", kind="cut_from")
     assert refused.status_code == 403, refused.text
+
+
+def test_a_cut_from_with_commits_beyond_the_base_names_them():
+    """GRPH-2832. A resumed branch is not "the base, which carries none of this item's work".
+
+    The supervisor sends the commits beyond the base as `reason`; the note names them, and
+    the base still follows the marker first so `cut_from_commits` reads it.
+
+    Sabotage: ignore `reason` in the cut_from receipt and the note claims none again.
+    """
+    beyond = "88200a0d0 (GRPH-2824), 7e79dedc1 (GRPH-2824)"
+    got = fleet_svc._observation_receipt(
+        "cut_from", branch="gb/obs", base=BASE, url=None, commit=None, reason=beyond)
+    assert got["detail"] == (
+        f"{CUT_FROM_MARKER}{BASE} (`gb/obs`) — the base; the branch holds commit(s) "
+        f"beyond it: {beyond}"
+    )
+    assert "carries none" not in got["detail"]
+    assert cut_from_commits([got]) == [BASE]
+    plain = fleet_svc._observation_receipt(
+        "cut_from", branch="gb/obs", base=BASE, url=None, commit=None, reason=None)
+    assert plain["detail"].endswith("the base, which carries none of this item's work")

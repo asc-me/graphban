@@ -136,6 +136,13 @@ SHARED_FILES_RULE = "plan.shared_files"
 SHARED_FILES_DEFAULT: tuple[str, ...] = (
     "docs/**", "AGENTS.md", "README.md", "**/uv.lock", "**/pnpm-lock.yaml",
 )
+#: GRPH-2841: what an item in `review` still holds, because git cannot merge it: a migration (two
+#: new heads conflict with no marker), wherever the repo keeps them. While the project has not
+#: set its own list, its `build.generated_files` paths are held too (`review_hold_patterns`).
+REVIEW_HOLDS_RULE = "plan.review_holds"
+REVIEW_HOLDS_DEFAULT: tuple[str, ...] = (
+    "**/alembic/versions", "**/alembic/versions/*", "**/migrations", "**/migrations/*",
+)
 #: GRPH-1971: library rules whose pack-template params are this repository's own paths
 #: (`alembic/versions/`, `.agents/skills/`, ...). On another project such a default is not the
 #: project's value, so a rules import compares against nothing (`repo_path_default`).
@@ -192,6 +199,11 @@ CI_FLOOR_PREDICATE = "suite_green"
 #: off (project or org), or applies a profile that pins it off (`exploratory`).
 SIGN_OFF_BEFORE_DONE_RULE = "review.sign_off_before_done"
 
+#: GRPH-3053: whether this project reviews pull requests built somewhere else (`request_review`),
+#: and the package sites the reviewer's container may reach. Off until a person turns it on:
+#: a box whose pack carries no template for it reads OFF, the opposite of the review gates,
+#: because what it allows is outside code run on this deployment's machines.
+OUTSIDE_REVIEW_RULE = "review.outside_review"
 
 def _choices(rule_id: str, param: str) -> tuple[str, ...] | None:
     if rule_id == MEMORY_WRITE_MODE_RULE and param == "mode":
@@ -501,6 +513,29 @@ def shared_file_patterns(db: Session, project_id: str | None) -> tuple[str, ...]
     return tuple(base)
 
 
+def review_hold_patterns(db: Session, project_id: str | None) -> tuple[str, ...]:
+    """Paths an item in review keeps from its siblings until it leaves review (GRPH-2841).
+
+    Every other file is a soft overlap: the sibling is built and rebased. A project (or org)
+    that set `plan.review_holds` gets exactly its list. One that has not — or a box whose pack
+    does not carry the rule — gets the default migrations plus its `build.generated_files`.
+    Switched off or observing, the rule holds nothing; `plan.exclusive_areas` still does.
+    """
+    default = REVIEW_HOLDS_DEFAULT
+    if REVIEW_HOLDS_RULE in LIBRARY:
+        if observing_since(db, REVIEW_HOLDS_RULE, project_id):
+            return ()
+        state = resolve(db, REVIEW_HOLDS_RULE, project_id)
+        if not state["on"]["value"]:
+            return ()
+        paths = (state["params"]["value"] or {}).get("paths")
+        if isinstance(paths, list) and all(isinstance(p, str) for p in paths):
+            if state["params"]["source"] != "platform default":
+                return tuple(paths)
+            default = tuple(paths)
+    return tuple(dict.fromkeys((*default, *generated_files(db, project_id))))
+
+
 def shared_file_generator(db: Session, project_id: str | None) -> str:
     """The command that rewrites generated files on merge or rebase, or "" when unset.
 
@@ -574,6 +609,88 @@ def sign_off_before_done(db: Session, project_id: str | None) -> bool:
     if SIGN_OFF_BEFORE_DONE_RULE not in LIBRARY or not project_id:
         return True
     return bool(resolve(db, SIGN_OFF_BEFORE_DONE_RULE, project_id)["on"]["value"])
+
+
+#: GRPH-3052: a repository with no CI. Not a pack template: the setting names a COMMAND that
+#: runs on the reviewer's machine, so it lives on the project (`Project.no_ci`) and is written
+#: by `set_no_ci` alone — a signed-in project admin, never an API key, never an agent.
+NO_CI_RULE = "review.no_ci_run_recorded"
+#: GRPH-3052: a point a reviewer marked not checked holds the sign-off until a person settles it.
+NOT_CHECKED_RULE = "review.not_checked_settled"
+NO_CI_MAX_COMMAND = 500
+
+
+def no_ci(db: Session, project_id: str | None) -> dict | None:
+    """The project's no-CI setting `{test_command, set_by, set_at, reason}`, or None when the
+    repository has CI (the default: `suite_green` is required as it always was)."""
+    p = db.get(Project, project_id) if project_id else None
+    raw = getattr(p, "no_ci", None) if p is not None else None
+    if not isinstance(raw, dict) or not str(raw.get("test_command") or "").strip():
+        return None
+    return dict(raw)
+
+
+def no_ci_command(db: Session, project_id: str | None) -> str | None:
+    """The test command a reviewer runs in place of CI, or None when the repository has CI."""
+    s = no_ci(db, project_id)
+    return str(s["test_command"]).strip() if s else None
+
+
+def set_no_ci(db: Session, project_id: str, *, actor: object, test_command: str | None,
+              reason: str | None) -> dict | None:
+    """Mark the project's repository as having no CI and name its test command, or clear it
+    (`test_command=None`). Only a signed-in project owner or admin (`_check_project_writer`):
+    an API key — an agent's credential, an MCP sign-in included — is refused naming
+    `PERSON_RULE`. Owner decision 2026-12-25: the command runs in the reviewer's container, so
+    nobody but a person who administers the project may choose it."""
+    user = _check_project_writer(db, actor, project_id)
+    why = _reason(reason)
+    p = db.get(Project, project_id)
+    if p is None:
+        raise NotFound(f"project {project_id!r} not found")
+    old = no_ci(db, project_id)
+    if test_command is None:
+        p.no_ci = None
+    else:
+        if not isinstance(test_command, str) or not test_command.strip():
+            raise Validation("`test_command` must be the command a reviewer runs, or null to "
+                             "say the repository has CI",
+                             hint='e.g. {"test_command": "make test", "reason": "..."}')
+        cmd = test_command.strip()
+        if len(cmd) > NO_CI_MAX_COMMAND or "\n" in cmd or "\r" in cmd:
+            raise Validation(f"`test_command` is one line of at most {NO_CI_MAX_COMMAND} "
+                             "characters")
+        if "`" in cmd:
+            # The verdict quotes the command between backticks; one inside would end the
+            # quote early and the pull request would name a different command.
+            raise Validation("`test_command` may not contain a backtick",
+                             hint="use $(...) for command substitution")
+        p.no_ci = {"test_command": cmd, "set_by": user.id, "set_at": int(time.time()),
+                   "reason": why}
+    events_svc.record_user(
+        db, user, action="set_no_ci", target_type="project", target_id=project_id,
+        project_id=project_id, meta={"reason": why, "old": old, "new": p.no_ci})
+    db.commit()
+    return no_ci(db, project_id)
+
+
+def outside_review_on(db: Session, project_id: str | None) -> bool:
+    """Is outside review turned on for this project (GRPH-3053)? Absent from the loaded pack,
+    or no project to read it for, reads False — nobody has turned it on."""
+    if OUTSIDE_REVIEW_RULE not in LIBRARY or not project_id:
+        return False
+    return bool(resolve(db, OUTSIDE_REVIEW_RULE, project_id)["on"]["value"])
+
+
+def outside_review_package_sites(db: Session, project_id: str | None) -> list[str]:
+    """The `host[:port]` package sites a signed-in admin listed for outside review; [] while
+    the rule is off or lists none."""
+    if not outside_review_on(db, project_id):
+        return []
+    sites = resolve(db, OUTSIDE_REVIEW_RULE, project_id)["params"]["value"].get("package_sites")
+    if not isinstance(sites, list):
+        return []
+    return [str(s).strip() for s in sites if isinstance(s, str) and s.strip()]
 
 
 def effective(db: Session, project_id: str | None) -> list[dict]:

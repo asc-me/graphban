@@ -153,6 +153,89 @@ def test_assess_excludes_cleared_and_out_of_window_attempts_from_unknown():
     assert got["unknown"] == [] and got["blocked"] == ""
 
 
+def test_assess_names_every_unreported_attempt_when_several_block():
+    """GRPH-2737: stopping at the first row is how the next cycle looked like a new failure."""
+    rows = [_attempt("a", None, None, hours_ago=3), _attempt("b", 10, 10),
+            _attempt("c", None, None, hours_ago=2), _attempt("d", None, None, hours_ago=1)]
+    got = spend.assess(rows, 300, now=NOW, strict=True)
+    assert "3 children" in got["blocked"] and "no token report" in got["blocked"]
+    for attempt in ("a", "c", "d"):
+        assert f"attempt {attempt}" in got["blocked"]
+    assert "attempt b" not in got["blocked"]
+    assert got["unknown"] == [{"attempt": "a", "item": "GRPH-a"},
+                              {"attempt": "c", "item": "GRPH-c"},
+                              {"attempt": "d", "item": "GRPH-d"}]
+    assert got["spent"] == 0
+    # The condition is the set, not the row order: the same three in reverse post once.
+    again = spend.assess(list(reversed(rows)), 300, now=NOW, strict=True)
+    assert again["key"] == got["key"]
+    assert set(got["key"].removeprefix("unreported:").split(",")) == {"a", "c", "d"}
+
+
+def test_a_long_hold_names_the_first_few_and_the_count_of_the_rest():
+    rows = [_attempt(f"id{i:02d}", None, None) for i in range(10)]
+    got = spend.assess(rows, 300, now=NOW, strict=True)
+    assert "10 children" in got["blocked"] and "and 2 more" in got["blocked"]
+    for i in range(spend._NOTICE_IDS):
+        assert f"attempt id{i:02d}" in got["blocked"]
+    assert "attempt id08" not in got["blocked"] and "attempt id09" not in got["blocked"]
+    # The key still carries every id. A notice that only remembered the ones it printed
+    # would not change when a hidden one was cleared.
+    assert set(got["key"].removeprefix("unreported:").split(",")) == {
+        f"id{i:02d}" for i in range(10)}
+
+
+def test_clearing_one_of_several_still_names_the_rest(tmp_path):
+    rows = [_attempt(i, None, None) for i in ("a", "b", "c")]
+    spend.clear_unreported(tmp_path, "a")
+    got = spend.assess(rows, 300, now=NOW, skip=spend.cleared(tmp_path), strict=True)
+    assert "2 children" in got["blocked"]
+    assert "attempt b" in got["blocked"] and "attempt c" in got["blocked"]
+    assert "attempt a" not in got["blocked"]
+
+
+def test_clearing_every_unreported_attempt_in_one_call_lifts_the_hold(tmp_path):
+    rows = [_attempt(i, None, None) for i in ("a", "b", "c")]
+    before = spend.assess(rows, 300, now=NOW, strict=True)
+    assert "3 children" in before["blocked"]
+    for attempt in ("a", "b", "c"):
+        assert f"attempt {attempt}" in before["blocked"]
+    written = spend.clear_unreported(tmp_path, "a", "b", "c")
+    assert written == ["a", "b", "c"]
+    got = spend.assess(rows, 300, now=NOW, skip=spend.cleared(tmp_path), strict=True)
+    assert got["blocked"] == "" and got["unknown"] == []
+
+
+def test_clear_unreported_writes_every_id_once_and_an_empty_call_writes_nothing(tmp_path):
+    written = spend.clear_unreported(tmp_path, "a", "b", "a", "  c ")
+    assert written == ["a", "b", "c"]
+    assert spend.cleared(tmp_path) == {"a", "b", "c"}
+    assert spend.clear_unreported(tmp_path) == []
+    assert spend.cleared(tmp_path) == {"a", "b", "c"}
+    assert spend.clear_unreported(tmp_path, "  ", "") == []
+    assert spend.cleared(tmp_path) == {"a", "b", "c"}
+
+
+def test_list_names_the_window_oldest_first_and_zero_is_a_count():
+    rows = [_attempt("new", None, None, hours_ago=1), _attempt("measured", 10, 10),
+            _attempt("old", None, None, hours_ago=5), _attempt("gone", None, None, hours_ago=30)]
+    found = spend.unreported_attempts(rows, now=NOW, skip={"new"})
+    assert [u["attempt"] for u in found] == ["old"]
+    assert found[0]["item"] == "GRPH-old"
+    text = spend.format_unreported(found, name="grph-prd")
+    assert text.startswith("1 unreported attempt in the last 24 hours:")
+    assert "old" in text and "GRPH-old" in text
+    assert "clear them with: gbfleet service clear-spend --name grph-prd old" in text
+    assert spend.format_unreported([], name="grph-prd") == (
+        "0 unreported attempts in the last 24 hours")
+
+
+def test_a_row_with_no_id_is_not_dropped_from_the_list():
+    """Dropping a bad row would show a shorter window than the hold enforces."""
+    with pytest.raises(ValueError):
+        spend.unreported_attempts([{"reported_at": NOW.isoformat()}], now=NOW)
+
+
 def test_reporting_is_derived_from_the_reader_not_a_second_declaration():
     """Two sources for one fact is how they drift. Adding a `result_facts` reader is what makes
     a vendor reportable, so a flag saying otherwise could only ever be wrong."""

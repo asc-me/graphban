@@ -6,8 +6,8 @@
 #
 # The pytest processes are the ones that registered with tests/stackdump.py: each wrote a
 # `stacks-<pid>` file into $GB_STACKDUMP_DIR at start, so no process-name matching is needed
-# to find xdist workers. The offsets sit before the job's `timeout-minutes`, so a wedged shard
-# leaves its stacks in the log instead of a bare cancellation. The command's exit status is
+# to find xdist workers. The offsets sit before the pytest step's `timeout-minutes`, so a
+# wedged shard leaves its stacks in the log instead of a bare cancellation. The command's exit status is
 # this script's exit status; the watchdog never raises a bound or retries anything.
 set -u
 : "${GB_STACKDUMP_DIR:?GB_STACKDUMP_DIR must be set}"

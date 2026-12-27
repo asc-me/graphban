@@ -8,6 +8,11 @@ The job also died on an HTTP 502 the box answered after clean scans (GRPH-2676).
 project owner's decision, 502/503/504 on the attestation write retry like the transient
 errors, each answer confirmed with `_receipt_landed` before any retry so a write that
 landed is not posted twice; every other 5xx and every 4xx stays fatal.
+
+A connect-time URLError — connection refused, errno 111 — is the same class of miss
+(GRPH-2783). urllib raises it from `h.request`, so it is a URLError, not the read-phase
+TimeoutError. It is retried with the same budget. The job stays red only after those
+attempts fail, and the annotation says the scans were clean and the write failed.
 """
 from __future__ import annotations
 
@@ -32,6 +37,14 @@ _TRANSIENT = {
 }
 
 
+def _raise_transient(exc_type):
+    """The exception urllib raises for this failure, not a stand-in type."""
+    if exc_type is urllib.error.URLError:
+        # urlopen wraps the connect error: `<urlopen error [Errno 111] Connection refused>`.
+        return urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+    return exc_type(_TRANSIENT[exc_type])
+
+
 def _ledger(monkeypatch, exc_type, *, times, on="update_item"):
     """`call_tool` raises `exc_type` the first `times` calls whose tool name is `on`."""
     calls: list[tuple[str, dict]] = []
@@ -46,7 +59,7 @@ def _ledger(monkeypatch, exc_type, *, times, on="update_item"):
         if name == on:
             seen["n"] += 1
             if seen["n"] <= times:
-                raise exc_type(_TRANSIENT[exc_type])
+                raise _raise_transient(exc_type)
 
     monkeypatch.setenv("GRAPHBAN_URL", "https://example.invalid")
     monkeypatch.setenv("GRAPHBAN_GATE_KEY", "gb_sk_x")
@@ -126,6 +139,51 @@ def test_a_connection_reset_that_persists_names_the_reset(repo, fakes, monkeypat
     assert "hit a connection reset" in out
     assert "This is not a scan finding." in out
     assert "::error title=scans_clean failed::" not in out
+
+
+def test_a_connection_refused_is_retried_and_the_item_is_written_once(repo, fakes, monkeypatch,
+                                                                      capsys):
+    """One URLError wrapping connection refused, then the write lands.
+
+    Drop URLError from ATTEST_TRANSIENT and this exits 1 after a single attempt: the
+    except no longer names the exception urllib raises when the connect is refused.
+    """
+    calls, sleeps = _ledger(monkeypatch, urllib.error.URLError, times=1)
+    head = _pr(repo, {"backend/app/x.py": "x = 2\n"})
+    assert _run(repo, head) == 0
+    out = capsys.readouterr()
+    written = _updates(calls)
+    assert len(written) == 2  # the refused attempt, then the one write that landed
+    assert written[0] == written[1]
+    assert written[0]["id"] == "GRPH-1110"
+    assert written[0]["evidence"][0]["predicates"][0]["passed"] is True
+    assert out.out.count("GRPH-1110: scans_clean passed") == 1
+    assert "attestation failed" not in out.out
+    assert "Traceback" not in out.err
+    assert sleeps == [attest_ci.LEDGER_BACKOFF]
+
+
+def test_a_connection_refused_that_persists_names_the_write_and_is_not_a_scan_finding(
+        repo, fakes, monkeypatch, capsys):
+    """Scans passed. The box refused the connection on every attempt, and the annotation
+    says the write failed — not a scan finding."""
+    calls, sleeps = _ledger(monkeypatch, urllib.error.URLError,
+                            times=attest_ci.LEDGER_ATTEMPTS)
+    head = _pr(repo, {"backend/app/x.py": "x = 2\n"})
+    assert _run(repo, head) == 1
+    out = capsys.readouterr()
+    assert len(_updates(calls)) == attest_ci.LEDGER_ATTEMPTS
+    assert sleeps == [attest_ci.LEDGER_BACKOFF, attest_ci.LEDGER_BACKOFF * 2]
+    assert "scans_clean passed" in out.out
+    assert "::error title=scans_clean attestation failed::" in out.out
+    assert "scans were clean" in out.out
+    assert "the attestation write to the box failed" in out.out
+    assert "Connection refused" in out.out
+    assert f"after {attest_ci.LEDGER_ATTEMPTS} attempts" in out.out
+    assert "This is not a scan finding." in out.out
+    assert "failed check" not in out.out
+    assert "Traceback" not in out.err
+    assert out.out.count("::error title=scans_clean failed::") == 0
 
 
 def test_a_read_timeout_posting_a_scan_row_warns_and_still_attests(repo, fakes, monkeypatch,

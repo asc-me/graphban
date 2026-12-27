@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import socket
 from dataclasses import dataclass, field
 
 import httpx
@@ -67,6 +68,28 @@ class ToolTurn:
     #: {input, output} token counts when the endpoint reports them. S4's compaction threshold
     #: is measured in tokens, so this is carried from the first turn rather than added later.
     usage: dict | None = None
+
+
+#: Where a default local Ollama listens.
+LOCAL_ENDPOINT = ("127.0.0.1", 11434)
+
+
+def probe_local_endpoint(timeout: float = 0.3) -> str:
+    """"host:port" when something accepts a TCP connection at `LOCAL_ENDPOINT`, else "".
+
+    A bare connect, nothing sent: it says a listener is there, not what it serves, and it
+    configures nothing — the caller is the supervisor's doctor, which names the address as a
+    hint when no endpoint is set (GRPH-2551).
+
+    Here for the reason `list_models` is: this module is the door to a model endpoint, and a
+    caller opening its own socket to look for one is a third door nobody decided on.
+    """
+    host, port = LOCAL_ENDPOINT
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return f"{host}:{port}"
+    except OSError:
+        return ""
 
 
 class ModelUnreachable(RuntimeError):

@@ -32,7 +32,9 @@ on the item's branch as committed and pushed.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -86,6 +88,70 @@ class Rework:
     session: dict | None = None
     #: Every earlier attempt's notes, oldest first, as the item's evidence holds them.
     notes: tuple[str, ...] = ()
+    #: False when a red-CI hold, not a bounce, is what sent the item back last (GRPH-2920):
+    #: `reason` then says what held the item and at which head, and the bounce that was
+    #: already standing when the hold was written is labelled history.
+    bounced: bool = True
+    #: GRPH-2959. The item's own row as its details read it, in the shape `item_status`
+    #: gives: what the spawn falls back to when the board read has no row for the item.
+    row: dict = field(default_factory=dict)
+    #: `(branch, sha)` of every head a supervisor note says an earlier attempt left, newest
+    #: first. The item's `branch` names only the last branch a child registered.
+    heads: tuple[tuple[str, str], ...] = ()
+
+
+#: The prefix of the note `until_merge.ci_red_reopen_note` writes when review is held on red
+#: CI and the item reopened to `next` without a bounce.
+HOLD_NOTE_PREFIX = "gbfleet.review_ci_red:"
+
+_HOLD_MARK = re.compile(r"bounce reason sha256 ([0-9a-f]{12}) was already standing")
+
+
+def bounce_mark(reason: str) -> str:
+    """Twelve hex digits naming one `bounce_reason` text (GRPH-2920). Not a secret."""
+    return hashlib.sha256((reason or "").strip().encode("utf-8")).hexdigest()[:12]
+
+
+def hold_mark(standing: str) -> str:
+    """The sentence a hold note carries to say which bounce it came AFTER (GRPH-2920).
+
+    A bounce is not evidence and evidence rows carry no time, so nothing else on the record
+    orders a hold note against a bounce. The ledger never clears `bounce_reason` and every
+    bounce replaces it: a hold note naming the reason that still stands was written after
+    the last bounce, and one naming an older reason was written before it.
+    """
+    return (f"This is a hold, not a bounce: bounce reason sha256 {bounce_mark(standing)} "
+            "was already standing when it was written.")
+
+
+def _hold_since_bounce(reason: str, notes: tuple[str, ...]) -> str:
+    """The newest hold note, when a hold is what sent the item back last, else "".
+
+    True only when some hold note names the bounce reason that still stands. A hold note
+    with no mark, or with an older bounce's mark, proves nothing about the order: the
+    bounce reason then stays this turn's reason, as it was before GRPH-2920. An attempt
+    that lost its lease or crashed after a bounce answered nothing, whatever its outcome.
+    """
+    if not reason:
+        return ""
+    mark = bounce_mark(reason)
+    holds = [n for n in notes if n.startswith(HOLD_NOTE_PREFIX)]
+    if not any(mark in _HOLD_MARK.findall(n) for n in holds):
+        return ""
+    return holds[-1]
+
+
+def _not_a_bounce(hold: str, old_reason: str) -> str:
+    """This turn's reason when a hold came after the last bounce (GRPH-2920).
+
+    The ledger never clears `bounce_reason`, so after a hold the item still carries the
+    bounce the held attempt was the answer to. Presenting it as this turn's reason sends
+    the builder to redo work for a red that belonged to an older head.
+    """
+    return ("This turn follows a hold, not a bounce. What held the item, and the head it "
+            f"judged:\n{hold}\n\nThe item's bounce reason is older than that hold: the "
+            "attempt the hold judged was the answer to it. It is history, not this turn's "
+            f"reason:\n{old_reason}")
 
 
 @dataclass(frozen=True)
@@ -109,6 +175,146 @@ class Applied:
     history: list[str] = field(default_factory=list)
 
 
+_COMMITTED_NOTE = re.compile(r"^gbfleet: committed ([0-9a-f]{7,40}) on `([^`\s]+)`")
+_OUTCOME_NOTE = re.compile(
+    r"^gbfleet: build outcome: (?:committed|stranded)\b[^`]*`([^`\s]+)`(?: `([0-9a-f]{7,40})`)?")
+_MOVED_NOTE = re.compile(r"^gbfleet: branch moved to `([^`\s]+)`")
+_HEAD_TAIL = re.compile(r"gbfleet: head is ([0-9a-f]{7,40})\b")
+
+
+def heads_in(notes) -> tuple[tuple[str, str], ...]:
+    """`(branch, sha)` of the heads earlier attempts left, newest first (GRPH-2959).
+
+    Read from the notes the server composes for supervisor facts (`fleet._observation_receipt`,
+    `gbfleet: committed`). A note that names a branch and no commit is not a head. The
+    server's `items.branch_heads` reads the same three notes; keep the two in step.
+    """
+    out: list[tuple[str, str]] = []
+    for note in notes or ():
+        committed = _COMMITTED_NOTE.match(note)
+        if committed:
+            out.append((committed.group(2), committed.group(1)))
+            continue
+        named = _OUTCOME_NOTE.match(note) or _MOVED_NOTE.match(note)
+        if not named:
+            continue
+        tail = _HEAD_TAIL.search(note)
+        sha = tail.group(1) if tail else (named.groups() + (None,))[1]
+        if sha:
+            out.append((named.group(1), sha))
+    return tuple(dict.fromkeys(reversed(out)))
+
+
+def _own_row(details: dict) -> dict:
+    """The fields of an item's details that `supervisor.item_status` keeps of a board row."""
+    backport = details.get("backport")
+    return {
+        "status": details.get("status") or "",
+        "claimed_by": details.get("claimed_by") or "",
+        "claimed_at": details.get("claimed_at") or "",
+        "touchpoints": list(details.get("touchpoints") or []),
+        "branch": details.get("branch") or "",
+        "bounce_reason": details.get("bounce_reason") or "",
+        "backport": backport if isinstance(backport, dict) else {},
+    }
+
+
+def seat_rows(repo: Path | str, base: str, rows: dict | None,
+              rework: Rework | None) -> dict:
+    """`rows` with the reworked item's row naming the branch that holds its work (GRPH-2959).
+
+    `_start` resumes the branch its row names, and cuts from the base when there is no row
+    or no branch. Two ways a sent-back item got there with its work readable in the clone:
+
+    - The board read failed. `item_status` answers `{}`, which looks like an item nobody
+      ever built. The item's own details, read for the delegation, fill the row in.
+    - The recorded branch is one a later child registered and left empty, or another item's
+      slot. The newest earlier head that is readable and still on its branch is used.
+
+    A "start over" bounce is left alone: dropping the earlier branch is what it asks for.
+    So is a recorded branch with commits of its own, or one this clone cannot read while
+    no earlier head is readable: `_start` already resumes, or refuses, by that name.
+    """
+    rows = dict(rows or {})
+    if rework is None or not rework.row:
+        return rows
+    item = rework.item
+    listed = rows.get(item)
+    row = dict(listed) if isinstance(listed, dict) else dict(rework.row)
+    if not isinstance(listed, dict):
+        observe.emit("rework_row_from_details", item=item, branch=row.get("branch") or "",
+                     detail=f"{item}: the board read has no row for it; using the branch "
+                            "and bounce reason its own details carry")
+    for name in ("branch", "bounce_reason"):
+        row[name] = row.get(name) or rework.row.get(name) or ""
+    rows[item] = row
+    # The words, not `starts_over`: that answers no once the fresh branch has been cut, and
+    # an empty fresh branch must not send the item back to the work it was told to drop.
+    if row.get("backport") or "start over" in str(row["bounce_reason"]).lower():
+        return rows
+    recorded = str(row["branch"]).strip()
+    since = base or "HEAD"
+    try:
+        if (recorded and wt_mod.prior_branch_of(repo, row, since, item)
+                and not wt_mod.carried_for_others(repo, recorded, since, item)):
+            return rows
+        found = _readable_head(Path(repo), since, recorded, rework.heads)
+    except (OSError, wt_mod.GitError):
+        return rows
+    if found:
+        name, sha = found
+        row["branch"] = name
+        observe.emit("rework_earlier_branch", item=item, branch=name,
+                     detail=f"{item}: {recorded or 'no branch'} is recorded and holds none of "
+                            f"its commits; resuming {name}, where an earlier attempt left "
+                            f"{sha[:12]}")
+    return rows
+
+
+def _readable_head(repo: Path, base: str, recorded: str,
+                   heads: tuple[tuple[str, str], ...]) -> tuple[str, str] | None:
+    """The newest of `heads` whose branch is readable, still holds it, and is not in `base`."""
+    for name, sha in heads:
+        if name == recorded:
+            continue
+        try:
+            wt_mod._ensure_local_branch(repo, name)
+        except (wt_mod.ResumeFailed, wt_mod.GitError):
+            continue
+        remote = wt_mod.remote_for(repo)
+        refs = [name] + ([f"{remote}/{name}"] if remote else [])
+        if (any(wt_mod.is_ancestor(repo, sha, ref) for ref in refs)
+                and not wt_mod.is_ancestor(repo, sha, base)):
+            return name, sha
+    return None
+
+
+def earlier_work(rework: Rework, tree) -> str:
+    """What to tell a child whose branch does not hold the item's earlier work, or "".
+
+    GRPH-2959. The spawn could not put the earlier head in this branch, so the child is
+    told which branch and commit it is. Silent when the head is in the tree, when the tree
+    is on that branch, when no earlier head is recorded, and on a "start over" bounce.
+    """
+    repo = getattr(tree, "repo", None)
+    if (repo is None or not rework.heads
+            or "start over" in str(rework.row.get("bounce_reason") or "").lower()):
+        return ""
+    name, sha = rework.heads[0]
+    recorded = str(rework.row.get("branch") or "").strip()
+    if tree.branch == name or wt_mod.is_ancestor(repo, sha, tree.branch):
+        return ""
+    if tree.branch == recorded and wt_mod.commits_beyond_base(
+            repo, tree.branch, getattr(tree, "base", "") or "HEAD") > 0:
+        return ""
+    remote = wt_mod.remote_for(repo) or "origin"
+    return (f"Your branch `{tree.branch}` does NOT hold the earlier work on {rework.item}. "
+            f"That work is on `{name}` at `{sha}`, and it is this item's own prior work, not "
+            f"another item's. Before the rework, run `git fetch {remote} {name}` and "
+            f"`git merge {sha}`. If that commit cannot be read, block the item naming the "
+            "branch and the commit; do not rebuild it from the base.")
+
+
 def read(item_id: str, details: dict | None) -> Rework | None:
     """The `Rework` for an item from its `get_item_details` reply, or None for a first build.
 
@@ -130,7 +336,14 @@ def read(item_id: str, details: dict | None) -> Rework | None:
         if isinstance(row, dict) and row.get("kind") == "note"
         and str(row.get("detail") or "").strip()
     )
-    return Rework(item=item_id, reason=reason, session=session, notes=notes)
+    row, heads = _own_row(details), heads_in(notes)
+    hold = _hold_since_bounce(reason, notes)
+    if hold:
+        # GRPH-2920. The hold is newer than the last bounce: it is what this turn answers.
+        return Rework(item=item_id, reason=_not_a_bounce(hold, reason),
+                      session=session, notes=notes, bounced=False, row=row, heads=heads)
+    return Rework(item=item_id, reason=reason, session=session, notes=notes,
+                  row=row, heads=heads)
 
 
 def session_id_for(session: dict | None, adapter: str) -> str | None:
@@ -174,13 +387,28 @@ def _span(seconds: float) -> str:
     return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m"
 
 
+def this_host() -> str:
+    """The id saved for this machine, which a session's record names, or "" when unreadable."""
+    from .supervisor import saved_host_id  # supervisor is not imported at load: a cycle
+    try:
+        return saved_host_id()
+    except OSError:
+        return ""
+
+
 def decide(rework: Rework | None, adapter: str, *, now: float | None = None,
-           within: float | None = None) -> Decision:
+           within: float | None = None, host: str | None = None,
+           held: Callable[[str], bool | None] | None = None) -> Decision:
     """Resume the builder's session, or start fresh and say why.
 
     Every "cannot tell" answer is fresh: a missing count, a missing last-turn time, a
     session recorded by another adapter. A fresh start costs only the warm context; a
     resume on a guess writes into a session nobody chose.
+
+    `host` is this machine's saved id (None reads it). A CLI keeps a session on the machine
+    that ran it (GRPH-3101), so one recorded on another host is fresh. When the record names
+    no host, or this machine's id is unreadable, `held` is asked whether the session is
+    stored here: False is fresh, and None (the adapter cannot tell) resumes.
     """
     if rework is None or not rework.reason:
         return Decision(False, why="the item was not sent back")
@@ -193,6 +421,11 @@ def decide(rework: Rework | None, adapter: str, *, now: float | None = None,
     if sid is None:
         return Decision(False, why=f"the session belongs to {session.get('adapter') or '?'}, "
                                    f"and this child runs on {adapter}")
+    made_on = str(session.get("host") or "").strip()
+    here = (this_host() if host is None else host) if made_on else ""
+    if made_on and here and made_on != here:
+        return Decision(False, why=f"the session belongs to another host ({made_on}; this "
+                                   f"host is {here})")
     if session.get("context_full"):
         return Decision(False, why=f"{adapter} reported the session's context is full")
     resumes = session.get("resumes")
@@ -208,6 +441,9 @@ def decide(rework: Rework | None, adapter: str, *, now: float | None = None,
     if age > limit:
         return Decision(False, why=f"the session's last turn was {_span(age)} ago, past the "
                                    f"{_span(limit)} window")
+    if not (made_on and here) and held is not None and held(sid) is False:
+        return Decision(False, why=f"the session is not on this host: {adapter} has no "
+                                   f"stored session {sid} here")
     return Decision(True, session_id=sid)
 
 
@@ -310,7 +546,8 @@ def _changed_part(changed: Changed) -> str:
 
 def resume_turn(rework: Rework, *, worktree: Path | str, branch: str,
                 conflicts: list[str] | None = None, behind_ref: str = "",
-                changed: Changed | None = None, instruction: str = "") -> str:
+                changed: Changed | None = None, instruction: str = "",
+                earlier: str = "") -> str:
     """The resumed session's next turn.
 
     The conflict is named FIRST and the bounce SECOND, in that order: a tree that does not
@@ -322,10 +559,14 @@ def resume_turn(rework: Rework, *, worktree: Path | str, branch: str,
     `changed` is what the base changed since the session's last turn (`changed_since`).
     None says nothing, because no base was merged; an answer of "git could not say" is
     written out, so it is never read as "nothing changed".
+
+    `earlier` (`earlier_work`) comes before both when the tree lacks the session's own work.
     """
     ref = behind_ref or (changed.ref if changed is not None else "") or "main"
     parts = [f"You are being resumed in your own earlier session on {rework.item}. The item "
              "was sent back, and this turn is the rework."]
+    if earlier:
+        parts.append(earlier)
     step = 1
     if conflicts:
         parts.append(
@@ -334,8 +575,13 @@ def resume_turn(rework: Rework, *, worktree: Path | str, branch: str,
             f"Run `git merge {ref}` (no rebase, no force-push), resolve keeping both sides, "
             "and commit, before anything else.")
         step += 1
-    lead = "Then, the bounce" if conflicts else "The bounce"
-    parts.append(f"{step}. {lead}. The item was sent back with this reason:\n{rework.reason}")
+    if rework.bounced:
+        lead = "Then, the bounce" if conflicts else "The bounce"
+        parts.append(f"{step}. {lead}. The item was sent back with this reason:\n"
+                     f"{rework.reason}")
+    else:
+        lead = "Then, the hold" if conflicts else "The hold"
+        parts.append(f"{step}. {lead}. {rework.reason}")
     if changed is not None:
         parts.append(_changed_part(changed))
     parts.append(
@@ -352,18 +598,22 @@ def _clip(note: str) -> str:
     return note[:NOTE_MAX] + " [cut here; read the whole note with get_item_details]"
 
 
-def fresh_notes(rework: Rework | None) -> str:
+def fresh_notes(rework: Rework | None, earlier: str = "") -> str:
     """What a fresh child of a reworked item is told: the notes of EVERY earlier attempt.
 
     Not only the last one. Empty for a first build, so its instruction is unchanged.
+    `earlier` (`earlier_work`) says where the work is when the item's branch lacks it.
     """
     if rework is None or not (rework.reason or rework.notes):
         return ""
     lines = [f"{rework.item} is not new: earlier attempts left a record on it. You are a "
-             "fresh child: you have no earlier session, and the work so far is what is "
-             "committed on the item's branch."]
-    if rework.reason:
+             "fresh child: you have no earlier session"
+             + (f". {earlier}" if earlier else
+                ", and the work so far is what is committed on the item's branch.")]
+    if rework.reason and rework.bounced:
         lines.append(f"It was sent back with this reason:\n{rework.reason}")
+    elif rework.reason:
+        lines.append(rework.reason)
     if rework.notes:
         lines.append("The notes of every earlier attempt, oldest first, as the item's "
                      "evidence holds them:\n" + "\n".join(f"- {_clip(n)}" for n in rework.notes))
@@ -377,13 +627,14 @@ def _rewrite(path: Path, text: str) -> None:
 
 
 def factory(inner, rework: Rework | None, *, post: Callable[..., object] | None = None,
-            applied: Applied | None = None):
+            applied: Applied | None = None, host: str | None = None):
     """`inner`, with the warm-rework decision applied to the launch it builds for the item.
 
     `inner` is returned untouched for a first build. Otherwise the launch it builds for the
     seat bound to `rework.item` is either changed to resume the builder's session — the
     resume turn replaces the instruction, and `post` records the resume on the attempt
     record — or left fresh, with every earlier attempt's notes appended to the instruction.
+    `host` is this machine's saved id, as `decide` takes it.
     A review-only seat and a seat bound to another item pass through.
     """
     if rework is None:
@@ -397,8 +648,13 @@ def factory(inner, rework: Rework | None, *, post: Callable[..., object] | None 
         if state.force_fresh:
             decision = Decision(False, why=state.force_fresh)
         else:
-            decision = decide(rework, launch.adapter)
+            decision = decide(rework, launch.adapter, host=host,
+                              held=lambda sid: adapters.holds_session(launch, sid))
         path = Path(instruction_file)
+        earlier = earlier_work(rework, tree)
+        if earlier:
+            observe.emit("rework_without_earlier_work", item=rework.item, branch=tree.branch,
+                         detail=f"{rework.item}: {earlier}")
         resumed = None
         if decision.resume:
             resumed = adapters.resume_launch(launch.adapter, launch, decision.session_id,
@@ -414,7 +670,7 @@ def factory(inner, rework: Rework | None, *, post: Callable[..., object] | None 
                 rework, worktree=tree.path, branch=tree.branch,
                 conflicts=list(getattr(tree, "behind_conflicts", None) or []),
                 behind_ref=str(getattr(tree, "behind_ref", "") or ""),
-                changed=changed,
+                changed=changed, earlier=earlier,
                 instruction=path.read_text(encoding="utf-8")))
             if post is not None:
                 # The resume, on the item's attempt record: the count is kept in the ledger,
@@ -432,7 +688,7 @@ def factory(inner, rework: Rework | None, *, post: Callable[..., object] | None 
                          detail=f"{rework.item}: resuming the builder's {launch.adapter} "
                                 f"session {decision.session_id} with the bounce reason")
             return resumed
-        notes = fresh_notes(rework)
+        notes = fresh_notes(rework, earlier)
         if notes:
             _rewrite(path, path.read_text(encoding="utf-8") + "\n\n" + notes)
         state.history.append(f"fresh: {decision.why}")

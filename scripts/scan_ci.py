@@ -26,13 +26,15 @@ are different strings because they ask different people for different things:
 `scans_clean` passes only when every required tool on every touched component is clean. It is
 posted on its OWN receipt (`attest_ci.receipt`), never beside `suite_green`, and with
 `head_commit` on every run, pass or fail, so an older pass stops covering a head that failed.
-A read timeout, a connection reset, or an HTTP 502/503/504 on that post is retried, then
-reported as an attestation failure. It is not an uncaught traceback, and it is not a scan
-finding. A timeout whose receipt is already on the item — the write committed and the
-response never arrived — is not a failure (GRPH-1784). A timeout when the item has no such
-receipt still fails, and the message says the scans were clean. Each 502/503/504 answer is
-followed by that same receipt read before any retry, so a write the gateway committed is
-not posted twice; every other HTTP status stays fatal (GRPH-2676).
+A read timeout, a connection reset, a connect-time URLError (connection refused,
+GRPH-2783), or an HTTP 502/503/504 on that post is retried, then reported as an
+attestation failure. It is not an uncaught traceback, and it is not a scan finding. A
+timeout whose receipt is already on the item — the write committed and the response never
+arrived — is not a failure (GRPH-1784). A timeout when the item has no such receipt still
+fails, and the message says the scans were clean. A connection refused never reached the
+box, so it is not confirmed that way: the job stays red once the attempts are spent. Each
+502/503/504 answer is followed by that same receipt read before any retry, so a write the
+gateway committed is not posted twice; every other HTTP status stays fatal (GRPH-2676).
 
 The scan rows are also recorded (`record_scan`, explicit `category`) so the Stack overlay can
 show them. The attestation never depends on those rows: a failed post is logged and changes
@@ -41,6 +43,9 @@ credential wrote is not evidence this run checked anything.
 
     GRAPHBAN_URL=... GRAPHBAN_GATE_KEY=... python scripts/scan_ci.py \
         --base "$BASE_SHA" --head "$HEAD_SHA" --branch "$REF" --title "$PR_TITLE" --body "$PR_BODY"
+
+The separate --fleet-plan mode prints a proposed set of backend test files for a shadow
+comparison. It runs no scans or tests and writes no attestation. Required CI stays in force.
 """
 from __future__ import annotations
 
@@ -49,6 +54,7 @@ import fnmatch
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -77,7 +83,7 @@ TOOLS: dict[str, tuple[str, ...]] = {
 }
 
 #: Files outside the four prefixes that touch a component, mirroring CI's `paths-filter`
-#: (`.github/workflows/ci.yml`, the `backend` filter). Shared with the tests on purpose.
+#: (`.github/workflows/ci.yml`, the `backend` and `fleet` filters). Shared with the tests on purpose.
 MAPPED: tuple[tuple[str, str], ...] = (
     (".github/workflows/ci.yml", "backend/"),
     # Runs shell on our self-hosted runners; scanned like ci.yml (docs/ci-runners.md).
@@ -92,6 +98,11 @@ MAPPED: tuple[tuple[str, str], ...] = (
     # The hook wiring test_cursor_hooks reads: Cursor's event map and Grok's matcher groups.
     (".cursor/hooks.json", "backend/"),
     (".grok/hooks/**", "backend/"),
+    # GRPH-2967: the lint config CI's `changes` job runs ruff with; test_ci_shape reads it.
+    ("ruff.toml", "backend/"),
+    # GRPH-2991: the commands gbfleet runs in a child's worktree. The fleet suite reads it
+    # (test_worktree_setup), so CI's `fleet` filter names it too.
+    (".gbagent.toml", "fleet/"),
 )
 
 #: Files that touch nothing. Anything else outside the prefixes is never-run "no component
@@ -210,6 +221,95 @@ def touched(files: list[str]) -> Touched:
         elif not any(fnmatch.fnmatch(path, pat) for pat in NOT_CODE):
             t.uncovered.append(path)
     return t
+
+
+# ---- fleet-only shadow comparison (GRPH-2952) -------------------------------------------
+
+# The MCP snapshot reads all Python sources. The three runtime readers import the checkout's
+# supervisor/client, scheduler and touchpoints respectively. Include them for the whole package
+# so moving an import, including a lazy import, cannot silently narrow the selection.
+_RUNTIME = ("fleet_observations", "reservation_shrink", "glob_collides_by_match")
+_SOURCE = ("mcp_contract_snapshot", *_RUNTIME)
+FLEET_READERS = {
+    "fleet/src/gbfleet/*.py": (*_SOURCE, "fleet_blocker_contract"),
+    "fleet/src/gbfleet/adapters/*.py": _SOURCE,
+    "fleet/src/gbfleet/bench/*.py": _SOURCE,
+    "fleet/src/gbagent/*.py": _SOURCE,
+    # Additional direct readers. A path takes the union of every matching row.
+    "fleet/src/gbfleet/block.py": ("blocks",),
+    "fleet/src/gbfleet/until.py": ("runs", "runs_lifecycle"),
+    # `outside_review`: the watcher's seat and seat-key mint against the real server (GRPH-3053).
+    # `rulings`: the ruling-wanted watcher's whole start against the real server (GRPH-3110).
+    "fleet/src/gbfleet/watcher.py": ("deploy_docs", "outside_review", "rulings"),
+    "fleet/src/gbagent/coord.py": ("agent_calls",),
+    # A review-seat key's start-up through the real supervisor, client and seat (GRPH-3087).
+    "fleet/src/gbfleet/supervisor.py": ("review_seat_key",),
+    "fleet/src/gbfleet/client.py": ("review_seat_key", "outside_review", "rulings"),
+    "fleet/src/gbfleet/seat.py": ("review_seat_key",),
+    # The box's mirrored matrix, release stamp, version and locked test dependencies.
+    "fleet/src/gbfleet/matrix.toml": ("fleet_matrix", *_RUNTIME),
+    "fleet/src/gbfleet/server_compat.py": ("graphban_release",),
+    "fleet/pyproject.toml": ("mcp_contract_snapshot", "release_cut", "ci_shape",
+                             "graphban_release"),
+    "fleet/uv.lock": ("ci_shape", "graphban_release"),
+    # Already exercised by the fleet job. A test-only diff has no backend run to compare.
+    "fleet/tests/test_*.py": (),
+}
+
+# Drift guard for new readers using the repo's import, Path and release-helper idioms.
+# This is deliberately conservative. A match is a reason to inspect a new consumer, never
+# proof that an arbitrary new input has no readers.
+_FLEET_READ = re.compile(
+    r"""^\s*(?:from|import)\s+gb(?:fleet|agent)\b|import_module\(\s*["']gb(?:fleet|agent)\b"""
+    r"""|(?:/\s*|\b(?:Path|open|joinpath)\(\s*)["']fleet(?:/|["']\s*/\s*["'](?:src|pyproject|uv\.lock))"""
+    r"""|\b(?:REPO|ROOT)\s*/\s*rel\.(?:FLEET|SERVER_COMPAT)""", re.MULTILINE)
+
+
+def _full_plan(reason: str) -> dict:
+    return {"mode": "full", "tests": [], "reasons": [reason], "cost": "unmeasured"}
+
+
+def fleet_plan(repo: pathlib.Path, files: list[str]) -> dict:
+    """Propose only known, fleet-only diffs. Planning never counts as a timed execution."""
+    changes = touched(files)
+    fleet = changes.components.get("fleet/", [])
+    tests: set[str] = set()
+    reasons = []
+    for path in changes.considered:  # includes non-code and both sides of renames
+        if path not in fleet:
+            return _full_plan(f"outside fleet: {path}")
+        # fnmatch '*' crosses slashes. A new subpackage is an unknown input.
+        matches = [readers for pattern, readers in FLEET_READERS.items()
+                   if pattern.count("/") == path.count("/") and fnmatch.fnmatchcase(path, pattern)]
+        if not matches:
+            return _full_plan(f"unclassified fleet input: {path}")
+        readers = sorted({name for row in matches for name in row})
+        tests.update(f"backend/tests/test_{name}.py" for name in readers)
+        reasons.append(f"{path} -> {', '.join(readers) or 'fleet suite'}")
+    if not tests:
+        return _full_plan("no backend comparison for these changes: " + (", ".join(files) or "empty diff"))
+
+    declared = {f"backend/tests/test_{name}.py" for row in FLEET_READERS.values() for name in row}
+    for test in sorted(declared):
+        if not (repo / test).is_file():
+            return _full_plan(f"missing fleet reader: {test}")
+    try:
+        for test in (repo / "backend/tests").rglob("*.py"):
+            name = test.relative_to(repo).as_posix()
+            if name not in declared and _FLEET_READ.search(test.read_text(encoding="utf-8")):
+                return _full_plan(f"unmapped fleet reader: {name}")
+    except (OSError, UnicodeError) as e:
+        return _full_plan(f"cannot check fleet readers: {e}")
+    return {"mode": "shadow", "tests": sorted(tests), "reasons": reasons, "cost": "unmeasured"}
+
+
+def fleet_diff_plan(repo: pathlib.Path, *, base: str, head: str) -> dict:
+    try:
+        if _git(repo, "rev-parse", "HEAD").strip() != head:
+            return _full_plan(f"checkout does not match head {head}")
+        return fleet_plan(repo, changed_files(repo, base, head))
+    except DiffError as e:
+        return _full_plan(f"diff not computed: {e}")
 
 
 # ---- the tools --------------------------------------------------------------------------
@@ -443,12 +543,15 @@ def _scan_rows(verdict: Verdict, head: str) -> list[dict]:
             for r in verdict.results if r.tool and r.state in (CLEAN, FAILED)]
 
 
-#: A read timeout or a connection reset while the response is being read. urllib wraps
-#: OSError as URLError only around `h.request`; `getresponse` (where `_read_status` calls
-#: `recv_into`) sits outside that handler, so these two are not URLError (GRPH-1731).
-#: Named here, not inherited from OSError: an except that only lists URLError lets a
-#: read-phase TimeoutError kill the job after the scans have already passed.
-ATTEST_TRANSIENT = (TimeoutError, ConnectionResetError)
+#: A read timeout or a connection reset while the response is being read, or a connect-time
+#: URLError such as connection refused (GRPH-2783). urllib wraps OSError as URLError only
+#: around `h.request`; `getresponse` (where `_read_status` calls `recv_into`) sits outside
+#: that handler, so the first two are not URLError (GRPH-1731). Named here, not inherited
+#: from OSError: an except that only lists URLError lets a read-phase TimeoutError kill the
+#: job after the scans have already passed. HTTPError subclasses URLError, so every catch of
+#: this tuple comes after an HTTPError handler — a 4xx or a non-retry 5xx must not retry
+#: just because it is a URLError.
+ATTEST_TRANSIENT = (TimeoutError, ConnectionResetError, urllib.error.URLError)
 
 #: HTTP statuses on the attestation write that retry like the transient errors (GRPH-2676,
 #: the project owner's decision 2026-12-21): a bad gateway, an unavailable service, a
@@ -519,19 +622,22 @@ def _receipt_landed(url: str, key: str, item_key: str, receipt: dict) -> bool:
 
 
 def _write_attestation(url: str, key: str, item_key: str, head: str, receipt: dict) -> None:
-    """Post one item's receipt. Retry a read timeout, reset or HTTP 502/503/504; re-raise.
+    """Post one item's receipt. Retry a read timeout, reset, URLError or HTTP 502/503/504.
 
     Not `attest_ci.with_retry`: that treats every OSError and every 5xx as transient, and
-    this catch has to name TimeoutError so dropping it from `ATTEST_TRANSIENT` is a visible
-    failure — and only 502/503/504 retry, not every 5xx (GRPH-2676).
+    this catch has to name TimeoutError and URLError so dropping either from
+    `ATTEST_TRANSIENT` is a visible failure — and only 502/503/504 retry, not every 5xx
+    (GRPH-2676).
 
     After the retries, a `TimeoutError` whose receipt is already on the item returns.
     The response was lost; the write was not. A timeout with no such receipt still
-    raises, and so does a connection reset — that one is not this confirmation.
+    raises, and so does a connection reset or a connection refused — neither is this
+    confirmation. A refused connection never reached the box (GRPH-2783).
 
     A 502/503/504 is confirmed with `_receipt_landed` after EVERY failed attempt, before
     any retry: the gateway can answer 503 for a write that committed, and posting it twice
-    is what the confirmation exists to prevent (GRPH-2676). Any other HTTP status raises
+    is what the confirmation exists to prevent (GRPH-2676). HTTPError is caught before
+    `ATTEST_TRANSIENT` because it subclasses URLError. Any other HTTP status raises
     at once — a bad key or a refused payload is not something backoff fixes.
     """
     last: BaseException | None = None
@@ -540,14 +646,14 @@ def _write_attestation(url: str, key: str, item_key: str, head: str, receipt: di
             attest_ci.call_tool(url, key, "update_item",
                                 {"id": item_key, "head_commit": head, "evidence": [receipt]})
             return
-        except ATTEST_TRANSIENT as exc:
-            last = exc
         except urllib.error.HTTPError as exc:
             if exc.code not in ATTEST_RETRY_HTTP:
                 raise
             last = exc
             if _receipt_landed(url, key, item_key, receipt):
                 return
+        except ATTEST_TRANSIENT as exc:
+            last = exc
         if n == attest_ci.LEDGER_ATTEMPTS - 1:
             break
         _retry_backoff(attest_ci.LEDGER_BACKOFF * (2 ** n))
@@ -563,6 +669,8 @@ def _attest_error(item_key: str, exc: BaseException, *, scans_passed: bool) -> s
         what = f"answered HTTP {exc.code}"
     elif isinstance(exc, TimeoutError):
         what = "timed out"
+    elif isinstance(exc, urllib.error.URLError):
+        what = "failed"
     else:
         what = "hit a connection reset"
     clean = "scans were clean; " if scans_passed else ""
@@ -587,8 +695,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-attempt", default=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
                     help="github.run_attempt; defaults to $GITHUB_RUN_ATTEMPT")
     ap.add_argument("--repo", default=".")
+    ap.add_argument("--fleet-plan", action="store_true",
+                    help="print shadow selection JSON only, without scanning or attesting")
     ap.add_argument("--timeout", type=float, default=TOOL_TIMEOUT)
     args = ap.parse_args(argv)
+
+    if args.fleet_plan:
+        print(json.dumps(fleet_diff_plan(pathlib.Path(args.repo).resolve(),
+                                         base=args.base, head=args.head)))
+        return 0
 
     verdict = evaluate(pathlib.Path(args.repo).resolve(), base=args.base, head=args.head,
                        timeout=args.timeout)
@@ -663,15 +778,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"::warning title=scans_clean not attested::{e}")
             except attest_ci.OutOfScope as e:
                 refused.append(str(e))
-            except ATTEST_TRANSIENT as e:
-                errors.append(_attest_error(item_key, e, scans_passed=verdict.passed))
             except urllib.error.HTTPError as e:
-                # Only the retried statuses read as a retry; any other status was fatal on
-                # the first answer and must not claim attempts that never happened.
+                # Before ATTEST_TRANSIENT: HTTPError subclasses URLError, and only the
+                # retried statuses read as a retry. Any other status was fatal on the
+                # first answer and must not claim attempts that never happened.
                 if e.code in ATTEST_RETRY_HTTP:
                     errors.append(_attest_error(item_key, e, scans_passed=verdict.passed))
                 else:
                     errors.append(f"{item_key}: {e}")
+            except ATTEST_TRANSIENT as e:
+                errors.append(_attest_error(item_key, e, scans_passed=verdict.passed))
             except (urllib.error.URLError, RuntimeError, ValueError) as e:
                 errors.append(f"{item_key}: {e}")
         for message in refused:

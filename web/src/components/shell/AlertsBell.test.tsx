@@ -98,4 +98,31 @@ describe("AlertsBell (GRPH-2151)", () => {
     const hrefs = (await screen.findAllByRole("link")).map((l) => l.getAttribute("href"));
     expect(hrefs).toContain("/p/OTH/fleet");
   });
+
+  it("an unread response_needed alert gives the badge the needs-you style; drain notices do not", async () => {
+    state.feed = { unread: 1, alerts: [{ ...drain("al_q", "response_needed", "Which db?"), impact: "question" }] };
+    mount();
+    const badge = await screen.findByTestId("alerts-count");
+    await waitFor(() => expect(badge.className).toContain("st-needs_you"));
+    expect(badge.getAttribute("data-ring")).toBe("pulse");
+    cleanup();
+    state.feed = { unread: 1, alerts: [drain("al_a", "drain_drained", "drained")] };
+    mount();
+    await screen.findByText("1");
+    expect(screen.getByTestId("alerts-count").className).not.toContain("st-needs_you");
+  });
+
+  it("under reduced motion a needs-you alert shows a still ring", async () => {
+    const orig = window.matchMedia;
+    window.matchMedia = ((q: string) => ({ matches: q.includes("reduce"), media: q, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia;
+    try {
+      state.feed = { unread: 1, alerts: [{ ...drain("al_q", "response_needed", "Which db?"), impact: "question" }] };
+      mount();
+      const badge = await screen.findByTestId("alerts-count");
+      await waitFor(() => expect(badge.getAttribute("data-ring")).toBe("still"));
+      expect(badge.className).not.toContain("hold-pulse");
+    } finally {
+      window.matchMedia = orig;
+    }
+  });
 });

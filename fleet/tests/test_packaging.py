@@ -11,14 +11,19 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-import os
 import sys
+import time
 import tomllib
+from importlib.metadata import entry_points
 from pathlib import Path
+
+import pytest
 
 import gbfleet
 from gbfleet import UNINSTALLED
-from conftest import console_script  # noqa: E402
+from conftest import (  # noqa: E402
+    STALL_CONTROLS, console_script, fresh_interpreter, run_to_exit,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 FLEET_PYPROJECT = REPO / "fleet" / "pyproject.toml"
@@ -74,6 +79,56 @@ def _console_script(name: str) -> Path:
     return script
 
 
+def test_a_process_that_stops_making_progress_is_reported_as_stalled(tmp_path):
+    """A real hang still fails, and by name.
+
+    Sabotage: never count an idle control in `run_to_exit`.
+    """
+    release = tmp_path / "release"
+    stuck = (
+        "import pathlib, sys, time\n"
+        "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(0.02)\n"
+    )
+    try:
+        with pytest.raises(pytest.fail.Exception, match="stalled"):
+            run_to_exit([sys.executable, "-c", stuck, str(release)], tmp_path, pause=0.01)
+    finally:
+        # On Windows a venv's python.exe is a launcher, so the kill can miss the child.
+        release.touch()
+
+
+def test_a_slow_process_that_keeps_making_progress_is_not_a_stall(tmp_path):
+    """Twice the stall allowance passes before this child exits, with one step per control.
+
+    The control releases each step and waits for it to land, so no clock decides this.
+
+    Sabotage: stop resetting the idle count when the child has written something.
+    """
+    steps = 2 * STALL_CONTROLS
+    slow = (
+        "import pathlib, sys, time\n"
+        f"for n in range({steps}):\n"
+        "    while not pathlib.Path(sys.argv[1], f'go{n}').exists(): time.sleep(0.002)\n"
+        "    print(n, flush=True)\n"
+    )
+    released = 0
+
+    def control() -> None:
+        nonlocal released
+        if released >= steps:
+            return fresh_interpreter()
+        (tmp_path / f"go{released}").touch()
+        released += 1
+        while len((tmp_path / "stdout").read_text().splitlines()) < released:
+            time.sleep(0.002)
+
+    result = run_to_exit(
+        [sys.executable, "-c", slow, str(tmp_path)], tmp_path, pause=0.001, control=control
+    )
+    assert result.returncode == 0, result.stderr[-600:]
+    assert released == steps
+
+
 # --- the version it reports -------------------------------------------------------
 
 
@@ -101,32 +156,35 @@ def test_the_reported_version_is_the_one_pyproject_declares():
     assert gbfleet.__version__ == declared
 
 
-def test_the_entry_point_is_wired_and_reports_that_version():
+def test_the_entry_point_is_wired_and_reports_that_version(tmp_path):
     """Proves `[project.scripts]` resolves, which importing the module cannot."""
     script = _console_script("gbfleet")
-    result = subprocess.run(
-        [str(script), "--version"], capture_output=True, text=True, timeout=30
-    )
-    assert result.returncode == 0, result.stderr
+    result = run_to_exit([str(script), "--version"], tmp_path)
+    assert result.returncode == 0, result.stderr[-2000:]
     assert result.stdout.strip() == f"gbfleet {gbfleet.__version__}"
 
 
-def test_a_bare_invocation_says_what_is_wrong_rather_than_only_failing():
+def test_a_bare_invocation_says_what_is_wrong_rather_than_only_failing(monkeypatch, capsys):
     """Exit 2 with a bare usage string reads identically to subcommands failing to
-    register. It has to name which of the two happened, and point somewhere."""
-    script = _console_script("gbfleet")
-    result = subprocess.run([str(script)], capture_output=True, text=True, timeout=30)
-    assert result.returncode == 2
-    assert "no command given" in result.stderr
-    assert "--help" in result.stderr
+    register. It has to name which of the two happened, and point somewhere.
+
+    Called in this process, through the installed entry point and with no arguments, as
+    the console script calls it: what it says does not depend on how fast a process starts
+    (GRPH-3066). The real script is run by the tests on either side of this one."""
+    (entry,) = entry_points(group="console_scripts", name="gbfleet")
+    monkeypatch.setattr(sys, "argv", ["gbfleet"])
+    assert entry.load()() == 2
+    stderr = capsys.readouterr().err
+    assert "no command given" in stderr
+    assert "--help" in stderr
 
 
-def test_the_commands_that_exist_are_registered():
+def test_the_commands_that_exist_are_registered(tmp_path):
     """The other half of the same failure: subcommands that silently fail to register
     leave a CLI whose only symptom is a usage string with nothing in it."""
     script = _console_script("gbfleet")
-    result = subprocess.run([str(script), "--help"], capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0
+    result = run_to_exit([str(script), "--help"], tmp_path)
+    assert result.returncode == 0, result.stderr[-2000:]
     assert "up" in result.stdout
 
 

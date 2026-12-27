@@ -204,6 +204,9 @@ describe("LinkToOrgWizard", () => {
   });
 
   it("Copied is a visible label on the button that was pressed", async () => {
+    // "Copied" now requires a copy that really succeeded (GRPH-2744); jsdom has no
+    // secure context, so make the copy itself succeed.
+    const clipSpy = vi.spyOn(await import("@/lib/clipboard"), "copyText").mockResolvedValue(true);
     const user = userEvent.setup();
     wizard(base);
     await user.click(screen.getByRole("button", { name: "Next →" }));
@@ -215,6 +218,7 @@ describe("LinkToOrgWizard", () => {
     // Only that one: the terminal block's Copy is untouched.
     expect(within(screen.getByTestId("prefer-terminal")).getByRole("button", { name: "Copy" })).toBeInTheDocument();
     expect(document.querySelector(".sr-only")?.textContent ?? "").not.toMatch(/Copied/);
+    clipSpy.mockRestore();
   });
 
   it.each([

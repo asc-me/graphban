@@ -109,9 +109,17 @@ def test_the_refusal_says_what_to_do_about_it():
 #: `gbagent` (PRD-24 S3) talks to a model endpoint, which has authority over nothing: it cannot
 #: claim work, sign off, or move an item. When `gbagent` needs Graphban it goes through
 #: `client.py` like everything else, with a worker's allowlist rather than the supervisor's.
+#:
+#: The third (GRPH-3053) is not the supervisor at all. `outside_proxy.py` is the allow-list
+#: proxy an outside review's container reaches the network through: it runs only inside its
+#: own container, with no Graphban key, no model token and no seat in its environment, and
+#: relays the reviewer's bytes to the named hosts. The supervisor imports its pure rules and
+#: never serves it (`test_the_proxy_door_holds_no_credential_and_the_supervisor_never_serves_it`).
 NETWORK_DOORS = {
     "gbfleet/client.py": "Graphban, through the checked allowlist",
     "gbagent/llm.py": "a local model endpoint, which holds no authority",
+    "gbfleet/outside_proxy.py": "the hosts an outside review may reach, relayed from inside "
+                                "the proxy container, which holds no credential",
 }
 
 
@@ -139,6 +147,13 @@ def test_only_the_named_doors_make_requests():
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if re.search(r"\bhttpx\b|\brequests\b|\burllib\b|\bhttp\.client\b", line):
                 offenders.append(f"{path.relative_to(FLEET_SRC)}:{lineno}: {line.strip()}")
+            # GRPH-2551: the libraries above are not the only way out. A raw
+            # `socket.create_connection` in `matrix.py` passed this sweep while being exactly
+            # the third door it exists to refuse. The CALLS are matched, not the word:
+            # `socket.gethostname()` and a comment about unix sockets open nothing.
+            elif re.search(r"\bsocket\.(?:socket|create_connection|create_server|socketpair)\s*\("
+                           r"|\bfrom\s+socket\s+import\b|\basyncio\.open_connection\b", line):
+                offenders.append(f"{path.relative_to(FLEET_SRC)}:{lineno}: {line.strip()}")
     assert not offenders, (
         "only these modules may talk to the network:\n"
         + "\n".join(f"  {k} -> {v}" for k, v in NETWORK_DOORS.items())
@@ -147,11 +162,12 @@ def test_only_the_named_doors_make_requests():
     )
 
 
-def test_the_set_of_doors_is_exactly_two():
+def test_the_set_of_doors_is_exactly_three():
     """`not in NETWORK_DOORS` passes for every widening of NETWORK_DOORS, so the set itself is
     pinned. Adding a door should be an edit somebody has to explain, which is the same argument
     `ALLOWED_TOOLS` is pinned by exact equality above."""
-    assert set(NETWORK_DOORS) == {"gbfleet/client.py", "gbagent/llm.py"}
+    assert set(NETWORK_DOORS) == {"gbfleet/client.py", "gbagent/llm.py",
+                                  "gbfleet/outside_proxy.py"}
     for door in NETWORK_DOORS:
         assert (FLEET_SRC / door).is_file(), f"{door} is named as a door but does not exist"
 
@@ -169,6 +185,35 @@ def test_the_model_door_cannot_reach_graphban():
         assert forbidden not in source, (
             f"gbagent/llm.py mentions {forbidden!r} — the model door must not reach Graphban"
         )
+
+
+def test_the_proxy_door_holds_no_credential_and_the_supervisor_never_serves_it():
+    """What keeps the third door narrow (GRPH-3053).
+
+    The proxy relays an outside reviewer's traffic from inside its own container. It must not
+    be able to act on Graphban for itself: it imports nothing of gbfleet (so not the client,
+    not a key), names no credential, and only the standard library. And the supervisor must
+    never become a proxy: nothing else under `src` calls `serve_proxy`.
+    """
+    path = FLEET_SRC / "gbfleet" / "outside_proxy.py"
+    source = path.read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported = sorted(
+        {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import)
+         for a in n.names}
+        | {("." * n.level) + (n.module or "").split(".")[0] for n in ast.walk(tree)
+           if isinstance(n, ast.ImportFrom)})
+    assert imported == ["__future__", "ipaddress", "os", "socket", "sys", "threading", "typing"]
+    for forbidden in ("api/mcp", "x-api-key", "tools/call", "api_key", "oauth", "enrolment",
+                      "authorization"):
+        assert forbidden not in source.lower(), (
+            f"gbfleet/outside_proxy.py mentions {forbidden!r} — the proxy holds no credential")
+    # The only environment it reads is its two allow lists.
+    assert sorted(set(re.findall(r"GBFLEET_[A-Z_]+", source))) == [
+        "GBFLEET_PROXY_ALLOW", "GBFLEET_PROXY_EXEMPT"]
+    callers = [p.relative_to(FLEET_SRC).as_posix() for p in sorted(FLEET_SRC.rglob("*.py"))
+               if p != path and re.search(r"\bserve_proxy\s*\(", p.read_text(encoding="utf-8"))]
+    assert callers == [], f"the supervisor must never serve the proxy: {callers}"
 
 
 #: Public methods that legitimately do NOT route through the allowlist-checked `call`.
@@ -201,6 +246,11 @@ def test_the_model_door_cannot_reach_graphban():
 #: `post_cluster_lease` / `post_drain_host` (GRPH-2411) POST the fixed CLUSTER_LEASE_PATH and
 #: DRAIN_HOST_PATH through the checked `_post`: a host leases a cluster of its drain, and
 #: declares its capacity and the leases it still builds every cycle.
+#: `post_github_token` (GRPH-2632) POSTs the fixed GITHUB_TOKEN_PATH through the checked
+#: `_post`: a drain host asks the box for an installation token on its drain credential,
+#: the supervisor's coordination with the box like `post_drain_host`, not an agent's act.
+#: `post_gitlab_token` (GRPH-2862) is the same for GitLab: GITLAB_TOKEN_PATH, the holder's
+#: token for the drain's GitLab repository.
 #: `post_watcher_report` (GRPH-2342) POSTs the fixed WATCHER_REPORT_PATH through the checked
 #: `_post`: one watcher cycle, so a silent watcher reads as not reporting, not as zero.
 #: `read_bench_request` (GRPH-2263) is a GET of the fixed BENCH_REQUESTS_PATH, no path
@@ -209,16 +259,32 @@ def test_the_model_door_cannot_reach_graphban():
 #: each cell's availability so a bench or drain skips a row the box knows is unavailable.
 #: `get_watcher_attempts` (GRPH-2288) is a GET of the fixed WATCHER_ATTEMPTS_PATH, no path
 #: parameter: it reads one watcher's finished children for its spend cap. It claims nothing.
+#: `get_spend_limits` (GRPH-2746) is a GET of the fixed SPEND_LIMITS_PATH, no path
+#: parameter: the deployment and org ceilings, once a cycle. It claims nothing.
+#: `get_unreported_qwen_attempts` (GRPH-2715) is a GET of the fixed QWEN_UNREPORTED_PATH,
+#: no path parameter: qwen-code attempts whose token counts are still null. It claims nothing.
 #: `get_cap_notice` (GRPH-2289) is a GET of the fixed DRAIN_NOTICES_PATH + "/latest": it reads
 #: one watcher's own last cap notice so it posts once per stretch over the cap. Claims nothing.
 #: `get_paused_watchers` (GRPH-2292) is a GET of the fixed /api/fleet/watchers/paused: it reads
 #: which watchers a person paused, once per cycle. Claims nothing.
-NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "list_tools", "server_info", "post_attempt", "post_surface", "post_observation", "get_grid",
+#: `mint_review_seat_key` (GRPH-3053) POSTs to FLEET_KEYS_PATH, which is NOT in `ALLOWED_PATHS`:
+#: `_post` admits that path only for a body that names one review-only seat and one item
+#: (`_is_review_seat_key_mint`), so the client can ask for the key an outside reviewer's
+#: container holds and for no wider key; a reply not bound to that seat is dropped.
+#: `mint_arbiter_key` (GRPH-3110) POSTs to FLEET_KEYS_PATH like `mint_review_seat_key`, admitted
+#: only for a body naming one review-only seat and one question (`_is_arbiter_key_mint`); a reply
+#: not bound to that seat is dropped. `get_arbiter` GETs /api/projects/<project>/arbiter (the
+#: switch and the questions wanted) and `post_arbiter_try` POSTs its /tries through the checked
+#: `_post` (`_is_arbiter_try`): the ruling-wanted watcher's own reads and records. Claim nothing.
+#: `post_seat_launch` (GRPH-3117) POSTs the fixed SEAT_LAUNCHES_PATH through the checked `_post`:
+#: the vendor, model and tier about to run on a seat this key minted.
+NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "get_unreported_qwen_attempts", "list_tools", "server_info", "post_attempt", "post_seat_launch", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "bench_task_seat", "post_drain_notice", "post_model_inventory",
-                 "post_unstick", "post_watcher_report", "post_merger_lease", "post_cluster_lease", "post_drain_host", "post_drain_cycle", "claim_bench_request", "bench_request_heartbeat",
+                 "post_unstick", "post_watcher_report", "post_merger_lease", "post_cluster_lease", "post_drain_host", "post_drain_cycle", "post_github_token", "post_gitlab_token", "claim_bench_request", "bench_request_heartbeat",
                  "bench_request_progress", "claim_bench_task", "bench_task_heartbeat",
-                 "bench_task_outcome", "read_bench_request"}
+                 "bench_task_outcome", "read_bench_request", "mint_review_seat_key",
+                 "mint_arbiter_key", "get_arbiter", "post_arbiter_try"}
 
 
 def test_every_named_helper_goes_through_the_checked_call():
@@ -233,7 +299,8 @@ def test_every_named_helper_goes_through_the_checked_call():
         for n in cls.body
         if isinstance(n, ast.FunctionDef)
         and not n.name.startswith("_")
-        and n.name not in {"call", "close", "endpoint"} | NOT_TOOL_CALLS
+        # `endpoint` and `item_cache` are properties that reach no server.
+        and n.name not in {"call", "close", "endpoint", "item_cache"} | NOT_TOOL_CALLS
     ]
     assert helpers, "no helpers found — this test would pass vacuously"
 
@@ -250,16 +317,18 @@ def test_every_named_helper_goes_through_the_checked_call():
 def test_the_exemptions_from_the_allowlist_are_pinned():
     """`not in NOT_TOOL_CALLS` passes for every widening of NOT_TOOL_CALLS, so the set is
     pinned. The next method that skips the check should be an edit with a reason attached."""
-    assert NOT_TOOL_CALLS == {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "list_tools", "server_info", "post_attempt", "post_surface", "post_observation",
+    assert NOT_TOOL_CALLS == {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "get_unreported_qwen_attempts", "list_tools", "server_info", "post_attempt", "post_seat_launch", "post_surface", "post_observation",
                               "get_grid", "get_suite", "adopt_suite", "open_bench_run",
                               "post_bench_result", "list_bench_results", "bench_task_seat",
                               "post_drain_notice", "post_model_inventory", "post_unstick",
                               "post_watcher_report", "post_merger_lease",
                               "post_cluster_lease", "post_drain_host", "post_drain_cycle",
+                              "post_github_token", "post_gitlab_token",
                               "claim_bench_request",
                               "bench_request_heartbeat", "bench_request_progress",
                               "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome",
-                              "read_bench_request"}
+                              "read_bench_request", "mint_review_seat_key",
+                              "mint_arbiter_key", "get_arbiter", "post_arbiter_try"}
 
 
 def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
@@ -273,12 +342,12 @@ def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
     from gbfleet.client import ALLOWED_PATHS, ATTEMPTS_PATH, OBSERVATIONS_PATH, SURFACE_PATH
 
     assert ALLOWED_PATHS == {
-        "/api/fleet/attempts", "/api/fleet/observations", "/api/harness/surface",
+        "/api/fleet/attempts", "/api/fleet/seat-launches", "/api/fleet/observations", "/api/harness/surface",
         "/api/bench/suite/adopt", "/api/bench/runs", "/api/bench/results",
         "/api/bench/seat", "/api/fleet/drain-notices", "/api/fleet/model-inventory",
         "/api/fleet/unstick", "/api/fleet/watchers/report", "/api/fleet/merger-lease",
         "/api/fleet/cluster-lease", "/api/fleet/drain-host",
-        "/api/fleet/drain-cycle",
+        "/api/fleet/drain-cycle", "/api/fleet/github-token", "/api/fleet/gitlab-token",
             "/api/bench/requests/claim",
             "/api/bench/requests/claim-task",
     }
@@ -308,6 +377,11 @@ def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
     server = _server(lambda r: httpx.Response(200, json={"ok": True}))
     with pytest.raises(NotPermitted):
         server._post("/api/items", {}, timeout=1.0)
+    # GRPH-3053: the key route is not in the set. It is reachable for one body shape only —
+    # a key bound to one review seat and one item — and an ordinary wave key is refused.
+    with pytest.raises(NotPermitted):
+        server._post("/api/fleet/keys", {"project_id": "p", "role": "planner", "wave": "w"},
+                     timeout=1.0)
 
 
 def test_a_telemetry_post_that_cannot_land_returns_none_rather_than_raising():
@@ -429,7 +503,8 @@ def test_a_permitted_call_reaches_the_server_in_the_expected_shape():
     assert seen["body"]["method"] == "tools/call"
     assert seen["body"]["params"] == {
         "name": "fleet_status",
-        "arguments": {"project_id": "agentledger"},
+        # The roster view is this client's default (GRPH-2791): see test_light_reads.py.
+        "arguments": {"project_id": "agentledger", "view": "roster"},
     }
 
 

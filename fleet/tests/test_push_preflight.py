@@ -19,7 +19,10 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from gbfleet import doctor, service, until
+from gbfleet import worktree as wt_mod
 from gbfleet.drain_outcome import STALLED
 from gbfleet.supervisor import Limits
 from gbfleet.until import run
@@ -241,3 +244,147 @@ def test_service_install_prints_the_failed_push_check_before_installing(
 def test_service_push_check_says_when_there_is_no_remote(git_repo):
     ok, line = service.push_check(git_repo)
     assert ok is None and "no remote" in line
+
+
+# ---- GRPH-3037: one refusal is not a read-only key --------------------------------------------
+#
+# Seen on the box PRD drain: `push_denied (read_only_deploy_key)` and no builder for the run,
+# while GitHub reported the key read_only=false and six dry runs over it right after passed.
+# GitHub refuses a good key now and then. The preflight and the claim ask again, bounded.
+#
+# Sabotage: make `probe_push` return after its first ask (drop the loop) and
+# `test_a_deploy_key_refused_once_then_accepted_spawns_the_builder` goes red: the run logs
+# `push_denied` and spawns nothing. Make `_claim_remote_ref` return on a deploy-key refusal
+# and `test_a_claim_refused_once_then_accepted_spawns_its_child` goes red.
+
+
+@pytest.fixture(autouse=True)
+def _no_real_waits(monkeypatch):
+    """A test that does not pass its own sleep must not wait 13 s on a read-only key."""
+    monkeypatch.setattr(wt_mod, "_pause", lambda _s: None)
+
+
+def _flaky_origin(repo: Path, tmp_path: Path, deny: set[int]) -> Path:
+    """`origin` whose receive-pack refuses the n-th push (1-based, counted per connection)
+    as GitHub refuses a read-only deploy key when n is in `deny`, and serves it otherwise."""
+    bare = _origin(repo, tmp_path, denied=False)
+    counter = tmp_path / "receive-pack-count"
+    script = tmp_path / "flaky-receive-pack.sh"
+    cases = " ".join(str(n) for n in sorted(deny)) or "0"
+    script.write_text(
+        "#!/bin/sh\n"
+        f"c='{counter.as_posix()}'\n"
+        'n=$(cat "$c" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$c"\n'
+        f"for d in {cases}; do\n"
+        f"  if [ \"$n\" = \"$d\" ]; then echo '{DENIED}' >&2; exit 128; fi\n"
+        "done\n"
+        'exec git receive-pack "$@"\n',
+        encoding="utf-8", newline="\n",
+    )
+    script.chmod(0o755)
+    _git(repo, "config", "remote.origin.receivepack", script.as_posix())
+    return counter
+
+
+def _asks(counter: Path) -> int:
+    return int(counter.read_text().strip()) if counter.exists() else 0
+
+
+def test_the_probe_asks_again_after_a_deploy_key_refusal(git_repo, tmp_path):
+    counter = _flaky_origin(git_repo, tmp_path, deny={1})
+    slept: list[float] = []
+    probe = doctor.probe_push(git_repo, "origin", sleep=slept.append)
+    assert probe.ok, probe
+    assert probe.attempts == 2 and _asks(counter) == 2
+    assert slept == [wt_mod.DEPLOY_KEY_RETRY_DELAYS[0]]
+
+
+def test_the_probe_does_not_ask_again_for_another_refusal(monkeypatch, git_repo):
+    """Only "denied to deploy key" is re-asked: a missing key is refused every time."""
+    calls = []
+
+    def once(root, remote):
+        calls.append(1)
+        text = "git@github.com: Permission denied (publickey)."
+        return doctor.explain_push(128, text), text
+
+    monkeypatch.setattr(doctor, "_probe_push_once", once)
+    probe = doctor.probe_push(git_repo, "origin", sleep=lambda _s: None)
+    assert probe.cause == doctor.PUSH_NO_CREDENTIAL and probe.attempts == 1 and calls == [1]
+
+
+def test_a_deploy_key_refused_once_then_accepted_spawns_the_builder(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    _flaky_origin(git_repo, tmp_path, deny={1})
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(until.observe, "emit", lambda ev, **kw: events.append((ev, kw)))
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, clusters=1, workers=0)
+    slept: list[float] = []
+    result = run(
+        git_repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=slept.append, empty_ticks=3,
+        limits=Limits(max_workers=1),
+    )
+    assert not [ev for ev, _ in events if ev == "push_denied"], events
+    assert result.spawned == 1, result.as_json()
+    assert not getattr(result.wave, "push_denied", None)
+    # The run's own sleep carried the wait between the two asks.
+    assert wt_mod.DEPLOY_KEY_RETRY_DELAYS[0] in slept
+
+
+def test_a_key_refused_on_every_ask_is_still_read_only_and_bounded(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """GRPH-2640 still holds: a key that really is read-only stops the drain, once."""
+    _origin(git_repo, tmp_path, denied=True)
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(until.observe, "emit", lambda ev, **kw: events.append((ev, kw)))
+    asked: list[int] = []
+    real_once = doctor._probe_push_once
+    monkeypatch.setattr(doctor, "_probe_push_once",
+                        lambda *a: (asked.append(1), real_once(*a))[1])
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, clusters=1, workers=0)
+    slept: list[float] = []
+    result = run(
+        git_repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=slept.append, empty_ticks=3,
+        limits=Limits(max_workers=1),
+    )
+    bound = len(wt_mod.DEPLOY_KEY_RETRY_DELAYS) + 1
+    assert len(asked) == bound
+    assert [s for s in slept if s in wt_mod.DEPLOY_KEY_RETRY_DELAYS] == \
+        list(wt_mod.DEPLOY_KEY_RETRY_DELAYS)
+    denied = [kw for ev, kw in events if ev == "push_denied"]
+    assert len(denied) == 1, events
+    assert doctor.PUSH_READ_ONLY in denied[0]["detail"]
+    assert f"asked the remote {bound} times" in denied[0]["detail"]
+    assert result.spawned == 0 and result.minted == 0, result.as_json()
+    assert result.wave.push_denied["attempts"] == bound
+
+
+def test_a_claim_refused_once_then_accepted_spawns_its_child(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch,
+):
+    """The preflight's dry run passes (push 1); the claim of the new branch name is refused
+    as a read-only key (push 2) and accepted when asked again."""
+    counter = _flaky_origin(git_repo, tmp_path, deny={2})
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(until.observe, "emit", lambda ev, **kw: events.append((ev, kw)))
+    workspace = tmp_path / "ws"
+    planner, supervisor = _clients(workspace, clusters=1, workers=0)
+    result = run(
+        git_repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _s: None, empty_ticks=3,
+        limits=Limits(max_workers=1),
+    )
+    assert _asks(counter) >= 3
+    assert not [ev for ev, _ in events if ev in ("push_denied", "spawn_failed")], events
+    retried = [kw for ev, kw in events if ev == "git_remote_retry"]
+    assert retried and "refused the deploy key" in retried[0]["detail"], events
+    assert result.spawned == 1, result.as_json()

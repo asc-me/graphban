@@ -17,8 +17,16 @@ def lookup(db: Session, key: str) -> IdempotencyKey | None:
     return db.get(IdempotencyKey, key)
 
 
-def remember(db: Session, key: str, tool: str, resource_id: str) -> None:
+def remember(db: Session, key: str, tool: str, resource_id: str, *, commit: bool = True) -> None:
+    """Record ``key``.
+
+    ``commit=False`` leaves the row in the caller's transaction. ``create_item``
+    needs that: the key has to be published by the same commit as the item, or a
+    retry during the work after that commit sees the item and not the key
+    (GRPH-2788).
+    """
     if not key:
         return
     db.add(IdempotencyKey(key=key, tool=tool, resource_id=resource_id))
-    db.commit()
+    if commit:
+        db.commit()

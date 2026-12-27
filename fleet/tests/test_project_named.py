@@ -38,7 +38,7 @@ def test_a_client_with_a_project_names_it_on_every_call_unless_the_caller_did():
                  allowed=frozenset({"fleet_status", "propose_allocation"}), project_id="agentledger")
     c.fleet_status()
     c.propose_allocation(project_id="elsewhere")
-    assert sent == [("fleet_status", {"project_id": "agentledger"}),
+    assert sent == [("fleet_status", {"project_id": "agentledger", "view": "roster"}),
                     ("propose_allocation", {"project_id": "elsewhere"})]
 
 
@@ -46,7 +46,7 @@ def test_a_client_without_a_project_sends_none_as_before():
     sent: list = []
     c = Graphban("http://gb.invalid", "k", transport=httpx.MockTransport(_recording({}, sent)))
     c.fleet_status()
-    assert sent == [("fleet_status", {})]
+    assert sent == [("fleet_status", {"view": "roster"})]
     assert ALLOWED_TOOLS == frozenset({"fleet_status", "propose_allocation"}), "no widening rode along"
 
 

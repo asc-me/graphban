@@ -259,7 +259,8 @@ def push(db: Session, *, project_id: str, cloud_url: str = "", api_key: str = ""
         url, key = cloud_url, ""
     else:
         url, key = _target(db, cloud_url, api_key)
-    tail = (lambda: {}) if headers is not None else (lambda: _sync_tail(db, url, key))
+    tail = ((lambda: {}) if headers is not None
+            else (lambda: _sync_tail(db, url, key, project_id=project_id)))
 
     # Privacy (D8): a project can opt out of ever pushing its graph off-network.
     cfg = db.get(PlatformConfig, project_id)
@@ -571,6 +572,13 @@ def push_mapped(db: Session) -> list[dict]:
             db.commit()
     if any(r["status"] == "done" for r in results):
         refresh_missing_tags(db)
+    # The stack report goes after the other per-project pushes, once per mapped project, on
+    # every sync (GRPH-P155 S2). Its outcome rides that project's result; it never changes
+    # the project's own status.
+    stack = {s["project_id"]: s for s in _send_stack_on_sync(db, base, auth, rows)}
+    for r in results:
+        if r["project_id"] in stack:
+            r["stack"] = stack[r["project_id"]]
     return results
 
 
@@ -845,8 +853,33 @@ def _sync_choice_on_sync(db: Session) -> dict | None:
         return {"read": "error", "error": f"{type(e).__name__}: {e}"}
 
 
-def _sync_tail(db: Session, url: str, key: str) -> dict:
-    """Rule decisions, the org-view push, specs, then the digests. All run after any graph batches."""
+def _send_stack_on_sync(db: Session, base: str, auth: dict, rows: list) -> list[dict]:
+    """Each mapped project's stack report (GRPH-P155 S2). Never fatal to the sync: a failure
+    is named in the result and the next sync sends again."""
+    from app.services import stack_publish
+
+    try:
+        return stack_publish.send_reports(db, base, auth, rows)
+    except Exception as e:  # noqa: BLE001 — the other pushes already landed; never undo them
+        db.rollback()
+        return [{"project_id": r.local_project_id, "status": "error",
+                 "reason": f"{type(e).__name__}: {e}"} for r in rows]
+
+
+def _stack_rows_for_key(db: Session, project_id: str | None) -> list:
+    """The projects a sync-key box reports for: its mapped projects, else the one it is
+    syncing (a key is pinned to its console project, so it needs no project header)."""
+    rows = list(link_device.mappings(db).values())
+    if rows or not project_id:
+        return rows
+    from types import SimpleNamespace
+
+    return [SimpleNamespace(local_project_id=project_id, cloud_project_id=None)]
+
+
+def _sync_tail(db: Session, url: str, key: str, *, project_id: str | None = None) -> dict:
+    """Rule decisions, the org-view push, specs, then the digests. All run after any graph
+    batches; the stack report goes after the other per-project pushes."""
     out = {
         "rules": _pull_rules_on_sync(db, url, key),
         "box": _push_box_on_sync(db, url, key),
@@ -874,6 +907,8 @@ def _sync_tail(db: Session, url: str, key: str) -> dict:
     if decisions is not None:
         out["triage_decisions"] = decisions
     out["destination"] = _pull_destination_on_sync(db, url, key)
+    out["stack"] = _send_stack_on_sync(db, url, {"X-API-Key": key},
+                                       _stack_rows_for_key(db, project_id))
     # One push for this sync, including a rule version pulled above. The pull itself
     # does not push when it runs from here (`from_sync`), so a sync commits at most once.
     from app.services import sync_storage

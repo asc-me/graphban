@@ -24,7 +24,7 @@ from app.models import (
     CodeNode, ImportFinding, ImportRun, Item, Observation, RuleProposal, RuleSuggestionDismissal,
 )
 from app.services import observations as observations_svc
-from app.services import platform as platform_svc
+from app.services import projects as projects_svc
 from app.services import rule_pack
 from app.services import rule_toggles
 from app.services import rules as rules_svc
@@ -89,11 +89,27 @@ def _source(name: str, state: str, reason: str = "") -> dict:
             "reason": reason or None}
 
 
-def _fetch_pr_titles(repo: str) -> list[str]:
+def _holder_token(db: Session, project_id: str, repo: str) -> tuple[str, str]:
+    """`(token, "")` from whoever holds the GitHub key for `repo` — the same holder `ci_pull`
+    asks — or `("", reason)` naming why there is none (GRPH-2877). There is no unauthenticated
+    fallback: that budget is shared, and on a private repo it reads as "no pull requests"."""
+    from app.services import ci_pull
+
+    owner, _, name = repo.partition("/")
+    if not owner or not name:
+        return "", f"{repo!r} is not an owner/repo slug"
+    holder = ci_pull._github_token(db, project_id, owner, name)
+    if holder.problem or not holder.token:
+        return "", holder.problem or ci_pull.NO_TOKEN
+    return holder.token, ""
+
+
+def _fetch_pr_titles(repo: str, token: str) -> list[str]:
     """Titles of the repo's recent pull requests. Raises on any failure; the caller reports it."""
     r = httpx.get(f"https://api.github.com/repos/{repo}/pulls",
                   params={"state": "all", "per_page": 50}, timeout=_PR_FETCH_TIMEOUT,
-                  headers={"Accept": "application/vnd.github+json"})
+                  headers={"Accept": "application/vnd.github+json",
+                           "Authorization": f"Bearer {token}"})
     r.raise_for_status()
     return [str(p.get("title", "")) for p in r.json()]
 
@@ -133,11 +149,20 @@ def _from_code_graph(paths: list[str]) -> tuple[list[dict], dict]:
 
 
 def _from_github(db: Session, project_id: str) -> tuple[list[dict], dict]:
-    cfg = platform_svc.get_config(db, project_id)
-    if not cfg.github_connected or not cfg.github_repo:
+    # An installation granted onto the project, not the old account string (GRPH-P136).
+    repo = projects_svc.project_repo_slug(db, project_id, "github")
+    if not repo:
         return [], _source("github", "not_available", "not_connected")
     try:
-        titles = _fetch_pr_titles(cfg.github_repo)
+        token, problem = _holder_token(db, project_id, repo)
+    except Exception:  # noqa: BLE001 — an unreachable holder is a reason, not "no pattern"
+        logger.debug("github holder unreadable", exc_info=True)
+        return [], _source("github", "not_available", "holder_failed")
+    if problem:
+        # No token, no call: an empty title list would read as "no pattern" (GRPH-2877).
+        return [], _source("github", "not_available", problem)
+    try:
+        titles = _fetch_pr_titles(repo, token)
     except Exception:  # noqa: BLE001
         logger.debug("github PR titles unreadable", exc_info=True)
         return [], _source("github", "not_available", "fetch_failed")
@@ -150,7 +175,7 @@ def _from_github(db: Session, project_id: str) -> tuple[list[dict], dict]:
             f"{len(ticketed)} of {len(titles)} recent PR titles start with an item id. "
             "Saved, it is advisory context for agents.", "value",
             [{"text": f"{len(ticketed)} of {len(titles)} recent PRs start with `{prefix}-…`",
-              "source": "github", "link": f"https://github.com/{cfg.github_repo}/pulls"}],
+              "source": "github", "link": f"https://github.com/{repo}/pulls"}],
             value="{item_id}: {slug}", rule_id="gitops.pr_title_pattern"))
     return out, _source("github", "read")
 

@@ -37,6 +37,7 @@ from app.services import code_sync
 from app.services import events as events_svc
 from app.services import galaxy as galaxy_svc
 from app.services import gitops
+from app.services import installation_sync
 from app.services import link_device
 from app.services import project_sync_admin as project_admin
 from app.services import project_sync_lifecycle
@@ -316,6 +317,8 @@ def unlink_instance(db: Session = Depends(get_db), user: User = Depends(get_curr
     link_device.clear(db)
     code_sync.clear_link(db)
     kept = project_sync_lifecycle.keep_last_copy(db)
+    installation_sync.release_on_unlink(db)
+    db.commit()
     events_svc.record_user(db, user, action="unlink_cloud_sync", target_type="instance",
                            target_id="sync_link", meta={"specs_kept": kept})
     return _status(db, user)

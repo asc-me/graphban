@@ -78,15 +78,15 @@ def test_a_closed_unmerged_pr_is_absent_too(tmp_path, monkeypatch):
     assert [d["id"] for d in absent] == ["SA-558"]
 
 
-def test_an_unreachable_forge_with_an_unfetched_commit_stays_unknown(tmp_path, monkeypatch):
-    """The one case that may still spawn: nobody could say."""
+def test_an_unreachable_forge_with_an_unfetched_commit_holds(tmp_path, monkeypatch):
+    """GRPH-2891: nobody could say is not "merged". It used to be the one case that spawned."""
     repo = _repo(tmp_path)
     monkeypatch.setattr(propose_mod, "view", lambda *a, **kw: (None, "gh could not run"))
 
     absent, unknown = deps.check(Planner({"SA-556": [_dep()]}), "SA-556", repo, "main")
 
-    assert absent == []
-    assert [d["id"] for d in unknown] == ["SA-558"]
+    assert [d["id"] for d in absent] == ["SA-558"]
+    assert unknown == []
 
 
 def test_the_hold_names_the_pr_it_waits_on():
@@ -233,6 +233,52 @@ def test_a_still_unmerged_hold_stays(tmp_path, monkeypatch):
     until._recheck_holds(server, held, delegated, repo, "main")
 
     assert "SIB" in held and deps.is_hold(server.details["SIB"]["blocker"])
+
+
+def test_a_rate_limited_forge_does_not_spawn_and_lifts_once_it_answers(tmp_path, monkeypatch):
+    """GRPH-2891 at the drain. `gh` rate-limited: SIB is held (not delegated), and the next
+    cycle's recheck asks again and lifts it once the forge says MERGED.
+
+    Sabotage: put an unread merge state back in `unknown` → SIB is not held."""
+    repo = _repo(tmp_path)
+    monkeypatch.setattr(propose_mod, "view", lambda *a, **kw: (None, "API rate limit exceeded"))
+    server = _cluster_server()
+    held: dict[str, list[str]] = {}
+    delegated: set[str] = set()
+
+    seed, _code, _want = until._delegate_next(server, "GRPH-A1", "w", delegated, None,
+                                              repo=repo, base="main", held=held)
+
+    assert seed == "SEED" and "SIB" not in server.delegated
+    assert held == {"SIB": ["SA-558"]}
+    assert "could not be read" in server.details["SIB"]["blocker"]
+
+    until._recheck_holds(server, held, delegated, repo, "main")
+    assert "SIB" in held, "still unread: still held"
+
+    _forge(monkeypatch, "MERGED")
+    until._recheck_holds(server, held, delegated, repo, "main")
+    assert server.details["SIB"]["blocker"] == "" and held == {}
+
+
+def test_a_failed_related_work_does_not_spawn(tmp_path, monkeypatch):
+    """GRPH-2891: `related_work` raising for the only candidate delegates nothing."""
+    repo = _repo(tmp_path)
+    server = _cluster_server()
+    server.clusters = [{"items": ["SIB"]}]
+    real = server.call
+
+    def call(tool, **kw):
+        if tool == "related_work":
+            raise RuntimeError("reply too large")
+        return real(tool, **kw)
+
+    server.call = call
+    seed, _code, _want = until._delegate_next(server, "GRPH-A1", "w", set(), None,
+                                              repo=repo, base="main", held={})
+
+    assert seed is None and server.delegated == []
+    assert "reply too large" in server.details["SIB"]["blocker"]
 
 
 def test_a_hold_an_earlier_wave_wrote_is_adopted():

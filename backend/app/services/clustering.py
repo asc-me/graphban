@@ -10,7 +10,7 @@ import fnmatch
 import re
 
 from sqlalchemy import delete, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.models import Item, Link
 from app.services import items as items_svc
@@ -343,28 +343,64 @@ class ItemPool(list):
     links: dict[str, dict[str, set[str]]]
 
 
-def load_pool(db: Session, project_id: str | None) -> ItemPool:
-    pool = ItemPool(items_svc.list_items(db, project_id=project_id))
+def load_pool(db: Session, project_id: str | None,
+              linked_to: list[str] | None = None) -> ItemPool:
+    """The project's items and the links between them. `linked_to` narrows it to the items linked
+    to those ids (GRPH-2970): all an item with no touchpoints can relate to, since it shares
+    none."""
+    if linked_to is None:
+        pool = ItemPool(items_svc.list_items_done_light(db, project_id))
+        ids = [i.id for i in pool]
+    else:
+        pool, ids = ItemPool(), list(linked_to)
     pool.links = {}
-    ids = [i.id for i in pool]
     if ids:
         for lk in db.scalars(select(Link).where(or_(Link.a.in_(ids), Link.b.in_(ids)))).all():
             pool.links.setdefault(lk.a, {}).setdefault(lk.b, set()).add(lk.type)
             pool.links.setdefault(lk.b, {}).setdefault(lk.a, set()).add(lk.type)
+    if linked_to is not None and pool.links:
+        stmt = select(Item).options(
+            defer(Item.evidence), defer(Item.description), defer(Item.bounce_reason),
+        ).where(Item.id.in_(list(pool.links)))
+        if project_id:
+            stmt = stmt.where(Item.project_id == project_id)
+        pool.extend(db.scalars(stmt.order_by(Item.sort_order.asc(), Item.created_at.desc())))
     return pool
 
 
+# The columns a candidate row is never matched on and a small `related_work` row never
+# renders (GRPH-2964). A hub file's neighbourhood is hundreds of rows, and their evidence
+# alone measured 9.6 of 10.9 million characters; reading it only to drop it cost seconds.
+_HEAVY = (Item.evidence, Item.description, Item.bounce_reason)
+
+
+def _candidates_light(db: Session, project_id: str | None) -> list[Item]:
+    """`list_items`, same rows and order, with the heavy columns deferred. A row that is
+    rendered in full later (a dependency) loads them on first access."""
+    stmt = select(Item).options(*(defer(c) for c in _HEAVY))
+    if project_id:
+        stmt = stmt.where(Item.project_id == project_id)
+    stmt = stmt.order_by(Item.sort_order.asc(), Item.created_at.desc())
+    return list(db.scalars(stmt).all())
+
+
 def related_items(db: Session, item: Item, project_id: str | None,
-                  pool: list[Item] | None = None) -> list[dict]:
+                  pool: list[Item] | None = None, *, light: bool = False) -> list[dict]:
     """Items related to `item` by shared touchpoints and/or existing links, best-first.
 
     Returns [{item, score, shared, link_types}]. Touchpoint overlap weighs most; a dependency
-    link adds a strong base, any other link a small one.
+    link adds a strong base, any other link a small one. `light` (no pool only) reads the
+    candidates without their evidence, description or bounce reason.
     """
     a_tps = item.touchpoints or []
     links = pool.links.get(item.id, {}) if isinstance(pool, ItemPool) else _links_for(db, item.id)
     out = []
-    candidates = pool if pool is not None else items_svc.list_items(db, project_id=project_id)
+    if pool is not None:
+        candidates = pool
+    elif light:
+        candidates = _candidates_light(db, project_id)
+    else:
+        candidates = items_svc.list_items(db, project_id=project_id)
     for other in candidates:
         if other.id == item.id:
             continue
@@ -416,31 +452,63 @@ def next_cluster(
     return batch
 
 
-def sync_code_links(db: Session, item: Item, project_id: str | None = None) -> int:
+def sync_code_links(db: Session, item: Item, project_id: str | None = None, *,
+                    commit: bool = True) -> int:
     """Ensure a `code` link exists between `item` and every OPEN item sharing a touchpoint.
     Idempotent — skips pairs that already have any link. Returns the number created.
 
     Done items take no stored `code` link, on either end (GRPH-1068): linking to every finished
     item that ever touched a hub file gave one new item 178 links to history. `related_items`
-    reads overlap live, so finished work stays discoverable without the stored edge."""
-    if not item.touchpoints or item.status == "done":
-        return 0
-    from app.services import links as links_svc
+    reads overlap live, so finished work stays discoverable without the stored edge.
 
-    pid = project_id or item.project_id
-    already = set(_links_for(db, item.id).keys())
+    `commit=False` leaves the links flushed in the caller's transaction."""
+    return sync_code_links_many(db, [item], project_id=project_id, commit=commit)
+
+
+def sync_code_links_many(db: Session, items: list[Item], project_id: str | None = None, *,
+                         commit: bool = True) -> int:
+    """`sync_code_links` for several new items at once, reading the project once (GRPH-3139).
+
+    One read of the open items and one of the links already touching `items`, then every
+    link added in one flush. The single-item form wrote each link through `create_link`,
+    which committed it; every commit expired the session, so the next row of the project
+    list reloaded. A twelve-task decompose against a hub file made two thousand commits,
+    and on the server that was most of a five-minute `create`. Pairs are unordered: two
+    new items sharing a file get one link, its `a` the later of the two, as when they were
+    linked one by one."""
+    mine = [it for it in items if it.touchpoints and it.status != "done"]
+    if not mine:
+        return 0
+    by_project: dict[str, list[Item]] = {}
+    for it in mine:
+        by_project.setdefault(project_id or it.project_id, []).append(it)
+    ids = [it.id for it in mine]
+    linked: set[frozenset] = set()
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        for a, b in db.execute(select(Link.a, Link.b).where(
+                or_(Link.a.in_(chunk), Link.b.in_(chunk)))):
+            linked.add(frozenset((a, b)))
     created = 0
-    for other in items_svc.list_items(db, project_id=pid):
-        if other.id == item.id or other.id in already or other.status == "done":
-            continue
-        shared = shared_touchpoints(item.touchpoints, other.touchpoints or [])
-        if shared:
-            links_svc.create_link(
-                db, a=item.id, b=other.id, type_="code",
-                reason="shares " + ", ".join(shared[:3]),
-                confidence=min(1.0, 0.4 + 0.2 * len(shared)), project_id=pid,
-            )
-            created += 1
+    for pid, new in by_project.items():
+        pool = list(db.scalars(
+            select(Item).where(Item.project_id == pid, Item.status != "done")
+            .options(defer(Item.description), defer(Item.evidence), defer(Item.bounce_reason))
+            .order_by(Item.sort_order.asc(), Item.created_at.desc())))
+        for item in reversed(new):
+            for other in pool:
+                pair = frozenset((item.id, other.id))
+                if other.id == item.id or pair in linked:
+                    continue
+                shared = shared_touchpoints(item.touchpoints, other.touchpoints or [])
+                if shared:
+                    db.add(Link(project_id=pid, a=item.id, b=other.id, type="code",
+                                reason="shares " + ", ".join(shared[:3]),
+                                confidence=min(1.0, 0.4 + 0.2 * len(shared))))
+                    linked.add(pair)
+                    created += 1
+    if created:
+        db.commit() if commit else db.flush()
     return created
 
 

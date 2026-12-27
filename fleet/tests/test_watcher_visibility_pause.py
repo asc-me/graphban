@@ -10,6 +10,8 @@ import pytest
 
 from gbfleet import watcher
 
+REC = watcher.drain_record_name(watcher.PRD_APPROVED)
+
 
 class FakeView:
     def __init__(self, *prds):
@@ -17,6 +19,24 @@ class FakeView:
 
     def prds(self):
         return self._prds
+
+
+class Record:
+    """The watcher's one drain record (GRPH-2729), in memory."""
+
+    name = REC
+
+    def __init__(self):
+        self.scopes: list[str] = []
+
+    def prds(self):
+        return list(self.scopes)
+
+    def add(self, prd):
+        self.scopes.append(prd)
+
+    def remove(self, prd):
+        self.scopes.remove(prd)
 
 
 class Child:
@@ -33,27 +53,31 @@ PRD = {"id": "GRPH-P1", "status": "approved", "watcher_opt_in": True, "task_coun
 def test_start_and_idle_finish_each_notify_once(tmp_path):
     seen, started = [], []
 
-    def start(prd):
-        started.append(prd)
+    def start(rec, merge_prds=()):
+        started.append(rec)
         return Child(0)
 
     watcher.watch(FakeView(PRD), directory=tmp_path, start=start, every=1, sleep=lambda s: None,
-                  log=lambda m: None, announce=lambda kind, subject: seen.append((kind, subject)))
-    assert seen == [("started", "GRPH-P1"), ("idle", "GRPH-P1")]
+                  record=Record(), log=lambda m: None,
+                  announce=lambda kind, subject: seen.append((kind, subject)))
+    assert seen == [("started", REC), ("idle", REC)]
 
 
 def test_a_failed_drain_notifies_stuck(tmp_path):
     seen = []
-    watcher.watch(FakeView(PRD), directory=tmp_path, start=lambda prd: Child(3), every=1,
-                  sleep=lambda s: None, log=lambda m: None,
+    watcher.watch(FakeView(PRD), directory=tmp_path,
+                  start=lambda rec, merge_prds=(): Child(3), every=1,
+                  record=Record(), sleep=lambda s: None, log=lambda m: None,
                   announce=lambda kind, subject: seen.append((kind, subject)))
-    assert seen == [("started", "GRPH-P1"), ("stuck", "GRPH-P1")]
+    assert seen == [("started", REC), ("stuck", REC)]
 
 
 def test_paused_watcher_starts_nothing_and_logs_it(tmp_path):
     started, logs, seen = [], [], []
-    watcher.watch(FakeView(PRD), directory=tmp_path, start=lambda prd: started.append(prd),
-                  every=1, sleep=lambda s: None, log=logs.append, paused=lambda: True,
+    watcher.watch(FakeView(PRD), directory=tmp_path,
+                  start=lambda rec, merge_prds=(): started.append(rec),
+                  every=1, record=Record(), sleep=lambda s: None, log=logs.append,
+                  paused=lambda: True,
                   announce=lambda kind, subject: seen.append(kind))
     assert started == [] and seen == []
     assert any("paused" in line for line in logs)
@@ -73,13 +97,14 @@ def test_unreadable_pause_does_not_stop_the_watcher(tmp_path):
 
 def test_every_unpaused_cycle_reports_and_a_paused_one_does_not(tmp_path):
     reports = []
-    watcher.watch(FakeView(), directory=tmp_path, start=lambda prd: Child(0), every=1,
-                  sleep=lambda s: None, log=lambda m: None, report=lambda: reports.append(1))
+    watcher.watch(FakeView(), directory=tmp_path, start=lambda rec, merge_prds=(): Child(0),
+                  every=1, record=Record(), sleep=lambda s: None, log=lambda m: None,
+                  report=lambda: reports.append(1))
     assert reports == [1]
     reports.clear()
-    watcher.watch(FakeView(), directory=tmp_path, start=lambda prd: Child(0), every=1,
-                  sleep=lambda s: None, log=lambda m: None, paused=lambda: True,
-                  report=lambda: reports.append(1))
+    watcher.watch(FakeView(), directory=tmp_path, start=lambda rec, merge_prds=(): Child(0),
+                  every=1, record=Record(), sleep=lambda s: None, log=lambda m: None,
+                  paused=lambda: True, report=lambda: reports.append(1))
     assert reports == []
 
 
@@ -90,9 +115,9 @@ def test_a_report_that_does_not_land_does_not_stop_the_cycle(tmp_path):
         raise RuntimeError("server down")
 
     watcher.watch(FakeView(PRD), directory=tmp_path,
-                  start=lambda prd: (started.append(prd), Child(0))[1], every=1,
-                  sleep=lambda s: None, log=logs.append, report=boom)
-    assert started == ["GRPH-P1"]
+                  start=lambda rec, merge_prds=(): (started.append(rec), Child(0))[1], every=1,
+                  record=Record(), sleep=lambda s: None, log=logs.append, report=boom)
+    assert started == [REC]
     assert any("cycle report did not land" in line for line in logs)
 
 

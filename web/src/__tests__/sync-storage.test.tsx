@@ -153,6 +153,30 @@ describe("Sync storage panel on Specs (GRPH-1320)", () => {
     expect(within(panel()).getByRole("button", { name: "Open sync report" })).toBeDisabled();
   });
 
+  it("a default blob directory not created yet says when it is created, not that it cannot be read", async () => {
+    syncStorage.mockImplementation(async () =>
+      status({
+        blob_dir: { path: "/data/sync/blobs", configured: false, ok: true, writable: true, error: "", created_on_first_store: true },
+      }),
+    );
+    renderList();
+    const blobs = await screen.findByTestId("fact-blobs");
+    expect(blobs).toHaveTextContent("it is created when the first file is stored");
+    expect(blobs).not.toHaveTextContent(/cannot read|readable/);
+  });
+
+  it("a blob directory the box cannot use is still a failure with its reason", async () => {
+    syncStorage.mockImplementation(async () =>
+      status({
+        blob_dir: { path: "/mnt/blobs", configured: true, ok: false, writable: false, error: "does not exist on this box", created_on_first_store: false },
+      }),
+    );
+    renderList();
+    const blobs = await screen.findByTestId("fact-blobs");
+    expect(blobs).toHaveTextContent("cannot read: does not exist on this box");
+    expect(blobs).not.toHaveTextContent("first file is stored");
+  });
+
   it("an unavailable index says why and does not hide the ledger rows", async () => {
     syncStorage.mockImplementation(async () =>
       status({ index: { available: false, reason: "the index cannot be read: OperationalError", chunks: null, mode: null } }),
@@ -208,7 +232,7 @@ describe("Sync storage panel on Specs (GRPH-1320)", () => {
     expect(await screen.findByTestId("row-sync-P-1")).toHaveTextContent("conflict");
     await userEvent.click(within(panel()).getByRole("button", { name: "Run sync" }));
     await waitFor(() => expect(screen.getByTestId("row-sync-P-1")).toHaveTextContent("in sync"));
-    expect(runSyncStorage).toHaveBeenCalledWith("core");
+    expect(runSyncStorage).toHaveBeenCalledWith("core", undefined); // a plain run exports nothing over a store edit
     expect(screen.getByTestId("last-run")).toHaveTextContent("export failed; the ledger was left as it was");
   });
 
@@ -218,6 +242,54 @@ describe("Sync storage panel on Specs (GRPH-1320)", () => {
     await userEvent.click(within(panel()).getByRole("button", { name: "Open sync report" }));
     expect(await screen.findByTestId("conflict-page")).toHaveTextContent("/prds/conflict/P-1");
     expect((lastState as { report: { conflicts: string[] } }).report.conflicts).toEqual(["P-1"]);
+  });
+
+  it("lists a file changed in the store as not imported, and exports it again only on a choice (GRPH-3022)", async () => {
+    const changed = {
+      path: "references/Audit.md", id: "DOC-1", kind: "reference", title: "Audit", version: 1,
+      ledger_hash: "aaa", file_hash: "bbb", error: "", state: "changed in the store, not imported" as const,
+    };
+    syncStorage.mockImplementation(async () => status({ report: { ...conflictReport, store_changed: [changed] } }));
+    runSyncStorage.mockImplementation(async () =>
+      status({ report: { ...conflictReport, store_changed: [] }, run: { ...conflictReport, store_changed: [] } }),
+    );
+    renderList();
+    const list = await screen.findByTestId("store-changed");
+    expect(list).toHaveTextContent("references/Audit.md");
+    expect(list).toHaveTextContent("changed in the store, not imported");
+    expect(runSyncStorage).not.toHaveBeenCalled();
+    await userEvent.click(within(list).getByRole("button", { name: "Export again" }));
+    await waitFor(() => expect(runSyncStorage).toHaveBeenCalledWith("core", ["references/Audit.md"]));
+    await waitFor(() => expect(screen.queryByTestId("store-changed")).not.toBeInTheDocument());
+  });
+
+  it("names the local adapter and no endpoint or bucket (GRPH-3018)", async () => {
+    syncStorage.mockImplementation(async () => status({ store: { adapter: "local" } }));
+    renderList();
+    const fact = await screen.findByTestId("fact-store");
+    expect(fact).toHaveTextContent("local folders");
+    expect(fact).not.toHaveTextContent("endpoint");
+    expect(fact).not.toHaveTextContent("bucket");
+  });
+
+  it("names s3 with its endpoint and bucket (GRPH-3018)", async () => {
+    syncStorage.mockImplementation(async () =>
+      status({ store: { adapter: "s3", endpoint: "https://s3.example.test:9000", bucket: "specs-bucket" } }),
+    );
+    renderList();
+    const fact = await screen.findByTestId("fact-store");
+    expect(fact).toHaveTextContent("S3-compatible store");
+    expect(within(fact).getByText("endpoint").nextElementSibling).toHaveTextContent("https://s3.example.test:9000");
+    expect(within(fact).getByText("bucket").nextElementSibling).toHaveTextContent("specs-bucket");
+    expect(fact).toHaveTextContent("the blob directory below is not used");
+    expect(fact).not.toHaveTextContent("local folders");
+  });
+
+  it("a payload that does not name the store is not reported, not local (GRPH-3018)", async () => {
+    renderList();
+    const fact = await screen.findByTestId("fact-store");
+    expect(fact).toHaveTextContent("not reported by this box");
+    expect(fact).not.toHaveTextContent("local folders");
   });
 
   it("a missing destination is not reported, not unconfigured", async () => {

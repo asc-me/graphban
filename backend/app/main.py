@@ -1,12 +1,13 @@
 import asyncio
 import pathlib
+import re
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from sqlalchemy import text
+from sqlalchemy import event, text
 from starlette.routing import Match
 
 import logging
@@ -98,6 +99,18 @@ async def lifespan(app: FastAPI):
             finally:
                 db.close()
 
+        # SQLite create_all never runs 0301's stamp; start the unowned window here so a
+        # key minted before owners still authenticates on the day this ships (GRPH-2722).
+        db = SessionLocal()
+        try:
+            from app.security.apikey import stamp_unowned_idle_windows
+
+            stamp_unowned_idle_windows(db)
+        except Exception:  # noqa: BLE001
+            logger.warning("unowned idle window stamp failed", exc_info=True)
+        finally:
+            db.close()
+
     # The installed rule pack (GRPH-1329): every worker re-verifies and registers it, since
     # the library is per-process. Never fatal: a pack that no longer verifies is refused with
     # its reason (shown in the Library group) and the server serves without it.
@@ -161,6 +174,27 @@ async def lifespan(app: FastAPI):
     except Exception:  # noqa: BLE001
         logger.warning("llm span retention pass failed; spans keep accumulating until "
                        "the next boot", exc_info=True)
+
+    # The build-flow stage record (GRPH-2978), each step guarded alone so neither one's
+    # failure skips the other. The backfill reads the event log once per box, before serving
+    # so no request writes a live row while an item's history is being derived; later boots
+    # find its marker. The boot lock keeps two workers from both deriving the same history.
+    from app.services import flow_stages as flow_stages_svc
+
+    try:
+        with leader.boot_lock(), SessionLocal() as _fdb:
+            derived = flow_stages_svc.backfill_once(_fdb)
+        if derived:
+            logger.info("flow stages: derived %s row(s) from the event log", derived)
+    except Exception:  # noqa: BLE001
+        logger.warning("flow stage backfill failed; history before the recorder reads as not "
+                       "measured until a later boot completes it", exc_info=True)
+    try:
+        with SessionLocal() as _fdb:
+            flow_stages_svc.purge_expired(_fdb)
+    except Exception:  # noqa: BLE001
+        logger.warning("flow stage retention pass failed; expired rows stay until the next "
+                       "boot", exc_info=True)
 
     # GRPH-55's deferral, evaluated (GRPH-540). It parked real scaling work behind a precise
     # trigger — first project over ~5k items — and nothing checked it, so the condition could
@@ -341,6 +375,26 @@ async def lifespan(app: FastAPI):
         leader.release_background_leader()
 
 
+def _loop_session(name: str):
+    """A session for one background pass, named for the loop that owns it (GRPH-2797).
+
+    On Postgres every transaction it opens sets `application_name` to `graphban:<name>`, so
+    `pg_stat_activity` names the loop behind a long or idle transaction instead of showing
+    one more anonymous backend. `SET LOCAL` ends with the transaction: the pooled connection
+    goes back unnamed, and the request that takes it next is not blamed for a loop's work.
+    """
+    db = SessionLocal()
+    db.info["application_name"] = f"graphban:{name}"
+    event.listen(db, "after_begin", _name_transaction)
+    return db
+
+
+def _name_transaction(session, _transaction, connection) -> None:
+    if connection.dialect.name == "postgresql":
+        connection.exec_driver_sql(
+            f"SET LOCAL application_name = '{session.info['application_name']}'")
+
+
 def _one_background_pass() -> int:
     """One pass of the background work, session included. Runs inside a worker thread.
 
@@ -354,7 +408,7 @@ def _one_background_pass() -> int:
     """
     from app.services import credential_retry, reindex
 
-    db = SessionLocal()
+    db = _loop_session("credential_retry")
     try:
         did = credential_retry.run_once(db)
         try:
@@ -369,7 +423,7 @@ def _one_background_pass() -> int:
 def _plan_grant_pass(startup: bool) -> None:
     from app.services import plan_grant
 
-    db = SessionLocal()
+    db = _loop_session("plan_grant")
     try:
         plan_grant.refresh_if_due(db, startup=startup)
     finally:
@@ -379,20 +433,43 @@ def _plan_grant_pass(startup: bool) -> None:
 def _question_sweep_pass() -> None:
     from app.services import waits as waits_svc
 
-    db = SessionLocal()
+    db = _loop_session("question_sweep")
     try:
         waits_svc.sweep_questions(db)
+    finally:
+        db.close()
+    # GRPH-P137: idle keys ride the same leader-only timer, in their own session — revoke
+    # what lapsed and tell a person- or org-key's owner 7 days ahead. A failure is logged.
+    from app.security import apikey as apikey_sec
+
+    db = _loop_session("idle_key_sweep")
+    try:
+        apikey_sec.sweep_idle(db)
+    except Exception:  # noqa: BLE001
+        logger.warning("idle key sweep failed", exc_info=True)
     finally:
         db.close()
     # GRPH-P104 S5: the PRD-link stale alert rides the same leader-only timer, in its own
     # session; its failure is logged and never stops the question sweep.
     from app.services import oversight as oversight_svc
 
-    db = SessionLocal()
+    db = _loop_session("prd_link_sweep")
     try:
         oversight_svc.sweep(db)
     except Exception:  # noqa: BLE001
         logger.warning("prd link stale sweep failed", exc_info=True)
+    finally:
+        db.close()
+    # GRPH-2859: a GitLab project token this box handed out is revoked at GitLab when its
+    # window ends — GitLab's own expiry is a date, so nothing else ends it inside the hour.
+    # Same leader-only timer, own session; a failure is logged and the next pass tries again.
+    from app.services import gitlab as gitlab_svc
+
+    db = _loop_session("gitlab_token_revoke")
+    try:
+        gitlab_svc.revoke_due(db)
+    except Exception:  # noqa: BLE001
+        logger.warning("gitlab minted-token revoke sweep failed", exc_info=True)
     finally:
         db.close()
 
@@ -412,7 +489,7 @@ async def _question_sweep_loop() -> None:
 def _tls_sync_pass() -> None:
     from app.services import tls_ca
 
-    db = SessionLocal()
+    db = _loop_session("tls_sync")
     try:
         tls_ca.sync_leaf(db)
     finally:
@@ -437,7 +514,7 @@ def _project_sync_flush_pass() -> int:
 
     from app.services import project_sync_flush as flush
 
-    db = SessionLocal()
+    db = _loop_session("project_sync_flush")
     try:
         return flush.flush_once(db, now=datetime.now(timezone.utc))
     finally:
@@ -449,7 +526,7 @@ def _proposal_poll_pass() -> None:
 
     from app.services import project_sync_proposals as proposals
 
-    db = SessionLocal()
+    db = _loop_session("proposal_poll")
     try:
         proposals.run_due(db, datetime.now(timezone.utc))
     finally:
@@ -474,7 +551,7 @@ def _ci_pull_pass() -> None:
     """One GitHub check-run pull, session included. Runs inside a worker thread (GRPH-535)."""
     from app.services import ci_pull
 
-    db = SessionLocal()
+    db = _loop_session("ci_pull")
     try:
         ci_pull.run_once(db)
     finally:
@@ -485,7 +562,7 @@ def _registration_send_pass() -> None:
     """One registration outbox drain, session included (GRPH-2108)."""
     from app.services import registration
 
-    db = SessionLocal()
+    db = _loop_session("registration_send")
     try:
         registration.send_due(db)
     finally:
@@ -508,7 +585,7 @@ def _registration_forward_pass() -> None:
     """One intake → sheet/audience forward, session included (GRPH-2115)."""
     from app.services import registration_intake
 
-    db = SessionLocal()
+    db = _loop_session("registration_forward")
     try:
         registration_intake.forward_due(db)
     finally:
@@ -648,7 +725,7 @@ def _one_log_export_pass() -> int:
     """
     from app.services import logexport
 
-    db = SessionLocal()
+    db = _loop_session("log_export")
     try:
         return logexport.run_once(db)
     finally:
@@ -677,7 +754,7 @@ def _one_memory_judge_pass() -> int:
     for the reason `_one_background_pass` does (GRPH-535)."""
     from app.services import memory as mem_svc
 
-    db = SessionLocal()
+    db = _loop_session("judge_refresh")
     try:
         return mem_svc.run_judge_refresh(db)
     finally:
@@ -701,7 +778,7 @@ def _one_auto_update_pass() -> dict:
     """One tick, session included. Runs inside a worker thread (GRPH-535)."""
     from app.services import auto_update
 
-    db = SessionLocal()
+    db = _loop_session("auto_update")
     try:
         return auto_update.tick(db)
     finally:
@@ -820,7 +897,12 @@ from app.routers import me_alerts as me_alerts_routes  # noqa: E402
 app.include_router(me_alerts_routes.router, prefix=API)
 from app.routers import https as https_routes  # noqa: E402
 app.include_router(https_routes.router, prefix=API)
+# OAuth discovery for the MCP endpoint (GRPH-3068, P148): the RFC 9728 / RFC 8414 documents
+# live under the root `/.well-known/`, so this router has no /api prefix.
+from app.routers import oauth as oauth_routes  # noqa: E402
+app.include_router(oauth_routes.router)
 app.include_router(projects.router, prefix=API)
+app.include_router(projects.links_router, prefix=API)
 app.include_router(items.router, prefix=API)
 from app.routers import lines as lines_routes  # noqa: E402
 app.include_router(lines_routes.router, prefix=API)
@@ -840,6 +922,8 @@ app.include_router(analytics.router, prefix=API)
 app.include_router(usage.router, prefix=API)
 app.include_router(platform.router, prefix=API)
 app.include_router(rules.router, prefix=API)
+from app.routers import flow as flow_routes  # noqa: E402
+app.include_router(flow_routes.router, prefix=API)
 # Deployment settings with no project to be scoped by (PRD-47 S15). Aliased because the
 # module name `settings` is already this process's configuration object, and shadowing it
 # here would turn every `settings.foo` below into an AttributeError at import time.
@@ -901,15 +985,45 @@ from app.services import ci_pull as ci_pull_svc  # noqa: E402 — GRPH-1822
 from app.services import upstream as upstream_svc  # noqa: E402 — GRPH-1982
 
 
+def _collation_health(s) -> dict:
+    """Whether the operating system still sorts text the way this database's indexes were
+    built (GRPH-3082). A Postgres image update can move glibc under an existing volume;
+    Postgres then warns in each session and rebuilds nothing.
+
+    Reads only. The repair takes a backup and locks every index, so it is a person's step:
+    docs/deploy.md, "Collation version mismatch". `state`:
+      match / mismatch  both versions are known and compared
+      not_applicable    SQLite, or a Postgres locale that carries no version (C, POSIX)
+      unknown           one version is missing or the read failed. Not a clean result.
+    The versions are named only on a mismatch: this endpoint is unauthenticated."""
+    try:
+        if s.get_bind().dialect.name != "postgresql":
+            return {"state": "not_applicable"}
+        recorded, actual = s.execute(text(
+            "SELECT datcollversion, pg_database_collation_actual_version(oid) "
+            "FROM pg_database WHERE datname = current_database()")).one()
+    except Exception:  # noqa: BLE001 — health must never raise; Postgres < 15 has no such column
+        return {"state": "unknown"}
+    if recorded is None and actual is None:
+        return {"state": "not_applicable"}
+    if recorded is None or actual is None:
+        return {"state": "unknown"}
+    if recorded == actual:
+        return {"state": "match"}
+    return {"state": "mismatch", "database_version": recorded, "system_version": actual}
+
+
 @app.get("/health")
 def health():
     """Liveness + release identity. Always HTTP 200 while the process is up (so the
     container healthcheck tracks the API, not the DB); `db` reports readiness, and
     `version`+`git_sha` tell you exactly what revision is running (see docs/deploy.md)."""
     db_ok = True
+    collation = {"state": "unknown"}
     try:
         with SessionLocal() as s:
             s.execute(text("SELECT 1"))
+            collation = _collation_health(s)
     except Exception:  # noqa: BLE001 — health must never raise
         db_ok = False
     # Local import, looked up at call time: `gban doctor` reads the channel here
@@ -922,6 +1036,9 @@ def health():
         "version": __version__,
         "git_sha": settings.resolved_git_sha,
         "db": "ok" if db_ok else "down",
+        # GRPH-3082. `status` stays "ok" on a mismatch: the box serves, and a caller that
+        # waits for "ok" after an update must not hang on a repair only a person can run.
+        "db_collation": collation,
         # Embedding readiness (AL-248). The startup check already warns on a stub embedder
         # in hosted mode — but stdout is not a surface anyone watches, and the hosted
         # instance ran for days on stub embeddings with that warning scrolling past in the
@@ -989,6 +1106,34 @@ SPA_SECURITY_HEADERS = {
     "Content-Security-Policy": "frame-ancestors 'self' https:",
 }
 
+#: The MCP client approval page (GRPH-3070) may not be framed by any site: a frame would let
+#: another page lay it under its own content and trick a click on Approve. Only that page;
+#: every other page keeps `SPA_SECURITY_HEADERS`, which the roadmap embed needs.
+UNFRAMED_PAGE = "/oauth/authorize"
+_SLASHES = re.compile(r"/{2,}")
+
+
+def unframed(path: str) -> bool:
+    """Is this address one the web app routes to the approval page?
+
+    The app's router matches without regard to case, with any number of trailing slashes,
+    and after percent-decoding, so an exact compare is bypassed by `/OAuth/Authorize`,
+    `/oauth/authorize//` or `/oauth/authoriz%65`: each rendered the page with the embed
+    policy. So decide on the normalised path. It also collapses repeated slashes and decodes
+    once more than the server already has, which covers more than the router matches: the
+    strict header on a page that turns out not to be the approval page costs nothing, and
+    the embed policy on one that is costs the click.
+    """
+    from urllib.parse import unquote
+
+    return _SLASHES.sub("/", unquote(path)).lower().rstrip("/") == UNFRAMED_PAGE
+
+
+UNFRAMED_HEADERS = {
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+}
+
 #: nginx `location /assets/` and `location /` — asserted against the template in tests.
 SPA_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
 SPA_SHELL_CACHE_CONTROL = "no-cache"
@@ -1046,9 +1191,12 @@ def _mount_spa(application: FastAPI, dist: pathlib.Path) -> None:
     @application.middleware("http")
     async def _security_headers(request, call_next):
         response = await call_next(request)
+        path = request.url.path
+        if unframed(path):
+            for name, value in UNFRAMED_HEADERS.items():
+                response.headers[name] = value
         for name, value in SPA_SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
-        path = request.url.path
         if path.startswith("/assets/"):
             response.headers.setdefault("Cache-Control", SPA_ASSET_CACHE_CONTROL)
         elif not path.startswith("/api/"):

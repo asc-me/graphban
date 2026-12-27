@@ -160,6 +160,7 @@ def test_a_failing_actions_job_still_bounces(monkeypatch):
     assert tool == "bounce"
     assert "fleet-tests" in args["reason"]
     assert args["reason"].startswith(until.CI_RED_BOUNCE)
+    assert args.get("failure_class") == "delivery"
 
 
 def test_a_required_external_check_still_bounces(monkeypatch):

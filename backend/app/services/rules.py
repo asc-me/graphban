@@ -161,6 +161,34 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "Tasks are filed from a PRD only once it has earned approval.",
          "enforced", _src("app/services/prds.py", "DecomposeRequiresApproval"), "code",
          risk="standard"),
+    Rule("gate.shard_weight_refresh", "build",
+         "The CI gate key files only the shard-weight refresh",
+         "Filing the shard-weight refresh item needs the gate scope, and the swamp CI "
+         "gate key may find or file only that item. A planner key stays out of GitHub "
+         "(GRPH-2771).",
+         "enforced", _src("app/mcp_server.py", "Refused"), "code", risk="standard"),
+    Rule("outside_review.request_refused", "review",
+         "An outside review request names a real pull request",
+         "request_review refuses an address that is not a GitHub pull request, a request with "
+         "no acceptance points (showing the shape to send), a repository the box cannot read, "
+         "a repository that is not the project's own and a pull request from a fork, naming "
+         "which (GRPH-3048, GRPH-3049).",
+         "enforced", _src("app/services/outside_review.py", "request_review"), "code",
+         risk="standard"),
+    Rule("review.no_ci_run_recorded", "review",
+         "No CI: the sign-off records a run of the named test command",
+         "On a project a person marked as having no CI, a sign-off is refused without the "
+         "reviewer's run of the project's test command at the attested commit (a test receipt "
+         "naming the command, 0 failed). The run is stored as the reviewer's own "
+         "attestation, never as suite_green; with the setting off, suite_green is required "
+         "as before (GRPH-3052).",
+         "enforced", _src("app/services/fleet.py", "_no_ci_gate"), "code", risk="high"),
+    Rule("review.not_checked_settled", "review",
+         "A point marked not checked waits for a person",
+         "A reviewer marks a point it could not check (an Apple test on a Linux reviewer) as "
+         "not checked; the sign-off is refused until a signed-in person settles each such "
+         "point (GRPH-3052).",
+         "enforced", _src("app/services/fleet.py", "_no_ci_gate"), "code", risk="high"),
     Rule("spec.remote_is_read_only", "plan", "Another deployment's spec is read-only",
          "A spec whose home is another deployment is shown here but cannot be decomposed; "
          "the refusal names its home box.",
@@ -218,10 +246,70 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "first; a repository GitHub could not be asked about is `unknown`, not this refusal.",
          "enforced", _src("app/routers/settings.py", "check_github_app_reach"), "code",
          scope="org", risk="standard"),
+    Rule("installation.unsupported_read_only", "build",
+         "A connector this version does not know is read-only",
+         "A cached catalog row whose connector this box does not know is shown read-only and "
+         "labelled as unsupported. A local save over it is refused, naming the connector, "
+         "even one that names a connector the box does know: the box never turns the "
+         "console's row into one it can mint for.",
+         "enforced", _src("app/routers/settings.py", "save_installation"), "code",
+         scope="org", risk="standard"),
+    Rule("installation.origin_installation_required", "build",
+         "Only the Origin App's key acts as the installation",
+         "The Origin connector is an Origin App installed in the customer's namespace; the "
+         "holder stores the app's Ed25519 private key and mints `oit_` tokens with it. A user "
+         "API key or a team admin key acts as a person or a team, not as the installation, so "
+         "it is refused at install and nothing is stored.",
+         "enforced", _src("app/routers/settings.py", "_install_origin_app"), "code",
+         scope="org", risk="standard"),
+    Rule("installation.origin_test_mint", "build",
+         "An Origin install mints one test token before anything is saved",
+         "Origin verifies the app JWT against the public key it kept, so the holder proves "
+         "the uploaded key by minting one test token with it before it saves the "
+         "installation. A test mint that fails saves no installation and no key, and the "
+         "refusal names Origin's error. A box-held Origin installation is not saved without "
+         "its App key either: that would be an installation no test mint ever proved.",
+         "enforced", _src("app/routers/settings.py", "_install_origin_app"), "code",
+         scope="org", risk="standard"),
+    Rule("installation.gitlab_rotation_needs_fingerprint", "build",
+         "Rotating the GitLab token names the current one",
+         "The box holds the GitLab service account's token encrypted and shows only its "
+         "fingerprint and expiry. Rotation is refused unless the caller names the stored "
+         "token's fingerprint, so a stale page or a second person cannot replace a token they "
+         "have not seen; nothing changes on a refusal.",
+         "enforced", _src("app/routers/settings.py", "rotate_gitlab_token"), "code",
+         scope="org", risk="standard"),
+    Rule("installation.gitlab_service_account_only", "build",
+         "The GitLab connector takes only a service account's token",
+         "The GitLab connector is a service account on the top-level group. GitLab's answer "
+         "to `GET /user` says which kind of token was pasted: a group access token, a project "
+         "access token or a person's PAT is refused at consent and at a pasted rotation, the "
+         "refusal names the kind offered, and nothing is written.",
+         "enforced", _src("app/routers/settings.py", "store_gitlab_token"), "code",
+         scope="org", risk="standard"),
+    Rule("installation.gitlab_consent_complete", "build",
+         "The GitLab consent names the group, the projects and the token",
+         "The box-held GitLab consent form refuses a submit with the top-level group, the "
+         "projects or the service-account token missing, names the missing field, and does "
+         "not ask GitLab. There is no token-format check: GitLab's answer is the validation.",
+         "enforced", _src("app/routers/settings.py", "gitlab_consent"), "code",
+         scope="org", risk="standard"),
+    Rule("installation.gitlab_consent_membership", "build",
+         "The GitLab consent saves nothing for a project the account is not a member of",
+         "Before the box-held GitLab consent saves, GitLab is asked whether the service account "
+         "is a member of each named project. A project GitLab says it is not a member of is "
+         "refused, naming that project, and nothing is saved.",
+         "enforced", _src("app/routers/settings.py", "gitlab_consent"), "code",
+         scope="org", risk="standard"),
     Rule("sync.publish_to_org_needs_admin", "build", "Publish to org needs a project admin",
          "Turning a project's publish-to-org switches (specs, item digests) off or on is done by "
          "its owner or an admin, not by any member.",
          "enforced", _src("app/routers/projects.py", "set_publish_to_org"), "code",
+         risk="standard"),
+    Rule("audit_export.needs_admin", "build", "The auditor export needs a project admin",
+         "Downloading a project's auditor export (who built, reviewed and checked each merged "
+         "change) is done by its owner or an admin, not by any member.",
+         "enforced", _src("app/routers/projects.py", "get_audit_export"), "code",
          risk="standard"),
     Rule("prd.watcher_opt_in_owner_or_admin", "build",
          "A PRD's watcher opt-in is set by its owner or a project admin",
@@ -273,11 +361,22 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "the linking project may edit its description, acceptance and touchpoints, withdraw "
          "it, or add a note. Once that project claims it, or the item leaves backlog and next, "
          "only a note. It never sets status, and an item it did not file stays refused. A "
-         "claim, review, sign-off or PRD edit is refused, naming the link and the tool. A "
+         "claim, review, sign-off or edit of a PRD it neither filed nor is joined to is "
+         "refused, naming the link and the tool. A "
          "removed link refuses a read or a filing with the gone sentence; an update after "
          "removal stays the scope sentence. An adopted link rule on the linking project "
          "narrows that reach and never widens it; an act outside the adopted allow list "
-         "is refused naming that rule (GRPH-2577, GRPH-2578, GRPH-2580).",
+         "is refused naming that rule. A fix can be filed in either direction: the linked "
+         "project may file a fix on the linking project, read it back and add a note, edit "
+         "or withdraw it until that project claims it, and reach nothing else of it. A draft "
+         "PRD can be filed in either direction with create_prd: the filing project may read "
+         "it back, and withdraw it until the receiving project takes it up. In either "
+         "direction, the filing project, or a project whose own PRD is joined to it by an "
+         "accepted PRD link, may edit a PRD's title and body until it is approved; once it "
+         "is taken up, a body edit names one section and carries the current base_hash. An "
+         "approved, closed or rebaselined PRD is a fix or a new PRD. Across the link nobody "
+         "sets status, grills, approves, decomposes, closes or requests a rebaseline "
+         "(GRPH-2577, GRPH-2578, GRPH-2580, GRPH-2806, GRPH-2914, GRPH-3115).",
          "enforced", _src("app/security/authz.py", "through_link"), "code",
          risk="standard"),
     Rule("setup.posture_needs_instance_admin", "build", "The instance posture needs an instance admin",
@@ -289,12 +388,84 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "Rotate refuses a revoked key, a link key (relink instead), a fleet-wave key (End wave) "
          "and a key a gban command minted and stored (rerun that command).",
          "enforced", _src("app/routers/apikeys.py", "rotate_key"), "code", risk="standard"),
+    Rule("keys.renew_only_an_idled_out_key", "build", "Only an idled-out agent key is renewed",
+         "Renewal mints a successor from the caller's session for a session-owned key that "
+         "idled out. A live key is never rotated; a key revoked by sign-out, owner ending or "
+         "a person, a person's or the org's key, and a key already renewed are refused "
+         "(GRPH-P137, GRPH-2721).",
+         "enforced", _src("app/routers/apikeys.py", "renew_key"), "code", risk="standard"),
+    Rule("keys.fleet_mint_within_asking_key", "build",
+         "A key mints a fleet key only within what it holds",
+         "An API key that asks for a fleet key gets no role and no scope it does not hold "
+         "itself, and a fleet wave key cannot mint at all. The minted key keeps the asking "
+         "key's owner, its PRD limit and its expiry (GRPH-2779).",
+         "enforced", _src("app/services/fleet.py", "FleetMintRefused"), "code",
+         risk="standard"),
     Rule("keys.prd_limited", "build", "A key limited to one PRD claims only that PRD's work",
          "A key minted with prd_id is pinned to the PRD's project, its agents claim and review "
          "only that PRD's items, it writes (update_item, bounce, sign_off, release_item, "
          "link_items, heartbeat) only that PRD's items and never moves an item to another "
          "PRD, and it may not act as an agent registered on another key.",
          "enforced", _src("app/security/authz.py", "require_prd_key_caller"), "code",
+         risk="standard"),
+    Rule("keys.review_seat_limited", "build",
+         "A review-seat key reviews only its own item, on its own seat",
+         "A key minted with review_seat and item (by the credential that minted that "
+         "review-only seat) registers only on that seat, then reads only that item and its "
+         "PRD, claims only that item's review, heartbeats, reports usage, and signs off or "
+         "bounces only that item. Every other tool and every route but /api/mcp and the "
+         "start-up routes of gbfleet up is refused by name, and the key dies with its seat "
+         "(GRPH-3087).",
+         "enforced", _src("app/security/authz.py", "_review_refused"), "code",
+         risk="standard"),
+    Rule("keys.signin_core_tools", "build",
+         "A signed-in client gets the core tools and no fleet role",
+         "The credential an MCP sign-in mints holds no planner or worker role. It cannot join "
+         "a fleet, claim work, sign off work or send work back: register_agent, claim_next, "
+         "next_cluster, claim_cluster, claim_review, sign_off, bounce, release_item, delegate "
+         "and every role-gated tool are left out of its tool list and refused by name, and "
+         "update_item may not write done or the branch for it (GRPH-3073).",
+         "enforced", _src("app/services/fleet.py", "_signin_refused"), "code",
+         risk="standard"),
+    Rule("keys.signin_approval", "build",
+         "Only a signed-in person approves an MCP client",
+         "Approving an MCP sign-in needs a person signed in to the web app: an API key, as "
+         "X-API-Key or Bearer, is refused by name (GRPH-3070).",
+         "enforced", _src("app/routers/oauth.py", "_signed_in_person"), "code",
+         risk="standard"),
+    Rule("keys.signin_write_needs_write", "build",
+         "A person gives an MCP client write access only where they can write",
+         "Approving an MCP client read and write is refused on a project the approving person "
+         "cannot write to; read-only is still open to them (GRPH-3070).",
+         "enforced", _src("app/routers/oauth.py", "approve"), "code", risk="standard"),
+    Rule("keys.signin_end_connection", "build",
+         "Only its approver or a project admin ends an MCP sign-in connection",
+         "Ending an MCP client's connection is refused to anybody but the person who approved "
+         "it and an owner or admin of its project; ending it kills its access token, refresh "
+         "token and any unused code at once (GRPH-3076).",
+         "enforced", _src("app/routers/oauth.py", "end_connection"), "code", risk="standard"),
+    Rule("keys.arbiter_limited", "build",
+         "An arbiter key recommends only on its own question",
+         "A key minted with arbiter_seat and question (by the credential that minted that "
+         "review-only seat) registers only on that seat, reads items, PRDs, published memory "
+         "and related work in the question's project only, heartbeats, reports usage, and "
+         "calls recommend_ruling on its own question only. Every other tool — including one "
+         "added later — and every route but /api/mcp is refused by name, and the key "
+         "authenticates no one once its question is answered or its seat revoked (GRPH-3109).",
+         "enforced", _src("app/security/authz.py", "_arbiter_refused"), "code",
+         risk="standard"),
+    Rule("arbiter.outside_work_goes_to_person", "build",
+         "A question about work built outside the fleet is never given to the arbiter",
+         "An arbiter key cannot be minted for a decision wait about an item filed by "
+         "request_review (or that is one): that question goes to a person (GRPH-3109).",
+         "enforced", _src("app/services/fleet.py", "_arbiter_binding"), "code",
+         risk="standard"),
+    Rule("project.arbiter_person_only", "build",
+         "The arbiter is turned on by a signed-in project owner or admin",
+         "A project's arbiter switch is off until a signed-in owner or admin turns it on "
+         "(PUT /api/projects/{id}/arbiter). An API key is refused by name and so is any other "
+         "member; while it is off a ruling-wanted watcher starts no child (GRPH-3110).",
+         "enforced", _src("app/routers/projects.py", "_arbiter_person"), "code",
          risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
@@ -320,8 +491,12 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "enforced", _src("app/services/links.py", "Refused"), "code", risk="standard"),
     Rule("prd_links.person_decides", "plan", "A person decides a PRD link by default",
          "Accepting or declining an incoming PRD link is a person's act unless the organization "
-         "lets a receiving agent; unlinking is always a person's (needs_person). The first decision wins; a later one is "
-         "refused already_decided.",
+         "lets a receiving agent; unlinking is always a person's (needs_person). While the two "
+         "projects have an open project link (either direction), a PRD link between them is "
+         "accepted on request, naming that project link, and a receiving agent may accept one "
+         "still pending; a removed project link does not count, and a pair that was ever declined "
+         "or unlinked waits for a person again (GRPH-2805). The first decision "
+         "wins; a later one is refused already_decided.",
          "enforced", _src("app/services/links.py", "_needs_person"), "code", scope="org",
          risk="standard"),
     Rule("reach.deploy_not_delegable", "plan", "Deploy-reach work is not delegated",
@@ -346,6 +521,52 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
     Rule("decision.filer_cannot_answer", "build", "The asker does not answer its own question",
          "The agent that filed a decision wait cannot answer it; another agent or a person does.",
          "enforced", _src("app/services/waits.py", "OwnWaitRefused"), "code", risk="standard"),
+    Rule("decision.one_open_per_subject", "build", "One open question per subject",
+         "While a question on a subject is open in a project, filing another on that subject "
+         "there is refused, naming the open one so the asker depends on it. The same subject "
+         "in another project is a separate question.",
+         "enforced", _src("app/services/items.py", "SubjectOpen"), "code", risk="standard"),
+    Rule("decision.subject_names_project", "build", "A question with a subject names its project",
+         "A key that can see several projects names the project when it files a question with "
+         "a subject.",
+         "enforced", _src("app/mcp_server.py", "tool_create_item"), "code", risk="standard"),
+    Rule("ruling.sources_resolve", "build", "A recommendation cites what decides it",
+         "Each source of an arbiter's recommendation resolves, as answer_wait's do; one with no "
+         "source must say that nothing recorded decides the question.",
+         "enforced", _src("app/services/rulings.py", "SourceRefused"), "code", risk="standard"),
+    Rule("ruling.one_per_version", "build", "One recommendation per version of a question",
+         "A decision wait carries one recommendation for each version of its question and "
+         "options; a new one waits for the question to change.",
+         "enforced", _src("app/services/rulings.py", "AlreadyRecommended"), "code",
+         risk="standard"),
+    Rule("ruling.not_by_a_party", "build", "No recommendation from a party to the question",
+         "An agent that asked a question, or built or reviewed the item that waits on it, "
+         "cannot recommend an answer to it (GRPH-3109).",
+         "enforced", _src("app/services/rulings.py", "PartyRefused"), "code", risk="standard"),
+    Rule("ruling.purpose_conflict_needs_preamble", "build",
+         "A purpose conflict needs a stated purpose",
+         "An arbiter's recommendation may say how it goes against the project's preamble; that "
+         "is refused on a decline and when the project has no preamble (GRPH-3156).",
+         "enforced", _src("app/services/rulings.py", "PurposeConflictRefused"), "code",
+         risk="standard"),
+    Rule("ruling.accept_by_person", "build", "Only a signed-in person accepts a recommendation",
+         "Accept on an arbiter's recommendation records it as the person's own answer; an agent "
+         "or an API key cannot accept one, and an answer an agent passes on is stored as "
+         "passed on (GRPH-3111).",
+         "enforced", _src("app/services/rulings.py", "AcceptNeedsPerson"), "code",
+         risk="standard"),
+    Rule("ruling.accept_current_version", "build", "Accept is checked against the question as it is now",
+         "When the question or its options changed after the page loaded, Accept is refused and "
+         "the page shows the new version; the check is made when Accept is pressed, in the "
+         "transaction that records the answer.",
+         "enforced", _src("app/services/rulings.py", "QuestionChanged"), "code",
+         risk="standard"),
+    Rule("ruling.says_same_needed", "build", "An answer-first answer says whether it matches",
+         "On a question chosen to be answered first, when the person's answer and the "
+         "recommendation are not both one of the options, nothing is recorded until the person "
+         "says whether they mean the same.",
+         "enforced", _src("app/services/rulings.py", "SaysSameNeeded"), "code",
+         risk="standard"),
     Rule("review.adversarial_evidence", "review", "Sign-off needs adversarial evidence",
          "Work above the effort threshold is signed off only with a sabotage receipt.",
          "enforced", _src("app/services/fleet.py", "MissingAdversarialEvidence"), "code",
@@ -543,6 +764,8 @@ LIBRARY_RISK: dict[str, str] = {
     "review.sign_off_before_done": "high",    # done without review
     "build.undeclared_files": "high",         # a change outside declared files
     "plan.exclusive_areas": "high",           # two items on one single-writer path
+    "plan.review_holds": "high",              # a path git cannot merge, built under a review
+    "review.outside_review": "high",          # outside code run on this deployment's machines
     # standard: the record was incomplete, or the rule shapes process.
     "review.evidence_attached": "standard",   # missing evidence
     "review.distinct_vendor": "standard",

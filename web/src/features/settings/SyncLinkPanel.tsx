@@ -440,7 +440,7 @@ function ProjectSyncRow({
         {" · "}parked {row.parked.count}
         {row.parked.reasons.length ? ` (${row.parked.reasons.join(", ")})` : ""}
         {" · "}last push {pushWord(row.last_push_result)}
-        {row.held_by ? ` · held by ${row.held_by}` : ""}
+        {row.held_by ? ` · held by ${heldWord(row)}` : ""}
         {" · "}{backlogText(row)}
       </p>
       <Button size="sm" variant="ghost" disabled={readOnly || busy} onClick={() => void retry()}>
@@ -449,6 +449,13 @@ function ProjectSyncRow({
       {error && <p role="alert" className="text-small text-st-blocked">{error}</p>}
     </div>
   );
+}
+
+function heldWord(row: LocalSyncProject): string {
+  if (row.held_by !== "rate_limit" || !row.rate_limit) return String(row.held_by);
+  const { count, retry_after } = row.rate_limit;
+  const wait = retry_after === null ? "" : `, retry after ${retry_after}s`;
+  return `the console's rate limit (${count} refusals in a row${wait})`;
 }
 
 /**

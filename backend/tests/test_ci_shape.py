@@ -12,6 +12,7 @@ This file is in the backend suite because the backend paths-filter already inclu
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -26,6 +27,8 @@ import yaml
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO / ".github" / "workflows" / "ci.yml"
 BACKEND_PYPROJECT = REPO / "backend" / "pyproject.toml"
+sys.path.insert(0, str(REPO / "scripts"))
+import fleet_shadow  # noqa: E402
 
 # The gate itself, and the filter job the gate deliberately includes. Everything else
 # defined in the workflow is a suite whose result has to reach the gate.
@@ -35,7 +38,11 @@ GATE = "ci"
 # only the fleet merge into the release ref through its `scans_clean` attestation; in
 # `ci.needs` it would block every feature PR at the forge. Named, so adding to this set is a
 # visible decision rather than a quiet widening of the guard below.
-NOT_GATED = {"security-scans"}
+# `fleet-shadow` (GRPH-2953) is an experiment: it runs GRPH-2952's cheaper fleet-only selection
+# beside the full path and records disagreements and cost. In `ci.needs` its result would
+# become a required verdict before any owner decided to change the gate.
+NOT_GATED = {"security-scans", "fleet-shadow"}
+SHADOW = "fleet-shadow"
 
 # Jobs that are not suites: the filter, the gate, the pure-AST refusal ratchet and the
 # scan/attestation job. Everything else installs something and runs tests, so everything
@@ -247,6 +254,284 @@ def test_the_per_test_ceiling_is_still_configured():
     )
 
 
+def test_backend_shard_jobs_keep_the_pytest_bound_on_the_step():
+    """GRPH-2757: a 15-minute job bound cancelled shards during checkout.
+
+    actions/checkout has taken 9-15 minutes on the self-hosted runner and setup-uv has
+    hit its download timeout, so the job died before pytest started and named no test
+    (GRPH-2734). The 15-minute bound stays on the pytest step. The job ceiling is 30 so
+    checkout and setup fit under it. The watchdog offsets still fire first. No retry.
+
+    Sabotage: delete `timeout-minutes` from either `pytest (this shard)` step, or set
+    either job's `timeout-minutes` back to 15.
+    """
+    jobs = _workflow()["jobs"]
+    for name in ("backend-sqlite", "backend-postgres"):
+        job = jobs[name]
+        assert job["timeout-minutes"] == 30, name
+        steps = [s for s in job["steps"] if s.get("name") == "pytest (this shard)"]
+        assert len(steps) == 1, (name, [s.get("name") for s in job["steps"]])
+        step = steps[0]
+        assert step.get("timeout-minutes") == 15, step
+        assert "uses" not in step, step
+        offsets = step["run"].split("stackdump_watchdog.sh", 1)[1].split()[0]
+        assert all(int(s) < step["timeout-minutes"] * 60 for s in offsets.split(",")), (
+            name, offsets)
+        assert not any(a.startswith("--reruns") for a in step["run"].split()), step["run"]
+
+
+SETUP_UV = "astral-sh/setup-uv"
+
+# The one accepted way to turn the Actions cache on: only where the runner is GitHub's.
+# One spelling, compared whole, so `... || true` or `${{ always() }}` cannot pass as a
+# condition; a second legitimate form is an edit here, where it is visible.
+HOSTED_ONLY = "${{ runner.environment == 'github-hosted' }}"
+
+
+def _setup_uv_steps() -> list[tuple[str, dict, dict]]:
+    """`(job name, job, step)` for every setup-uv step in the workflow."""
+    return [
+        (name, job, step)
+        for name, job in _workflow()["jobs"].items()
+        for step in job.get("steps", [])
+        if str(step.get("uses") or "").split("@")[0] == SETUP_UV
+    ]
+
+
+def _is_self_hosted(job: dict) -> bool:
+    runs_on = job.get("runs-on")
+    labels = runs_on if isinstance(runs_on, list) else [runs_on]
+    return "self-hosted" in labels
+
+
+def _uploads_from_any_runner(step: dict) -> str | None:
+    """Why this setup-uv step's `enable-cache` is not gated on the runner, or None.
+
+    Read against setup-uv's own parsing at the v5 tag (src/utils/inputs.ts): `auto`, the
+    default, means GitHub-hosted only; anything else is on exactly when it is `true`.
+    """
+    with_ = step.get("with") or {}
+    if "enable-cache" not in with_:
+        return None
+    value = with_["enable-cache"]
+    if value is False or value in ("false", "auto"):
+        return None
+    if isinstance(value, str) and " ".join(value.split()) == HOSTED_ONLY:
+        return None
+    if value is True or str(value).strip().lower() == "true":
+        return "`enable-cache: true` uploads from every runner"
+    return f"`enable-cache: {value}` is not `false`, `auto` or `{HOSTED_ONLY}`"
+
+
+def test_no_setup_uv_step_enables_the_actions_cache_unconditionally():
+    """GRPH-2823: a cache upload cancelled a wheel job whose work had all passed.
+
+    Run 51504058142, `Backend wheel installs (non-editable)` on ms-s1-ubt-ci-4: every work
+    step passed, then `Post Run astral-sh/setup-uv@v5` uploaded the uv cache to the Actions
+    cache at 0.1 MB/s until the job's 10-minute bound cancelled it at 96% — red, with no
+    failing step, on a pull request that touched only fleet/. The same post step took
+    459-587s in successful backend jobs on those runners (runs 51510723251, 51507920477,
+    51509416947), about 60% of each job. Five jobs set `enable-cache: true`, and all five
+    run on self-hosted runners, which keep uv's cache on their own disk.
+
+    Sabotage: set any setup-uv step's `enable-cache` back to `true`, or to
+    `${{ runner.environment == 'github-hosted' || true }}`.
+    """
+    steps = _setup_uv_steps()
+    assert steps, f"no `{SETUP_UV}` step in {WORKFLOW} — this guard read nothing"
+    gated = [name for name, _, step in steps if "enable-cache" in (step.get("with") or {})]
+    assert gated, "no setup-uv step sets `enable-cache` — this guard would assert nothing"
+
+    offenders = sorted(
+        (name, why) for name, _, step in steps if (why := _uploads_from_any_runner(step))
+    )
+    assert not offenders, (
+        f"setup-uv step(s) {offenders} enable the Actions cache whatever the runner is. On "
+        f"a self-hosted runner the post step then uploads uv's cache on every job (459-587s "
+        f"measured, GRPH-2823) and can run the job into its bound after the work passed. "
+        f"Use `enable-cache: {HOSTED_ONLY}`."
+    )
+
+
+@pytest.mark.parametrize(
+    ("with_", "refused"),
+    [
+        ({"enable-cache": True}, True),
+        ({"enable-cache": "true"}, True),
+        ({"enable-cache": "True"}, True),
+        ({"enable-cache": "${{ true }}"}, True),
+        ({"enable-cache": "${{ always() }}"}, True),
+        ({"enable-cache": "${{ runner.environment == 'github-hosted' || true }}"}, True),
+        ({"enable-cache": "${{ runner.environment != 'github-hosted' }}"}, True),
+        ({"enable-cache": HOSTED_ONLY}, False),
+        ({"enable-cache": "${{  runner.environment == 'github-hosted'  }}"}, False),
+        ({"enable-cache": False}, False),
+        ({"enable-cache": "false"}, False),
+        ({"enable-cache": "auto"}, False),
+        ({}, False),
+        (None, False),
+    ],
+)
+def test_the_actions_cache_guard_tells_a_gate_from_a_switch(with_, refused):
+    """GRPH-2823: the guard above only holds if it can tell `true` from a real condition.
+
+    The workflow has one honest shape today, so the reading of every other shape is pinned
+    here rather than by editing ci.yml: a literal or quoted `true`, an expression that is
+    always true, the condition with `|| true` appended and the condition inverted are all
+    refused; absent, `false`, `auto` and the one accepted expression are not.
+    """
+    step = {"uses": f"{SETUP_UV}@v5"}
+    if with_ is not None:
+        step["with"] = with_
+    assert bool(_uploads_from_any_runner(step)) is refused, _uploads_from_any_runner(step)
+
+
+def test_self_hosted_suites_keep_uv_cache_out_of_the_runner_temp_dir():
+    """GRPH-2823: with the upload off, setup-uv@v5 still points uv at a per-job directory.
+
+    At the v5 tag `setCacheDir(cacheLocalPath)` runs whether or not the Actions cache is
+    enabled, and `cache-local-path` defaults to `$RUNNER_TEMP/setup-uv-cache`
+    (src/setup-uv.ts, src/utils/inputs.ts, read 2026-12-24). The runner empties RUNNER_TEMP
+    for every job. So a self-hosted suite that only gates `enable-cache` trades a slow
+    upload for a full dependency download on every job, on the runners whose network was
+    the problem. `cache-local-path` has to name a directory that outlives the job.
+
+    `security-scans` is exempt with the rest of NOT_SUITES: it installs two scanners and
+    this item did not measure it.
+
+    Sabotage: delete `cache-local-path` from any of the five steps, or set it to
+    `${{ runner.temp }}/uv`.
+    """
+    checked, offenders = [], []
+    for name, job, step in _setup_uv_steps():
+        if name in NOT_SUITES or not _is_self_hosted(job):
+            continue
+        checked.append(name)
+        path = (step.get("with") or {}).get("cache-local-path")
+        if not isinstance(path, str) or not path.strip():
+            offenders.append((name, "no `cache-local-path`"))
+        elif re.search(r"te?mp", path, re.IGNORECASE):
+            offenders.append((name, f"`cache-local-path: {path}` is a temp directory"))
+    assert checked, "no self-hosted suite job runs setup-uv — this guard would assert nothing"
+    assert not offenders, (
+        f"self-hosted suite job(s) {offenders}: setup-uv@v5 then sets UV_CACHE_DIR inside "
+        f"RUNNER_TEMP, which the runner empties for every job, so each job downloads every "
+        f"dependency again (GRPH-2823). Set `cache-local-path: ~/.cache/uv`."
+    )
+
+
+def _runs_pytest(run: str) -> bool:
+    """Whether a `run` script invokes pytest, not merely names it in a comment."""
+    return any(re.search(r"(-m\s+|^\s*|[/\s])pytest(\s|$)", line.split("#", 1)[0])
+               for line in run.splitlines())
+
+
+def _temp_dir_problem(job: dict, step_index: int, root: Path) -> str | None:
+    """Why the step at `step_index` would not run with its own temp directory, or None.
+
+    Runs every earlier step that writes TMPDIR to `$GITHUB_ENV`, the way the runner does,
+    and reads back what the pytest step would inherit. Run, not matched as text, so a step
+    that names the directory and never makes it is caught: `tempfile` skips a TMPDIR that
+    does not exist and goes back to /tmp without a word.
+    """
+    runner_temp, github_env = root / "_temp", root / "github_env"
+    runner_temp.mkdir(parents=True)
+    github_env.touch()
+    steps = job["steps"]
+    for step in steps[:step_index]:
+        run = step.get("run") or ""
+        if "TMPDIR" not in run or "GITHUB_ENV" not in run:
+            continue
+        if "if" in step or step.get("continue-on-error"):
+            return "the step that sets TMPDIR can be skipped or fail without failing the job"
+        subprocess.run(
+            ["bash", "-e", "-c", run], check=True, cwd=root, timeout=30,
+            env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(runner_temp),
+                 "GITHUB_ENV": str(github_env)})
+    # A step's own TMPDIR wins over GITHUB_ENV, and one set in its script wins over both.
+    step = steps[step_index]
+    if "TMPDIR" in (step.get("env") or {}) or "TMPDIR" in step["run"]:
+        return "the pytest step sets TMPDIR itself, over the job's"
+    if "--basetemp" in step["run"]:
+        return "the pytest step passes --basetemp, which TMPDIR does not move"
+    values = [line.split("=", 1)[1] for line in github_env.read_text().splitlines()
+              if line.startswith("TMPDIR=")]
+    if not values:
+        return "no earlier step sets TMPDIR"
+    tmpdir = Path(values[-1])
+    if runner_temp not in tmpdir.parents:
+        return f"TMPDIR={tmpdir} is not a directory under RUNNER_TEMP"
+    if not tmpdir.is_dir():
+        return f"TMPDIR={tmpdir} is never created, so tempfile falls back to /tmp"
+    return None
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the steps are bash scripts")
+def test_every_pytest_step_has_a_temp_dir_no_other_job_shares(tmp_path):
+    """GRPH-2956: parallel jobs on one self-hosted host must not share pytest's basetemp.
+
+    Every runner on a host is the same user, so without a TMPDIR each job's pytest wrote to
+    `/tmp/pytest-of-<user>/pytest-N` on one RAM-backed /tmp. Four runs on 2026-12-24 went red
+    on it, with ENOSPC or `could not create numbered dir`, none of them a defect in the
+    change under test. Every job is read, so a new one that runs pytest is held too.
+
+    Sabotage: delete the temp-directory step from any job, drop its `mkdir`, point it at
+    `/tmp`, or move it below the pytest step.
+    """
+    checked, offenders = [], []
+    for name, job in _workflow()["jobs"].items():
+        for i, step in enumerate(job.get("steps", [])):
+            if not _runs_pytest(step.get("run") or ""):
+                continue
+            checked.append(name)
+            problem = _temp_dir_problem(job, i, tmp_path / f"{name}-{i}")
+            if problem:
+                offenders.append((name, problem))
+    assert BACKEND_SUITES | {"fleet", "cli-tests"} | set(WINDOWS_JOBS) <= set(checked), (
+        f"only {checked} were read as running pytest — this guard would miss the rest"
+    )
+    assert not offenders, (
+        f"pytest job(s) {offenders}. Without its own TMPDIR under RUNNER_TEMP a job writes "
+        f"to the host's /tmp, which every runner there shares (GRPH-2956)."
+    )
+
+
+def test_the_wheel_job_keeps_its_bounds_on_the_work():
+    """GRPH-2823: a 10-minute job bound cancelled the wheel job after its work passed.
+
+    Job 159170490094 (run 51504058142) started 04:10:40 and was cancelled 04:20:40 with
+    every work step green: the one bound also timed checkout, setup-uv and setup-uv's post
+    step. The GRPH-2757 treatment, as on the backend shards: the 10-minute bound is on the
+    install, each other `run` step has its own, and the job ceiling is 30 so a checkout at
+    its measured worst (9-15 minutes on these runners, GRPH-2734) still leaves the install
+    its whole bound.
+
+    Sabotage: set the job's `timeout-minutes` back to 10, or delete `timeout-minutes` from
+    any `run` step of `backend-packaging`.
+    """
+    job = _workflow()["jobs"]["backend-packaging"]
+    assert job["timeout-minutes"] == 30, job["timeout-minutes"]
+
+    work = [s for s in job["steps"] if "run" in s]
+    assert work, "backend-packaging has no `run` step — this guard would assert nothing"
+    unbounded = [s.get("name") or s["run"].splitlines()[0] for s in work
+                 if not isinstance(s.get("timeout-minutes"), int)]
+    assert not unbounded, (
+        f"backend-packaging step(s) {unbounded} have no `timeout-minutes`, so a hang there "
+        f"is bounded only by the job ceiling, which also times checkout and setup "
+        f"(GRPH-2823)."
+    )
+
+    installs = [s for s in work if "uv pip install ." in s["run"]]
+    assert len(installs) == 1, [s["run"] for s in installs]
+    assert installs[0]["timeout-minutes"] == 10, installs[0]
+    longest = max(s["timeout-minutes"] for s in work)
+    assert longest == installs[0]["timeout-minutes"], (
+        f"a backend-packaging step is bounded at {longest} minutes, longer than the install")
+    # 15 is the longest checkout measured on these runners (GRPH-2734).
+    assert job["timeout-minutes"] - longest >= 15, (job["timeout-minutes"], longest)
+
+
 def test_the_postgres_shards_let_idle_workers_take_a_held_workers_queue():
     """GRPH-2033: one held worker stalled a Postgres shard at 94% until the job bound.
 
@@ -272,11 +557,138 @@ def test_the_postgres_shards_let_idle_workers_take_a_held_workers_queue():
         f"backend-postgres runs `{runs[0]}`: without `--dist worksteal` the tests queued "
         "behind one held test wait for it while the other workers idle (GRPH-2033)."
     )
-    # Only the scheduler changed. Four workers, the 15-minute bound, and no rerun plugin flag.
+    # Only the scheduler changed. Four workers, no rerun plugin flag. GRPH-2757: the
+    # 15-minute bound is the pytest step; the job ceiling is 30 so checkout and setup
+    # cannot cancel the tests.
     assert "-n" in args and args[args.index("-n") + 1] == "auto", runs[0]
     assert job["env"]["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "4"
-    assert job["timeout-minutes"] == 15
+    assert job["timeout-minutes"] == 30
+    step = next(s for s in job["steps"] if s.get("name") == "pytest (this shard)")
+    assert step.get("timeout-minutes") == 15, step
     assert not [a for a in args if a.startswith(("--reruns", "--maxschedchunk"))], runs[0]
+
+
+RUNNER_DOC = REPO / "docs" / "ci-runners.md"
+
+
+def _runner_budget() -> dict[str, float]:
+    """The `Memory budget per runner (ms-s1-ubt)` table in docs/ci-runners.md, by row."""
+    text = RUNNER_DOC.read_text(encoding="utf-8")
+    head = "### Memory budget per runner (ms-s1-ubt)"
+    assert head in text, f"{RUNNER_DOC} lost its `{head}` section (GRPH-2961)"
+    section = text.split(head, 1)[1].split("\n### ", 1)[0]
+    rows = {}
+    for key, value in re.findall(r"^\| ([a-zA-Z][^|]*?) \| ([0-9.]+)(?: GiB)? \|$", section, re.M):
+        rows[key] = float(value)
+    return rows
+
+
+def _drop_in(section: str) -> dict[str, str]:
+    block = section.split("[Service]", 1)[1].split("UNIT", 1)[0]
+    return dict(
+        line.split("=", 1) for line in block.splitlines() if "=" in line and not line.startswith("#")
+    )
+
+
+def test_the_runner_memory_budget_fits_the_host_and_ci_runs_the_workers_it_was_sized_for():
+    """GRPH-2961: twelve runners on ms-s1-ubt took the host out of memory.
+
+    Five global OOM kills in a day: the kernel killed pytest inside runner cgroups, one
+    runner's service stopped on `Result: oom-kill` and stayed offline, and a neighbour lost
+    contact with GitHub mid-job, leaving a red job with no log. docs/ci-runners.md now states
+    a budget per runner and the systemd drop-in that enforces it. This ties the numbers: the
+    budget times the runner count plus the reserve fits the host, the drop-in's ceiling is
+    the stated one (in whole GiB) and keeps the runner up after a kill, and every backend
+    test job runs no more pytest workers than the budget was sized for.
+
+    Sabotage: raise `PYTEST_XDIST_AUTO_NUM_WORKERS` on backend-sqlite, change `-n auto` to
+    `-n 16`, set the doc's runner count to 16, or drop `OOMPolicy=continue` from the drop-in.
+    """
+    budget = _runner_budget()
+    need = {
+        "host memory", "graphban-ci runners", "memory budget per runner", "runner unit MemoryMax",
+        "service container allowance", "pytest workers per job", "reserved for the rest of the host",
+    }
+    assert need <= budget.keys(), f"budget table is missing {sorted(need - budget.keys())}"
+
+    per_runner = budget["memory budget per runner"]
+    assert budget["runner unit MemoryMax"] + budget["service container allowance"] <= per_runner
+    total = budget["graphban-ci runners"] * per_runner + budget["reserved for the rest of the host"]
+    assert total <= budget["host memory"], (
+        f"{budget['graphban-ci runners']:g} runners x {per_runner:g} GiB + "
+        f"{budget['reserved for the rest of the host']:g} GiB reserve = {total:g} GiB, more than "
+        f"the host's {budget['host memory']:g} GiB: the budget does not fit (GRPH-2961)."
+    )
+
+    text = RUNNER_DOC.read_text(encoding="utf-8")
+    unit = _drop_in(text.split("### Runner setup on ms-s1-ubt", 1)[1])
+    assert unit.get("MemoryMax") == f"{budget['runner unit MemoryMax']:g}G", unit
+    loop = re.search(r"^for n in ([0-9 ]+); do$", text, re.M)
+    assert loop, "the runner setup loop no longer lists its runners by number"
+    assert len(set(loop[1].split())) == budget["graphban-ci runners"], (
+        f"the setup loop writes the drop-in for runners {loop[1]}; the budget counts "
+        f"{budget['graphban-ci runners']:g} (GRPH-3102)"
+    )
+    assert unit.get("OOMPolicy") == "continue", (
+        "without OOMPolicy=continue systemd stops the runner when the kernel kills one of "
+        f"its processes, which is how ms-s1-ubt-ci-6 went offline: {unit}"
+    )
+    assert unit.get("Restart") == "always", unit
+    workers = int(budget["pytest workers per job"])
+    assert f"PYTEST_XDIST_AUTO_NUM_WORKERS={workers}" in text, "the runner .env step lost its bound"
+
+    for name, job in _workflow()["jobs"].items():
+        if not name.startswith("backend-"):
+            continue
+        for step in job.get("steps", []):
+            run = step.get("run") or ""
+            if "-m pytest" not in run:
+                continue
+            args = run.split()
+            if "-n" not in args:
+                continue
+            n = args[args.index("-n") + 1]
+            if n == "auto":
+                got = (job.get("env") or {}).get("PYTEST_XDIST_AUTO_NUM_WORKERS")
+                assert got is not None and int(got) <= workers, (
+                    f"{name} runs `pytest -n auto` with PYTEST_XDIST_AUTO_NUM_WORKERS={got!r}: "
+                    f"docs/ci-runners.md budgets {workers} workers per job (GRPH-2961)."
+                )
+            else:
+                assert int(n) <= workers, f"{name} runs `-n {n}`; the budget is {workers}"
+
+
+def _mib(size: str) -> float:
+    """A systemd memory size in MiB. Only the M and G suffixes: `infinity` is not a limit."""
+    m = re.fullmatch(r"([0-9]+)([MG])", size)
+    assert m, f"{size!r} is not a size in M or G"
+    return int(m[1]) * {"M": 1, "G": 1024}[m[2]]
+
+
+def test_the_runner_memory_high_leaves_room_for_the_frontend_job():
+    """GRPH-3102: MemoryHigh=2560M froze every frontend job on ms-s1-ubt.
+
+    The job peaks at 2660 MiB of anonymous memory (measured 2026-12-25). With no swap the
+    kernel cannot reclaim it, so above MemoryHigh the job is throttled to a stop and never
+    killed: no OOM kill, no offline runner, no log. 3 GiB is that peak plus room for a sample
+    that missed the top. At or above MemoryMax, MemoryHigh would never act.
+
+    Sabotage: set the drop-in's MemoryHigh to 2560M, or to 4G.
+    """
+    text = RUNNER_DOC.read_text(encoding="utf-8")
+    unit = _drop_in(text.split("### Runner setup on ms-s1-ubt", 1)[1])
+    high, ceiling = _mib(unit["MemoryHigh"]), _mib(unit["MemoryMax"])
+    assert high >= 3 * 1024, (
+        f"MemoryHigh={unit['MemoryHigh']} is below 3 GiB. The frontend job peaked at 2660 MiB "
+        "of anonymous memory; a runner held near that freezes instead of failing (GRPH-3102)."
+    )
+    assert high < ceiling, (
+        f"MemoryHigh={unit['MemoryHigh']} is not below MemoryMax={unit['MemoryMax']}: the "
+        "kernel kills before it reclaims (GRPH-3102)."
+    )
+    assert high == _runner_budget()["runner unit MemoryHigh"] * 1024, (
+        f"the drop-in sets MemoryHigh={unit['MemoryHigh']}; the budget table says otherwise"
+    )
 
 
 def test_ci_gate_covers_every_job():
@@ -295,6 +707,157 @@ def test_ci_gate_covers_every_job():
         f"{sorted(needs & NOT_GATED)} must stay out of `{GATE}`.needs (see NOT_GATED)")
     # Every exemption names a job that exists, or it exempts nothing and hides a rename.
     assert NOT_GATED <= set(jobs), f"NOT_GATED names missing job(s): {NOT_GATED - set(jobs)}"
+
+    # GRPH-2953: the shadow comparison is advisory. Its failure cannot fail the run, it holds
+    # no gate key and cannot attest, and it removes no job from the gate it compares with.
+    shadow = jobs[SHADOW]
+    assert shadow.get("continue-on-error") is True, f"`{SHADOW}` must not fail the run"
+    text = yaml.safe_dump(shadow)
+    for forbidden in ("GRAPHBAN_GATE_KEY", "attest_ci", "suite_green"):
+        assert forbidden not in text, f"`{SHADOW}` mentions {forbidden}: it may never attest"
+    compared = set(shadow["needs"]) - {"changes"}
+    assert compared <= needs, f"`{SHADOW}` compares with ungated job(s) {compared - needs}"
+    assert set(fleet_shadow.FULL_JOBS) | set(fleet_shadow.COMMON_JOBS) == compared, (
+        "the shadow job must wait for exactly the jobs scripts/fleet_shadow.py compares")
+
+
+def test_the_shadow_never_runs_on_a_pull_request_and_cannot_conclude_red():
+    """GRPH-2953: the required verdict the FLEET reads is one check rollup of the PR head.
+
+    `propose.ci_rollup` has no notion of an advisory job: an Actions job queued or running
+    on a PR head reads `pending`, so review and merge wait for it, and a failed or timed-out
+    one reads `red` and returns the item. The shadow job starts after the suites, so on a
+    pull request it would hold every fleet-touching head for its whole wall time. It is
+    therefore a trunk-push job: on a PR its `if` is false and the forge reports SKIPPED.
+    fleet/tests/test_ci_shadow_off_pr_head.py pins what the fleet reads for that.
+
+    Sabotage: drop the `github.event_name == 'push'` conjunct, or OR it with anything, and
+    this fails; so does removing `continue-on-error` from any step.
+    """
+    shadow = _workflow()["jobs"][SHADOW]
+    condition = str(shadow.get("if") or "")
+    # A flat conjunction: no `||` and no parenthesised group that could admit a PR.
+    assert "||" not in condition and "(" not in condition.replace("always()", ""), condition
+    conjuncts = [c.strip() for c in condition.split("&&")]
+    assert "github.event_name == 'push'" in conjuncts, (
+        f"`{SHADOW}` must run on trunk pushes only, never on a pull request head: {condition}")
+    assert "pull_request" not in yaml.safe_dump(shadow), (
+        f"`{SHADOW}` reads a pull_request value, so something in it expects to run on one")
+    # No step but the TMPDIR one can fail the job. That one must be able to (GRPH-2956,
+    # `_temp_dir_problem`): a quiet failure there sends pytest's files to the host's /tmp.
+    fallible = [step.get("name") or step.get("uses") or step.get("run")
+                for step in shadow["steps"] if step.get("continue-on-error") is not True]
+    assert fallible == ["Temp files in this job's own directory"], (
+        f"`{SHADOW}` step(s) can fail the job: {fallible}")
+    # A failed install does not stop the job, so the selection must wait for the lock check.
+    selection = next(s for s in shadow["steps"] if "pytest" in str(s.get("run", "")))
+    assert "steps.lock_check.outcome == 'success'" in str(selection.get("if")), selection.get("if")
+    # The default ref: on a push that is the commit every compared job ran.
+    checkout = next(s for s in shadow["steps"] if str(s.get("uses", "")).startswith("actions/checkout"))
+    assert "ref" not in (checkout.get("with") or {}), "the shadow must run the tree the suites ran"
+
+
+_GREEN = {name: {"result": "success"} for name in
+          ("changes", *fleet_shadow.FULL_JOBS, *fleet_shadow.COMMON_JOBS)}
+_TREE = "618787de5c0ffee"
+_SHADOW_PLAN = {"mode": "shadow", "tests": ["backend/tests/test_blocks.py"],
+                "reasons": ["fleet/src/gbfleet/block.py -> blocks"], "cost": "unmeasured"}
+
+
+def _needs(**results: str) -> dict:
+    return {**_GREEN, **{k.replace("_", "-"): {"result": v} for k, v in results.items()}}
+
+
+@pytest.mark.parametrize("plan, needs, shadow, verdict", [
+    # A job with no result: the full path it is compared with never finished.
+    (_SHADOW_PLAN, _needs(backend_postgres="cancelled"), "success", "unresolved"),
+    (_SHADOW_PLAN, _needs(windows_fleet="skipped"), "success", "unresolved"),
+    (_SHADOW_PLAN, {k: v for k, v in _GREEN.items() if k != "backend-packaging"}, "success",
+     "unresolved"),
+    # The selection itself produced no result.
+    (_SHADOW_PLAN, _GREEN, "skipped", "unresolved"),
+    # An unclassified input or an incomplete reader map: the plan fell back to full.
+    ({"mode": "full", "tests": [], "reasons": ["unclassified fleet input: fleet/new/x.py"]},
+     _GREEN, "skipped", "full_path"),
+    ({"mode": "full", "tests": [], "reasons": ["unmapped fleet reader: backend/tests/test_x.py"]},
+     _GREEN, "skipped", "full_path"),
+    # A failure only the full suite saw.
+    (_SHADOW_PLAN, _needs(backend_postgres="failure"), "success", "missed"),
+    (_SHADOW_PLAN, _needs(backend_sqlite="failure"), "success", "missed"),
+    # A failure only the selection saw: still a mismatch to investigate.
+    (_SHADOW_PLAN, _GREEN, "failure", "extra"),
+])
+def test_the_shadow_blocks_promotion_on_any_gap(plan, needs, shadow, verdict):
+    """GRPH-2953: a missing job, an unclassified input or a failure seen only by the full
+    suite prevents promotion; none of them counts as evidence for the cheaper plan.
+
+    Sabotage: drop the missing-result check in fleet_shadow.compare, or compare only the
+    SQLite job, and a row above turns `agree` (or stops blocking).
+    """
+    record = fleet_shadow.compare(plan, needs, shadow, shadow_tree=_TREE, full_tree=_TREE)
+    assert record["verdict"] == verdict, record
+    assert record["blocks_promotion"] is True, record
+    assert record["counts_toward_promotion"] is False, record
+    if verdict in ("missed", "extra"):
+        assert "same head and engine" in record["why"] and "no automatic revert" in record["why"]
+
+
+def test_only_agreement_counts_and_mixed_changes_are_just_ineligible():
+    agree = fleet_shadow.compare(_SHADOW_PLAN, _GREEN, "success", shadow_tree=_TREE,
+                                 full_tree=_TREE)
+    assert agree["tree"] == {"shadow": _TREE, "full": _TREE}
+    assert (agree["verdict"], agree["blocks_promotion"], agree["counts_toward_promotion"]) == (
+        "agree", False, True)
+    mixed = fleet_shadow.compare(
+        {"mode": "full", "tests": [], "reasons": ["outside fleet: backend/app/main.py"]},
+        _GREEN, "skipped", shadow_tree=_TREE, full_tree=_TREE)
+    assert (mixed["verdict"], mixed["blocks_promotion"], mixed["counts_toward_promotion"]) == (
+        "full_path", False, False)
+
+
+@pytest.mark.parametrize("shadow_tree, full_tree", [
+    (_TREE, "another0tree"),  # the base moved between the two sides
+    ("", _TREE),              # the selection's tree was never recorded
+    (_TREE, ""),
+])
+def test_two_trees_are_never_compared(shadow_tree, full_tree):
+    """A pass and a failure on different commits disagree about nothing, so an all-green
+    run on two trees is not agreement. The record names the tree each side ran on."""
+    record = fleet_shadow.compare(_SHADOW_PLAN, _GREEN, "success", shadow_tree=shadow_tree,
+                                  full_tree=full_tree)
+    assert (record["verdict"], record["blocks_promotion"], record["counts_toward_promotion"]) == (
+        "unresolved", True, False), record
+    assert record["tree"] == {"shadow": shadow_tree or "unrecorded",
+                              "full": full_tree or "unrecorded"}
+    assert record["tree"]["shadow"] in record["why"] and record["tree"]["full"] in record["why"]
+
+
+def test_the_shadow_cost_counts_overhead_and_unknown_stays_unmeasured():
+    def job(name: str, start: str, end: str) -> dict:
+        return {"name": name, "startedAt": f"2026-12-25T10:{start}Z",
+                "completedAt": f"2026-12-25T10:{end}Z"}
+    jobs = [job(f"Backend tests (SQLite) ({i}/3)", "00:00", "05:00") for i in (1, 2, 3)]
+    jobs += [job(f"Backend tests (Postgres + pgvector) ({i}/3)", "00:00", "06:00") for i in (1, 2, 3)]
+    jobs += [job("Backend every-tool ratchet (SQLite shards merged)", "06:00", "07:00"),
+             job("Backend wheel installs (non-editable)", "00:00", "04:00")]
+    measured = fleet_shadow.compare(_SHADOW_PLAN, _GREEN, "success", jobs=jobs,
+                                    shadow_seconds=300, shadow_tree=_TREE, full_tree=_TREE)
+    assert measured["cost"]["net_seconds"] == (900 + 1080 + 60 + 240) - 300
+    # The shadow job's own seconds are the whole job, from before checkout: overhead included.
+    assert "overhead" in measured["cost"]["includes"]
+    unmeasured = fleet_shadow.compare(_SHADOW_PLAN, _GREEN, "success", jobs=jobs[:-1],
+                                      shadow_seconds=300)
+    assert unmeasured["cost"]["net_seconds"] == "unmeasured"
+
+
+def test_the_shadow_record_never_fails_its_step(tmp_path):
+    """Advisory: the exit code is always 0, whatever the verdict or a missing input."""
+    out = tmp_path / "record.json"
+    code = fleet_shadow.main(["--plan-file", str(tmp_path / "absent.json"),
+                              "--needs-json", "not json", "--out", str(out)])
+    assert code == 0
+    record = json.loads(out.read_text())
+    assert record["verdict"] == "full_path" and record["blocks_promotion"] is True
 
 
 def test_the_gate_job_runs_where_the_ledger_is():
@@ -324,6 +887,70 @@ def test_the_filter_job_is_gated_too():
     jobs = _workflow()["jobs"]
     assert "changes" in set(jobs[GATE]["needs"])
 
+
+
+RUFF_CONFIG = REPO / "ruff.toml"
+#: GRPH-2967: what the lint step checks. Only the rules that find code which cannot run.
+#: The rest of F reports ~1,700 findings (mostly pytest fixtures) and is a separate change.
+RUFF_RULES = {"E9", "F63", "F7", "F82"}
+RUFF_TREES = ("backend", "fleet", "cli", "scripts")
+
+
+def _ruff_steps() -> list[tuple[str, dict]]:
+    """`(job name, step)` for every step that runs `ruff check`."""
+    return [
+        (name, step)
+        for name, job in _workflow()["jobs"].items()
+        for step in job.get("steps", [])
+        if re.search(r"\bruff\b[^\n]*\bcheck\b", str(step.get("run") or ""))
+    ]
+
+
+def test_the_filter_job_lints_python_for_undefined_names_before_any_suite():
+    """GRPH-2967. Every suite waits for `changes`, so a lint step there that fails skips them
+    all, and the gate reads `changes` failing as a red run (see the test above). It must run
+    on every event whatever changed: no `if`, no `continue-on-error`, and the job's own `if`
+    is only the fork guard. The version is pinned so a ruff release cannot turn main red,
+    and nothing on the command line overrides the rules ruff.toml selects.
+
+    Sabotage: delete the step, unpin `ruff@0.17.8`, add `continue-on-error: true` or an
+    `if:` to it, drop a tree from its paths, or move it to a job of its own.
+    """
+    steps = _ruff_steps()
+    assert [name for name, _ in steps] == ["changes"], (
+        f"`ruff check` runs in {[n for n, _ in steps] or 'no job'}; it belongs once, in "
+        "`changes`, which every suite already waits for (GRPH-2967)."
+    )
+    _, step = steps[0]
+    run = step["run"]
+    assert re.search(r"\bruff(@|==)\d+\.\d+\.\d+\b", run), (
+        f"the lint step does not pin ruff to an exact version: {run!r}")
+    assert "if" not in step and not step.get("continue-on-error"), (
+        "the lint step must run, and fail the job, on every event (GRPH-2967)")
+    for flag in ("--select", "--extend-select", "--ignore", "--isolated", "--config",
+                 "--exit-zero", "--fix"):
+        assert flag not in run, f"the lint step passes {flag}, overriding ruff.toml: {run!r}"
+    args = run.split()
+    missing = [t for t in RUFF_TREES if t not in args]
+    assert not missing, f"the lint step does not check {missing}: {run!r}"
+    job = _workflow()["jobs"]["changes"]
+    assert "github.event.pull_request.head.repo.full_name" in str(job.get("if") or ""), (
+        "`changes` gained a condition beyond the fork guard; the lint must run on every "
+        "pull request and push")
+    uv = [s for s in job["steps"] if str(s.get("uses") or "").split("@")[0] == SETUP_UV]
+    assert uv and job["steps"].index(uv[0]) < job["steps"].index(step), (
+        "the lint step runs `uvx` before `changes` installs uv")
+
+
+def test_ruff_config_selects_exactly_the_rules_that_find_code_that_cannot_run():
+    """GRPH-2967. Sabotage: remove `F82` from ruff.toml, or add `F401`."""
+    lint = _toml(RUFF_CONFIG).get("lint") or {}
+    assert set(lint.get("select") or ()) == RUFF_RULES, (
+        f"ruff.toml selects {lint.get('select')!r}; CI's lint is exactly {sorted(RUFF_RULES)}")
+    for key in ("extend-select", "ignore", "extend-ignore", "per-file-ignores", "exclude",
+                "extend-exclude"):
+        assert key not in lint and key not in _toml(RUFF_CONFIG), (
+            f"ruff.toml sets `{key}`, which changes what the lint step reports")
 
 def test_every_job_declares_which_changes_it_needs():
     """A suite that never gates on the filter runs on every PR regardless — which is
@@ -792,3 +1419,136 @@ def test_the_exit_namer_claims_no_ctrl_c_it_cannot_see(tmp_path):
     assert "exited 4, not a code this step reads as the Ctrl-C exit" in error, error
     assert "ended the process" not in error and "does to every process" not in error, error
     assert "(none recorded in test-trail/)" in said, said
+
+
+# --- a red test on a host that ran out of memory (GRPH-2921) ---------------------------------
+
+_OOM_LINES = (
+    "2026-12-23T17:46:03+0000 ms-s1-ubt kernel: python invoked oom-killer: gfp_mask=0x140cca\n"
+    "2026-12-23T17:46:03+0000 ms-s1-ubt kernel: oom-kill:constraint=CONSTRAINT_NONE,task=python\n"
+    "2026-12-23T17:46:03+0000 ms-s1-ubt kernel: Out of memory: Killed process 4242 (python)\n"
+)
+_QUIET_KERNEL = "2026-12-23T17:46:03+0000 ms-s1-ubt kernel: eth0: link becomes ready\n"
+# What journalctl prints, with exit 0, for a user outside its groups (src/shared/journal-util.c).
+_NO_ACCESS = "Hint: You are currently not seeing messages from other users and the system.\n"
+
+
+_DROP_IN = "MemoryMax=3221225472\nOOMPolicy=continue\n"
+_NO_DROP_IN = "MemoryMax=infinity\nOOMPolicy=stop\n"
+_RUNNER_CGROUP = "0::/system.slice/actions.runner.asc-me-graphban.ms-s1-ubt-ci-10.service\n"
+
+
+def _run_oom_step(job: str, tmp_path: Path, *, out: str = "", err: str = "", code: int = 0,
+                  cgroup: str = _RUNNER_CGROUP, unit: str = _DROP_IN) -> str:
+    """Run `job`'s own window and OOM steps, with a journalctl that answers as given.
+
+    The stub refuses any call but the kernel log since the window the first step recorded,
+    so a step that asks for another window, or for the whole journal, is caught here.
+    `cgroup` is the job's /proc/self/cgroup, and the systemctl stub answers `unit` only for
+    the runner unit named there (GRPH-3064).
+    """
+    steps = _workflow()["jobs"][job]["steps"]
+    window = next(s for s in steps if s.get("id") == "oom_window")
+    report = next(s for s in steps if "host_oom.sh" in str(s.get("run", "")))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (tmp_path / "out").write_text(out)
+    (tmp_path / "err").write_text(err)
+    output = tmp_path / "github_output"
+    (tmp_path / "cgroup").write_text(cgroup)
+    (tmp_path / "unit").write_text(unit)
+    systemctl = bin_dir / "systemctl"
+    systemctl.write_text(
+        "#!/usr/bin/env bash\n"
+        'case " $* " in *" show actions.runner.asc-me-graphban.ms-s1-ubt-ci-10.service "*) ;;'
+        ' *) echo "asked: $*" >&2; exit 64;; esac\n'
+        f'cat "{tmp_path}/unit"\n')
+    systemctl.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+           "GITHUB_OUTPUT": str(output), "HOST_OOM_CGROUP_FILE": str(tmp_path / "cgroup")}
+
+    def run(script: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", "-e", "-c", script], cwd=REPO / "backend", env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    assert run(window["run"]).returncode == 0
+    key, _, since = output.read_text().strip().partition("=")
+    assert key == "since" and since.isdigit(), output.read_text()
+    stub = bin_dir / "journalctl"
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'case " $* " in *" -k "*" --since @{since} "*) ;; *) echo "asked: $*" >&2; exit 64;; esac\n'
+        f'cat "{tmp_path}/out"; cat "{tmp_path}/err" >&2; exit {code}\n')
+    stub.chmod(0o755)
+    done = run(report["run"].replace("${{ steps.oom_window.outputs.since }}", since))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stderr == "", done.stderr
+    return done.stdout
+
+
+@pytest.mark.parametrize("job", ["backend-sqlite", "backend-postgres"])
+def test_a_red_backend_shard_ends_by_looking_for_a_host_oom(job):
+    """The window opens before anything is installed or tested, and the look is the last
+    step, on failure only.
+
+    Sabotage: delete either step from a job, or drop `failure()`.
+    """
+    steps = _workflow()["jobs"][job]["steps"]
+    window = next(i for i, s in enumerate(steps) if s.get("id") == "oom_window")
+    assert str(steps[window - 1].get("uses", "")).startswith("actions/checkout@") and window == 1
+    last = steps[-1]
+    assert "scripts/host_oom.sh" in str(last.get("run", "")), last
+    assert last["if"] == "failure() && steps.oom_window.outcome == 'success'"
+
+
+@pytest.mark.parametrize("job", ["backend-sqlite", "backend-postgres"])
+def test_a_host_oom_during_a_red_job_is_printed_in_its_log(job, tmp_path):
+    """The kernel's own lines reach the log, and only the OOM ones, with the memory left."""
+    said = _run_oom_step(job, tmp_path, out=_QUIET_KERNEL + _OOM_LINES)
+    assert _OOM_LINES in said, said
+    assert "::warning title=Host out of memory::" in said, said
+    assert "MemAvailable:" in said, said
+    assert "eth0" not in said, said
+
+
+def test_an_oom_on_a_runner_without_its_drop_in_names_the_missing_limits(tmp_path):
+    """GRPH-3064: run 51829059283's gw3 died in a global OOM on ms-s1-ubt-ci-10, whose unit
+    had MemoryMax=infinity and OOMPolicy=stop; the log should say the runner, not the code,
+    was out of bounds.
+
+    Sabotage: drop `runner_unit_limits` from the OOM branch, or the infinity/continue test.
+    """
+    said = _run_oom_step("backend-postgres", tmp_path, out=_OOM_LINES, unit=_NO_DROP_IN)
+    assert ("Runner unit actions.runner.asc-me-graphban.ms-s1-ubt-ci-10.service: "
+            "MemoryMax=infinity OOMPolicy=stop") in said, said
+    assert "::warning title=Runner has no memory drop-in::" in said, said
+    assert "docs/ci-runners.md" in said, said
+
+
+def test_an_oom_on_a_runner_with_its_drop_in_prints_the_limits_without_a_warning(tmp_path):
+    said = _run_oom_step("backend-postgres", tmp_path, out=_OOM_LINES, unit=_DROP_IN)
+    assert "MemoryMax=3221225472 OOMPolicy=continue" in said, said
+    assert "Runner has no memory drop-in" not in said, said
+
+
+@pytest.mark.parametrize("cgroup, unit, says", [
+    ("0::/\n", _DROP_IN, "not found in this job's cgroup"),
+    (_RUNNER_CGROUP, "", "its limits could not be read"),
+])
+def test_a_runner_unit_that_cannot_be_read_is_said_so(cgroup, unit, says, tmp_path):
+    said = _run_oom_step("backend-postgres", tmp_path, out=_OOM_LINES, cgroup=cgroup, unit=unit)
+    assert says in said and "Runner has no memory drop-in" not in said, said
+
+
+@pytest.mark.parametrize("out", [_QUIET_KERNEL, "-- No entries --\n"])
+def test_a_red_job_on_a_host_with_no_oom_prints_nothing_extra(out, tmp_path):
+    assert _run_oom_step("backend-postgres", tmp_path, out=out) == ""
+
+
+@pytest.mark.parametrize("err, code", [(_NO_ACCESS, 0), ("No journal files were opened.\n", 1)])
+def test_a_kernel_log_that_cannot_be_read_is_not_reported_as_no_oom(err, code, tmp_path):
+    """Exit 0 with a hint is how journalctl refuses a user outside its groups, so an empty
+    answer there is "nobody looked", not "no OOM"."""
+    said = _run_oom_step("backend-postgres", tmp_path, err=err, code=code)
+    assert "could not be read" in said and err.strip() in said, said
+    assert "::warning" not in said, said

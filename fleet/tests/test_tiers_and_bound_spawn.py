@@ -252,3 +252,77 @@ def test_a_drain_with_an_s_lane_runs_it_and_says_nothing(
     assert asked and set(asked) == {"s"}
     assert launches and set(launches) == {("fake", "fable", "high")}
     assert not [ev for ev, _kw in events if ev == "s_tier_fallback"]
+
+
+def test_until_reads_an_s_attempt_cap_refusal_as_a_wait(
+        git_repo: Path, tmp_path: Path, scripts, state: Path):
+    """GRPH-2786. The cap refusal is a wait on the item, not a spawn failure, and
+    the drain does not retry it every cycle.
+
+    Sabotage: drop the `s_attempt_cap=` branch in `_delegate_next`. The refusal is
+    recorded as `bound_seat_refused`, the exit is `stalled`, and this fails.
+    """
+    from gbfleet.until import run
+    from tests.test_supervisor import KEY
+    from tests.test_until import _clients
+
+    workspace = tmp_path / "ws"
+    calls: list = []
+    planner, supervisor = _clients(
+        workspace, clusters=1, cluster_items=[["GRPH-7"]],
+        delegate_fails="conflict",
+        delegate_fail_message=(
+            "GRPH-7 has reached the S attempt cap of 2: "
+            "s / fable / bounced / first; s / fable / bounced / second "
+            "(s_attempt_cap=2; wait=GRPH-99)"),
+        calls=calls,
+    )
+    result = run(
+        git_repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=2,
+    )
+    assert result.reason == "idle-with-waits", result.as_json()
+    assert any("GRPH-7" in w and "S attempt cap" in w for w in result.waits), result.waits
+    assert result.spawned == 0
+    assert not result.as_json()["spawn_failed"]
+    delegates = [c for c in calls if c == "delegate"]
+    assert len(delegates) == 1, delegates
+
+
+# ---- GRPH-2913: per-lane tier preference -------------------------------------------------
+
+def test_lane_tiers_parse_and_refuse_at_startup():
+    from gbfleet.tiers import LaneTiers
+    got = LaneTiers.parse(["Frontend=Frontier", "mixed=cheap"])
+    assert got.lanes == {"frontend": "frontier", "mixed": "cheap"}
+    assert got.for_lane("frontend") == "frontier" and got.for_lane("backend") is None
+    assert got.describe() == ("lane tiers: frontend=frontier, mixed=cheap "
+                              "(other lanes follow --request, else the brief)")
+    assert LaneTiers().describe().startswith("lane tiers: none")
+    for bad in (["frontend"], ["=frontier"], ["frontend=opus"],
+                ["frontend=cheap", "frontend=frontier"]):
+        with pytest.raises(ValueError, match="--lane-tier"):
+            LaneTiers.parse(bad)
+    # A lane no brief can name would be taken and never applied: refused, naming the three.
+    with pytest.raises(ValueError, match="--lane-tier 'fronted=frontier': lane must be one "
+                                         "of frontend, backend, mixed"):
+        LaneTiers.parse(["fronted=frontier"])
+
+
+@pytest.mark.parametrize("brief,lane,asked,want", [
+    ({"tier": {"value": "cheap", "basis": "none"}}, "frontend", None,
+     ("frontier", "lane_preference frontend=frontier")),
+    ({"tier": {"value": "cheap", "basis": "none"}}, "backend", None, ("cheap", "none")),
+    ({"tier": {"value": "frontier", "basis": "fidelity"}}, "backend", None,
+     ("frontier", "fidelity")),
+    ({"tier": {"value": "cheap", "basis": "none"}}, "backend", "frontier",
+     ("frontier", "request")),
+    ({"tier": {"value": "cheap", "basis": "none"}}, "frontend", "cheap",
+     ("frontier", "lane_preference frontend=frontier")),
+    ({"tier": {"value": "s", "basis": "needs_tier"}}, "frontend", "cheap", ("s", "needs_tier")),
+    ({}, "backend", None, ("cheap", "none")),
+])
+def test_choose_tier_names_the_rule_that_set_the_tier(brief, lane, asked, want):
+    from gbfleet.tiers import LaneTiers, choose_tier
+    assert choose_tier(brief, lane, asked, LaneTiers.parse(["frontend=frontier"])) == want

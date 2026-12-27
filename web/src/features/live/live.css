@@ -1,0 +1,15 @@
+/* Live rooms (GRPH-2937). A ticket that changed stage between two polls travels into its new
+   stage over --duration-travel. Under reduced motion the token is 0ms and the class is not
+   applied at all: travel becomes a cut. */
+@keyframes liveTravel {
+  from { opacity: 0; transform: translateX(-1.5rem); }
+  to { opacity: 1; transform: none; }
+}
+
+.live-travel {
+  animation: liveTravel var(--duration-travel) var(--ease-out) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-travel { animation: none; }
+}

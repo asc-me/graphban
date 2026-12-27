@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import AliasChoices, Field, field_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # The insecure fallback secret. Anyone knowing it can mint tokens for any user, so
@@ -36,6 +36,18 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 30
     refresh_token_days: int = 14
+    # How long a session-owned agent key may go unused before it is revoked (GRPH-P137
+    # "Idle expiry and renewal"). 12 or 24 hours and nothing else; `gban` and `gbfleet`
+    # renew an idled-out key from the machine's session. Person- and org-owned keys are
+    # not on this window: theirs is 30 days (`security/apikey.OWNER_IDLE_DAYS`).
+    agent_key_idle_hours: int = 24
+
+    @field_validator("agent_key_idle_hours")
+    @classmethod
+    def _agent_key_idle_hours(cls, v: int) -> int:
+        if v not in (12, 24):
+            raise ValueError("AGENT_KEY_IDLE_HOURS accepts 12 or 24")
+        return v
 
     # How long after a PR is linked an item must wait before it can be completed
     # (GRPH-567, PRD-26 §PR cooldown). Long enough that CI has had time to run, so an
@@ -191,10 +203,11 @@ class Settings(BaseSettings):
     # Stripe live on the control plane, not on this product (GBC-35).
     hosted_mode: bool = False
 
-    # GRPH-2400 (P122 "Spend"): this deployment's ceiling on what any one drain spends, in
-    # tokens over a rolling 24 hours (the unit of `gbfleet --cap` and the entitlement
-    # `token_budget`). Unset is "the deployment states none", never zero: the org's, the
-    # drain's and the scope's limits still apply, and the lowest of them binds.
+    # GRPH-2400 (P122 "Spend"): this deployment's ceiling, in tokens over a rolling 24 hours
+    # (the unit of `gbfleet --cap` and the entitlement `token_budget`). It binds every drain
+    # and every standing watcher (GRPH-2746): an org on a hosted deployment sees it as its
+    # ceiling, and the lowest stated limit wins. Unset is "the deployment states none",
+    # never zero — with no limit stated at any level a drain or a watcher has no ceiling.
     fleet_spend_cap: int | None = None
 
     # Operator console (AL-94). Comma-separated emails that may use /api/admin/* on
@@ -361,6 +374,38 @@ class Settings(BaseSettings):
     # Google Drive Desktop folder to reach Drive with no OAuth.
     sync_dir: str = "/data/sync"
 
+    # Storage port (GRPH-P142, GRPH-3016): which `SpecStore` adapter holds documents. Read once
+    # at start. `local` (default) keeps today's folders under SYNC_DIR; `s3` is any
+    # S3-compatible store (AWS, MinIO, R2, ...) reached at S3_ENDPOINT, path-style, with blobs at
+    # `<S3_PREFIX>/blobs/<sha256>`. Any other value stops start-up naming it.
+    spec_store: str = "local"
+    s3_endpoint: str = ""
+    s3_bucket: str = ""
+    s3_prefix: str = ""
+    s3_region: str = "us-east-1"
+    s3_access_key_id: str = Field(
+        default="", validation_alias=AliasChoices("S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"))
+    s3_secret_access_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"))
+
+    @field_validator("spec_store")
+    @classmethod
+    def _spec_store(cls, v: str) -> str:
+        value = (v or "").strip().lower()
+        if value not in ("local", "s3"):
+            raise ValueError(f"SPEC_STORE={v!r} is not a store; use local or s3")
+        return value
+
+    @model_validator(mode="after")
+    def _s3_configured(self):
+        if self.spec_store == "s3":
+            missing = [n for n, v in (("S3_ENDPOINT", self.s3_endpoint),
+                                      ("S3_BUCKET", self.s3_bucket)) if not v.strip()]
+            if missing:
+                raise ValueError(f"SPEC_STORE=s3 needs {' and '.join(missing)}")
+        return self
+
     # Linear integration (PRD-P10). OAuth app credentials for the Linear authorization
     # code flow; blank = the integration surface is unreachable (no OAuth URL to build).
     # The per-org access token is stored encrypted at rest in `linear_integrations`.
@@ -447,6 +492,10 @@ class Settings(BaseSettings):
     # path, amortised — there is no scheduler here and this did not add one. `0` or negative
     # keeps everything.
     agent_call_retention_days: int = 7
+    # The stage record (`flow_stages`, GRPH-2978 / P146 "Stage record"). How long a closed stage
+    # row is kept after it ENDS; older rows are deleted and the period they covered reports
+    # not measured rather than a shorter time. `0` or negative keeps everything.
+    flow_stage_retention_days: int = 180
 
     # Org invites (AL-74b). Delivered by email; when SMTP is unconfigured the email
     # service falls back to a console/outbox transport (fine for self-host + tests).

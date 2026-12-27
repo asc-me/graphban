@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import ClassVar, Literal
 
 from pydantic import (
     BaseModel, ConfigDict, EmailStr, Field, computed_field, field_validator, model_serializer,
@@ -37,6 +37,12 @@ def _key(alias: str, **kw):
 class LoginIn(BaseModel):
     email: EmailStr
     password: str
+    # The machine `gban` keeps in its home directory (GRPH-P137 Sessions). Present = a CLI
+    # sign-in, and the session names that machine; absent = a browser sign-in (the web
+    # login form sends neither, and an older gban's password login reads as one until it
+    # upgrades — the row still exists, only the kind is the quieter guess).
+    machine_id: str = ""
+    label: str = ""
 
 
 class PasswordChangeIn(BaseModel):
@@ -310,6 +316,8 @@ class OrgOut(BaseModel):
     plan: str
     role: str  # the requesting user's role in this org
     handle: str | None = None  # the caller's org-only handle, only where it differs from the account handle
+    # GRPH-2726: the org default for opting approved PRDs in to the standing watcher.
+    watcher_opt_in_on_approval: bool = True
 
 
 class OrgProjectAccessOut(BaseModel):
@@ -630,9 +638,15 @@ class ProjectOut(ORMModel):
     repo_url: str | None = None
     # GRPH-2689: every repository the project owns, `repo_url` first. [] = never set.
     repos: list[str] = []
-    publish_to_org: dict = {"specs": True, "item_digests": True}
-    # GRPH-2406: PRDs approved from now on start opted in to the standing watcher.
-    watcher_opt_in_on_approval: bool = False
+    publish_to_org: dict = {"specs": True, "item_digests": True, "stack_health": True}
+    # GRPH-2406, GRPH-2726: PRDs approved from now on start opted in to the standing watcher.
+    # `watcher_opt_in_on_approval` is this project's own override: null inherits the org
+    # default (on unless the org turned it off; a project with no org inherits on).
+    # `watcher_opt_in_resolved` is what applies and `watcher_opt_in_on_approval_source` where
+    # it comes from: `project` (the override) or `org`.
+    watcher_opt_in_on_approval: bool | None = None
+    watcher_opt_in_resolved: bool = True
+    watcher_opt_in_on_approval_source: str = "org"
     # GRPH-1955: null is live. Set, the project is archived and refuses work writes.
     archived_at: datetime | None = None
     archived_reason: str = ""
@@ -710,6 +724,9 @@ class ItemCreate(BaseModel):
     prd_section: str = ""
     question: str | None = None
     options: list[str] | None = None
+    #: GRPH-3108: what kind of decision the question asks for, and a short name for what it is about.
+    question_kind: str | None = None
+    subject: str | None = None
     #: `feature` / `fix` / `chore` (GRPH-1358). Unset takes the service default — `fix` for a
     #: `bug`-tagged item, otherwise "" (not recorded).
     kind: str | None = None
@@ -722,6 +739,13 @@ class ItemCreate(BaseModel):
 class WaitAnswerIn(BaseModel):
     option: str | None = None
     text: str | None = None
+    # GRPH-3111. `accept_ruling` is the recommendation's id: it answers with that
+    # recommendation's own words. `question_version` is the version the page showed, checked on
+    # the server when Accept is pressed. `says_same` answers "do you say the same?" for a
+    # question chosen to be answered first.
+    accept_ruling: int | None = None
+    question_version: str | None = None
+    says_same: bool | None = None
 
 
 class SnoozeIn(BaseModel):
@@ -853,23 +877,38 @@ class ItemOut(ORMModel):
     #: when null so a list row that is not a backport stays the pinned set, and a
     #: missing field cannot be read as on stable.
     backport: dict | None = _key("backport_public", default=None)
+    #: Who holds it, `{agent, vendor, model}` (GRPH-2942, from `Item.holder`), so a row can
+    #: draw the holder's Agent Face. Omitted when nobody holds it, so an unclaimed list row
+    #: stays the pinned set; a vendor or model never declared reads `undeclared`.
+    holder: dict | None = None
+
+    #: The fields a reply leaves out when they are null. One list for every serializer of
+    #: an item (GRPH-3026): `ItemWritten` replaces `_omit_absent_filing` with its own, and a
+    #: copy of the omissions there missed `holder`, so a write answered `"holder": null`
+    #: where every read omitted the key.
+    _OMITTED_WHEN_NULL: ClassVar[tuple[str, ...]] = ("filed_from", "holder", "backport")
+
+    @classmethod
+    def _omit_null(cls, data: dict) -> dict:
+        for name in cls._OMITTED_WHEN_NULL:
+            if data.get(name) is None:
+                data.pop(name, None)
+        return data
 
     @model_serializer(mode="wrap")
     def _omit_absent_filing(self, handler):
-        data = handler(self)
-        if data.get("filed_from") is None:
-            data.pop("filed_from", None)
-        if data.get("backport") is None:
-            data.pop("backport", None)
-        return data
+        return self._omit_null(handler(self))
 
     @field_validator("decision", mode="before")
     @classmethod
     def _decision_public(cls, v):
-        # Strips the server-side `notify` bookkeeping from what the web reads.
+        # Strips the server-side `notify` bookkeeping from what the web reads. The kind and
+        # subject read as `waits.decision_dict` gives them: no kind is `other` (GRPH-3108).
         if not v:
             return None
-        return {k: v[k] for k in ("question", "options", "answer") if k in v}
+        out = {k: v[k] for k in ("question", "options", "subject", "answer") if v.get(k) is not None}
+        out["question_kind"] = v.get("question_kind") or "other"
+        return out
 
     @field_validator("touchpoints", "evidence", mode="before")
     @classmethod
@@ -893,12 +932,9 @@ class ItemWritten(ItemOut):
         data = handler(self)
         if not data.get("line_defaulted"):
             data.pop("line_defaulted", None)
-        # The parent serializer does not run for this subclass. Same omission.
-        if data.get("filed_from") is None:
-            data.pop("filed_from", None)
-        if data.get("backport") is None:
-            data.pop("backport", None)
-        return data
+        # The parent serializer does not run for this subclass. Same omissions, from the
+        # same list, so a write reply and a read of one item differ in no null field.
+        return self._omit_null(data)
 
 
 #: What the project list leaves out by default (GRPH-1228): the per-item fields that are large
@@ -1207,6 +1243,10 @@ class ApiKeyCreate(BaseModel):
     # Limit the key to one PRD (GRPH-1973): its id or key, in the caller's project. The key
     # is pinned to that PRD's project and may claim only that PRD's items. None = unlimited.
     prd_id: str | None = None
+    # Who owns a web-minted key (GRPH-2720). `person` = the caller; `org` = the project's
+    # org, and only an org admin may mint one. Session-owned mints ignore this: origin
+    # decides (`gban_setup`, `gban_swamp_setup`, `fleet`).
+    owner: Literal["person", "org"] = "person"
 
     @field_validator("tool_tiers")
     @classmethod
@@ -1256,6 +1296,46 @@ class ApiKeyOut(ORMModel):
     origin: str | None = None
     # The PRD this key is limited to (GRPH-1973). Null = unlimited.
     prd_id: str | None = None
+    session_id: str | None = None
+    owner_kind: str | None = None
+    owner_id: str | None = None
+    revoked_act: str | None = None
+    revoked_at: datetime | None = None
+    revoked_by_user_id: str | None = None
+    successor_id: str | None = None
+    # Adoption (GRPH-2722). `unowned` = minted before owners: listed under "No owner" and
+    # adopted in place by the next gban/gbfleet run on the machine holding it.
+    # `adoption_error` set on a live unowned key = "adoption failing", with the last error.
+    unowned: bool = False
+    adopts_key_id: str | None = None
+    adoption_error: str | None = None
+    adoption_failed_at: datetime | None = None
+
+
+class ApiKeyAdoptIn(BaseModel):
+    """The unowned key to adopt, in plaintext: possession is the proof (GRPH-2722)."""
+    key: str = Field(min_length=1, max_length=200)
+
+
+class ApiKeyAdoptOut(BaseModel):
+    #: `owned` — the key already has an owner; nothing was minted. `minted` — a successor
+    #: owned by the caller's session; `plaintext` is returned once.
+    state: Literal["owned", "minted"]
+    id: str
+    adopts_key_id: str | None = None
+    plaintext: str | None = None
+
+
+class ApiKeyAdoptFailedIn(BaseModel):
+    key: str = Field(min_length=1, max_length=200)
+    error: str = Field(min_length=1, max_length=2000)
+
+
+class ApiKeyAdoptConfirmOut(BaseModel):
+    #: The successor (the caller's key) and the key it adopted, now superseded. `adopted` is
+    #: null when the caller's key adopts nothing.
+    id: str
+    adopted: str | None = None
 
 
 class ApiKeyRotate(BaseModel):
@@ -1354,6 +1434,9 @@ class SyncProjectState(BaseModel):
     last_push_at: datetime | None = None
     last_push_result: str | None = None  # ok | refused | unknown; None = never pushed
     last_push_reason: str | None = None
+    # GRPH-2803: set when the console's rate limit has refused pushes 5 times in a row.
+    held_by: str | None = None  # rate_limit
+    rate_limit: dict | None = None  # {count, retry_after}
 
 
 class ProjectSyncIn(BaseModel):
@@ -1527,11 +1610,6 @@ class GitopsPatch(BaseModel):
     model: str | None = None
 
 
-class GithubConnectIn(BaseModel):
-    account: str
-    repo: str
-
-
 class GdriveConnectIn(BaseModel):
     account: str
     folder: str
@@ -1666,8 +1744,55 @@ class PrdOut(ORMModel):
     closed_at: datetime | None = None
     watcher_opt_in: bool = False
     watcher_merge: bool = False
-    # GRPH-2406: who set the opt-in last — null, `person`, or `project_setting`.
+    # GRPH-2406, GRPH-2726: who set the opt-in last — null, `person`, `project_setting` or
+    # `org_setting`.
     watcher_opt_in_source: str | None = None
+    #: Set only when the PRD was filed through a project link (GRPH-2914): the filing
+    #: project, agent (null when the call had none) and key. Omitted when null, as on an item.
+    filed_from: dict | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_filing(self, handler):
+        data = handler(self)
+        if data.get("filed_from") is None:
+            data.pop("filed_from", None)
+        return data
+
+
+class CitedByEntry(BaseModel):
+    source_kind: str
+    source_id: str
+    title: str = ""
+    token: str
+
+
+class BrokenCitation(BaseModel):
+    source_kind: str
+    source_id: str
+    token: str
+
+
+class PrdDetailOut(PrdOut):
+    """`GET` and `PATCH /prds/{id}` (GRPH-3008). `cited_by` is null with `cited_by_state:
+    "not_built"` while the citation table is not built; `[]` means nothing cites it.
+    `broken_citations` is on a save's reply only: citations of other sources into a heading
+    the save removed or renamed (null while the table is not built). Omitted on a read."""
+
+    cited_by: list[CitedByEntry] | None = None
+    cited_by_state: str | None = None
+    broken_citations: list[BrokenCitation] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_filing(self, handler):
+        data = handler(self)
+        if data.get("filed_from") is None:
+            data.pop("filed_from", None)
+        if "broken_citations" not in self.model_fields_set:
+            data.pop("broken_citations", None)
+        if self.cited_by_state is None:
+            data.pop("cited_by", None)
+            data.pop("cited_by_state", None)
+        return data
 
 
 class WatcherOptInIn(BaseModel):
@@ -2037,6 +2162,9 @@ class CodeForRefRow(BaseModel):
 
 
 class UpstreamReportIn(BaseModel):
+    # Required, but checked by the service rather than here, so a missing one is refused
+    # with the three values named instead of a bare 422 "field required".
+    component: str | None = None
     type: str = "feedback"
     title: str
     detail: str = ""
@@ -2291,7 +2419,15 @@ class CustomRuleOut(BaseModel):
 
 
 class WatcherOptInOnApprovalWrite(BaseModel):
-    """GRPH-2406: the project setting that opts PRDs in to the standing watcher at approval."""
+    """GRPH-2406, GRPH-2726: the project override that opts PRDs in to the standing watcher at
+    approval. True on, false off, null back to inheriting the org default. Required, so an
+    empty body is refused rather than read as "inherit"."""
+    model_config = {"extra": "forbid"}
+    on: bool | None
+
+
+class OrgWatcherOptInWrite(BaseModel):
+    """GRPH-2726: the org default every inheriting project resolves to."""
     model_config = {"extra": "forbid"}
     on: bool
 
@@ -2301,6 +2437,7 @@ class PublishToOrgWrite(BaseModel):
     model_config = {"extra": "forbid"}
     specs: bool | None = None
     item_digests: bool | None = None
+    stack_health: bool | None = None
 
 
 class MemoryWriteModeWrite(BaseModel):

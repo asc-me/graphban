@@ -9,7 +9,8 @@ is the recorded fake the propose tests use; every non-`gh` call passes through t
 binary, so the fetches and tree reads are the production ones.
 
 Sabotage: compare commit SHAS instead of trees and the identical-tree test goes red (a squash
-merge is a different commit); answer True without comparing and the unique-work test goes red.
+merge is a different commit); answer True without comparing and the unique-work test goes red;
+compare whole trees only and the main-moved-before-the-squash test goes red (GRPH-2989).
 """
 from __future__ import annotations
 
@@ -172,3 +173,63 @@ def test_a_merge_commit_this_clone_cannot_read_is_unknown(repo, gh):
     _move(repo, head, same_tree=True)
     gh(state="MERGED", merge_oid="f" * 40, head_oid=head)
     assert heartbeat.merged_landed(repo)(BRANCH, head) is None
+
+
+def _main_moves(repo: Path, name: str) -> None:
+    """Unrelated work reaches trunk first, as it does on a busy main (GRPH-2989)."""
+    _git(repo, "checkout", "-q", "main")
+    (repo / name).write_text("other work\n", encoding="utf-8")
+    _git(repo, "add", name)
+    _git(repo, "commit", "-qm", f"other work: {name}")
+    _git(repo, "push", "-q", "origin", "main")
+
+
+def _work_then_main_moves_then_merge(repo: Path) -> tuple[str, str]:
+    """The GRPH-2989 incident's shape: the branch's head, then an unrelated commit on trunk,
+    then the squash. The squash's tree carries that other work; the head's tree does not."""
+    _git(repo, "checkout", "-q", "-b", BRANCH)
+    (repo / "feature.py").write_text("print(1)\n", encoding="utf-8")
+    _git(repo, "add", "feature.py")
+    _git(repo, "commit", "-qm", "GRPH-1: the work")
+    head = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "push", "-q", "origin", BRANCH)
+    _main_moves(repo, "other.py")
+    _git(repo, "merge", "--squash", BRANCH)
+    _git(repo, "commit", "-qm", "GRPH-1: the work (#3463)")
+    merge = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "push", "-q", "origin", "main")
+    return head, merge
+
+
+def test_main_moved_before_the_squash_still_reads_landed(repo, gh):
+    """Acceptance (GRPH-2989): main gained an unrelated commit between the branch head and the
+    squash. The trees differ by that other work alone, so the head has landed."""
+    head, merge = _work_then_main_moves_then_merge(repo)
+    assert _git(repo, "rev-parse", f"{head}^{{tree}}") != _git(repo, "rev-parse",
+                                                               f"{merge}^{{tree}}")
+    gh(state="MERGED", merge_oid=merge, head_oid=head)
+    assert heartbeat.merged_landed(repo)(BRANCH, head) is True
+
+
+def test_main_moved_and_the_branch_gained_work_after_the_squash_reads_not_landed(repo, gh):
+    """Acceptance (GRPH-2989): the branch gained a commit after its PR was squash-merged, and
+    main moved too. Replaying the head onto the squash's parent does not give the squash's
+    tree, so the hold stands."""
+    head, merge = _work_then_main_moves_then_merge(repo)
+    new = _move(repo, head, same_tree=False)
+    _main_moves(repo, "later.py")
+    gh(state="MERGED", merge_oid=merge, head_oid=head)
+    assert heartbeat.merged_landed(repo)(BRANCH, new) is False
+
+
+def test_a_head_that_conflicts_with_the_squash_parent_reads_not_landed(repo, gh):
+    """The branch moved to a change of a file trunk also changed: the replay conflicts, and a
+    conflict is work the merge does not carry."""
+    head, merge = _work_then_main_moves_then_merge(repo)
+    _git(repo, "checkout", "-q", BRANCH)
+    (repo / "other.py").write_text("conflicting\n", encoding="utf-8")
+    _git(repo, "add", "other.py")
+    _git(repo, "commit", "-qm", "touches what trunk touched")
+    _git(repo, "push", "-q", "origin", BRANCH)
+    gh(state="MERGED", merge_oid=merge, head_oid=head)
+    assert heartbeat.merged_landed(repo)(BRANCH, head) is False

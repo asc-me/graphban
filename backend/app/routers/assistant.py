@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -28,6 +28,7 @@ from app.security.deps import get_current_user
 from app.services import assistant as asst_svc
 from app.services import assistant_approval as approval
 from app.services import assistant_tools as at
+from app.services import diagram_edit
 from app.services import platform as platform_svc
 from app.services import quotas
 
@@ -37,6 +38,9 @@ _SYSTEM = (
     "You are Graphban's in-app assistant, scoped to a single item or PRD. Help the user "
     "brainstorm, review, and refine it. Use the tools to read context and to PROPOSE changes "
     "— proposed writes are shown to the user for approval and are NOT applied automatically. "
+    "To create or change a diagram, call edit_diagram. "
+    "convert=\"sketch_to_mermaid\" or \"mermaid_to_sketch\" converts the first block; "
+    "lang and source replace or add one. That call is a proposal and does not change the body. "
     "Be concise and cite item / PRD ids."
 )
 _TRANSCRIPT_TURNS = 6  # prior messages folded into context for continuity
@@ -241,6 +245,16 @@ def send_message(thread_id: str, body: MessageIn, db: Session = Depends(get_db),
                     if action is not None:  # a staged write awaiting approval
                         ev = {"id": action.id, "tool": action.tool, "summary": action.summary,
                               "status": action.status}
+                        if action.tool == "edit_diagram":
+                            # The card is the before render, the after render, and the text diff.
+                            # A refusal was not staged, so a string here is a body that moved
+                            # between the check and this read — say so instead of a blank card.
+                            card = diagram_edit.card_for(
+                                db, thread.entity_type, thread.entity_id, action.args or {})
+                            if isinstance(card, dict):
+                                ev.update(card)
+                            else:
+                                ev["diff"] = card
                         proposals.append(ev)
                         yield _sse("proposed_action", json.dumps(ev))
                     else:
@@ -268,9 +282,10 @@ def _action_or_404(db: Session, user: User, action_id: str) -> AssistantProposed
 
 
 @router.post("/actions/{action_id}/apply")
-def apply_action(action_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def apply_action(action_id: str, background: BackgroundTasks, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
     _action_or_404(db, user, action_id)
-    action, result = approval.apply(db, action_id, user_id=user.id)
+    action, result = approval.apply(db, action_id, user_id=user.id, defer=background.add_task)
     return {"status": action.status if action else "not_found", "result": result}
 
 

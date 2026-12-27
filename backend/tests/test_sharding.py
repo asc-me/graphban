@@ -3,8 +3,10 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from statistics import median
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,18 +16,118 @@ _FILES = sorted(f"tests/{p.name}" for p in Path(__file__).parent.glob("test_*.py
 
 
 @pytest.mark.parametrize("n", [1, 2, 3, 4, 5])
-def test_every_file_lands_in_exactly_one_shard(n):
+@pytest.mark.pure
+def test_every_file_lands_in_exactly_one_shard(n, database_refusals):
     shards = sharding.partition(_FILES, n, sharding.load_weights())
     flat = [f for s in shards for f in s]
     assert sorted(flat) == _FILES and len(flat) == len(set(flat))
 
+    # The collection hook calls select, not partition. Exercise that boundary
+    # with multiple IDs in each file, including parameters, in collection order.
+    items = [SimpleNamespace(nodeid=f"{path}::test_case[{i}]") for path in _FILES for i in (1, 2)]
+    assert sharding.select(iter(items), None) == (items, [])
+    for k, files in enumerate(shards, 1):
+        kept, dropped = sharding.select(iter(items), f"{k}/{n}")
+        mine = set(files)
+        assert kept == [it for it in items if it.nodeid.split("::")[0] in mine]
+        assert dropped == [it for it in items if it.nodeid.split("::")[0] not in mine]
 
+    # Exercise the real autouse _clean_database fixture. A stale read of the
+    # previous test's rows must fail even without an explicit database fixture.
+    from app.db import engine
+
+    with pytest.raises(pytest.fail.Exception, match="Database access in a pure test"):
+        with engine.connect():
+            pass
+    # Refused at the pool, before any driver is asked: that is what stops a connection
+    # the previous test left checked in. Sabotage: drop the `Pool.connect` patch in
+    # `_database_refused` and the driver refuses instead, so this names the wrong seam.
+    assert database_refusals.take() == ["Pool.connect"]
+
+
+@pytest.mark.pure
+def test_raw_drivers_also_refuse_database_access(database_refusals):
+    import sqlite3
+
+    import psycopg
+
+    for connect in (sqlite3.connect, sqlite3.dbapi2.connect, psycopg.connect):
+        with pytest.raises(pytest.fail.Exception, match="Database access in a pure test"):
+            connect(":memory:")
+    assert database_refusals.take() == ["sqlite3.connect", "sqlite3.dbapi2.connect", "psycopg.connect"]
+
+
+@pytest.mark.pure
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize("caught", [False, True])
+def test_a_refusal_off_the_test_thread_still_fails_the_pure_test(refuse_database, caught):
+    """The refusal raises in the thread that made the call, so a session opened in a worker
+    thread left the mislabelled test green: with only a warning when the thread died of it,
+    with nothing at all when the thread caught it (`decompose._work` catches BaseException).
+    The guard's exit is what fails the test. Sabotage: drop the `left` check at the end of
+    `_database_refused` and both cases DID NOT RAISE."""
+    from app.db import SessionLocal
+    from app.models import Project
+
+    def go():
+        try:
+            with SessionLocal() as db:
+                db.add(Project(id="thr", name="n", tag="T"))
+                db.commit()
+        except BaseException:
+            if not caught:
+                raise
+
+    with pytest.raises(pytest.fail.Exception, match="did not fail the test") as failed:
+        with refuse_database():
+            thread = threading.Thread(target=go, name="off-thread")
+            thread.start()
+            thread.join()
+    assert "Pool.connect in off-thread" in str(failed.value)
+
+
+def test_a_connection_already_in_the_pool_is_refused(refuse_database):
+    """Unmarked on purpose: it commits a row, which leaves its connection checked in, and
+    only then arms the guard — the state a pure test inherits from the test before it.
+    Checking that connection out calls no driver, so the driver patches never see it.
+    Sabotage: drop the `Pool.connect` patch in `_database_refused` and the read below
+    succeeds and returns the leaked row."""
+    from app.db import SessionLocal, engine
+    from app.models import Project
+
+    with SessionLocal() as db:
+        db.add(Project(id="k", name="leaked", tag="K"))
+        db.commit()
+    assert engine.pool.checkedin() >= 1
+    with refuse_database() as refusals:
+        with pytest.raises(pytest.fail.Exception, match="Database access in a pure test"):
+            with SessionLocal() as db:
+                db.get(Project, "k")
+        assert refusals.take() == ["Pool.connect"]
+
+
+@pytest.mark.parametrize("name", ["first", "second"])
+def test_unmarked_cases_can_commit_the_same_key_in_either_order(name):
+    from app.db import SessionLocal
+    from app.models import Project
+
+    key = "snapshot-isolation"
+    with SessionLocal() as db:
+        assert db.get(Project, key) is None
+        db.add(Project(id=key, name=name, tag="ISO"))
+        db.commit()
+    with SessionLocal() as db:
+        assert db.get(Project, key).name == name
+
+
+@pytest.mark.pure
 def test_a_file_with_no_weight_still_lands_somewhere():
     files = [*_FILES, "tests/test_brand_new_file.py"]
     shards = sharding.partition(files, 3, sharding.load_weights())
     assert sum(s.count("tests/test_brand_new_file.py") for s in shards) == 1
 
 
+@pytest.mark.pure
 def test_the_split_is_balanced_by_measured_weight():
     """Loads count an unweighted file at the median, as `partition` packs it (GRPH-2405).
     Counting it at 0 made this check blind to exactly the files that drift the split."""
@@ -35,6 +137,7 @@ def test_the_split_is_balanced_by_measured_weight():
     assert max(loads) <= 1.15 * (sum(loads) / 3), loads
 
 
+@pytest.mark.pure
 def test_every_process_computes_the_same_split():
     """Each CI shard is a separate process and they never talk, so "exactly one shard" holds
     only if the partition is a pure function of the file list. Anything seeded per process
@@ -54,11 +157,13 @@ def test_every_process_computes_the_same_split():
 
 
 @pytest.mark.parametrize("bad", ["0/3", "4/3", "x/3", "3", "1/0"])
+@pytest.mark.pure
 def test_a_malformed_shard_is_an_error_not_an_empty_run(bad):
     with pytest.raises(ValueError):
         sharding.parse(bad)
 
 
+@pytest.mark.pure
 def test_unset_means_everything():
     assert sharding.parse(None) is None and sharding.parse("  ") is None
 
@@ -70,9 +175,7 @@ def _weight_gaps(files, weights, limit=25):
     it (GRPH-2630): `partition` already gives an unknown file the median, so a typed median
     changes nothing about the split and only silences this nudge. The median of an odd table
     is one of its entries, so a measured file can sit there too — the message says "possibly"."""
-    at = round(median(weights.values()), 2) if weights else None
-    missing = [f for f in files if f not in weights]
-    at_median = [f for f in files if f in weights and round(weights[f], 2) == at]
+    missing, at_median, at = sharding.unweighted_split(files, weights)
     if len(missing) + len(at_median) <= limit:
         return None
     return (f"{len(missing) + len(at_median)} files are unweighted (limit {limit}); "
@@ -82,19 +185,89 @@ def _weight_gaps(files, weights, limit=25):
             "into shard_weights.json does not count as a weight.")
 
 
+def _decoy_weights():
+    """Measured stand-ins whose median is 51.0, so a fixture file is not sitting on it."""
+    return {f"tests/test_ref_{i}.py": float(i) for i in range(1, 102)}
+
+
+@pytest.mark.pure
 def test_every_test_file_has_a_weight():
-    """Not a correctness rule (unknown files get the median), a freshness nudge: a file
-    with no weight means the weights are due a refresh from a timed run. Reads the committed
-    Postgres table, not the SQLite overlay."""
-    weights = json.loads(Path(sharding.__file__).with_name("shard_weights.json").read_text())
-    gaps = _weight_gaps(_FILES, weights)
-    assert gaps is None, gaps
+    """A pull request is not failed by main's unweighted count (GRPH-2771).
+
+    Main already has 25 unweighted files — the old limit — and the PR adds one more with
+    no weight. The head is 26, which is what used to fail this test for a change the PR
+    did not cause. The verdict stays green and the summary names only the new file.
+    Sabotage: in `pr_weight_verdict`, set `failed = head_count > limit` and this assert
+    on `failed` goes red.
+    """
+    base = [f"tests/test_main_{i}.py" for i in range(25)]
+    new = "tests/test_added_by_pr.py"
+    weights = _decoy_weights()
+    verdict = sharding.pr_weight_verdict(base, [*base, new], weights, weights)
+    assert verdict["failed"] is False
+    assert verdict["main_unweighted_count"] == 25
+    assert verdict["main_over_limit"] is False
+    assert verdict["head_unweighted_count"] == 26
+    assert verdict["new_unweighted"] == [new]
+    summary = sharding.weight_summary(verdict)
+    assert new in summary and "not failed" in summary
+    assert "test_main_0.py" not in summary
 
 
+@pytest.mark.pure
+def test_main_past_25_does_not_fail_the_pr():
+    """Passing 25 is more than 25, and it still does not fail the pull request.
+
+    It is the signal CI uses to file one refresh item. The PR's new file is named; main's
+    twenty-six are not listed as the PR's."""
+    base = [f"tests/test_main_{i}.py" for i in range(26)]
+    new = "tests/test_added_by_pr.py"
+    weights = _decoy_weights()
+    verdict = sharding.pr_weight_verdict(base, [*base, new], weights, weights)
+    assert verdict["failed"] is False
+    assert verdict["main_unweighted_count"] == 26
+    assert verdict["main_over_limit"] is True
+    assert verdict["new_unweighted"] == [new]
+    summary = sharding.weight_summary(verdict, item_key="GRPH-L-refresh")
+    assert "Refresh item: GRPH-L-refresh" in summary
+    assert "Main has 26 unweighted" in summary
+    # Nothing named, and no note, must not read as "no item was needed".
+    assert "No refresh item was named" in sharding.weight_summary(verdict)
+
+
+@pytest.mark.pure
+def test_a_new_file_typed_at_the_median_is_named_and_a_measured_one_is_not():
+    weights = _decoy_weights()
+    at = round(median(weights.values()), 2)
+    typed = "tests/test_typed_median.py"
+    measured = "tests/test_measured_new.py"
+    head_weights = {**weights, typed: at, measured: 7.25}
+    assert round(median(head_weights.values()), 2) == at
+    verdict = sharding.pr_weight_verdict(
+        [], [typed, measured], weights, head_weights)
+    assert verdict["failed"] is False
+    assert verdict["new_unweighted"] == [typed]
+    assert measured not in sharding.weight_summary(verdict)
+
+
+@pytest.mark.pure
+def test_ci_warns_about_shard_weights_without_failing_the_gate():
+    """The warning is a step in the existing `ci` job, not a new job, and it cannot turn
+    a green suite red: `continue-on-error` plus a script that exits 0."""
+    yml = (Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml").read_text()
+    start = yml.index("name: Warn when shard weights are stale")
+    step = yml[start:yml.index("name: Record the commit this run observed", start)]
+    assert "scripts/shard_weight_refresh.py" in step
+    assert "if: always()" in step
+    assert "continue-on-error: true" in step
+    assert "${{" not in step.split("run:", 1)[1]
+
+
+@pytest.mark.pure
 def test_a_typed_median_counts_as_unweighted():
     """GRPH-2630: more than 25 files entered at exactly the median fail the check; the same
     files at measured values do not count. Sabotage: drop the median comparison in
-    `_weight_gaps` and the first assert fails."""
+    `unweighted_split` and the first assert fails."""
     base = {f"tests/test_ref_{i}.py": float(i) for i in range(1, 102)}  # median 51.0
     typed = [f"tests/test_typed_{i}.py" for i in range(26)]
     guessed = {**base, **{f: 51.0 for f in typed}}
@@ -108,6 +281,7 @@ def test_a_typed_median_counts_as_unweighted():
     assert "no entry (26)" in _weight_gaps(typed, base)
 
 
+@pytest.mark.pure
 def test_sqlite_overlays_its_own_outliers(monkeypatch):
     """GRPH-1968: one file is ~60x heavier on SQLite than its Postgres weight, which left SQLite
     shard 1/3 twice as long as the others. The overlay applies on SQLite only, so the Postgres

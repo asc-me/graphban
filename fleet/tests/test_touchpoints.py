@@ -256,3 +256,16 @@ def test_the_measurement_reaches_the_record(
     ]
     record = next(r for r in lines if r["event"] == "child")
     assert record["touched"] == ["feature.py"]
+
+
+def test_a_file_symbol_declaration_covers_its_file_but_not_others():
+    """GRPH-2958: `file::symbol` touchpoints from block decomposition cover the file."""
+    from gbfleet import touchpoints as tp
+
+    declared = ["backend/tests/sharding.py::select",
+                "backend/tests/test_sharding.py::test_every_file_lands"]
+    assert tp.covers(declared[0], "backend/tests/sharding.py")
+    assert tp.undeclared(["backend/tests/sharding.py",
+                          "backend/tests/test_sharding.py"], declared) == []
+    assert tp.undeclared(["backend/tests/other.py"], declared) == ["backend/tests/other.py"]
+    assert not tp.covers("::select", "backend/x.py")

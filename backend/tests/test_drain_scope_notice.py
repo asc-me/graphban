@@ -88,3 +88,74 @@ def test_the_same_scope_notice_twice_changes_nothing(client, key, prd, db):
     assert _post(client, key, prd, "drained", drain="main").json()["changed"] is True
     assert _post(client, key, prd, "drained", drain="main").json()["changed"] is False
     assert len(_live(db, prd)) == 1
+
+
+# ---- the drain's held set rides on its scope notices (GRPH-3118) -------------------------------
+
+HELD = [{"item": "X-1", "kind": "contention", "detail": "Its cluster is held by GRPH-A1."},
+        {"item": "X-2", "kind": "delegate_held", "detail": "A stale review hold."}]
+
+
+def _held_of(client, auth, proj, drain):
+    r = client.get(f"/api/live?project_id={proj}", headers=auth)
+    assert r.status_code == 200, r.text
+    return {row["drain"]: row for row in r.json()["held"]}.get(drain)
+
+
+@pytest.fixture()
+def line(db, proj):
+    from app.services import lines as lines_svc
+
+    return lines_svc.create_line(db, proj)
+
+
+def test_a_drain_scope_notice_stores_the_drains_held_set(client, auth, key, proj, prd, db):
+    assert _post(client, key, prd, "working", drain="main", held=HELD).status_code == 200
+    row = _held_of(client, auth, proj, "main")
+    assert row["reported"] is True and row["items"] == HELD
+    assert _post(client, key, prd, "working", drain="main", held=[]).status_code == 200
+    row = _held_of(client, auth, proj, "main")
+    assert row["reported"] is True and row["items"] == []
+
+
+def test_a_line_scope_reports_its_held_set_and_writes_no_alert(client, auth, key, proj, line,
+                                                              db):
+    """Sabotage: route a line notice down the PRD path and it answers 422."""
+    def post(**extra):
+        return client.post("/api/fleet/drain-notices", headers={"X-API-Key": key},
+                           json={"line": line.id, "outcome": "working", "open_items": [],
+                                 "drain": "upkeep", **extra})
+
+    r = post(held=HELD)
+    assert r.status_code == 200, r.text
+    assert r.json()["changed"] is True and r.json()["alerts"] == 0
+    row = _held_of(client, auth, proj, "upkeep")
+    assert row["reported"] is True and row["items"] == HELD and row["prd_id"] is None
+    assert post(held=HELD).json()["changed"] is False
+    assert post(held=[]).json()["changed"] is True
+    assert _held_of(client, auth, proj, "upkeep")["items"] == []
+    db.expire_all()
+    assert db.query(Alert).filter(Alert.project_id == proj).count() == 0
+
+
+def test_a_line_scope_is_never_drained_or_stalled(client, key, line):
+    for outcome in ("drained", "stalled"):
+        r = client.post("/api/fleet/drain-notices", headers={"X-API-Key": key},
+                        json={"line": line.id, "outcome": outcome, "drain": "upkeep",
+                              "held": []})
+        assert r.status_code == 422, outcome
+
+
+def test_a_line_outside_the_keys_projects_is_404(client, auth, key):
+    other = client.post("/api/projects", json={"name": "Other"}, headers=auth).json()["id"]
+    from app.services import lines as lines_svc
+
+    s = SessionLocal()
+    try:
+        foreign = lines_svc.create_line(s, other).id
+    finally:
+        s.close()
+    r = client.post("/api/fleet/drain-notices", headers={"X-API-Key": key},
+                    json={"line": foreign, "outcome": "working", "drain": "upkeep",
+                          "held": []})
+    assert r.status_code == 404, r.text

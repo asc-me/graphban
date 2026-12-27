@@ -8,7 +8,12 @@ Nothing here touches the real machine. `conftest.nowhere_near_your_home` points
   with the fake supervisor from `test_drain_create`, extended to restart and unload. Its
   start runs the unit's command once for real against a stub `gbfleet`, and then makes the
   service's FIRST CALL: it reads the env file the unit points at and presents that key to the
-  fake ledger. That call is the fake first-call signal `rekey` waits for (`last_used`);
+  fake ledger. That call is the fake first-call signal `rekey` waits for (`last_used`). On
+  launchd the fake keeps which labels are loaded: `print` finds only those, a bootstrap of a
+  label it still has is refused the way macOS refuses it, and `lingers` keeps a booted-out
+  job for that many `print` polls (GRPH-2799);
+- replaces `service.time` with a clock only `sleep` moves, so a wait that runs out ends on
+  the real `service.UNLOAD_WINDOW` and takes no wall time;
 - replaces `drain.open_ledger` with a fake ledger that mints `gb_test_<hex>` keys, records
   every mint, revoke and call, and refuses a call with a revoked key the way the server does.
 
@@ -20,6 +25,7 @@ import os
 import secrets
 import socket
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -112,7 +118,14 @@ class Supervisor(FakeSupervisor):
         #: Set False to model a service that never comes up on its new key.
         self.calls_home = True
         self.unloaded: list[str] = []
+        #: Every start that took. A refused launchd bootstrap is not one.
         self.restarted: list[str] = []
+        #: The labels launchd has. `_install` adds one, as `drain create` leaves it loaded.
+        self.loaded: set[str] = set()
+        #: Bootout is asynchronous on launchd: how many `print` polls after it still find
+        #: the old job. `float("inf")` is a job that never leaves. 0 drops it at once.
+        self.lingers: float = 0
+        self._leaving: dict[str, float] = {}
 
     def __call__(self, cmd: list[str], timeout: float = 20.0) -> tuple[int, str]:
         if cmd[:3] == ["launchctl", "kickstart", "-k"]:
@@ -122,11 +135,26 @@ class Supervisor(FakeSupervisor):
             raise AssertionError("launchctl kickstart -k hangs on a throttled job")
         if cmd[:2] == ["launchctl", "print"]:
             self.calls.append(list(cmd))
-            return 0, f"{cmd[2]} = {{\n\tstate = spawn scheduled\n}}"
+            label = cmd[2].split("/", 2)[2]
+            if label in self._leaving:
+                if self._leaving[label] <= 0:
+                    del self._leaving[label]
+                    self.loaded.discard(label)
+                else:
+                    self._leaving[label] -= 1
+            if label in self.loaded:
+                return 0, f"{cmd[2]} = {{\n\tstate = spawn scheduled\n}}"
+            # What macOS prints, exit 113, for a label it does not have.
+            return 113, f'Bad request.\nCould not find service "{label}" in domain for user gui'
         if cmd[:2] == ["launchctl", "bootstrap"]:
             name = Path(cmd[3]).name[len(service.LABEL_PREFIX) + 1:-len(".plist")]
+            if service.label_for(name) in self.loaded:
+                # The old job is still there: nothing starts and nothing reads the env file.
+                self.calls.append(list(cmd))
+                return 5, "Bootstrap failed: 5: Input/output error"
             self.restarted.append(name)
             code, said = super().__call__(cmd, timeout)
+            self.loaded.add(service.label_for(name))
             self._first_call(name)
             return code, said
         if cmd[:3] == ["systemctl", "--user", "restart"]:
@@ -137,7 +165,12 @@ class Supervisor(FakeSupervisor):
             self._first_call(name)
             return 0, ""
         if cmd[:2] == ["launchctl", "bootout"]:
-            self.unloaded.append(cmd[2].split("/", 2)[2][len(service.LABEL_PREFIX) + 1:])
+            label = cmd[2].split("/", 2)[2]
+            self.unloaded.append(label[len(service.LABEL_PREFIX) + 1:])
+            if self.lingers > 0 and label in self.loaded:
+                self._leaving[label] = self.lingers
+            else:
+                self.loaded.discard(label)
         if cmd[:4] == ["systemctl", "--user", "disable", "--now"]:
             self.unloaded.append(cmd[4][len(service.UNIT_PREFIX):-len(".service")])
         return super().__call__(cmd, timeout)
@@ -150,6 +183,26 @@ class Supervisor(FakeSupervisor):
             self.ledger.call(key)
         except KeyRefused:
             pass
+
+
+class Clock:
+    """`service.time` with a clock that only `sleep` moves; everything else is `time`'s."""
+
+    def __init__(self) -> None:
+        self.start = self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    @property
+    def waited(self) -> float:
+        return self.now - self.start
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
 
 
 # ---- the world ----------------------------------------------------------------------------
@@ -176,6 +229,8 @@ def world(tmp_path, monkeypatch, kind):
     monkeypatch.setattr(drain, "open_ledger", ledger.open)
     fake = Supervisor(kind, ledger)
     monkeypatch.setattr(service, "_run", fake)
+    clock = Clock()
+    monkeypatch.setattr(service, "time", clock)
 
     stub = tmp_path / "bin" / "gbfleet"
     stub.parent.mkdir()
@@ -199,7 +254,7 @@ def world(tmp_path, monkeypatch, kind):
     _git(seed, "commit", "-qm", "first")
     _git(seed, "push", "-q", str(origin), "main")
     return {"kind": kind, "tmp": tmp_path, "origin": origin, "stub": stub, "fake": fake,
-            "ledger": ledger}
+            "ledger": ledger, "clock": clock}
 
 
 def _install(world, name: str, key: str, *, marker: str | None = None,
@@ -221,6 +276,8 @@ def _install(world, name: str, key: str, *, marker: str | None = None,
     plan.log_path.parent.mkdir(parents=True, exist_ok=True)
     plan.unit_path.write_bytes(service.render(plan))
     service.write_env(plan, key)
+    if world["kind"] == "launchd":
+        world["fake"].loaded.add(plan.label)
     if record_id:
         drain._record_key_id(name, world["ledger"].id_of(key))
     return repo
@@ -368,8 +425,12 @@ _RELOADS = (["launchctl", "bootstrap"], ["systemctl", "--user", "enable", "--now
 
 
 def _failing(world, monkeypatch, *, reload_ok: bool = False):
-    """The supervisor refuses the restart, and the reload too unless `reload_ok`."""
+    """The supervisor refuses the restart, and the reload too unless `reload_ok`.
+
+    A bootout launchd refuses is a job it does not have, so on launchd nothing is loaded.
+    """
     fake = world["fake"]
+    fake.loaded.clear()
 
     def run(cmd: list[str], timeout: float = 20.0) -> tuple[int, str]:
         if any(cmd[:len(p)] == p for p in _RESTARTS):
@@ -394,7 +455,15 @@ def test_a_failed_restart_and_reload_exits_1_and_keeps_the_old_key_in_use(
     code, out, err = _cli(capsys, "rekey", "d9")
     assert code == 1, (out, err)
     assert drain.MANUAL_REVOKE_LINE not in out + err
-    assert "old key is still in use by the running service" in err
+    if world["kind"] == "launchd":
+        # Nothing is loaded, so neither stream says a service is running on the old key.
+        assert "d9: installed but NOT loaded" in err
+        assert "`gbfleet service install --name d9`" in err
+        assert "running service" not in out + err
+        assert "old key: NOT revoked, the drain starts on it when it is loaded again" in out
+    else:
+        assert "old key is still in use by the running service" in err
+        assert "old key: still in use by the running service, NOT revoked" in out
     assert "new key was not adopted" in err
     # The env file and the record are back on the old key, which is alive.
     assert drain._same_key(drain._read_key(service.env_path_for("d9")), old)
@@ -479,11 +548,132 @@ def test_a_spawn_scheduled_drain_whose_bootstrap_fails_does_not_adopt_the_new_ke
     code, out, err = _cli(capsys, "rekey", "d13")
     assert code == 1, (out, err)
     assert not any(c[:2] == ["launchctl", "kickstart"] for c in fake.calls), fake.calls
-    assert len([c for c in fake.calls if c[:2] == ["launchctl", "bootstrap"]]) == 2
+    # Retried until the bound, not once: the old job had left and launchd still said no.
+    assert len([c for c in fake.calls if c[:2] == ["launchctl", "bootstrap"]]) > 2
+    assert world["clock"].waited >= service.UNLOAD_WINDOW, "gave up before the bound"
+    assert "d13: installed but NOT loaded" in err
+    assert "Bootstrap failed: 5: Input/output error" in err
+    assert "`gbfleet service install --name d13`" in err
     assert "new key was not adopted" in err
     assert drain._same_key(drain._read_key(service.env_path_for("d13")), old)
     assert drain.key_id_path("d13").read_text(encoding="utf-8").strip() == old_id
     assert ("revoke", old_id) not in ledger.events
+
+
+# ---- GRPH-2799: rekey waits out launchd's asynchronous bootout ------------------------------
+
+def _launchctl_verbs(fake: Supervisor) -> list[str]:
+    return [c[1] for c in fake.calls if c[:1] == ["launchctl"]]
+
+
+def test_rekey_waits_for_a_busy_launchd_drain_to_leave_before_it_bootstraps(world, capsys):
+    """The old job stays for two `print` polls after bootout, as a drain reaping its children
+    does. Rekey bootstraps only once it is gone, and the drain comes up on the new key.
+
+    Sabotage: in `drain.restart`, bootstrap straight after bootout and retry once (what it did
+    before). Both bootstraps hit the old job, and this rekey exits 1 with nothing loaded.
+    """
+    if world["kind"] != "launchd":
+        pytest.skip("launchd only")
+    ledger = world["ledger"]
+    old = _key(world)
+    _install(world, "d14", old, marker="d14")
+    old_id = ledger.id_of(old)
+    fake = world["fake"]
+    fake.lingers = 2
+
+    code, out, err = _cli(capsys, "rekey", "d14")
+    assert code == 0, (out, err)
+    assert _launchctl_verbs(fake) == ["bootout", "print", "print", "print", "bootstrap"]
+    assert fake.restarted == ["d14"]
+    assert service.label_for("d14") in fake.loaded, "the drain was left unloaded"
+    new = drain._read_key(service.env_path_for("d14"))
+    assert new and not drain._same_key(new, old)
+    events = ledger.events
+    assert events.index(("call", ledger.id_of(new))) < events.index(("revoke", old_id))
+    assert f"old key: revoked ({old_id})" in out
+
+
+def test_rekey_of_a_launchd_drain_that_never_leaves_says_not_loaded_and_keeps_the_old_key(
+        world, capsys):
+    """The bound runs out with the old job still there: installed but NOT loaded, the command
+    that loads it, and a new key nobody adopted.
+
+    Sabotage: in `drain.restart`, ignore the False from `service._bootout_and_bootstrap`.
+    Rekey then waits for a first call that cannot come and asks for the OLD key to be revoked
+    by hand, the key the drain needs to start again.
+    """
+    if world["kind"] != "launchd":
+        pytest.skip("launchd only")
+    ledger = world["ledger"]
+    old = _key(world)
+    _install(world, "d15", old, marker="d15")
+    old_id = ledger.id_of(old)
+    fake = world["fake"]
+    fake.lingers = float("inf")
+
+    code, out, err = _cli(capsys, "rekey", "d15")
+    assert code == 1, (out, err)
+    assert world["clock"].waited >= service.UNLOAD_WINDOW, "gave up before the bound"
+    assert "bootstrap" not in _launchctl_verbs(fake), "bootstrapped onto the old job"
+    assert fake.restarted == []
+    assert "d15: installed but NOT loaded" in err
+    assert "`gbfleet service install --name d15`" in err
+    assert "new key was not adopted" in err
+    assert "running service" not in out + err
+    assert drain.MANUAL_REVOKE_LINE not in out + err
+    # The env file and the record are back on the old key, alive, for that install to use.
+    assert drain._same_key(drain._read_key(service.env_path_for("d15")), old)
+    assert drain.key_id_path("d15").read_text(encoding="utf-8").strip() == old_id
+    assert ledger.call(old) == old_id
+    (new_id,) = [k for k in ledger.keys if k != old_id]
+    assert ("revoke", new_id) in ledger.events
+    assert ("revoke", old_id) not in ledger.events
+    assert "old key: NOT revoked, the drain starts on it when it is loaded again" in out
+
+
+def test_restart_has_no_launchd_reload_of_its_own(world, monkeypatch):
+    """`drain.restart` hands launchd to `service._bootout_and_bootstrap` and issues nothing.
+
+    Sabotage: put a `launchctl bootout` / `bootstrap` back in `drain.restart`; the fake
+    supervisor records it.
+    """
+    if world["kind"] != "launchd":
+        pytest.skip("launchd only")
+    _install(world, "d16", _key(world), marker="d16")
+    asked: list[tuple[str, Path]] = []
+
+    def reload(label: str, unit: Path) -> tuple[bool, str]:
+        asked.append((label, unit))
+        return True, "ok"
+
+    monkeypatch.setattr(service, "_bootout_and_bootstrap", reload)
+    assert drain.restart("d16", "launchd") == "ok"
+    assert asked == [(service.label_for("d16"), service.unit_path_for("d16", "launchd"))]
+    assert world["fake"].calls == []
+
+
+def test_rekey_where_launchd_has_no_numeric_uid_is_refused_not_a_traceback(
+        world, capsys, monkeypatch):
+    """`service._bootout_and_bootstrap` refuses with `service.Refused`, which is not the
+    `drain.Refused` rekey catches.
+
+    Sabotage: drop the `except service.Refused` in `drain.restart`; rekey raises.
+    """
+    if world["kind"] != "launchd":
+        pytest.skip("launchd only")
+    ledger = world["ledger"]
+    old = _key(world)
+    _install(world, "d17", old, marker="d17")
+    monkeypatch.setattr(service, "_launchd_gui_domain", lambda: None)
+
+    code, out, err = _cli(capsys, "rekey", "d17")
+    assert code == 1, (out, err)
+    assert "os.getuid is absent" in err
+    assert "The old key is left alive" in err
+    assert _launchctl_verbs(world["fake"]) == []
+    assert not any(e[0] == "revoke" for e in ledger.events)
+    assert ledger.call(old)
 
 
 class _ServerError:
@@ -511,6 +701,180 @@ def test_a_failed_revoke_exits_1_and_names_the_key_still_alive(world, capsys, mo
     assert f"{old_id} was NOT revoked and is still ALIVE" in err
     assert "manual_revoke_needed" not in out + err
     assert ledger.call(old)
+
+
+# ---- which server is asked: the unit's, or the one a failed uninstall saved (GRPH-2814) ----
+
+#: The `--server` `_install` writes into the unit, and a default login that is another server.
+UNIT_SERVER = "http://ledger.invalid:9"
+DEFAULT_SERVER = "http://default.invalid"
+
+
+def _failed_uninstall(world, capsys, monkeypatch, name: str) -> None:
+    """`service uninstall` whose revoke the server refuses: the unit goes, the key file, its
+    id and the server the unit named are kept (GRPH-2800). The ledger is the fake again after."""
+    ledger = world["ledger"]
+
+    def refusing(server: str) -> _ServerError:
+        ledger.opened.append(server)
+        return _ServerError(ledger)
+
+    monkeypatch.setattr(drain, "open_ledger", refusing)
+    assert main(["service", "uninstall", "--name", name]) == 1
+    capsys.readouterr()
+    monkeypatch.setattr(drain, "open_ledger", ledger.open)
+    assert not service.unit_path_for(name, world["kind"]).exists()
+    assert service.env_path_for(name).exists() and drain.key_id_path(name).exists()
+    ledger.opened.clear()
+    world["fake"].unloaded.clear()
+
+
+def test_remove_asks_the_server_the_unit_names_not_the_default_login(world, capsys, monkeypatch):
+    """Sabotage: make `drain._key_server` return `client_mod.gban_url()` and `opened` is the
+    default login, so this test fails."""
+    monkeypatch.setattr(client_mod, "gban_url", lambda: DEFAULT_SERVER)
+    key = _key(world)
+    _install(world, "s1", key, marker="s1")
+    code, _out, err = _cli(capsys, "remove", "s1")
+    assert code == 0, err
+    assert world["ledger"].opened == [UNIT_SERVER], "remove asked another server than the unit's"
+    assert ("revoke", world["ledger"].id_of(key)) in world["ledger"].events
+
+
+def test_remove_after_a_failed_uninstall_revoke_asks_the_server_that_uninstall_saved(
+        world, capsys, monkeypatch):
+    """The unit is gone, so nothing but `<name>.revoke-server` says where the key lives.
+
+    Sabotage: read the server in `drain.remove` as `value_of(args, "--server") or gban_url()`
+    again and `opened` is the default login; keep `<name>.revoke-server` out of the unlink
+    loop and the last assertion fails."""
+    ledger = world["ledger"]
+    monkeypatch.setattr(client_mod, "gban_url", lambda: DEFAULT_SERVER)
+    key = _key(world)
+    _install(world, "s2", key, marker="s2")
+    _failed_uninstall(world, capsys, monkeypatch, "s2")
+    saved = service.revoke_server_path("s2")
+    assert saved.read_text(encoding="utf-8").strip() == UNIT_SERVER
+    assert ledger.call(key), "the failed uninstall left the key alive"
+
+    code, out, err = _cli(capsys, "remove", "s2")
+    assert code == 0, (out, err)
+    assert ledger.opened == [UNIT_SERVER], "remove guessed the default login"
+    assert f"key: revoked ({ledger.id_of(key)})" in out
+    with pytest.raises(KeyRefused):
+        ledger.call(key)
+    assert not service.env_path_for("s2").exists()
+    assert not drain.key_id_path("s2").exists()
+    assert not saved.exists(), "the record of the server outlived the record of the key"
+
+
+def test_remove_with_no_unit_and_no_saved_server_asks_none_and_changes_nothing(
+        world, capsys, monkeypatch):
+    """A key file an earlier version kept: no unit, no `<name>.revoke-server`. The default
+    login may be another server, which calls a live key "not one of your keys".
+
+    Sabotage: return `client_mod.gban_url()` from `drain._key_server` when the file is missing
+    and a server is opened and the env file deleted, so this test fails."""
+    ledger = world["ledger"]
+    monkeypatch.setattr(client_mod, "gban_url", lambda: DEFAULT_SERVER)
+    key = _key(world)
+    repo = _install(world, "s3", key, marker="s3")
+    service.unit_path_for("s3", world["kind"]).unlink()
+    env, record = service.env_path_for("s3"), drain.key_id_path("s3")
+
+    code, out, err = _cli(capsys, "remove", "s3")
+    assert code == drain.EXIT_REFUSED, (out, err)
+    assert ledger.opened == [], "a server was guessed"
+    assert world["fake"].unloaded == []
+    assert env.exists() and record.exists() and repo.exists()
+    assert ledger.call(key)
+    assert "nothing was changed" in err and "s3.revoke-server" in err
+    assert f"key {ledger.id_of(key)}" in err and str(env) in err and str(record) in err
+    assert key not in out + err
+
+
+def test_a_failed_revoke_keeps_the_key_file_and_a_second_remove_revokes_it(
+        world, capsys, monkeypatch):
+    """Revoke, then delete. The unit goes either way, so the server it named is saved for the
+    retry, which has no unit to read it from.
+
+    Sabotage: call `service.uninstall(name, kind=kind)` without `keep_env=failed` in
+    `drain.remove` and the env file is gone after the first run; drop the write of
+    `<name>.revoke-server` there and the second run refuses instead of revoking."""
+    ledger = world["ledger"]
+    monkeypatch.setattr(client_mod, "gban_url", lambda: DEFAULT_SERVER)
+    key = _key(world)
+    key_id = ledger.id_of(key)
+    _install(world, "s4", key, marker="s4")
+    env, record = service.env_path_for("s4"), drain.key_id_path("s4")
+    monkeypatch.setattr(drain, "open_ledger", lambda server: _ServerError(ledger))
+
+    code, out, err = _cli(capsys, "remove", "s4")
+    assert code == 1, (out, err)
+    assert f"{key_id} was NOT revoked and is still ALIVE on {UNIT_SERVER}" in err
+    assert "gbfleet drain remove s4" in err, "the message does not say how to retry"
+    assert not service.unit_path_for("s4", world["kind"]).exists(), "the service still runs"
+    assert env.exists() and record.exists(), "the key file went while its key is alive"
+    assert service.revoke_server_path("s4").read_text(encoding="utf-8").strip() == UNIT_SERVER
+    assert ledger.call(key)
+    assert key not in out + err
+
+    monkeypatch.setattr(drain, "open_ledger", ledger.open)
+    code, out, err = _cli(capsys, "remove", "s4")
+    assert code == 0, (out, err)
+    assert ledger.opened == [UNIT_SERVER], "the retry asked another server"
+    assert f"key: revoked ({key_id})" in out
+    with pytest.raises(KeyRefused):
+        ledger.call(key)
+    assert not env.exists() and not record.exists()
+    assert not service.revoke_server_path("s4").exists()
+
+
+def test_a_failed_revoke_after_a_failed_uninstall_still_keeps_the_key_file(
+        world, capsys, monkeypatch):
+    """The unit is already gone: the second failure in a row loses nothing either."""
+    ledger = world["ledger"]
+    monkeypatch.setattr(client_mod, "gban_url", lambda: DEFAULT_SERVER)
+    key = _key(world)
+    _install(world, "s5", key, marker="s5")
+    _failed_uninstall(world, capsys, monkeypatch, "s5")
+    monkeypatch.setattr(drain, "open_ledger", lambda server: _ServerError(ledger))
+
+    code, out, err = _cli(capsys, "remove", "s5")
+    assert code == 1, (out, err)
+    assert f"{ledger.id_of(key)} was NOT revoked and is still ALIVE on {UNIT_SERVER}" in err
+    assert service.env_path_for("s5").exists() and drain.key_id_path("s5").exists()
+    assert service.revoke_server_path("s5").read_text(encoding="utf-8").strip() == UNIT_SERVER
+    assert ledger.call(key)
+
+
+class _NoListing(_ServerError):
+    """A session that opens and then cannot list the person's keys."""
+
+    def list_keys(self) -> list[dict]:
+        raise client_mod.ServerUnreachable("could not reach the server: reset")
+
+
+def test_remove_changes_nothing_when_the_keys_cannot_be_listed(world, capsys, monkeypatch):
+    """The server was not heard, so nothing is known about the key. It used to read as "left
+    alive, revoke it by hand": the env file and the record of its id were deleted, and the
+    `manual_revoke_needed:` line named no key.
+
+    Sabotage: drop the `lookup.unheard` return in `drain.remove` and the unit and env file
+    are gone, so this test fails."""
+    ledger = world["ledger"]
+    key = _key(world)
+    repo = _install(world, "s6", key, marker="s6")
+    monkeypatch.setattr(drain, "open_ledger", lambda server: _NoListing(ledger))
+
+    code, out, err = _cli(capsys, "remove", "s6")
+    assert code == drain.EXIT_REFUSED, (out, err)
+    assert "cannot list your keys" in err and "Nothing was changed" in err
+    assert "manual_revoke_needed" not in out + err
+    assert world["fake"].unloaded == []
+    assert service.unit_path_for("s6", world["kind"]).exists()
+    assert service.env_path_for("s6").exists() and drain.key_id_path("s6").exists()
+    assert repo.exists() and ledger.call(key)
 
 
 # ---- clause 4: a copied shared key is revoked only when no other drain holds it -----------

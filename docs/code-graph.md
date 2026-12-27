@@ -44,6 +44,27 @@ does not unpin it either. A
 producer batch always wins, so the next since-run or full run restamps to its target. Batches
 without the marker behave as before on nodes the producer never stamped.
 
+## Which files have symbols
+
+`gban code map` records the names a file defines, so a touchpoint `file::Name` can reserve one
+function rather than the file. It reads Python (functions, classes, public class fields) and
+TypeScript or JavaScript (top-level functions and classes, exported consts). A name in any
+other language, or in a file that does not parse, reserves the whole file. `gban code map` and
+`gban code map service status` print, per language, how many files have symbols and how many
+have none; the service counts on its nightly full run.
+
+## Which function calls what, and which files read a setting
+
+For Python, `gban code map` also sends two edges into other tracked files. `calls` runs from a
+top-level function to each name it calls, `file::function -> file::name`; a name a module only
+re-exports is followed to the file that defines it. `references` runs from a file to each public
+class field it reads on an imported object, `file -> file::Class.field`, so
+`settings.upstream_feedback_url` points at `config.py::Settings.upstream_feedback_url`. An object
+whose class the source does not say, such as a parameter, makes no edge. Every edge is sent,
+tests' included; a reader that wants one answer decides how many are too many. When a file
+changes, the map replaces these edges with its imports. An edge between two whole files that an
+agent described by hand is kept.
+
 ## Related
 
 [links-graph.md](links-graph.md), [stack.md](stack.md), [fleet.md](fleet.md).

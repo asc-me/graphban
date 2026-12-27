@@ -259,6 +259,26 @@ def test_real_shape_needs_person_is_skipped(tmp_path):
     assert got == [] and any("waiting on a person" in line for line in logs)
 
 
+def test_a_saved_review_pass_waits_for_ci_then_the_original_reviewer(tmp_path):
+    from gbfleet import until_review
+
+    agents = [_agent("ag-builder", vendor="xai")]
+    wait = {"state": "waiting", "reviewer": "ag-review", "head": "f" * 40}
+    items = [_item("GRPH-1", review_wait=wait)]
+    got, logs = _real(items, agents, tmp_path)
+    assert got == [] and any("ag-review" in line and "suite_green" in line for line in logs)
+    assert not any("waiting on a person" in line or "NOT YET" in line for line in logs)
+    assert until_review.review_hold_withheld(items[0])
+    line = until_review.ci_held_line(items[0])
+    assert until_review.CI_HELD_MARK in line and "suite_green" in line and "NOT YET" not in line
+    wait["state"] = "resume"
+    got, logs = _real(items, agents, tmp_path)
+    assert got == [] and any("original reviewer" in line for line in logs)
+    wait["state"] = "ready"  # original unavailable, server will accept a replacement
+    assert not until_review.review_hold_withheld(items[0])
+    assert _real(items, agents, tmp_path)[0] == ["GRPH-1"]
+
+
 def test_real_shape_lapsed_review_hold_is_taken(tmp_path):
     agents = [_agent("ag-builder", vendor="xai")]
     items = [_item("GRPH-1", review_claimed_by=None, review_claim_lapse="holder offline")]
@@ -500,7 +520,9 @@ def test_the_backoff_lapses_and_a_clean_exit_clears_it(tmp_path):
 def _adapters_report_tokens(monkeypatch):
     """These tests are about what a watcher starts; the cap's adapter check has its own tests
     (test_watcher_spend_cap.py)."""
-    from gbfleet import adapters
+    # `cli` binds `reports_tokens` when it is imported. Import it before the patch, or it keeps the
+    # stand-in for the rest of the process.
+    from gbfleet import adapters, cli  # noqa: F401
     monkeypatch.setattr(adapters, "reports_tokens", lambda name: True)
 
 
@@ -906,3 +928,94 @@ def test_same_harness_unknown_model_is_not_a_match():
     assert watcher.same_harness("claude", "", "anthropic", "claude-opus-5-5") is False
     assert watcher.same_harness("claude", "opus", "anthropic", "claude-opus-5-5") is True
     assert watcher.harness_undecided("claude", "opus", "xai", "") == ""
+
+
+# ---- a branch with no linked PR is withheld by claim_review (GRPH-2738) -------------------------
+#
+# The watcher spawned a reviewer every cycle for a queue `claim_review` wholly refused: 36
+# empty Opus seats on GRPH-2704. The holds it already knew (a reviewer, a person's NOT YET, a
+# CI wait) it skipped; `pr_unlinked` it did not, so a pushed branch with no PR url got a seat
+# that could only come back empty.
+#
+# Sabotage: drop the `elif pr_unlinked(row):` branch in `review_cycle` and
+# `test_no_seat_is_minted_when_the_only_item_has_no_linked_pr` goes red (a seat is minted and
+# a child started). Dropping only the `pr_unlinked` predicate's body is not enough — the call
+# is the gate, so mutate the call.
+
+
+def test_no_seat_is_minted_when_the_only_item_has_no_linked_pr(tmp_path):
+    minted, started, logs = [], [], []
+    view = FakeView([_item("GRPH-1", branch="gb/line-x-1")])
+    assert _run(view, tmp_path, minted, started, logs) == []
+    assert minted == [] and started == []
+    assert any("GRPH-1 skipped" in line and "no linked PR" in line and "pr_unlinked" in line
+               for line in logs)
+    assert logs[-1] == "watcher: review-ready cycle read 1 review item, skipped 1, started 0"
+
+
+def test_a_pr_link_recorded_on_the_item_releases_the_hold_next_cycle(tmp_path):
+    agents = [_agent("ag-builder", vendor="xai")]
+    row = _item("GRPH-1", branch="gb/line-x-1")
+    assert _real([row], agents, tmp_path)[0] == []
+    # Evidence is what a review listing carries; a linked PR url releases pr_unlinked.
+    row["evidence"] = [{"kind": "url", "url": "https://github.com/o/r/pull/7",
+                        "detail": "draft PR opened by gbfleet for gb/line-x-1"}]
+    (tmp_path / "b").mkdir()
+    assert _real([row], agents, tmp_path / "b")[0] == ["GRPH-1"]
+
+
+def test_when_every_candidate_is_held_no_seat_is_minted_and_each_hold_is_named(tmp_path):
+    agents = [_agent("ag-builder", vendor="xai")]
+    items = [
+        _item("GRPH-2704", branch="gb/line-x-1"),  # pr_unlinked
+        _item("GRPH-2551", review_needs_person=(   # NOT YET twice on an unchanged head
+            "review_skipped: 2 reviewers (a, b) said NOT YET on head abc123456789 and its "
+            "acceptance has not changed since: needs work")),
+    ]
+    got, logs = _real(items, agents, tmp_path)
+    assert got == []
+    assert any("GRPH-2704 skipped" in line and "pr_unlinked" in line for line in logs)
+    assert any("GRPH-2551 skipped" in line and "waiting on a person" in line for line in logs)
+    assert logs[-1] == "watcher: review-ready cycle read 2 review items, skipped 2, started 0"
+
+
+def test_a_linked_row_is_still_started_when_another_is_pr_unlinked(tmp_path):
+    agents = [_agent("ag-builder", vendor="xai")]
+    items = [_item("GRPH-1", branch="gb/line-x-1"),  # held
+             _item("GRPH-2", branch="gb/line-x-2",    # ready: a PR is linked
+                   evidence=[{"kind": "url", "url": "https://github.com/o/r/pull/9"}])]
+    got, logs = _real(items, agents, tmp_path)
+    assert got == ["GRPH-2"]
+    assert any("GRPH-1 skipped" in line and "pr_unlinked" in line for line in logs)
+
+
+def test_pr_unlinked_mirror():
+    # A pushed branch, no PR url, no refusal: claim_review withholds it.
+    assert watcher.pr_unlinked({"branch": "gb/x", "evidence": []}) is True
+    # No branch and no reported head is not this hold (nothing_to_read is a different rule).
+    assert watcher.pr_unlinked({"evidence": []}) is False
+    # A reported head with no branch is still held.
+    assert watcher.pr_unlinked({"evidence": [
+        {"kind": "note", "detail": "gbfleet: head is " + "a" * 40}]}) is True
+    # A PR url in evidence releases it.
+    assert watcher.pr_unlinked({"branch": "gb/x", "evidence": [
+        {"kind": "url", "url": "https://github.com/o/r/pull/1"}]}) is False
+    # A `pr` field on a fuller record releases it too.
+    assert watcher.pr_unlinked({"branch": "gb/x", "pr": "https://github.com/o/r/pull/1"}) is False
+    # A refusal other than pr_missing is a verdict a reviewer can clear: not held.
+    assert watcher.pr_unlinked({"branch": "gb/x", "evidence": [
+        {"kind": "note", "detail": "refused at `done` (pr_ci_not_green): CI red"}]}) is False
+    # Only pr_missing refusals (including none yet): still held.
+    assert watcher.pr_unlinked({"branch": "gb/x", "evidence": [
+        {"kind": "note", "detail": "refused at `done` (pr_missing): no PR"}]}) is True
+    # Ledger-only: no touchpoints and a PRD version named as the artifact never gets a PR.
+    assert watcher.pr_unlinked({"branch": "gb/x", "touchpoints": [], "evidence": [
+        {"kind": "note", "detail": "rebaseline PRD-14 to v1.2"}]}) is False
+    # Touchpoints mean code, which still needs its PR whatever a note says.
+    assert watcher.pr_unlinked({"branch": "gb/x", "touchpoints": ["fleet/src/x.py"],
+                                "evidence": [{"kind": "note",
+                                              "detail": "rebaseline PRD-14 to v1.2"}]}) is True
+    # An owner-close on_base receipt releases it.
+    assert watcher.pr_unlinked({"branch": "gb/x", "evidence": [
+        {"kind": "attestation", "adapter": "owner.close",
+         "predicates": [{"name": "on_base", "passed": True}]}]}) is False

@@ -25,7 +25,8 @@ def upstream_config(_: User = Depends(get_current_user)):
 def upstream_report(body: UpstreamReportIn, _: User = Depends(get_current_user)):
     try:
         result = up_svc.submit_upstream(
-            type_=body.type, title=body.title, detail=body.detail, source="in-app"
+            component=body.component, type_=body.type, title=body.title,
+            detail=body.detail, source="in-app",
         )
     except ValueError as e:
         raise HTTPException(400, str(e))
@@ -33,12 +34,12 @@ def upstream_report(body: UpstreamReportIn, _: User = Depends(get_current_user))
     # permanent 4xx reads as a transient gateway failure.
     except httpx.HTTPStatusError as e:
         code = e.response.status_code
-        detail = f"upstream rejected the report (HTTP {code})"
+        detail = up_svc.not_sent_message(e)
         if code == 404:
             detail += f" — {up_svc.explain_upstream_404()}."
         # 502 says the upstream is at fault. A 4xx means ours is: our own config is wrong.
         raise HTTPException(502 if code >= 500 else 500, detail)
     except httpx.HTTPError as e:
-        raise HTTPException(502, f"upstream unreachable: {e}")
+        raise HTTPException(502, up_svc.not_sent_message(e))
     req = result.get("request", {})
-    return {"ok": True, "request_id": req.get("id"), "duplicates": result.get("duplicates", [])}
+    return {"ok": True, "sent": True, "request_id": req.get("id"), "duplicates": result.get("duplicates", [])}

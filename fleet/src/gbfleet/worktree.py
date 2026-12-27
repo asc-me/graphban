@@ -17,11 +17,14 @@ the tool this PRD refused, running slower.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import re
 import subprocess
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -201,12 +204,18 @@ SSH_CONTROL_PERSIST = "300"
 #: bytes on macOS (108 on Linux; the smaller one is used everywhere).
 _SOCKET_PATH_MAX = 103
 
-#: What ssh puts after the directory: `/`, the 40-character `%C` hash, and the
-#: `.<16 random characters>` it binds the master socket under before renaming it into
+#: How many characters of a connection's fingerprint go in its socket's name (GRPH-3106).
+#: Five base32 characters are 25 bits, and they only have to tell apart the few aliases and
+#: keys one person uses for one host. Each one more is a home directory that can no longer
+#: hold a socket.
+_SOCKET_FINGERPRINT = 5
+
+#: What ssh puts after the directory: `/`, the fingerprint and its `-`, the 40-character
+#: `%C` hash, and the `.<16 random characters>` it binds the master socket under before renaming it into
 #: place. Leaving the suffix out of the sum lets through a directory whose socket ssh
 #: then refuses ("path too long for Unix domain socket"); ssh carries on without the
 #: shared connection, with that line in every git call's stderr.
-_SOCKET_NAME_ROOM = 1 + 40 + 17
+_SOCKET_NAME_ROOM = 1 + _SOCKET_FINGERPRINT + 1 + 40 + 17
 _ssh_command_cache: dict[str, str | None] = {}
 
 
@@ -222,6 +231,100 @@ def _ssh_url(url: str) -> bool:
     return bool(colon) and "/" not in head and len(head) > 1
 
 
+def _ssh_destination(url: str) -> tuple[str, str] | None:
+    """`(destination, port)` as git hands them to ssh for this ssh URL, or None.
+
+    `destination` keeps the `user@` and the host as written, alias included; `port` is ""
+    when the URL names none. None for a URL with no usable host, and for a host or user
+    starting with `-`, which ssh would read as an option (git refuses those too).
+    """
+    url = url.strip()
+    if "://" in url:
+        authority = url.split("://", 1)[1].split("/", 1)[0]
+        scp = False
+    else:
+        # `host:path`, `user@[::1]:path` and `[user@host:port]:path`.
+        bracket = re.match(r"[^\[\]:/]*\[[^\]]*\]", url)
+        authority = bracket.group(0) if bracket else url.partition(":")[0]
+        scp = True
+    user, at, host = authority.rpartition("@")
+    if scp and authority.startswith("[") and authority.endswith("]"):
+        user, at, host = authority[1:-1].rpartition("@")
+        if host.count(":") > 1:
+            host = f"[{host}]"
+    port = ""
+    if host.startswith("["):
+        host, _, after = host[1:].partition("]")
+        port = after.lstrip(":")
+    else:
+        host, _, port = host.partition(":")
+    if not host or host.startswith("-") or user.startswith("-"):
+        return None
+    if port and not port.isdigit():
+        return None
+    return f"{user}{at}{host}", port
+
+
+def _ssh_identity(cwd: str, destination: str, port: str) -> tuple[tuple[str, ...], str] | None:
+    """`(endpoint, fingerprint)` of the connection ssh would open, or None if ssh won't say.
+
+    `endpoint` is the resolved host name, port and user: all that `%C` knows. The
+    fingerprint covers the alias and everything `ssh -G` resolves for it, the identity
+    files included, so two connections with one fingerprint are interchangeable.
+    `ssh -G` reads the config and connects to nothing.
+    """
+    command = ["ssh", "-G", *(["-p", port] if port else []), destination]
+    try:
+        answer = subprocess.run(
+            command, cwd=cwd, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if answer.returncode != 0:
+        return None
+    resolved = dict(line.partition(" ")[::2] for line in answer.stdout.splitlines())
+    endpoint = tuple(resolved.get(name, "") for name in ("hostname", "port", "user"))
+    if not all(endpoint):
+        return None
+    alias = destination.rpartition("@")[2]
+    digest = hashlib.sha256(f"{alias}\n{answer.stdout}".encode()).digest()
+    return endpoint, base64.b32encode(digest).decode().lower()[:_SOCKET_FINGERPRINT]
+
+
+def _connection_fingerprint(cwd: str, url: str) -> str | None:
+    """What names the shared connection to `url` apart from others to the same host.
+
+    None, so nothing is shared, when ssh cannot say which key it would use, or when
+    another remote of this clone (a push URL with its own deploy key, say) reaches the same
+    host, port and user some other way. One `GIT_SSH_COMMAND` serves every remote of the
+    clone, and it cannot give those two different sockets.
+    """
+    wanted = _ssh_destination(url)
+    if wanted is None:
+        return None
+    own = _ssh_identity(cwd, *wanted)
+    if own is None:
+        return None
+    try:
+        listed = subprocess.run(
+            ["git", "remote", "-v"], cwd=cwd, capture_output=True, text=True, timeout=10,
+        ).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    others = set()
+    for line in listed:
+        # `<name>\t<url> (fetch)`, with `insteadOf` and `pushInsteadOf` applied.
+        other = re.sub(r" \((?:fetch|push)\).*\Z", "", line.partition("\t")[2])
+        if _ssh_url(other):
+            others.add(_ssh_destination(other))
+    for destination in others - {wanted, None}:
+        found = _ssh_identity(cwd, *destination)
+        if found is None or (found[0] == own[0] and found[1] != own[1]):
+            return None
+    return own[1]
+
+
 def shared_ssh_command(cwd: Path | str) -> str | None:
     """The `GIT_SSH_COMMAND` that shares one ssh connection for `cwd`'s remote, or None.
 
@@ -231,6 +334,11 @@ def shared_ssh_command(cwd: Path | str) -> str | None:
     ControlMaster under the supervisor's state dir lets every git call in the run ride
     one connection. None — leave git alone — when the user set `GIT_SSH_COMMAND`,
     `GIT_SSH` or `core.sshCommand` themselves, or the remote is not ssh.
+
+    GRPH-3106. The socket is shared only by remotes ssh would reach the same way. `%C`
+    hashes the resolved host, port and user, so two deploy keys behind two `Host` aliases
+    of github.com had one socket, and whichever drain connected first chose the key for
+    both. `_connection_fingerprint` goes in front of it.
 
     None on Windows too. A shared connection is a unix-domain socket: Win32-OpenSSH has
     no ControlMaster, and the ssh bundled with Git for Windows fails or hangs on one. The
@@ -257,12 +365,14 @@ def shared_ssh_command(cwd: Path | str) -> str | None:
     except (OSError, subprocess.SubprocessError):
         configured, url = "", ""
     if not configured and _ssh_url(url):
-        command = _control_master_command()
+        fingerprint = _connection_fingerprint(key, url)
+        if fingerprint is not None:
+            command = _control_master_command(fingerprint)
     _ssh_command_cache[key] = command
     return command
 
 
-def _control_master_command() -> str | None:
+def _control_master_command(fingerprint: str) -> str | None:
     import shlex
 
     if SSH_CONTROL_DIR is not None:
@@ -280,7 +390,7 @@ def _control_master_command() -> str | None:
     return (
         "ssh -o ControlMaster=auto "
         f"-o ControlPersist={SSH_CONTROL_PERSIST} "
-        f"-o ControlPath={shlex.quote(str(directory / '%C'))}"
+        f"-o ControlPath={shlex.quote(str(directory / f'{fingerprint}-%C'))}"
     )
 
 
@@ -288,14 +398,23 @@ def git_env(cwd: Path | str, base: dict[str, str] | None = None) -> dict[str, st
     """The environment for a git call that may talk to `cwd`'s remote.
 
     `base` (default: this process's environment) with the shared ssh connection added
-    when `shared_ssh_command` gives one. None when there is nothing to add and no `base`,
-    so `subprocess` inherits the environment as it always has.
+    when `shared_ssh_command` gives one, and the App token's `url.insteadOf` push rewrite
+    when one is in use (GRPH-2632): a drain host pushes as the App over https, with no
+    personal SSH key or PAT. None when there is nothing to add and no `base`, so
+    `subprocess` inherits the environment as it always has.
     """
+    from . import github_token, gitlab_remote
+
     command = shared_ssh_command(cwd)
-    if command is None:
+    source = os.environ if base is None else base
+    env = github_token.overlay_env(source, cwd)
+    # GRPH-2862. A GitLab remote pushes with the installation holder's token.
+    env = gitlab_remote.overlay_env(env, cwd)
+    if command is not None:
+        env = dict(env)
+        env["GIT_SSH_COMMAND"] = command
+    if env is source:
         return base
-    env = dict(os.environ if base is None else base)
-    env["GIT_SSH_COMMAND"] = command
     return env
 
 
@@ -406,6 +525,100 @@ def branch_name(wave: str, agent_id: str, host: str = "") -> str:
     if not host:
         return f"{wave_prefix(wave)}{slot}"
     return f"{wave_prefix(wave)}{_host_slug(host)}-{slot}"
+
+
+def git_common_dir(repo: Path | str) -> Path | None:
+    """The clone's common git directory, or None when `repo` is not a checkout.
+
+    Worktrees of one clone share it. Two clones do not, which is what a per-clone
+    id has to be keyed on (GRPH-2776).
+    """
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(repo), capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    text = (done.stdout or "").strip()
+    if not text:
+        return None
+    common = Path(text)
+    if not common.is_absolute():
+        common = Path(repo) / common
+    return common.resolve()
+
+
+def clone_id(repo: Path | str) -> str:
+    """An id for this clone, stable across restarts, different in another clone.
+
+    The machine host id is one file for every drain on the box (GRPH-2596). Two
+    clones then counted `gb/<wave>-<host>-<n>` on their own and both reached the
+    same `<n>` (GRPH-2776). The id lives in the common git directory, next to the
+    clone, not in the machine state directory. A clone that cannot write one still
+    gets a digest of that directory, so the name still differs.
+    """
+    from . import host_id as host_id_mod
+
+    common = git_common_dir(repo)
+    if common is None:
+        return ""
+    try:
+        return host_id_mod.load_or_create(common)
+    except OSError:
+        import hashlib
+        return hashlib.sha256(str(common).encode()).hexdigest()[: host_id_mod.ID_BYTES * 2]
+
+
+def qualify_host(repo: Path | str, host: str) -> str:
+    """The host id plus this clone's id, or `host` unchanged when it is empty.
+
+    A new cut passes the result to `branch_name`. Two clones on one machine then
+    cannot mint the same `gb/<wave>-<host>-<n>` (GRPH-2776). Already qualified
+    (this clone's id is the tail) is returned as-is, so a second call does not
+    grow the name. A token that is not a host id is returned unchanged:
+    `branch_name` is what refuses it.
+    """
+    text = (host or "").strip().lower()
+    if not text:
+        return ""
+    clone = clone_id(repo)
+    if not clone:
+        return text
+    if text.endswith(clone) and len(text) > len(clone):
+        return text
+    try:
+        _host_slug(text)
+    except ValueError:
+        return text
+    return text + clone
+
+
+def planned_branches(repo: Path | str, wave: str, host: str, count: int) -> list[str]:
+    """The next `count` branch names this clone would cut for `wave`.
+
+    Read-only: a dry-run plan must not claim a slot on the remote. The clone id
+    in the host is what makes two clones' plans disjoint before either cuts
+    (GRPH-2776). Names this clone already has are skipped, the same way a cut
+    skips `branch_exists`.
+    """
+    if count <= 0:
+        return []
+    qualified = qualify_host(repo, host) if host else ""
+    names: list[str] = []
+    slot = 1
+    while len(names) < count and slot <= 1000:
+        try:
+            name = branch_name(wave, str(slot), qualified)
+        except ValueError:
+            return names
+        slot += 1
+        if branch_exists(Path(repo), name):
+            continue
+        names.append(name)
+    return names
 
 
 def is_wave_slot(name: str, wave: str) -> bool:
@@ -647,6 +860,101 @@ def prepare_slot_path(repo: Path, path: Path) -> str:
     return str(dest)
 
 
+def slots_strictly_behind(repo: Path | str, prefix: str, base: str) -> set[str]:
+    """Local `prefix*` branches whose tip is an ancestor of `base` and not `base` itself.
+
+    One `for-each-ref`. A slot cut before a dependency merged sits here: no commits
+    of its own, tip older than the trunk the cycle just fetched (GRPH-2778). A tip
+    equal to `base` is not behind — a full slot space of leftovers at the trunk still
+    stalls until the prune (GRPH-2234). A branch with its own commits is not merged
+    into `base` and is not listed.
+    """
+    prefix = (prefix or "").strip()
+    base = (base or "").strip()
+    if not prefix or not base:
+        return set()
+    base_sha = _git(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}",
+                    check=False).strip()
+    if not base_sha:
+        return set()
+    out = _git(
+        repo, "for-each-ref", f"--merged={base}",
+        "--format=%(refname:short) %(objectname)", f"refs/heads/{prefix}*",
+        check=False,
+    )
+    names: set[str] = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        name, sha = parts
+        if sha != base_sha and name.startswith(prefix):
+            names.add(name)
+    return names
+
+
+def fast_forward_slot(repo: Path | str, path: Path, branch: str, base: str) -> Worktree:
+    """Move an empty local slot onto `base` and check it out.
+
+    The ref moves only as a fast-forward, compare-and-swap on its current tip, and
+    only when nothing has it checked out. A slot with its own commits is not a
+    fast-forward and raises. The child then starts at the origin/main the cycle
+    just fetched, on the slot it already had, instead of on that slot's old tip
+    (GRPH-2778).
+    """
+    repo = Path(repo)
+    path = Path(path)
+    branch = (branch or "").strip()
+    base = (base or "").strip()
+    if not branch or not base:
+        raise GitError("no branch or base to fast-forward a slot onto")
+    if worktree_holding(repo, branch) is not None:
+        raise GitError(f"{branch} is checked out; not moving it")
+    base_sha = _git(repo, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+    old = _git(repo, "rev-parse", "--verify", f"refs/heads/{branch}").strip()
+    if old == base_sha:
+        raise GitError(f"{branch} is already at {base_sha[:12]}")
+    if not is_ancestor(repo, old, base_sha):
+        raise GitError(f"{branch} at {old[:12]} is not a fast-forward onto {base_sha[:12]}")
+    tracked = _tracked_at(repo, base_sha, SEAT_FILES)
+    if tracked:
+        raise SeatPathIsTracked(
+            f"{repo} commits {tracked} at {base_sha[:12]}, and the supervisor has to "
+            f"write a child's seat to that path. Not checking {branch} out there."
+        )
+    # The remote claim happens before the ref moves. A name the remote already has
+    # is an earlier run's branch; moving the local slot and then refusing would
+    # leave it at a tip nobody checked out.
+    try:
+        reserve_remote_name(repo, branch, base_sha)
+        named = _read_remote_name(repo, branch)
+        if not named.known:
+            raise GitError(
+                f"could not ask {named.remote} whether {branch} already exists "
+                f"({named.reason}); not checking out a name that might be published"
+            )
+        if named.exists:
+            raise RemoteBranchTaken(
+                f"{branch} exists on {named.remote} at {named.sha[:12]}; not checking "
+                "a local slot out onto a branch the remote already has"
+            )
+        proc = subprocess.run(
+            ["git", "update-ref", f"refs/heads/{branch}", base_sha, old],
+            cwd=str(repo), capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            raise GitError(
+                f"{branch}: could not fast-forward onto {base_sha[:12]} "
+                f"({(proc.stderr or proc.stdout).strip()})"
+            )
+        prepare_slot_path(repo, path)
+        _git(repo, "worktree", "add", "-q", str(path), branch)
+    except BaseException:
+        release_remote_name(repo, branch)
+        raise
+    return Worktree(path=path, branch=branch, repo=repo, base=base_sha)
+
+
 def create(
     repo: Path, path: Path, wave: str, agent_id: str, base: str = "HEAD",
     listed: TakenNames | None = None, host: str = "",
@@ -752,6 +1060,25 @@ _CONNECTION_MARKERS = (
 REMOTE_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 10.0)
 
 
+#: GRPH-3037. Sleeps between asking the remote again after it answered "denied to deploy
+#: key". GitHub refuses a deploy key that may write now and then (four times in ~72,000
+#: lines of one drain log, the next six dry runs over the same key all passing), so one
+#: such answer is not proof the key is read-only. Bounded: a key that really is read-only
+#: is refused on every attempt and still stops the drain (GRPH-2640) after
+#: `len(DEPLOY_KEY_RETRY_DELAYS) + 1` asks. The push preflight and the slot claim share it.
+#: A test sets it to zeros.
+DEPLOY_KEY_RETRY_DELAYS: tuple[float, ...] = (3.0, 10.0)
+
+
+def deploy_key_refused(text: str) -> bool:
+    """True when the remote refused a push as a deploy key without write access.
+
+    GitHub's words: "Permission to <repo> denied to deploy key". Worth asking again within
+    `DEPLOY_KEY_RETRY_DELAYS`: the same answer has been seen for a key that may write.
+    """
+    return "denied to deploy key" in (text or "").lower()
+
+
 def connection_failed(text: str) -> bool:
     """True when `text` is ssh failing to reach the remote, never the remote refusing.
 
@@ -774,8 +1101,10 @@ def _pause(seconds: float) -> None:
 def _note_retry(branch: str, attempt: int, why: str) -> None:
     from . import observe
 
+    said = ("remote refused the deploy key" if deploy_key_refused(why)
+            else "remote did not answer")
     observe.emit("git_remote_retry", branch=branch, attempt=attempt,
-                 detail=f"{branch}: remote did not answer ({why[:160]}); asking again")
+                 detail=f"{branch}: {said} ({why[:160]}); asking again")
 
 
 def _claim_remote_ref(repo: Path | str, remote: str, ref: str, claim: str,
@@ -790,14 +1119,29 @@ def _claim_remote_ref(repo: Path | str, remote: str, ref: str, claim: str,
     refused by this clone's own claim and read as another clone's: the name skipped, and
     the slot held until `SLOT_CLAIM_TTL` with nobody to drop it. A refusal (`[rejected]`,
     permission denied) is returned on the first answer.
+
+    "denied to deploy key" is the one refusal asked again, within `DEPLOY_KEY_RETRY_DELAYS`
+    (GRPH-3037): GitHub has answered it for a key that may write, and the next push over
+    the same key went through. Its own budget, apart from the connection retries.
     """
-    for attempt, delay in enumerate((*REMOTE_RETRY_DELAYS, None), start=1):
+    connection = iter(REMOTE_RETRY_DELAYS)
+    deploy_key = iter(DEPLOY_KEY_RETRY_DELAYS)
+    attempt = 0
+    while True:
+        attempt += 1
         ok, err = _create_remote_ref(repo, remote, ref, claim)
-        if ok or delay is None or not connection_failed(err):
+        if ok:
+            return ok, err
+        if connection_failed(err):
+            delay = next(connection, None)
+        elif deploy_key_refused(err):
+            delay = next(deploy_key, None)
+        else:
+            return ok, err
+        if delay is None:
             return ok, err
         _note_retry(branch, attempt, err)
         _pause(delay)
-    return ok, err  # pragma: no cover — the loop always returns
 
 
 def _read_remote_name(repo: Path | str, branch: str) -> RemoteName:
@@ -835,6 +1179,44 @@ def push_rejected(text: str) -> bool:
     return any(marker in low for marker in _REJECTED_MARKERS)
 
 
+#: GRPH-2824. GitHub's answer to a push that changes a workflow file with a token that may
+#: not: "refusing to allow a Personal Access Token to create or update workflow `<file>`
+#: without `workflow` scope". An OAuth token is refused in the same words; a GitHub App is
+#: refused for the `workflows` permission.
+_WORKFLOW_SCOPE = re.compile(
+    r"refusing to allow .{0,80}? to create or update workflow .{0,300}? without "
+    r"[`'\"]?workflows?[`'\"]? (?:scope|permission)", re.IGNORECASE | re.DOTALL)
+#: The line git prints for a refused ref: `! [remote rejected] a -> b (why)`.
+_REFUSED_REF = re.compile(r"^\s*!\s*(\[[^\]]*rejected\]).*?\s\((.+)\)\s*$", re.MULTILINE)
+#: Lines that carry the remote URL and no cause.
+_PUSH_NOISE = re.compile(r"^\s*(?:To \S+|error: failed to push some refs to .*)\s*$", re.MULTILINE)
+#: `_git`'s own prefix: the command and the directory, which pushed the cause past the cut.
+_GIT_PREFIX = re.compile(r"\Agit push .*? failed in .*? \(-?\d+\): ", re.DOTALL)
+#: How much of a refusal is kept on the item.
+_REFUSAL_CHARS = 300
+
+
+def needs_workflow_scope(text: str) -> bool:
+    """True when a push was refused because the token may not change workflow files.
+
+    The same token is refused the same way on every retry, whoever built the branch, so
+    this waits on a person and not on another push (GRPH-2824).
+    """
+    return bool(_WORKFLOW_SCOPE.search(text or ""))
+
+
+def push_refusal(text: str) -> str:
+    """The part of a failed push's output that says why, short enough to store (GRPH-2824).
+
+    The remote's parenthesised cause comes first. Cutting the raw text at 200 characters
+    kept the command and the URL and ended at `! [remote`, before the cause.
+    """
+    body = _GIT_PREFIX.sub("", (text or "").strip())
+    causes = [f"{m.group(1)} ({m.group(2)})" for m in _REFUSED_REF.finditer(body)]
+    rest = _PUSH_NOISE.sub("", _REFUSED_REF.sub("", body))
+    return " ".join(" ".join([*causes, rest]).split())[:_REFUSAL_CHARS]
+
+
 def _create_remote_ref(repo: Path | str, remote: str, ref: str, sha: str) -> tuple[bool, str]:
     """`(ok, error)`: create the full ref name `ref` at `sha` on `remote`, only if absent.
 
@@ -847,7 +1229,7 @@ def _create_remote_ref(repo: Path | str, remote: str, ref: str, sha: str) -> tup
     )
     if proc.returncode == 0:
         return True, ""
-    return False, (proc.stderr or proc.stdout or "push failed").strip().replace("\n", " ")[:300]
+    return False, push_refusal(proc.stderr or proc.stdout) or "push failed"
 
 
 def slot_ref(branch: str) -> str:
@@ -1078,7 +1460,7 @@ def move_to_free_name(repo: Path | str, branch: str, item: str = "") -> Pushed:
                 last = err
                 if push_rejected(err):
                     continue
-                return Pushed(branch=name, remote=remote, reason=f"push refused: {err[:200]}")
+                return Pushed(branch=name, remote=remote, reason=f"push refused: {err}")
         if not local:
             _git(repo, "branch", name, sha)
         return Pushed(branch=name, remote=remote, ok=True, moved_from=branch)
@@ -1608,6 +1990,19 @@ def remote_for(repo: Path | str) -> str:
     return remotes[0] if len(remotes) == 1 else ""
 
 
+def late_branch_prefix(branch: str, item: str) -> str:
+    """`<branch>--<item>--late`, the name `divert_branch` publishes a salvage under.
+
+    Empty when `item` is empty. A search with no item would match every `--late` ref,
+    including another item's. `divert_branch` itself, given no item, still uses the
+    label `late` (`<branch>--late--late`); that fallback is not a thing to resume.
+    """
+    label = re.sub(r"[^A-Za-z0-9]+", "-", (item or "").strip()).strip("-")
+    if not branch or not label:
+        return ""
+    return f"{branch}{ITEM_BRANCH_SEP}{label}--late"
+
+
 def divert_branch(repo: Path | str, branch: str, item: str = "") -> str:
     """A new branch at `branch`'s tip. `branch` itself is not moved.
 
@@ -1617,8 +2012,10 @@ def divert_branch(repo: Path | str, branch: str, item: str = "") -> str:
     commit is somebody's work, so the name grows the tip sha rather than being reset.
     """
     sha = _git(repo, "rev-parse", "--verify", f"{branch}^{{commit}}").strip()
-    label = re.sub(r"[^A-Za-z0-9]+", "-", item or "late").strip("-") or "late"
-    name = f"{branch}{ITEM_BRANCH_SEP}{label}--late"
+    # No item: the historical label is `late`, so the ref is `<branch>--late--late`.
+    # `late_branch_prefix` refuses that search on purpose (GRPH-2735).
+    name = late_branch_prefix(branch, item) or (
+        f"{branch}{ITEM_BRANCH_SEP}late--late")
     if branch_exists(repo, name):
         have = _git(repo, "rev-parse", "--verify", f"{name}^{{commit}}").strip()
         if have == sha:
@@ -1763,7 +2160,7 @@ def push_branch(repo: Path | str, branch: str, base: str) -> Pushed:
         # Loud, never silent. A branch that did not reach the remote is invisible to review,
         # and a supervisor that swallowed the failure would leave the reviewer to infer it
         # from an empty diff — which is exactly the defect this exists to close.
-        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
+        return Pushed(branch=branch, remote=remote, reason=f"push refused: {push_refusal(str(exc))}",
                       rejected=push_rejected(str(exc)))
     # GRPH-2479. The branch itself now holds the name on the remote; the claim is spent.
     release_remote_name(repo, branch)
@@ -2134,6 +2531,41 @@ def foreign_commits(repo: Path | str, branch: str, base: str,
             if ids and item not in ids]
 
 
+def carried_for_others(repo: Path | str, branch: str, base: str,
+                       item: str) -> list[tuple[str, list[str]]]:
+    """The commits that make `branch` another item's, when it holds none of `item`'s (GRPH-2832).
+
+    A line or wave slot name (`gb/<line>-1`) is the same for every item built in that slot,
+    and an item's `branch` field keeps the name from an earlier attempt. A resume by that
+    name took the remote branch as the item's own prior work while it held only another
+    item's unmerged commits, in review under its own PR, and the push would have moved
+    that PR's head.
+
+    `[(sha, ids)]` of the commits attributed to an item that is not `item`, when at least
+    one is and none names `item`. `[]` otherwise: no commits beyond `base`, any commit
+    naming `item` (the branch carries this item's work, mixed or not), nothing attributed,
+    or a history that cannot be read. The branch is fetched when it is only on the remote.
+    """
+    if not branch or not item:
+        return []
+    repo = Path(repo)
+    try:
+        _ensure_local_branch(repo, branch)
+    except (ResumeFailed, GitError):
+        return []
+    rows = attributed_commits(repo, branch, base or "HEAD", [item])
+    if any(item in ids for _sha, ids in rows):
+        return []
+    return [(sha, ids) for sha, ids in rows if ids]
+
+
+def describe_commits(rows: list[tuple[str, list[str]]], limit: int = 5) -> str:
+    """`88200a0d0 (GRPH-2824), 7e79dedc1 (GRPH-2824)` — short shas with the ids they name."""
+    shown = [f"{sha[:9]} ({', '.join(ids)})" if ids else sha[:9] for sha, ids in rows[:limit]]
+    more = len(rows) - len(shown)
+    return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+
+
 def first_item_run(repo: Path | str, branch: str, base: str,
                    items) -> tuple[str, str, list[str]]:
     """`(item, last_sha, later_items)`: the leading run of `branch` that belongs to ONE item.
@@ -2179,7 +2611,7 @@ def push_commit(repo: Path | str, sha: str, branch: str) -> Pushed:
     try:
         _git(repo, "push", "-q", remote, f"{sha}:refs/heads/{branch}")
     except GitError as exc:
-        return Pushed(branch=branch, remote=remote, reason=f"push refused: {str(exc)[:200]}",
+        return Pushed(branch=branch, remote=remote, reason=f"push refused: {push_refusal(str(exc))}",
                       rejected=push_rejected(str(exc)))
     release_remote_name(repo, branch)  # GRPH-2479: the head holds the name now
     return Pushed(branch=branch, remote=remote, ok=True)
@@ -2378,21 +2810,240 @@ def resume(repo: Path, path: Path, orphan: Orphan) -> Worktree:
     return Worktree(path=path, branch=orphan.branch, repo=repo, base=sha)
 
 
-def bounce_branch_of(row: dict | None) -> str:
+def _restart_key(branch: str) -> str:
+    return f"branch.{branch}.gbfleetstartover"
+
+
+def _reason_digest(row: dict) -> str:
+    reason = str(row.get("bounce_reason") or "").strip()
+    return hashlib.sha256(reason.encode("utf-8")).hexdigest()[:16]
+
+
+def starts_over(row: dict | None, repo: Path | str | None = None) -> bool:
+    """Does this item's bounce ask for a fresh branch, and has it not had one yet?
+
+    A bounce reason saying "start over" is the explicit choice to drop the recorded
+    branch. The ledger never clears `bounce_reason` (GRPH-378), so the words are still
+    there once the fresh branch has been cut and built on. `mark_restarted` records on
+    that branch which reason it answered; with `repo`, a recorded branch that already
+    answered this reason is continued like any other. The mark is in this clone's git
+    config, so another host that picks the item up cuts once more; no commit is deleted.
+    """
+    if not row or "start over" not in str(row.get("bounce_reason") or "").lower():
+        return False
+    branch = str(row.get("branch") or "").strip()
+    if repo is None or not branch:
+        return True
+    marked = _git(repo, "config", "--get", _restart_key(branch), check=False).strip()
+    return marked != _reason_digest(row)
+
+
+def mark_restarted(repo: Path | str, branch: str, row: dict) -> None:
+    """Record that `branch` is the fresh cut `row`'s "start over" bounce asked for.
+
+    Deleting the branch deletes the mark with it. Best effort: without the mark the next
+    delegation cuts fresh again.
+    """
+    _git(repo, "config", _restart_key(branch), _reason_digest(row), check=False)
+
+
+def bounce_branch_of(row: dict | None, repo: Path | str | None = None) -> str:
     """The recorded branch of a bounced item, or "".
 
     A bounce of a pushed PR is not a salvage: `bounce_reason` is what `was_bounced`
     reads, and `branch` is the head the next spawn must resume. Either missing is
-    not a bounce-resume — cutting from the base is then the first-spawn path.
+    not a bounce-resume — cutting from the base is then the first-spawn path. So is a
+    bounce that says "start over" (`starts_over`, GRPH-2904).
     """
     if not row:
         return ""
     if not str(row.get("bounce_reason") or "").strip():
         return ""
+    if starts_over(row, repo):
+        return ""
     return str(row.get("branch") or "").strip()
 
 
-def prior_branch_of(repo: Path | str, row: dict | None, base: str) -> str:
+# A diverted salvage whose name grew the tip sha (`divert_branch`, when `--late` already
+# pointed somewhere else). Eight is what that function appends; longer is still a sha.
+_LATE_SHA = re.compile(r"^[0-9a-f]{8,40}$")
+
+
+@dataclass(frozen=True)
+class PriorResume:
+    """The branch a re-delegation continues, and any `--late` divert it did not take.
+
+    `why` is empty when `branch` is the item's own recorded ref. A divert that does not
+    descend from that ref is `refused`: `(name, divert tip, recorded tip, sentence)`.
+    """
+
+    branch: str
+    why: str = ""
+    refused: tuple[tuple[str, str, str, str], ...] = ()
+
+
+def _is_late_divert(name: str, prefix: str) -> bool:
+    """True for `<prefix>` and `<prefix>-<sha>`, not for a nested `--late` of that name."""
+    if name == prefix:
+        return True
+    if not name.startswith(prefix + "-"):
+        return False
+    return _LATE_SHA.fullmatch(name[len(prefix) + 1:]) is not None
+
+
+# The tail `divert_branch` appends: `--<item>--late` or `--<item>--late-<sha>`.
+# The label is what `late_branch_prefix` keeps (alnum, single hyphens). The sha
+# is the eight-or-more hex `_LATE_SHA` accepts. `--` is `ITEM_BRANCH_SEP`, so a
+# wave branch (`gb/w-4`, `gb/<wave>-<host>-<slot>`) does not match.
+_LATE_DIVERT_TAIL = re.compile(
+    r"--[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*--late(?:-[0-9a-f]{8,40})?$"
+)
+
+
+def resume_slot(branch: str) -> str:
+    """The worktree slot of a branch being resumed.
+
+    The last `-` segment of the branch the divert was cut from. A
+    `<recorded>--<item>--late[-sha]` name ends in `late` or a sha, so every
+    divert in one wave shared `<wave>-late-bounce` and the second item was
+    ResumeBlocked (GRPH-2735). A name that is not a divert keeps its own last
+    segment, which is what `gb/w-4` and `gb/w-5` already resolved to. A divert
+    of a divert is stripped until the name is the branch it was cut from.
+    """
+    name = (branch or "").strip()
+    for _ in range(8):
+        stripped = _LATE_DIVERT_TAIL.sub("", name)
+        if not stripped or stripped == name:
+            break
+        name = stripped
+    if not name:
+        return ""
+    return name.rsplit("-", 1)[-1]
+
+
+def _ref_tip(repo: Path, name: str) -> str:
+    """The commit `name` points at, locally or on the already-fetched remote."""
+    tip = _commit_sha(repo, name)
+    if tip:
+        return tip
+    remote = remote_for(repo)
+    if remote:
+        return _commit_sha(repo, f"{remote}/{name}")
+    return ""
+
+
+def _known_branch_names(repo: Path) -> list[str]:
+    """Local branch names, plus already-fetched remote ones, without the remote prefix."""
+    raw = _git(repo, "for-each-ref", "--format=%(refname)",
+               "refs/heads", "refs/remotes", check=False)
+    remote = remote_for(repo)
+    remote_prefix = f"refs/remotes/{remote}/" if remote else ""
+    names: list[str] = []
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        ref = line.strip()
+        if ref.startswith("refs/heads/"):
+            name = ref[len("refs/heads/"):]
+        elif remote_prefix and ref.startswith(remote_prefix):
+            name = ref[len(remote_prefix):]
+        else:
+            continue
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def _late_diverts(repo: Path, branch: str, item: str, recorded_tip: str) -> PriorResume:
+    """A `<branch>--<item>--late[-sha]` whose tip descends from `recorded_tip` (GRPH-2735).
+
+    `divert_branch` publishes a salvage there so the item's branch, already attested, is
+    not moved. The next delegation used to resume only the recorded ref, whose published
+    tip is that attestation, and the salvage was dropped. The divert is taken only when
+    its tip descends from the recorded tip (equal counts: that is the commit the salvage
+    was published at). One that does not is named and left. Two that both descend and
+    neither contains the other are left too: picking one would drop the other.
+    """
+    prefix = late_branch_prefix(branch, item)
+    if not prefix or not recorded_tip:
+        return PriorResume("")
+    found: list[tuple[str, str, bool]] = []
+    for name in _known_branch_names(repo):
+        if not _is_late_divert(name, prefix):
+            continue
+        tip = _ref_tip(repo, name)
+        if not tip:
+            continue
+        descends = tip == recorded_tip or is_ancestor(repo, recorded_tip, tip)
+        found.append((name, tip, descends))
+    if not found:
+        return PriorResume("")
+
+    def _contains(outer: str, inner: str) -> bool:
+        return outer == inner or is_ancestor(repo, inner, outer)
+
+    descending = [(name, tip) for name, tip, descends in found if descends]
+    refused: list[tuple[str, str, str, str]] = []
+    for name, tip, descends in found:
+        if descends:
+            continue
+        refused.append((
+            name, tip, recorded_tip,
+            f"{name} at {tip} does not descend from {branch} at {recorded_tip}; "
+            f"resuming {branch}",
+        ))
+    tops = [pair for pair in descending
+            if all(_contains(pair[1], other[1]) for other in descending)]
+    if not tops:
+        for name, tip in descending:
+            refused.append((
+                name, tip, recorded_tip,
+                f"{name} at {tip} descends from {branch} at {recorded_tip} but another "
+                f"divert also does and neither contains the other; resuming {branch}",
+            ))
+        return PriorResume("", refused=tuple(refused))
+    exact = [pair for pair in tops if pair[0] == prefix]
+    name, tip = (exact or tops)[0]
+    if tip == recorded_tip:
+        why = (f"{name} is at {tip[:12]}, the same tip as {branch}; "
+               "resuming the divert the salvage was published on")
+    else:
+        why = (f"{name} at {tip[:12]} descends from {branch} at {recorded_tip[:12]}; "
+               "resuming the divert so its salvage is not dropped")
+    return PriorResume(name, why, tuple(refused))
+
+
+def prior_resume(repo: Path | str, row: dict | None, base: str, item: str = "") -> PriorResume:
+    """What a re-delegation continues from (GRPH-1390, GRPH-2735).
+
+    The recorded branch when a prior attempt left commits on it, or a `--late` divert of
+    that branch whose tip descends from its tip. See `prior_branch_of` for the cases that
+    return no branch. `item` is the id `divert_branch` encoded into the divert's name;
+    without it only the recorded branch is considered.
+    """
+    if not row or str(row.get("status") or "") in ("done", "review"):
+        return PriorResume("")
+    if starts_over(row, repo):
+        return PriorResume("")
+    branch = str(row.get("branch") or "").strip()
+    if not branch or not base:
+        return PriorResume("")
+    repo = Path(repo)
+    try:
+        _ensure_local_branch(repo, branch)
+    except ResumeFailed:
+        return PriorResume("")
+    recorded_tip = _commit_sha(repo, branch)
+    late = _late_diverts(repo, branch, item or str(row.get("id") or row.get("key") or ""),
+                         recorded_tip)
+    if late.branch:
+        return late
+    if commits_beyond_base(repo, branch, base) <= 0:
+        return PriorResume("", refused=late.refused)
+    return PriorResume(branch, refused=late.refused)
+
+
+def prior_branch_of(repo: Path | str, row: dict | None, base: str, item: str = "") -> str:
     """The item's recorded branch when a prior attempt left commits on it (GRPH-1390).
 
     A child that committed a complete build and exited without moving the item to review
@@ -2402,22 +3053,13 @@ def prior_branch_of(repo: Path | str, row: dict | None, base: str) -> str:
     remote -- is the head to continue from. Starting over is an explicit choice: a bounce
     reason saying "start over" returns "". Nothing beyond the base, or no such branch,
     returns "" (the first-spawn path).
+
+    A `<branch>--<item>--late[-sha]` divert whose tip descends from that head is returned
+    instead (GRPH-2735). The salvage was published there so the attested ref would not
+    move, and resuming the attested ref drops it. `item` is that id; a row `id` or `key`
+    is the same thing when the argument is empty.
     """
-    if not row or str(row.get("status") or "") in ("done", "review"):
-        return ""
-    if "start over" in str(row.get("bounce_reason") or "").lower():
-        return ""
-    branch = str(row.get("branch") or "").strip()
-    if not branch or not base:
-        return ""
-    repo = Path(repo)
-    try:
-        _ensure_local_branch(repo, branch)
-    except ResumeFailed:
-        return ""
-    if commits_beyond_base(repo, branch, base) <= 0:
-        return ""
-    return branch
+    return prior_resume(repo, row, base, item).branch
 
 
 def _ensure_local_branch(repo: Path, branch: str) -> None:
@@ -2529,9 +3171,10 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
     `next`, and `create` would cut a sibling from main — which is how reviewed work
     was rebuilt and regressed. Never force, never auto-suffix, never rebase.
 
-    Merge conflicts stay in the tree. The history is this item's own work; the child
-    is told so and resolves them. Aborting to a fresh cut from `base` is the defect
-    this exists to close.
+    A merge that would conflict is not left half done: the worktree stays at the bounced
+    head and `behind_conflicts` names the files, which the child's brief repeats. The
+    history is this item's own work, so the child merges and resolves. Falling back to a
+    fresh cut from `base` is the defect this exists to close.
     """
     repo = Path(repo)
     path = Path(path)
@@ -2586,8 +3229,18 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
             subprocess.run(["git", "merge", "--abort"], cwd=str(path),
                            capture_output=True, text=True)
             raise ResumeFailed(f"regeneration failed: {reason}")
-        subprocess.run(["git", "merge", "--abort"], cwd=str(path),
-                       capture_output=True, text=True)
+        # GRPH-2904. `conflicts` is None when merge-tree could not be asked (a git older
+        # than 2.38), so the merge itself is what finds the conflict. Read the files before
+        # the abort: the child is told them, the same as when merge-tree named them.
+        clashed = sorted({ln.strip() for ln in _git(
+            path, "diff", "--name-only", "--diff-filter=U", check=False).splitlines()
+            if ln.strip()})
+        aborted = subprocess.run(["git", "merge", "--abort"], cwd=str(path),
+                                 capture_output=True, text=True)
+        if clashed and aborted.returncode == 0:
+            return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
+                            behind_ref=merge_from, behind_conflicts=clashed,
+                            resumed_head=head)
         raise ResumeFailed(
             f"{branch}: merge of {merge_from} failed ({proc.stderr.strip() or proc.returncode})"
         )
@@ -2830,6 +3483,20 @@ def shared_with_missed(repo: Path | str, base: str, ref: str, branch: str) -> li
     return sorted(set(missed) & set(own))
 
 
+def _both_commits(repo: Path | str, *refs: str) -> bool:
+    """Every ref names a commit here. merge-tree exits 1 for a ref it cannot resolve (git
+    2.53: "not something we can merge"), the same status as a conflict, so an unresolvable
+    ref is caught before it is asked — "could not ask" must not read as "conflicts"."""
+    for ref in refs:
+        if not (ref or "").strip():
+            return False
+        proc = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref.strip()}^{{commit}}"],
+                              cwd=str(repo), capture_output=True, text=True)
+        if proc.returncode != 0:
+            return False
+    return True
+
+
 def merge_tree_conflicts(repo: Path | str, ref: str, branch: str) -> bool | None:
     """Does `git merge-tree --write-tree ref branch` report a conflict?
 
@@ -2841,7 +3508,7 @@ def merge_tree_conflicts(repo: Path | str, ref: str, branch: str) -> bool | None
     of the old path on the other need not share a name in `git diff --name-only`, and
     they still conflict.
     """
-    if not (ref or "").strip() or not (branch or "").strip():
+    if not _both_commits(repo, ref, branch):
         return None
     proc = subprocess.run(
         ["git", "merge-tree", "--write-tree", ref, branch],
@@ -2860,7 +3527,7 @@ def conflicted_paths(repo: Path | str, ref: str, branch: str) -> list[str] | Non
     Empty on a clean merge. None when merge-tree could not be asked, for the same reason
     `merge_tree_conflicts` returns None: "could not ask" is not "clean".
     """
-    if not (ref or "").strip() or not (branch or "").strip():
+    if not _both_commits(repo, ref, branch):
         return None
     proc = subprocess.run(
         ["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", ref, branch],
@@ -2872,6 +3539,111 @@ def conflicted_paths(repo: Path | str, ref: str, branch: str) -> list[str] | Non
         return None
     # The first line is the tree; the conflicted names follow it, one per line.
     return sorted({line.strip() for line in proc.stdout.splitlines()[1:] if line.strip()})
+
+
+@dataclass
+class GroupReplay:
+    """A group of heads replayed onto a pinned base in isolation (GRPH-2957).
+
+    Nothing here moves a ref. The intermediate merges are commit OBJECTS with no branch, tag
+    or reflog naming them, so no original branch, trunk or check can see them, and `git gc`
+    drops them. `base` and `heads` are the resolved commits, in replay order; `tree` is the
+    resulting tree and `commit` the dangling commit over it. `conflicted` is None when git
+    could not be asked — that is not a clean merge.
+    """
+
+    base: str = ""
+    heads: tuple[str, ...] = ()
+    tree: str = ""
+    commit: str = ""
+    conflicted: bool | None = None
+    reason: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.conflicted is False and bool(self.tree) and bool(self.commit)
+
+
+def _resolve_commit(repo: Path | str, ref: str) -> str:
+    if not (ref or "").strip():
+        return ""
+    return _git(repo, "rev-parse", "--verify", "--quiet", f"{ref.strip()}^{{commit}}",
+                check=False).strip()
+
+
+def replay_group(repo: Path | str, base: str, heads: list[str] | tuple[str, ...]) -> GroupReplay:
+    """Merge each of `heads`, in order, onto `base` without writing a ref (GRPH-2957).
+
+    Each step asks `merge_tree_conflicts` first, so a conflict, or a git that cannot answer,
+    stops the replay with the order so far recorded. A clean step writes its tree with
+    `merge-tree --write-tree` and a parentage-only commit object (`commit-tree`), so the next
+    head merges against what the earlier ones built — the order is part of the result.
+    """
+    pinned = _resolve_commit(repo, base)
+    resolved = tuple(_resolve_commit(repo, h) for h in heads)
+    out = GroupReplay(base=pinned, heads=resolved)
+    if not pinned:
+        out.reason = f"base {base!r} does not resolve"
+        return out
+    missing = [h for h, sha in zip(heads, resolved) if not sha]
+    if missing:
+        out.reason = f"head {missing[0]!r} does not resolve"
+        return out
+    current, tree = pinned, _git(repo, "rev-parse", f"{pinned}^{{tree}}").strip()
+    env = _identity_env(repo)
+    for sha in resolved:
+        conflict = merge_tree_conflicts(repo, current, sha)
+        if conflict is not False:
+            out.conflicted = conflict
+            out.reason = (f"{sha[:12]} conflicts with the replay so far" if conflict
+                          else f"merge-tree could not be asked for {sha[:12]}")
+            return out
+        proc = subprocess.run(["git", "merge-tree", "--write-tree", current, sha],
+                              cwd=str(repo), capture_output=True, text=True)
+        tree = proc.stdout.splitlines()[0].strip() if proc.returncode == 0 and proc.stdout else ""
+        made = subprocess.run(
+            ["git", "commit-tree", tree, "-p", current, "-p", sha,
+             "-m", "gbfleet shadow replay (no ref)"],
+            cwd=str(repo), capture_output=True, text=True, env=env,
+        ) if tree else None
+        if made is None or made.returncode != 0 or not made.stdout.strip():
+            out.reason = f"the replay could not write {sha[:12]}'s merge"
+            return out
+        current = made.stdout.strip()
+    out.conflicted, out.tree, out.commit = False, tree, current
+    return out
+
+
+def verify_in_checkout(repo: Path | str, commit: str, argv: list[str], *,
+                       timeout: float = 1800.0) -> bool | None:
+    """Run `argv` in a throwaway DETACHED checkout of `commit` (GRPH-2957).
+
+    True on exit 0, False on any other exit, None when the checkout could not be made or the
+    run timed out — "could not verify" is not a failure of the code. The checkout has no
+    branch and is removed afterwards, whatever happened.
+    """
+    import shutil
+    import tempfile
+
+    if not (commit or "").strip() or not argv:
+        return None
+    where = Path(tempfile.mkdtemp(prefix="gbfleet-shadow-"))
+    tree = where / "tree"
+    try:
+        made = subprocess.run(["git", "worktree", "add", "--detach", str(tree), commit],
+                              cwd=str(repo), capture_output=True, text=True)
+        if made.returncode != 0:
+            return None
+        try:
+            ran = subprocess.run(argv, cwd=str(tree), capture_output=True, text=True,
+                                 timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return ran.returncode == 0
+    finally:
+        subprocess.run(["git", "worktree", "remove", "--force", str(tree)],
+                       cwd=str(repo), capture_output=True, text=True)
+        shutil.rmtree(where, ignore_errors=True)
 
 
 @dataclass
@@ -3198,26 +3970,65 @@ def gh_logged_in(repo: Path | str) -> bool | None:
     Only the exit code and the no-credential text are read; the output, which can name a
     token, is never returned or logged. No `gh`, a timeout, or any other failure is None:
     unknown is not "not logged in".
+
+    A confirmed login is cached for the run per host (GRPH-2635); a refusal or an
+    unread probe is NOT cached, so the next check probes again — one network blip must
+    not refuse PR opens for the rest of a drain, and `gh auth login` must take effect
+    without a restart. A later `gh` call that fails on authentication forgets the
+    cached True, and the next check probes again. A cache hit still touches the loop,
+    so a quiet auth check is not a silent drain.
     """
-    from . import github_rate, observe
+    from . import github_budget, github_rate, github_token, observe
 
     observe.touch_loop()
-    # GRPH-2633. While any budget is held the probe is not asked: its only consumer is the
-    # prune's "no credential vs unread" choice, and both answers read the same there. Unread
-    # is not "not logged in": the credential is fine; the allowance is what waits.
-    if github_rate.gate(repo) is not None:
+    if github_token.gh_refusal():
+        # GRPH-2874. The holder gave no token and the person's login is not its stand-in:
+        # unread, not "not logged in" — `gh auth login` is not the remedy.
         return None
+    # GRPH-2633. While any budget is held the probe is not asked. Unread is not "not logged
+    # in": the credential is fine; the allowance is what waits. GRPH-3143: a login this run
+    # already confirmed is still that login, so the uncovered-head opener may try the
+    # budget that is not spent.
+    if github_rate.gate(repo) is not None:
+        if (github_budget.has_auth()
+                and github_budget.cached_auth(github_budget.host_of(repo)) is True):
+            return True
+        return None
+    host = github_budget.host_of(repo)
+    if github_budget.cached_auth(host) is True:
+        return True
     try:
         done = subprocess.run(["gh", "auth", "status"], cwd=str(repo), capture_output=True,
-                              text=True, timeout=30)
+                              text=True, timeout=30, env=github_token.env())
     except (OSError, subprocess.SubprocessError):
+        github_budget.note_call(("auth", "status"))
         return None
     github_rate.note(done, repo=repo)
     if done.returncode == 0:
-        return True
-    if gh_not_authenticated(f"{done.stderr or ''}\n{done.stdout or ''}"):
-        return False
-    return None
+        result: bool | None = True
+    elif gh_not_authenticated(f"{done.stderr or ''}\n{done.stdout or ''}"):
+        result = False
+    else:
+        result = None
+    github_budget.store_auth(host, result)
+    github_budget.note_call(("auth", "status"))
+    return result
+
+
+def gh_hold(repo: Path | str, *, limit: str | None = None) -> str:
+    """The rate limit this host's `gh` waits on, with its reset, or "" (GRPH-3143).
+
+    Empty when no budget is held, and when a wait is not what stops `gh` here: it is not
+    installed, or the GitHub holder gave no token. `limit` names one budget ("rest" or
+    "graphql"); None is either.
+    """
+    from . import github_rate, github_token, propose
+
+    held = github_rate.gate(repo, limit=limit)
+    if held is None or not propose.find() or github_token.gh_refusal():
+        return ""
+    line = (held.stderr or "").splitlines()[0].removeprefix("rest create failed: ")
+    return f"GitHub {line}"
 
 
 #: How long a capability probe may block the until loop. A real push or a `gh`
@@ -3252,33 +4063,47 @@ def gh_can_read_prs(repo: Path | str, *, timeout: float = PROBE_TIMEOUT) -> bool
     repo's PRs are refused (403/404). None when `gh` could not be asked: unread
     is not a capability (GRPH-2598).
     """
-    from . import github_rate, observe
+    from . import github_rate, github_token, observe
 
     observe.touch_loop()
-    # GRPH-2633. The probe is a GitHub call too (`gh pr list` speaks GraphQL): while that
-    # budget is spent it is not asked again before the reset, and the answer is unread, not
-    # a lost credential — the same reading a real rate-limited listing gives.
-    if github_rate.gate(repo, limit="graphql") is not None:
+    # GRPH-2633. The probe is a GitHub call too: while its budget is spent it is not asked
+    # again before the reset, and the answer is unread, not a lost credential — the same
+    # reading a real rate-limited listing gives. GRPH-2828: it lists over REST, so a spent
+    # GraphQL allowance (shared by every drain on the account) no longer costs this host
+    # its `gh` declaration and with it the merger lease.
+    if github_rate.gate(repo, limit="rest") is not None:
         return None
     try:
         if not remote_for(repo):
             return False
     except (OSError, subprocess.SubprocessError):
         return None
+    if github_token.gh_refusal():
+        # GRPH-2874. No token from the holder: this host cannot read PRs as it, and does
+        # not read them as the person.
+        return False
     try:
         done = subprocess.run(
-            ["gh", "pr", "list", "--limit", "1", "--json", "number"],
+            ["gh", "api", "repos/{owner}/{repo}/pulls?per_page=1"],
             cwd=str(repo), capture_output=True, text=True, timeout=timeout,
+            env=github_token.env(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
+    from . import github_budget
     github_rate.note(done, repo=repo)
+    github_budget.note_call(("api", "repos/{owner}/{repo}/pulls?per_page=1"))
+    github_budget.note_result(done)
     if done.returncode == 0:
         return True
     text = f"{done.stderr or ''}\n{done.stdout or ''}"
     if gh_not_authenticated(text):
         return False
     low = text.lower()
+    if "rate limit" in low:
+        # GRPH-3143. GitHub answers a spent allowance with a 403. That is not the 403 of a
+        # repo this login may not read, and reading it as one dropped a working `gh`.
+        return None
     if any(mark in low for mark in ("403", "404", "forbidden", "not found")):
         return False
     return None
@@ -3666,3 +4491,164 @@ def _merged_into(repo: Path | str, wave: str, trunk: str) -> set[str]:
         # Unknown is not "in trunk": every branch then needs a PR head to go.
         return set()
     return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+# GRPH-2903: two things a builder can see before review that each cost a whole review
+# cycle when it does not — a branch that conflicts with the trunk, and a bandit finding
+# CI's `scans_clean` would fail. `gbfleet prereview` runs both from the child's checkout,
+# while the child is alive and before its own `update_item status=review`.
+
+
+@dataclass
+class Prereview:
+    """What `prereview` found. `not_run` is a check that could not run — never clean."""
+
+    ref: str = ""
+    conflicts: list[str] = field(default_factory=list)
+    findings: list[str] = field(default_factory=list)
+    not_run: list[str] = field(default_factory=list)
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.conflicts or self.findings)
+
+
+def bandit_argv() -> list[str] | None:
+    """How to run bandit here: on PATH, else in this interpreter's environment, else None."""
+    import importlib.util
+    import shutil
+    import sys
+
+    found = shutil.which("bandit")
+    if found:
+        return [found]
+    if importlib.util.find_spec("bandit") is not None:
+        return [sys.executable, "-m", "bandit"]
+    return None
+
+
+def _bandit_config(comp: Path) -> dict | None:
+    """The `[tool.bandit]` table of `comp/pyproject.toml`, or None when it has none."""
+    import tomllib
+
+    cfg = comp / "pyproject.toml"
+    if not cfg.is_file():
+        return None
+    try:
+        doc = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    table = (doc.get("tool") or {}).get("bandit")
+    return table if isinstance(table, dict) else None
+
+
+def _bandit_component(root: Path, rel: str) -> tuple[Path, dict] | None:
+    """The nearest directory above `rel` (inside `root`) whose pyproject configures bandit."""
+    parts = PurePosixPath(rel).parts[:-1]
+    for depth in range(len(parts), -1, -1):
+        comp = root.joinpath(*parts[:depth])
+        table = _bandit_config(comp)
+        if table is not None:
+            return comp, table
+    return None
+
+
+def _excluded(rel_in_comp: str, exclude_dirs: list[str]) -> bool:
+    """Does the component's `exclude_dirs` cover this path, as bandit would read it?"""
+    parts = PurePosixPath(rel_in_comp).parts
+    for raw in exclude_dirs or []:
+        want = PurePosixPath(str(raw).strip("./").rstrip("/")).parts
+        if not want:
+            continue
+        if parts[:len(want)] == want:
+            return True
+        # bandit matches a bare name as any path segment (`migrations` anywhere).
+        if len(want) == 1 and want[0] in parts[:-1]:
+            return True
+    return False
+
+
+def bandit_findings(worktree: Path | str, base: str, *,
+                    bandit: list[str] | None = None) -> tuple[list[str], list[str]]:
+    """Bandit on the python files changed since `base`: (findings, not_run).
+
+    A finding reads `path:line RULE text`. Runs each component at its own config (the
+    nearest `pyproject.toml` with `[tool.bandit]`, as `scripts/scan_ci.py` does) and drops
+    files that config's `exclude_dirs` covers, so it raises what CI would. No bandit, output
+    that cannot be read, or files bandit could not scan land in `not_run` — not read as clean.
+    """
+    import json
+
+    root = Path(worktree).resolve()
+    changed = changed_paths(root, base, "HEAD")
+    if changed is None:
+        return [], [f"bandit: could not list the files changed since {base}"]
+    groups: dict[Path, list[str]] = {}
+    for rel in changed:
+        if not rel.endswith(".py") or not (root / rel).is_file():
+            continue
+        got = _bandit_component(root, rel)
+        if got is None:
+            continue
+        comp, table = got
+        inner = PurePosixPath(rel).relative_to(PurePosixPath(*comp.relative_to(root).parts)) \
+            if comp != root else PurePosixPath(rel)
+        if _excluded(str(inner), list(table.get("exclude_dirs") or [])):
+            continue
+        groups.setdefault(comp, []).append(str(inner))
+    if not groups:
+        return [], []
+    argv = bandit if bandit is not None else bandit_argv()
+    if not argv:
+        return [], ["bandit: not installed here (not on PATH, not importable); "
+                    "the scan CI runs was NOT checked"]
+    findings: list[str] = []
+    not_run: list[str] = []
+    for comp, files in groups.items():
+        where = comp.relative_to(root).as_posix() if comp != root else "."
+        try:
+            proc = subprocess.run([*argv, "-c", "pyproject.toml", "-f", "json", "-q", *files],
+                                  cwd=str(comp), capture_output=True, text=True, timeout=300)
+            data = json.loads(proc.stdout)
+            results = data["results"]
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
+            not_run.append(f"bandit in {where}: output unreadable ({type(exc).__name__})")
+            continue
+        for r in results:
+            name = str(r.get("filename") or "").removeprefix("./")
+            shown = (PurePosixPath(where) / name).as_posix() if where != "." else name
+            findings.append(f"{shown}:{r.get('line_number')} {r.get('test_id')} "
+                            f"{r.get('issue_text')}")
+        for err in data.get("errors") or []:
+            name = str((err or {}).get("filename") or "?").removeprefix("./")
+            not_run.append(f"bandit in {where} could not scan {name}: "
+                           f"{(err or {}).get('reason', '')}".rstrip(": "))
+    return findings, not_run
+
+
+def prereview(checkout: Path | str, base_ref: str = "", *,
+              bandit: list[str] | None = None) -> Prereview:
+    """Fetch the trunk, merge-tree HEAD against it, and bandit the changed files (GRPH-2903)."""
+    root = Path(checkout)
+    out = Prereview()
+    remote = remote_for(root)
+    ref = base_ref or default_ref(root, remote)
+    out.ref = ref
+    if not ref:
+        out.not_run.append("trunk conflict check: no remote default branch; pass --base")
+        return out
+    if not refresh_ref(root, remote, ref):
+        out.not_run.append(f"trunk conflict check: could not fetch {ref}")
+    else:
+        files = conflicted_paths(root, ref, "HEAD")
+        if files is None:
+            out.not_run.append(f"trunk conflict check: merge-tree against {ref} could not run")
+        else:
+            out.conflicts = files
+    base = _git(root, "merge-base", "HEAD", ref, check=False).strip()
+    if not base:
+        out.not_run.append(f"bandit: no merge base between HEAD and {ref}")
+        return out
+    out.findings, more = bandit_findings(root, base, bandit=bandit)
+    out.not_run.extend(more)
+    return out

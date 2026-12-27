@@ -555,6 +555,9 @@ def test_a_paused_exporter_does_nothing_and_says_why(db):
 
 def test_an_empty_drain_writes_no_batch_row(db):
     _enable(db)
+    # Nothing NEW to send: boot writes an audit row of its own (GRPH-2978), so start past it.
+    logexport.get_config(db).cursor_event_id = logexport._high_water(db)["event_id"]
+    db.commit()
     transport, _seen = ok_transport()
     out = logexport.drain_once(db, transport=transport)
     assert out["ran"] is True and out["reason"] == "empty"
@@ -693,7 +696,7 @@ def test_the_event_type_filter_narrows_the_export(db):
 def test_a_refusal_exports_as_warn(db):
     _enable(db)
     cfg = logexport.get_config(db)
-    cfg.cursor_event_id = 0
+    cfg.cursor_event_id = logexport._high_water(db)["event_id"]  # past boot's own row
     db.commit()
     _event(db, events_svc.REFUSAL_ACTIONS[0])
     groups, _m = logexport._collect(db, cfg, logexport.Redaction.of(cfg), limit=10)

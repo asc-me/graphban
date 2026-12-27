@@ -70,10 +70,20 @@ def test_returns_own_finished_children_in_the_window_only(client, auth, db):
     assert rows[unreported.id]["tokens_in"] is None and rows[unreported.id]["tokens_out"] is None
 
 
+def _second_session(client):
+    """A second sign-in of the same person. Setup uniqueness is per session+project,
+    so two live setup keys on one project need two sessions (two machines)."""
+    r = client.post("/api/auth/login", json={
+        "email": "alex@ascme-labs.com", "password": "graphban",
+        "machine_id": "gbm_watch_other", "label": "other-box"})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
 def test_another_keys_children_are_not_returned(client, auth, db):
     proj, hand, _planner = _project(client, auth)
     setup, _kid = _setup_key(client, auth, proj)
-    other, _oid = _setup_key(client, auth, proj)
+    other, _oid = _setup_key(client, _second_session(client), proj)
     mine = _ok(client, setup, "register_agent", {"label": "a", "branch": "gb/a"})
     _w, item = _item(client, hand, title="y")
     now = datetime.now(timezone.utc)
@@ -158,3 +168,80 @@ def test_an_unstick_seat_counts_as_a_start_of_the_stuck_watcher(client, auth, db
     db.commit()
     assert harness_svc.watcher_started_since(db, key, before, "watch-stuck-")
     assert not harness_svc.watcher_started_since(db, key, before, "watch-wait-decision-")
+
+
+def test_spend_limits_are_the_deployment_and_the_org_and_name_neither_as_unread(
+        client, auth, db, monkeypatch):
+    """GRPH-2746. Null is "looked, and none is stated". The route returns the same two
+    numbers a drain binds to, and the read does not touch items or attempt records.
+    Sabotage: return deployment null from the route and the 400 assertion fails."""
+    from app.config import settings
+    from app.models import Entitlement, Organization, Project
+    from app.services.drains import project_spend_limits
+    from tests.test_drains import _Statements
+
+    monkeypatch.setattr(settings, "fleet_spend_cap", None)
+    proj, _hand, _planner = _project(client, auth)
+    setup, _kid = _setup_key(client, auth, proj)
+
+    def fetch(**params):
+        return client.get("/api/fleet/spend-limits", params=params,
+                          headers={"X-API-Key": setup})
+
+    got = fetch()
+    assert got.status_code == 200, got.text
+    body = got.json()
+    assert body["project_id"] == proj
+    assert body["deployment"] is None and body["org"] is None
+    assert body["org_basis"]
+    assert "spent" not in body and "attempts" not in body
+
+    monkeypatch.setattr(settings, "fleet_spend_cap", 400)
+    org = Organization(id="org-watch", name="Watch")
+    db.add(org)
+    db.flush()
+    db.get(Project, proj).org_id = org.id
+    db.add(Entitlement(id="ent_watch", org_id=org.id, vendor="anthropic", kind="local",
+                       runner="", plan_label="", reset_cadence="", token_budget=1000))
+    db.commit()
+    db.expire_all()
+    with _Statements(db) as seen:
+        same = project_spend_limits(db, proj)
+    sql = " ".join(seen.sql).lower()
+    assert "items" not in sql and "attempt_telemetry" not in sql, sql
+    db.expire_all()
+    with _Statements(db) as route_seen:
+        got = fetch(project_id=proj)
+    route_sql = " ".join(route_seen.sql).lower()
+    assert " from items" not in route_sql and "attempt_telemetry" not in route_sql, route_sql
+    assert got.status_code == 200, got.text
+    body = got.json()
+    assert body["deployment"] == 400 == same["deployment"]
+    assert body["org"] == 1000 == same["org"]
+
+    monkeypatch.setattr(settings, "fleet_spend_cap", 0)
+    assert fetch(project_id=proj).json()["deployment"] == 0
+    monkeypatch.setattr(settings, "fleet_spend_cap", -1)
+    assert fetch(project_id=proj).json()["deployment"] is None
+    monkeypatch.setattr(settings, "fleet_spend_cap", True)
+    assert fetch(project_id=proj).json()["deployment"] is None
+
+    missing = fetch(project_id="no-such-project")
+    assert missing.status_code == 404
+    blank = fetch(project_id="")
+    assert blank.status_code == 200 and blank.json()["project_id"] == proj
+
+    # A session is a person, not an API key. API-key-only answered 401, and the
+    # cross-org read sweep does not count 401 as a block. The session reads the
+    # same deployment ceiling the key does.
+    monkeypatch.setattr(settings, "fleet_spend_cap", 400)
+    own = client.get("/api/fleet/spend-limits", params={"project_id": proj}, headers=auth)
+    assert own.status_code == 200, own.text
+    assert own.json()["project_id"] == proj
+    assert own.json()["deployment"] == 400
+    assert own.json()["org"] == 1000
+    denied = client.get(
+        "/api/fleet/spend-limits", params={"project_id": "no-such-project"}, headers=auth)
+    assert denied.status_code == 404, denied.text
+    unnamed = client.get("/api/fleet/spend-limits", headers=auth)
+    assert unnamed.status_code == 422, unnamed.text

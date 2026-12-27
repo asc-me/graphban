@@ -336,6 +336,22 @@ def inherited_environment(launch: Launch, base: dict[str, str] | None = None) ->
     return {**{k: v for k, v in base.items() if k not in drop}, **launch.env}
 
 
+TEST_SECONDS_FILE = "test-seconds"
+
+
+def timed_test_seconds(log_dir: Path | str) -> float | None:
+    """Total seconds the child's declared test commands ran, or None when none were timed.
+
+    None is not zero: a vendor CLI that runs its own tests is not timed, and reporting 0 for it
+    would claim a measurement nobody made.
+    """
+    try:
+        lines = (Path(log_dir) / TEST_SECONDS_FILE).read_text(encoding="utf-8").split()
+        return round(sum(float(x) for x in lines), 3) if lines else None
+    except (OSError, ValueError):
+        return None
+
+
 @dataclass
 class Child:
     adapter: str
@@ -390,6 +406,12 @@ class Child:
     #: Items this child has CLAIMED FOR REVIEW, as the roster last read them (GRPH-1413).
     #: Not in `held_items`: a reviewer's claim is not a lease to salvage or release.
     review_items: list = field(default_factory=list)
+    #: The roster has read this child holding a build or a review claim at least once
+    #: (GRPH-2993). `review_items` is the current reading and is empty again after a
+    #: sign-off, so it cannot say that a finished reviewer did claim.
+    ever_claimed: bool = False
+    #: Items this child still held when it was reaped, released for somebody else to build.
+    gave_back: list = field(default_factory=list)
     #: Every item the roster has EVER read this child holding, in first-seen order (GRPH-1079).
     #: `held_items` is only the latest reading, so a bound child that hands its item to
     #: review and claims another has dropped the first one from it — and the first one is
@@ -430,11 +452,23 @@ class Child:
     #: PRD-41 S1. Set by the on-exit reap so the exit post can carry the diff; None
     #: until then, which the server stores as null rather than as a zero-file shape.
     diff_shape: dict | None = None
+    #: GRPH-2981. Seconds spent preparing the worktree before launch; None when not measured
+    #: (an adopted child). Not persisted.
+    setup_seconds: float | None = None
     #: Monotonic time this process last posted `kind=lease` (GRPH-1116). 0 means it
     #: has not, so the next watch tick posts immediately. Not persisted: an adopted
     #: child starts at 0 and posts on the first tick, which is the right gap to close
     #: after a supervisor restart.
     lease_kept_at: float = 0.0
+    #: GRPH-2840, `piece_report`: the block this child is the parent of (None unread, False
+    #: none), when its pieces were last read, what was last logged and posted, and whether
+    #: the server refused the report for good. Not persisted: an adopted child is read again,
+    #: and the ledger takes the same attempts twice as one.
+    block_handout: object = None
+    pieces_read_at: float | None = None
+    pieces_logged: dict | None = None
+    pieces_posted: list | None = None
+    pieces_refused: bool = False
     #: GRPH-2454 (P125 Batched hotspots). `(item, delegation id)` for every item this child
     #: was handed on a batch seat, in build order; empty for a child with one item. The
     #: roster shows this child under ONE of the seats it registered on, so without this the
@@ -508,6 +542,9 @@ def spawn(
     # The shim goes on LAST so nothing downstream can put the real binary back in front
     # (GRPH-818). One place, because a second env-building site is a second thing to forget.
     env = shim_mod.environment(inherited_environment(launch), shim_dir)
+    # GRPH-2981: where a child's declared test runs append their duration. Beside its logs,
+    # never inside the worktree, which is salvaged into the child's own branch.
+    env["GBFLEET_TEST_SECONDS_FILE"] = str(log_dir / TEST_SECONDS_FILE)
     started = time.monotonic()
     stdin = subprocess.DEVNULL
     if launch.stdin_file is not None:
@@ -598,6 +635,14 @@ VENDOR_QUOTA = "vendor_quota"
 VENDOR_AUTH = "vendor_auth"
 #: GRPH-2629. The vendor API refused the model. Not plumbing, and not a quota clock.
 VENDOR_REFUSED = "vendor_refused"
+#: GRPH-2716. A tool the child needed was blocked because a headless run cannot ask for
+#: approval. Measured on grok 2.0.21: the child exits 0 with an error result record whose
+#: `result` is its own opening prose ("I'll register on the bound seat, ..."), while stderr
+#: says `permission required: graphban__register_agent was not run, as a headless run cannot
+#: ask for approval`. The prose is not the failure — this line is. Matched as the stable
+#: phrase, never the bare word "permission": a crash that mentions permissions stays a crash.
+_VENDOR_PERMISSION_MARKS = ("headless run cannot ask for approval",)
+VENDOR_PERMISSION = "vendor_permission"
 
 
 def _vendor_said(record: dict) -> str:
@@ -641,12 +686,14 @@ def readable_stdout(stdout: str) -> str:
 def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
     """`(reason, line)` for a child that exited before `register_agent` (GRPH-1040).
 
-    `reason` is `vendor_quota`, `vendor_auth`, `vendor_refused` or `never_registered`;
-    `line` is the vendor's own line that decided it, or "". Quota outranks auth: an
-    exhausted plan is the clock an operator waits on, and a login prompt printed beside
-    it is not the cause. A vendor API error (`[API Error:`) outranks a plain
+    `reason` is `vendor_quota`, `vendor_auth`, `vendor_refused`, `vendor_permission` or
+    `never_registered`; `line` is the vendor's own line that decided it, or "". Quota
+    outranks auth: an exhausted plan is the clock an operator waits on, and a login prompt
+    printed beside it is not the cause. A vendor API error (`[API Error:`) outranks a plain
     never-registered exit (GRPH-2629): qwen-code prints it on stdout and a yolo warning
-    on stderr, and the warning is not the cause.
+    on stderr, and the warning is not the cause. A headless permission refusal
+    (GRPH-2716) is read from either stream: grok prints it on stderr while its stdout
+    record carries only prose, and quoting that prose as the death reason is the bug.
     """
     raw = stdout or ""
     stdout = readable_stdout(raw)
@@ -655,6 +702,10 @@ def unregistered_exit_reason(stdout: str, stderr: str) -> tuple[str, str]:
             for line in stream.splitlines():
                 if any(mark in line for mark in marks):
                     return reason, line.strip()
+    for stream in (stdout or "", stderr or ""):
+        for line in stream.splitlines():
+            if any(mark in line for mark in _VENDOR_PERMISSION_MARKS):
+                return VENDOR_PERMISSION, line.strip()
     from .adapters import vendor_api_error  # lazy: adapters import this module
 
     said = vendor_api_error(raw)
@@ -835,6 +886,8 @@ def await_registration(
             child.held_items = held
             child.ever_held += [i for i in held if i not in child.ever_held]
         child.review_items = [h.get("id") for h in review_holdings(agent) if h.get("id")]
+        if held or child.review_items:
+            child.ever_claimed = True
         return agent
 
     while True:
@@ -867,8 +920,13 @@ def await_registration(
             # GRPH-2118. No marker matched is not "said nothing": the last line it printed is
             # what an operator needs (a 403 on the model read as an empty `said` for 105 children).
             last = line or last_output_line(out, err)
+            # GRPH-2716. `ran_seconds` is spawn to the poll that saw the exit, so an upper
+            # bound within one poll. The three grok children behind a dead verdict each ran
+            # about 7s and exited 0, and the log could not say so: a slot's stdout is
+            # replaced by its next child, and this row carried the exit code alone.
             observe.emit("child_exit_unregistered", adapter=child.adapter, pid=child.pid,
                          exit_code=code, reason=why, said=last[:240],
+                         ran_seconds=round(max(0.0, time.monotonic() - child.started_at), 1),
                          seat_redeemable=True)
             if not said and why == VENDOR_QUOTA:
                 said = line
@@ -911,7 +969,9 @@ def await_registration(
             out, err = child.stdout_text(), child.tail(_STDERR, 200)
             why, line = unregistered_exit_reason(out, err)
             refusal = line if why == VENDOR_REFUSED else ""
-            said = refusal or last_output_line(out, err)
+            # A matched vendor line (quota/auth/permission) is the cause; quote it ahead of
+            # whatever the last output line happens to be (GRPH-2716).
+            said = refusal or line or last_output_line(out, err)
             message = _ahead_of_stderr(
                 f"adapter {child.adapter!r}: still not registered after {window:.0f}s "
                 f"(pid {child.pid}). Killed. A child that runs without registering is "

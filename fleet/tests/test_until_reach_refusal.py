@@ -20,7 +20,7 @@ from pathlib import Path
 from gbfleet import observe
 from gbfleet.drain_outcome import (
     REACH_REFUSED, REACH_REFUSED_EXIT, STALLED, WORKING, OpenItem, classify,
-    only_reach_refused, reach_refused_ids,
+    only_reach_refused, reach_refused_ids, scope_state,
 )
 from gbfleet.supervisor import Wave
 from gbfleet.until import _loop, _notice_reach_refusal
@@ -178,32 +178,82 @@ def _prd(pid="GRPH-P1", **extra) -> dict:
     return row
 
 
-def test_a_reach_refused_prd_is_skipped_and_the_next_one_starts(tmp_path: Path):
+class _Record:
+    """The watcher's one shared drain record, in memory."""
+
+    name = "watch-prd-approved"
+
+    def __init__(self, *prds: str) -> None:
+        self._prds = list(prds)
+        self.removed: list[str] = []
+
+    def prds(self) -> list[str]:
+        return list(self._prds)
+
+    def rows(self):
+        return [], []
+
+    def add(self, prd: str, **_kw) -> None:
+        self._prds.append(prd)
+
+    def remove(self, prd: str, **_kw) -> None:
+        self.removed.append(prd)
+
+
+def _cycle(tmp_path, record, *prds):
     started, logs = [], []
+    added = watcher.cycle(_View(*prds), directory=tmp_path, start=started.append,
+                          record=record, log=logs.append)
+    return added, started, logs
 
-    def start(prd, merge=False):
-        started.append(prd)
 
-    got = watcher.cycle(
-        _View(_prd("A", drain_outcome="reach_refused"), _prd("B")),
-        directory=tmp_path, start=start, log=logs.append)
-    assert got == ["B"] and started == ["B"]
+def test_a_reach_refused_prd_is_skipped_and_the_next_one_starts(tmp_path: Path):
+    record = _Record()
+    added, started, logs = _cycle(
+        tmp_path, record, _prd("A", drain_outcome="reach_refused"), _prd("B"))
+    assert added == ["B"] and started == [record.name]
+    assert record.prds() == ["B"]
     assert any("A skipped: only reach-refused items remain" in line for line in logs)
+
+
+def test_a_record_of_only_reach_refused_prds_starts_no_drain(tmp_path: Path):
+    """The PRD stays on the shared record, so an acknowledgement needs no re-add, but a
+    drain for it alone would re-read the same prose to the same refusal every cycle."""
+    record = _Record("A")
+    added, started, _logs = _cycle(tmp_path, record, _prd("A", drain_outcome="reach_refused"))
+    assert added == [] and started == [] and record.removed == []
+
+    _added, started, _logs = _cycle(tmp_path, record, _prd("A", drain_outcome=None))
+    assert started == [record.name]
 
 
 def test_a_prd_with_no_drain_notice_still_starts(tmp_path: Path):
     """Null is looked-and-nothing. A missing key is an older server and also starts.
     Skipping either one would hold every PRD a server has no notice for."""
-    started: list[str] = []
-    assert watcher.cycle(
-        _View(_prd("A", drain_outcome=None)),
-        directory=tmp_path, start=lambda prd, merge=False: started.append(prd),
-        log=lambda _line: None) == ["A"]
-    started.clear()
-    assert watcher.cycle(
-        _View(_prd("B")),
-        directory=tmp_path, start=lambda prd, merge=False: started.append(prd),
-        log=lambda _line: None) == ["B"]
+    for prd in (_prd("A", drain_outcome=None), _prd("B")):
+        record = _Record()
+        added, started, _logs = _cycle(tmp_path, record, prd)
+        assert added == [prd["id"]] and started == [record.name]
+
+
+def test_a_shared_drains_scope_reads_reach_refused():
+    """A watcher's PRDs share one drain, whose scopes are read by `scope_state`, not by
+    `classify`. Reading `stalled` there would never tell the watcher the PRD is finished."""
+    refused = [{"item": "A", "reason": "bound_seat_refused (reach)"}]
+    only = scope_state([OpenItem("A", ready=True)], delegate_refused=refused)
+    assert only.state == REACH_REFUSED and set(only.reasons) == {"A"}
+
+    parked = scope_state(
+        [OpenItem("A", ready=True), OpenItem("W", status="blocked", parked=True)],
+        delegate_refused=refused)
+    assert parked.state == REACH_REFUSED and set(parked.reasons) == {"A"}
+
+    mixed = scope_state([OpenItem("A", ready=True), OpenItem("B", status="backlog")],
+                        delegate_refused=refused)
+    assert mixed.state == STALLED
+    busy = scope_state([OpenItem("A", ready=True), OpenItem("B", ready=True)],
+                       delegate_refused=refused)
+    assert busy.state == WORKING
 
 
 class _View:

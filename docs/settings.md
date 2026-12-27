@@ -206,8 +206,8 @@ interface, so a native Drive-API backend can be added without touching the recon
 
 ```
 <SYNC_DIR>/<folder>/
-└── PRDs/    Each PRD as "<PRD-id> — Title.md" with a front-matter block
-              (graphban_id / title / status / version)
+└── PRDs/    Each PRD as "<key> — Title.md" with a front-matter block
+              (graphban_id / key / title / status / version)
 ```
 
 (`Digests/`, `Exports/`, `Attachments/` are reserved for future sync of those artifacts.)
@@ -238,19 +238,43 @@ Saved via `PATCH /api/projects/{id}`.
 
 ### Publish to org
 
-Two switches for what a **linked** box publishes to your org's console for this project
-(GRPH-1674). Both are **on by default** — for new projects, and for existing projects on the
-upgrade that introduces them (migration 0204). An unlinked box publishes nothing, whatever
-they say.
+Switches for what a **linked** box publishes to your org's console for this project
+(GRPH-1674). All are **on by default** — for new projects, and for existing projects on the
+upgrade that introduces them (migrations 0204 and 0332). An unlinked box publishes nothing,
+whatever they say.
 
 - **Specs** — spec title, body and status.
 - **Item digests** — item title, kind, status and touchpoints. Item bodies are never sent.
+- **Scan health** (GRPH-P155) — the stack report: each component's id and folder, and per
+  scan category its state, finding counts by severity, scanned commit and time. Finding text,
+  a finding's path, rule ids, notes and reporter names are never sent. It is sent on every
+  sync, changed or not, so the console's time says when the box last reported — also for a
+  project whose code graph is kept local. A failed send never fails the rest of the sync; the
+  sync result names the project and the reason, and the next sync sends again. A console that
+  answers `404` does not serve the route (recorded as `not_served`, not an error); a report over
+  the console's 1 MiB limit is not sent and reads `too_large` — it is never cut to fit.
 
 Only a project **owner or admin** can change them (`PUT /api/projects/{id}/publish-to-org`
-with `{"specs": bool, "item_digests": bool}`, either or both; anyone else gets 403). Each
-change is an activity event, `publish_to_org`, naming who changed which flag. Turning one off
-removes what was published; turning it back on republishes on the next sync. To opt out after
-upgrading, untick it here.
+with `{"specs": bool, "item_digests": bool, "stack_health": bool}`, any of them; anyone else
+gets 403). Each change is an activity event, `publish_to_org`, naming who changed which flag.
+Turning specs or item digests off removes what was published; turning one back on republishes
+on the next sync. Turning scan health off stops new reports, and the console keeps the last
+report it received, with its time. To opt out after upgrading, untick it here.
+
+### Auditor export
+
+Every change merged in a range of days, for an auditor: who built it, who reviewed it, whether
+they were independent agents and people, its attestations and the security scans at its merged
+head (GRPH-P97 §4). It is evidence, not a compliance verdict — it carries no score or total.
+
+- Only a project **owner or admin** sees the control, and `GET /api/projects/{id}/audit-export`
+  refuses anyone else with a 403 (a caller who cannot read the project gets a 404).
+- Pick the first and last day (UTC, both included) and press **Download CSV** or
+  **Download JSON**. Both files carry the same changes; a merged change whose merge time was
+  never recorded is listed in a separate section.
+- People are shown by **name**, never by email address. A name that is empty or is itself an
+  email address shows the person's handle, and any email address in other text (a title, a
+  check's detail) is replaced with `[email withheld]`.
 
 ### Archive
 
@@ -328,7 +352,7 @@ Deployments cards — the sync credential is identity (PRD-21 D6), gitops is hou
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET / PATCH | `/api/platform` | Read / update platform + provider config |
-| POST | `/api/platform/github/connect` · `/disconnect` | GitHub connection state |
+| GET | `/api/platform/installations` | The installations granted onto this project (GRPH-P136). GitHub is connected only when a GitHub installation is listed; the old account-and-repo form and its routes are gone |
 | POST | `/api/platform/github/create-issue` | Mirror an item as an issue (local; honest stub) |
 | POST | `/api/platform/gdrive/connect` · `/disconnect` | Drive connection state |
 | PATCH | `/api/projects/{id}` | Update project config |

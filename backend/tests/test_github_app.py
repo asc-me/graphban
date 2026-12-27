@@ -117,6 +117,27 @@ def test_the_manifest_goes_to_the_operators_own_org(client, auth):
                           f"?state={out['state']}")
 
 
+def test_an_app_can_be_created_under_a_personal_account(client, auth):
+    """GRPH-3051: an outside builder creates the App that posts review verdicts under their
+    own account. No organization is named; GitHub creates it under whoever is signed in, and
+    the App stays private. Sabotage: always build the organizations URL, and this fails."""
+    r = client.post(f"{BASE}/manifest", json={"name": "My reviewer", "account": "user"},
+                    headers=auth)
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["url"] == f"https://github.com/settings/apps/new?state={out['state']}"
+    assert out["account"] == "user"
+    assert out["manifest"]["public"] is False
+    assert out["manifest"]["default_permissions"]["pull_requests"] == "write"
+
+
+def test_an_organization_app_still_needs_the_organization(client, auth):
+    r = client.post(f"{BASE}/manifest", json={"name": "x", "org": ""}, headers=auth)
+    assert r.status_code == 422 and "personal account" in r.text
+    r = client.post(f"{BASE}/manifest", json={"name": "x", "account": "team"}, headers=auth)
+    assert r.status_code == 422
+
+
 def test_the_manifest_asks_for_no_webhook(client, auth):
     """Nothing here needs one: the box reads CI by polling, and a box behind NAT has no
     inbound route GitHub could reach. Sabotage: add `hook_attributes` and this fails."""
@@ -634,3 +655,109 @@ def test_a_box_with_no_app_says_not_connected(client, auth):
     assert view["state"] == "not_connected"
     assert view["app"] is None
     assert view["permissions"] == github_app.PERMISSIONS
+
+
+# ── the installation record (GRPH-2856, GRPH-P136 "GitHub") ──────────────────────────────────
+#
+# The App is seated on the one installation record every connector shares. The claim: its
+# connector is `github`, its shelf is `forge`, and its grants are the repositories the App
+# installation reaches — read from the record itself, not from the panel's reach list.
+
+
+def _seat(db):
+    from app.models import Installation
+
+    db.expire_all()
+    rows = [i for i in db.query(Installation).all() if i.connector == "github"]
+    assert len(rows) <= 1, f"the App is seated once, not {len(rows)} times"
+    return rows[0] if rows else None
+
+
+def _granted(seat) -> dict:
+    return {(g.project_id, g.repo_url): g.reach for g in seat.grants}
+
+
+def test_connecting_the_app_seats_it_as_github_on_the_forge_shelf(client, auth, db, monkeypatch,
+                                                                  pem):
+    """Sabotage: drop `seat_installation` from the callback and there is no record."""
+    _connect(client, auth, db, monkeypatch, pem)
+    seat = _seat(db)
+    assert seat is not None, "connecting the App seated nothing on the installation record"
+    assert seat.connector == "github"
+    assert seat.shelf == "forge"
+    assert seat.holder == "box"
+    assert seat.account_label == ORG
+    assert seat.key_fingerprint == github_app.fingerprint(pem)
+    assert sorted(seat.permissions) == sorted(github_app.PERMISSIONS)
+    # Reach was never asked, so nothing is granted yet: an unchecked repository is not reached.
+    assert seat.grants == []
+
+
+def test_the_grants_are_the_repositories_the_installation_reaches(client, auth, db, monkeypatch,
+                                                                  pem):
+    _connect(client, auth, db, monkeypatch, pem)
+    _project(db, "p_seat_in", "STIN", "github.com/acme/seat-in")
+    _project(db, "p_seat_out", "STOT", "github.com/acme/seat-out")
+    _project(db, "p_seat_gl", "STGL", "gitlab.com/acme/seat-gl")
+    _project(db, "p_seat_none", "STNO", None)
+
+    def answer(url, **kw):
+        return _resp(200, {"id": 77}) if url.endswith("/acme/seat-in/installation") \
+            else _resp(404, {"message": "Not Found"})
+
+    monkeypatch.setattr(github_app.httpx, "get", answer)
+    out = client.post(f"{BASE}/reach", headers=auth).json()
+    granted = _granted(_seat(db))
+    assert ("p_seat_in", "github.com/acme/seat-in") in granted
+    assert granted[("p_seat_in", "github.com/acme/seat-in")] == "reachable"
+    for pid in ("p_seat_out", "p_seat_gl", "p_seat_none"):
+        assert not any(p == pid for p, _ in granted), f"{pid} is not reached but was granted"
+    # The panel names the same record.
+    assert out["installation"]["connector"] == "github"
+    assert out["installation"]["shelf"] == "forge"
+    assert {g["project_id"] for g in out["installation"]["grants"]} >= {"p_seat_in"}
+
+
+def test_a_repository_github_stops_reaching_loses_its_grant(client, auth, db, monkeypatch, pem):
+    _connect(client, auth, db, monkeypatch, pem)
+    _project(db, "p_seat_in", "STIN", "github.com/acme/seat-in")
+    monkeypatch.setattr(github_app.httpx, "get", lambda url, **kw: _resp(200, {"id": 77}))
+    client.post(f"{BASE}/reach", headers=auth)
+    assert ("p_seat_in", "github.com/acme/seat-in") in _granted(_seat(db))
+    monkeypatch.setattr(github_app.httpx, "get", lambda url, **kw: _resp(404, {}))
+    client.post(f"{BASE}/reach", headers=auth)
+    assert ("p_seat_in", "github.com/acme/seat-in") not in _granted(_seat(db))
+
+
+def test_a_failed_ask_keeps_the_grant_as_unknown(client, auth, db, monkeypatch, pem):
+    """`unknown` is not GitHub saying no: the grant stays, and does not claim `reachable`."""
+    _connect(client, auth, db, monkeypatch, pem)
+    _project(db, "p_seat_in", "STIN", "github.com/acme/seat-in")
+    monkeypatch.setattr(github_app.httpx, "get", lambda url, **kw: _resp(200, {"id": 77}))
+    client.post(f"{BASE}/reach", headers=auth)
+    monkeypatch.setattr(github_app.httpx, "get", lambda url, **kw: _resp(502, {}))
+    client.post(f"{BASE}/reach", headers=auth)
+    assert _granted(_seat(db))[("p_seat_in", "github.com/acme/seat-in")] == "unknown"
+
+
+def test_reconnecting_and_rotating_keep_one_seat(client, auth, db, monkeypatch, pem):
+    """Not a second App, not a second record: the seat is updated in place."""
+    _connect(client, auth, db, monkeypatch, pem)
+    first = _seat(db).id
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()).decode()
+    r = client.post(f"{BASE}/key", json={"private_key": other}, headers=auth)
+    assert r.status_code == 200, r.text
+    seat = _seat(db)
+    assert seat.id == first
+    assert seat.key_fingerprint == github_app.fingerprint(other)
+    _connect(client, auth, db, monkeypatch, pem)
+    assert _seat(db).id == first
+
+
+def test_disconnecting_the_app_takes_its_seat(client, auth, db, monkeypatch, pem):
+    _connect(client, auth, db, monkeypatch, pem)
+    assert _seat(db) is not None
+    assert client.delete(BASE, headers=auth).status_code == 200
+    assert _seat(db) is None

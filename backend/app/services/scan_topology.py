@@ -33,6 +33,11 @@ _PYTHON_MANIFESTS = frozenset({
 #: "." covers the whole repo; `""` is not a path record_scan accepts.
 ROOT_PATH = "."
 
+#: Compliance categories read the whole repository or its remote, never one component
+#: (GRPH-3159, P152 S1): one cell at ROOT_PATH carries them, read from rows at "." only.
+REPO_CELL_ID = "repo"
+REPO_CELL_CATEGORIES = frozenset({"secrets", "inventory", "config", "branch_protection"})
+
 
 def is_root(prefix: str) -> bool:
     """Is this cell prefix the repository root?"""
@@ -198,4 +203,10 @@ def scan_cells(db: Session, project_id: str) -> tuple[dict[str, Any], list[ScanC
                 exact_path=False,
             ))
 
+    cells.append(ScanCell(
+        id=REPO_CELL_ID,
+        path=ROOT_PATH,
+        categories=REPO_CELL_CATEGORIES,
+        exact_path=True,
+    ))
     return mapping, cells

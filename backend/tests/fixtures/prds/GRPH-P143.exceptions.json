@@ -1,0 +1,9 @@
+{
+  "exceptions": [
+    {
+      "section": "Spawning through a review hold",
+      "rule": "2",
+      "reason": "Problem glosses the review hold as `_occupy_review_globs`, and the section places `backend/app/services/collision.py` through the `owns` edge `gban codemap` sends for it (GRPH-2821, pinned in test_decompose_glossed_symbols.py). The corpus graph is file nodes only, with no `owns` edges, so nothing defines the name here. Listed until the corpus seeds symbol edges."
+    }
+  ]
+}

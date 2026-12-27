@@ -13,11 +13,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 from . import deps
+from . import cycle_ledger as ledger_mod
 from . import drain_outcome as outcome_mod
 from . import github_rate
 from . import observe
 from . import waits as wait_mod
-from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed
+from .client import (Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed,
+                     is_restarting)
 from .tiers import TierTable
 from . import spend as spend_mod
 from .headroom import Headroom
@@ -103,6 +105,8 @@ class DrainView:
     name: str = ""
     scopes: "list[sched.Scope]" = field(default_factory=list)
     error: str = ""
+    #: The failed read `error` names was a restarting server (GRPH-3024).
+    restarting: bool = False
     #: How many reads succeeded. A test (and the log) can tell "read every cycle" from "once".
     reads: int = 0
     #: GRPH-2399. This run's scope checks: what it posted, and which scopes it took out.
@@ -136,6 +140,7 @@ class DrainView:
             record = read_drain(planner, self.ref)
         except (ToolFailed, ServerUnreachable) as exc:
             self.error = str(exc) or type(exc).__name__
+            self.restarting = is_restarting(exc)
             self.spend.read(None, error=self.error)
             return False
         except NotPermitted as exc:
@@ -150,6 +155,7 @@ class DrainView:
                 "the server")
         self.spend.read(record)
         self.error = ""
+        self.restarting = False
         self.reads += 1
         self.name = str(record.get("name") or self.ref)
         fresh = [sched.Scope.from_record(row) for row in record.get("scopes") or []
@@ -167,6 +173,44 @@ class DrainView:
     def keys(self, kind: str) -> set[str]:
         return {s.key for s in self.scopes if s.kind == kind}
 
+    def merge_scopes(self, merge_prds: "frozenset[str] | None" = None
+                     ) -> tuple[set[str], set[str]]:
+        """The `(PRD keys, line keys)` a merger for this record may land (GRPH-2729).
+
+        `merge_prds`, when given, narrows the PRDs to that set: a standing watcher puts every
+        opted-in PRD on one record but only the PRDs whose own `watcher_merge` says merge are
+        landed — the rest open PRs and stop. None merges every PRD scope, as a plain `--drain
+        --merge` run does. Lines are unaffected: the watcher records PRDs, and a line a person
+        added keeps the merge choice the run was started with."""
+        prds = self.keys("prd")
+        if merge_prds is not None:
+            prds = prds & set(merge_prds)
+        return prds, self.keys("line")
+
+    def watcher_merge_choice(self, planner: Graphban) -> tuple[frozenset[str], tuple[str, ...]]:
+        """PRD scopes whose `watcher_merge` is on right now, and the ones this read missed.
+
+        A standing watcher's drain lives as long as the record has work (GRPH-2729), so
+        the set named at spawn is not the choice an owner makes later. Each cycle asks
+        `get_prd` for every PRD scope. A PRD this read did not answer for is the second
+        value, not a member of the first: unread is not an opt-in, and it is not a
+        withdrawal. The caller says so and asks again next cycle.
+        """
+        chosen: set[str] = set()
+        unread: list[str] = []
+        for key in sorted(self.keys("prd")):
+            try:
+                got = planner.call("get_prd", prd_id=key) or {}
+            except (ToolFailed, NotPermitted, ServerUnreachable):
+                unread.append(key)
+                continue
+            if not isinstance(got, dict):
+                unread.append(key)
+                continue
+            if got.get("watcher_merge"):
+                chosen.add(key)
+        return frozenset(chosen), tuple(unread)
+
     def sentence(self) -> str:
         named = ", ".join(s.key for s in self.scopes) or "no scopes"
         return f"drain {self.name or self.ref!r}: {named}"
@@ -180,8 +224,11 @@ class DrainView:
         return bool(row.get("prd_id")) and row.get("prd_id") in self.keys("prd")
 
     def split(self, rows: list[dict]) -> tuple[list[dict], list[dict]]:
-        """(this drain's review rows, everyone else's)."""
-        return ([r for r in rows if self.owns(r)], [r for r in rows if not self.owns(r)])
+        """(this drain's review rows, everyone else's). An outside item is never this
+        drain's (GRPH-3050): only the review watcher staffs it."""
+        from .until_review import outside_item
+        return ([r for r in rows if self.owns(r) and not outside_item(r)],
+                [r for r in rows if not self.owns(r) or outside_item(r)])
 
     def widen(self, beyond: list[dict]) -> list[dict]:
         """What `review.staff_every_row` adds (GRPH-1273): other PRDs' rows, as for a `--prd`
@@ -234,6 +281,9 @@ class ScopeWatch:
     last_check: float | None = None
     posted: dict[str, str] = field(default_factory=dict)
     left: list[str] = field(default_factory=list)
+    #: The held set this run last posted (GRPH-3118), drain-wide: the server keeps one set
+    #: per drain, so any scope's post replaces it. None until a post with one landed.
+    held: list[dict] | None = None
 
     def due(self, now: float) -> bool:
         return self.last_check is None or now - self.last_check >= self.every
@@ -241,16 +291,27 @@ class ScopeWatch:
 
 def _scope_notice(planner: Graphban, drain: "DrainView", key: str,
                   found: "outcome_mod.Outcome", *,
-                  on_notice: Callable[[dict], None] | None = None) -> dict | None:
-    """Post one scope's outcome, naming the drain. The notice when the server took it as new."""
+                  on_notice: Callable[[dict], None] | None = None,
+                  held: list[dict] | None = None,
+                  watch: ScopeWatch | None = None) -> dict | None:
+    """Post one scope's outcome, naming the drain. The notice when the server took it as new.
+
+    `held` (GRPH-3118): the drain's held set, as `notify_outcome` sends it for a single-PRD
+    drain. None (a stand-in wave with no ledger) sends no field, which the server reads as
+    "not reported"; `[]` is a drain that held nothing. A post that landed records it on
+    `watch`, so an unchanged set is not posted again.
+    """
     open_items = [{"item": i, "reason": why} for i, why in sorted(found.reasons.items())]
     name = drain.name or drain.ref
+    extra = {"held": held} if held is not None else {}
     try:
         got = planner.post_drain_notice(prd=key, outcome=found.state, open_items=open_items,
-                                        drain=name)
+                                        drain=name, **extra)
     except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
         observe.emit("drain_notice_failed", detail=f"{key}: {exc}")
         return None
+    if watch is not None and held is not None:
+        watch.held = held
     if not got.get("changed") or found.state == outcome_mod.WORKING:
         return None
     notice = {"prd": key, "drain": name, "outcome": found.state, "open": open_items,
@@ -261,6 +322,20 @@ def _scope_notice(planner: Graphban, drain: "DrainView", key: str,
         except Exception as exc:  # noqa: BLE001 - a hook never stops the drain
             observe.emit("drain_notice_hook_failed", detail=str(exc))
     return notice
+
+
+def _line_held_notice(planner: Graphban, drain: "DrainView", key: str,
+                      held: list[dict], watch: ScopeWatch) -> None:
+    """Report the drain's held set through a line scope (GRPH-3118). A line never finishes,
+    so this posts `working` only, which the server stores as the held set and nothing else:
+    no drained or stalled alert."""
+    try:
+        planner.post_drain_notice(line=key, outcome=outcome_mod.WORKING, open_items=[],
+                                  drain=drain.name or drain.ref, held=held)
+    except (NotPermitted, ToolFailed, ServerUnreachable, ObservationRefused) as exc:
+        observe.emit("drain_notice_failed", detail=f"{key}: {exc}")
+        return
+    watch.held = held
 
 
 def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: ScopeWatch, *,
@@ -287,13 +362,20 @@ def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: S
     watch.last_check = clock
     name = drain.name or drain.ref
     left: list[str] = []
+    ledger = ledger_mod.of(wave)
+    if ledger is not None:
+        ledger.keep_scopes(s.key for s in drain.scopes)
+    # GRPH-3118. The ready tickets this drain held back, sent with every scope notice; None
+    # for a stand-in wave that keeps no ledger ("not reported", never "none held"). Read at
+    # each post: a scope's read just above it tells the ledger which items are ready.
+    held: list[dict] | None = None
     for scope in list(drain.scopes):
         if scope.kind != "prd":
             continue
         key = scope.key
         holds: list[dict] = []
         try:
-            items = _prd_open_items(planner, key, holds)
+            items = _prd_open_items(planner, key, holds, ledger=ledger)
         except (NotPermitted, ToolFailed, ServerUnreachable) as exc:
             observe.emit("drain_scope_unread", detail=f"{key}: {exc}")
             continue
@@ -302,6 +384,7 @@ def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: S
             # with no rows at all is a read that said nothing, not a PRD with everything done.
             observe.emit("drain_scope_unread", detail=f"{key}: its item listing was empty")
             continue
+        held = ledger.held() if ledger is not None else None
         found = outcome_mod.scope_state(
             items, seated=key in seated, closed=_prd_status(planner, key) == "closed",
             dependency_holds=holds, review_waits=list(wave.review_waits),
@@ -326,13 +409,23 @@ def drain_scope_pass(planner: Graphban, drain: "DrainView", wave: Wave, watch: S
             observe.emit("drain_scope_left",
                          detail=f"{key} finished and left drain {name!r}; "
                                 f"{drain.sentence()}")
-            _scope_notice(planner, drain, key, found, on_notice=on_notice)
+            _scope_notice(planner, drain, key, found, on_notice=on_notice, held=held,
+                          watch=watch)
             watch.posted[key] = found.state
             continue
-        if found.state == outcome_mod.WORKING and watch.posted.get(key) == found.state:
+        # `working` again only when the held set moved: the server keeps the last one, so an
+        # unchanged set is not re-sent, and a changed one does not wait for a state change.
+        if found.state == outcome_mod.WORKING and watch.posted.get(key) == found.state \
+                and (held is None or held == watch.held):
             continue
-        _scope_notice(planner, drain, key, found, on_notice=on_notice)
+        _scope_notice(planner, drain, key, found, on_notice=on_notice, held=held, watch=watch)
         watch.posted[key] = found.state
+    # A line scope never leaves and has no outcome, but a drain whose only scope is a line
+    # still reports what it held back; with PRD scopes too it resends only a moved set.
+    held = ledger.held() if ledger is not None else None
+    for scope in drain.scopes:
+        if scope.kind == "line" and held is not None and held != watch.held:
+            _line_held_notice(planner, drain, scope.key, held, watch)
     return left
 
 
@@ -407,7 +500,13 @@ def ensure_scope_record(planner: Graphban, *, prd: str | None = None, line: str 
                 return f"{key} is recorded as drain {held!r}"
             # GRPH-2594. The log line, once per start, in place of the GRPH-2556 sentence.
             return f"joined {held}"
-        planner.call("add_to_drain", drain=own, scope=key)
+        # GRPH-2960. `add_to_drain` is planner-gated, and on a credential already running a
+        # fleet the server refuses an unidentified caller. This runs before `run_until`
+        # registers its planner, so the write says who it is here, only when it writes (a
+        # reused record costs no roster row). The server still decides the role.
+        agent_id = _planner_identity(planner, label="gbfleet until scope record")
+        planner.call("add_to_drain", drain=own, scope=key,
+                     **({"agent_id": agent_id} if agent_id else {}))
         return f"{key} recorded as drain {own!r}"
     except Exception as exc:  # noqa: BLE001 — a record that cannot be written changes nothing
         return f"no drain record for this run ({exc}); it drains its one scope as before"
@@ -488,9 +587,19 @@ def _release_identity(planner: Graphban) -> str:
     still asked without an id, which a key running no fleet accepts, and a refusal then
     lands in `release_scope_record`'s "NOT released" sentence as before.
     """
+    return _planner_identity(planner, label="gbfleet service uninstall")
+
+
+def _planner_identity(planner: Graphban, *, label: str) -> str:
+    """Register as a planner under `label` and return the agent_id, or "" on any failure.
+
+    The record writes (`add_to_drain`, `remove_from_drain`) are planner-gated and refuse an
+    unidentified caller on a credential running a fleet (GRPH-2473, GRPH-2960). "" means the
+    write is still asked without an id: a key running no fleet accepts it, and a genuine
+    refusal comes back from the server with its own reason.
+    """
     try:
-        payload = planner.call("register_agent", label="gbfleet service uninstall",
-                               role_hint="planner")
+        payload = planner.call("register_agent", label=label, role_hint="planner")
     except Exception:  # noqa: BLE001 — see the docstring
         return ""
     if not isinstance(payload, dict):
@@ -580,13 +689,26 @@ def _merge_pending(merger, wave: Wave) -> list[str]:
     return lines
 
 
-def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None,
+def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None, *,
+                    ledger: "ledger_mod.CycleLedger | None" = None,
                     ) -> list[outcome_mod.OpenItem]:
-    got = planner.call("search_items", prd_id=prd, fields="full", limit=10_000)
+    """The PRD's items as the classifier needs them. Raises when the listing is unread.
+
+    `ledger` is told which reads got no answer, and which items are ready (GRPH-2816). A
+    dependency that timed out leaves its item `ready` here, as it always has: the caller that
+    decides an exit asks the ledger whether that was read or assumed.
+    """
+    try:
+        got = planner.call("search_items", prd_id=prd, fields="full", limit=10_000)
+    except ServerUnreachable as exc:
+        if ledger is not None:
+            ledger.scope_unread(prd, "search_items", exc)
+        raise
     rows = got.get("results") if isinstance(got, dict) else None
     if not isinstance(rows, list):
         raise ToolFailed("search_items", "error", "PRD listing carried no results list")
     items = []
+    unread: list[dict] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -597,7 +719,7 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
         if ready and item_id:
             # GRPH-1942. `blocker` is free text; a dependency link never sets it. An item
             # whose dependency is not done is held, as the server's clusters hold it.
-            waiting = _dependencies_not_done(planner, item_id)
+            waiting = _dependencies_not_done(planner, item_id, unread)
             if waiting:
                 ready = False
                 if holds is not None:
@@ -614,6 +736,10 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
             missing=_missing_for_build(row) if status != "done" else (),
             held_by=holder,
             ci_red=outcome_mod.ci_red_on_head(row) if status == "review" else ""))
+    if ledger is not None:
+        ledger.note_unread(f"scope:{prd}", [{**row, "scope": prd} for row in unread])
+        ledger.note_ready(prd, (i.id for i in items if i.ready and not i.live
+                                and not i.walk and not i.parked))
     return items
 
 
@@ -803,7 +929,8 @@ def _quiet_prd(planner: Graphban, prd: str | None, merger, wave: Wave,
     return leave("idle", 0, review=[], waits=[])
 
 
-def _dependencies_not_done(planner: Graphban, item_id: str) -> list[dict]:
+def _dependencies_not_done(planner: Graphban, item_id: str,
+                           unread: list[dict] | None = None) -> list[dict]:
     """Dependency rows whose status is not `done`.
 
     `deps.check` only sees done rows: a done-but-unmerged dependency is the gap
@@ -812,10 +939,20 @@ def _dependencies_not_done(planner: Graphban, item_id: str) -> list[dict]:
     not "in base" (GRPH-1605). A failed read is empty — not evidence the work is
     unfinished. A row that does not say its status is not counted: absence is not
     "not done".
+
+    GRPH-2816. Empty is not evidence it is finished either. A read the server never answered
+    is appended to `unread` as `{"read", "items", "error"}`. A refusal is an answer, and one
+    that repeats for ever (a linked project's item), so it is not.
     """
+    def _missed(what: str, exc: BaseException) -> None:
+        if unread is not None and isinstance(exc, ServerUnreachable):
+            unread.append({"read": f"get_item_details({what})", "items": [item_id],
+                           "error": str(exc)})
+
     try:
         got = planner.call("get_item_details", id=item_id) or {}
-    except (ToolFailed, NotPermitted, ServerUnreachable):
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        _missed(item_id, exc)
         return []
     # A dependency link reads `a` depends on `b`. `related_work` returns both
     # directions with no direction field, so it would count an item's dependents as
@@ -833,7 +970,8 @@ def _dependencies_not_done(planner: Graphban, item_id: str) -> list[dict]:
         seen.add(dep_id)
         try:
             row = planner.call("get_item_details", id=dep_id) or {}
-        except (ToolFailed, NotPermitted, ServerUnreachable):
+        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            _missed(dep_id, exc)
             continue
         status = row.get("status") if isinstance(row, dict) else None
         if not isinstance(status, str) or not status or status == "done":
@@ -865,6 +1003,19 @@ def _split_by_prd(rows: list[dict], prd: str | None,
     """(this run's review rows, everyone else's) — GRPH-1188, GRPH-1697. Without `--prd` or
     `--line` every row is this run's, as before. With `--prd`, a row with another `prd_id`, a
     `line_id`, or neither is outside. With `--line`, only the line's own rows are inside."""
+    if line or prd:
+        # GRPH-3050: a scoped run never staffs an outside item; only the review watcher (a
+        # run with no scope) picks one up. Read from the row's own tags, so no call is added.
+        from .until_review import outside_item
+        beyond = [r for r in rows if outside_item(r)]
+        rows = [r for r in rows if not outside_item(r)]
+        inside, rest = _split_scoped(rows, prd, line)
+        return inside, rest + beyond
+    return rows, []
+
+
+def _split_scoped(rows: list[dict], prd: str | None,
+                  line: str | None) -> tuple[list[dict], list[dict]]:
     if line:
         return ([r for r in rows if r.get("line_id") == line],
                 [r for r in rows if r.get("line_id") != line])

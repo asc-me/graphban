@@ -838,3 +838,177 @@ def test_withdraw_outside_a_link_is_refused_and_writes_nothing(client, auth):
     assert still["status"] == "backlog"
     assert "link:withdrawn" not in (still.get("tags") or [])
     assert "still here, edited" in still["description"]
+
+
+# ---- a fix files in either direction (GRPH-2806) -----------------------------
+# A link from A (source) to B (target) also lets B file a fix on A, read back,
+# edit, note and withdraw that fix until A claims it. Nothing else of A's.
+
+REVERSE = "a project link lets either side file a fix"
+
+
+def _back(client, auth, w, *, line=True):
+    """A worker on the linked project (B), and A's maintenance line."""
+    line_id = _line(client, auth, w.source) if line else None
+    key, key_id = _key(client, auth, w.target)
+    return key, key_id, _register(client, key, "worker"), line_id
+
+
+def test_the_linked_project_files_a_fix_back_on_the_linking_project(client, auth):
+    w = world(client, auth, source="Back Source", target="Back Target")
+    key, key_id, agent, line_id = _back(client, auth, w)
+    filed = _ok(client, key, "create_item", {
+        "project_id": w.source, "agent_id": agent,
+        **_fix("Found in the linker", "backend/app/security/authz.py"),
+    })
+    assert filed["project_id"] == w.source
+    assert filed["kind"] == "fix"
+    assert filed["line_id"] == line_id
+    assert filed["filed_from"]["project_id"] == w.target
+    assert filed["filed_from"]["agent_id"] == agent
+    assert filed["filed_from"]["key_id"] == key_id
+    for project_id in (w.source, w.target):
+        rows = _events(project_id)
+        assert len(rows) == 1, rows
+        assert rows[0]["meta"]["from_project_id"] == w.target
+        assert rows[0]["meta"]["to_project_id"] == w.source
+
+    # A bug tag with no kind is a fix too.
+    tagged = _ok(client, key, "create_item", {
+        "project_id": w.source, "agent_id": agent, "title": "Tagged bug",
+        "tags": ["bug"],
+        "description": "Hold the gate.\n## Acceptance\n- the bug is fixed\n",
+        "touchpoints": ["backend/app/services/rules.py"],
+    })
+    assert tagged["kind"] == "fix"
+    assert tagged["project_id"] == w.source
+
+
+def test_the_linked_project_reads_edits_notes_and_withdraws_its_fix(client, auth):
+    w = world(client, auth, source="Back Edit Source", target="Back Edit Target")
+    key, _key_id, agent, _line_id = _back(client, auth, w)
+    filed = _ok(client, key, "create_item", {
+        "project_id": w.source, "agent_id": agent,
+        **_fix("Editable back", "backend/app/services/items.py"),
+    })
+    detail = _ok(client, key, "get_item_details", {"id": filed["id"], "agent_id": agent})
+    assert detail["project_id"] == w.source
+    assert "brief" not in detail
+
+    edited = _ok(client, key, "update_item", {
+        "id": filed["id"], "agent_id": agent,
+        "description": "Hold the gate.\n## Acceptance\n- edited from the linked side\n",
+    })
+    assert edited["status"] == "backlog"
+    _ok(client, key, "update_item", {
+        "id": filed["id"], "agent_id": agent,
+        "evidence": [{"kind": "note", "detail": "a note from the linked side"}],
+    })
+    row = _row(client, auth, filed["id"])
+    assert "edited from the linked side" in row["description"]
+    assert any(e.get("detail") == "a note from the linked side" for e in row["evidence"])
+
+    code, text = _err(client, key, "update_item", {
+        "id": filed["id"], "agent_id": agent, "status": "next",
+    })
+    assert code == "unauthorized", text
+    assert _row(client, auth, filed["id"])["status"] == "backlog"
+
+    taken = _ok(client, key, "update_item", {
+        "id": filed["id"], "agent_id": agent, "withdraw": True,
+    })
+    assert taken["filed_from"]["withdrawn"] is True
+    assert _row(client, auth, filed["id"])["blocker"] == BLOCKER
+
+    # After A claims a second fix, the linked side only adds notes.
+    second = _ok(client, key, "create_item", {
+        "project_id": w.source, "agent_id": agent,
+        **_fix("Claimed back", "backend/app/services/project_links.py"),
+    })
+    client.patch(f"/api/items/{second['id']}", json={"status": "next"}, headers=auth)
+    claim = _ok(client, w.worker_key, "claim_next", {
+        "project_id": w.source, "agent_id": w.worker,
+    })
+    assert claim["claimed"] is True and claim["item"]["id"] == second["id"], claim
+    code, text = _err(client, key, "update_item", {
+        "id": second["id"], "agent_id": agent,
+        "description": "must not land\n## Acceptance\n- no\n",
+    })
+    assert code == "unauthorized", text
+    assert "must not land" not in _row(client, auth, second["id"])["description"]
+    # The read back and a note are not bounded by the claim.
+    held = _ok(client, key, "get_item_details", {"id": second["id"], "agent_id": agent})
+    assert held["status"] == "in_progress"
+    assert "brief" not in held
+    _ok(client, key, "update_item", {
+        "id": second["id"], "agent_id": agent,
+        "evidence": [{"kind": "note", "detail": "a note after the claim"}],
+    })
+    assert any(e.get("detail") == "a note after the claim"
+               for e in _row(client, auth, second["id"])["evidence"])
+
+
+def test_the_linked_project_files_only_a_fix_and_reads_nothing_else(client, auth):
+    w = world(client, auth, source="Back Only Source", target="Back Only Target")
+    key, _key_id, agent, _line_id = _back(client, auth, w)
+    for kind in ("feature", "chore"):
+        code, text = _err(client, key, "create_item", {
+            "project_id": w.source, "agent_id": agent,
+            "title": f"A {kind} back", "kind": kind,
+        })
+        assert code == "unauthorized", text
+        assert "project_links.reach" in text
+        assert "file only a fix" in text
+        assert REVERSE in text
+
+    theirs = _ok(client, w.worker_key, "create_item", {
+        "title": "A's own", "kind": "feature", "agent_id": w.worker,
+    })
+    code, text = _err(client, key, "get_item_details", {"id": theirs["id"], "agent_id": agent})
+    assert code == "unauthorized", text
+    assert "outside this key's project scope" in text
+    code, text = _err(client, key, "update_item", {
+        "id": theirs["id"], "agent_id": agent,
+        "evidence": [{"kind": "note", "detail": "not ours"}],
+    })
+    assert code == "unauthorized", text
+    for tool in ("search_items", "get_backlog"):
+        code, text = _err(client, key, tool, {"project_id": w.source, "agent_id": agent})
+        assert code == "unauthorized", text
+        assert REVERSE in text
+    prd_id = _prd(client, auth, w.source)
+    code, text = _err(client, key, "get_prd", {"prd_id": prd_id, "agent_id": agent})
+    assert code == "unauthorized", text
+
+
+def test_no_link_or_a_removed_link_refuses_the_fix_back(client, auth):
+    absent = world(client, auth, link=False, source="Back None Source",
+                   target="Back None Target")
+    key, _key_id, agent, _line_id = _back(client, auth, absent)
+    code, text = _err(client, key, "create_item", {
+        "project_id": absent.source, "agent_id": agent,
+        **_fix("No link", "backend/app/security/authz.py"),
+    })
+    assert code == "unauthorized", text
+    assert "outside this key's write scope" in text
+
+    w = world(client, auth, source="Back Gone Source", target="Back Gone Target")
+    key, _key_id, agent, _line_id = _back(client, auth, w)
+    _ok(client, w.planner_key, "remove_project_link", {
+        "to_project_id": w.target, "agent_id": w.planner,
+    })
+    code, text = _err(client, key, "create_item", {
+        "project_id": w.source, "agent_id": agent,
+        **_fix("After removal back", "backend/app/security/authz.py"),
+    })
+    assert code == "unauthorized", text
+    assert f"the link from {w.source} to {w.target} is gone" in text
+
+
+def test_the_reach_hint_says_a_fix_files_in_either_direction(client, auth):
+    w = world(client, auth, source="Hint Source", target="Hint Target")
+    code, text = _err(client, w.worker_key, "claim_next", {
+        "project_id": w.target, "agent_id": w.worker,
+    })
+    assert code == "unauthorized", text
+    assert "A fix can be filed in either direction" in text

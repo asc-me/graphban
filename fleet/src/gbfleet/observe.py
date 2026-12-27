@@ -19,6 +19,7 @@ fills while every line reads fine.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import logging.handlers
@@ -95,6 +96,10 @@ class ChildRecord:
     #: a non-empty list onto `touchpoints`. Empty here is "changed nothing", not "safe to
     #: parallelise", and is not a write.
     touched: list[str] = field(default_factory=list)
+    #: The directory this child's stdout/stderr were written to (GRPH-2787). A slot's
+    #: directory is reused by its next child, which rotates the files into `earlier/`;
+    #: naming it here says which files belong to which pid.
+    log_dir: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -140,9 +145,25 @@ def configure(state: Path | None = None, stream=None) -> logging.Logger:
     return logger
 
 
+#: Callables that hear every event of this process (`listening`).
+_listeners: list = []
+
+
+@contextlib.contextmanager
+def listening(heard):
+    """Call `heard(event, fields)` for every event emitted inside the block (GRPH-2816)."""
+    _listeners.append(heard)
+    try:
+        yield
+    finally:
+        _listeners.remove(heard)
+
+
 def emit(event: str, **fields: Any) -> None:
     if event != LOOP_SILENT:
         touch_loop()
+    for heard in list(_listeners):
+        heard(event, fields)
     logging.getLogger(LOGGER).info(event, extra={"gbfleet": fields})
 
 

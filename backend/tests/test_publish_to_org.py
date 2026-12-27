@@ -21,23 +21,29 @@ def _project(client, auth):
     return client.post("/api/projects", headers=auth, json={"name": "Pub One"}).json()
 
 
-def test_new_project_has_both_flags_on(client, auth):
+def test_new_project_has_every_flag_on(client, auth):
     p = _project(client, auth)
-    assert p["publish_to_org"] == {"specs": True, "item_digests": True}
+    assert p["publish_to_org"] == {"specs": True, "item_digests": True, "stack_health": True}
 
 
 def test_toggle_each_flag_independently_and_record_events(client, auth, db):
     p = _project(client, auth)
     r = client.put(f"/api/projects/{p['id']}/publish-to-org", headers=auth, json={"specs": False})
     assert r.status_code == 200
-    assert r.json()["publish_to_org"] == {"specs": False, "item_digests": True}
+    assert r.json()["publish_to_org"] == {"specs": False, "item_digests": True,
+                                          "stack_health": True}
     r = client.put(f"/api/projects/{p['id']}/publish-to-org", headers=auth,
                    json={"item_digests": False})
-    assert r.json()["publish_to_org"] == {"specs": False, "item_digests": False}
+    assert r.json()["publish_to_org"] == {"specs": False, "item_digests": False,
+                                          "stack_health": True}
+    r = client.put(f"/api/projects/{p['id']}/publish-to-org", headers=auth,
+                   json={"stack_health": False})
+    assert r.json()["publish_to_org"] == {"specs": False, "item_digests": False,
+                                          "stack_health": False}
     events = db.scalars(select(Event).where(Event.action == "publish_to_org",
                                             Event.project_id == p["id"])).all()
     assert sorted((e.meta["flag"], e.meta["value"]) for e in events) == [
-        ("item_digests", False), ("specs", False)]
+        ("item_digests", False), ("specs", False), ("stack_health", False)]
     assert all(e.meta["by"] for e in events)
 
 

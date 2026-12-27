@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { noteGitopsUnlinked } from "@/features/settings/GitopsPanel";
 import { api } from "@/lib/api";
+import { copyText, selectText } from "@/lib/clipboard";
 import { errorDetail } from "@/lib/errors";
 import { useProjects } from "@/lib/queries";
 import { CONSOLE_URL } from "@/lib/routes";
@@ -356,6 +357,8 @@ export function LinkToOrgWizard({
   const [org, setOrg] = React.useState(status.org);
   const [email, setEmail] = React.useState(status.linked_email ?? "");
   const [copied, setCopied] = React.useState("");
+  // The label whose copy failed: its text is selected for a manual ⌘C / Ctrl+C (GRPH-2744).
+  const [manual, setManual] = React.useState("");
   const [err, setErr] = React.useState<string | null>(null);
   const [starting, setStarting] = React.useState(false);
 
@@ -365,6 +368,7 @@ export function LinkToOrgWizard({
     setSignIn("waiting");
     setUnreachable(undefined);
     setCopied("");
+    setManual("");
     setStep(2);
     resumed.current = false;
     setStarting(true);
@@ -429,13 +433,29 @@ export function LinkToOrgWizard({
   // "Copied" is the button's own visible label for a moment, not a screen-reader-only note.
   const copyTimer = React.useRef<number | undefined>(undefined);
   React.useEffect(() => () => window.clearTimeout(copyTimer.current), []);
-  function copy(label: string, text: string) {
-    void navigator.clipboard?.writeText(text);
-    setCopied(label);
+  async function copy(label: string, text: string) {
+    const ok = await copyText(text);
     window.clearTimeout(copyTimer.current);
+    if (!ok) {
+      // Plain http on a LAN host: no clipboard API and the legacy copy failed too. Select
+      // the visible text for a manual copy — "Copied" would be a lie (GRPH-2744).
+      setCopied("");
+      setManual(label);
+      const el = document.querySelector(`[data-copy-text="${label}"]`);
+      if (el) selectText(el);
+      return;
+    }
+    setManual("");
+    setCopied(label);
     copyTimer.current = window.setTimeout(() => setCopied(""), 1500);
   }
   const copyLabel = (label: string, idle: string) => (copied === label ? "Copied" : idle);
+  const manualHint = (label: string) =>
+    manual === label ? (
+      <span className="text-small text-faint" data-testid="manual-copy">
+        Press ⌘C / Ctrl+C to copy.
+      </span>
+    ) : null;
 
   // ③ Projects
   const [cloud, setCloud] = React.useState<{
@@ -990,15 +1010,16 @@ export function LinkToOrgWizard({
             <div className="space-y-2" data-testid="code-block">
               {YOUR_STEP}
               <div className="flex items-center gap-3">
-                <span className="font-mono text-[22px] tracking-[0.2em]" data-testid="user-code">
+                <span className="font-mono text-[22px] tracking-[0.2em]" data-testid="user-code" data-copy-text="code">
                   {start.user_code}
                 </span>
-                <Button size="sm" variant="ghost" onClick={() => copy("code", start.user_code ?? "")}>
+                <Button size="sm" variant="ghost" onClick={() => void copy("code", start.user_code ?? "")}>
                   {copyLabel("code", "Copy")}
                 </Button>
+                {manualHint("code")}
               </div>
               <p className="text-small text-muted">
-                Open <strong className="font-mono font-semibold text-fg">{bare(start.verification_url ?? "")}</strong> and
+                Open <strong className="font-mono font-semibold text-fg" data-copy-text="link">{bare(start.verification_url ?? "")}</strong> and
                 enter the code.
               </p>
               <div className="flex flex-wrap items-center gap-2">
@@ -1010,9 +1031,10 @@ export function LinkToOrgWizard({
                 >
                   Open the console →
                 </a>
-                <Button size="sm" variant="ghost" onClick={() => copy("link", start.verification_url ?? "")}>
+                <Button size="sm" variant="ghost" onClick={() => void copy("link", start.verification_url ?? "")}>
                   {copyLabel("link", "Copy link")}
                 </Button>
+                {manualHint("link")}
                 {expiryText(start.expires_at) && (
                   <span className="text-small text-faint" data-testid="expiry">
                     {expiryText(start.expires_at)}
@@ -1056,11 +1078,12 @@ export function LinkToOrgWizard({
               <div className="flex items-center gap-2">
                 <code className="min-w-0 flex-1 truncate rounded-[6px] border border-line-2 bg-surface-3 px-2 py-1 font-mono text-small">
                   <span aria-hidden className="text-faint">$ </span>
-                  {cmdLink}
+                  <span data-copy-text="cmd">{cmdLink}</span>
                 </code>
-                <Button size="sm" variant="ghost" onClick={() => copy("cmd", cmdLink)}>
+                <Button size="sm" variant="ghost" onClick={() => void copy("cmd", cmdLink)}>
                   {copyLabel("cmd", "Copy")}
                 </Button>
+                {manualHint("cmd")}
               </div>
             </div>
           )}
@@ -1401,12 +1424,13 @@ export function LinkToOrgWizard({
                 ④ stays pending. Run this on the box when you're ready.
               </p>
               <div className="flex items-center gap-2">
-                <code className="rounded-[6px] border border-line-2 bg-surface-3 px-2 py-1 font-mono text-small">
+                <code className="rounded-[6px] border border-line-2 bg-surface-3 px-2 py-1 font-mono text-small" data-copy-text="command">
                   graphban sync
                 </code>
-                <Button size="sm" variant="ghost" onClick={() => copy("command", "graphban sync")}>
+                <Button size="sm" variant="ghost" onClick={() => void copy("command", "graphban sync")}>
                   {copyLabel("command", "Copy")}
                 </Button>
+                {manualHint("command")}
               </div>
             </div>
           )}

@@ -15,12 +15,13 @@ import json
 import re
 import time
 from collections.abc import Sequence
+from typing import NoReturn
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session, object_session
 
-from app.models import Agent, AreaReservation, Enrolment, Item, Project
+from app.models import Agent, ApiKey, AreaReservation, Enrolment, Item, Project
 from app.services import harness as harness_svc
 from app.services import items as items_svc
 from app.services import keys as keys_svc
@@ -588,9 +589,43 @@ def eligible_roles(api_key) -> tuple[str, ...]:
     as `["reviewer"]` returns exactly `("worker",)` — asserted explicitly, never "not empty",
     because the fallthrough for an empty tuple is "all roles" and that is a silent widening.
     """
+    if is_signin_credential(api_key):
+        # GRPH-3073: an MCP sign-in's credential holds NO role. Its `roles=[]` means "none",
+        # not "unspecified" — the person approved a client, not a fleet seat (GRPH-P148
+        # non-goal). Only this origin reads an empty list that way; every other key keeps the
+        # migration reading above.
+        return ()
     roles = getattr(api_key, "roles", None) or []
     resolved = tuple(_resolve_stored_role(r) for r in roles if r in ROLES or r == "reviewer")
     return resolved or ROLES
+
+
+#: The role a sign-in credential's calls carry (GRPH-3073). No tool requires it, so every
+#: tool in `TOOL_ROLES` refuses it, and it is never `"*"`, so nothing reads it as unrestricted.
+SIGNIN_ROLE = "signed-in"
+
+#: Tools a signed-in client may not call, by NAME as well as by role (GRPH-P148 owner
+#: decision, 2026-12-25). Named because `register_agent` sits in no `TOOL_ROLES` entry, and
+#: the role map can change under these without the sign-in decision changing with it: a
+#: client must not join a fleet, claim work, sign off work or send it back, so an app can
+#: never approve work it asked to have reviewed. `delegate` hands work to a child — planner
+#: work it cannot do either. Left out of the manifest and refused when called.
+SIGNIN_REFUSED_TOOLS = frozenset({
+    "register_agent", "claim_next", "next_cluster", "claim_cluster",
+    "claim_review", "sign_off", "bounce", "release_item", "delegate",
+})
+
+
+def is_signin_credential(api_key) -> bool:
+    """Is this the credential an MCP sign-in minted (`apikey.OAUTH_ORIGIN`, GRPH-3072)?"""
+    from app.security.apikey import OAUTH_ORIGIN
+
+    return getattr(api_key, "origin", None) == OAUTH_ORIGIN
+
+
+def signin_refuses(tool: str) -> bool:
+    """Whether a signed-in client is refused `tool`: by name, or because a role gates it."""
+    return tool in SIGNIN_REFUSED_TOOLS or tool in TOOL_ROLES
 
 
 # ---- D1: the registry ---------------------------------------------------------------------
@@ -623,6 +658,10 @@ def register_agent(db: Session, *, project_id: str, api_key, label: str = "",
     # Redeemed FIRST, and it raises before anything is written: a seat the credential may not
     # honour must not burn, and a registration that is going to be refused must not mint an
     # agent id. `consume_enrolment` only reads.
+    if is_signin_credential(api_key):
+        # GRPH-3073. The dispatcher refuses this by name; the service refuses it too, since a
+        # sign-in credential resolves to no role and would otherwise fall through to a default.
+        _signin_refused("register_agent")
     seat = None
     if enrolment_code:
         seat = consume_enrolment(db, code=enrolment_code, project_id=project_id,
@@ -659,6 +698,11 @@ def register_agent(db: Session, *, project_id: str, api_key, label: str = "",
         role = ALL_IN_ONE
     else:
         role = DEFAULT_ROLE if DEFAULT_ROLE in allowed else allowed[0]
+    if seat is not None and seat.launched:
+        # GRPH-3117. What the supervisor launched outranks what the child says it is. Only
+        # the fields it recorded: a launch on no named model leaves the child's own answer,
+        # or `undeclared`.
+        capabilities = {**(capabilities or {}), **seat.launched}
     # Before the row is written. `grok` is stored as `xai` (GRPH-1120) because
     # measured cells are keyed by `xai`. Other adapter names stay as declared
     # (GRPH-1090): recommendation cards join on that raw string, and folding
@@ -1399,6 +1443,11 @@ def _measured_block(db: Session, project_id: str | None, routing_project) -> dic
     """`measured`, `routing_guidance` and `probe_suggestions` for `fleet_status` (GRPH-2301).
 
     The expensive half of the roster, split out so `view=roster` can skip it whole.
+
+    GRPH-2792: both reads are memoised in this process (`delegation.measured`,
+    `delegation.probe_suggestions`). A repeat call inside the ceiling re-reads the
+    attempt watermark and does not rebuild the matrix. The guidance text is graded
+    from that memo, so it stays with the cells it was graded from.
     """
     from app.services import delegation as delegation_svc
 
@@ -1602,7 +1651,7 @@ def held_items(db: Session, project_id: str | None) -> list[dict]:
     """Backlog/next items carrying a `blocker`, with the blocker as the reason."""
     return [
         {"id": it.key, "title": it.title, "waiting_on": it.blocker}
-        for it in items_svc.list_items(db, project_id=project_id)
+        for it in items_svc.list_items(db, project_id=project_id, open_only=True)
         if it.status in ("backlog", "next") and (it.blocker or "").strip()
     ]
 
@@ -1757,6 +1806,8 @@ OPEN_TOOLS: dict[str, str] = {
         "list_entitlements",
         # GRPH-P117: the tier routing savings rollup.
         "tier_savings",
+        # GRPH-2986: the Flow page's read.
+        "get_flow",
         # PRD-P63 S2a: the toggles read; there is no MCP write (D10).
         "get_rule_toggles", "unscoped_fixes",
         # P75 S1: any role may answer a peer's decision wait; the filer is refused in-service.
@@ -1789,6 +1840,9 @@ OPEN_TOOLS: dict[str, str] = {
 
     # ---- work verbs: bounded by ownership rather than by role ----------------------------
     "create_item": "any role may record work that needs doing; creating is not claiming",
+    "request_review": "files a review item for an outside pull request, like create_item; filing is not reviewing",
+    "recommend_ruling": "records a recommendation on a decision wait and nothing else (GRPH-3107): "
+                        "the wait stays open, its dependents stay blocked, no claim moves",
     "update_item": "the worker's verb, and its authority is bounded by WORKER_STATUS_CEILING "
                    "and the branch write (GRPH-1031) below rather than by this map — a role "
                    "gate here would not add to it",
@@ -1901,7 +1955,12 @@ def role_for_call(db: Session, *, api_key, agent_id: str | None) -> tuple[str, s
     existing single-agent setup working — a key eligible for all three roles is refused
     nothing, which is exactly the pre-PRD-17 behaviour — while still binding a RESTRICTED key,
     so `roles: ["worker"]` cannot be escaped by simply never calling `register_agent`.
+
+    A sign-in credential (GRPH-3073) carries `SIGNIN_ROLE` whatever `agent_id` names: it
+    holds no role, so naming an agent — its own or anybody's — cannot lend it one.
     """
+    if is_signin_credential(api_key):
+        return SIGNIN_ROLE, None
     if agent_id:
         agent = db.get(Agent, agent_id)
         if agent is not None:
@@ -1961,6 +2020,9 @@ def check_tool_role(db: Session, *, tool: str, api_key, agent_id: str | None,
 
     role, resolved = role_for_call(db, api_key=api_key, agent_id=agent_id)
     if role == "*":
+        return
+    if role == SIGNIN_ROLE:
+        _check_signin_call(tool, args)
         return
 
     who = resolved or f"key {getattr(api_key, 'name', '') or getattr(api_key, 'id', '?')}"
@@ -2054,6 +2116,38 @@ def check_tool_role(db: Session, *, tool: str, api_key, agent_id: str | None,
                 f"{who} is registered as 'worker'",
                 hint="release_item does not write `done`; the self-review ban gates sign-off",
             )
+
+
+#: The rule a signed-in client's refusals name (GRPH-3073, `services/rules.py`).
+SIGNIN_RULE = "keys.signin_core_tools"
+
+
+def _signin_refused(tool: str, why: str = "") -> NoReturn:
+    """Refuse a signed-in client `tool`, naming `SIGNIN_RULE` (the one raise for the rule)."""
+    from app.errors import Refused
+
+    # GRPH-3074: the refusal itself says what CAN make the call, not only the hint — a
+    # client that renders the detail and drops the hint still tells its person the way on.
+    raise Refused(403, f"{tool} is not available to a signed-in client{why}; an API key "
+                       "or a fleet seat can make this call",
+                  rule_id=SIGNIN_RULE,
+                  hint="a signed-in client has no planner or worker role; use an API key "
+                       "or a fleet seat for fleet work")
+
+
+def _check_signin_call(tool: str, args: dict | None) -> None:
+    """The whole gate for a signed-in client (GRPH-3073): the core tools and nothing else.
+
+    It holds no role, so the fleet's tools refuse it, and the ceilings a worker is held to
+    hold it too — `update_item` may not write `done` or the branch, or the client could
+    finish work through the door `sign_off` closes to it.
+    """
+    if signin_refuses(tool):
+        _signin_refused(tool)
+    if tool == "update_item" and (args or {}).get("status") in _BEYOND_WORKER:
+        _signin_refused(tool, f" with status {(args or {}).get('status')!r}")
+    if tool == "update_item" and _writes_branch(args):
+        _signin_refused(tool, " with a branch write")
 
 
 def _writes_branch(args: dict | None) -> bool:
@@ -2399,13 +2493,12 @@ def seat_review_refusal(db: Session, item: Item, api_key_id: str | None) -> str:
     once instead of paid for once per child. The rule is `independent_of_built_by` itself,
     run against a reviewer shaped like the one a drain would seat.
     """
-    if item.status != "review" or not api_key_id or not item.built_by:
+    if item.status != "review" or not api_key_id or not item_authors(item):
         return ""
     probe = Agent(id="(new seat)", api_key_id=api_key_id, enrolment_id="(new seat)",
                   capabilities={}, registered_at=datetime.now(timezone.utc))
-    if independent_of_built_by(db, probe, item.built_by):
-        return ""
-    return f"not independent of {item.built_by}"
+    author = dependent_author(db, probe, item)
+    return f"not independent of {author}" if author else ""
 
 
 def batch_key(db: Session, enrolment_id: str | None) -> str | None:
@@ -2492,6 +2585,45 @@ def independent_of_built_by(db: Session, reviewer: Agent, built_by: str | None) 
     return independent(reviewer, db.get(Agent, built_by) if built_by else None)
 
 
+def co_requesters(item: Item) -> list[str]:
+    """Everybody who asked for this item's review, beyond `built_by` (GRPH-3049).
+
+    `request_review` combines two requests for one pull request on one item, and `built_by`
+    holds one name — the first requester's. Without this list the second requester added its
+    points and then signed them off: every gate compared the reviewer against `built_by`
+    alone. Each requester is recorded on `item.pr["requested_by"]` and is treated as an
+    author by every gate that reads `built_by` for independence.
+    """
+    pr = item.pr if isinstance(item.pr, dict) else {}
+    listed = pr.get("requested_by")
+    if not isinstance(listed, list):
+        return []
+    return [r for r in dict.fromkeys(str(x) for x in listed if x) if r != item.built_by]
+
+
+def item_authors(item: Item) -> list[str]:
+    """`built_by` and every co-requester: each identity a reviewer must be independent of."""
+    return ([item.built_by] if item.built_by else []) + co_requesters(item)
+
+
+def is_author(item: Item, agent_id: str | None) -> bool:
+    """Is `agent_id` the builder, or one of the requesters of an outside review?"""
+    return bool(agent_id) and agent_id in item_authors(item)
+
+
+def dependent_author(db: Session, reviewer: Agent, item: Item) -> str | None:
+    """The first author of `item` this reviewer is NOT independent of; None when it is
+    independent of all of them. `independent_of_built_by`, asked once per author."""
+    for author in item_authors(item):
+        if author == reviewer.id or not independent_of_built_by(db, reviewer, author):
+            return author
+    return None
+
+
+def independent_of_authors(db: Session, reviewer: Agent, item: Item) -> bool:
+    return dependent_author(db, reviewer, item) is None
+
+
 def delegated_by(db: Session, item: Item, agent_id: str) -> bool:
     """Did `agent_id` delegate the item to its current builder? Read from the delegation
     record (PRD-36 D19): the delegation linked to `item.built_by`, if any."""
@@ -2525,23 +2657,32 @@ def _independent_of_author(db: Session, item: Item, agent_id: str, *,
     is absent the credential half cannot be evaluated and this falls back to the old answer.
     Every path a client can reach passes it.
     """
-    if item.built_by == agent_id:
-        return False
+    return _dependent_author(db, item, agent_id, api_key=api_key) is None
+
+
+def _dependent_author(db: Session, item: Item, agent_id: str, *, api_key=None) -> str | None:
+    """The author this caller is not independent of, or None: `_independent_of_author`'s
+    rule, asked of `built_by` and of every co-requester (GRPH-3049), naming which."""
+    if is_author(item, agent_id):
+        return agent_id
     me = db.get(Agent, agent_id)
-    if me is None:
-        key_id = getattr(api_key, "id", None)
-        if not key_id:
-            return True
+    if me is not None:
+        return dependent_author(db, me, item)
+    key_id = getattr(api_key, "id", None)
+    if not key_id:
+        return None
+    for name in item_authors(item):
         # A `key:` author (GRPH-848): the bare caller usually IS that string and was caught
         # above, but a renamed key stamps a different name for the same credential, so the
         # id is compared too.
-        if is_credential(item.built_by):
-            return key_id not in credential_key_ids(db, item.built_by)
-        author = db.get(Agent, item.built_by) if item.built_by else None
+        if is_credential(name):
+            if key_id in credential_key_ids(db, name):
+                return name
+            continue
+        author = db.get(Agent, name)
         if author is not None and author.api_key_id == key_id:
-            return False
-        return True
-    return independent_of_built_by(db, me, item.built_by)
+            return name
+    return None
 
 
 def could_review(db: Session, *, item: Item, exclude_agent_id: str,
@@ -2569,7 +2710,7 @@ def could_review(db: Session, *, item: Item, exclude_agent_id: str,
             continue
         if cand.active_role not in ("worker", ALL_IN_ONE):
             continue
-        if independent_of_built_by(db, cand, item.built_by):
+        if independent_of_authors(db, cand, item):
             return cand.id
     return None
 
@@ -2608,10 +2749,15 @@ def review_block_reason(db: Session, *, agent_id: str, project_id: str | None = 
     stmt = select(Item).where(Item.status == "review")
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
+    # GRPH-3087. The same narrowing as `claim_review`: a review-seat key's reason is about
+    # its own item, never the queue it may not read.
+    seat_item = review_seat_item(db, me)
+    if seat_item is not None:
+        stmt = stmt.where(Item.id == seat_item)
     taken = []
     unmet: list[tuple[str, frozenset[str]]] = []
     for it in db.scalars(stmt).all():
-        if it.built_by == agent_id:
+        if is_author(it, agent_id):
             continue
         holder = review_claim_holder(it)
         if holder is not None and holder != agent_id:
@@ -2622,7 +2768,7 @@ def review_block_reason(db: Session, *, agent_id: str, project_id: str | None = 
         # Agent and answered "independent" — the caller was refused the item above and then
         # told "no item awaiting a second pair of eyes", which sends an operator to wait
         # where the true answer sends them to mint a seat.
-        if me is not None and not independent_of_built_by(db, me, it.built_by):
+        if me is not None and not independent_of_authors(db, me, it):
             return NOT_INDEPENDENT
         # THE SAME RULE, again (GRPH-1055). A clause this agent cannot check is not "nothing
         # waiting". Five reviewers in a row were handed SA-667, could not run `gh`, and left
@@ -2674,6 +2820,7 @@ WITHHELD_DEPENDENCY = "dependencies_open"
 WITHHELD_BRANCH_GONE = "branch_gone"
 WITHHELD_NEEDS_PERSON = "needs_person"
 WITHHELD_NOT_YET = "not_yet_unchanged"
+WITHHELD_REVIEW_WAIT = "review_wait"
 
 
 #: How many distinct reviewers may say NOT YET on one unchanged head before the item leaves
@@ -2721,6 +2868,100 @@ def not_yet_suffix(item: Item) -> str:
     """What a NOT YET note records about the revision it was given on (GRPH-1830)."""
     head, revision = review_head(item)
     return f" [on head {head}, revision {revision}, acceptance {acceptance_hash(item)}]"
+
+
+def _review_revision(item: Item) -> dict:
+    """Facts already on the ledger, independent of the sign-off request."""
+    bases = items_svc.cut_from_commits(item.evidence)
+    link = next((
+        e["url"] for e in reversed(item.evidence or [])
+        if isinstance(e, dict) and e.get("kind") == "url"
+        and items_svc.is_pr_url(str(e.get("url") or ""))), "")
+    return {"head": items_svc.review_commit(item), "base": bases[-1] if bases else "",
+            "pr": items_svc.recorded_pr_url(item) or link, "link": link, "branch": item.branch,
+            "acceptance": acceptance_hash(item), "builder": item.built_by}
+
+
+def _last_review_wait(item: Item) -> tuple[dict, list]:
+    rows = item.evidence or []
+    for i in range(len(rows) - 1, -1, -1):
+        row = rows[i]
+        if isinstance(row, dict) and isinstance(row.get("review_wait"), dict):
+            return row["review_wait"], rows[i + 1:]
+    return {}, []
+
+
+def review_wait(item: Item, *, public: bool = False) -> dict | None:
+    """A pass held for CI, or ready for another authorized sign-off. Never a verdict.
+
+    Read only the server's structured record, not the note's text. A later objection,
+    a bounce or a red run retires the pass even if CI subsequently turns green.
+    """
+    saved, later = _last_review_wait(item)
+    if not saved or item.status != "review" or item.blocker:
+        return None
+    if any(saved.get(k) != v for k, v in _review_revision(item).items()):
+        return None
+    if item.head_commit and item.head_commit not in (saved["head"], saved["observed_head"]):
+        return None
+    state = "waiting"
+    for entry in later:
+        if not isinstance(entry, dict):
+            continue
+        if (entry.get("review_invalidated") or entry.get("kind") == "recheck"
+                or _NOT_YET.match(str(entry.get("detail") or ""))):
+            return None
+        # A denial recorded since the pass must be addressed, not silently overwritten
+        # by appending the older evidence again at final sign-off.
+        if entry.get("kind") == "test":
+            clauses, _ = parse_acceptance(item.description or "")
+            if acceptance_covered(clauses, [entry])[2]:
+                return None
+        if entry.get("kind") != "attestation" or entry.get("commit") != saved["head"]:
+            continue
+        if entry.get("branch") and entry["branch"] != saved["branch"]:
+            continue
+        if _suite_green_flag(entry) is False:
+            return None
+        if items_svc.CI_PREDICATE in items_svc.attested_predicates([entry]):
+            state = "ready"
+    if public and state == "ready":
+        db = object_session(item)
+        if db and _can_resume(db, item, db.get(Agent, saved["reviewer"])):
+            state = "resume"
+    return {**saved, "state": state}
+
+
+def _can_resume(db: Session, item: Item, agent: Agent | None) -> bool:
+    """A role change, expired seat or unavailable reviewer must not strand a green row."""
+    if (not agent or agent.project_id != item.project_id or retired(agent)
+            or presence_state(agent) in REVIEW_LAPSE_PRESENCE
+            or role_for_call(db, api_key=None, agent_id=agent.id)[0] not in ("*", "worker")
+            or items_svc.bound_only_refusal(db, agent.id)
+            or not items_svc.in_scope(item, items_svc.seat_scope(db, agent.id))):
+        return False
+    if agent.api_key_id:
+        from app.models import ApiKey
+
+        key = db.get(ApiKey, agent.api_key_id)
+        if (not key or key.revoked or "write" not in (key.scopes or [])
+                or key.expires_at and _aware(key.expires_at) <= datetime.now(timezone.utc)):
+            return False
+    return (not is_author(item, agent.id) and not delegated_by(db, item, agent.id)
+            and independent_of_authors(db, agent, item)
+            and not missing_clause_capabilities(agent.capabilities, item.description or ""))
+
+
+def _wait_withholding(db: Session, item: Item, agent_id: str, me: Agent | None,
+                      wait: dict) -> str:
+    if wait["state"] == "waiting":
+        return (f"{wait['reviewer']} passed {wait['head']}. Waiting for suite_green at "
+                "that exact commit before independent sign-off")
+    if not _can_resume(db, item, me):
+        return "An eligible independent reviewer must finish this review"
+    if wait["reviewer"] != agent_id and _can_resume(db, item, db.get(Agent, wait["reviewer"])):
+        return f"{wait['reviewer']} can resume sign-off at {wait['head']}"
+    return ""
 
 
 def review_needs_person(item: Item) -> str | None:
@@ -2903,6 +3144,9 @@ def review_withholding(db: Session, it: Item, *, agent_id: str, me: Agent | None
     # because an agent's id does not change when its role does.
     if it.built_by == agent_id:
         return WITHHELD_OWN_WORK, "you built it"
+    if is_author(it, agent_id):
+        # GRPH-3049: a second requester of an outside review is as much its author as the first.
+        return WITHHELD_OWN_WORK, "you asked for this review"
     # PRD-36 D19: never hand a delegator its own delegation to review.
     if delegated_by(db, it, agent_id):
         return WITHHELD_YOUR_DELEGATION, f"you delegated it to its builder {it.built_by}"
@@ -2918,12 +3162,16 @@ def review_withholding(db: Session, it: Item, *, agent_id: str, me: Agent | None
     if needs_person is not None:
         rule = WITHHELD_NEEDS_PERSON if str(it.blocker or "").strip() else WITHHELD_NOT_YET
         return rule, needs_person
+    wait = review_wait(it)
+    if wait and (why := _wait_withholding(db, it, agent_id, me, wait)):
+        return WITHHELD_REVIEW_WAIT, why
     # And separate enough for the review to mean anything (GRPH-361) — including from a
     # credential that sent the item without claiming it (GRPH-848). Same rule `sign_off`
     # applies, so a reviewer is never leased an item it will then be refused.
-    if me is not None and not independent_of_built_by(db, me, it.built_by):
+    if me is not None and (dep := dependent_author(db, me, it)):
+        whose = "its builder" if dep == it.built_by else "a requester of its review,"
         return WITHHELD_NOT_INDEPENDENT, (
-            f"you are not independent of its builder {it.built_by or '(unrecorded)'}: "
+            f"you are not independent of {whose} {dep}: "
             "same credential and session, or one call tree")
     # GRPH-754: and its branch is actually READABLE. An item goes to `review` when the child
     # says so, but the branch is published when its supervisor reaps it a few seconds later —
@@ -3004,6 +3252,11 @@ def review_withheld(db: Session, *, agent_id: str, project_id: str | None = None
     stmt = select(Item).where(Item.status == "review")
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
+    # GRPH-3087. A review-seat key is told about its own item only: naming the rest of the
+    # queue would read items it may not read.
+    seat_item = review_seat_item(db, me)
+    if seat_item is not None:
+        stmt = stmt.where(Item.id == seat_item)
     declined = set(skip or [])
     out: list[dict] = []
     for it in db.scalars(stmt.order_by(Item.sort_order, Item.number)).all():
@@ -3015,6 +3268,20 @@ def review_withheld(db: Session, *, agent_id: str, project_id: str | None = None
             out.append({"item": it.key or it.id, "title": it.title or "",
                         "rule": why[0], "reason": why[1]})
     return out
+
+
+def review_seat_item(db: Session, agent: Agent | None) -> str | None:
+    """The one item `agent`'s credential may review, when it is a review-seat key (GRPH-3087).
+
+    None for every other agent: an ordinary key, or no agent at all.
+    """
+    if agent is None or not agent.api_key_id:
+        return None
+    key = db.get(ApiKey, agent.api_key_id)
+    if key is None or not key.review_seat_id:
+        return None
+    # A bound key with no item reviews nothing; a sentinel no item id equals.
+    return key.review_item_id or ""
 
 
 def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
@@ -3051,6 +3318,11 @@ def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
     bench_only = bench_svc.review_restriction(db, agent_id)
     if bench_only is not None:
         stmt = stmt.where(Item.id.in_(bench_only)) if bench_only else stmt.where(False)
+    # GRPH-3087. An agent on a review-seat key is handed its own item or nothing, never the
+    # head of the queue.
+    seat_item = review_seat_item(db, me)
+    if seat_item is not None:
+        stmt = stmt.where(Item.id == seat_item)
     candidates = [
         it for it in db.scalars(stmt.order_by(Item.sort_order, Item.number)).all()
         # Declined this round — see `claim_next`. A reviewer that must refuse the top item
@@ -3077,7 +3349,13 @@ def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
         cross = [it for it in candidates if authors.get(it.built_by) != mine]
         candidates = cross or candidates
 
-    item = candidates[0]
+    # An existing reviewer picks up their own completed pass before opening another review.
+    item = next((it for it in candidates if (review_wait(it) or {}).get("reviewer") == agent_id),
+                candidates[0])
+    items_svc.lock_review_row(db, item)
+    if item.status != "review" or review_withholding(
+            db, item, agent_id=agent_id, me=me, scope=scope, lease_seconds=lease_seconds):
+        return None
     # The HOLD, not the verdict. `reviewed_by` is written once, at sign-off, by whoever
     # actually decided — so an abandoned review can never look like a completed one.
     already_mine = review_claim_holder(item, lease_seconds=lease_seconds) == agent_id
@@ -3105,7 +3383,8 @@ def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
         # re-takes what it just let lapse looks, on any single read, exactly like a reviewer
         # who started a moment ago. "Taken 7 times, no verdict" is the sentence that
         # separates them, and it is the one nobody could say on the deployed instance.
-        item.review_takes = (item.review_takes or 0) + 1
+        if (review_wait(item) or {}).get("reviewer") != agent_id:
+            item.review_takes = (item.review_takes or 0) + 1
     db.commit()
     db.refresh(item)
     return item
@@ -3214,14 +3493,58 @@ class AttestedAnUnknownCommit(Exception):
     """The reviewer attested a commit that is not a known head of the item (GRPH-1282)."""
 
 
+def _carries_pr_url(item: Item, evidence) -> bool:
+    """Whether the item has a pull/merge request URL, on the row or in evidence."""
+    if items_svc.recorded_pr_url(item):
+        return True
+    return any(isinstance(e, dict) and items_svc.is_pr_url(str(e.get("url") or ""))
+               for e in evidence or [])
+
+
+def hand_pushed_heads(item: Item, evidence) -> list[str]:
+    """Commits a hand-opened PR's passing ``suite_green`` covers on this item's branch.
+
+    GRPH-2739. A person, or a user's own agent, merges the trunk into the item's
+    branch and opens the PR. No ``gbfleet: head is`` note names the new head, and
+    the URL receipt carries no commit. CI still greened that head: the run's
+    ``commit`` is often a merge ref, and the branch head the reviewer checked out
+    is a commit in the run's ``range``. ``_suite_green_releases`` already reads
+    both; ``known_heads`` used to read only ``commit``, so sign-off at the branch
+    head was refused.
+
+    The head counts only when all three hold: the item carries a PR URL, the
+    attestation's ``branch`` is the item's branch, and ``suite_green`` passed.
+    A green run on some other branch does not name a head of this one, and a PR
+    with no passing ``suite_green`` does not either. ``known_heads`` already
+    keeps an attestation's own ``commit``; the range is what this function adds.
+    """
+    branch = (getattr(item, "branch", None) or "").strip()
+    if not branch or not _carries_pr_url(item, evidence):
+        return []
+    out: list[str] = []
+    for e in items_svc.attestation_receipts(evidence):
+        if str(e.get("branch") or "").strip() != branch:
+            continue
+        if _suite_green_flag(e) is not True:
+            continue
+        covered = [str(e.get("commit") or "")] + [str(c) for c in (e.get("range") or [])]
+        for sha in covered:
+            c = sha.strip().lower()
+            if items_svc._SHA.fullmatch(c) and c not in out:
+                out.append(c)
+    return out
+
+
 def known_heads(item: Item, extra=None) -> list[str]:
     """Every commit the ledger already knows this item's work by, newest-known first.
 
     The adapter-observed head (`head_commit`), any commit an attestation other than a
     sign-off names (CI, `fleet.worktree`'s is a base and is excluded by `cut_from_commits`
     being checked first), a PR receipt's commit, the builder's `gbfleet: committed`
-    notes, and the head a supervisor note names (`items.HEAD_MARKER`: a trunk merge or a
-    reaped build, GRPH-2429). `extra` is evidence arriving with the call (a CI receipt posted with the
+    notes, the head a supervisor note names (`items.HEAD_MARKER`: a trunk merge or a
+    reaped build, GRPH-2429), and a hand-opened PR's branch head that a passing
+    `suite_green` on this item's branch covers in its commit or range (GRPH-2739).
+    `extra` is evidence arriving with the call (a CI receipt posted with the
     sign-off). Empty means nobody reported one, and the head check cannot run.
     """
     out: list[str] = []
@@ -3248,6 +3571,11 @@ def known_heads(item: Item, extra=None) -> list[str]:
     # `committed` note for that commit; the reap's build outcome and the supervisor's own
     # trunk merge are the records that name it.
     for sha in items_svc.recorded_heads(evidence):
+        add(sha)
+    # GRPH-2739: the branch head a hand-opened PR's green CI covered. Dropping this
+    # call leaves `hand_pushed_heads` correct and unused — sign-off at that head is
+    # refused again, which is the sabotage the test names.
+    for sha in hand_pushed_heads(item, evidence):
         add(sha)
     return out
 
@@ -4182,6 +4510,10 @@ def require_gap_followups(db: Session, item: Item, merged: list) -> None:
     through the layered resolution; a rule absent from the loaded library, or off, is no gate.
     `merged` is the item's evidence with this call's appended, so a reviewer may link a gap
     in the sign-off itself by re-sending the note with the follow-up's key.
+
+    Evidence is append-only, so the unlinked original stays beside the re-sent note; the gap
+    is judged, not the row (GRPH-3180). A link on any note with the same detail covers them
+    all, and a later `done: true` note with that detail records the gap as closed.
     """
     from app.services import keys, rule_toggles
 
@@ -4189,13 +4521,10 @@ def require_gap_followups(db: Session, item: Item, merged: list) -> None:
         return
     if not rule_toggles.resolve(db, GAP_BLOCKS_RULE, item.project_id)["on"]["value"]:
         return
-    unlinked = []
-    for e in merged:
-        if e.get("kind") != "note" or e.get("done") is not False:
-            continue
-        followup = keys.resolve_item(db, e.get("url") or "")
-        if followup is None or followup == item.id:
-            unlinked.append(e.get("detail") or "(no detail)")
+    gaps = items_svc.open_gap_notes(merged)
+    linked = {items_svc.gap_key(e) for e in gaps
+              if keys.resolve_item(db, e.get("url") or "") not in (None, item.id)}
+    unlinked = [k for k in map(items_svc.gap_key, gaps) if k not in linked]
     if unlinked:
         raise GapUnlinked(
             f"{item.key} cannot be signed off while {GAP_BLOCKS_RULE} is on and "
@@ -4528,12 +4857,14 @@ def return_on_green(db: Session, item: Item, arrived: list) -> list[Item]:
 
 
 def held_for_ci(item: Item) -> str | None:
-    """The head a NOT YET hold parks this `review` row on, or None (GRPH-2025).
+    """The head a waiting pass or NOT YET hold parks this row on, or None (GRPH-2025).
 
     Only the `not_yet_unchanged` hold: a `blocker` is a person's, and CI does not answer it.
     Read BEFORE a write's receipts are appended — a receipt naming a commit the ledger had not
     seen is a new revision, and would read as "not held" after it lands.
     """
+    if wait := review_wait(item):
+        return wait["head"]
     if str(item.blocker or "").strip() or review_needs_person(item) is None:
         return None
     return review_head(item)[0]
@@ -4555,6 +4886,22 @@ def _red_at(arrived: list, head: str) -> tuple[dict, list[str]] | None:
     return None
 
 
+#: What `scripts/attest_ci.py` writes in a failed receipt when it names the failing tests, says
+#: why it could not, or says a job was killed and so has none (GRPH-3088).
+CI_RED_CAUSE_MARKS = ("first failing tests: ", "no failing test named: ", "timed out: ")
+
+
+def _red_cause(why: list[str]) -> str:
+    """The failure details CI wrote, plus a plain statement when they name no failing test and
+    give no reason. A job name alone reads as complete and is not (GRPH-3088)."""
+    if not why:
+        return "CI named no failing job and no failing test, and did not say why"
+    text = "; ".join(why)
+    if any(mark in text for mark in CI_RED_CAUSE_MARKS):
+        return text
+    return f"{text}; CI's receipt names no failing test and does not say why"
+
+
 def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str | None,
                        lease_seconds: int = DEFAULT_LEASE_SECONDS) -> bool:
     """Bounce a row parked `not_yet_unchanged` when CI answers red on the held head (GRPH-2025).
@@ -4573,14 +4920,25 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
         return False
     if str(item.blocker or "").strip():
         return False
+    # GRPH-2827. Only the newest push the supervisor recorded can be the head reviewers wait
+    # on. A late red run on a superseded push is not CI's answer to that hold.
+    pushed = items_svc.newest_pushed_head(item)
+    if pushed and not items_svc.same_commit(held_head, pushed):
+        return False
+    saved, _ = _last_review_wait(item)
+    if saved.get("head") == held_head:
+        arrived = [a for a in items_svc.attestation_receipts(arrived)
+                   if a.get("commit") == held_head and (
+                       not a.get("branch") or a["branch"] == saved["branch"])]
     red = _red_at(arrived, held_head)
     if red is None:
         return False
     att, why = red
     run = str(att.get("run_ref") or "") or "no run url recorded"
-    jobs = "; ".join(why) if why else "CI named no failing job"
+    jobs = _red_cause(why)
+    hold = WITHHELD_REVIEW_WAIT if saved.get("head") == held_head else WITHHELD_NOT_YET
     reason = (f"{CI_RED_BOUNCE_PREFIX} {items_svc.CI_PREDICATE} failed at {held_head[:12]}, "
-              f"the head reviewers held for CI ({WITHHELD_NOT_YET}) — failing: {jobs}; "
+              f"the head reviewers held for CI ({hold}) — failing: {jobs}; "
               f"run: {run}")
     from app.services import delegation as delegation_svc
     release_reservations(db, item_id=item.id)
@@ -4601,7 +4959,9 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
     item.evidence = items_svc.append_evidence(item.evidence, [{
         "kind": "note", "detail": reason, "url": run if run.startswith("http") else ""}])
-    delegation_svc.on_outcome(db, item, "bounced")
+    from app.services.delegation import FAILURE_DELIVERY
+    delegation_svc.on_outcome(db, item, "bounced", failure_class=FAILURE_DELIVERY,
+                              bounce_reason=reason)
     return True
 
 
@@ -4716,6 +5076,170 @@ def _external_ci_receipt(db, item, agent_id: str, commit: str | None, cited) -> 
     }
 
 
+#: The sign-off predicate that says what a review of a rebased head covered (GRPH-2843).
+RECHECK_PREDICATE = "recheck_scope"
+
+
+def _signed_off_at(item: Item, commit: str | None) -> bool:
+    """Whether a `fleet.sign_off` attestation on this item names `commit`."""
+    return bool(commit) and any(
+        a.get("adapter") == items_svc.SIGN_OFF_ADAPTER
+        and items_svc.same_commit(str(a.get("commit") or ""), commit)
+        for a in items_svc.attestation_receipts(item.evidence))
+
+
+def recheck_brief(item: Item) -> dict | None:
+    """What a reviewer is told about the hunks a conflicted rebase changed, or None.
+
+    P143 "Re-review of conflicted hunks". The drain's `recheck` receipt is the contract:
+    the head it was computed on and `{path, start_line, end_line}` for each hunk the
+    resolution changed. This carries the same list, the receipt's own text (which holds the
+    resolution diff) and one sentence on what to do with them.
+
+    `recheck_only` is decided here, from this item's own record: it is true only when a
+    sign-off attestation names the head the rebase started from. The receipt cannot grant
+    it. With no such sign-off the head was never reviewed, and the hunks are where to look
+    first in a full review, not all of it. Nothing here changes what `sign_off` requires.
+    """
+    if item.status != "review":
+        return None
+    entry = items_svc.open_recheck(item.evidence)
+    if entry is None:
+        return None
+    commit = str(entry.get("commit") or "")
+    was = str(entry.get("from_commit") or "")
+    hunks = [dict(h) for h in entry.get("hunks") or []]
+    labels = [items_svc.hunk_label(h) for h in hunks]
+    recheck_only = _signed_off_at(item, was)
+    listed = ", ".join(labels) if labels else "none: the head is exactly what git replays"
+    if recheck_only:
+        text = (
+            f"Recheck, not a full review: a sign-off attests {was[:12]}, and a conflicted "
+            f"rebase moved the branch to {commit[:12]}. Recheck the {len(labels)} hunk(s) the "
+            f"resolution changed, read against {commit[:12]} and not a later head: {listed}. "
+            "Name each hunk you rechecked as `path:start-end` in your sign_off evidence. A "
+            f"sign-off that does not name them all is recorded as a full review of "
+            f"{commit[:12]}. What sign_off requires is unchanged: your own receipt for each "
+            f"acceptance clause, and suite_green on {commit[:12]}.")
+    else:
+        text = (
+            f"Full review: a conflicted rebase moved the branch to {commit[:12]}, and no "
+            f"sign-off attests the head it started from"
+            + (f" ({was[:12]})" if was else "")
+            + f". The resolution changed {len(labels)} hunk(s), read against {commit[:12]}: "
+            f"{listed}. Read them first; the rest of the item has not been reviewed either.")
+    return {"commit": commit, "from_commit": was, "recheck_only": recheck_only,
+            "hunks": hunks, "detail": str(entry.get("detail") or ""), "text": text}
+
+
+def _recheck_predicate(item: Item, commit: str, review_evidence: list) -> dict | None:
+    """The `recheck_scope` predicate of a sign-off at `commit`, or None with no open recheck.
+
+    Reports, never refuses: the review must not stall on the list (owner decision,
+    2026-12-23). A sign-off that names every hunk of the entry for this commit, on an item
+    whose pre-rebase head was signed off, is a recheck of those hunks. Anything else is a
+    full review of the head, and the predicate says which hunks went unnamed. A hunk is
+    named when this sign-off's own evidence carries its `path:start-end`.
+    """
+    entry = items_svc.open_recheck(item.evidence)
+    if entry is None:
+        return None
+    at = str(entry.get("commit") or "")
+    was = str(entry.get("from_commit") or "")
+    labels = [items_svc.hunk_label(h) for h in entry.get("hunks") or []]
+    said = "\n".join(str(e.get("detail") or "") for e in review_evidence
+                     if isinstance(e, dict))
+    unnamed = [label for label in labels
+               if not re.search(r"(?<![\w./-])" + re.escape(label) + r"(?!\d)", said)]
+    if not items_svc.same_commit(at, commit):
+        detail = (f"full review of {commit[:12]}: the recheck entry is for {at[:12]}, and its "
+                  "line ranges are read against that commit only")
+    elif not _signed_off_at(item, was):
+        detail = (f"full review of {commit[:12]}: no sign-off attests the pre-rebase head"
+                  + (f" {was[:12]}" if was else "")
+                  + f", so the {len(labels)} recheck hunk(s) are part of it, not all of it")
+    elif unnamed:
+        detail = (f"full review of {commit[:12]}: this sign-off did not name "
+                  f"{len(unnamed)} of {len(labels)} recheck hunk(s) ({', '.join(unnamed)})")
+    else:
+        detail = (f"recheck of {len(labels)} hunk(s) at {commit[:12]} after a conflicted "
+                  f"rebase from {was[:12]}: "
+                  + (", ".join(labels) if labels else "none differed from what git replays")
+                  + f". The sign-off at {was[:12]} covers the rest")
+    return {"name": RECHECK_PREDICATE, "passed": True, "detail": detail}
+
+
+#: GRPH-3052: the refusals of `_no_ci_gate`, the same values as `rule_toggles.NO_CI_RULE` and
+#: `rule_toggles.NOT_CHECKED_RULE` (module-level here so the registry ties each to its raise).
+NO_CI_RULE = "review.no_ci_run_recorded"
+NOT_CHECKED_RULE = "review.not_checked_settled"
+
+
+def _no_ci_gate(db: Session, item: Item, agent_id: str, commit: str | None,
+                raw_evidence: list | None) -> list[dict]:
+    """GRPH-3052: the not-checked and no-CI gates of a sign-off. Returns the receipts to store.
+
+    1. A point the reviewer marks not checked (`{"not_checked": "<point>", "detail": why}` in
+       the sign-off's evidence) is stored on the item at once, so the mark outlives this call,
+       and the sign-off is refused while any marked point has no person's settlement
+       (`outside_review.settle_not_checked`). This holds with or without CI.
+    2. On a project whose repository has no CI (`rule_toggles.no_ci_command`), the sign-off
+       needs the reviewer's run of that command at the attested commit: a `{kind: test}`
+       receipt whose detail holds the command verbatim and whose `failed` is 0. It becomes
+       the reviewer's own `fleet.no_ci_run` attestation, which the cooldown accepts in place
+       of `suite_green` only while the setting is on. With the setting off this returns
+       nothing and `suite_green` is required exactly as before.
+    """
+    from app.errors import Refused
+    from app.services import outside_review, rule_toggles
+    marks = outside_review.not_checked_marks(raw_evidence if isinstance(raw_evidence, list)
+                                             else [raw_evidence] if raw_evidence else [])
+    if marks:
+        if not commit or not items_svc._COMMIT.match(commit.strip()):
+            raise Refused(
+                409, f"{item.key} cannot be signed off: it marks a point not checked and names "
+                "no commit. A mark, and the person's settlement of it, is about one head",
+                rule_id=NOT_CHECKED_RULE, hint="pass commit=<the head you reviewed>")
+        outside_review.mark_not_checked(item, marks, agent_id, commit.strip())
+    open_points = outside_review.unsettled(item)
+    if open_points:
+        if marks:
+            db.commit()
+        raise Refused(
+            409, f"{item.key} cannot be signed off: {len(open_points)} point(s) are marked not "
+            "checked and no person has settled them: " + "; ".join(open_points),
+            rule_id=NOT_CHECKED_RULE,
+            hint=("a person settles each point at POST /api/items/<id>/settle-not-checked "
+                  "{point, reason}; then sign off again. The marks are stored on the item"))
+    command = rule_toggles.no_ci_command(db, item.project_id)
+    if command is None:
+        return []
+    run = outside_review.no_ci_run(raw_evidence if isinstance(raw_evidence, list) else [],
+                                   command)
+    if run is None:
+        raise Refused(
+            409, f"{item.key} cannot be signed off: this project's repository has no CI, so no "
+            f"suite_green will arrive, and this sign-off records no run of its test command "
+            f"`{command}`",
+            rule_id=NO_CI_RULE,
+            hint=(f"run `{command}` on the head you reviewed and send it in evidence: "
+                  '{"kind": "test", "detail": "' + command + ': <summary>", "passed": <n>, '
+                  '"failed": 0}, with commit=<head>'))
+    if run["failed"] > 0:
+        raise Refused(
+            409, f"{item.key} cannot be signed off: the reviewer's run of `{command}` failed "
+            f"{run['failed']} test(s). That is a bounce, not a sign-off",
+            rule_id=NO_CI_RULE,
+            hint="bounce the item with the failing tests as the reason")
+    if not commit or not items_svc._COMMIT.match(commit.strip()):
+        raise Refused(
+            409, f"{item.key} cannot be signed off: a run of `{command}` vouches for one commit, "
+            "and this sign-off names none",
+            rule_id=NO_CI_RULE, hint="pass commit=<the head you ran it on>")
+    return items_svc.normalize_evidence(
+        [outside_review.no_ci_receipt(command, run, commit.strip(), agent_id)])
+
+
 def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None = None,
              api_key=None, commit: str | None = None,
              waive: dict | None = None, external_ci: dict | None = None) -> Item:
@@ -4727,9 +5251,19 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     instead of on authorship, and the failure would be silent: work signing itself off while
     every test about roles still passed.
     """
+    # GRPH-3109. Defense in depth behind the MCP dispatcher: an arbiter key is limited to one
+    # question and signs nothing off, whatever route reached this service.
+    _agent = db.get(Agent, agent_id)
+    _key = db.get(ApiKey, _agent.api_key_id) if _agent is not None and _agent.api_key_id else None
+    if _key is not None and _key.arbiter_seat_id:
+        from app.errors import Refused
+
+        raise Refused(403, "an arbiter key is limited to one question and cannot sign off",
+                      rule_id="keys.arbiter_limited")
     item = db.get(Item, item_id)
     if item is None:
         raise ValueError(f"item not found: {item_id}")
+    items_svc.lock_review_row(db, item)
     from app.services import observations as observations_svc
     # GRPH-2370. The work as the reviewer found it, before this call writes its own receipts:
     # what the review gate row compares against the work at an earlier bounce. What the
@@ -4754,7 +5288,16 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     # Asked ONCE and reused by both gates below. Two calls would be two chances to answer
     # differently, and this is exactly the kind of gate where a later refactor makes one of
     # them read the weaker condition.
+    # Asked of `built_by` AND of every co-requester of an outside review (GRPH-3049): two
+    # agents may ask for one pull request's review, and each of them is its author here.
     indep = _independent_of_author(db, item, agent_id, api_key=api_key)
+    own = is_author(item, agent_id)
+    # For the refusals' wording only — no second question is asked. One author on an ordinary
+    # item, so those read as before.
+    authors = item_authors(item)
+    whom = (authors[0] if len(authors) == 1 else "one of " + ", ".join(authors)) \
+        if authors else str(item.built_by)
+    did = "built" if len(authors) < 2 else "built or asked for the review of"
     if delegated_by(db, item, agent_id):
         # PRD-36 D19: the delegator chose the item, wrote the brief and picked the tier. That
         # is co-authorship of the plan, and review exists to be a second opinion. Refused on
@@ -4762,11 +5305,12 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
         raise SelfReview(
             f"{agent_id} delegated {item.key} to {item.built_by} and cannot sign it off; "
             "another agent has to review a delegated item")
-    danger = (item.built_by == agent_id or not indep) and \
+    danger = (own or not indep) and \
         self_review_allowed(db, item=item, agent_id=agent_id)
-    if item.built_by and item.built_by == agent_id and not danger:
+    if own and not danger:
+        mine = "built" if item.built_by == agent_id else "asked for the review of"
         raise SelfReview(
-            f"{agent_id} built {item.key} and cannot sign it off; "
+            f"{agent_id} {mine} {item.key} and cannot sign it off; "
             "another agent has to take it"
             + ("" if could_review(db, item=item, exclude_agent_id=agent_id)
                else " — no other agent here can review it either, so this item needs a second "
@@ -4782,17 +5326,23 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
             # no instance to distinguish and no seat to redeem — the caller has to say who it
             # is, or somebody on another credential has to take it.
             raise SelfReview(
-                f"this call is not identified as an agent, and {item.built_by} — which built "
+                f"this call is not identified as an agent, and {whom} — which {did} "
                 f"{item.key} — runs on this same credential, so signing it off here would be "
                 "self-review by an anonymous caller. Pass agent_id (the value register_agent "
                 "returned), or let an agent on a different credential review it"
             )
         raise SelfReview(
-            f"{agent_id} is not independent of {item.built_by} — same call tree, or one "
+            f"{agent_id} is not independent of {whom} — same call tree, or one "
             f"credential and one session — so signing off {item.key} would be self-review "
             "with extra steps. Redeem your own enrolment seat at register_agent, or declare "
             "a distinct capabilities.instance, or use a per-role credential"
         )
+    # GRPH-3051. An outside review whose pull request moved on during the review: the verdict
+    # is saved on the item, nothing is posted, and the item waits for a review of the new head.
+    from app.services import pr_verdict
+    if pr_verdict.hold_if_stale(db, item, kind=pr_verdict.APPROVE, agent_id=agent_id,
+                                commit=commit, evidence=evidence):
+        return item
     # The adversarial gate (PRD-17 D9). Reviewer and adversary are different jobs and must not
     # become one habit: a reviewer CONVERGES — the queue is three deep and an agent that blocks
     # everything is a bad reviewer — while an adversary DIVERGES, where finding nothing is
@@ -4805,7 +5355,27 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     # Counted across the item's WHOLE evidence set: the author's own sabotage receipts are
     # adversarial evidence, and making the reviewer re-run what is already recorded would be
     # tax rather than rigour.
+    saved, _ = _last_review_wait(item)
+    wait = review_wait(item)
+    if saved:
+        # Even a direct, unclaimed retry must re-check identity and the current revision.
+        # A changed head/base/text or a later objection demands a fresh review.
+        me = db.get(Agent, agent_id)
+        current = _review_revision(item)
+        if not commit or commit != current["head"]:
+            raise AttestedAnUnknownCommit(f"{item.key} needs the current head {current['head']}")
+        if (danger or not _can_resume(db, item, me) or review_needs_person(item)
+                or not wait and (holder != agent_id or not evidence)):
+            raise NotInReview(f"{item.key} needs a fresh independent review of its current revision")
+        if wait:
+            if why := _wait_withholding(db, item, agent_id, me, wait):
+                raise NotInReview(why)
+            if wait["reviewer"] == agent_id:
+                evidence = items_svc.append_evidence(wait["evidence"], evidence or [])
+            elif holder != agent_id or not evidence:
+                raise NotInReview(f"{item.key} needs the replacement reviewer's own evidence")
     fresh = items_svc.normalize_evidence(evidence or [])
+    reviewer_receipts = fresh
     # One appender for the whole codebase (GRPH-494). This path already appended; routing it
     # through the shared helper is what makes "the record only grows" a property of the field
     # rather than a habit each writer has to remember.
@@ -5084,6 +5654,12 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
                             else "description states no acceptance clauses; nothing to check")},
             ],
         }])
+        # GRPH-2843. A sign-off on a head a conflicted rebase produced says what it covered:
+        # the rechecked hunks, or the whole head when it does not name them. `fresh` still
+        # holds only what this call brought, which is what "the reviewer named it" means.
+        rechecked = _recheck_predicate(item, commit, items_svc.normalize_evidence(evidence or []))
+        if rechecked is not None:
+            attestation[0]["predicates"].append(rechecked)
         if open_deps:
             attestation[0]["predicates"].append({
                 "name": "dependencies_done",
@@ -5104,14 +5680,30 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
         fresh, merged = fresh + cited, merged + cited
     else:
         cited = []
+    # GRPH-3052. A repository with no CI: the reviewer's recorded run of the project's named
+    # test command stands where `suite_green` would, and a point marked not checked holds the
+    # sign-off until a person settles it. With the setting off nothing here applies.
+    no_ci = _no_ci_gate(db, item, agent_id, commit, evidence)
+    if no_ci:
+        fresh, merged, cited = fresh + no_ci, merged + no_ci, cited + no_ci
     # THE CALL (GRPH-567). `update_item` already refuses `done` inside the cooldown;
     # this path used to write the status directly, so a reviewer who linked a PR and
     # signed it off in the same minute — the defect the cooldown tests name — sailed
     # through. Same helper, same message.
     # The cited external run rides in with the caller's evidence: the cooldown re-reads the
     # item's stored evidence plus what this call brings, and the citation is not stored yet.
+    # Keep only the reviewer's original receipts. The synthesized sign-off attestation,
+    # waivers and CI predicates are never cached or copied into a later decision.
+    pending = None
+    if (not wait and not unknown_head and not danger and not waived and not open_deps
+            and cut_from and item.built_by and commit and len(commit) == 40
+            and _can_resume(db, item, reviewer_agent) and not review_needs_person(item)):
+        revision = _review_revision(item)
+        if revision["pr"] and commit == revision["head"] and len(revision["base"]) == 40:
+            pending = {**revision, "reviewer": agent_id, "observed_head": item.head_commit,
+                       "evidence": [e for e in reviewer_receipts if e.get("kind") != "attestation"]}
     carried = items_svc.refuse_if_pr_cooling_down(db, item, list(evidence or []) + cited,
-                                                  commit=commit)
+                                                  commit=commit, review_wait=pending)
     if unknown_head:
         raise AttestedAnUnknownCommit(
             f"{item.key}: {commit[:12]} is not a commit this item is known by — the known "
@@ -5201,6 +5793,10 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     remember_gate_work(db, item.id, work_before)
     observations_svc.on_sign_off(db, item, fresh)
     observations_svc.on_rules_passed(db, item, SIGN_OFF_RULES, work=rule_work)
+    # GRPH-3051. The approving review on the pull request, after the verdict is committed:
+    # a post that fails is recorded on the item and retried, and never undoes the sign-off.
+    pr_verdict.post_verdict(db, item, kind=pr_verdict.APPROVE, agent_id=agent_id,
+                            commit=commit)
     return item
 
 
@@ -5382,7 +5978,7 @@ def tier_is_below(declared: str | None, needs: str | None) -> bool:
 
 def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
            lease_seconds: int = DEFAULT_LEASE_SECONDS, needs_tier: str | None = None,
-           kind: str | None = None) -> Item:
+           kind: str | None = None, failure_class: str | None = None) -> Item:
     """Send an item back to `next`, pinned to its AUTHOR for one lease period (D-f).
 
     `kind` is the reviewer's recorded reason kind (GRPH-2369): `defect` or `record`, read
@@ -5399,6 +5995,7 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     item = db.get(Item, item_id)
     if item is None:
         raise ValueError(f"item not found: {item_id}")
+    items_svc.lock_review_row(db, item)
     _require_bounceable(item)
     # A `done` item comes back because its merge failed, not because review rejected it.
     # The sign-off stands as a verdict, so no review verdict or attempt outcome is recorded.
@@ -5417,6 +6014,14 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
         needs_tier = needs_tier.strip()
         if needs_tier not in TIERS:
             raise ValueError(f"needs_tier must be one of {list(TIERS)}")
+    from app.services.delegation import FAILURE_CLASSES, FAILURE_WORK
+    if failure_class is not None:
+        if not isinstance(failure_class, str) or failure_class.strip() not in FAILURE_CLASSES:
+            raise ValueError(f"failure_class must be one of {list(FAILURE_CLASSES)}")
+        failure_class = failure_class.strip()
+    else:
+        # A reviewer bounce is a work verdict unless the caller named delivery.
+        failure_class = FAILURE_WORK
     from app.services.rules import BOUNCE_KINDS
     if kind is not None:
         # Checked before anything moves: a refused kind leaves the item where it was. A blank
@@ -5424,6 +6029,19 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
         if not isinstance(kind, str) or kind.strip() not in BOUNCE_KINDS:
             raise ValueError(f"kind must be one of {list(BOUNCE_KINDS)}")
         kind = kind.strip()
+    if not unmerged and failure_class == FAILURE_WORK:
+        # GRPH-2839. Only the named pieces of a block are reworked, so a verdict on the work
+        # says which. A delivery bounce (red CI, a conflict) comes from a program that cannot.
+        from app.services import blocks as blocks_svc
+        refusal = blocks_svc.bounce_refusal(item.description or "", reason)
+        if refusal:
+            raise ValueError(refusal)
+    # GRPH-3051. The head of an outside review's pull request moved during the review: the
+    # findings are saved on the item, nothing is posted, and it stays in review for the new head.
+    from app.services import pr_verdict
+    if not unmerged and pr_verdict.hold_if_stale(
+            db, item, kind=pr_verdict.REQUEST_CHANGES, agent_id=agent_id, reason=reason):
+        return item
     release_reservations(db, item_id=item.id)
     author = None if needs_tier else item.built_by
     item.status = "next"
@@ -5449,6 +6067,18 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     # supervisor are not a reviewer, and a kind left over from an earlier review would read
     # back as their return's class.
     item.bounce_kind = kind
+    if items_svc.is_outside(item) and not unmerged:
+        # GRPH-3050. Back to the requester, never to a builder (`_is_claimable`). The count
+        # and the head that was sent back are what `ci_pull` reads: a push past that head
+        # returns the item to review, until the send-backs reach the limit.
+        pr = dict(item.pr or {})
+        pr["bounces"] = int(pr.get("bounces") or 0) + 1
+        pr["bounced_head"] = str(pr.get("head") or "")
+        item.pr = pr
+    if _last_review_wait(item)[0]:
+        item.evidence = items_svc.append_evidence(item.evidence, [{
+            "kind": "note", "detail": f"{agent_id} requested changes. A fresh review is required."
+        }], review_invalidated=True)
     if not unmerged:
         # GRPH-2370: the work the reviewer turned away, for the gate rows' catch and friction.
         # A bounce writes no receipt and moves no commit, so the item as it stands is that work.
@@ -5457,13 +6087,19 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     from app.services import delegation as delegation_svc
     from app.services import harness as harness_svc
     if not unmerged:
-        delegation_svc.on_outcome(db, item, "bounced")
+        delegation_svc.on_outcome(db, item, "bounced", failure_class=failure_class,
+                                  bounce_reason=item.bounce_reason)
         harness_svc.record_review_verdict(db, item, agent_id, "bounced")
     item.blocker = ""
     db.commit()
     db.refresh(item)
     from app.services import observations as observations_svc
     observations_svc.on_bounce(db, item)
+    if not unmerged:
+        # GRPH-3051. The review requesting changes, one thread per finding naming a file and
+        # line. Posted after the bounce is committed; a failed post is recorded and retried.
+        pr_verdict.post_verdict(db, item, kind=pr_verdict.REQUEST_CHANGES,
+                                agent_id=agent_id, reason=reason)
     return item
 
 
@@ -6007,9 +6643,10 @@ def active_reservations(db: Session, project_id: str | None = None, *,
             expires = expires.replace(tzinfo=timezone.utc)
         if expires is None or expires > now:
             out.append(r)
-    if project_id:
-        item_ids = {i.id for i in db.scalars(
-            select(Item).where(Item.project_id == project_id)).all()}
+    if project_id and out:
+        # Ids only, and only the held ones (GRPH-2970): this built every item of the project.
+        item_ids = set(db.scalars(select(Item.id).where(
+            Item.project_id == project_id, Item.id.in_({r.item_id for r in out}))))
         out = [r for r in out if r.item_id in item_ids]
     return out
 
@@ -6757,9 +7394,171 @@ def release_reservations(db: Session, *, item_id: str | None = None,
 FLEET_KEY_DAYS = 1
 
 
+#: What an asking key with no owner is told. Names the way out, which is a session.
+MINT_NO_OWNER = "this credential has no owner; run `gban login` and mint from that session"
+
+_MINT_FROM_SESSION = "run `gban login` and mint from that session, or mint in the Fleet view"
+
+#: The rule a key's fleet mint is refused under (`services/rules.py`).
+FLEET_MINT_RULE = "keys.fleet_mint_within_asking_key"
+
+
+class FleetMintRefused(Exception):
+    """An API key asked the fleet mint for more than the key itself holds."""
+
+    hint = _MINT_FROM_SESSION
+
+
+def _fleet_mint_owner(asking_key) -> tuple[str, str, str | None]:
+    """`(owner_kind, owner_id, session_id)` copied from the key that asked (GRPH-2779).
+
+    A key from before owners has no `owner_kind`. Minting from it would create another
+    ownerless key, which P137 "Key owners" forbids, so it is refused with the way out.
+    """
+    kind, oid = asking_key.owner_kind, asking_key.owner_id
+    if kind == "session":
+        oid = oid or asking_key.session_id
+        if oid:
+            return "session", oid, asking_key.session_id or oid
+    elif kind in ("person", "org") and oid:
+        return kind, oid, None
+    raise ValueError(MINT_NO_OWNER)
+
+
+def _check_fleet_mint_within(asking_key, wanted: Sequence[str], scopes: Sequence[str]) -> None:
+    """Refuse a mint that would give the new key more than the key that asked holds.
+
+    A key never out-ranks its minter (`authz.key_writable_ids`). A session mint is a person
+    spending their own authority. A key mint is a credential spending its own, and the
+    route opened to keys by GRPH-2779 had no such bound: a worker-only wave key asked for
+    `all-in-one` and was handed a planner. Three bounds, each refused rather than narrowed,
+    because a key quietly minted with less than was asked is a credential that fails later
+    for a reason nobody was told.
+    """
+    if asking_key.origin == "fleet" or (asking_key.fleet_wave or "").strip():
+        # A wave key is what a mint hands OUT. One that could mint would renew itself past
+        # its one day and into a wave name End wave does not sweep.
+        raise FleetMintRefused("a fleet wave key cannot mint fleet keys")
+    held = eligible_roles(asking_key)
+    asked = ROLES if ALL_IN_ONE in wanted else tuple(dict.fromkeys(wanted))
+    over = [r for r in asked if r not in held]
+    if over:
+        raise FleetMintRefused(
+            f"the asking key is eligible for {', '.join(held)}; it cannot mint a key "
+            f"permitting {', '.join(over)}")
+    missing = [s for s in scopes if s not in (asking_key.scopes or [])]
+    if missing:
+        raise FleetMintRefused(
+            f"the asking key does not carry the {', '.join(missing)} scope the minted key "
+            f"would; a key never out-ranks the key that minted it")
+
+
+def _review_seat_binding(db: Session, *, project_id: str, seat_ref: str, item_ref: str,
+                         role: str, also: Sequence[str], user_id: str,
+                         asking_key) -> tuple:
+    """Check a review-seat key's binding before anything is minted (GRPH-3087).
+
+    Returns `(seat, item)`. A malformed binding is a ValueError (422); asking for a seat
+    this credential did not mint is `FleetMintRefused` (403). The minter is the credential
+    that minted the seat: the API key its minting agent registered on, or the person who
+    issued it from the Fleet view, signed in.
+    """
+    if role != "worker" or any(r != "worker" for r in also):
+        raise ValueError("a review-seat key is a worker key: role is 'worker', with no `also`")
+    seat = db.get(Enrolment, (seat_ref or "").strip()) if (seat_ref or "").strip() else None
+    if seat is None or seat.project_id != project_id:
+        raise ValueError("no such seat in this project")
+    if not seat.review_only:
+        raise ValueError("a review-seat key binds only a review-only seat; this seat may "
+                         "take build work")
+    state = enrolment_state(seat)
+    if state != "unused":
+        raise ValueError(f"that seat is already {state}; a review-seat key needs a seat "
+                         "nobody has registered on")
+    if asking_key is not None:
+        minter = db.get(Agent, seat.minted_by) if seat.minted_by else None
+        mine = minter is not None and minter.api_key_id == asking_key.id
+    else:
+        mine = bool(seat.issued_by) and seat.issued_by == user_id
+    if not mine:
+        raise FleetMintRefused("a review-seat key is minted only by the credential that "
+                               "minted its seat")
+    stored = keys_svc.resolve_item(db, (item_ref or "").strip()) if (item_ref or "").strip() else None
+    item = db.get(Item, stored) if stored else None
+    if item is None or item.project_id != project_id:
+        raise ValueError("a review-seat key names the one item it reviews: no such item in "
+                         "this project")
+    return seat, item
+
+
+#: The rule that keeps a question about work built outside the fleet with a person (GRPH-3109).
+ARBITER_OUTSIDE_WORK_RULE = "arbiter.outside_work_goes_to_person"
+
+
+def _arbiter_binding(db: Session, *, project_id: str, seat_ref: str, question_ref: str,
+                     role: str, also: Sequence[str], user_id: str, asking_key) -> tuple:
+    """Check an arbiter key's binding before anything is minted (GRPH-3109).
+
+    Returns `(seat, question)`. A malformed binding is a ValueError (422); asking for a seat
+    this credential did not mint is `FleetMintRefused` (403); a question about work filed by
+    `request_review` is refused (`arbiter.outside_work_goes_to_person`): it goes to a person.
+    """
+    from app.errors import Refused
+    from app.models import Link
+    from app.services import outside_review, waits as waits_svc
+
+    if role != "worker" or any(r != "worker" for r in also):
+        raise ValueError("an arbiter key is a worker key: role is 'worker', with no `also`")
+    seat = db.get(Enrolment, (seat_ref or "").strip()) if (seat_ref or "").strip() else None
+    if seat is None or seat.project_id != project_id:
+        raise ValueError("no such seat in this project")
+    if not seat.review_only:
+        raise ValueError("an arbiter key binds only a review-only seat; this seat may take "
+                         "build work")
+    state = enrolment_state(seat)
+    if state != "unused":
+        raise ValueError(f"that seat is already {state}; an arbiter key needs a seat nobody "
+                         "has registered on")
+    if asking_key is not None:
+        minter = db.get(Agent, seat.minted_by) if seat.minted_by else None
+        mine = minter is not None and minter.api_key_id == asking_key.id
+    else:
+        mine = bool(seat.issued_by) and seat.issued_by == user_id
+    if not mine:
+        raise FleetMintRefused("an arbiter key is minted only by the credential that minted "
+                               "its seat")
+    ref = (question_ref or "").strip()
+    stored = keys_svc.resolve_item(db, ref) if ref else None
+    question = db.get(Item, stored) if stored else None
+    if question is None or question.project_id != project_id:
+        raise ValueError("an arbiter key names the one question it recommends on: no such "
+                         "item in this project")
+    if not waits_svc.is_decision_wait(question):
+        raise ValueError(f"{question.key} is not a decision wait")
+    decision = question.decision if isinstance(question.decision, dict) else {}
+    if question.status == "done" or decision.get("answer"):
+        raise ValueError(f"{question.key} is already answered")
+    about = [question] + list(db.scalars(select(Item).join(Link, Link.a == Item.id).where(
+        Link.type == "dependency", Link.b == question.id)).all())
+    outside = next((it for it in about if outside_review.filed_by_request_review(it)), None)
+    if outside is not None:
+        raise Refused(403, f"{question.key} is about {outside.key}, work built outside the "
+                      "fleet (request_review); its question goes to a person, never to the "
+                      "arbiter", rule_id=ARBITER_OUTSIDE_WORK_RULE,
+                      hint="leave the question for a person to answer")
+    return seat, question
+
+
 def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
-                   wave: str, label: str = "", also: Sequence[str] = ()) -> tuple:
+                   wave: str, label: str = "", also: Sequence[str] = (),
+                   session_id: str | None = None, asking_key=None,
+                   review_seat: str = "", review_item: str = "",
+                   arbiter_seat: str = "", question: str = "") -> tuple:
     """A credential narrowed to a role — or to SEVERAL — and tagged to this wave.
+
+    `session_id` is the signed-in session that asked and becomes the key's owner.
+    `asking_key` is the API key that asked instead (GRPH-2779): the mint copies that key's
+    owner, and stays inside what that key itself holds (`_check_fleet_mint_within`).
 
     `roles` is the ceiling from D2, so an agent on this key cannot register into a role
     outside it however its client is configured. The wave tag is what lets "End wave" revoke
@@ -6830,9 +7629,42 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     # which reads as them not existing rather than as a missing grant — the same argument the
     # single-role case makes, applied to the ceiling instead of to the role.
     tiers = ["fleet", "prd"] if any(r in ("planner", ALL_IN_ONE) for r in wanted) else []
+    # GRPH-3087. A key bound to one review-only seat and one item. Checked before the owner
+    # and the bounds so a malformed binding is named whatever else the caller asked for.
+    seat = bound_item = None
+    if (review_seat or "").strip() or (review_item or "").strip():
+        seat, bound_item = _review_seat_binding(
+            db, project_id=project_id, seat_ref=review_seat, item_ref=review_item,
+            role=role, also=also, user_id=user_id, asking_key=asking_key)
+    # GRPH-3109. A key bound to one seat and one question: the arbiter's key.
+    arbiter = bound_question = None
+    if (arbiter_seat or "").strip() or (question or "").strip():
+        if seat is not None:
+            raise ValueError("a key binds a review seat or an arbiter seat, not both")
+        arbiter, bound_question = _arbiter_binding(
+            db, project_id=project_id, seat_ref=arbiter_seat, question_ref=question,
+            role=role, also=also, user_id=user_id, asking_key=asking_key)
+    if asking_key is not None:
+        # Every refusal comes before anything is minted. The owner first: a key from before
+        # owners is told to sign in whatever else it asked for.
+        owner_kind, owner_id, session_id = _fleet_mint_owner(asking_key)
+        _check_fleet_mint_within(asking_key, wanted, scopes)
+    else:
+        owner_kind, owner_id = ("session" if session_id else None), session_id
     row, plaintext = generate_api_key(
         db, user_id, label or f"fleet {'+'.join(dict.fromkeys(wanted))}", scopes, project_id,
-        FLEET_KEY_DAYS, tool_tiers=tiers, origin="fleet")
+        FLEET_KEY_DAYS, tool_tiers=tiers, origin="fleet", commit=False,
+        owner_kind=owner_kind, owner_id=owner_id, session_id=session_id)
+    if asking_key is not None:
+        # The two bounds that are carried rather than refused, because carrying them still
+        # mints a key that does what was asked. A key limited to one PRD mints a key limited
+        # to the same PRD (GRPH-1973), and a key that ends sooner than a day mints one that
+        # ends with it.
+        row.prd_id = asking_key.prd_id
+        ends = asking_key.expires_at
+        if ends is not None:
+            ends = ends if ends.tzinfo else ends.replace(tzinfo=timezone.utc)
+            row.expires_at = min(row.expires_at, ends)
     # `all-in-one` mints an UNNARROWED credential — all three roles — which is what makes an
     # agent registering on it unrestricted. It is still wave-tagged, so "End wave" sweeps it
     # like any other: the posture differs, the lifecycle does not.
@@ -6842,6 +7674,12 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
     # a client config silently narrows the posture picked in the UI.
     row.posture = POSTURE_SINGLE if role == ALL_IN_ONE else None
     row.fleet_wave = wave
+    if seat is not None:
+        row.review_seat_id = seat.id
+        row.review_item_id = bound_item.id
+    if arbiter is not None:
+        row.arbiter_seat_id = arbiter.id
+        row.arbiter_question_id = bound_question.id
     db.commit()
     db.refresh(row)
     return row, plaintext
@@ -7145,9 +7983,61 @@ def consume_enrolment(db: Session, *, code: str, project_id: str, api_key) -> En
     if seat_role != ALL_IN_ONE and seat_role not in allowed:
         raise EnrolmentError(
             f"this credential is eligible for {', '.join(allowed)}; the seat grants "
-            f"{seat_role!r}. Mint a credential for that role, or issue a "
-            f"{allowed[0]!r} seat")
+            f"{seat_role!r}. Mint a credential for that role"
+            + (f", or issue a {allowed[0]!r} seat" if allowed else ""))
     return row
+
+
+#: The capability fields a supervisor may record for the child it launches (GRPH-3117).
+LAUNCH_FIELDS = ("vendor", "model", "tier", "effort")
+
+
+def _key_minted_seat(db: Session, api_key, seat: Enrolment) -> bool:
+    """Whether `api_key` is the seat's MINTER's credential (GRPH-3117).
+
+    Narrower than `_key_supervises_seat`: a key that only shares the seat's wave is not its
+    minter. A seat a person issued has no minting agent, so it is that person's own keys
+    with planner in their ceiling. A review-seat key is the child's, never the minter's.
+    """
+    if getattr(api_key, "review_seat_id", None):
+        return False
+    key_project = getattr(api_key, "project_id", None)
+    if key_project and key_project != seat.project_id:
+        return False
+    if seat.minted_by:
+        minter = db.get(Agent, seat.minted_by)
+        key_id = getattr(api_key, "id", None)
+        return bool(key_id and minter is not None and minter.api_key_id == key_id)
+    user = getattr(api_key, "user_id", None)
+    return bool(user and seat.issued_by == user and "planner" in eligible_roles(api_key))
+
+
+def record_seat_launch(db: Session, api_key, *, code: str, launched: dict) -> dict:
+    """Record what the supervisor is about to start on this seat (GRPH-3117).
+
+    Kept on the SEAT because no agent row exists yet; `register_agent` lays it over what the
+    child declares. A second record before registration replaces the first: a failover starts
+    the same seat on another model. After registration it is refused, so a run's identity
+    cannot be rewritten once work is attributed to it.
+
+    An unknown code and somebody else's seat are the same 404: a refusal must not confirm
+    that a seat exists.
+    """
+    seat = db.scalar(select(Enrolment).where(Enrolment.code_hash == _hash_code(code)))
+    if seat is None or not _key_minted_seat(db, api_key, seat):
+        raise ObservationError(404, "no such seat")
+    state = enrolment_state(seat)
+    if state != "unused":
+        raise ObservationError(409, f"that seat is already {state}; a launch is recorded "
+                                    "before the child registers")
+    kept = {}
+    for field in LAUNCH_FIELDS:
+        value = str(launched.get(field) or "").strip()
+        if value and value.lower() != UNDECLARED:
+            kept[field] = value
+    seat.launched = kept or None
+    db.flush()
+    return {"seat_id": seat.id, "launched": kept}
 
 
 def list_enrolments(db: Session, project_id: str | None = None,
@@ -7197,6 +8087,10 @@ def list_credentials(db: Session, project_id: str | None = None) -> list[dict]:
     `wave` distinguishes a wave artifact from somebody's long-lived credential — the same
     distinction End wave makes, surfaced so a human can see it before pressing anything.
     Never returns key material: `prefix` is the display fragment already stored.
+
+    `last_used` is None for a key nothing has authenticated with yet; `created_at` is what a
+    reader ranks such a key by. `gban keys` shows the 20 most recently active from the pair
+    (GRPH-3092): without them every key tied and the list was the 20 newest, used or not.
     """
     from app.models import ApiKey
 
@@ -7222,7 +8116,20 @@ def list_credentials(db: Session, project_id: str | None = None) -> list[dict]:
         "roles": list(r.roles or []),
         "agents": agents_by_key.get(r.id, 0),
         "expires_at": r.expires_at.isoformat() if r.expires_at else None,
+        "created_at": _utc_stamp(r.created_at),
+        "last_used": _utc_stamp(r.last_used),
     } for r in rows]
+
+
+def _utc_stamp(when: datetime | None) -> str | None:
+    """An ISO timestamp with the UTC offset written out, whichever engine read the column.
+
+    SQLite hands a timezone column back naive and Postgres hands it back aware. Two stamps
+    of one list are ranked as text by the reader, so they are written in one form.
+    """
+    if when is None:
+        return None
+    return _aware(when).astimezone(timezone.utc).isoformat(timespec="microseconds")
 
 
 def live_waves(db: Session, project_id: str | None = None) -> list[str]:
@@ -7270,9 +8177,17 @@ def revoke_expired_keys(db: Session, *, project_id: str) -> int:
                              ApiKey.expires_at.isnot(None))).all()
         if r.expires_at and (r.expires_at.replace(tzinfo=timezone.utc)
                              if r.expires_at.tzinfo is None else r.expires_at) <= now]
+    from app.security.apikey import mark_revoked
+
     for r in rows:
-        r.revoked = True
+        # A fixed expires_at passing is not idleness: nothing measured use here (GRPH-2780).
+        mark_revoked(r, "expiry")
     db.commit()
+    # GRPH-2632: a dead credential must not leave live GitHub tokens behind (owner decision 7).
+    from app.services import drains as drains_svc
+
+    for r in rows:
+        drains_svc.revoke_github_tokens_for_key(db, r.id)
     return len(rows)
 
 
@@ -7386,14 +8301,24 @@ def end_wave(db: Session, *, project_id: str | None, wave: str | None = None) ->
         # role it named is moot now. The session_expired directive needs no seeding here — it
         # is derived from the seat, so revoking the seat below IS the notification.
         a.role_acked_at = a.role_assigned_at
+    from app.security.apikey import mark_revoked
+
     for k in keys:
-        k.revoked = True
+        # The wave ended; no person pressed Revoke on these rows (GRPH-2780).
+        mark_revoked(k, "wave_ending")
     for s in seats:
         s.revoked = True
     db.commit()
+    # GRPH-2632: revoke every GitHub token minted on the wave's credentials, so a lost host's
+    # token dies with the credential rather than living out its hour (owner decision 7).
+    from app.services import drains as drains_svc
+
+    github_tokens_revoked = sum(
+        drains_svc.revoke_github_tokens_for_key(db, k.id)["revoked"] for k in keys)
     _record_claim_release_events(db, cleared, "end_wave")
     return {"keys_revoked": len(keys), "seats_revoked": len(seats), "agents": len(agents),
-            "leases_released": len(released), "reservations_released": reservations}
+            "leases_released": len(released), "reservations_released": reservations,
+            "github_tokens_revoked": github_tokens_revoked}
 
 
 def retire_wave(db: Session, *, minter_id: str, project_id: str | None,
@@ -7623,6 +8548,54 @@ def review_queue(db: Session, project_id: str | None = None) -> list[dict]:
             "needs_human": bool(needs) and not any(needs <= have for have in live_tools[it.project_id]),
         })
     return out
+
+
+def review_siblings(db: Session, project_id: str | None = None) -> dict:
+    """What builds beside a review, and which reviews wait on a conflicted rebase (GRPH-2844).
+
+    `building`: items being built on a file an item in review also declares, one row per
+    pair, with the files (P143 "Telemetry"). Since GRPH-2841 a review stops no such build, so
+    the pair is work that will be rebased when the review merges. Paths compare by the rule
+    the partition uses (`areas_collide`), without the project's shared files.
+    `undeclared`: items in either state with no touchpoint. Whether they share a file is not
+    known, so they are named: an empty `building` beside them is not "nothing overlaps".
+    `rechecks`: items in review whose last conflicted rebase no sign-off has answered yet
+    (`recheck_brief`), with the hunks. `recheck_only` False means no sign-off attests the
+    head the rebase started from, so that review is a full one.
+    """
+    from app.services import rule_toggles
+
+    stmt = select(Item).where(Item.status.in_(("in_progress", "review")))
+    if project_id:
+        stmt = stmt.where(Item.project_id == project_id)
+    rows = list(db.scalars(stmt.order_by(Item.sort_order, Item.number)).all())
+    shared = {p: rule_toggles.shared_file_patterns(db, p) for p in {r.project_id for r in rows}}
+    reviews = [r for r in rows if r.status == "review"]
+    building = []
+    for it in rows:
+        if it.status != "in_progress":
+            continue
+        for other in reviews:
+            if other.project_id != it.project_id or (
+                    it.repo and other.repo and it.repo != other.repo):
+                continue
+            files = areas_collide(list(it.touchpoints or []), list(other.touchpoints or []),
+                                  shared=shared[it.project_id])
+            if files:
+                building.append({"id": it.id, "key": it.key, "title": it.title,
+                                 "builder": it.claimed_by or None,
+                                 "review_id": other.id, "review_key": other.key,
+                                 "files": sorted(set(files))})
+    rechecks = []
+    for it in reviews:
+        brief = recheck_brief(it)
+        if brief is None:
+            continue
+        rechecks.append({"id": it.id, "key": it.key, "title": it.title,
+                         "commit": brief["commit"], "recheck_only": brief["recheck_only"],
+                         "hunks": [items_svc.hunk_label(h) for h in brief["hunks"]]})
+    return {"building": building, "rechecks": rechecks,
+            "undeclared": [it.key for it in rows if not it.touchpoints]}
 
 
 def cluster_board(db: Session, project_id: str | None = None) -> list[dict]:
@@ -7977,10 +8950,13 @@ def park(db: Session, attempt, *, agent_id: str | None = None,
 #: another item's commits, so the supervisor pushed the tip under a free name. The one
 #: kind that re-points `item.branch`: the PR, the review and the CI attestation all read
 #: that field, and left on the old name they would read the other item's work.
+#: GRPH-2839 adds two for a block: `block_held` (it reached `review` with a piece unfinished,
+#: and goes back to `in_progress` as `undeclared_held` does) and `block_pieces` (the commits
+#: that delivered each piece, for its reviewer).
 OBSERVATION_KINDS = ("cut_from", "pr_opened", "salvage", "withheld", "merged_trunk",
                      "behind_conflict", "undeclared_warned", "undeclared_held",
                      "rule_would_have", "unpushed", "build_outcome", "moved",
-                     "changed_symbols")
+                     "changed_symbols", "block_held", "block_pieces")
 
 #: The prefix of a `moved` note (GRPH-2479), followed by the new branch in backticks.
 BRANCH_MOVED_MARKER = "gbfleet: branch moved to "
@@ -8166,6 +9142,20 @@ def check_seats(db: Session, api_key, codes: Sequence[str]) -> dict:
     return {"kind": "seats", "checked": out, "ok": all(r["ok"] for r in out)}
 
 
+def _review_seat_check(db: Session, api_key, codes: Sequence[str]) -> dict:
+    """`check_seats` for a review-seat key (GRPH-3087): its own seat is ok, any other
+    code answers `unknown seat`, the same as a code nobody minted."""
+    out: list[dict] = []
+    for index, code in enumerate(c.strip() for c in codes if (c or "").strip()):
+        seat = db.scalar(select(Enrolment).where(Enrolment.code_hash == _hash_code(code)))
+        if seat is not None and seat.id == api_key.review_seat_id:
+            out.append({"index": index, "seat": seat.code_prefix, "ok": True,
+                        "minted_by": seat.minted_by})
+        else:
+            out.append({"index": index, "seat": "", "ok": False, "reason": "unknown seat"})
+    return {"kind": "seats", "checked": out, "ok": all(r["ok"] for r in out)}
+
+
 def seat_supervision_warning(api_key) -> str | None:
     """Why no supervisor will be able to record this key's seats, or None (GRPH-1648).
 
@@ -8252,9 +9242,18 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
         if not _CUT_BASE.fullmatch(sha):
             raise ObservationError(
                 422, "cut_from base must be 7–40 lowercase hex characters")
+        beyond = (reason or "").strip()
+        if beyond:
+            # GRPH-2832. The branch head is not the base: a resume, holding commits beyond
+            # it. Saying it carries none of the item's work was the opposite of the fact.
+            # The base sha still follows the marker first, so `cut_from_commits` reads it.
+            return {"kind": "note", "detail": (
+                f"{items_svc.CUT_FROM_MARKER}{sha} (`{branch}`) — the base; the branch "
+                f"holds commit(s) beyond it: {beyond}"
+            )}
         return {"kind": "note", "detail": (
             f"{items_svc.CUT_FROM_MARKER}{sha} (`{branch}`) — the base, which "
-            "carries none of this item's work"
+            f"{items_svc.CUT_EMPTY}"
         )}
     if kind == "pr_opened":
         link = (url or "").strip()
@@ -8315,6 +9314,12 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
         if not why:
             raise ObservationError(422, "undeclared_held names the files outside touchpoints")
         return {"kind": "note", "detail": f"gbfleet: `{branch}` held from review — {why}"}
+    if kind in ("block_held", "block_pieces"):
+        why = (reason or "").strip()
+        if not why:
+            raise ObservationError(422, f"{kind} names the block's pieces")
+        said = "held from review" if kind == "block_held" else "block pieces"
+        return {"kind": "note", "detail": f"gbfleet: `{branch}` {said} — {why}"}
     if kind == "changed_symbols":
         paths = _changed_symbol_paths(reason)
         if not paths:
@@ -8365,7 +9370,8 @@ def _send_back_behind(db: Session, item: Item, *, branch: str, reason: str) -> N
 GATE_DIRECTIVES = "gate_directives"
 
 
-def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str) -> None:
+def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str,
+                     gate: str = "touchpoint_gate", then: str = "") -> None:
     """Take a `review` item whose branch the touchpoint gate refused back to `in_progress`
     (GRPH-1591), and tell its builder why.
 
@@ -8379,7 +9385,9 @@ def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str) -> No
     already exited is resumed on this branch with the files named rather than rebuilt. A
     `done` item is left alone, as `_send_back_behind` leaves it.
 
-    The directive rides the agent's outbox (`collect_directive`), delivered once.
+    The directive rides the agent's outbox (`collect_directive`), delivered once. `gate` and
+    `then` are its type and next step for the other gate that holds this way, an unfinished
+    block (GRPH-2839).
     """
     if item.status == "done":
         return
@@ -8399,11 +9407,12 @@ def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str) -> No
     caps = dict(agent.capabilities or {})
     queued = [d for d in (caps.get(GATE_DIRECTIVES) or []) if d.get("item") != item.key]
     queued.append({
-        "type": "touchpoint_gate",
+        "type": gate,
         "item": item.key,
         "branch": branch,
         "reason": reason,
-        "next": (f"{item.key} is back in_progress and no PR was opened: remove the named "
+        "next": then or (
+                 f"{item.key} is back in_progress and no PR was opened: remove the named "
                  "file(s) from the branch and commit, or declare them with "
                  f"update_item(id=\"{item.key}\", touchpoints=[...]) and a note; then run "
                  "`gbfleet check-touchpoints` and move it to review again"),
@@ -8544,7 +9553,7 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
                        reason: str | None = None, agent_id: str | None = None,
                        seats: Sequence[str] | None = None, rule_id: str | None = None,
                        outcome: str | None = None,
-                       diff: dict | None = None) -> dict:
+                       diff: dict | None = None, pieces: list | None = None) -> dict:
     """Record one supervisor fact on an item this credential's wave cut.
 
     `kind="seats"` writes nothing: it is the start-up check (`check_seats`, GRPH-1648),
@@ -8557,6 +9566,14 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
     """
     from app.security import authz
 
+    if getattr(api_key, "review_seat_id", None):
+        # GRPH-3087. A review-seat key posts here only the start-up seat check `gbfleet up`
+        # runs before it starts its child, and only its own seat answers ok.
+        if kind != "seats":
+            raise ObservationError(
+                403, "this credential is limited to one review seat and one item; it "
+                "records no supervisor fact")
+        return _review_seat_check(db, api_key, seats or [])
     if not _supervisor_wave_key(api_key):
         raise ObservationError(
             403,
@@ -8583,6 +9600,14 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
     if kind == "lease":
         return _record_lease(
             db, item, branch=cleaned, agent_id=agent_id, commit=commit)
+    if kind == "pieces":
+        # GRPH-2840. Attempts at a block's pieces, kept on the pieces and not as a receipt.
+        from app.services import pieces as pieces_svc
+        try:
+            told = pieces_svc.report(db, item, pieces or [])
+        except pieces_svc.PieceError as exc:
+            raise ObservationError(422, str(exc)) from exc
+        return {"item_id": item.key, "kind": kind, "recorded": True, **told}
     if kind in OBSERVATION_KINDS and not cleaned:
         raise ObservationError(422, "an observation names the branch")
     receipt = _observation_receipt(
@@ -8593,6 +9618,11 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
         _send_back_behind(db, item, branch=cleaned, reason=(reason or "").strip())
     if kind == "undeclared_held":
         _hold_undeclared(db, item, branch=cleaned, reason=(reason or "").strip())
+    if kind == "block_held" and item.status == "review":
+        _hold_undeclared(
+            db, item, branch=cleaned, reason=(reason or "").strip(), gate="block_gate",
+            then=(f"{item.key} is back in_progress and no PR was opened: finish the named "
+                  "piece(s), then move it to review again"))
     if kind == "changed_symbols":
         # GRPH-2609. Union only. The declared file touchpoint stays: this records what
         # the diff changed, and it does not shrink the reservation (that is a later item).

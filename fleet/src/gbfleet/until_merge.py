@@ -18,6 +18,7 @@ from . import drain_outcome as outcome_mod
 from . import worktree as wt_mod
 from . import observe
 from . import waits as wait_mod
+from . import warm as warm_mod
 from . import watchdog as watchdog_mod
 from . import watcher as watcher_mod
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
@@ -441,10 +442,9 @@ def ci_run_in_progress(repo: Path, row: dict, logged: set | None = None) -> str:
     if pr_head and pr_head not in wanted:
         wanted.append(pr_head)
     try:
-        done = subprocess.run(
-            ["gh", "run", "list", "--branch", branch, "--limit", "50",
-             "--json", "databaseId,status,name,headSha"],
-            cwd=str(repo), capture_output=True, text=True, timeout=60)
+        from . import propose
+        done = propose._gh(repo, "run", "list", "--branch", branch, "--limit", "50",
+                           "--json", "databaseId,status,name,headSha")
         if done.returncode != 0:
             return ""
         runs = json.loads(done.stdout or "[]")
@@ -577,8 +577,20 @@ def _no_change_needed(row: dict) -> bool:
     return any(phrase in text for phrase in _NO_CHANGE_PHRASES)
 
 
+#: Phrases GitHub adds when it could not resolve the head ref at all (GRPH-2819). The
+#: same reply also says "No commits between", which is then not evidence of an empty
+#: branch: the push may not be visible yet. Such a failure is a PR wait, not a release.
+_UNRESOLVED_HEAD_PHRASES = (
+    "head sha can't be blank",
+    "head ref must be a branch",
+)
+
+
 def _no_commits_between(reason: str) -> bool:
-    return "no commits between" in (reason or "").lower()
+    text = (reason or "").lower()
+    if any(phrase in text for phrase in _UNRESOLVED_HEAD_PHRASES):
+        return False
+    return "no commits between" in text
 
 
 def _ref_readable(repo: Path, ref: str) -> bool:
@@ -939,8 +951,61 @@ def _linked_pr_is_superseded(repo: Path, row: dict, branch: str) -> bool:
     return True
 
 
+#: Tail of the blocker `block_unpushable` writes (GRPH-2824). The server reads it too
+#: (`delegation.PUSH_HOLD_MARK`): this block is about the drain's token, so it does not end
+#: the builder's attempt as a failure.
+PUSH_HOLD_MARK = "[gbfleet push hold]"
+
+#: What the server's `unpushed` note says (`fleet._observation_receipt`).
+_UNPUSHED_NOTE = "was never pushed and the push failed"
+
+
+def push_hold_text(detail: str, remedy: str) -> str:
+    """The blocker a person reads when the token may not push the branch."""
+    return f"needs a person: {detail}; {remedy} {PUSH_HOLD_MARK}"
+
+
+def block_unpushable(client, item: str, branch: str, reason: str, agent_id: str = "") -> bool:
+    """Block `item` when `reason` is a push refused for workflow scope (GRPH-2824).
+
+    True when the block landed. The token is refused the same way on every retry, so a PR
+    wait never ends and a bounce sends back work that is not at fault. False for any other
+    refusal, and when the write was refused: the caller then reports it as before.
+    """
+    from . import doctor
+    probe = doctor.explain_push(1, reason)
+    if probe.cause != doctor.PUSH_WORKFLOW_SCOPE or client is None or not item:
+        return False
+    args: dict = {
+        "id": item,
+        "status": "blocked",
+        "blocker": push_hold_text(probe.detail, probe.remedy),
+        "evidence": [{"kind": "note", "detail": (
+            f"gbfleet: blocked, `{branch}` could not be pushed ({probe.cause}): "
+            f"{probe.detail}; {probe.remedy}. Not returned to the author.")}],
+    }
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        client.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("push_refused_unrecorded", item=item, branch=branch,
+                     detail=f"{item}: {probe.detail}; block refused: {exc}")
+        return False
+    observe.emit("push_refused_blocked", item=item, branch=branch, cause=probe.cause,
+                 detail=f"{item}: {branch} not pushed: {probe.detail}; {probe.remedy}")
+    return True
+
+
+def _refused_before(row: dict, branch: str) -> bool:
+    """Whether the row carries an `unpushed` note for `branch`, from this drain or another."""
+    return any(f"`{branch}` {_UNPUSHED_NOTE}" in str(entry.get("detail") or "")
+               for entry in row.get("evidence") or [] if isinstance(entry, dict))
+
+
 def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planner,
-                           logged: set, rows_moved: dict | None = None) -> str:
+                           logged: set, rows_moved: dict | None = None,
+                           refused: bool = False) -> str:
     """Push `branch` when it exists only in this clone (GRPH-1891). "" when fine, else why not.
 
     `gh pr create` on an unpushed branch dies with `Head ref must be a branch`, and the
@@ -955,19 +1020,32 @@ def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planne
     A push the remote refuses because the name carries another item's commits (GRPH-2479)
     is moved to a free name, the item's branch is pointed there, and the new name is put
     in `rows_moved[item]` so the caller proposes it instead of the other item's ref.
+
+    `refused` says an earlier push of this branch was refused. Until the remote is seen to
+    have the branch, that stands: a remote that did not answer, or a clone without the
+    branch, is not a reason to run `gh pr create` on it (GRPH-2824).
     """
     if rows_moved is None:
         rows_moved = {}
+    attempt_key = ("push_refused", item, branch)
+    refused = refused or attempt_key in logged
+    standing = (f"branch {branch} is not known to be on the remote and its last push was "
+                "refused") if refused else ""
+    pushed = None
     try:
-        if not wt_mod.branch_exists(repo, branch):
+        here = wt_mod.branch_exists(repo, branch)
+        if not here and not refused:
             return ""
         remote = wt_mod.remote_name(repo, branch)
         if not remote.known:
-            return ""
+            return standing
+        if not here:
+            return "" if remote.exists else standing
         # GRPH-2479. A name on the remote is not the same as this branch on the remote:
         # `create` reserves the name at the base, and another clone may have pushed its
         # own item under it. Only a remote tip that IS this tip needs no push.
         if remote.exists and remote.sha == _tip(repo, branch):
+            logged.discard(attempt_key)
             return ""
         pushed = wt_mod.push_branch(repo, branch, base)
         if pushed.rejected and item:
@@ -977,10 +1055,16 @@ def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planne
                     _record_moved(planner, item, branch, moved, repo, logged)
                     rows_moved[item] = moved.branch
                 return ""
+            if wt_mod.needs_workflow_scope(moved.reason):
+                pushed = moved
     except (OSError, subprocess.SubprocessError, wt_mod.GitError):
-        return ""
+        # A push that was refused stays refused when the move to a free name raised.
+        if pushed is None:
+            return standing
     if pushed.ok or pushed.skipped:
+        logged.discard(attempt_key)
         return ""
+    logged.add(attempt_key)
     why = (pushed.reason or "").strip() or "the push failed"
     key = ("unpushed", item, branch)
     if planner is not None and item and key not in logged:
@@ -1041,8 +1125,12 @@ def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
             ready.append(row)
             continue
         moved: dict = {}
-        unpushed = _publish_if_local_only(repo, branch, base, item, planner, logged, moved)
+        unpushed = _publish_if_local_only(repo, branch, base, item, planner, logged, moved,
+                                          refused=_refused_before(row, branch))
         if unpushed:
+            # GRPH-2824. Out of `review`, so neither a wait nor a reviewer: a person acts.
+            if block_unpushable(planner, item, branch, unpushed, agent_id):
+                continue
             _note_pr_wait(logged, item, unpushed)
             waiting.append(row)
             continue
@@ -1286,11 +1374,10 @@ def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
     from .supervisor import _branch_head
     if not branch or not _forge_remote(repo) or not propose.find():
         return False
-    try:
-        auth = propose._gh(repo, "auth", "status")
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if auth.returncode != 0:
+    # A confirmed login is cached for the run; a refusal or an unread probe asks
+    # again, so one blip does not refuse this opener for the rest of the drain
+    # (GRPH-2635).
+    if wt_mod.gh_logged_in(repo) is not True:
         return False
     base = (base or "").strip()
     if not base:
@@ -1321,6 +1408,46 @@ def _open_pr_for_uncovered_head(repo: Path, row: dict, branch: str, head: str,
     return True
 
 
+def _uncovered_wait(repo: Path) -> str:
+    """Why no PR could be opened for an uncovered head: the GitHub limit with its reset
+    when that is what stopped it, else that this box cannot open one (GRPH-3143)."""
+    held = ""
+    if _forge_remote(repo):
+        held = wt_mod.gh_hold(repo, limit="rest")
+        if not held and wt_mod.gh_logged_in(repo) is None:
+            held = wt_mod.gh_hold(repo)
+    return held or "this box cannot open one"
+
+
+def _unpushed_tip_past(repo: Path | None, branch: str, head: str) -> str:
+    """The branch tip when it descends strictly past `head`, else "" (GRPH-2777, GRPH-2920).
+
+    That tip is work the remote does not carry yet: a rework the builder committed and
+    handed back unpushed, or the supervisor's merge of the base before it proposes. A CI
+    verdict on `head` is the older head's, never the tip's.
+    """
+    head = (head or "").strip()
+    if repo is None or not branch or not head:
+        return ""
+    tip = _tip(repo, branch)
+    if not tip or _same_tip(tip, head) or not wt_mod.is_ancestor(repo, head, tip):
+        return ""
+    return tip
+
+
+def _wait_on_unpushed_tip(item: str, tip: str, red_head: str, job: str,
+                          logged: set) -> None:
+    """Log once per tip that a red on an older head is not charged to the tip (GRPH-2920)."""
+    key = ("review_waits_on_ci", item, tip)
+    if key in logged:
+        return
+    logged.add(key)
+    observe.emit("review_waits_on_ci", item=item, commit=tip, detail=(
+        f"{item}: branch tip {tip[:12]} is ahead of {red_head[:12]}, the head CI failed at "
+        f"({job or 'unknown check'}); that red is the old head's and is not charged to "
+        "this item — no reopen and no reviewer until the tip is pushed and CI answers it"))
+
+
 def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
                  logged: set, *, repo: Path | None = None, branch: str = "",
                  planner: Graphban | None = None,
@@ -1334,6 +1461,11 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
       back to its builder and no reviewer starts;
     - nothing yet on the head: `pending`, so the row waits on CI, logged once per head as
       `review_waits_on_ci` naming what GitHub read;
+    - `pending` too when the local branch has moved past the head GitHub names
+      (GRPH-2777): after a bounce, that head's `suite_green` is the bounced build's
+      attestation, and the rework (or the supervisor's merge before proposing) is
+      local-only. The wait names the tip; nothing is opened or bounced here, because
+      the rework's supervisor is still proposing;
     - `needs_pr`: GitHub named no head, the branch tip (or the newest build-outcome
       note) is a commit no attestation covers, and this box cannot open a PR for it.
       Logged once per head as `review_waits_on_pr`. The item is not reopened.
@@ -1356,7 +1488,30 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
         head = watcher_mod.review_head(row, tip=tip)
     if ledger == "red":
         m = _LEDGER_JOBS.search(detail)
-        return "red", head, (m.group(1).strip() if m else "") or job or "suite_green"
+        jobs = (m.group(1).strip() if m else "") or job or "suite_green"
+        # GRPH-2920. The red is on the head GitHub names; a tip past it is a rework the
+        # remote does not carry yet. Reopening now charges the old head's red to it.
+        past = _unpushed_tip_past(repo, branch, github_head)
+        if past:
+            _wait_on_unpushed_tip(item, past, github_head, jobs, logged)
+            return "pending", past, jobs
+        return "red", head, jobs
+    if (ledger == "green" and github_head and tip
+            and not _same_tip(tip, github_head)
+            and wt_mod.is_ancestor(repo, github_head, tip)):
+        # GRPH-2777. The branch descends past the head GitHub names: a bounce's rework,
+        # or the supervisor's merge before proposing, is local-only. The green is the
+        # old head's attestation and never answers for this work. Wait for the tip to
+        # be pushed and attested; opening a PR or bouncing here would race the rework's
+        # supervisor, which is still proposing.
+        key = ("review_waits_on_ci", item, tip)
+        if key not in logged:
+            logged.add(key)
+            observe.emit("review_waits_on_ci", item=item, commit=tip, detail=(
+                f"{item}: branch tip {tip[:12]} is ahead of the attested head "
+                f"{github_head[:12]}; that suite_green is the old head's — no reviewer "
+                "until the tip is pushed and CI attests it"))
+        return "pending", tip, job
     if ledger != "waiting":
         return state, head, job
     # A head_commit with no tip is the row's own head (a push GitHub has not named
@@ -1372,7 +1527,7 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
                 repo, row, branch, head, base, planner, logged):
             _note_pr_wait(
                 logged, item,
-                f"no pull request for {head[:12]}; this box cannot open one",
+                f"no pull request for {head[:12]}; {_uncovered_wait(repo)}",
                 head=head)
             return "needs_pr", head, job
         # The PR exists now. Read it before the wait. A `gh pr view` before this
@@ -1419,7 +1574,8 @@ def _bounce_review(planner, item: str, head: str, reason: str, agent_id: str,
     if planner is None or not item:
         return False
     # Absent kind is stored as NULL and left out of the review gate rows (GRPH-2369).
-    args: dict = {"id": item, "reason": reason, "kind": "defect"}
+    args: dict = {"id": item, "reason": reason, "kind": "defect",
+                  "failure_class": "delivery"}
     if agent_id:
         args["agent_id"] = agent_id
     try:
@@ -1491,7 +1647,8 @@ def _release_if_ci_will_not_run(
 def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                  planner: Graphban | None = None,
                  agent_id: str = "",
-                 base: str = "") -> tuple[list[dict], list[dict], list[dict]]:
+                 base: str = "",
+                 observed: dict[str, tuple[str, str]] | None = None) -> tuple[list[dict], list[dict], list[dict]]:
     """Split unheld review rows into (spawnable, waiting on CI, blocked on red CI) (GRPH-1392).
 
     A reviewer cannot `sign_off` until CI has attested the head, so a spawn against pending
@@ -1548,6 +1705,8 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                     planner=planner, agent_id=agent_id,
                     allow_no_run=ledger_state == "waiting" and not github_pending,
                     run_open=github_pending):
+                if observed is not None and item in observed:
+                    observed[item] = ("blocked", head)
                 blocked.append(row)
                 continue
         if state in ("green", "unknown"):
@@ -1561,6 +1720,10 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                 row, item, state, head, job, logged,
                 repo=repo, branch=branch, planner=planner, base=base,
                 agent_id=agent_id)
+        # Reuse the exact result after the ledger gate, for the original
+        # scope only. A staff-every-row addition must not join this queue.
+        if observed is not None and item in observed:
+            observed[item] = (state, head)
         if state == "bounced":
             blocked.append(row)
             continue
@@ -1583,14 +1746,28 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
             _take_external_red(row, item, head, job, logged, planner, agent_id,
                                ready, waiting, blocked)
             continue
+        if state == "red" and (past := _unpushed_tip_past(repo, branch, head)):
+            # GRPH-2920. GitHub's red is on the remote head; the item reached review on a
+            # newer local tip nobody has pushed yet. Wait for that tip by name: only a red
+            # on the head under review sends the item back.
+            _wait_on_unpushed_tip(item, past, head, job, logged)
+            waiting.append(row)
+            continue
         if state == "red":
             key = ("review_ci_red", item, head)
             if key not in logged:
                 logged.add(key)
                 observe.emit("review_ci_red", item=item, commit=head, job=job,
                              detail=f"{item}: CI failed at {head[:12]}: {job}")
+            job_logs: dict = {}  # read each job's log once across both probes below
+            if planner is not None and _take_attestation_failure(
+                    planner, repo, branch, item, head, logged, job_logs, agent_id):
+                # GRPH-3025: scans passed, the box refused the receipt. Not the branch's fault.
+                # Asked first: its `Bad Gateway` also reads as a transport flake.
+                waiting.append(row)
+                continue
             if planner is not None and _rerun_transport_flake(
-                    repo, branch, item, head, logged):
+                    repo, branch, item, head, logged, job_logs):
                 # GRPH-1501: the check could not run; it was rerun, so wait for it.
                 waiting.append(row)
                 continue
@@ -1639,16 +1816,49 @@ def read_job_log(repo: Path, job_id: str) -> subprocess.CompletedProcess:
     return got
 
 
-def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
+#: The step's own message when the scanners passed and only the attestation write failed
+#: (`scan_ci._attest_error`, GRPH-3025). It is the box that failed, not the branch.
+#: Matches the message body: the job log prints `##[error]<message>` and drops the `title=`.
+#: `scans were clean;` is required. The step prints the rest of the line for a run whose scans
+#: did NOT pass too, and exits before it names the finding.
+_ATTEST_WRITE_FAILURE = re.compile(
+    r"scans were clean; the attestation write to the box .*This is not a scan finding")
+#: Reruns of an attestation-write failure per head before the item is held, not bounced.
+ATTEST_RERUN_LIMIT = 3
+
+
+def transport_flake_jobs(repo: Path, branch: str, logs: dict | None = None,
+                         names: dict | None = None) -> list[str]:
     """Job ids of failed checks whose log shows a transport error and no test failure.
 
     GRPH-1501: a check that could not talk to the server did not run, which is not a fail.
     A log with any pytest `FAILED` or `ERROR <nodeid>` line is a real failure and is never listed.
+    `names`, when given, is filled with each listed id's `check_name`.
+    """
+    return _red_jobs_matching(repo, branch, _TRANSPORT_ERROR, logs=logs, names=names)
+
+
+def check_name(check: dict) -> str:
+    """A check's name as it stays across run attempts: workflow and job name (GRPH-3028).
+
+    A rerun opens a new run attempt, and that attempt lists every job, rerun or carried,
+    under a new job id, so an id does not name the same job from one attempt to the next.
+    """
+    return f"{check.get('workflowName') or ''}/{check.get('name') or check.get('context') or ''}"
+
+
+def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
+                       stderr_ok: bool = True, logs: dict | None = None,
+                       names: dict | None = None) -> list[str]:
+    """Job ids of the failed checks when EVERY one matches `pattern`, else [].
+
+    `stderr_ok` lets a failed log read match on gh's own error. `logs` caches reads by job id.
     """
     from . import propose
+    logs = {} if logs is None else logs
     not_failed = propose._PASSING | propose._RUNNING
     try:
-        done = propose._gh(repo, "pr", "view", branch, "--json", "statusCheckRollup")
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
         if done.returncode != 0:
             return []
         rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
@@ -1665,37 +1875,216 @@ def transport_flake_jobs(repo: Path, branch: str) -> list[str]:
         try:
             # Actions logs carry pytest colour. `gh api` refuses that body unless
             # this flag is set, and the CI-red note then names no tests (GRPH-1758).
-            got = read_job_log(repo, m.group(1))
+            got = logs.get(m.group(1)) or read_job_log(repo, m.group(1))
+            logs[m.group(1)] = got
         except (OSError, subprocess.SubprocessError):
             return []
         if got.returncode != 0:
-            if not _TRANSPORT_ERROR.search(got.stderr or ""):
+            if not stderr_ok or not pattern.search(got.stderr or ""):
                 return []
         else:
             log = _ANSI.sub("", got.stdout or "")
-            if _failed_tests_from_log(log) or not _TRANSPORT_ERROR.search(log):
+            if _failed_tests_from_log(log) or not pattern.search(log):
                 return []
         jobs.append(m.group(1))
+        if names is not None:
+            names[m.group(1)] = check_name(check)
     return jobs
 
 
-def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged: set) -> bool:
-    """Rerun a red head's jobs ONCE when every failure was a transport error (GRPH-1501)."""
-    from . import propose
-    key = ("ci_flake_rerun", item, head)
-    if key in logged or not branch:
+def _take_attestation_failure(planner: Graphban, repo: Path, branch: str, item: str, head: str,
+                              logged: set, logs: dict, agent_id: str) -> bool:
+    """True when the red is only a failed attestation write after clean scans (GRPH-3025).
+
+    The job's own log says the scans were clean and the box did not take the write. That is not
+    a branch defect, so it is never bounced and never counts an attempt. The item's record gets
+    one note per head saying so. The job is rerun up to `ATTEST_RERUN_LIMIT` times per head;
+    after that the item waits in review until a person or the box acts. A rerun GitHub
+    refused reran nothing and is not one of them (GRPH-3027).
+    """
+    if not branch:
         return False
-    jobs = transport_flake_jobs(repo, branch)
+    jobs = _red_jobs_matching(repo, branch, _ATTEST_WRITE_FAILURE,
+                              stderr_ok=False, logs=logs)
     if not jobs:
         return False
-    logged.add(key)
+    note_key = ("ci_attest_note", item, head)
+    if note_key not in logged and _note_attestation_failure(planner, item, head, jobs, agent_id):
+        logged.add(note_key)
+    n = 0
+    while ("ci_attest_rerun", item, f"{head}#{n + 1}") in logged:
+        n += 1
+    refused = _refused_reruns(logged, item, head)
+    if n >= ATTEST_RERUN_LIMIT or refused >= RERUN_REFUSED_LIMIT:
+        key = ("ci_attest_held", item, head)
+        if key not in logged:
+            logged.add(key)
+            why = (f"after {ATTEST_RERUN_LIMIT} reruns" if n >= ATTEST_RERUN_LIMIT else
+                   f"and GitHub refused its rerun {refused} times with every job finished")
+            observe.emit("review_ci_attestation_held", item=item, commit=head,
+                         detail=f"{item}: attestation write to the box still failing at "
+                                f"{head[:12]} {why}; scans were clean. Held in review, not "
+                                "bounced.")
+        return True
+    taken, refusal = _rerun_jobs(repo, jobs)
+    if not taken:
+        # GRPH-3027: nothing was rerun, so nothing is counted. A later pass asks again.
+        _rerun_refused(repo, branch, item, head, logged, jobs, refusal,
+                       "review_ci_attestation_rerun_refused")
+        return True
+    logged.add(("ci_attest_rerun", item, f"{head}#{n + 1}"))
+    observe.emit("review_ci_attestation_rerun", item=item, commit=head,
+                 detail=f"{item}: attestation-write failure, not a scan finding, at "
+                        f"{head[:12]}; rerun {','.join(taken)} ({n + 1}/{ATTEST_RERUN_LIMIT})")
+    return True
+
+
+#: Refused reruns of one head, counted only with every Actions job finished, before the drain
+#: stops asking GitHub. A refusal while a job is still running is not counted at all.
+RERUN_REFUSED_LIMIT = 3
+
+
+def _rerun_jobs(repo: Path, jobs: list[str]) -> tuple[list[str], str]:
+    """`gh run rerun --job` for each job: the ids GitHub took, and its first refusal.
+
+    GRPH-3027: gh exits non-zero when GitHub refuses, and a refused rerun reran nothing.
+    `ci_rollup` reads red on the first failed job, so the ask can come while the job's run
+    is still in progress.
+    """
+    from . import propose
+    taken: list[str] = []
+    refusal = ""
     for job in jobs:
         try:
-            propose._gh(repo, "run", "rerun", "--job", job)
-        except (OSError, subprocess.SubprocessError):
+            done = propose._gh(repo, "run", "rerun", "--job", job)
+        except (OSError, subprocess.SubprocessError) as exc:
+            refusal = refusal or f"{type(exc).__name__}: {exc}"
+            break
+        if done.returncode == 0:
+            taken.append(job)
+            continue
+        said = [ln.strip() for ln in propose._gh_text(done).splitlines() if ln.strip()]
+        refusal = refusal or (said[0] if said else f"gh exited {done.returncode}")
+    return taken, refusal
+
+
+def _refused_reruns(logged: set, item: str, head: str) -> int:
+    n = 0
+    while ("ci_rerun_refused", item, f"{head}#{n + 1}") in logged:
+        n += 1
+    return n
+
+
+def _actions_running(repo: Path, branch: str) -> bool:
+    """True when an Actions job on the branch's PR has not finished. Unreadable is False."""
+    from . import propose
+    try:
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
+        if done.returncode != 0:
             return False
+        rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    return any(isinstance(check, dict) and propose.is_actions_job(check)
+               and propose._check_verdict(check) in propose._RUNNING for check in rollup)
+
+
+def _rerun_refused(repo: Path, branch: str, item: str, head: str, logged: set,
+                   jobs: list[str], refusal: str, event: str) -> bool:
+    """Record a rerun GitHub refused (GRPH-3027). True while a later pass should ask again.
+
+    A refusal while an Actions job of the head is still running is not counted: the run
+    finishes by itself and the next ask is a new question. With every job finished, the
+    head gets `RERUN_REFUSED_LIMIT` refusals before the drain stops asking. A refusal never
+    counts as a rerun.
+    """
+    running = _actions_running(repo, branch)
+    n = _refused_reruns(logged, item, head)
+    if not running:
+        n += 1
+        logged.add(("ci_rerun_refused", item, f"{head}#{n}"))
+    again = running or n < RERUN_REFUSED_LIMIT
+    key = ("ci_rerun_refused_said", item, head, running, again)
+    if key not in logged:
+        logged.add(key)
+        if running:
+            then = "a job of the run is still in progress, asked again on a later pass"
+        elif again:
+            then = f"asked again on a later pass ({n}/{RERUN_REFUSED_LIMIT} refusals)"
+        else:
+            then = f"refused {n} times with every job finished, not asked again"
+        observe.emit(event, item=item, commit=head,
+                     detail=f"{item}: GitHub refused the rerun of {','.join(jobs)} at "
+                            f"{head[:12]}: {refusal}. Not counted as a rerun; {then}")
+    return again
+
+
+def _note_attestation_failure(planner: Graphban, item: str, head: str, jobs: list[str],
+                              agent_id: str) -> bool:
+    """Name the run on the item's record. False when the write was refused: retried next read."""
+    args: dict = {"id": item, "evidence": [{"kind": "note", "detail": (
+        f"gbfleet: CI red at {head[:12]} is an attestation-write failure, not a scan finding: "
+        f"the scans were clean and the box did not take the write (job {', '.join(jobs)}). "
+        f"Rerun up to {ATTEST_RERUN_LIMIT} times, then held in review. Not returned to the "
+        "author; no attempt counted.")}]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("review_ci_attestation_unrecorded", item=item, detail=str(exc))
+        return False
+    return True
+
+
+def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged: set,
+                           logs: dict | None = None) -> bool:
+    """Rerun a red head's jobs ONCE when every failure was a transport error (GRPH-1501).
+
+    The once is a rerun GitHub took. One it refused is asked again on a later pass (GRPH-3027).
+    """
+    key = ("ci_flake_rerun", item, head)
+    if not branch:
+        return False
+    names: dict = {}
+    jobs = transport_flake_jobs(repo, branch, logs, names)
+    if not jobs:
+        return False
+    if key in logged:
+        # GRPH-3028: a job whose rerun GitHub took and which is red again is a real red.
+        # A job GitHub refused beside a taken one is still owed its rerun. Both are known by
+        # check name: the run attempt the taken rerun opened lists every job under a new id.
+        # The rerun is asked by the id the rollup shows now.
+        if any(("ci_flake_taken", item, head, names[j]) in logged for j in jobs):
+            return False
+        jobs = [j for j in jobs if ("ci_flake_pending", item, head, names[j]) in logged]
+        if not jobs:
+            return False
+    taken, refusal = _rerun_jobs(repo, jobs)
+    if not taken:
+        # GRPH-3027: a refused rerun does not use up the head's one rerun. The item waits
+        # and a later pass asks again; refused past the limit, the red is handled as a red.
+        if _rerun_refused(repo, branch, item, head, logged, jobs, refusal,
+                          "review_ci_flake_rerun_refused"):
+            return True
+        logged.add(key)
+        return False
+    logged.add(key)
+    for job in taken:
+        logged.add(("ci_flake_taken", item, head, names[job]))
+        logged.discard(("ci_flake_pending", item, head, names[job]))
     observe.emit("review_ci_flake_rerun", item=item, commit=head,
-                 detail=f"{item}: CI died on a transport error at {head[:12]}; rerun {','.join(jobs)}")
+                 detail=f"{item}: CI died on a transport error at {head[:12]}; rerun {','.join(taken)}")
+    left = [j for j in jobs if j not in taken]
+    if left:
+        # GRPH-3028: GitHub took some and refused the rest, usually because the run is now in
+        # progress. Not spent: waited on, and rerun once the run has finished.
+        for job in left:
+            logged.add(("ci_flake_pending", item, head, names[job]))
+        observe.emit("review_ci_flake_rerun_refused", item=item, commit=head,
+                     detail=f"{item}: GitHub refused the rerun of {','.join(left)} at "
+                            f"{head[:12]}: {refusal}. Taken: {','.join(taken)}; rerun {','.join(left)} "
+                            "once the run has finished")
     return True
 
 
@@ -1734,13 +2123,13 @@ def job_killed(log: str, verdict: str = "") -> str:
     m = _TIMEOUT_LINE.search(log or "")
     if m:
         return (f"timed out — the job hit its {m.group(1)}-minute timeout-minutes and was "
-                "cancelled before pytest finished; no test failed, the job ran out of time")
+                "cancelled before pytest finished; the job ran out of time")
     if verdict.upper() == "TIMED_OUT":
         return ("timed out — the job hit its timeout-minutes and was cancelled before pytest "
-                "finished; no test failed, the job ran out of time")
+                "finished; the job ran out of time")
     if _CANCELED_LINE.search(log or "") or verdict.upper() == "CANCELLED":
         return ("cancelled before pytest finished (`The operation was canceled.`) — a "
-                "timeout-minutes kill or a manual/superseding cancel, not a test failure")
+                "timeout-minutes kill or a manual/superseding cancel, not a step that failed")
     return ""
 
 
@@ -1923,6 +2312,176 @@ def _failed_step_from_log(log: str, tail: int = _STEP_TAIL_LINES,
     return _render().encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
 
 
+#: What the runner prints when a STEP, not the job, hits its own `timeout-minutes` (GRPH-3177).
+_STEP_TIMEOUT_LINE = re.compile(
+    r"^##\[error\]The action '(.*)' has timed out after (\d+) minutes?")
+#: One line of `pytest -q` progress: outcome letters, then the percentage unless the line was
+#: still being filled when the run was stopped.
+_PROGRESS_LINE = re.compile(r"^([.FEsxX]*)\s*\[\s*(\d{1,3})%\]$|^([.FEsxX]+)$")
+#: Progress letters pytest had printed on the line the watchdog then wrote to. Both share one
+#: stream, so a dump's header can start mid-line: `....F::group::stackdump at 540s: ...`.
+_PROGRESS_PREFIX = re.compile(
+    r"^([.FEsxX]+)(?=::|##\[|=== pid |Stack \(most|--- all threads|Thread 0x|Current thread 0x"
+    r"|  File \")")
+#: pytest's own report sections, where an `E` starts a line of an assertion, not a progress line.
+_PYTEST_REPORT = re.compile(r"^=+ (?:FAILURES|ERRORS) =+$")
+#: The format backend/scripts/stackdump_watchdog.sh and backend/tests/stackdump.py print.
+_DUMP_START = re.compile(r"^(?:##\[group\]|::group::)stackdump at (\d+)s:")
+_DUMP_END = re.compile(r"^(?:##\[endgroup\]|::endgroup::|##\[error\])")
+_DUMP_PID = re.compile(r"^=== pid (\d+) running: (.+?)\s*$")
+_DUMP_ANSWER = "Stack (most recent call first):"
+_DUMP_THREAD = re.compile(r"^(?:Current thread|Thread) 0x[0-9a-f]+.*\(most recent call first\):")
+_DUMP_FRAME = re.compile(r'^\s*File "(.+?)", line (\d+) in (.+?)\s*$')
+_TEST_PATH = re.compile(r"(?:^|/)((?:backend|fleet)/tests/.+\.py)$")
+#: The dump's own signal handler: the top frame of every main thread, and never the test.
+_DUMPER = "backend/tests/stackdump.py"
+_DUMP_MAX_PIDS = 8
+_DUMP_MAX_THREADS = 4
+
+
+def _dump_threads(answer: list[str]) -> list[str]:
+    """The first test frame of each thread in one process's answer to one dump, "" for a
+    thread with none.
+
+    An answer is the interrupted thread's stack, then every thread's. The second part covers
+    the first, and is missing when the interpreter was stuck in C code.
+    """
+    threads: list[list[str]] = [[]]
+    for ln in answer:
+        if _DUMP_THREAD.match(ln):
+            threads.append([])
+        else:
+            threads[-1].append(ln)
+    found: list[str] = []
+    for frames in threads[1:] or threads:
+        at = ""
+        for ln in frames:
+            m = _DUMP_FRAME.match(ln)
+            path = _TEST_PATH.search(m.group(1)) if m else None
+            if path and path.group(1) != _DUMPER:
+                at = f"{path.group(1)}:{m.group(2)} in {m.group(3)}"
+                break
+        found.append(at)
+    return found
+
+
+def _dump_report(lines: list[str], seen: dict[str, int]) -> list[str]:
+    """What each process in one stack dump was doing, one line each (GRPH-3177).
+
+    `seen` carries how many answers each pid had at the dumps before this one. The watchdog
+    prints a process's whole file every time, so a later dump repeats the earlier answers: only
+    the last is this dump's, and a pid with no more than before did not answer this one.
+    """
+    pids: list[tuple[str, str, list[list[str]]]] = []
+    for ln in lines:
+        m = _DUMP_PID.match(ln)
+        if m:
+            pids.append((m.group(1), m.group(2), []))
+        elif pids and ln.strip() == _DUMP_ANSWER:
+            pids[-1][2].append([])
+        elif pids and pids[-1][2]:
+            pids[-1][2][-1].append(ln)
+    named: list[str] = []
+    silent: list[str] = []
+    unnamed: list[str] = []
+    for pid, running, answers in pids:
+        before, seen[pid] = seen.get(pid, 0), len(answers)
+        if len(answers) <= before:
+            silent.append(pid)
+            continue
+        threads = _dump_threads(answers[-1])
+        frames = [t for t in threads if t]
+        if frames:
+            more = len(frames) - _DUMP_MAX_THREADS
+            text = "; ".join(frames[:_DUMP_MAX_THREADS]) + (f"; +{more} more" if more > 0 else "")
+            bare = len(threads) - len(frames)
+            named.append(f"  pid {pid} running {running}: {text}"
+                         + (f" ({bare} other thread(s) with no test frame)" if bare else ""))
+        elif any("/xdist/dsession.py" in ln for ln in answers[-1]):
+            # The controller's "running" is the last test any worker STARTED, not its own.
+            unnamed.append(f"{pid} (the xdist controller)")
+        else:
+            unnamed.append(f"{pid} (running {running})")
+    out = [ln[:2 * _STEP_LINE_WIDTH] for ln in named[:_DUMP_MAX_PIDS]]
+    if len(named) > _DUMP_MAX_PIDS:
+        out.append(f"  +{len(named) - _DUMP_MAX_PIDS} more process(es) in a test")
+    if not named:
+        out.append("  the dump holds no test frame")
+    for label, rows in (("no test frame in pid", unnamed), ("no new stack from pid", silent)):
+        if rows:
+            out.append(f"  {label} {', '.join(rows[:_DUMP_MAX_PIDS])}"[:2 * _STEP_LINE_WIDTH])
+    return out
+
+
+def _unfinished_run_from_log(log: str) -> str:
+    """How far a pytest run got before a time bound stopped it, and what it was in (GRPH-3177).
+
+    A run killed at its bound never prints the summary that names a failed test, and the end of
+    its log is the bottom of a stack dump: xdist and pytest frames, not the test. This reads
+    the killed step's progress lines and every dump the stack-dump watchdog left in it.
+    """
+    lines = [_LOG_STAMP.sub("", ln) for ln in _ANSI.sub("", log or "").replace("\r", "")
+             .splitlines()]
+    stop = next((i for i, ln in enumerate(lines) if _STEP_TIMEOUT_LINE.match(ln)
+                 or _TIMEOUT_LINE.search(ln) or _CANCELED_LINE.search(ln)), len(lines))
+    start = max((i for i, ln in enumerate(lines[:stop]) if _STEP_START.match(ln.strip())),
+                default=0)
+    percent = ""
+    letters = ""
+    reporting = False
+    dump: list[str] | None = None
+    dumps: list[tuple[str, str, list[str]]] = []
+    for ln in lines[start:stop]:
+        glued = _PROGRESS_PREFIX.match(ln)
+        if glued:
+            letters += glued.group(1)
+            ln = ln[glued.end():]
+        reporting = reporting or bool(_PYTEST_REPORT.match(ln))
+        m = None if reporting else _PROGRESS_LINE.match(ln.rstrip())
+        if m:
+            letters += m.group(1) or m.group(3) or ""
+            percent = m.group(2) or percent
+            continue
+        m = _DUMP_START.match(ln)
+        if m:
+            dump = []
+            dumps.append((m.group(1), percent, dump))
+        elif _DUMP_END.match(ln):
+            dump = None
+        elif dump is not None:
+            dump.append(ln)
+    if not (percent or letters or dumps):
+        return "no pytest progress line and no stack dump in the step's output"
+    if not (percent or letters):
+        out = ["progress: no pytest progress line in the step's output"]
+    else:
+        failed, errored = letters.count("F"), letters.count("E")
+        got = f"last at {percent}%" if percent else "stopped before the first percentage"
+        out = [f"progress: {got}; " + (
+            f"the progress lines hold {failed} F and {errored} E, so a test did fail; the "
+            "summary that names it was never printed" if failed or errored else
+            "the progress lines hold no F or E, so no finished test had failed")]
+    if not dumps:
+        out.append("no stack dump in the step's output")
+    seen: dict[str, int] = {}
+    for at, reached, body in dumps:
+        out.append(f"stack dump at {at}s, progress "
+                   + (f"{reached}%:" if reached else "before the first percentage:"))
+        out += _dump_report(body, seen)
+    return "\n".join(out)
+
+
+def _step_timed_out(log: str) -> str:
+    """The opening of the note for a step stopped at its own `timeout-minutes`, or ""."""
+    for ln in _ANSI.sub("", log or "").splitlines():
+        m = _STEP_TIMEOUT_LINE.match(_LOG_STAMP.sub("", ln))
+        if m:
+            return (f"timed out — the step '{m.group(1)[:_STEP_LINE_WIDTH]}' hit its "
+                    f"{m.group(2)}-minute timeout-minutes and was stopped; no pytest FAILED or "
+                    "ERROR lines, which are printed only when a run ends")
+    return ""
+
+
 def failed_test_summary(repo: Path, branch: str) -> str:
     """The failing tests of `branch`'s red CI jobs, or why they could not be read (GRPH-1458).
 
@@ -1933,9 +2492,9 @@ def failed_test_summary(repo: Path, branch: str) -> str:
     from . import propose
     not_failed = propose._PASSING | propose._RUNNING
     try:
-        done = propose._gh(repo, "pr", "view", branch, "--json", "statusCheckRollup")
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
         if done.returncode != 0:
-            return ("failing test names unavailable: gh pr view failed "
+            return ("failing test names unavailable: the PR's checks could not be read "
                     f"({(done.stderr or '').strip()[:200]})")
         rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
@@ -1961,10 +2520,16 @@ def failed_test_summary(repo: Path, branch: str) -> str:
             continue
         body = _failed_tests_from_log(got.stdout or "")
         killed = job_killed(_ANSI.sub("", got.stdout or ""), verdict)
+        bounded = _step_timed_out(got.stdout or "")
         if body:
             parts.append(f"{name}:\n{body}")
+        elif bounded:
+            # GRPH-3177: where the run was stuck comes before the tail, which seldom says.
+            step = _failed_step_from_log(got.stdout or "")
+            parts.append(f"{name}: {bounded}\n{_unfinished_run_from_log(got.stdout or '')}"
+                         + (f"\n{step}" if step else ""))
         elif killed:
-            parts.append(f"{name}: {killed}")
+            parts.append(f"{name}: {killed}\n{_unfinished_run_from_log(got.stdout or '')}")
         else:
             # GRPH-2483: the step failed for a reason the log states but no test line names;
             # carry what the log says, since the builder cannot read it.
@@ -1977,6 +2542,11 @@ def failed_test_summary(repo: Path, branch: str) -> str:
 #: The prefix `merge.reopen_on_red` writes on `bounce_reason` (backend/app/services/fleet.py).
 REOPEN_ON_RED = "merge.reopen_on_red"
 _REOPEN_HEAD = re.compile(r"signed-off head ([0-9a-f]{7,40})")
+#: The server's own bounce of a head reviewers held for CI (`fleet.bounce_on_red_hold`). It is
+#: written from CI's receipt, never from the job logs, so the drain reads those (GRPH-3088).
+#: The drain's bounce opens with the same prefix but not these words, and names its tests.
+_RED_HOLD_HEAD = re.compile(
+    r"^gbfleet CI red: suite_green failed at ([0-9a-f]{7,40}), the head reviewers held for CI")
 
 
 def red_tests_note_marker(head: str) -> str:
@@ -1984,7 +2554,8 @@ def red_tests_note_marker(head: str) -> str:
 
 
 def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = "") -> str | None:
-    """Name the failing tests on an item `merge.reopen_on_red` sent back (GRPH-1458).
+    """Name the failing tests on an item the SERVER sent back for red CI: a signed-off head
+    `merge.reopen_on_red` reopened (GRPH-1458), or a head reviewers held for CI (GRPH-3088).
 
     The server reopens with the failing JOB names only ("failing jobs: fleet, windows"), and
     the resumed child cannot read the log — its sandbox refuses `gh`, and should. `until`
@@ -2000,9 +2571,12 @@ def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = 
     if not isinstance(details, dict):
         return None
     reason = str(details.get("bounce_reason") or "")
-    if not reason.startswith(REOPEN_ON_RED):
+    held = _RED_HOLD_HEAD.match(reason)
+    if not held and not reason.startswith(REOPEN_ON_RED):
         return None
-    m = _REOPEN_HEAD.search(reason)
+    if held and "first failing tests: " in reason:
+        return None  # CI's receipt already named them
+    m = held or _REOPEN_HEAD.search(reason)
     marker = red_tests_note_marker(m.group(1) if m else "")
     for ev in details.get("evidence") or []:
         if isinstance(ev, dict) and str(ev.get("detail") or "").startswith(marker):
@@ -2027,11 +2601,18 @@ def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = 
 REVIEW_CI_RED = "gbfleet.review_ci_red"
 
 
-def ci_red_reopen_note(head: str, job: str, tests: str = "") -> str:
-    """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471)."""
+def ci_red_reopen_note(head: str, job: str, tests: str = "", *, standing: str = "") -> str:
+    """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471).
+
+    `standing` is the item's bounce reason when this note is a hold and not a bounce
+    (GRPH-2920). The note then names it (`warm.hold_mark`), before the test names so a cut
+    note keeps it: the next spawn reads from that whether the hold or the bounce came last.
+    """
     lead = (f"{REVIEW_CI_RED}: CI red at {head[:12]} — failing check: {job}. "
             "gbfleet held review until the branch is green; fix on the branch, then move "
             "back to review.")
+    if standing:
+        lead = f"{lead} {warm_mod.hold_mark(standing)}"
     if tests:
         return f"{lead}\nFailing tests:\n{tests}"
     return lead
@@ -2065,9 +2646,11 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
             details = None
         reason = details.get("bounce_reason") if isinstance(details, dict) else ""
     if str(reason or "").startswith(CI_RED_BOUNCE):
-        return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch)
+        return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch,
+                             standing=str(reason))
     tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {ci_red_blocker(head, job, tests)}"}
+    args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {ci_red_blocker(head, job, tests)}",
+                  "failure_class": "delivery"}
     if agent_id:
         args["agent_id"] = agent_id
     try:
@@ -2081,14 +2664,18 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
 
 
 def _block_ci_red(planner: Graphban, item: str, head: str, job: str, agent_id: str,
-                  *, repo: Path | None = None, branch: str = "") -> bool:
+                  *, repo: Path | None = None, branch: str = "",
+                  standing: str = "") -> bool:
     """Reopen a review row to `next` when its CI is red. False when the write was refused.
 
     GRPH-1471: a free-text `blocked` blocker is not claimable — the builder must get the item
     back with the failing tests named, not a sentence that nothing hands out.
+
+    `standing` is the bounce reason the item carried when this hold was decided
+    (GRPH-2920); the note names it so the next spawn is told the hold, not that bounce.
     """
     tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    note = ci_red_reopen_note(head, job, tests)
+    note = ci_red_reopen_note(head, job, tests, standing=standing)
     args: dict = {
         "id": item,
         "status": "next",

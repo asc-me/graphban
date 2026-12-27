@@ -6,13 +6,20 @@ backoff after them, and handing an exited build to review.
 
 from __future__ import annotations
 
+import json
+import re
+import subprocess
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+from . import block as block_mod
 from . import drain_outcome as outcome_mod
 from . import observe
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
 from . import watcher as watcher_mod
+from . import worktree as wt_mod
+from .state import repo_key, repo_root, state_root
 from .supervisor import Wave
 from .until_record import _Repeats
 
@@ -24,6 +31,26 @@ STAFF_EVERY_ROW = "review.staff_every_row"
 #: interval is how one unreleasable row was handed to three reviewers a pass for hours.
 REVIEW_RETRY_BACKOFF_S = 30.0
 REVIEW_RETRY_BACKOFF_MAX_S = 300.0
+
+
+#: GRPH-3050. The tag `request_review` files an outside item with: a pull request built
+#: somewhere else, handed in for review only. Mirrors `items.OUTSIDE_TAG` on the server.
+OUTSIDE_TAG = "outside-review"
+
+
+def outside_item(row: object) -> bool:
+    """Was this row built somewhere else (GRPH-P149)? Read from the tags the row already
+    carries, so telling one apart costs no call. `gbfleet` never rebases its branch, pushes
+    to it, marks its pull request ready or merges it, whatever the drain's merge setting:
+    its owner merges it. A `--prd`, `--line` or `--drain` run leaves it to the review watcher."""
+    if not isinstance(row, dict):
+        return False
+    return OUTSIDE_TAG in (row.get("tags") or [])
+
+
+def drop_outside(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """`(rows built here, outside rows)`, in their order."""
+    return ([r for r in rows if not outside_item(r)], [r for r in rows if outside_item(r)])
 
 
 #: A review hold whose item has left `review` (a bounce sends it to `next`): it holds nothing.
@@ -48,7 +75,52 @@ _stale_holds = _Repeats()
 _UNREAD_ROW = object()
 
 
-def _stale_review_hold(planner: Graphban, hold: dict, row: object = _UNREAD_ROW) -> tuple[str, str]:
+class ReviewBlockers:
+    """`blocked_by` for the rows in review, read at most once and only if a row needs it.
+
+    `review_refusal` needs the unfinished dependencies of a row nobody is reviewing. They
+    used to come with the row's brief, which builds the whole measured matrix for one list
+    (GRPH-2791). One `search_items(hold=true)` page carries the same list for every review
+    row. A server that does not answer that page, or leaves a row out of it, is asked for
+    that row's brief: a list nobody read is not "no blockers", and reading it as that starts
+    a reviewer the server will refuse (GRPH-2426).
+    """
+
+    def __init__(self, planner: Graphban) -> None:
+        self._planner = planner
+        self._rows: dict[str, dict] | None = None
+
+    def _page(self) -> dict[str, dict]:
+        if self._rows is None:
+            try:
+                got = self._planner.call(
+                    "search_items", status="review", hold=True, limit=10_000)
+            except (ToolFailed, NotPermitted, ServerUnreachable):
+                got = None
+            self._rows = {
+                str(r["id"]): r for r in (got or {}).get("results") or []
+                if isinstance(r, dict) and r.get("id") and isinstance(r.get("blocked_by"), list)}
+        return self._rows
+
+    def onto(self, row: object) -> object:
+        """`row` with its `blocked_by`, or `row` itself when nothing would read the list."""
+        if not isinstance(row, dict) or str(row.get("status") or "") != "review" \
+                or review_held(row) or row.get("review_refused") \
+                or "blocked_by" in row or isinstance(row.get("brief"), dict):
+            return row
+        item = str(row.get("id") or "")
+        light = self._page().get(item)
+        if light is not None:
+            return {**row, "blocked_by": light["blocked_by"]}
+        try:
+            full = self._planner.call("get_item_details", id=item, include_brief=True)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            return row
+        return full if isinstance(full, dict) and full.get("status") else row
+
+
+def _stale_review_hold(planner: Graphban, hold: dict, row: object = _UNREAD_ROW,
+                       blockers: ReviewBlockers | None = None) -> tuple[str, str]:
     """(kind, why) for a review hold no live agent owns, or ("", "") when it is held (GRPH-1832).
 
     A hold the server names a live reviewer for is held. Otherwise the holding item is read
@@ -72,6 +144,7 @@ def _stale_review_hold(planner: Graphban, hold: dict, row: object = _UNREAD_ROW)
             row = planner.call("get_item_details", id=item)
         except (ToolFailed, NotPermitted, ServerUnreachable):
             return "", ""
+        row = (blockers or ReviewBlockers(planner)).onto(row)
     if not isinstance(row, dict) or not row.get("status"):
         return "", ""
     status = str(row.get("status"))
@@ -105,13 +178,15 @@ def _lift_stale_review_holds(planner: Graphban, got, rows: dict | None = None):
       occupies its areas, and the review branch staffs it), but flagged
       `review_unstaffed` so `_wanted_workers` does not report it as contention.
 
-    A cluster held by any reservation other than review is left as the server sent it.
+    A cluster held by any reservation other than review is left as the server sent it, and so
+    is one whose WITHHELD item keeps siblings on a `hard` hold (GRPH-2841).
     """
     if not isinstance(got, dict):
         return got
     out: list = []
     changed = False
     notes: list[str] = []
+    blockers = ReviewBlockers(planner)
     for cluster in got.get("clusters") or []:
         holders = cluster.get("held_by") if isinstance(cluster, dict) else None
         if not holders or set(holders) != {"review"}:
@@ -120,7 +195,7 @@ def _lift_stale_review_holds(planner: Graphban, got, rows: dict | None = None):
         reviews = [h for h in cluster.get("held_because") or []
                    if isinstance(h, dict) and h.get("reserved") == "review"]
         if rows is None:
-            read = [_stale_review_hold(planner, h) for h in reviews]
+            read = [_stale_review_hold(planner, h, blockers=blockers) for h in reviews]
         else:
             # A missing id is None, not unread: the batch was the read. Do not call
             # get_item_details once per gap — that is the loop a --line cycle spent
@@ -129,6 +204,12 @@ def _lift_stale_review_holds(planner: Graphban, got, rows: dict | None = None):
                 planner, h, rows.get(str(h.get("by") or "").strip())) for h in reviews]
         kinds = {k for k, _ in read}
         if not reviews or "" in kinds:
+            out.append(cluster)
+            continue
+        if any(k == HOLD_WITHHELD and h.get("hard") and h.get("held")
+               for h, (k, _) in zip(reviews, read)):
+            # GRPH-2841. The server holds these siblings on a path git cannot merge, until the
+            # item leaves review. That no reviewer may take it now does not end the hold.
             out.append(cluster)
             continue
         notes.extend(w for _, w in read)
@@ -354,7 +435,7 @@ def _release_empty_review(planner, row: dict, reason: str, agent_id: str) -> boo
         }
         call = "update_item"
     else:
-        args = {"id": item, "reason": detail}
+        args = {"id": item, "reason": detail, "failure_class": "delivery"}
         call = "bounce"
     if agent_id:
         args["agent_id"] = agent_id
@@ -449,14 +530,34 @@ def review_held_for_ci(row: dict) -> bool:
 
 
 #: What a CI-wait hold's wait line carries (GRPH-2423), so a released one can be dropped.
-CI_HELD_MARK = "its NOT YETs only waited on CI"
+CI_HELD_MARK = "server review hold"
 
 
 def ci_held_line(row: dict) -> str:
-    """The wait line for a row held only on CI-wait NOT YETs, naming the head (GRPH-2423)."""
+    """Name a pending independent pass separately from a pair of CI-only NOT YETs."""
+    if row.get("review_wait"):
+        return f"{row.get('id')}: review_waits_on_ci ({CI_HELD_MARK}, {watcher_mod.review_hold(row)[1]})"
     head = watcher_mod.current_head(row)[:12] or "its head"
-    return (f"{row.get('id')}: review_waits_on_ci ({CI_HELD_MARK}; withheld from review "
+    return (f"{row.get('id')}: review_waits_on_ci ({CI_HELD_MARK}, its NOT YETs only waited on CI; "
+            "withheld from review "
             f"until suite_green lands on {head})")
+
+
+#: GRPH-2776. Distinct from CI_HELD_MARK so a CI hold and a missing pull request
+#: are dropped on their own when the row moves on.
+MISSING_PR_MARK = "missing pull request"
+
+
+def missing_pr_line(row: dict) -> str:
+    """The wait line for a review row that has no pull request (GRPH-2776).
+
+    Not a CI wait. Nothing attests ``suite_green`` until a pull request exists,
+    and reporting the row as waiting on CI is how GRPH-2768 sat for hours with
+    ``pr`` null. The branch is in the line: that is the pull request that is missing.
+    """
+    branch = str(row.get("branch") or "").strip() or "its branch"
+    return (f"{row.get('id')}: review_waits_on_pr ({MISSING_PR_MARK} for {branch}; "
+            f"not waiting on CI)")
 
 
 def _ci_attestations(row: dict) -> list[dict]:
@@ -490,6 +591,13 @@ def ledger_ci(row: dict, head: str = "", *, repo: Path | None = None,
     """
     atts = _ci_attestations(row)
     if not atts:
+        # GRPH-2871. On a Cursor Origin remote GitHub's rollup is not CI: its green does
+        # not attest the head, so the row waits for an attestation the ledger carries.
+        from .propose import ORIGIN_HOST, remote_host
+        if repo is not None and remote_host(Path(repo)) == ORIGIN_HOST:
+            return "waiting", (f"this repository is hosted on Cursor Origin ({ORIGIN_HOST}), "
+                               "not GitHub: GitHub's rollup does not attest its head, so it "
+                               "waits for an Origin check-run attestation on the ledger")
         return "", ""
     named = (head or "").strip().lower()
     if not named:
@@ -565,8 +673,8 @@ def forget_review_reads(memo: dict) -> None:
 def review_refusal(details: dict) -> str:
     """Why `claim_review` withholds this in-review row from EVERY reviewer, or "" (GRPH-2426).
 
-    Read from the row's own `get_item_details`: `brief.blocked_by` is the server's
-    unfinished-dependency read, the same one `claim_review` withholds on
+    Read from the row's `blocked_by` (`ReviewBlockers.onto`), or `brief.blocked_by` on a
+    full `get_item_details`: the server's unfinished-dependency read, the same one `claim_review` withholds on
     (`dependencies_open`). On GBC-P24 the drain never asked: GBC-405 depended on GBC-485
     (`backlog`), every reviewer was answered `claimed=false`, and each pass spent all three
     slots on reviewers for it while nine ready items waited. A row somebody is reviewing,
@@ -626,6 +734,7 @@ def _review_refused_rows(planner: Graphban, rows: list[dict],
     out: dict[str, str] = {}
     t = now()
     present = set()
+    blockers = ReviewBlockers(planner)
     for row in rows:
         rid = str(row.get("id") or "")
         if not rid or review_held(row):
@@ -640,7 +749,7 @@ def _review_refused_rows(planner: Graphban, rows: list[dict],
             except (ToolFailed, NotPermitted, ServerUnreachable):
                 details = None
             if isinstance(details, dict):
-                why = review_refusal(details)
+                why = review_refusal(blockers.onto(details))
                 memo[rid] = (why, t)
             else:
                 why = known[0] if known is not None else ""
@@ -673,6 +782,54 @@ def _review_rows(planner: Graphban) -> list[dict]:
     return [r for r in rows if isinstance(r, dict) and r.get("id")]
 
 
+def _return_unfinished_blocks(planner: Graphban, rows: list[dict], repo: Path,
+                              waits: list[str], agent_id: str = "") -> list[dict]:
+    """`rows` without the blocks that are not finished, which go back to `next` (GRPH-2839).
+
+    The supervisor holds a block its own child moved to review too early. A row whose child
+    is gone, or that another host built, reaches the drain with no such check, and the next
+    step here opens its PR. A branch that cannot be read is left in: nothing says it is
+    unfinished, and the review path already names an unreadable branch. A bounce, not the
+    supervisor's `block_held`: the server takes that only for an item this wave seated, and
+    this row may be another host's. It is a delivery bounce, not a verdict. One the server
+    refused is added to `waits`: the row is still in review and nobody is staffed for it.
+    """
+    kept = []
+    for row in rows:
+        item, branch = str(row.get("id") or ""), str(row.get("branch") or "").strip()
+        why = ""
+        if not branch:
+            kept.append(row)
+            continue
+        try:
+            block = block_mod.block_of(row)
+            if block is not None:
+                ref = wt_mod.branch_ref(repo, branch)
+                if block_mod.done_pieces(repo, item, block, ref) is not None:
+                    why = block_mod.unfinished_reason(repo, item, block, ref)
+        except block_mod.BlockUnreadable as exc:
+            why = f"{item}'s block record cannot be read ({exc})"
+        except wt_mod.GitError as exc:
+            observe.emit("block_unread", item=item, branch=branch,
+                         detail=f"{item}: its block's finished pieces were not read: {exc}")
+        if not why:
+            kept.append(row)
+            continue
+        args = {"id": item, "reason": why, "failure_class": "delivery"}
+        if agent_id:
+            args["agent_id"] = agent_id
+        try:
+            planner.call("bounce", **args)
+        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            observe.emit("block_hold_refused", item=item, branch=branch,
+                         detail=f"{item}: {why}; sending it back was refused: {exc}")
+            if why not in waits:
+                waits.append(why)
+            continue
+        observe.emit("block_held", item=item, branch=branch, detail=why)
+    return kept
+
+
 def _staff_every_row(planner: Graphban) -> bool:
     """Whether `review.staff_every_row` is effectively on (GRPH-1273). Read each cycle from the
     server's S2a resolution. A server that does not answer, or does not know the rule, is off:
@@ -693,6 +850,1227 @@ def _staff_every_row(planner: Graphban) -> bool:
     return False
 
 
+# ---- GRPH-2842: rebase the siblings of an item that merged ----------------------------------
+#
+# An item in review no longer stops a sibling that shares its files from being built
+# (GRPH-2841). When the reviewed item merges first, every open sibling branch that shares a
+# file with it is rebased onto the new trunk by this drain, before its next CI run.
+#
+# Owner decisions (2026-12-23) this follows:
+# - Never over a live worktree. A sibling with a live child is left to that child, which
+#   brings its own branch up to date before its next push.
+# - Only in this drain's own repo, pushed with `--force-with-lease` against the head the
+#   drain last recorded. A remote that moved is named and left alone.
+# - Clean is git replaying every commit with no conflict. Nothing else is checked: logical
+#   breakage is `suite_green` on the new head, which merging already requires.
+# - A conflict is not pushed. The branch stays at its last good head and the item goes to a
+#   child, at its own tier, with the files, the hunks and both items' acceptance. A conflict
+#   already handed off at the same head is not handed off again: that is the retry loop the
+#   PRD rules out.
+
+#: Statuses whose branch is still open. A `done` row merges on its own head.
+SIBLING_STATUSES = ("review", "in_progress", "next")
+#: Outcomes of one sibling's rebase.
+REBASE_CLEAN = "clean"
+REBASE_CURRENT = "current"
+REBASE_CONFLICT = "conflict"
+REBASE_HANDED = "handed_off"
+REBASE_MOVED = "moved"
+REBASE_LIVE = "live"
+REBASE_FAILED = "failed"
+#: Hunks quoted in the handoff, so one huge conflict does not fill the item's evidence.
+HUNK_CAP = 6000
+#: The marker a handoff note carries, so a later pass (or a restarted drain) sees it.
+REBASE_CONFLICT_MARK = "gbfleet: rebase conflict"
+#: The marker of the note a rebase that could not be attempted or pushed leaves on the item.
+REBASE_FAILED_MARK = "gbfleet: rebase not done"
+#: Before the full sha a conflict handoff started from (GRPH-2843).
+PRE_REBASE_MARK = "Pre-rebase head: "
+
+
+@dataclass
+class RebaseState:
+    """What one drain run remembers about the sibling rebases it has made.
+
+    Held by the loop across ticks. A row is read from the server once per pass and its notes
+    can be older than what this run did a moment ago, so what this run did is kept here.
+    """
+
+    #: Merged items whose siblings were all read. A branch cut later already carries the merge.
+    read: set = field(default_factory=set)
+    #: `(merged, sibling)` pairs that are settled: rebased, handed off, or left on purpose.
+    acted: set = field(default_factory=set)
+    #: `(merged, sibling)` pairs whose rebase failed. They are tried again on the next pass.
+    retry: set = field(default_factory=set)
+    #: `(merged, sibling, head)` failures already noted on the item, so a retry that fails
+    #: the same way does not write the note again.
+    noted: set = field(default_factory=set)
+    #: Branch to the head this run last pushed to it. A branch standing there was moved by
+    #: this drain, whatever the row's older `gbfleet: head is` note says.
+    pushed: dict = field(default_factory=dict)
+    #: `(merged, sibling)` to the `OwedWrite` the server did not take. Such a pair is not
+    #: settled: `settle_owed` makes the write again on every pass until it is taken, or
+    #: until the branch or the item has moved past it.
+    owed: dict = field(default_factory=dict)
+    #: `(item, detail)` refusals already in the drain log, so a write refused the same way
+    #: on every pass is logged once.
+    said: set = field(default_factory=set)
+
+
+@dataclass(frozen=True)
+class SiblingRebase:
+    """What became of rebasing one sibling branch after `merged` landed."""
+
+    item: str
+    branch: str
+    merged: str
+    outcome: str
+    #: The head the drain recorded before the rebase (the lease), and the head after it.
+    old: str = ""
+    head: str = ""
+    #: Files both the merged item and this branch changed: why it is a sibling.
+    shared: tuple[str, ...] = ()
+    #: Files the replay could not reconcile, and their hunks.
+    files: tuple[str, ...] = ()
+    hunks: str = ""
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class OwedWrite:
+    """The item write a clean or conflicted rebase still owes, and the rows it is made from."""
+
+    got: SiblingRebase
+    row: dict
+    #: The merged item, or None when it could not be read either.
+    merged_row: dict | None = None
+
+
+def _g(cwd: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
+                          env=env)
+
+
+def _sha(cwd: Path, ref: str) -> str:
+    got = _g(cwd, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+    return (got.stdout or "").strip() if got.returncode == 0 else ""
+
+
+def _names(proc: subprocess.CompletedProcess) -> list[str]:
+    if proc.returncode != 0:
+        return []
+    return [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+
+
+def _same_head(a: str, b: str) -> bool:
+    left, right = (a or "").lower(), (b or "").lower()
+    return bool(left and right) and (left.startswith(right) or right.startswith(left))
+
+
+def merged_files(repo: Path, commit: str) -> list[str]:
+    """Files the merge commit `commit` changed against its first parent. [] when unread."""
+    if not commit:
+        return []
+    return _names(_g(repo, "diff", "--name-only", f"{commit}^1", commit))
+
+
+def branch_files(repo: Path, head: str, base: str) -> list[str]:
+    """Files `head` changed since it left `base`. [] when unread."""
+    if not head or not base:
+        return []
+    return _names(_g(repo, "diff", "--name-only", f"{base}...{head}"))
+
+
+def recorded_head(row: dict, fetched: str) -> str:
+    """The head the drain last recorded for `row`: its latest `gbfleet: head is` note.
+
+    A row with no note has only the tip just fetched, which is what a push replaces.
+    """
+    noted = _noted_heads(row)
+    return noted[-1] if noted else fetched
+
+
+def acceptance_of(row: dict) -> str:
+    """The `## Acceptance` block of an item's description, or "" when it has none."""
+    text = str((row or {}).get("description") or "")
+    at = text.find("## Acceptance")
+    if at < 0:
+        return ""
+    rest = text[at + len("## Acceptance"):]
+    for stop in ("\n## ", "\n---"):
+        cut = rest.find(stop)
+        if cut >= 0:
+            rest = rest[:cut]
+    return rest.strip()
+
+
+def _live_on(live: list, item: str, branch: str) -> bool:
+    """A live child is BUILDING on this sibling: its worktree is the branch, or it holds the
+    item's build lease. A live reviewer is not one: a sibling in review is rebased."""
+    for child in live or []:
+        if _exited(child):
+            continue
+        if branch and getattr(child, "branch", None) == branch:
+            return True
+        if item in {str(i) for i in (getattr(child, "held_items", None) or []) if i}:
+            return True
+    return False
+
+
+def rebase_branch(repo: Path, branch: str, onto: str, lease: str, *,
+                  remote: str = "origin") -> tuple[str, str, tuple[str, ...], str, str]:
+    """Replay `lease` (the recorded head of `branch`) onto `onto` and push it.
+
+    Returns `(outcome, head, conflicting files, hunks, reason)`. The replay runs in a
+    detached worktree of `repo`, so no checkout anybody holds is touched. A conflict aborts
+    and pushes nothing: the branch stays at `lease`. A clean replay is pushed with
+    `--force-with-lease` against `lease`; a remote that is no longer there refuses it and
+    the branch is named as moved. A local branch of that name still at `lease`, checked out
+    nowhere, follows the push.
+    """
+    import shutil
+    import tempfile
+
+    repo = Path(repo)
+    onto_sha = _sha(repo, onto)
+    if not onto_sha or not lease:
+        return REBASE_FAILED, "", (), "", f"could not resolve {onto} or the head of {branch}"
+    if _g(repo, "merge-base", "--is-ancestor", onto_sha, lease).returncode == 0:
+        return REBASE_CURRENT, lease, (), "", f"{branch} already contains {onto}"
+    tmp = Path(tempfile.mkdtemp(prefix="gbfleet-sibling-rebase-"))
+    tree = tmp / "tree"
+    added = _g(repo, "worktree", "add", "-q", "--detach", str(tree), lease)
+    if added.returncode != 0:
+        shutil.rmtree(tmp, ignore_errors=True)
+        why = (added.stderr or added.stdout or "").strip()[:200]
+        return REBASE_FAILED, "", (), "", f"could not check out {lease[:12]} ({why})"
+    env = wt_mod._identity_env(tree)
+    env["GIT_EDITOR"] = "true"
+    env["GIT_SEQUENCE_EDITOR"] = "true"
+    try:
+        proc = _g(tree, "rebase", onto_sha, env=env)
+        if proc.returncode != 0:
+            files = tuple(_names(_g(tree, "diff", "--name-only", "--diff-filter=U")))
+            hunks = (_g(tree, "diff").stdout or "")[:HUNK_CAP] if files else ""
+            _g(tree, "rebase", "--abort")
+            if files:
+                return (REBASE_CONFLICT, lease, files, hunks,
+                        f"rebase onto {onto} conflicts in {', '.join(files[:5])}")
+            why = (proc.stderr or proc.stdout or "rebase failed").strip()[:200]
+            return REBASE_FAILED, "", (), "", why
+        head = _sha(tree, "HEAD")
+        if not head:
+            return REBASE_FAILED, "", (), "", "rebase finished but its head could not be read"
+        ref = f"refs/heads/{branch}"
+        pushed = _g(repo, "push", "-q", f"--force-with-lease={ref}:{lease}", remote,
+                    f"{head}:{ref}")
+        if pushed.returncode != 0:
+            text = (pushed.stderr or pushed.stdout or "").strip()
+            # Asked of the remote, not read off git's wording: a hook or a protected branch
+            # also says "rejected", and that is a refusal, not somebody else's push.
+            there = _g(repo, "ls-remote", remote, ref)
+            tip = (there.stdout or "").split()[0] if (there.stdout or "").strip() else ""
+            if there.returncode == 0 and not _same_head(tip, lease):
+                return (REBASE_MOVED, lease, (), "",
+                        f"{remote}/{branch} is no longer at {lease[:12]}; moved by someone "
+                        "else, not pushed")
+            return REBASE_FAILED, "", (), "", f"push refused: {text[:200]}"
+        if _sha(repo, ref) == lease and wt_mod._checkout_of(repo, branch) is None:
+            _g(repo, "update-ref", ref, head, lease)
+        _g(repo, "update-ref", f"refs/remotes/{remote}/{branch}", head)
+        return REBASE_CLEAN, head, (), "", ""
+    finally:
+        _g(repo, "worktree", "remove", "--force", str(tree))
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _handed_off(row: dict, merged: str, lease: str) -> bool:
+    """True when this drain already handed this conflict, at this head, to a child."""
+    want = f"{REBASE_CONFLICT_MARK} after {merged} merged"
+    for entry in row.get("evidence") or []:
+        detail = str(entry.get("detail") or "") if isinstance(entry, dict) else ""
+        if want in detail and lease[:12] in detail:
+            return True
+    return False
+
+
+def conflict_handoff(row: dict, merged_row: dict | None, got: SiblingRebase,
+                     base: str) -> str:
+    """The note a resolving child reads: files, hunks and both items' intent."""
+    item, merged = got.item, got.merged
+    lines = [
+        f"{REBASE_CONFLICT_MARK} after {merged} merged: {item}'s branch {got.branch} at "
+        f"{got.old[:12]} does not replay onto {base}. The branch was left at that head, its "
+        "last good one, and nothing was pushed.",
+        f"Conflicting files: {', '.join(got.files) or 'none named'}.",
+        # GRPH-2843. In full: the recheck of the resolved head is computed against it.
+        f"{PRE_REBASE_MARK}{got.old}.",
+        "To the child resolving it: start from that head, rebase it onto the trunk keeping "
+        "both sides' intent, and push. If it cannot be resolved, say why in your evidence, "
+        "name the conflicting files and hunks, leave your partial attempt on a salvage "
+        "branch and link it, and move the item to `next`.",
+        f"{item}'s acceptance:\n{acceptance_of(row) or '(none written)'}",
+        f"{merged}'s acceptance:\n{acceptance_of(merged_row or {}) or '(none written)'}",
+    ]
+    if got.hunks:
+        lines.append("Conflicting hunks:\n" + got.hunks)
+    return "\n\n".join(lines)
+
+
+def _say_unrecorded(got: SiblingRebase, detail: str, said: set | None) -> None:
+    """Log a refused item write, once per distinct refusal when `said` is given."""
+    if said is not None:
+        if (got.item, detail) in said:
+            return
+        said.add((got.item, detail))
+    observe.emit("sibling_rebase_unrecorded", item=got.item, branch=got.branch, detail=detail)
+
+
+def _hand_to_child(planner: Graphban, row: dict, merged_row: dict | None,
+                   got: SiblingRebase, base: str, agent_id: str,
+                   said: set | None = None) -> bool:
+    """Put the conflicted sibling in `next` with the handoff, for a child at its tier.
+
+    `next` is what the drain spawns from, and the next build of this item is seated at the
+    tier its last attempt ran at (the brief's `previous`). Its branch is still the last good
+    head, so that child starts there, reads this note and rebases first.
+    """
+    args: dict = {"id": got.item, "status": "next",
+                  "evidence": [{"kind": "note",
+                                "detail": conflict_handoff(row, merged_row, got, base)}]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        _say_unrecorded(got, f"{got.item}: rebase conflict not handed off: {exc}", said)
+        return False
+    return True
+
+
+def _note_clean(planner: Graphban, got: SiblingRebase, base: str, agent_id: str,
+                said: set | None = None) -> bool:
+    """Record a clean rebase. Nothing else about the item changes: no status, no claim."""
+    detail = (f"gbfleet: rebased {got.branch} onto {base} after {got.merged} merged; every "
+              f"commit replayed with no conflict; was {got.old}; gbfleet: head is "
+              f"{got.head}. Review claim and evidence kept; CI runs on the new head.")
+    args: dict = {"id": got.item, "evidence": [{"kind": "note", "detail": detail}]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        _say_unrecorded(got, f"{got.item}: rebased to {got.head[:12]}; note refused: {exc}",
+                        said)
+        return False
+    return True
+
+
+def _failure_noted(row: dict, merged: str, head: str) -> bool:
+    """True when the item already carries the note for this failure at this head."""
+    want = f"{REBASE_FAILED_MARK} after {merged} merged"
+    for entry in row.get("evidence") or []:
+        detail = str(entry.get("detail") or "") if isinstance(entry, dict) else ""
+        if want in detail and head[:12] in detail:
+            return True
+    return False
+
+
+def _note_failed(planner: Graphban, got: SiblingRebase, base: str, agent_id: str) -> bool:
+    """Record a rebase that was not done, so the item says so and not only the drain log."""
+    detail = (f"{REBASE_FAILED_MARK} after {got.merged} merged: {got.branch} at "
+              f"{got.old[:12]} was not rebased onto {base}: {got.reason or 'no reason given'}. "
+              "The branch is unchanged and nothing was pushed. This drain tries again when "
+              "the next merge lands.")
+    args: dict = {"id": got.item, "evidence": [{"kind": "note", "detail": detail}]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("sibling_rebase_unrecorded", item=got.item, branch=got.branch,
+                     detail=f"{got.item}: rebase not done; note refused: {exc}")
+        return False
+    return True
+
+
+def _read_item(planner: Graphban, item: str) -> dict | None:
+    """The item as the server has it now, or None when it could not be read."""
+    try:
+        return planner.call("get_item_details", id=item) or {}
+    except (ToolFailed, NotPermitted, ServerUnreachable):
+        return None
+
+
+def settle_owed(planner: Graphban, repo: Path, base: str, state: RebaseState, *,
+                live: list | None = None, remote: str = "origin",
+                agent_id: str = "") -> None:
+    """Make again each item write a rebase owes because the server did not take it.
+
+    The rebase itself is not run again. The item and the remote branch are read first, so
+    nothing is written twice when only the reply was lost, and nothing out of date is
+    written: a branch that has left the head the write describes, a `done` item, and a
+    conflict whose item now has a live child all drop the write. An item or a remote that
+    could not be read leaves it owed.
+    """
+    for pair, owed in list(state.owed.items()):
+        got = owed.got
+        clean = got.outcome == REBASE_CLEAN
+        fresh = _read_item(planner, got.item)
+        if fresh is None:
+            continue
+        row = {**owed.row, **fresh}
+        status = str(row.get("status") or "")
+        head = got.head if clean else got.old
+        there = _g(Path(repo), "ls-remote", remote, f"refs/heads/{got.branch}")
+        if there.returncode != 0:
+            continue
+        tip = (there.stdout or "").split()[0] if (there.stdout or "").strip() else ""
+        if clean:
+            recorded = any(_same_head(h, head) for h in _noted_heads(row))
+        else:
+            recorded = _handed_off(row, got.merged, head)
+        past = (status == "done" or not _same_head(tip, head)
+                or (not clean and _live_on(live or [], got.item, got.branch)))
+        if not recorded and not past:
+            if clean:
+                if not _note_clean(planner, got, base, agent_id, state.said):
+                    continue
+            else:
+                if status not in SIBLING_STATUSES:
+                    # Held on something else (`blocked`): moving it to `next` would lift
+                    # that hold. Handed off once it is open again.
+                    continue
+                merged_row = owed.merged_row or _read_item(planner, got.merged)
+                if not _hand_to_child(planner, row, merged_row, got, base, agent_id,
+                                      state.said):
+                    continue
+        del state.owed[pair]
+        state.acted.add(pair)
+
+
+def _sibling_rows(planner: Graphban) -> tuple[list[dict], list[str]]:
+    """Open rows with a branch, and the statuses whose read failed.
+
+    A status that could not be read is named, not read as empty: the caller does not treat
+    the merge as looked at until every status answered.
+    """
+    rows: list[dict] = []
+    unread: list[str] = []
+    for status in SIBLING_STATUSES:
+        try:
+            got = planner.call("search_items", status=status, fields="full", limit=10_000)
+        except (ToolFailed, NotPermitted, ServerUnreachable):
+            unread.append(status)
+            continue
+        rows.extend(r for r in (got or {}).get("results") or []
+                    if isinstance(r, dict) and r.get("id") and r.get("branch"))
+    return rows, unread
+
+
+def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,
+                    live: list | None = None, remote: str = "origin",
+                    rows: list[dict] | None = None,
+                    owns: Callable[[dict], bool] | None = None,
+                    agent_id: str = "",
+                    state: RebaseState | None = None) -> list[SiblingRebase]:
+    """Rebase every open sibling branch that shares a file with an item that just merged.
+
+    `base` is the trunk ref exactly as the loop holds it, `wave_base.ref`: already
+    remote-qualified (`origin/main`), the form `Merger` and `refresh_ref` take. It is used
+    as it is; the remote is not put in front of it again. `merged` is item id to its
+    `Merged`; only an `ok` one with a merge commit counts. `owns` is this drain's scope: a
+    sibling another drain owns is that drain's to rebase. `state` is what this run already
+    did, so one merge is acted on once per sibling, a failed rebase is tried again and an
+    item write the server refused is made again.
+    """
+    repo = Path(repo)
+    state = state if state is not None else RebaseState()
+    settle_owed(planner, repo, base, state, live=live, remote=remote, agent_id=agent_id)
+    out: list[SiblingRebase] = []
+    landed = {k: got for k, got in (merged or {}).items()
+              if getattr(got, "ok", False) and getattr(got, "commit", "")}
+    if not landed or not base:
+        return out
+    todo = [k for k in landed
+            if k not in state.read or any(pair[0] == k for pair in state.retry)]
+    if not todo:
+        return out
+    if not _sha(repo, base):
+        # Nothing is marked as looked at: the next pass asks again.
+        observe.emit("sibling_rebase_unresolved", merged=todo,
+                     detail=f"{base} does not resolve in {repo}; the siblings of "
+                            f"{', '.join(todo)} were not rebased")
+        return out
+    unread: list[str] = []
+    for merged_id in todo:
+        got = landed[merged_id]
+        changed = set(merged_files(repo, got.commit))
+        if not changed:
+            continue
+        if rows is None:
+            rows, unread = _sibling_rows(planner)
+            if unread:
+                observe.emit("sibling_rebase_unread", merged=todo,
+                             detail=f"items in {', '.join(unread)} could not be read; their "
+                                    "branches are not known to be rebased and are read "
+                                    "again on the next pass")
+        seen = merged_id in state.read
+        failing: set = set()
+        merged_row: dict | None = None
+        for row in rows:
+            item = str(row.get("id") or "")
+            branch = str(row.get("branch") or "")
+            pair = (merged_id, item)
+            if not branch or item == merged_id or pair in state.acted:
+                continue
+            if pair in state.owed:
+                # Rebased already; only its write is missing, and `settle_owed` makes it.
+                continue
+            if seen and pair not in state.retry:
+                continue
+            if str(row.get("status") or "") not in SIBLING_STATUSES:
+                continue
+            if outside_item(row):
+                # GRPH-3050: its owner keeps its branch up to date; nothing is pushed to it.
+                continue
+            if owns is not None and not owns(row):
+                continue
+            _g(repo, "fetch", "-q", remote,
+               f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}")
+            fetched = _sha(repo, f"{remote}/{branch}")
+            if not fetched:
+                continue
+            if _g(repo, "merge-base", "--is-ancestor", got.commit, fetched).returncode == 0:
+                # Cut or rebased after this merge: it already carries it.
+                state.acted.add(pair)
+                state.retry.discard(pair)
+                continue
+            shared = tuple(sorted(changed & set(branch_files(repo, fetched, f"{got.commit}^1"))))
+            if not shared:
+                continue
+            lease = recorded_head(row, fetched)
+            if state.pushed.get(branch) == fetched:
+                # This run pushed that head; the row's note is the older one.
+                lease = fetched
+            known = dict(item=item, branch=branch, merged=merged_id, shared=shared)
+            if _live_on(live or [], item, branch):
+                res = SiblingRebase(**known, outcome=REBASE_LIVE, old=lease,
+                                    reason=f"{item} has a live child on {branch}; it brings "
+                                           "its own branch up to date before its next push")
+            elif not _same_head(fetched, lease):
+                res = SiblingRebase(**known, outcome=REBASE_MOVED, old=lease,
+                                    reason=f"{remote}/{branch} is at {fetched[:12]}, not the "
+                                           f"recorded {lease[:12]}; moved by someone else")
+            elif _handed_off(row, merged_id, fetched):
+                res = SiblingRebase(**known, outcome=REBASE_HANDED, old=fetched,
+                                    reason="this conflict was already handed to a child at "
+                                           "this head")
+            else:
+                outcome, head, files, hunks, why = rebase_branch(
+                    repo, branch, base, fetched, remote=remote)
+                res = SiblingRebase(**known, outcome=outcome, old=fetched, head=head,
+                                    files=files, hunks=hunks, reason=why)
+                if outcome == REBASE_CLEAN:
+                    state.pushed[branch] = head
+                    if not _note_clean(planner, res, base, agent_id, state.said):
+                        state.owed[pair] = OwedWrite(res, row)
+                elif outcome == REBASE_CONFLICT:
+                    if merged_row is None:
+                        merged_row = _read_item(planner, merged_id) or {}
+                    if not _hand_to_child(planner, row, merged_row, res, base, agent_id,
+                                          state.said):
+                        state.owed[pair] = OwedWrite(res, row, merged_row or None)
+            if res.outcome == REBASE_FAILED:
+                # Not settled: said on the item once, and tried again on the next pass.
+                failing.add(pair)
+                key = (merged_id, item, fetched)
+                if key not in state.noted and (
+                        _failure_noted(row, merged_id, fetched)
+                        or _note_failed(planner, res, base, agent_id)):
+                    state.noted.add(key)
+            else:
+                if pair not in state.owed:
+                    state.acted.add(pair)
+                state.retry.discard(pair)
+            observe.emit("sibling_rebase", item=item, branch=branch, merged=merged_id,
+                         outcome=res.outcome, commit=res.head, files=list(res.files),
+                         detail=f"{item}: {res.outcome} after {merged_id} merged "
+                                f"(shares {', '.join(shared[:5])})"
+                                + (f"; {res.reason}" if res.reason else ""))
+            out.append(res)
+        state.retry |= failing
+        if not unread:
+            # A branch cut after this merge already carries it, so the merge is read once.
+            state.read.add(merged_id)
+            # A failed sibling that is no longer an open row sharing a file has nothing
+            # left to try.
+            state.retry = {p for p in state.retry if p[0] != merged_id or p in failing}
+    return out
+
+
+# ---- GRPH-2843: recheck only the hunks a conflicted rebase changed --------------------------
+#
+# P143 "Re-review of conflicted hunks". A sibling whose rebase conflicted is resolved by a
+# child and comes back to review on a new head. The drain then records which hunks the
+# resolution changed, so a reviewer rechecks those and not the whole item.
+#
+# Owner decisions (2026-12-23) this follows:
+# - The record is a `recheck` evidence entry: the new head commit and a list of
+#   {path, start_line, end_line}. The reviewer's brief carries the same list (the server
+#   builds it from the entry), and the drain posts it as a comment on the branch's open PR.
+# - The entry and the comment also carry the resolution as a unified diff, from the
+#   pre-rebase head to the resolved head, limited to those hunks.
+# - Line ranges are read against the commit the entry records. A branch that moves again
+#   gets a new entry for its own head.
+# - The review never stalls on this. What could not be computed is said on the item, and
+#   the review of that head is a full one.
+#
+# "The hunks the resolution changed" is asked of git, not of the child: the lines of the
+# resolved head that differ from what git makes of the pre-rebase head on the trunk commit
+# the resolved head sits on. A conflict leaves markers in that mechanical result, so every
+# conflicted region differs; so does anything else the child wrote while resolving. What
+# git replays on its own is in neither list, which is the part the earlier sign-off covers.
+# One narrowing: a conflict resolved by keeping the trunk's lines whole and adding one run
+# beside them (two items appending at the same place) lists the run, not the trunk's lines.
+# Measured on this repository: without it a 3-line append conflicting with GRPH-2842's
+# section was one 467-line hunk of code that had already merged.
+
+RECHECK_KIND = "recheck"
+#: The resolution diff quoted in the entry and the PR comment is cut here.
+RECHECK_DIFF_CAP = 8000
+#: Lines of the diff kept either side of a listed range, as `git diff` keeps by default.
+RECHECK_DIFF_CONTEXT = 3
+#: The note left once the PR comment for a head is posted, so a restarted drain does not
+#: post it again.
+RECHECK_COMMENT_MARK = "gbfleet: recheck hunks posted"
+#: The note left when the hunks of a head could not be computed.
+RECHECK_UNREAD_MARK = "gbfleet: recheck not computed"
+#: A branch with no head noted since its conflict is fetched at most this often.
+RECHECK_FETCH_SECONDS = 60.0
+#: A PR comment that fails is tried this many times per head, then named and left.
+RECHECK_COMMENT_TRIES = 3
+#: What the Merger's bounce of a signed-off item says when its PR conflicts (`propose._merge`).
+MERGE_CONFLICT_PHRASES = ("conflicts with the base in", "rebase onto the base conflicts in")
+MERGER_REOPEN_MARK = "gbfleet: reopened to next"
+
+_PRE_REBASE = re.compile(re.escape(PRE_REBASE_MARK) + r"([0-9a-f]{7,40})\b")
+_HANDOFF_AT = re.compile(r" at ([0-9a-f]{7,40}) does not replay onto ")
+_HUNK_AT = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+@dataclass
+class RecheckState:
+    """What one drain run remembers about the recheck entries it wrote."""
+
+    #: `(item, head)` whose entry is on the item, written by this run or found there.
+    recorded: set = field(default_factory=set)
+    #: `(item, head)` whose PR comment is posted.
+    commented: set = field(default_factory=set)
+    #: `(item, head)` to the number of PR comments that failed.
+    comment_fails: dict = field(default_factory=dict)
+    #: `(item, head)` already said to be unreadable, so a poll does not repeat it.
+    unread: set = field(default_factory=set)
+    #: Item to when its branch was last fetched for want of a noted head.
+    fetched: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Recheck:
+    """What the recheck pass did for one review row."""
+
+    item: str
+    branch: str
+    head: str
+    old: str
+    #: `recorded`, `unread` (the hunks could not be computed) or `commented`.
+    outcome: str
+    hunks: tuple = ()
+    reason: str = ""
+
+
+def hunk_label(hunk: dict) -> str:
+    """How a hunk is named, in prose and in a sign-off: `path:start-end`."""
+    return f"{hunk['path']}:{hunk['start_line']}-{hunk['end_line']}"
+
+
+def conflicted_from(row: dict) -> tuple[str, int]:
+    """`(head, index)`: the head the row's open conflicted rebase started from, and where
+    in its evidence the conflict is recorded. `("", -1)` when it has none.
+
+    Two records open one. A sibling rebase that conflicted leaves the handoff note, which
+    names the head. The Merger's bounce of a signed-off item whose PR conflicts names
+    none: that head is the commit the sign-off before it attests. A sign-off stored after
+    either one answered it.
+    """
+    old, at, signed = "", -1, ""
+    for index, entry in enumerate(row.get("evidence") or []):
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("kind") == "attestation":
+            if str(entry.get("adapter") or "") == SIGN_OFF_ADAPTER:
+                signed = str(entry.get("commit") or "").strip()
+                old, at = "", -1
+            continue
+        detail = str(entry.get("detail") or "")
+        if REBASE_CONFLICT_MARK in detail:
+            found = _PRE_REBASE.search(detail) or _HANDOFF_AT.search(detail)
+            if found:
+                old, at = found.group(1), index
+        elif (detail.startswith(MERGER_REOPEN_MARK) and signed
+              and any(phrase in detail for phrase in MERGE_CONFLICT_PHRASES)):
+            old, at = signed, index
+    return old, at
+
+
+def _head_after(row: dict, index: int) -> str:
+    """The last head a `gbfleet: head is` note names after evidence position `index`."""
+    later = {"evidence": (row.get("evidence") or [])[index + 1:]}
+    heads = _noted_heads(later)
+    return heads[-1] if heads else ""
+
+
+def _diff_files(text: str) -> dict[str, dict]:
+    """A unified diff as `{path: {"head": [lines], "hunks": [(o, oc, n, nc, [lines])],
+    "removed": bool}}`, in the order the diff lists the files."""
+    files: dict[str, dict] = {}
+    cur: dict | None = None
+    for line in (text or "").splitlines():
+        if line.startswith("diff --git "):
+            rest = line[len("diff --git "):]
+            # `a/<path> b/<path>` with renames off: both halves are the same path.
+            path = rest[2:2 + max((len(rest) - 5) // 2, 0)]
+            cur = files.setdefault(path, {"head": [], "hunks": [], "removed": False})
+            cur["head"].append(line)
+            continue
+        if cur is None:
+            continue
+        found = _HUNK_AT.match(line)
+        if found:
+            o, oc, n, nc = (int(found.group(1)), int(found.group(2) or 1),
+                            int(found.group(3)), int(found.group(4) or 1))
+            cur["hunks"].append((o, oc, n, nc, [line]))
+        elif cur["hunks"]:
+            cur["hunks"][-1][4].append(line)
+        else:
+            if line.startswith("+++ /dev/null"):
+                cur["removed"] = True
+            cur["head"].append(line)
+    return files
+
+
+def _conflict_blocks(text: str) -> list[tuple[int, int, list[str]]]:
+    """`(first, last, ours)` for each conflict block git left in a merged file: its 1-based
+    inclusive line span, and the lines of its first side (the trunk's, as the replay is
+    asked)."""
+    blocks: list[tuple[int, int, list[str]]] = []
+    start = 0
+    ours: list[str] = []
+    in_ours = False
+    for number, line in enumerate((text or "").splitlines(), 1):
+        if line.startswith("<<<<<<< ") and not start:
+            start, ours, in_ours = number, [], True
+        elif start and in_ours and (line == "=======" or line.startswith("||||||| ")):
+            in_ours = False
+        elif line.startswith(">>>>>>> ") and start:
+            blocks.append((start, number, ours))
+            start = 0
+        elif start and in_ours:
+            ours.append(line)
+    return blocks
+
+
+def _inserted_run(ours: list[str], got: list[str]) -> tuple[int, int] | None:
+    """Where `got` is `ours` with ONE run of lines put into it: that run's 0-based inclusive
+    span in `got`. None when `ours` is not all there in order, or more than one run was added.
+
+    Both sides appending at the same place is the usual conflict, and its resolution keeps
+    the trunk's lines whole and puts the branch's beside them. The trunk's lines were
+    reviewed with the item that merged them, so only the run that was added is new. A
+    resolution that drops or edits a trunk line, weaves the two sides together, or adds
+    nothing (it took the trunk's side and dropped the branch's) is read whole.
+    """
+    if len(got) <= len(ours):
+        return None
+    head = 0
+    while head < len(ours) and got[head] == ours[head]:
+        head += 1
+    tail = 0
+    while tail < len(ours) - head and got[-1 - tail] == ours[-1 - tail]:
+        tail += 1
+    if head + tail != len(ours):
+        return None
+    return head, len(got) - tail - 1
+
+
+def _changed_ranges(hunks: list[tuple], blocks: list[tuple],
+                    resolved: list[str] | None = None) -> list[tuple[int, int]]:
+    """New-side line ranges a zero-context diff changed, each conflict block as ONE range.
+
+    `hunks` are `(old start, old count, new start, new count)` of a diff from the merged
+    file git wrote (markers and all) to the resolved file. A resolution that keeps lines
+    from either side breaks one conflict into several small hunks, and the reviewer has to
+    read the block whole, so a block is mapped to the span it became. With `resolved` (the
+    resolved file's lines), a block that is the trunk's side with one run added is narrowed
+    to that run (`_inserted_run`). A hunk outside any block is its own range. A pure
+    deletion has no new line: it points at the line before.
+    """
+    # Half-open intervals: old [o0, o1) became new [n0, n1).
+    spans = []
+    for o, oc, n, nc in hunks:
+        o0 = o if oc else o + 1
+        n0 = n if nc else n + 1
+        spans.append((o0, o0 + oc, n0, n0 + nc))
+
+    def shift(upto: int, *, closing: bool) -> int:
+        moved = 0
+        for o0, o1, n0, n1 in spans:
+            inserted_here = o0 == o1 == upto
+            if o1 <= upto and not (closing and inserted_here):
+                moved += (n1 - n0) - (o1 - o0)
+        return moved
+
+    ranges: list[tuple[int, int]] = []
+    absorbed: set[int] = set()
+    for first, last, *side in blocks:
+        a, b = first, last + 1
+        for i, (o0, o1, _n0, _n1) in enumerate(spans):
+            if (o0 < o1 and a <= o0 and o1 <= b) or (o0 == o1 and a < o0 < b):
+                absorbed.add(i)
+        start, end = a + shift(a, closing=False), b + shift(b, closing=True)
+        run = (_inserted_run(side[0], resolved[start - 1:end - 1])
+               if side and resolved is not None and end > start else None)
+        if run is not None:
+            ranges.append((start + run[0], start + run[1]))
+        else:
+            ranges.append((start, end - 1) if end > start else (max(start - 1, 1),) * 2)
+    for i, (_o0, _o1, n0, n1) in enumerate(spans):
+        if i in absorbed:
+            continue
+        ranges.append((n0, n1 - 1) if n1 > n0 else (max(n0 - 1, 1),) * 2)
+    merged: list[tuple[int, int]] = []
+    for lo, hi in sorted(ranges):
+        if merged and lo <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def resolution_hunks(repo: Path, old: str, new: str, trunk: str) -> tuple[list[dict], str, str]:
+    """`(hunks, diff, why)`: the hunks of `new` that resolving `old`'s rebase changed.
+
+    `hunks` are `{path, start_line, end_line}` on `new`: where it differs from what git
+    makes of `old` on the trunk commit `new` sits on. `diff` is the unified diff from `old`
+    to `new`, cut down to the hunks that touch them. `why` is set, and the other two are
+    empty, when that could not be computed: an unread answer, never "no hunks". A file with
+    no line to point at (removed, or binary) is listed with lines 0-0.
+    """
+    repo = Path(repo)
+    old_sha, new_sha = _sha(repo, old), _sha(repo, new)
+    if not old_sha or not new_sha:
+        missing = old if not old_sha else new
+        return [], "", f"commit {missing[:12]} is not in this clone"
+    onto = (_g(repo, "merge-base", new_sha, trunk).stdout or "").strip()
+    if not onto:
+        return [], "", f"{new_sha[:12]} shares no history with {trunk}"
+    was_on = (_g(repo, "merge-base", old_sha, trunk).stdout or "").strip()
+    if onto == was_on:
+        return [], "", (f"{new_sha[:12]} sits on the same {trunk} commit as {old_sha[:12]} "
+                        f"({onto[:12]}), so it is not a rebase of it")
+    replay = _g(repo, "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                onto, old_sha)
+    out = (replay.stdout or "").splitlines()
+    if replay.returncode not in (0, 1) or not out or not out[0].strip():
+        why = (replay.stderr or replay.stdout or "").strip()[:200]
+        return [], "", f"git could not replay {old_sha[:12]} onto {onto[:12]} ({why})"
+    tree = out[0].strip()
+    conflicted = {name.strip() for name in out[1:] if name.strip()}
+    quiet = ("-c", "core.quotePath=false", "diff", "--no-color", "--no-renames",
+             "--no-ext-diff")
+    delta = _g(repo, *quiet, "--unified=0", tree, new_sha)
+    if delta.returncode != 0:
+        why = (delta.stderr or "").strip()[:200]
+        return [], "", f"git could not compare the replay with {new_sha[:12]} ({why})"
+    hunks: list[dict] = []
+    for path, parts in _diff_files(delta.stdout).items():
+        rows = [h[:4] for h in parts["hunks"]]
+        if parts["removed"] or not rows:
+            hunks.append({"path": path, "start_line": 0, "end_line": 0})
+            continue
+        blocks: list[tuple] = []
+        resolved: list[str] | None = None
+        if path in conflicted:
+            blocks = _conflict_blocks(_g(repo, "show", f"{tree}:{path}").stdout or "")
+            shown = _g(repo, "show", f"{new_sha}:{path}")
+            resolved = (shown.stdout or "").splitlines() if shown.returncode == 0 else None
+        for lo, hi in _changed_ranges(rows, blocks, resolved):
+            hunks.append({"path": path, "start_line": lo, "end_line": hi})
+    return hunks, _resolution_diff(repo, old_sha, new_sha, hunks), ""
+
+
+def _clip_hunk(o: int, n: int, body: list[str], spans: list[tuple[int, int]]) -> list[str]:
+    """One diff hunk cut down to the lines within `RECHECK_DIFF_CONTEXT` of a listed range.
+
+    A diff from the pre-rebase head carries everything the trunk brought in, and git joins
+    that to a listed range next to it as one hunk: three lines a branch appended after a
+    section that merged came with all of that section. Each piece kept gets its own `@@`
+    header, so the line numbers still read against the two commits.
+    """
+    rows: list[tuple[int, int, str]] = []
+    old_no, new_no = o, n
+    for line in body[1:]:
+        rows.append((old_no, new_no, line))
+        mark = line[:1]
+        if mark == "\\":
+            continue
+        if mark != "+":
+            old_no += 1
+        if mark != "-":
+            new_no += 1
+    keep = [any(lo - RECHECK_DIFF_CONTEXT <= at <= hi + RECHECK_DIFF_CONTEXT
+                for lo, hi in spans) for _old, at, _line in rows]
+    if all(keep):
+        return body
+    out: list[str] = []
+    i = 0
+    while i < len(rows):
+        if not keep[i]:
+            i += 1
+            continue
+        j = i
+        while j < len(rows) and keep[j]:
+            j += 1
+        part = rows[i:j]
+        oc = sum(1 for _o, _n, line in part if line[:1] not in ("+", "\\"))
+        nc = sum(1 for _o, _n, line in part if line[:1] not in ("-", "\\"))
+        # A side with no line is written the way git writes it: the line before.
+        out.append(f"@@ -{part[0][0] if oc else part[0][0] - 1},{oc} "
+                   f"+{part[0][1] if nc else part[0][1] - 1},{nc} @@")
+        out.extend(line for _o, _n, line in part)
+        i = j
+    return out
+
+
+def _resolution_diff(repo: Path, old: str, new: str, hunks: list[dict]) -> str:
+    """The unified diff from `old` to `new`, limited to the lines around `hunks`."""
+    if not hunks:
+        return ""
+    wanted: dict[str, list[tuple[int, int]]] = {}
+    for h in hunks:
+        wanted.setdefault(h["path"], []).append((h["start_line"], h["end_line"]))
+    full = _g(repo, "-c", "core.quotePath=false", "diff", "--no-color", "--no-renames",
+              "--no-ext-diff", old, new, "--", *sorted(wanted))
+    if full.returncode != 0:
+        return ""
+    files = _diff_files(full.stdout)
+    lines: list[str] = []
+    for path in sorted(wanted):
+        parts = files.get(path)
+        spans = wanted[path]
+        if parts is None:
+            lines.append(f"# {path}: unchanged from {old[:12]}; the resolution kept the "
+                         "branch's own side")
+            continue
+        whole = any(lo == 0 for lo, _hi in spans)
+        kept: list[str] = []
+        shown: set[tuple[int, int]] = set()
+        for _o, _oc, n, nc, body in parts["hunks"]:
+            last = n + max(nc, 1) - 1
+            touching = {(lo, hi) for lo, hi in spans if lo <= last and n <= hi}
+            if whole:
+                kept.extend(body)
+            elif touching:
+                kept.extend(_clip_hunk(_o, n, body, sorted(touching)))
+                shown |= touching
+        lines.extend(parts["head"])
+        lines.extend(kept)
+        for lo, hi in spans:
+            if lo and (lo, hi) not in shown:
+                lines.append(f"# {path}:{lo}-{hi}: unchanged from {old[:12]}; the "
+                             "resolution kept the branch's own side")
+    text = "\n".join(lines)
+    if len(text) > RECHECK_DIFF_CAP:
+        text = (text[:RECHECK_DIFF_CAP]
+                + f"\n# cut at {RECHECK_DIFF_CAP} characters; `git diff {old[:12]} "
+                  f"{new[:12]} -- {' '.join(sorted(wanted))}` shows the rest")
+    return text
+
+
+def recheck_entry(row: dict, old: str, head: str, base: str, hunks: list[dict],
+                  diff: str) -> dict:
+    """The `recheck` evidence entry: the contract the server, the brief and the reviewer read."""
+    item, branch = str(row.get("id") or ""), str(row.get("branch") or "")
+    listed = ", ".join(hunk_label(h) for h in hunks)
+    lines = [
+        f"gbfleet: recheck after a conflicted rebase: {item}'s branch {branch} went from "
+        f"{old[:12]} to {head} onto {base}. "
+        + (f"{len(hunks)} hunk(s) of that head differ from what git replays on its own: "
+           f"{listed}."
+           if hunks else "That head is exactly what git replays on its own: no hunk to recheck.")
+        + f" Line ranges are read against {head[:12]}, not a later head.",
+    ]
+    if diff:
+        lines.append(f"Resolution diff, {old[:12]}..{head[:12]}, limited to those hunks:\n{diff}")
+    return {"kind": RECHECK_KIND, "commit": head, "from_commit": old,
+            "hunks": [dict(h) for h in hunks], "detail": "\n\n".join(lines)}
+
+
+def _recheck_recorded(row: dict, head: str) -> dict | None:
+    """The row's `recheck` entry for `head`, or None."""
+    for entry in reversed(row.get("evidence") or []):
+        if (isinstance(entry, dict) and entry.get("kind") == RECHECK_KIND
+                and _same_head(str(entry.get("commit") or ""), head)):
+            return entry
+    return None
+
+
+def _noted(row: dict, mark: str, head: str) -> bool:
+    for entry in row.get("evidence") or []:
+        detail = str(entry.get("detail") or "") if isinstance(entry, dict) else ""
+        if mark in detail and head[:12] in detail:
+            return True
+    return False
+
+
+def recheck_comment(item: str, entry: dict) -> str:
+    """The PR comment that lists the hunks to recheck, from the entry itself."""
+    head = str(entry.get("commit") or "")
+    hunks = entry.get("hunks") or []
+    detail = str(entry.get("detail") or "")
+    prose, _, diff = detail.partition("\n\n")
+    lines = [f"**{item}: recheck after a conflicted rebase** (head `{head[:12]}`)", "", prose, ""]
+    lines += [f"- `{hunk_label(h)}`" for h in hunks] or ["- no hunk to recheck"]
+    if diff:
+        title, _, patch = diff.partition("\n")
+        lines += ["", title, "", "```diff", patch, "```"]
+    return "\n".join(lines)
+
+
+def _gh_comment(repo: Path, selector: str, body: str) -> tuple[bool, str]:
+    """Post `body` on the PR `selector`. `(posted, why not)`."""
+    from . import propose as propose_mod
+
+    try:
+        done = propose_mod._gh(repo, "pr", "comment", selector, "--body", body)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"gh could not run: {exc}"
+    if done.returncode != 0:
+        tail = (done.stderr or done.stdout or "").strip().splitlines()
+        return False, tail[-1][:200] if tail else f"gh exited {done.returncode}"
+    return True, ""
+
+
+def _write_evidence(planner: Graphban, item: str, entry: dict, agent_id: str,
+                    what: str) -> bool:
+    args: dict = {"id": item, "evidence": [entry]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("recheck_unrecorded", item=item,
+                     detail=f"{item}: {what} was not recorded: {exc}")
+        return False
+    return True
+
+
+def record_rechecks(planner: Graphban, repo: Path, base: str, rows: list[dict], *,
+                    remote: str = "origin", agent_id: str = "",
+                    state: RecheckState | None = None,
+                    comment: Callable[[Path, str, str], tuple[bool, str]] | None = None,
+                    ) -> list[Recheck]:
+    """Write the `recheck` entry of every review row that came back from a conflicted rebase.
+
+    `rows` are the rows in `review` this pass read. One whose latest conflict (a sibling
+    rebase handed to a child, or the Merger's bounce of a signed-off PR) has no sign-off
+    after it, and whose branch now sits on a newer trunk commit, gets one entry for its
+    head: the hunks the resolution changed and the resolution diff. The same list is
+    posted once on the branch's open PR. Nothing here moves an item or holds a review:
+    when the hunks cannot be computed, the item says so and its review is a full one.
+    """
+    repo = Path(repo)
+    state = state if state is not None else RecheckState()
+    post = comment or _gh_comment
+    out: list[Recheck] = []
+    for row in rows or []:
+        item, branch = str(row.get("id") or ""), str(row.get("branch") or "")
+        if not item or not branch or str(row.get("status") or "review") != "review":
+            continue
+        old, at = conflicted_from(row)
+        if not old:
+            continue
+        head = _head_after(row, at)
+        if not head or not _sha(repo, head):
+            # No head noted since the conflict, or one this clone has not got: ask the
+            # remote, and not on every poll.
+            now = time.monotonic()
+            if now - state.fetched.get(item, float("-inf")) >= RECHECK_FETCH_SECONDS:
+                state.fetched[item] = now
+                _g(repo, "fetch", "-q", remote,
+                   f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}")
+            head = (_sha(repo, head) if head else "") or _sha(repo, f"{remote}/{branch}")
+        else:
+            head = _sha(repo, head)
+        if not head or _same_head(head, old):
+            continue
+        key = (item, head)
+        entry = _recheck_recorded(row, head)
+        if entry is None and key not in state.recorded and key not in state.unread:
+            if not _sha(repo, old):
+                _g(repo, "fetch", "-q", remote, old)
+            hunks, diff, why = resolution_hunks(repo, old, head, base)
+            known = dict(item=item, branch=branch, head=head, old=old)
+            if why:
+                state.unread.add(key)
+                if not _noted(row, RECHECK_UNREAD_MARK, head):
+                    _write_evidence(planner, item, {
+                        "kind": "note",
+                        "detail": f"{RECHECK_UNREAD_MARK} for {head[:12]}: {why}. No hunk "
+                                  "list narrows this review: it is a full review of that "
+                                  "head."}, agent_id, "the unread recheck")
+                observe.emit("recheck", item=item, branch=branch, commit=head,
+                             outcome="unread",
+                             detail=f"{item}: the hunks its conflicted rebase changed were "
+                                    f"not computed: {why}")
+                out.append(Recheck(**known, outcome="unread", reason=why))
+                continue
+            entry = recheck_entry(row, old, head, base, hunks, diff)
+            if not _write_evidence(planner, item, entry, agent_id, "the recheck entry"):
+                continue
+            state.recorded.add(key)
+            observe.emit("recheck", item=item, branch=branch, commit=head,
+                         outcome="recorded", hunks=[hunk_label(h) for h in hunks],
+                         detail=f"{item}: {len(hunks)} hunk(s) to recheck at {head[:12]} "
+                                f"after its conflicted rebase from {old[:12]}")
+            out.append(Recheck(**known, outcome="recorded",
+                               hunks=tuple(hunk_label(h) for h in hunks)))
+        if entry is None:
+            continue
+        state.recorded.add(key)
+        # The comment goes on this branch's own open PR. The merged item's PR gets nothing.
+        if key in state.commented or _noted(row, RECHECK_COMMENT_MARK, head):
+            state.commented.add(key)
+            continue
+        url = _recorded_pr_url(row)
+        if not url or state.comment_fails.get(key, 0) >= RECHECK_COMMENT_TRIES:
+            continue
+        posted, why = post(repo, url, recheck_comment(item, entry))
+        if not posted:
+            fails = state.comment_fails.get(key, 0) + 1
+            state.comment_fails[key] = fails
+            observe.emit("recheck", item=item, branch=branch, commit=head,
+                         outcome="comment_failed",
+                         detail=f"{item}: the recheck comment was not posted on {url} "
+                                f"({why})"
+                                + ("; not tried again" if fails >= RECHECK_COMMENT_TRIES
+                                   else ""))
+            continue
+        state.commented.add(key)
+        _write_evidence(planner, item, {
+            "kind": "note",
+            "detail": f"{RECHECK_COMMENT_MARK} for {head[:12]} as a comment on {url}"},
+            agent_id, "the recheck comment note")
+        out.append(Recheck(item=item, branch=branch, head=head, old=old, outcome="commented"))
+    return out
+
+
+# ---- GRPH-2844: the per-merge rebase counts in the drain log --------------------------------
+
+def merge_rebases_path(repo: Path | str, state: Path | str | None = None, *,
+                       scope: str = "") -> Path:
+    """Where the per-merge rebase counts of this repository and scope persist. The child that
+    resolves a conflict usually comes back in a later run than the one that logged it."""
+    tag = re.sub(r"[^A-Za-z0-9_.-]", "_", str(scope or "")) or "all"
+    if state:
+        return Path(state) / f"merge-rebases.{tag}.json"
+    return state_root() / f"{repo_key(repo_root(repo))}.merge-rebases.{tag}.json"
+
+
+class MergeRebases:
+    """Logs `merge_rebases` once per merge, and again whenever its counts change.
+
+    `drain_outcome` holds the arithmetic. This keeps the record on disk (`path`; None keeps
+    it in memory) and reads git for whether a conflicted sibling came back resolved. A
+    record that cannot be written costs the count across a restart, never the run.
+    """
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path
+        self.record: dict = {}
+        if path is not None:
+            try:
+                got = json.loads(path.read_text())
+                merges = got.get("merges") if isinstance(got, dict) else None
+                if isinstance(merges, dict):
+                    self.record = outcome_mod.trim_rebases(
+                        {"merges": {k: v for k, v in merges.items() if isinstance(v, dict)}})
+            except (OSError, ValueError):
+                pass
+
+    def landed(self, merged: dict, results: list[SiblingRebase], state: RebaseState) -> None:
+        """Count one `rebase_siblings` pass. A merge whose siblings were not all read (no
+        merge commit, an unreadable trunk or board) is logged as not known, never as 0."""
+        for item, got in (merged or {}).items():
+            if not getattr(got, "ok", False):
+                continue
+            self.record = outcome_mod.note_rebases(
+                self.record, item, str(getattr(got, "commit", "") or ""),
+                [r for r in results if r.merged == item], read=item in state.read)
+        self._merged_since(merged)
+        self._log()
+
+    def resolved(self, repo: Path, rows: list[dict], merged: dict, *,
+                 remote: str = "origin") -> None:
+        """Count each conflicted sibling whose branch now carries the merge it conflicted
+        with: back in review on such a head, or merged itself."""
+        self._merged_since(merged)
+        waiting = outcome_mod.open_conflicts(self.record)
+        in_review = {str(r.get("id") or ""): r for r in rows or []
+                     if str(r.get("status") or "review") == "review"}
+        for merge, item, entry in waiting:
+            head = self._head_with(Path(repo), in_review.get(item), entry, remote)
+            if head:
+                self.record = outcome_mod.note_resolved(self.record, merge, item, head)
+        self._log()
+
+    def _merged_since(self, merged: dict) -> None:
+        """A conflicted sibling that has itself merged was resolved."""
+        for merge, item, _entry in outcome_mod.open_conflicts(self.record):
+            done = (merged or {}).get(item)
+            if getattr(done, "ok", False):
+                self.record = outcome_mod.note_resolved(
+                    self.record, merge, item, str(getattr(done, "commit", "") or ""))
+
+    @staticmethod
+    def _head_with(repo: Path, row: dict | None, entry: dict, remote: str) -> str:
+        """The head of `row`'s branch when it contains the merge, else ""."""
+        commit = str(entry.get("commit") or "")
+        if not row or not commit:
+            return ""
+        noted = _noted_heads(row)
+        for ref in (noted[-1] if noted else "", f"{remote}/{row.get('branch') or ''}"):
+            head = _sha(repo, ref) if ref else ""
+            if head and _g(repo, "merge-base", "--is-ancestor", commit, head).returncode == 0:
+                return head
+        return ""
+
+    def _log(self) -> None:
+        self.record, changed = outcome_mod.unlogged_rebases(self.record)
+        for merged, counts in changed:
+            observe.emit("merge_rebases", merged=merged, **counts,
+                         detail=outcome_mod.rebase_counts_line(merged, counts))
+        if changed and self.path is not None:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.path.write_text(json.dumps(self.record))
+            except OSError as exc:
+                observe.emit("merge_rebases_unrecorded", detail=str(exc))
+
+
 # Sibling `until_*` modules refer to each other, so they are imported LAST: every name
 # above is bound before a sibling that is still loading asks for it (GRPH-2455).
-from .until_merge import _empty_branch_reason, _no_change_needed
+from .until_merge import (  # noqa: E402
+    _empty_branch_reason, _no_change_needed, _noted_heads, _recorded_pr_url,
+)
+from .propose import SIGN_OFF_ADAPTER  # noqa: E402

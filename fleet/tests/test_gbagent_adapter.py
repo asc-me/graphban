@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from importlib.metadata import entry_points
 from pathlib import Path
 
 import pytest
@@ -29,7 +30,7 @@ from gbfleet.adapters import (
 )
 from gbfleet.seat import Seat
 from gbfleet.worktree import SEAT_FILES, create
-from conftest import telemetry_ack, console_script, make_stub_binary  # noqa: E402
+from conftest import telemetry_ack, console_script, make_stub_binary, run_to_exit  # noqa: E402
 
 GBAGENT = ADAPTERS["gbagent"]
 BINARY = console_script("gbagent")
@@ -206,11 +207,10 @@ def test_gbagent_does_not_call_an_os_imposed_stop_a_crash():
 # ---- the binary the adapter resolves ------------------------------------------------------
 
 
-def test_the_console_script_reports_the_version_the_pin_expects():
-    result = subprocess.run([str(BINARY), "--version"], capture_output=True, text=True,
-                            timeout=30)
+def test_the_console_script_reports_the_version_the_pin_expects(tmp_path):
+    result = run_to_exit([str(BINARY), "--version"], tmp_path)
 
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 0, result.stderr[-2000:]
     assert result.stdout.strip() == f"gbagent {gbfleet.__version__}"
 
 
@@ -222,11 +222,16 @@ def test_models_cannot_be_asked_when_no_endpoint_is_configured(monkeypatch):
     assert GBAGENT.known_models(BINARY) is None
 
 
-def test_a_bare_invocation_says_what_is_wrong(tmp_path):
-    result = subprocess.run([str(BINARY)], capture_output=True, text=True, timeout=30)
+def test_a_bare_invocation_says_what_is_wrong(monkeypatch, capsys):
+    """In process, through the installed entry point: what it says does not depend on how
+    fast a process starts (GRPH-3066). `--version` above runs the real script."""
+    (entry,) = entry_points(group="console_scripts", name="gbagent")
+    monkeypatch.setattr(sys, "argv", ["gbagent"])
+    with pytest.raises(SystemExit) as stopped:
+        entry.load()()
 
-    assert result.returncode != 0
-    assert "no command given" in result.stderr
+    assert stopped.value.code == 2
+    assert "no command given" in capsys.readouterr().err
 
 
 def test_with_no_item_the_model_is_told_to_claim_one(tmp_path):
@@ -495,7 +500,7 @@ def test_register_agent_is_in_the_worker_set_and_grants_nothing():
     assert not {"sign_off", "bounce", "mint_enrolment", "assign_role"} & WORKER_TOOLS
 
 
-def test_a_run_with_no_code_and_no_agent_id_refuses_rather_than_going_unregistered(tmp_path):
+def test_a_run_with_no_code_and_no_agent_id_refuses_rather_than_going_unregistered(tmp_path, capsys):
     """An unregistered child is one the supervisor kills for looking like a broken adapter.
     Refusing here names which it actually was."""
     (tmp_path / "backend").mkdir()
@@ -507,17 +512,22 @@ def test_a_run_with_no_code_and_no_agent_id_refuses_rather_than_going_unregister
     seat_file.write_text(json.dumps({"mcpServers": {"graphban": {
         "url": "https://graphban.invalid/api/mcp", "headers": {"X-API-Key": "k"}}}}))
 
-    result = subprocess.run(
-        [str(BINARY), "run", "--worktree", str(tmp_path), "--mcp-config", str(seat_file),
+    # In-process, through the same `main` the console script calls. The refusal is about
+    # argv and the instruction file, not about process start: as a subprocess behind a
+    # wall-clock timeout it went red on a swapping CI host when the 0.1s refusal had not
+    # even started inside 60s (GRPH-2947). The console script's existence is proven by
+    # `test_a_real_binary_lists_or_says_it_cannot[gbagent]`, which never skips.
+    code = cli.main(
+        ["run", "--worktree", str(tmp_path), "--mcp-config", str(seat_file),
          "--instruction-file", str(tmp_path / "instr.txt"),
          "--model", "m", "--turns", "5", "--window", "1000",
          "--base-url", "http://model.invalid/v1"],
-        capture_output=True, text=True, timeout=60,
     )
+    stderr = capsys.readouterr().err
 
-    assert result.returncode == 78
-    assert "no enrolment code" in result.stderr
-    assert "broken adapter" in result.stderr, "say which failure this actually is"
+    assert code == 78
+    assert "no enrolment code" in stderr
+    assert "broken adapter" in stderr, "say which failure this actually is"
 
 
 def _client(handler):

@@ -7,6 +7,13 @@ counts are pinned at two sizes so a per-row query comes back as a failure, not a
 `tests/snapshots/grph1243.json` was written by THE PRE-CHANGE CODE (eabab860) on the fixture
 below, so the snapshot test compares the batched paths against the per-row ones they replace.
 Regenerate only on purpose: `GRPH1243_WRITE_SNAPSHOT=1 pytest tests/test_query_counts.py`.
+
+GRPH-2818 rewrote one section of each snapshot on purpose, and nothing else in either file:
+`cluster_board` in grph1243.json and `route.clusters` in grph1245.json. The fixture's review
+claims carry no `review_claimed_at`, so they read as lapsed (`untimed`) and nobody is reviewing
+those items. They used to strip every sibling that shared their file off the board; they now
+hold nothing, so each board gains the seven clusters of freed siblings ahead of the seven
+review-only clusters it already listed, which are unchanged.
 """
 from __future__ import annotations
 
@@ -33,8 +40,9 @@ AGE = timedelta(days=10)
 def _t0() -> datetime:
     return dsvc._now() - AGE
 
-MEASURED_MAX = 8
-FINISHED_BY_MODEL_MAX = 3
+# One of each is the read of piece attempts, which have no delegation (GRPH-2840).
+MEASURED_MAX = 9
+FINISHED_BY_MODEL_MAX = 4
 #: 23 since GRPH-2427: `deadlocks` reads the review items' dependency pairs in one statement.
 FLEET_STATUS_MAX = 23
 FLEET_STATUS_REAL_MAX = 28
@@ -42,8 +50,10 @@ FLEET_STATUS_REAL_MAX = 28
 #: two bounded statements, where it used to build the whole Agent table in one. 68 since
 #: GRPH-2427 (`deadlocks`, one statement). 69 since GRPH-2579: `cluster_board` builds
 #: `prioritization.context`, which reads live `project_links` once so a linked-project
-#: dependency stays off the board until that work has landed.
-FLEET_ROUTE_MAX = 69
+#: dependency stays off the board until that work has landed. 70 since GRPH-2719:
+#: `get_current_user` loads the JWT's session row once so a revoked sign-in cannot keep
+#: calling with a still-valid access token.
+FLEET_ROUTE_MAX = 70
 ITEM_SELECTS_MAX = 8
 LINK_SELECTS_MAX = 2
 SNAPSHOT = Path(__file__).parent / "snapshots" / "grph1243.json"
@@ -364,6 +374,11 @@ def test_get_api_fleet_statement_count_is_flat_in_agents(client, auth, db, seede
     link_reads = [s for s in big.sql if "project_links" in s]
     assert len(link_reads) == sum(1 for s in small.sql if "project_links" in s) == 1, (
         link_reads, small.sql)
+    # The session PK lookup GRPH-2719 added on every JWT request, once, on both sizes.
+    # `_Count` keeps the first 100 characters, which stop before `FROM sessions`.
+    session_reads = [s for s in big.sql if "sessions.id" in s]
+    assert len(session_reads) == sum(1 for s in small.sql if "sessions.id" in s) == 1, (
+        session_reads, small.sql)
 
 
 def test_cluster_board_item_and_link_reads_are_flat_in_items(client, auth, db, seeded):
@@ -388,7 +403,7 @@ def test_cluster_board_item_and_link_reads_are_flat_in_items(client, auth, db, s
 # ---- before/after identity ---------------------------------------------------------------
 
 _VOLATILE = {"last_seen_at", "registered_at", "expires_at", "credential", "claimed_at",
-             "lease_expires_at", "created_at", "updated_at"}
+             "lease_expires_at", "created_at", "updated_at", "last_used"}
 
 
 def _normalise(obj, names):
@@ -515,6 +530,8 @@ def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see
         # GRPH-2675: ids the offline sweep released on this call. The settle call above
         # already released the silent holders, so this read is empty.
         assert got[part].pop("requeued") == []
+    # GRPH-2844: added after this snapshot, and covered in test_review_siblings.py.
+    assert set(got["route"].pop("review_siblings")) == {"building", "rechecks", "undeclared"}
     # GRPH-2280 added `availability` to each tier map cell after this snapshot; it is read from
     # the harness inventory, not the batched paths, and is covered in test_harness_models.py.
     for cell in got["route"]["matrix"]["cells"]:
@@ -569,7 +586,9 @@ def _seed_big(client, auth, db):
     proj = client.post("/api/projects", json={"name": "Big"}, headers=auth).json()["id"]
     now = dsvc._now()
     old = now - timedelta(days=30)
-    db.execute(insert(Agent), [
+    # A Core executemany on the table, not the ORM bulk insert: the same rows and column
+    # defaults, without the mapper's per-row pass over 50,000 dicts (GRPH-2968).
+    db.connection().execute(Agent.__table__.insert(), [
         dict(id=f"{proj}-A{i}", project_id=proj, number=i, label=f"a{i} @ host{i % 7}",
              capabilities={"vendor": "v", "model": "m"}, registered_at=old,
              last_seen_at=now if i <= BIG_ONLINE else old)
@@ -687,3 +706,130 @@ def test_batched_duplicates_and_prd_suggestions_match_the_per_request_forms(clie
     prds_one = {r.id: prds_svc.best_prd_for_request(db, r) for r in reqs}
     assert any(prds_one.values()), "fixture must produce a PRD suggestion"
     assert prds_many == prds_one
+
+
+# ---- GRPH-3063: what the Dashboard and Live pages fill from -----------------------------------
+#
+# On the box (2,943 items, 62,955 agents, a bell of 6,305 alerts) `/counts`, `/me/alerts`,
+# `/memory/shards` and `/live/rooms` took 6-17 s each. On a seed of 3,000 items (80% done),
+# 60,000 agents, 6,000 alerts and 3,000 shards, Postgres, cold: `/me/alerts` ran 4,716
+# statements in 4.7 s — a `get(Prd)` and a run read per drain notice — and `/counts` with
+# `triage_waiting` took 1.3 s, re-reading every finished item, bodies and evidence, three
+# times. Each read is pinned here at two sizes: the statements it runs must not grow with the
+# rows it reads. The PRDs stay three, because the bell asks `drain_status` once per distinct
+# (project, PRD) pair a row names — a cost of the pairs, not of the rows.
+
+BOX_PRDS = 3
+
+
+def _box_project(client, auth, db):
+    from app.models import Prd
+
+    proj = client.post("/api/projects", json={"name": "Box"}, headers=auth).json()["id"]
+    db.execute(Prd.__table__.insert(), [
+        dict(id=f"{proj}-P{i}", project_id=proj, number=900 + i, title=f"prd {i}",
+             body="## A\nx", status="approved") for i in range(BOX_PRDS)])
+    db.commit()
+    return proj
+
+
+def _grow_box(db, proj, n, start=0):
+    """`n` more of each row the four reads read: items mostly done, a decision wait and a
+    blocked ticket depending on it per ten, agents gone quiet, alerts of every kind the bell
+    renders differently, the runs a drain notice names, and shards with embeddings."""
+    from app.models import Alert, Link, MemoryShard, Run, User
+
+    old = dsvc._now() - timedelta(days=30)
+    uid = db.scalar(select(User.id).where(User.email == "alex@ascme-labs.com"))
+    prd = [f"{proj}-P{i}" for i in range(BOX_PRDS)]
+    items, links = [], []
+    for i in range(start, start + n):
+        kind = i % 10
+        row = dict(id=f"{proj}-I{i}", project_id=proj, number=2000 + i, title=f"item {i}",
+                   status="done" if kind < 7 else "next", prd_id=prd[i % BOX_PRDS] if i % 2 else None,
+                   touchpoints=[f"app/m{i % 9}/x.py"], tags=[], evidence=[{"kind": "note"}] * 3)
+        if kind == 8:  # a decision wait
+            row.update(status="blocked", tags=["wait:decision"],
+                       decision={"question": f"which {i}?", "options": ["a", "b"]})
+        if kind == 9:  # a ticket blocked on the wait before it
+            row.update(status="blocked", blocker="waiting")
+            links.append(dict(project_id=proj, a=f"{proj}-I{i}", b=f"{proj}-I{i - 1}",
+                              type="dependency"))
+        items.append(row)
+    db.execute(Item.__table__.insert(), items)
+    db.execute(Link.__table__.insert(), links)
+    db.execute(Agent.__table__.insert(), [
+        dict(id=f"{proj}-A{i}", project_id=proj, number=i + 1, label=f"a{i} @ host{i % 5}:wt",
+             capabilities={"vendor": "v", "model": "m"}, registered_at=old, last_seen_at=old)
+        for i in range(start * 5, (start + n) * 5)])
+    kinds = ("response_needed", "drain_drained", "drain_stalled", "drain_stuck",
+             "watcher_notice")
+    db.execute(Alert.__table__.insert(), [
+        dict(id=f"{proj}-AL{i}", user_id=uid, project_id=proj, kind=kinds[i % len(kinds)],
+             item_id=f"{proj}-I{(i // 10) * 10 + 8}", title=f"q{i}", body="b",
+             created_at=old + timedelta(minutes=i),
+             prd_id=prd[i % BOX_PRDS] if kinds[i % len(kinds)].startswith("drain") else None)
+        for i in range(start, start + n)])
+    db.execute(Run.__table__.insert(), [
+        dict(id=f"{proj}-RUN{i}", project_id=proj, name=f"run {i}", scope_kind="prd",
+             scope_id=prd[i % BOX_PRDS], started_at=old + timedelta(minutes=i),
+             outcome=("drained", "stalled", None)[i % 3])
+        for i in range(start, start + n)])
+    db.execute(MemoryShard.__table__.insert(), [
+        dict(id=f"{proj}-S{i}", project_id=proj, text=f"lesson {i}", scope="global",
+             status=("published", "candidate", "rejected")[i % 3], fresh=False,
+             created_at=old + timedelta(minutes=i))
+        for i in range(start, start + n)])
+    db.commit()
+
+
+def _selects(db, client, auth, url):
+    from app.services import triage as triage_svc
+
+    triage_svc.forget_held_waiting()  # every read here is the cold one, the one that is slow
+    db.expire_all()
+    with _Count(db) as c:
+        r = client.get(url, headers=auth)
+    assert r.status_code == 200, r.text
+    return [q for q in c.sql if q.upper().startswith("SELECT")], r.json()
+
+
+@pytest.mark.parametrize("read", ["counts", "alerts", "shards", "rooms"])
+def test_dashboard_and_live_reads_are_flat_in_rows(client, auth, db, read):
+    proj = _box_project(client, auth, db)
+    url = {"counts": f"/api/projects/{proj}/counts?include=triage_waiting",
+           "alerts": "/api/me/alerts",
+           "shards": f"/api/memory/shards?project_id={proj}&limit=20",
+           "rooms": f"/api/live/rooms?project_id={proj}"}[read]
+    _grow_box(db, proj, 30)
+    small, _ = _selects(db, client, auth, url)
+    _grow_box(db, proj, 120, start=30)
+    big, body = _selects(db, client, auth, url)
+    assert len(big) == len(small), (len(small), len(big), big)
+    if read == "alerts":
+        mine = [a for a in body["alerts"] if a["project"] == proj]
+        assert len(mine) == 150, "the fixture must reach every alert"
+        # Flat and wrong is what batching can be: a drain notice still names its PRD and the
+        # run its outcome closed.
+        drained = [a for a in mine if a["kind"] in ("drain_drained", "drain_stalled",
+                                                     "drain_stuck")]
+        assert drained and all(a["prd"] for a in drained)
+        assert all(a["run_id"] for a in drained if a["kind"] != "drain_stuck")
+
+
+def test_the_bell_matches_reading_each_alert_on_its_own(client, auth, db):
+    """The batched PRDs and runs say what a row read alone says, for every kind."""
+    from app.models import Alert, User
+    from app.services import alerts as alerts_svc
+
+    proj = _box_project(client, auth, db)
+    _grow_box(db, proj, 40)
+    uid = db.scalar(select(User.id).where(User.email == "alex@ascme-labs.com"))
+    batched = alerts_svc.list_for_user(db, uid)["alerts"]
+    db.expire_all()
+    rows = db.scalars(select(Alert).where(Alert.user_id == uid, Alert.cleared_at.is_(None))
+                      .order_by(Alert.created_at.desc(), Alert.id.desc())).all()
+    alone = [alerts_svc.alert_dict(db, r) for r in rows]
+    assert {a["kind"] for a in alone} >= {"response_needed", "drain_drained", "drain_stuck",
+                                          "watcher_notice"}
+    assert batched == alone

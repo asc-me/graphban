@@ -324,12 +324,20 @@ def link_view(db: Session, maps: dict[str, SyncProject] | None = None) -> dict:
 
 
 def project_view(mapping: SyncProject | None) -> dict:
-    """One local project's mapping and last push result; unmapped is local only."""
+    """One local project's mapping and last push result; unmapped is local only.
+
+    ``held_by`` is ``rate_limit`` or null here. The other holds are on
+    ``GET /api/sync/projects``."""
+    from app.services.project_sync_flush import rate_limit_hold
+
     if mapping is None:
         return {"mapped": False, "cloud_project_id": None, "cloud_project_tag": None,
                 "last_push_at": None,
-                "last_push_result": None, "last_push_reason": None}
+                "last_push_result": None, "last_push_reason": None,
+                "held_by": None, "rate_limit": None}
+    rate_limit = rate_limit_hold(mapping)
     return {"mapped": True, "cloud_project_id": mapping.cloud_project_id,
             "cloud_project_tag": mapping.cloud_project_tag or "",
             "last_push_at": mapping.last_push_at, "last_push_result": mapping.last_push_result,
-            "last_push_reason": mapping.last_push_reason}
+            "last_push_reason": mapping.last_push_reason,
+            "held_by": "rate_limit" if rate_limit else None, "rate_limit": rate_limit}

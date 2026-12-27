@@ -175,3 +175,18 @@ def test_a_launch_post_echoes_the_session_it_resumed(client, key, db):
     r = client.post("/api/fleet/attempts", headers={"X-API-Key": key},
                     json={"enrolment_code": d["enrolment_code"], "resumed_session": "x" * 129})
     assert r.status_code == 422
+
+
+def test_the_host_that_ran_the_session_is_read_back_with_it(client, key, db):
+    """GRPH-3101. An adapter keeps a session on the machine that ran it, so the brief names
+    that machine. A post from an older `gbfleet` names none, which reads back as None.
+    Sabotage: drop `session_host` from the exit values and the second read stays None."""
+    planner = _agent(client, key, "planner")
+    item = _item(client, key, "session_host")
+    seat = _attempt(client, key, db, planner, item, "first")
+    assert _session(client, key, item)["host"] is None
+
+    echoed = _post(client, key, {"enrolment_id": seat, "session_host": "  ab12cd34ab12cd34 "})
+    assert echoed["session_host"] == "ab12cd34ab12cd34"
+    assert _session(client, key, item)["host"] == "ab12cd34ab12cd34"
+    _post(client, key, {"enrolment_id": seat, "session_host": "x" * 65}, expect=(422,))

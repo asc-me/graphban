@@ -128,6 +128,14 @@ TOOL_TIERS: dict[str, str] = {
         "get_rule_toggles",
         # P91 S3: suggesting a rule is rare and never mid-task; a person adopts.
         "propose_rule",
+        # GRPH-2986: where a project's build time goes is a planner's question between
+        # tasks, never on the path of one.
+        "get_flow",
+        # GRPH-3048: asking for an outside review is rare and never mid-task; tiered so the
+        # default manifest does not carry it (CORE_TOKENS / CEILING have no room).
+        "request_review",
+        # GRPH-3107 (P153): the arbiter's recommendation; one key recommends, between tasks.
+        "recommend_ruling",
     )},
 }
 

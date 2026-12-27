@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Protocol
 
-from . import observe
+from . import item_cache, observe
 
 CI_FINISHED = "ci_finished"
 PR_CHANGED = "pr_changed"
@@ -210,8 +210,8 @@ class GitHubSource:
         ci, head, _ = propose.ci_rollup(self.repo, branch)
         pr = ""
         try:
-            done = propose._gh(self.repo, "pr", "view", branch, "--json", "state,headRefOid",
-                               timeout=30.0)
+            # GRPH-2828: REST, and the same cycle's reads as `ci_rollup` just made.
+            done = propose._pr_view(self.repo, branch, "state,headRefOid", timeout=30.0)
         except OSError as exc:
             raise SourceUnreachable(f"gh: {exc}") from exc
         except Exception:  # subprocess timeout and friends: this branch, this read
@@ -257,6 +257,9 @@ class LedgerSource:
     @classmethod
     def for_client(cls, client) -> "LedgerSource":
         def status_of(item: str) -> str:
+            # GRPH-2795. This poll is looking for the change; the list the last cycle read
+            # is from before it.
+            item_cache.distrust(client, item)
             got = client.call("get_item_details", id=item) or {}
             status = str(got.get("status") or "")
             # A review row the server withholds from reviewers (`review_needs_person`: on a

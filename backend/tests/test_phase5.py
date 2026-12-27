@@ -24,12 +24,11 @@ def test_invalid_llm_mode_rejected(client, auth):
     assert client.patch("/api/platform", json={"llm_mode": "gpt"}, headers=auth).status_code == 422
 
 
-def test_github_connect_disconnect(client, auth):
-    client.post("/api/platform/github/disconnect", headers=auth)
-    c = client.post("/api/platform/github/connect", json={"account": "acme", "repo": "acme/app"}, headers=auth).json()
-    assert c["github_connected"] is True and c["github_repo"] == "acme/app"
-    d = client.post("/api/platform/github/disconnect", headers=auth).json()
-    assert d["github_connected"] is False and d["github_repo"] == ""
+def test_github_account_and_repo_form_is_gone(client, auth):
+    # An installation replaced the per-project account string (GRPH-P136 "The installation").
+    for path in ("/api/platform/github/connect", "/api/platform/github/disconnect"):
+        r = client.post(path, json={"account": "acme", "repo": "acme/app"}, headers=auth)
+        assert r.status_code in (404, 405), (path, r.status_code)
 
 
 def test_github_create_issue_creates_item(client, auth):
@@ -40,7 +39,8 @@ def test_github_create_issue_creates_item(client, auth):
     ).json()
     assert tagging.parse(r["item"]["id"])[1] == "item"  # <TAG>-<n>, not the old AL- (PRD-13)
     assert r["pushed_to_github"] is False
-    assert "ascme-labs/graphban" in r["detail"]  # connected repo named
+    # The seed's account string is not an installation (GRPH-P136): no repo is claimed.
+    assert "ascme-labs/graphban" not in r["detail"]
 
 
 def test_gdrive_connect(client, auth):
@@ -80,10 +80,13 @@ def test_webhook_ignores_non_open_actions(client):
 def test_webhook_routes_to_connected_project_and_links_issue(client, auth):
     # Connect a repo to a specific (non-default) project.
     client.post("/api/projects", json={"name": "Site"}, headers=auth)  # id: site
-    client.post(
-        "/api/platform/github/connect?project_id=site",
-        json={"account": "acme", "repo": "acme/website"}, headers=auth,
+    saved = client.post(
+        "/api/settings/installations",
+        json={"connector": "github", "shelf": "forge", "account_label": "acme",
+              "grants": [{"project_id": "site", "repo_url": "github.com/acme/website"}]},
+        headers=auth,
     )
+    assert saved.status_code == 200, saved.text
     r = client.post(
         "/api/public/github/webhook",
         json={"action": "opened",

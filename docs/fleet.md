@@ -126,6 +126,23 @@ gbfleet service install --name GRPH-P1 --credential drain -- --repo /srv/graphba
   itself. Uninstalling a borrower removes its unit (and Task Scheduler runner) and leaves the
   borrowed file, so removing a PRD drain cannot break the line drain. Uninstalling the lender
   still deletes its own file, and every borrower then fails at startup until reinstalled.
+- **Uninstall revokes the service's own key** (GRPH-2697). Before the env file goes,
+  `service uninstall` revokes on the server the key minted for that service — the one whose id
+  `drain create` recorded in `<name>.key-id` — and prints `key: revoked <id>, prefix <prefix>`.
+  It never revokes a borrowed key, a key another installed service's env file also holds, or a
+  key with no record (one you installed from `$GBFLEET_API_KEY` is yours; it says so and
+  points at Settings → API keys). When the revoke cannot happen (server unreachable, no `gban`
+  session, a record that does not match), the unit is still removed but the env file and its
+  record are kept, it prints that the key is still live and how to revoke it, and exits 1;
+  running uninstall again retries. The retry asks the server the removed unit named, saved in
+  `<name>.revoke-server`; with no unit and no such file (a key kept by an earlier version) it
+  asks no server and says to revoke the key by hand (GRPH-2800).
+  `drain remove <name>` follows the same rule (GRPH-2814): it revokes before it deletes, and a
+  revoke that fails removes the unit, keeps the env file and `<name>.key-id`, saves the server
+  in `<name>.revoke-server` and exits 1, so running it again retries. With no unit it asks
+  that saved server (whichever command saved it); with no unit and no such file it refuses
+  (exit 2), asks no server and changes nothing. A key listing the server does not answer also
+  changes nothing. The saved server is deleted with `<name>.key-id`.
 - `service status` prints a `key:` line naming the file the unit loads and whose it is,
   never the key itself.
 
@@ -255,10 +272,51 @@ empty record merges nothing.
 
 A read of the record that fails mid-run keeps the last scopes it read: with work in flight
 the loop waits and reads again, seating nothing new; with none it exits
-`server_unreachable`, never `idle`. A record that cannot be read at start exits
+`server_unreachable`, never `idle` (a restarting server is waited for first, see below). A
+record that cannot be read at start exits
 `server_error`. A drain the project does not have, or one deleted mid-run, exits `config`.
 The JSON summary carries `drain`, `scopes` (the last good read: `scope`, `kind`, `priority`,
 `max_seats`), `drain_reads` and `drain_spend` (see Spend above).
+
+**A server restart is waited out (GRPH-3024).** A refused or dropped connection, a name that
+does not resolve, or an HTTP 502, 503 or 504 is read as a server that is restarting. A standing
+watcher (`until --on <event>`), and a `--drain`, `--line` or `--prd` run with no live child,
+waits for it: a cheap call every 2 to 15 seconds, for at most 10 minutes over one outage. The
+same process then carries on, and a drain the watcher started is never stopped. After 10
+minutes it exits as before: `server_unreachable` for a run, exit 1 for a watcher. The log has
+one line when the wait starts and one when it ends (`server_wait`, then `server_back` or
+`server_wait_over`, in a run's log). A run with a live child keeps polling, as it always has.
+A 401, a 403, a refused key, a timeout, a 500 and a failed certificate check are not a restart
+and are not waited for. An installed service also waits before its first call. A one-off
+`until` does not, so a mistyped `--server` still fails at once.
+
+**A standing watcher also waits out a timed-out read (GRPH-3058).** A server that accepts and
+does not answer in time is up, so a run still fails on it at once. A watcher's cycle only
+reads, though, and exiting stops the drain it started, so a timed-out read ends that cycle and
+the watcher waits as for a restart: the same two log lines, the same 10-minute grace. A server
+that keeps timing out ends the watcher after the grace with exit 1, naming the `ReadTimeout`.
+
+A read the server never answered is not "nothing ready" (GRPH-2816). When a scope listing, an
+item's dependency, the delegation or the cluster lease times out and the cycle would exit
+`idle` or `idle-with-waits`, it exits `server_unreachable`, exit 1, and `detail` names the read
+and the items it left unread. The same rows are in the summary's `unread`
+(`[{read, items, error}]`, plus `scope` for a scope's read). A read a later pass recovers is
+not listed. This holds for `--prd` and `--line` runs too.
+
+Every ready `next` item a cycle leaves undelegated has one `ready_item_left` event when the
+cycle ends, and a row in the summary's `left` (`[{item, reason}]`). The reason is the hold or
+the refusal, `no slot`, or `unread`.
+
+`--max-children` is how many items one `until` run may spawn children for in total, 8 by
+default. The drain a standing watcher (`--on prd-approved`) starts gets `--max-children
+standing` instead, which sets no total (GRPH-2993): the run fills free seats while there is
+ready work. It ends `cap` only when the last 8 children that exited delivered nothing (they
+claimed nothing, or still held every item they had when they were reaped), or when 8 children
+have exited for one item that is ready again. A number in the watcher's own argv is passed on
+and applies as a total. A drain you run or install yourself with `--drain`, `--prd` or
+`--line` keeps the default; pass `--max-children standing` to lift it. When a run stops
+spawning for a cap it emits one `spawning_stopped` event (`reason`, `detail`, `live`) before
+it waits for the children still running.
 
 `--drain` is refused beside `--prd`, `--line` or `--seats`, by `until` and by `service
 install`. `--dry-run` with `--drain` is not supported yet; dry-run each scope with `--prd` or
@@ -299,7 +357,11 @@ The lease is granted only to a host whose latest declaration on that drain inclu
 pull requests. A host with no declaration, or one whose list lacks `gh`, is refused,
 and the reason names the capability (`merger lease refused: this host's declaration
 lacks gh`). The next declaration that lacks `gh` releases the lease; a host that
-declares `gh` takes it on its next ask. No item is reopened or rebuilt. A merge that
+declares `gh` takes it on its next ask. A spent GitHub allowance is not a missing `gh`
+(GRPH-3143): while the REST limit is held, a login confirmed earlier in the run stays
+declared, and the merge skip names the limit and its reset. A login never read in this
+run is not declared, and the skip says it could not be read.
+No item is reopened or rebuilt. A merge that
 fails because `gh` could not run, while the lease is still held, stays a merge
 failure: the item stays `done` and due, and the failure is not read as "no PR".
 
@@ -366,8 +428,12 @@ A host that stops renewing lapses after the presence timeout (150s), or the drai
 host then takes its work, after checking that the dead host's branch did not move past the last
 commit it reported; when it moved with work that has not landed, the open items that own that
 branch are blocked "held for a person" rather than built twice (GRPH-2677) — a move whose PR is
-merged with a tree identical to the merge commit's already landed, and is taken. An unreadable
-remote takes nothing.
+merged with a tree identical to the merge commit's already landed, and is taken. A remote branch
+that is an ancestor of the last reported head has not moved: the host stopped before it pushed.
+The cluster is taken, the log says the remote is behind the reported head, and the rework
+continues from that head (GRPH-3059). Any other tip that a gbfleet head note on the item records
+is taken and continued from too, also when this clone does not have the reported head. An
+unreadable remote takes nothing.
 
 Every host has an id drawn once from the operating system's random source, at least 64 bits,
 saved in `~/.config/gbfleet/host-id` and read back on restart. It is not the hostname: two
@@ -435,6 +501,35 @@ run that cannot read the record at start seats nothing and exits `server_unreach
 `config` when the record is gone. It does not tell you to uninstall the unit, because on a
 second host that is the unit you just installed.
 
+### The arbiter (`--on ruling-wanted`, GRPH-P153)
+
+`gbfleet until --on ruling-wanted --project <id>` starts one arbiter child for each question in
+the project that has already been handed to a person and carries no recommendation for its
+current version. The child follows the `graphban-arbiter` skill and calls `recommend_ruling`
+once: it only recommends, and the person decides on the Triage page
+([triage.md](triage.md)). `--project` is required.
+
+- Nothing starts while the project's arbiter switch is off. Off is the default; a signed-in
+  project owner or admin turns it on from the Triage page, and an API key cannot.
+- The answering child (`--on wait-decision`) still looks for a source first, and the person is
+  alerted when it hands the question over, with the arbiter on or off. A recommendation never
+  delays that alert.
+- Each child holds a key limited to its one question: it can register, read its question, the
+  items, PRDs, published memory and related work in that project, and recommend on that
+  question. The watcher's own key is removed from the child's environment.
+- The child reads the project's preamble first, from `get_context` (GRPH-3156): what the app is
+  for, as a limit and never as a source. When its recommendation goes against it, it says so
+  with `purpose_conflict`; the server records the preamble version in force.
+- A child is stopped after 15 minutes. If it leaves no recommendation the watcher tries once
+  more; after two tries it leaves the question to the person and records why. Each try is
+  recorded on the question with its model and how it ended.
+- The watcher takes the same model, tier and cap options as the other watchers. The default
+  command exists for the `claude` adapter, limited to the arbiter's tools with no shell, writes
+  or web; any other adapter needs its command after `--`, with `{prompt}`, `{mcp_config}` and
+  `{seat_file}`.
+- Stopping the watcher stops new recommendations and nothing else: questions still reach the
+  person as before.
+
 ## Harness config
 
 - **Tier map**: harness × tier, editable for this deployment. An override is stored beside the
@@ -444,6 +539,12 @@ second host that is the unit you just installed.
 - **Catalog**: the harness × model × tier table is the committed matrix and is read-only here.
 - **Mix**: your share of recent spawns. Off means the scorer always picks the winner.
   Unregistered harnesses cannot take a share. Performance and rankings are on [harness.md](harness.md).
+- **S retries** (GRPH-2786): a work failure at `frontier` or `s` suggests `s` next. A
+  lost lease, a gbfleet delivery bounce (CI red, conflict with the base, no PR / no
+  commits), and a stale-base block keep the tier that was asked. Two finished `s`
+  attempts that were not signed off cap further delegation: the server refuses, parks
+  the item on a `wait:decision`, and `until` exits `idle-with-waits` rather than
+  retrying the spawn. Answering the wait allows two more S attempts.
 
 ## gbfleet bench
 

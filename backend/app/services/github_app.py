@@ -32,7 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import GitHubApp, Project, utcnow
+from app.models import GitHubApp, Installation, Project, utcnow
 from app.security import secrets
 
 SINGLETON_ID = "box"
@@ -130,6 +130,7 @@ def rotate_key(db: Session, *, pem: str) -> GitHubApp:
     if not connected(row):
         raise GitHubAppError("no GitHub App is connected to this box — create one first")
     _store_key(row, pem.strip() + "\n")
+    seat_installation(db, row)
     db.commit()
     db.refresh(row)
     return row
@@ -157,8 +158,19 @@ def _base_url() -> str:
     return (settings.app_base_url or "").rstrip("/")
 
 
-def manifest(db: Session, *, org: str, name: str, started_by: str = "") -> dict:
+#: Where an App can be created: an organization, or the operator's own personal account
+#: (GRPH-3051 — an outside builder posts review verdicts from an App under their own account).
+ACCOUNT_TYPES = ("org", "user")
+
+
+def manifest(db: Session, *, org: str = "", name: str, started_by: str = "",
+             account: str = "org") -> dict:
     """Prepare the manifest and the one-click URL the operator opens on GitHub.
+
+    `account="org"` creates the App in the organization `org`; `account="user"` creates it
+    under whichever personal account is signed in to GitHub when the operator opens the URL
+    (`org` is then optional and only shown back). Either way the App is private
+    (`public: False`), so it can be installed only on the account that owns it.
 
     No `hook_attributes` and no `default_events`: nothing here needs a webhook. The box reads
     CI by polling (services/ci_pull.py), and a webhook would need an inbound route GitHub can
@@ -166,8 +178,12 @@ def manifest(db: Session, *, org: str, name: str, started_by: str = "") -> dict:
     """
     org = (org or "").strip()
     name = (name or "").strip()
-    if not org:
-        raise GitHubAppError("name the GitHub organization the App should be created in")
+    account = (account or "org").strip().lower()
+    if account not in ACCOUNT_TYPES:
+        raise GitHubAppError(f"account must be one of {list(ACCOUNT_TYPES)}")
+    if account == "org" and not org:
+        raise GitHubAppError("name the GitHub organization the App should be created in, or "
+                             "create it under your personal account instead")
     if not name:
         raise GitHubAppError("name the App — GitHub requires a name and it must be unique")
     base = _base_url()
@@ -195,7 +211,9 @@ def manifest(db: Session, *, org: str, name: str, started_by: str = "") -> dict:
         "default_permissions": dict(PERMISSIONS),
     }
     return {
-        "url": f"{GITHUB}/organizations/{org}/settings/apps/new?state={state}",
+        "url": (f"{GITHUB}/settings/apps/new?state={state}" if account == "user"
+                else f"{GITHUB}/organizations/{org}/settings/apps/new?state={state}"),
+        "account": account,
         "manifest": body,
         "state": state,
         "redirect_url": redirect_url,
@@ -264,6 +282,7 @@ def complete_manifest(db: Session, *, code: str, state: str) -> GitHubApp:
     row.reach = {}
     row.reach_checked_at = None
     row.reach_problem = ""
+    seat_installation(db, row)
     db.commit()
     db.refresh(row)
     return row
@@ -275,9 +294,101 @@ def disconnect(db: Session) -> GitHubApp | None:
     row = get_row(db)
     if row is None:
         return None
+    unseat_installation(db)
     db.delete(row)
     db.commit()
     return None
+
+
+# ---- the installation record (GRPH-2856, GRPH-P136 "GitHub") -------------------------------
+#
+# This App is the `github` connector on the `forge` shelf. It is seated on the one installation
+# record every connector shares — not a second App, and not a second record of its own. The
+# box holds the key (`holder="box"`, this deployment), so the row is found by that: connector
+# `github`, held by this box. Its grants are the repositories the App installation reaches.
+
+#: The connector and shelf this App is seated as. One spelling, read by the seat and its tests.
+CONNECTOR = "github"
+SHELF = "forge"
+
+
+def seated_installation(db: Session) -> Installation | None:
+    """The installation record this box's App is seated on, or None.
+
+    A `github` row held by this box. A catalog row the org holds, or one another box holds, is
+    not this App's: the key it was minted with is not the one stored here."""
+    from app.services.registration import deployment_id
+
+    me = deployment_id(db)
+    return db.scalars(
+        select(Installation)
+        .where(Installation.connector == CONNECTOR, Installation.holder == "box",
+               Installation.holder_deployment_id == me)
+        .order_by(Installation.created_at, Installation.id)
+    ).first()
+
+
+def _reached_grants(db: Session, row: GitHubApp, seated: Installation | None) -> list[dict]:
+    """One grant per project whose repository the App installation reaches.
+
+    `reachable` is granted. `not_installed` is GitHub saying no, so it is not a grant. An
+    answer of `unknown` — GitHub could not be asked — is not a no either: a grant the record
+    already carried for that repository is kept, read as `unknown`, and none is invented."""
+    held = {(g.project_id, g.repo_url) for g in seated.grants} if seated is not None else set()
+    answers = row.reach or {}
+    grants: list[dict] = []
+    for project in db.scalars(select(Project).order_by(Project.name)).all():
+        parsed = _repository(project)
+        if parsed is None or parsed[0] != "github.com":
+            continue
+        repo_url = "/".join(parsed)
+        answer = answers.get(f"{parsed[1]}/{parsed[2]}")
+        state = str(answer.get("state") or "unknown") if isinstance(answer, dict) else "unknown"
+        if state == "reachable":
+            grants.append({"project_id": project.id, "repo_url": repo_url, "reach": "reachable"})
+        elif state == "unknown" and (project.id, repo_url) in held:
+            grants.append({"project_id": project.id, "repo_url": repo_url, "reach": "unknown"})
+    return grants
+
+
+def seat_installation(db: Session, row: GitHubApp) -> Installation | None:
+    """Seat the connected App on the installation record, or bring that seat up to date.
+
+    connector `github`, shelf `forge`, holder this box, the App's owner as the account, the
+    manifest's permissions, the key's fingerprint (never the key), and the repositories the
+    App installation reaches as the grants. A row that is not connected seats nothing.
+    Flushes; the caller commits."""
+    from app.services import projects
+
+    if not connected(row):
+        return None
+    seated = seated_installation(db)
+    return projects.save_installation(
+        db, connector=CONNECTOR, shelf=SHELF, account_label=row.owner or "",
+        permissions=sorted(PERMISSIONS), key_fingerprint=row.key_fingerprint or None,
+        holder="box", grants=_reached_grants(db, row, seated),
+        installation_id=seated.id if seated is not None else None)
+
+
+def unseat_installation(db: Session) -> None:
+    """Disconnecting forgets the App's key, so the seat it held goes too — a record that
+    still read "github, held by this box" would name a key the box no longer has. A seat the
+    console already holds a version of (`base_hash` set) is the org's catalog row as well as
+    this box's: it is left for the catalog to retire, with no fingerprint, since the key that
+    fingerprint named is gone."""
+    seated = seated_installation(db)
+    if seated is None:
+        return
+    if seated.base_hash is None:
+        # Its cached tokens were minted with the forgotten key; they go with the row.
+        from sqlalchemy import delete
+
+        from app.models import InstallationToken
+        db.execute(delete(InstallationToken).where(InstallationToken.installation_id == seated.id))
+        db.delete(seated)
+    else:
+        seated.key_fingerprint = None
+    db.flush()
 
 
 # ---- reach ----------------------------------------------------------------------------------
@@ -291,7 +402,7 @@ def _repository(project: Project) -> tuple[str, str, str] | None:
     return match.group(1), match.group(2), match.group(3)
 
 
-def _ask_installation(jwt_token: str, owner: str, repo: str) -> dict:
+def ask_installation(jwt_token: str, owner: str, repo: str) -> dict:
     """One repository, one call: `GET /repos/{owner}/{repo}/installation`.
 
     200 is an installation the App can act through; 404 is GitHub saying the App is not
@@ -346,6 +457,7 @@ def check_reach(db: Session) -> dict:
         row.reach_problem = str(exc)
         row.reach_checked_at = utcnow()
         row.reach = {}
+        seat_installation(db, row)
         db.commit()
         return view(db)
 
@@ -362,10 +474,11 @@ def check_reach(db: Session) -> dict:
             continue
         key = f"{owner}/{name}"
         if key not in answers:
-            answers[key] = _ask_installation(token, owner, name)
+            answers[key] = ask_installation(token, owner, name)
     row.reach = answers
     row.reach_problem = ""
     row.reach_checked_at = utcnow()
+    seat_installation(db, row)
     db.commit()
     return view(db)
 
@@ -427,6 +540,22 @@ def view(db: Session) -> dict:
             "expires_at": _iso(row.manifest_expires_at),
         },
         "projects": projects,
+        "installation": _installation_view(db) if is_connected else None,
         "reach_checked_at": _iso(row.reach_checked_at) if row is not None else None,
         "reach_problem": row.reach_problem if row is not None else "",
+    }
+
+
+def _installation_view(db: Session) -> dict | None:
+    """The installation record the App is seated on, as the panel shows it."""
+    seated = seated_installation(db)
+    if seated is None:
+        return None
+    return {
+        "id": seated.id,
+        "connector": seated.connector,
+        "shelf": seated.shelf,
+        "holder": seated.holder,
+        "grants": [{"project_id": g.project_id, "repo_url": g.repo_url, "reach": g.reach}
+                   for g in seated.grants],
     }

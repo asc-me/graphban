@@ -1,0 +1,8 @@
+exit 1
+--- stdout
+--- stderr
+gban login did not sign you in.
+
+Needs attention:
+  - `gban login` needs a terminal. Without one, the prompt cannot turn off echo and your password would be written to the scrollback.
+    fix: Run it in a shell, not through a pipe, a heredoc or an editor's command runner.

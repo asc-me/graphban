@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from gban import cli as cli_mod, harness as harness_mod, server as server_mod
+from gban import cli as cli_mod, harness as harness_mod, output, server as server_mod
 from test_server_install import World
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="gban server is macOS/Linux")
@@ -207,6 +207,14 @@ def test_status_reports_stopped_services(world, capsys):
     out = capsys.readouterr().out
     assert "update helper: installed" in out and "but not running" in out
     assert "harness bridge: installed" in out
+
+
+def test_status_with_no_containers_gives_the_start_command_as_a_fix(world, capsys):
+    _installed(world)
+    st = server_mod.status()
+    out = output.render(server_mod.status_layout({**st, "containers": [], "healthy": False}))
+    assert "NOT healthy" in out.splitlines()[0]
+    assert "  - no containers" in out and "    gban server start  # start the stack" in out
 
 
 def test_status_without_an_install_says_so(world, capsys):

@@ -356,3 +356,67 @@ def test_the_accept_tools_are_gone_and_accept_gated_is_empty():
     assert not names & {"accept_set_constraints", "accept_prompt", "accept_prompts",
                         "accept_design"}
     assert docs.ACCEPT_GATED == ()
+
+
+def _own_prd(db, pid):
+    """A baselined PRD whose stored id is not also a display key, as on a linked box: once
+    shared, the bare id names nobody."""
+    from app.models import Prd
+
+    prd = Prd(id="PRD-9002", number=9100, project_id=pid, title="Shared", status="draft",
+              version="v0.1", body=BODY, linked=[])
+    db.add(prd)
+    db.commit()
+    prd_svc.freeze_baseline(db, prd)
+    return prd
+
+
+def _other_holder(db, stored_id, body):
+    """Another project's PRD under the same stored id, baselined last so an unscoped lookup
+    would prefer it (GRPH-2807)."""
+    from app.models import Prd
+
+    db.add(Project(id="other-holder", name="Other holder", tag="OTHR"))
+    db.commit()
+    row = Prd(id=stored_id, number=9100, project_id="other-holder", title="Shared",
+              status="draft", version="v0.1", body=body, linked=[])
+    db.add(row)
+    db.commit()
+    prd_svc.freeze_baseline(db, row)
+    return row
+
+
+@pytest.mark.parametrize("sections", [[], ["Tokens"]])
+def test_a_set_on_a_shared_stored_id_aligns_to_its_own_projects_baseline(db, pid, sections):
+    prd = _own_prd(db, pid)
+    sid = _set(db, pid, prd, constraints="Tokens: teal. Spacing: 8pt.")
+    ds = db.get(DesignSet, sid)
+    ds.sections = sections
+    db.commit()
+    _other_holder(db, prd.id, "## Platypus\nswims\n")
+    assert prd_svc.get_prd(db, prd.id) is None
+
+    out = ds_svc.get_design_set(db, pid, sid)["alignment"]
+    assert out == {"linked_prd": prd.key, "prd_passed": True, "gaps": [],
+                   "functionally_complete": True, "approved_to_build": True}
+
+    # Our approval goes; the other project's baseline must not stand in for it.
+    prd_svc.invalidate_approval(db, prd, reason="standard changed")
+    out = ds_svc.get_design_set(db, pid, sid)["alignment"]
+    assert out["prd_passed"] is False and out["approved_to_build"] is False
+
+
+def test_a_preamble_on_a_shared_stored_id_aligns_to_the_prd_it_cites(db, pid):
+    prd = _own_prd(db, pid)
+    other = _other_holder(db, prd.id, "## Platypus\nswims\n")
+    out = docs.put_document(db, project_id=pid, kind="preamble", body="Tokens. Spacing.",
+                            prd_id=prd.id, created_by=KEY)
+    doc = db.get(Document, out["id"])
+    assert sa.for_document(db, doc)["linked_prd"] == prd.key and sa.approved(db, doc)
+
+    # The same row citing the other project's baseline is not a cite of ours.
+    from app.hashing import content_hash
+    doc.prd_hash = content_hash(other.body)
+    db.commit()
+    align = sa.for_document(db, doc)
+    assert align["linked_prd"] is None and align["approved_to_build"] is False

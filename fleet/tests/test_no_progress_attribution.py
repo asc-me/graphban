@@ -33,6 +33,8 @@ class _Planner:
         if tool == "update_item":
             self.rows[kw["id"]]["blocker"] = kw["blocker"]
             return {"id": kw["id"], "status": "review"}
+        if tool == "search_items":  # the review rows' `blocked_by`, in one page (GRPH-2791)
+            return {"results": [{"id": k, "blocked_by": []} for k in self.rows]}
         raise AssertionError(tool)
 
 

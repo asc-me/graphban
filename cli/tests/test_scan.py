@@ -42,6 +42,8 @@ class Server:
         self.timeouts.append((tool, timeout))
         if tool == "get_context":
             return {"project_id": "agentledger", "repo_url": self.repo_url}
+        if tool == "list_projects":
+            return {"results": [{"id": "agentledger", "name": "Agent Ledger"}]}
         if tool == "scans_due":
             if self.due_timeouts:
                 self.due_timeouts -= 1
@@ -774,7 +776,8 @@ def test_no_repo_url_proceeds_and_says_it_could_not_confirm(tmp_path):
                for ln in lines)
 
 
-def _cli_env(monkeypatch, srv):
+def _cli_env(monkeypatch, srv, home):
+    monkeypatch.setenv(config.HOME_ENV, str(home))  # never this machine's session or default
     monkeypatch.setenv(config.URL_ENV, "http://example.invalid")
     monkeypatch.setenv("GBFLEET_API_KEY", "k")
     monkeypatch.delenv(config.PROJECT_ENV, raising=False)
@@ -784,7 +787,7 @@ def _cli_env(monkeypatch, srv):
 def test_cli_refuses_a_foreign_repo_without_project(tmp_path, monkeypatch, capsys):
     repo = _origin(_repo(tmp_path), "https://github.com/someone/basedrate")
     srv = Server(repo_url="github.com/asc-me/agentledger")
-    _cli_env(monkeypatch, srv)
+    _cli_env(monkeypatch, srv, tmp_path / "gbhome")
     assert main(["scan", "--dry-run", "--repo", str(repo)]) != 0
     err = capsys.readouterr().err
     assert "github.com/someone/basedrate" in err and "github.com/asc-me/agentledger" in err
@@ -793,7 +796,7 @@ def test_cli_refuses_a_foreign_repo_without_project(tmp_path, monkeypatch, capsy
 def test_cli_with_project_named_scans_a_foreign_repo(tmp_path, monkeypatch, capsys):
     repo = _origin(_repo(tmp_path), "https://github.com/someone/basedrate")
     srv = Server(repo_url="github.com/asc-me/agentledger")
-    _cli_env(monkeypatch, srv)
+    _cli_env(monkeypatch, srv, tmp_path / "gbhome")
     assert main(["--project", "p", "scan", "--dry-run", "--sha", codemap.head(repo),
                  "--repo", str(repo)]) == 0
     assert "--project was named" in capsys.readouterr().out

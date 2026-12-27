@@ -553,3 +553,169 @@ def test_the_failure_step_has_the_script_read_each_red_jobs_own_log():
     # The shell no longer selects jobs or greps their logs: one selection, in the script,
     # so the jobs it fetched and the jobs it reports cannot differ.
     assert "watchdog.log" not in step["run"] and "jq " not in step["run"]
+
+
+# ---- the receipt carries each test's error text and the total (GRPH-2918) --------------
+#
+# Run 51633753188 posted five test ids and no error: a fleet seat cannot run `gh`, so it
+# could not class the red. The receipt is all such a reader has.
+
+_SEVEN_RED = "\n".join([
+    "FAILED backend/tests/test_a.py::test_one - OSError: [Errno 28] No space left on device",
+    "FAILED backend/tests/test_a.py::test_two - AssertionError: assert 1 == 2",
+    "ERROR backend/tests/test_b.py::test_three",
+    "FAILED backend/tests/test_b.py::test_four - " + "x" * 500,
+    "FAILED backend/tests/test_c.py::test_five - KeyError: 'k'",
+    "FAILED backend/tests/test_c.py::test_six - ValueError: six",
+    "FAILED backend/tests/test_c.py::test_seven - ValueError: seven",
+    "FAILED backend/tests/test_a.py::test_one - OSError: [Errno 28] No space left on device",
+    "=========== 6 failed, 1 error, 40 passed in 12.30s ===========",
+]) + "\n"
+
+
+def test_the_report_keeps_each_tests_error_line_bounded_and_counts_every_failure():
+    named, total = attest_ci.failing_test_report(_SEVEN_RED)
+    assert total == 7
+    assert [t for t, _ in named] == [
+        "backend/tests/test_a.py::test_one", "backend/tests/test_a.py::test_two",
+        "backend/tests/test_b.py::test_three", "backend/tests/test_b.py::test_four",
+        "backend/tests/test_c.py::test_five"]
+    msgs = dict(named)
+    assert msgs["backend/tests/test_a.py::test_one"] == \
+        "OSError: [Errno 28] No space left on device"
+    assert msgs["backend/tests/test_b.py::test_three"] == ""
+    long = msgs["backend/tests/test_b.py::test_four"]
+    assert len(long) == attest_ci.MAX_MESSAGE and long.endswith("…")
+    # The id-only reader is unchanged.
+    assert attest_ci.failing_tests(_SEVEN_RED) == [t for t, _ in named]
+
+
+def test_mode_failed_receipt_carries_messages_total_and_absent_message(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setattr(attest_ci, "_call", lambda url, key, args, **kw: sent.append(args))
+    monkeypatch.setenv("GRAPHBAN_GATE_KEY", "k")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("GRAPHBAN_URL", "http://gb.invalid")
+    monkeypatch.setattr(attest_ci, "_search_items", lambda *a, **k: [])
+    log = tmp_path / "ci.log"
+    log.write_text(_SEVEN_RED)
+    assert attest_ci.main(["--commit", HEAD, "--branch", "gb/x", "--mode", "failed",
+                           "--log-file", str(log), "--text", "GRPH-1 fix"]) == 0
+    detail = sent[0]["evidence"][0]["predicates"][0]["detail"]
+    assert "backend/tests/test_a.py::test_one — OSError: [Errno 28] No space left on device" \
+        in detail
+    assert "backend/tests/test_a.py::test_two — AssertionError: assert 1 == 2" in detail
+    assert f"backend/tests/test_b.py::test_three — {attest_ci.NO_MESSAGE}" in detail
+    assert "x" * attest_ci.MAX_MESSAGE not in detail
+    assert "7 tests failed in total, 5 named" in detail
+    assert "test_six" not in detail
+
+
+def test_no_total_is_claimed_when_every_failure_is_named():
+    named, total = attest_ci.failing_test_report(
+        "FAILED t.py::test_a - boom\nFAILED t.py::test_b\n")
+    r = attest_ci.failed_attestation(commit=HEAD, branch="b", jobs=[],
+                                     tests=[t for t, _ in named], errors=dict(named),
+                                     total=total)
+    detail = r["predicates"][0]["detail"]
+    assert "in total" not in detail
+    assert f"errors: t.py::test_a — boom | t.py::test_b — {attest_ci.NO_MESSAGE}" in detail
+
+
+def test_readers_still_find_the_test_ids_after_the_unchanged_prefix(db, cooldown):
+    """The backend bounce reason carries the receipt's detail verbatim, and a reader splitting
+    `first failing tests: <id>, <id>` up to the next `; ` still gets exactly the ids."""
+    named, total = attest_ci.failing_test_report(_SEVEN_RED)
+    r = attest_ci.failed_attestation(commit=HEAD, branch="gb/x", jobs=["backend"],
+                                     tests=[t for t, _ in named], errors=dict(named),
+                                     total=total)
+    detail = r["predicates"][0]["detail"]
+    ids = detail.split("first failing tests: ", 1)[1].split("; ", 1)[0].split(", ")
+    assert ids == [t for t, _ in named]
+    refusal = _refusal(db, [r])
+    assert "first failing tests: " + ", ".join(ids) in refusal
+    assert "OSError: [Errno 28] No space left on device" in refusal
+    assert "7 tests failed in total, 5 named" in refusal
+
+
+# ---- a red job with no test to name says why (GRPH-3088) --------------------------------
+#
+# Run 51852527978 posted `failing jobs: backend-sqlite` and nothing more. The reason was only
+# in the run's annotations, which a fleet seat cannot open.
+
+_ONE_RED = {"jobs": [{"name": "Backend tests (SQLite) (2/3)", "databaseId": 7002,
+                      "conclusion": "failure",
+                      "steps": [{"name": "Set up job", "conclusion": "success"},
+                                {"name": "pytest (this shard)", "conclusion": "failure"},
+                                {"name": "Host OOM kills during this job",
+                                 "conclusion": "success"}]}]}
+
+
+def _red_receipt(monkeypatch, tmp_path, jobs, answer) -> str:
+    monkeypatch.setattr(sys.modules[__name__], "_KILLED_IDS", jobs)
+    detail, _ = _run_failed(monkeypatch, tmp_path, "--repo", "asc-me/graphban",
+                            "--needs-json", '{"backend-sqlite": {"result": "failure"}}',
+                            fetch=lambda jid: answer)
+    assert "failing jobs: backend-sqlite; " in detail
+    return detail
+
+
+def test_a_failed_job_whose_log_was_not_read_says_so_in_the_receipt(monkeypatch, tmp_path):
+    """Sabotage: drop `unnamed=unnamed` from `main`. The receipt is the job name alone."""
+    detail = _red_receipt(monkeypatch, tmp_path, _ONE_RED,
+                          (None, "`gh api` exited 1: HTTP 403"))
+    assert ("no failing test named: Backend tests (SQLite) (2/3) failed in step 'pytest (this "
+            "shard)' — its job log could not be read (`gh api` exited 1: HTTP 403)") in detail
+    assert "was read" not in detail
+
+
+def test_a_failed_job_whose_log_has_no_failed_line_quotes_the_runners_error(
+        monkeypatch, tmp_path):
+    log = _job_log("bringing up nodes...", "INTERNALERROR> worker 'gw2' crashed; giving up",
+                   "##[error]Process completed with exit code 3.", "Post job cleanup.")
+    detail = _red_receipt(monkeypatch, tmp_path, _ONE_RED, (log, ""))
+    assert "its job log was read and has no pytest FAILED or ERROR line" in detail
+    assert "Process completed with exit code 3." in detail
+    # `; ` separates the receipt's parts, so a quoted line may not carry one.
+    assert "INTERNALERROR> worker 'gw2' crashed, giving up" in detail
+    assert "could not be read" not in detail
+
+
+def test_a_job_list_that_could_not_be_read_says_no_log_was_asked_for(monkeypatch, tmp_path):
+    detail = _red_receipt(monkeypatch, tmp_path, {}, ("unused", ""))
+    assert "no failing test named: the run's job list could not be read" in detail
+
+
+def test_a_job_whose_test_is_named_gives_no_reason(monkeypatch, tmp_path):
+    detail = _red_receipt(monkeypatch, tmp_path, _ONE_RED,
+                          (_job_log("FAILED tests/t.py::test_a - boom"), ""))
+    assert "first failing tests: tests/t.py::test_a" in detail
+    assert attest_ci.UNNAMED_PREFIX not in detail
+
+
+def test_only_the_job_without_a_name_gives_a_reason_and_killed_jobs_keep_their_own():
+    jobs = {"jobs": [
+        {"name": "a", "databaseId": 1, "conclusion": "failure"},
+        {"name": "b", "databaseId": 2, "conclusion": "failure"},
+        {"name": "c", "databaseId": 3, "conclusion": "cancelled"},
+        {"name": "d", "conclusion": "failure"}]}
+    got = attest_ci.unnamed_failures(json.dumps(jobs), {
+        "1": ("FAILED t.py::test_a - boom\n", ""), "2": ("quiet\n", ""), "3": ("cut\n", "")})
+    assert [g.split(" — ")[0] for g in got] == ["b", "d"]
+    assert "the log has no ##[error] line" in got[0]
+    assert "the run's job list gave no job id" in got[1]
+    many = {"jobs": [{"name": f"j{i}", "databaseId": i, "conclusion": "failure"}
+                     for i in range(1, 9)]}
+    got = attest_ci.unnamed_failures(json.dumps(many), {})
+    assert len(got) == attest_ci.MAX_UNNAMED + 1 and got[-1].startswith("3 more red jobs")
+
+
+def test_the_server_knows_the_words_the_receipt_uses():
+    """The bounce of a held head checks for these words before it says CI gave no reason."""
+    from app.services import fleet as fleet_svc
+    assert attest_ci.UNNAMED_PREFIX in fleet_svc.CI_RED_CAUSE_MARKS
+    detail = attest_ci.failed_attestation(
+        commit=HEAD, branch="b", jobs=["j"], tests=["t.py::a"],
+        killed=["k"])["predicates"][0]["detail"]
+    assert all(m in detail for m in fleet_svc.CI_RED_CAUSE_MARKS
+               if m != attest_ci.UNNAMED_PREFIX)

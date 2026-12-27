@@ -241,7 +241,12 @@ function liveMeta(l: StackLiveness) {
 export function StackView() {
   const { activeId } = useProjectCtx();
   const q = useStack(activeId);
-  const [selectedId, setSelectedId] = React.useState<string | null>(null);
+  // A diagram citation `@stack:<component>` links here. The id is the node's id.
+  const [selectedId, setSelectedId] = React.useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    const id = new URLSearchParams(window.location.search).get("component");
+    return id && id.trim() !== "" ? id : null;
+  });
   // Design default: overlay on. Absence of scans still reads as NOT SCANNED, not clean.
   const [overlayOn, setOverlayOn] = React.useState(true);
   // GRPH-1049: the full scan report reads the same health, so fetch it whenever

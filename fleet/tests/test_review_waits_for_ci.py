@@ -57,6 +57,26 @@ def test_pending_ci_holds_the_spawn_and_logs_the_commit(monkeypatch):
     assert seen[0][1]["commit"] == HEAD
 
 
+def test_a_rate_limited_gh_on_the_host_does_not_reach_the_split(monkeypatch):
+    """GRPH-2831: the PR read behind a pending row is pinned in `conftest.py`, so a spent
+    GitHub budget on the runner adds no `wait` event here. Sabotage: drop
+    `no_asking_the_real_forge_about_a_pr` and this fails on the `gh` call and the event."""
+    asked = []
+
+    def spent(argv, *a, **k):
+        asked.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 1, stdout="", stderr="GraphQL: API rate limit already exceeded for user ID 1.")
+
+    monkeypatch.setattr(propose, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose.subprocess, "run", spent)
+    _verdict(monkeypatch, "pending")
+    seen = _events(monkeypatch)
+    assert _ci_attested([ROW], Path("."), set()) == ([], [ROW], [])
+    assert asked == []
+    assert [e for e, _ in seen] == ["review_waits_on_ci"]
+
+
 def test_green_ci_spawns(monkeypatch):
     _verdict(monkeypatch, "green")
     seen = _events(monkeypatch)

@@ -13,11 +13,12 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
 from . import adopt as adopt_mod
-from .adapters import ADAPTERS, AdapterError, Tuning, checked_tuning, resolve
+from .adapters import ADAPTERS, AdapterError, Tuning, checked_tuning, reports_tokens, resolve
 from .client import (ALLOWED_TOOLS, Graphban, NotPermitted, ObservationRefused, ProtocolError,
                      ServerUnreachable, ToolFailed)
 from . import doctor
@@ -28,6 +29,7 @@ from . import service as service_mod
 from . import surface as surface_mod
 from . import teardown as teardown_mod
 from .lock import RepoLocked, describe_holder
+from .outage import RestartWait
 from .seat import Seat, codes_from_text, parse_seat_line
 from dataclasses import replace
 
@@ -40,7 +42,7 @@ from .state import repo_root
 from .supervisor import (
     DEFAULT_MAX_WORKERS, Limits, Merger, Wave, resolve_wave_base, saved_host_id, up,
 )
-from .tiers import TierTable
+from .tiers import LaneTiers, TierTable
 from . import matrix as matrix_mod
 from .watchdog import STALL_AFTER_S
 from . import spend as spend_mod
@@ -120,12 +122,44 @@ def _env_window() -> float | None:
         return None
     return value if value and value > 0 else None
 
+
+#: `until --max-children standing`: no total, only the guard on fruitless children (GRPH-2993).
+STANDING = "standing"
+
+
+def _max_children(raw: str) -> "int | str":
+    """`--max-children` for `until`: a number, or `standing`."""
+    if raw.strip().lower() == STANDING:
+        return STANDING
+    try:
+        return int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{raw!r} is neither a number nor `{STANDING}`") from None
+
+
+def until_limits(args) -> Limits:
+    """The `Limits` an `until` argv asks for."""
+    standing = args.max_children == STANDING
+    return Limits(
+        max_workers=args.max_workers,
+        max_children=Limits.max_children if standing else args.max_children,
+        standing=standing,
+        child_wall_clock=args.child_wall_clock,
+        quiet_after=args.quiet_after,
+        registration_window=args.registration_window,
+        subagents=args.subagents,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gbfleet",
         description=_DESCRIPTION,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    # The version alone, last on the line: an installed `gban` reads the final word as the
+    # version. The source commit is on the drain's start line and in `doctor` (GRPH-2916).
     parser.add_argument("--version", action="version", version=f"gbfleet {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
@@ -313,7 +347,9 @@ def build_parser() -> argparse.ArgumentParser:
             "reloads the unit already written for X — the command `status` prints when "
             "that unit is installed but not loaded — and refuses when no such unit exists.\n\n"
             "`restart <name>` reloads that unit with bootout and bootstrap and returns "
-            "in a few seconds. `launchctl kickstart -k` on a job in \"spawn scheduled\" "
+            "in a few seconds, or once a busy drain has stopped its children (it waits up to "
+            f"{service_mod.UNLOAD_WINDOW:.0f}s, then exits 1 and says the unit is not loaded). "
+            "`launchctl kickstart -k` on a job in \"spawn scheduled\" "
             "hangs until ThrottleInterval (the poll) elapses, with no `until` process; "
             "do not use it.\n\n"
             "The API key is read from $" + API_KEY_ENV + " at install time and written to an "
@@ -381,14 +417,22 @@ def build_parser() -> argparse.ArgumentParser:
              "`--name nightly` and forgot has a service this program wrote and cannot see")
     svc_clear = svc_do.add_parser(
         "clear-spend",
-        help="a person's act: stop one finished child with no token report blocking a "
-             "standing watcher's starts (GRPH-P115 D2). The watcher's notice names the attempt")
+        help="a person's act: stop finished children with no token report blocking a "
+             "standing watcher's starts (GRPH-P115 D2). The watcher's notice names every "
+             "attempt; one call clears all of them (GRPH-2737)")
     svc_clear.add_argument("--name", default=service_mod.DEFAULT_NAME,
                            help="the watcher service, as given to `install --name`")
-    svc_clear.add_argument("attempt", help="the attempt id the watcher's notice named")
+    svc_clear.add_argument(
+        "--list", action="store_true",
+        help="print the unreported attempts in the last 24 hours and clear nothing")
+    svc_clear.add_argument(
+        "attempt", nargs="*",
+        help="attempt ids the watcher's notice named; one call clears every id given")
     svc_remove = svc_do.add_parser(
         "uninstall",
-        help="stop it and remove the unit AND the key file it wrote (never a borrowed one)")
+        help="revoke the key minted for it (never a borrowed one, nor your own), then stop "
+             "it and remove the unit AND the key file it wrote; exits 1, keeping the file, "
+             "when that key could not be revoked")
     svc_remove.add_argument("--name", default=service_mod.DEFAULT_NAME)
 
     drn = sub.add_parser(
@@ -472,7 +516,9 @@ def build_parser() -> argparse.ArgumentParser:
              "and no drain running; `wait-decision` runs the answer skill on each open "
              "wait:decision, leaving it open when the sources do not decide; `stuck` starts one "
              "unstick child per stuck drain and reason; review-ready starts a review-only child "
-             "for a review item nothing else owns (GRPH-P115 D1)")
+             "for a review item nothing else owns (GRPH-P115 D1); ruling-wanted starts an "
+             "arbiter, on a key limited to the question, for each question already handed to "
+             "a person while the project's arbiter switch is on (GRPH-3110)")
     until.add_argument(
         "--include-unopted", action="store_true",
         help="with --on prd-approved: also take approved PRDs with open work that have not "
@@ -482,16 +528,19 @@ def build_parser() -> argparse.ArgumentParser:
              "(GRPH-2585)")
     until.add_argument(
         "--cap", type=int, default=None, metavar="TOKENS",
-        help="a standing watcher's spend cap: tokens its children may spend in any rolling 24 "
-             "hours, read from the server's attempt records. Required with --on; there is no "
-             "default. At the cap the watcher starts nothing, posts a notice, and lets running "
-             "children finish (GRPH-P115 D2)")
+        help="optional. A standing watcher's spend cap: tokens its children may spend in any "
+             "rolling 24 hours, read from the server's attempt records. Omit it and only a "
+             "limit the org or the deployment states applies; with none stated there is no "
+             "spend cap. When both this and the org's limit are set, the lower of it and the "
+             "org's limit binds. At the cap the watcher starts nothing, posts a notice naming "
+             "which limit stopped it, and lets running children finish (GRPH-P115 D2)")
     until.add_argument(
         "--strict-spend", action="store_true",
-        help="with --on: a child that finishes with no token report blocks new starts until a "
-             "person runs `gbfleet service clear-spend`. Without it (the default) that spend "
-             "is unknown, counted as 0 toward the cap, and warned about once per attempt while "
-             "work continues (GRPH-2713)")
+        help="with --on: children that finish with no token report block new starts until a "
+             "person clears every one of them with `gbfleet service clear-spend` (one call "
+             "takes several attempt ids; `--list` shows the window and clears nothing). "
+             "Without it (the default) that spend is unknown, counted as 0 toward the cap, "
+             "and warned about once per attempt while work continues (GRPH-2713)")
     until.add_argument("--repo", default=".", help="repository to supervise (default: cwd)")
     until.add_argument("--server", required=True, help="Graphban base URL")
     until.add_argument("--project", default="", help="the Graphban project this fleet works; named on every call so a credential spanning several projects lands where the seats were minted (GRPH-718)")
@@ -505,6 +554,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="which vendor to run: " + ", ".join(sorted(ADAPTERS)),
     )
     until.add_argument("--binary", default=None, help="override the resolved path for --adapter")
+    until.add_argument(
+        "--model", default="",
+        help="the model --adapter runs when no --tier names one: every review child, and a "
+             "build child at an unmapped tier. Empty leaves the vendor's default, and those "
+             "children's sign-offs then read `model undeclared` (GRPH-3117). Ignored with a "
+             "trailing -- command",
+    )
     until.add_argument("--wave", default="wave", help="wave name, used in branch names")
     until.add_argument("--max-workers", type=int, default=DEFAULT_MAX_WORKERS)
     until.add_argument(
@@ -516,6 +572,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--request", choices=["cheap", "frontier"], default=None,
         help="tier to REQUEST on each delegation this loop writes (PRD-35/36); default follows "
              "the brief's suggestion. Observational: the child declares what it actually is",
+    )
+    until.add_argument(
+        "--lane-tier", action="append", default=[], metavar="LANE=TIER",
+        help="request every delegation in LANE (frontend, backend, mixed) at TIER (cheap, "
+             "frontier or s), repeatable (GRPH-2913). Outranks --request for that lane; other "
+             "lanes keep --request, else the brief's suggestion. A bounce's needs_tier and a "
+             "block parent still outrank it. E.g. --lane-tier frontend=frontier",
     )
     until.add_argument(
         "--tier", action="append", default=[], metavar="NAME=ADAPTER[:MODEL[@EFFORT]]",
@@ -577,7 +640,14 @@ def build_parser() -> argparse.ArgumentParser:
              "at register_agent and reports spawn_start, registered, limit_hit and spawn_failed "
              "for it. Off a capacity-routing plan the wave runs as it does without the flag",
     )
-    until.add_argument("--max-children", type=int, default=8)
+    until.add_argument(
+        "--max-children", type=_max_children, default=Limits.max_children,
+        metavar="N|standing",
+        help="how many items this run may spawn children for, in total (default: 8). "
+             "`standing` sets no total: the run goes on while there is ready work and stops "
+             "spawning only after 8 exited children in a row delivered nothing, or 8 for one "
+             "item. A standing watcher (--on prd-approved) passes `standing` to the drain it "
+             "starts unless its own argv names a number")
     until.add_argument("--child-wall-clock", type=float, default=3600.0)
     until.add_argument("--registration-window", type=float, default=_env_window(),
         help="seconds a child gets to register before it is killed as never_registered (default: the adapter's own window, 240s for claude, else 90s; env GBFLEET_REGISTRATION_WINDOW)")
@@ -598,6 +668,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="run COMMAND once per drain notice with the notice as JSON on stdin "
              "(`gbfleet service install --on-notify` sets this)")
     until.add_argument("--merge", action="store_true", default=False, help=_MERGE_HELP)
+    until.add_argument(
+        "--allow-outside-review", action="store_true", default=False,
+        help="with --on review-ready, also review outside items (request_review: a pull "
+             "request built somewhere else), each in a throwaway container with no home "
+             "folder, no GitHub login and no Docker socket; needs Docker 28+ and the claude "
+             "adapter (GRPH-3053). Without it an outside item is never reviewed here")
+    until.add_argument(
+        "--prd-merge", dest="merge_prds", default="", metavar="PRD[,PRD...]",
+        help="with --drain --merge, land only these PRDs' items for the whole process; the "
+             "record's other PRDs open PRs and stop. Frozen at spawn. Named so it does not "
+             "share a prefix with --merge: --merg stays --merge")
+    until.add_argument(
+        "--follow-watcher-merge", action="store_true", default=False,
+        help="with --drain --merge, re-read each PRD scope's watcher_merge every cycle and "
+             "land only the ones that are on. A PRD added or turned off while this process "
+             "runs is picked up on the next cycle. A standing watcher passes this instead of "
+             "a frozen --prd-merge list (GRPH-2729)")
     until.add_argument(
         "--base", default=None, metavar="BRANCH",
         help="cut children from origin/BRANCH instead of the remote's default ref, and "
@@ -622,7 +709,9 @@ def build_parser() -> argparse.ArgumentParser:
             "work, a process has the clone open, or the repository lock is held. Unknown is a\n"
             "refusal too. `.gbfleet/servers` and uv.lock drift do not block.\n\n"
             "There is no --force: push or discard, then run it again.\n\n"
-            "Then, in order: uninstall the service (unit + key file), retire the wave's seats,\n"
+            "Then, in order: retire the wave's seats, revoke the key minted for this drain (a\n"
+            "borrowed key, or one gbfleet has no record of minting, is never revoked),\n"
+            "uninstall the service (unit + key file; the file is kept if the revoke fails),\n"
             "reap every registered worktree, delete <clone>-gbfleet/ and the clone."
         ),
     )
@@ -652,6 +741,81 @@ def build_parser() -> argparse.ArgumentParser:
                      help="the item's declared touchpoints (get_item_details)")
     chk.add_argument("--item", default="", help="the item id, for the printed update_item call")
     chk.add_argument("--path", default=".", help="the checkout to measure (default: here)")
+
+    pre = sub.add_parser(
+        "prereview",
+        help="before moving an item to review: trunk conflicts and the bandit scan CI runs",
+        description=(
+            "Fetches the trunk and runs `git merge-tree --write-tree` of HEAD against it, then\n"
+            "runs bandit (at each component's [tool.bandit] config) on the python files this\n"
+            "checkout changed (GRPH-2903). Exit 1 names the conflicted files or each finding\n"
+            "as file:line rule; fix them before update_item status=review. Exit 2 when a check\n"
+            "could not run: that is not clean, say so in the item's evidence. 0 when clean."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pre.add_argument("--path", default=".", help="the checkout to check (default: here)")
+    pre.add_argument("--base", default="",
+                     help="the trunk ref, e.g. origin/main (default: the remote's HEAD)")
+
+    pc = sub.add_parser(
+        "piece",
+        help="hand a block's pieces to subagents, from the block parent's worktree (plan, run)",
+        description=(
+            "For a block parent. Reads the block the drain left in this checkout.\n"
+            "`plan` prints which pieces would run together and at which tier, and starts\n"
+            "nothing. `run` starts one subagent per piece on its tier's lane (cheap unless\n"
+            "the piece is marked higher), runs pieces whose touchpoints do not collide at\n"
+            "the same time and the rest one after another, commits each finished piece with\n"
+            "its Block-Piece line, and stops the subagents running when a file outside\n"
+            "their pieces' paths changes. `run` exits 0 when every piece it was asked for\n"
+            "is done, 1 when any came back or was not started, 2 when it could not run."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    pc_do = pc.add_subparsers(dest="act", metavar="ACT")
+    for name, text in (("plan", "print the order and tiers; start nothing"),
+                       ("run", "start the subagents and wait for every piece")):
+        one = pc_do.add_parser(name, help=text)
+        one.add_argument("pieces", nargs="*", metavar="PIECE",
+                         help="piece ids (default: every piece that may go to a subagent "
+                              "and is not done)")
+        one.add_argument("--path", default=".", help="the block's worktree (default: here)")
+        one.add_argument("--tier", action="append", default=[], metavar="PIECE=TIER",
+                         help="run this piece's subagent at TIER (cheap, frontier or s)")
+        if name == "run":
+            one.add_argument("--note", action="append", default=[], metavar="PIECE=TEXT",
+                             help="the parent's notes for this piece's brief")
+            one.add_argument("--widen", action="append", default=[], metavar="PIECE=PATH",
+                             help="add PATH to this piece's paths for this run")
+            one.add_argument("--wall-clock", type=float, default=None, metavar="SECONDS",
+                             help="stop a subagent that runs longer (default 1800)")
+
+    qled = sub.add_parser(
+        "qwen-ledger",
+        help="back-fill unreported qwen-code tokens from Qwen's usage ledger",
+        description=(
+            "A qwen-code child stopped before it finished `-o json` recorded no tokens,\n"
+            "while ~/.qwen/usage still has every call (GRPH-2715). This reads the last N\n"
+            "days of those attempts and posts the sums through the normal attempt path\n"
+            "when exactly one session was written for that worktree during the attempt.\n"
+            "Zero sessions, or more than one, are printed and not posted — a guess would\n"
+            "store a number, and a zero would say the run was free.\n\n"
+            "With no --attempts, the list comes from the server (attempts whose tokens are\n"
+            "still null). --attempts is a JSONL file and wins over that list. --home is\n"
+            "Qwen's runtime directory (default ~/.qwen; tests set it so a developer home\n"
+            "is not read)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    qled.add_argument("--days", type=int, default=7,
+                      help="how many days back to fill (default 7)")
+    qled.add_argument("--attempts", default="",
+                      help="JSONL of attempts; otherwise ask the server")
+    qled.add_argument("--home", default="",
+                      help="Qwen runtime directory (default ~/.qwen)")
+    qled.add_argument("--server", default="", help="Graphban base URL")
+    qled.add_argument("--project", default="", help="Graphban project id")
 
     rec = sub.add_parser(
         "recover",
@@ -774,6 +938,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     harn_grid.add_argument("--server", required=True, help="Graphban base URL")
     harn_grid.add_argument("--project", required=True, help="project id")
+
+    roster = sub.add_parser(
+        "harnesses",
+        help="print the harness roster this fleet starts",
+        description=(
+            "The list of harnesses this fleet can start: adapter name, binary, display "
+            "name, vendor line, and the install and sign-in commands. `gban` reads "
+            "`gbfleet harnesses --json` for the machine report, and this list wins over "
+            "the copy gban ships, because it is what starts the children."
+        ),
+    )
+    roster.add_argument("--json", action="store_true", help="print the roster as JSON")
 
     for name, text in (
         ("prd-coverage", "print a PRD's spec-to-task coverage (prd_coverage)"),
@@ -1134,6 +1310,33 @@ def _refusal_notice(client, args, tag: str, hook):
     return notify
 
 
+def _spend_gate(directory, gate):
+    """The spend gate, held while a finished child's attempt is not on the server.
+
+    The hold is checked first. The cycle hooks stay on this callable: `open_cycle`
+    reads `begin_cycle` and `start_line` off whatever `watch` is given, and a bare
+    lambda would keep the first limits read for the life of the process. An org
+    limit that appears later would then never pause a silent adapter (GRPH-2749).
+    """
+    def check() -> str:
+        return watcher_mod.owed_attempts(directory) or gate()
+
+    for name in ("begin_cycle", "start_line"):
+        hook = getattr(gate, name, None)
+        if hook is not None:
+            setattr(check, name, hook)
+    return check
+
+
+def _restart_wait(client: Graphban) -> RestartWait:
+    """A watcher's wait for a restarting server (GRPH-3024): its log is stdout. Flushed, since
+    the line has to be readable while the wait it announces is going on. A timed-out read is
+    waited out too (GRPH-3058): exiting on one stops the drain the watcher started."""
+    return RestartWait(lambda: client.server_info(),
+                       lambda _event, detail: print(f"watcher: {detail}", flush=True),
+                       timeouts=True)
+
+
 def _watch(args, api_key: str) -> int:
     """A standing watcher (GRPH-P115 D1): cycle until no drain it started is still running.
 
@@ -1145,10 +1348,13 @@ def _watch(args, api_key: str) -> int:
     gate_client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
                            project_id=args.project)
     tag = watcher_mod.wave_tag(args.on)
+    # The vendor is what reports. `vendor:model` is how `--adapter` is written.
+    vendor = (args.adapter or "").partition(":")[0]
     # The cap notice is a drain notice on the server (GRPH-2289): everyone on the project sees
     # it, and the watcher reads its own latest one back instead of remembering it.
     gate = spend_mod.gate(
         lambda since: gate_client.get_watcher_attempts(since, tag), args.cap, directory,
+        limits=lambda: gate_client.get_spend_limits(),
         latest=lambda: gate_client.get_cap_notice(tag),
         post=lambda condition, text: gate_client.post_drain_notice(
             outcome="cap", watcher=tag, condition=condition, text=text,
@@ -1158,7 +1364,10 @@ def _watch(args, api_key: str) -> int:
         # The per-pass unknown-spend count repeats every check; it is a log line, never a
         # hook push (GRPH-2713 bounce: `notice` fires --on-notify on every start check).
         log=lambda text: print(f"watcher: {text}"),
-        strict=args.strict_spend)
+        strict=args.strict_spend,
+        # A silent adapter under a ceiling pauses in the gate. Forgetting `reports`
+        # counts its window as zero and spends past the limit unseen (GRPH-2749).
+        reports=reports_tokens(vendor), adapter=vendor)
     def paused() -> bool:
         return tag in gate_client.get_paused_watchers()
 
@@ -1180,6 +1389,7 @@ def _watch(args, api_key: str) -> int:
     raw = (os.environ.get(service_mod.SERVICE_EVERY_ENV) or "").strip()
     every = int(raw) if raw.isdigit() and int(raw) > 0 else service_mod.RESTART_SEC
     template = [a for a in (args.argv or []) if a != "--"]
+    record = None  # the prd-approved watcher's one drain record (GRPH-2729); others keep none
     if args.on == watcher_mod.STUCK:
         if not args.project:
             client.close()
@@ -1226,10 +1436,59 @@ def _watch(args, api_key: str) -> int:
             code, seat_id = minter.answer_seat(wait)
             return watcher_mod.spawn_answer(template, directory, wait, command, code=code,
                                             seat_id=seat_id, adapter=args.adapter)
+    elif args.on == watcher_mod.RULING_WANTED:
+        if not args.project:
+            client.close()
+            print(f"gbfleet until --on {args.on}: --project is required: the arbiter switch and "
+                  "the questions it is started for are per project", file=sys.stderr)
+            return 2
+        # GRPH-3110. The same model, tier and cap options as the other watchers: an
+        # `--adapter vendor:model` is used as given; otherwise `--request TIER` (frontier by
+        # default) through a `--tier` lane or the vendor's model for it. Both tries use it.
+        lane = (args.adapter if ":" in args.adapter and not args.request
+                else watcher_mod.unstick_adapter(args.adapter, args.tier,
+                                                 args.request or watcher_mod.UNSTICK_TIER))
+        model = lane.partition(":")[2] or lane
+        acommand: list[str] | None = None
+        if not template and lane.partition(":")[0] not in watcher_mod.ARBITER_GRANT_VENDORS:
+            client.close()
+            print(f"gbfleet until --on {args.on}: adapter {lane.partition(':')[0]!r} has no "
+                  "default arbiter command that can be limited to the arbiter's tools (it "
+                  f"knows {', '.join(sorted(watcher_mod.ARBITER_GRANT_VENDORS))}); pass the "
+                  "command after `--`, with {prompt}, {mcp_config} and {seat_file}",
+                  file=sys.stderr)
+            return 2
+        if not template:
+            try:
+                acommand = watcher_mod.answer_command(lane, args.binary, event=args.on)
+            except AdapterError as exc:
+                client.close()
+                print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+                return 2
+        aminter = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({lane})",
+                                     worktree=str(args.repo))
+
+        def start(wait: str, n: int, version: str = ""):
+            # The seat and the key limited to this one question are minted with the watcher's
+            # own key, here; the child gets only the question's key (GRPH-3109's refusals keep
+            # `gbfleet up` and its start-up reads off that key, so the child is a bare run).
+            code, seat_id = aminter.arbiter_seat(wait)
+            key = client.mint_arbiter_key(seat=seat_id, question=wait,
+                                          wave=f"{tag}{wait}", project_id=args.project)
+            return watcher_mod.spawn_arbiter(
+                template, directory, wait, acommand, code=code, seat_id=seat_id, key=key,
+                server=args.server, watcher_key=api_key, adapter=lane, model=model, n=n,
+                question_version=version)
+        view = watcher_mod.ArbiterServerView(client, project=args.project)
     else:
-        start = lambda prd, merge=False: watcher_mod.spawn_drain(  # noqa: E731
-            argv, directory, prd, args.on, merge)  # noqa: E731
-    if args.on != watcher_mod.STUCK:
+        # GRPH-2729. One drain record the watcher owns, and one `until --drain` child for every
+        # eligible PRD on it. The child re-reads each PRD's watcher_merge every cycle.
+        record = watcher_mod.ServerRecord(
+            client, watcher_mod.drain_record_name(args.on),
+            label=f"gbfleet until --on {args.on} ({args.adapter})")
+        start = lambda rec: watcher_mod.spawn_drain(  # noqa: E731
+            argv, directory, rec, args.on)
+    if args.on not in (watcher_mod.STUCK, watcher_mod.RULING_WANTED):
         view = watcher_mod.ServerView(client)
     try:
         watcher_mod.watch(
@@ -1237,12 +1496,14 @@ def _watch(args, api_key: str) -> int:
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), event=args.on,
             start=start, notify=_refusal_notice(client, args, tag, hook),
             # A finished child whose attempt has not landed is spend the cap cannot see yet.
-            gate=lambda: watcher_mod.owed_attempts(directory) or gate(),
+            gate=_spend_gate(directory, gate),
             settle=lambda: watcher_mod.report_attempts(directory, gate_client.post_attempt),
             paused=paused, announce=announce,
             report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
                                                            every=every),
-            unopted=bool(getattr(args, "include_unopted", False)))
+            unopted=bool(getattr(args, "include_unopted", False)),
+            record=record if args.on == watcher_mod.PRD_APPROVED else None,
+            outage=_restart_wait(client))
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository,
             ObservationRefused) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
@@ -1288,7 +1549,15 @@ def _review_merge_hooks(args, api_key: str, mint, directory, log=print) -> tuple
 def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
                    announce=lambda kind, subject: None) -> int:
     """`--on review-ready`: one review-only seat and one `gbfleet up` child per review item."""
-    client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
+    allow_outside = bool(getattr(args, "allow_outside_review", False))
+    if allow_outside and args.adapter.partition(":")[0] != "claude":
+        print(f"gbfleet until --on {args.on}: --allow-outside-review runs the claude adapter "
+              f"only (the container is handed one Claude access token), not {args.adapter}",
+              file=sys.stderr)
+        return 2
+    tools = watcher_mod.WATCHER_TOOLS | (watcher_mod.OUTSIDE_TOOLS if allow_outside
+                                         else frozenset())
+    client = Graphban(base_url=args.server, api_key=api_key, allowed=tools,
                       project_id=args.project)
     merge_client = None
     try:
@@ -1316,13 +1585,44 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
             print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
             return 2
 
+    outside: dict = {}
+    if allow_outside:
+        def note(item: str, why: str) -> None:
+            client.call("update_item", id=item, agent_id=mint.register(), evidence=[
+                {"kind": "note", "detail": f"outside review not started: {why}"}])
+
+        # The key the container reaches Graphban with: bound to the review-only seat just
+        # minted for the item and to the item (GRPH-3087), asked on this watcher's
+        # credential. The watcher's own key (`api_key`, which can mint seats) is never the
+        # fallback: a mint that fails raises, `spawn_outside_reviewer` starts nothing and
+        # revokes the seat, and a server that cannot mint one is refused at the gate after.
+        seat_key = watcher_mod.SeatKeyMint(client, mint, project=args.project or "")
+
+        def start_outside(row: dict, code: str):
+            wave = seat_key.wave(row)
+            if model:
+                # GRPH-3117. Said here: the container's key is not the seat's minter, so
+                # the server refuses a launch the container records about itself.
+                client.post_seat_launch(code, matrix_mod.declaration(vendor, model))
+            # Retiring the seat's wave revokes the seat, and the key bound to it dies with
+            # the seat: the server refuses its next call.
+            return watcher_mod.spawn_outside_reviewer(
+                row, code, repo=Path(args.repo), directory=Path(directory),
+                server=args.server, model=model, seat_key=seat_key, watcher_key=api_key,
+                revoke=lambda: client.call("retire_wave", agent_id=mint.register(), wave=wave),
+                refused=lambda why: note(str(row["id"]), why))
+
+        outside = {"allow_outside": True, "outside_gate": seat_key.gate,
+                   "start_outside": start_outside, "note": note}
+
     try:
         watcher_mod.watch_reviews(
             watcher_mod.ReviewServerView(client), adapter=vendor, model=model,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
             start=lambda item, code: watcher_mod.spawn_reviewer(up_args, directory, item, code),
-            paused=paused, announce=announce, **merge_hooks)
+            paused=paused, announce=announce, outage=_restart_wait(client), **merge_hooks,
+            **outside)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
         print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
         return 1
@@ -1338,19 +1638,197 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
 DRY_RUN_DEADLINE_S = 120.0
 
 
+#: Fingerprints of service keys that need no adoption (already owned, or dead on the server),
+#: so a service restarting every few minutes asks once per key, not once per run (GRPH-2722).
+SETTLED_KEYS_FILE = "settled-keys.json"
+
+
+def _key_print(key: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def _settled_keys() -> list[str]:
+    try:
+        loaded = json.loads((service_mod.CONFIG_DIR / SETTLED_KEYS_FILE).read_text("utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [str(x) for x in loaded] if isinstance(loaded, list) else []
+
+
+def _settle_key(key: str) -> None:
+    have = _settled_keys()
+    mark = _key_print(key)
+    if mark in have:
+        return
+    try:
+        service_mod.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        (service_mod.CONFIG_DIR / SETTLED_KEYS_FILE).write_text(
+            json.dumps((have + [mark])[-200:]), "utf-8")
+    except OSError:
+        pass  # only a cache: the next run asks the server again
+
+
+def _file_holds_key(path: Path, key: str) -> bool | None:
+    """True if `path` contains `key`, False if it does not, None if it cannot be read.
+
+    An unreadable file is a copy we cannot rule out — treating it as absent would swap
+    the key those callers still hold."""
+    try:
+        if not path.is_file():
+            return False
+        return key in path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _harness_config_paths(repo: Path | None) -> list[Path]:
+    """Harness files `gban setup` writes a supervisor key into, user and repo."""
+    home = Path.home()
+    paths = [
+        Path(os.environ.get("CLAUDE_CONFIG_PATH") or (home / ".claude.json")),
+        Path(os.environ.get("GROK_CONFIG_PATH") or (home / ".grok" / "config.toml")),
+        (Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME")
+         else home / ".codex") / "config.toml",
+        home / ".cursor" / "mcp.json",
+    ]
+    if repo is not None:
+        paths.extend([
+            repo / ".mcp.json",
+            repo / ".cursor" / "mcp.json",
+            repo / ".grok" / "config.toml",
+            repo / ".grok" / "mcp.json",
+        ])
+    return paths
+
+
+def _other_copies(api_key: str, *, except_env: Path, repo: Path | None = None) -> list[str]:
+    """Where else on this machine `api_key` is written: `supervisor.json`, other gbfleet
+    `*.env` files, and harness configs. Swapping only this service's env file would leave
+    those on a superseded key (GRPH-2722). Copies on OTHER machines are not visible from
+    here: the server keeps the old key valid while anything still calls with it (GRPH-2812)."""
+    from .client import gban_home
+
+    found: list[str] = []
+    supervisor = gban_home() / "supervisor.json"
+    held = _file_holds_key(supervisor, api_key)
+    if held is True:
+        found.append("supervisor.json")
+    elif held is None:
+        found.append("supervisor.json (unreadable)")
+
+    try:
+        env_files = sorted(service_mod.CONFIG_DIR.glob("*.env"))
+    except OSError:
+        env_files = []
+        found.append(f"{service_mod.CONFIG_DIR} (unreadable)")
+    except_resolved = except_env.resolve() if except_env.exists() else except_env
+    for env_path in env_files:
+        try:
+            same = env_path.resolve() == except_resolved
+        except OSError:
+            same = env_path == except_env
+        if same:
+            continue
+        held = _file_holds_key(env_path, api_key)
+        if held is True:
+            found.append(f"drain {env_path.stem}")
+        elif held is None:
+            found.append(f"drain {env_path.stem} (unreadable)")
+
+    for path in _harness_config_paths(repo):
+        held = _file_holds_key(path, api_key)
+        if held is True:
+            found.append(f"a harness config ({path})")
+        elif held is None:
+            found.append(f"a harness config ({path}, unreadable)")
+    return found
+
+
+def _record_adoption_failure(server: str, key: str, error: str) -> None:
+    from .client import LedgerSession, NoSession, ServerUnreachable, ToolFailed
+
+    try:
+        LedgerSession.open(server).report_adoption_failure(key, error)
+    except (NoSession, ServerUnreachable, ToolFailed):
+        pass  # the run carries on with the old key; the next start tries again
+
+
+def _adopt_service_key(args, api_key: str) -> str:
+    """GRPH-2722: a service's key minted before owners is swapped for one owned by this
+    machine's `gban` session, in place, as `until` starts.
+
+    Only when this run is an installed service whose env file holds the key it was started
+    with — the file decides which key is used, so a key exported by hand is left alone.
+    The successor is written into that file only after its first successful call, and this
+    run continues on it; a failed swap keeps the old key and is retried on the next start.
+    A key that is also written into `supervisor.json`, another drain env, or a harness
+    config is not swapped: the copies would be left on a superseded key. One held by another
+    machine is safe to swap: the server revokes it only once it goes unused (GRPH-2812).
+    Never fails the run."""
+    name = os.environ.get(service_mod.SERVICE_NAME_ENV, "").strip()
+    server = (getattr(args, "server", "") or "").strip()
+    if not name or not server or _key_print(api_key) in _settled_keys():
+        return api_key
+    try:
+        kind = service_mod.host().kind
+        path = (service_mod.credential_path(name, kind) if kind
+                else service_mod.env_path_for(name))
+    except Exception:  # noqa: BLE001 — a host we cannot read is a run without adoption
+        return api_key
+    if drain_mod._read_key(path) != api_key:
+        return api_key
+
+    repo_arg = (getattr(args, "repo", "") or "").strip()
+    repo = Path(repo_arg).resolve() if repo_arg else None
+    copies = _other_copies(api_key, except_env=path, repo=repo)
+    if copies:
+        error = (f"this key is also written into {', '.join(copies)}; run `gban setup` "
+                 "there to replace it, then reload the drains")
+        _record_adoption_failure(server, api_key, error)
+        print(f"gbfleet until: key adoption failed: {error}", file=sys.stderr)
+        return api_key
+
+    from types import SimpleNamespace
+
+    from .client import adopt_in_place
+
+    def write(new_key: str) -> None:
+        for warning in service_mod.write_env(SimpleNamespace(env_path=path), new_key):
+            print(f"WARNING {warning}", file=sys.stderr)
+
+    result = adopt_in_place(server, api_key, write)
+    if result.state in ("owned", "dead"):
+        _settle_key(api_key)
+    elif result.state == "adopted":
+        _settle_key(result.key)
+        print(f"gbfleet until: adopted this service's key (minted before owners) for this "
+              f"machine's session; {path} now holds the new key", file=sys.stderr)
+    elif result.state in ("failed", "unsaved"):
+        print(f"gbfleet until: key adoption {result.state}: {result.detail}", file=sys.stderr)
+    if result.key != api_key:
+        os.environ[API_KEY_ENV] = result.key
+    return result.key
+
+
 def _until(args) -> int:
     """Planner loop. Two clients, one key: minting never goes through ALLOWED_TOOLS."""
     api_key = os.environ.get(API_KEY_ENV)
     if not api_key:
         print(f"gbfleet until: ${API_KEY_ENV} is not set", file=sys.stderr)
         return 2
+    api_key = _adopt_service_key(args, api_key)
 
     if args.strict_spend and not args.on:
         print("gbfleet until: --strict-spend needs --on: it changes a standing watcher's "
               "spend hold, and a plain drain has none", file=sys.stderr)
         return 2
     if args.on:
-        problem = service_mod.watcher_refusal(args.on, args.cap, args.adapter)
+        # Neither install nor a run requires --cap (GRPH-2746, GRPH-2750): the
+        # deployment and org limits bind, and with none stated there is no ceiling.
+        problem = service_mod.watcher_refusal(
+            args.on, args.cap, args.adapter, cap_required=False)
         if problem:
             print(f"gbfleet until: {problem}", file=sys.stderr)
             return 2
@@ -1358,6 +1836,12 @@ def _until(args) -> int:
         if args.include_unopted and args.on != watcher_mod.PRD_APPROVED:
             print(f"gbfleet until: --include-unopted applies only to --on "
                   f"{watcher_mod.PRD_APPROVED}", file=sys.stderr)
+            return 2
+        if args.model and args.on != watcher_mod.PRD_APPROVED:
+            # Those watchers start their own children from `--adapter VENDOR:MODEL`; a second
+            # place to name the model would be dropped in silence.
+            print(f"gbfleet until: --on {args.on} takes its model as --adapter "
+                  f"{args.adapter.partition(':')[0]}:{args.model}, not --model", file=sys.stderr)
             return 2
         if args.prd or args.line is not None or args.drain:
             print("gbfleet until: --on cannot be combined with --prd, --line or --drain",
@@ -1381,6 +1865,27 @@ def _until(args) -> int:
               "carries no scope, so its child could claim past every scope in the record",
               file=sys.stderr)
         return 2
+    if args.merge_prds and not args.drain:
+        print("gbfleet until: --prd-merge names the PRDs of a shared drain record to land; "
+              "it needs --drain (a --prd run already has one scope)", file=sys.stderr)
+        return 2
+    if args.merge_prds and not args.merge:
+        print("gbfleet until: --prd-merge needs --merge: it narrows which PRDs a merging "
+              "drain lands, and without --merge nothing is merged", file=sys.stderr)
+        return 2
+    if args.follow_watcher_merge and not args.drain:
+        print("gbfleet until: --follow-watcher-merge re-reads each PRD on a shared drain "
+              "record; it needs --drain", file=sys.stderr)
+        return 2
+    if args.follow_watcher_merge and not args.merge:
+        print("gbfleet until: --follow-watcher-merge needs --merge: it chooses which PRDs "
+              "a merging drain lands, and without --merge nothing is merged", file=sys.stderr)
+        return 2
+    if args.follow_watcher_merge and args.merge_prds:
+        print("gbfleet until: --follow-watcher-merge re-reads each PRD's watcher_merge "
+              "every cycle; it cannot be combined with a frozen --prd-merge list",
+              file=sys.stderr)
+        return 2
     if args.subagents is not None and args.subagents < 0:
         print("gbfleet until: --subagents must be 0 or more", file=sys.stderr)
         return 2
@@ -1394,7 +1899,7 @@ def _until(args) -> int:
         factory = (
             make_launch_factory(args.adapter, template)
             if template
-            else make_adapter_factory(args.adapter, args.binary)
+            else make_adapter_factory(args.adapter, args.binary, args.model)
         )
     except AdapterError as exc:
         print(f"gbfleet until: {exc}", file=sys.stderr)
@@ -1402,6 +1907,7 @@ def _until(args) -> int:
 
     try:
         tiers = TierTable.parse(args.tier)
+        lane_tiers = LaneTiers.parse(args.lane_tier)
     except ValueError as exc:
         print(f"gbfleet until: {exc}", file=sys.stderr)
         return 2
@@ -1465,9 +1971,14 @@ def _until(args) -> int:
                 elif remote:
                     base = default_ref(repo, remote)
                 outcome["base"] = base
+                try:
+                    plan_host = saved_host_id()
+                except OSError:
+                    plan_host = ""
                 outcome["plan"] = until_mod.plan(planner, args.prd or None, args.max_workers,
                                                  repo=repo, base=base, line=args.line,
-                                                 acknowledge_reach=acknowledge)
+                                                 acknowledge_reach=acknowledge,
+                                                 host=plan_host, wave=args.wave or "wave")
             except BaseException as exc:  # noqa: BLE001 — re-raised on the main thread below
                 outcome["error"] = exc
 
@@ -1530,16 +2041,10 @@ def _until(args) -> int:
             api_key=api_key,
             server=args.server,
             adapter=args.adapter,
+            model="" if template else args.model,
             seats=pool,
             wave_name=args.wave,
-            limits=Limits(
-                max_workers=args.max_workers,
-                max_children=args.max_children,
-                child_wall_clock=args.child_wall_clock,
-                quiet_after=args.quiet_after,
-                registration_window=args.registration_window,
-                subagents=args.subagents,
-            ),
+            limits=until_limits(args),
             workspace=Path(args.workspace) if args.workspace else None,
             debug=args.debug,
             request=args.request,
@@ -1548,10 +2053,14 @@ def _until(args) -> int:
             budget=args.budget or None,
             shared=_shared_servers(args),
             tiers=tiers,
+            lane_tiers=lane_tiers,
             launch_for=lambda name, model="", entitlement=None, tuning=None: make_adapter_factory(
                 name, None, model, tuning, entitlement=entitlement),
             matrix=matrix_mod.load(Path(args.matrix)) if args.matrix else matrix_mod.load(),
             merge=bool(args.merge),
+            merge_prds=(frozenset(p.strip() for p in args.merge_prds.split(",") if p.strip())
+                        if args.merge_prds else None),
+            follow_watcher_merge=bool(args.follow_watcher_merge),
             base_branch=args.base,
             entitlements=entitlements,
             stall_after=args.stall_after,
@@ -1819,9 +2328,43 @@ def _shared_servers(args) -> dict:
         raise SystemExit(2)
 
 
-def _clear_spend(name: str, attempt: str) -> int:
-    """`gbfleet service clear-spend --name N ATTEMPT` (GRPH-2288): read the watcher's event
-    from its installed unit and clear that one unreported child in the watcher's state."""
+def _list_unreported(name: str, event: str, argv: list[str], kind: str) -> int:
+    """Print the window's unreported attempts. Writes nothing, including on a failed read:
+    a list that could not be fetched is not an empty window."""
+    server = service_mod.value_of(argv, "--server") or ""
+    if not server:
+        print(f"gbfleet service: {name!r} names no --server, so the unreported attempts "
+              "cannot be listed; nothing was cleared", file=sys.stderr)
+        return 2
+    key = teardown_mod.read_key(service_mod.credential_path(name, kind))
+    if not key:
+        print(f"gbfleet service: no API key for {name!r}; the window cannot be listed "
+              "and nothing was cleared", file=sys.stderr)
+        return 2
+    project = service_mod.value_of(argv, "--project") or ""
+    client = Graphban(base_url=server, api_key=key, project_id=project,
+                      allowed=watcher_mod.WATCHER_TOOLS)
+    try:
+        now = datetime.now(timezone.utc)
+        try:
+            rows = client.get_watcher_attempts(
+                now - spend_mod.WINDOW, watcher_mod.wave_tag(event))
+            found = spend_mod.unreported_attempts(
+                rows, now=now, skip=spend_mod.cleared(watcher_mod.state_dir(event)))
+        except (ObservationRefused, TypeError, ValueError, KeyError) as exc:
+            print(f"gbfleet service: the window could not be read ({exc}); nothing was cleared",
+                  file=sys.stderr)
+            return 1
+    finally:
+        client.close()
+    print(spend_mod.format_unreported(found, name=name))
+    return 0
+
+
+def _clear_spend(name: str, attempts: list[str], *, list_only: bool = False) -> int:
+    """`gbfleet service clear-spend --name N ATTEMPT...` (GRPH-2288, GRPH-2737): read the
+    watcher's event from its installed unit and clear every named unreported child in one
+    write. `--list` prints the window and clears nothing."""
     found = service_mod.host()
     if not found.kind:
         print(f"gbfleet service: {found.why}", file=sys.stderr)
@@ -1832,12 +2375,24 @@ def _clear_spend(name: str, attempt: str) -> int:
         print(f"gbfleet service: {name!r} is not an installed standing watcher (no `--on` in "
               "its unit); nothing to clear", file=sys.stderr)
         return 2
-    if not attempt.strip():
-        print("gbfleet service: name the attempt id the watcher's notice gave", file=sys.stderr)
+    ids = [a.strip() for a in attempts if a.strip()]
+    if list_only and ids:
+        print("gbfleet service: --list prints the window and clears nothing; "
+              "pass attempt ids without --list", file=sys.stderr)
         return 2
-    spend_mod.clear_unreported(watcher_mod.state_dir(event), attempt.strip())
-    print(f"{name}: attempt {attempt.strip()} cleared; the watcher's next cycle may start work "
-          "if nothing else blocks it")
+    if list_only:
+        return _list_unreported(name, event, argv or [], found.kind)
+    if not ids:
+        print("gbfleet service: name the attempt ids the watcher's notice gave, "
+              "or pass --list to see them", file=sys.stderr)
+        return 2
+    written = spend_mod.clear_unreported(watcher_mod.state_dir(event), *ids)
+    if len(written) == 1:
+        print(f"{name}: attempt {written[0]} cleared; the watcher's next cycle may start work "
+              "if nothing else blocks it")
+    else:
+        print(f"{name}: attempts {', '.join(written)} cleared; the watcher's next cycle may "
+              "start work if nothing else blocks it")
     return 0
 
 
@@ -1883,7 +2438,7 @@ def _service(args) -> int:
         return code
 
     if act == "clear-spend":
-        return _clear_spend(args.name, args.attempt)
+        return _clear_spend(args.name, list(args.attempt or []), list_only=bool(args.list))
 
     if act == "uninstall":
         # GRPH-2395. A `--prd` / `--line` unit's one-scope drain record is released with the
@@ -1893,15 +2448,20 @@ def _service(args) -> int:
         if found.kind:
             drain_mod.release_record(args.name, found.kind)
         try:
-            removed = service_mod.uninstall(args.name)
+            # GRPH-2697: the key minted for this service is revoked before its file goes.
+            done = service_mod.uninstall_revoking(args.name)
         except service_mod.Refused as exc:
             print(f"gbfleet service: {exc}", file=sys.stderr)
             return 2
-        for path in removed:
+        for line in done.lines:
+            print(line)
+        for path in done.removed:
             print(f"removed {path}")
-        if not removed:
+        if not done.removed:
             print(f"nothing to remove for {args.name!r}")
-        return 0
+        for problem in done.problems:
+            print(f"gbfleet service: {problem}", file=sys.stderr)
+        return 0 if done.ok else 1
 
     rest = [a for a in (args.rest or []) if a != "--"]
     if getattr(args, "drain", "") and rest and "--drain" not in rest \
@@ -1977,6 +2537,11 @@ def _service(args) -> int:
         # Not idle, and not a crash either: say which, and do not fail the install.
         print(f"{done.state.line()}. Next run in {plan.every}s")
         return 0
+    if done.state is not None and done.state.not_loaded:
+        # GRPH-2790. No job at all, so there is no last exit and no log to send anyone to.
+        print(service_mod.not_loaded_line(plan.name, plan.kind, plan.unit_path, done.detail),
+              file=sys.stderr)
+        return 1
     code = "unknown" if done.state is None or done.state.last_exit is None \
         else done.state.last_exit
     # GRPH-1312: the err log's last line is the drain's own reason; the loader's output
@@ -2281,6 +2846,35 @@ def _recover(args) -> int:
     return 0
 
 
+def _prereview(args) -> int:
+    """`gbfleet prereview` (GRPH-2903). 0 clean, 1 something to fix, 2 a check did not run."""
+    from . import worktree as wt_mod
+
+    got = wt_mod.prereview(Path(args.path), args.base)
+    print(prereview_report(got))
+    if got.blocked:
+        return 1
+    return 2 if got.not_run else 0
+
+
+def prereview_report(got) -> str:
+    """What the child reads. Every line names a file, or a check that did not run."""
+    lines: list[str] = []
+    if got.conflicts:
+        lines.append(f"prereview: HEAD conflicts with {got.ref} in {len(got.conflicts)} file(s); "
+                     f"merge {got.ref} in and resolve before moving to review: "
+                     + ", ".join(got.conflicts))
+    if got.findings:
+        lines.append(f"prereview: bandit has {len(got.findings)} finding(s) CI's scans_clean "
+                     "would fail; fix each or add `# nosec <rule>` with its reason:")
+        lines.extend(f"  {f}" for f in got.findings)
+    for why in got.not_run:
+        lines.append(f"prereview: NOT RUN — {why}")
+    if not lines:
+        lines.append(f"prereview: merges clean into {got.ref}; no bandit findings")
+    return "\n".join(lines)
+
+
 def _check_touchpoints(args) -> int:
     from . import touchpoints as tp_mod
     from .supervisor import is_generated
@@ -2307,32 +2901,139 @@ def _check_touchpoints(args) -> int:
         if client is not None:
             client.close()
 
+    # GRPH-2958: a file declared only by `file::symbol` is judged by the symbols changed in it,
+    # as the supervisor's gate judges it. Read only when such a declaration is there.
+    symbols = (tp_mod.checkout_symbols(args.path)
+               if any("::" in d for d in args.declared or []) else None)
     missing = tp_mod.gate_missing(
         measured, args.declared, ignore=lambda path, paths=allowed: is_generated(path, paths),
+        symbols=symbols,
     )
-    said = gate_report(missing, item_id=args.item)
+    foreign, theirs = tp_mod.foreign_in_checkout(args.path, args.item or "")
+    said = gate_report(missing, item_id=args.item, foreign=foreign, theirs=theirs)
     text = said or "touchpoint gate: every changed file is covered by a declared touchpoint"
     if why:
         text = f"{text}\n{RULE_UNREAD} ({why})"
+    # GRPH-2916. The same words a supervisor's hold uses, so the two can be compared.
+    base = tp_mod.checkout_base(args.path)
+    text += f"\nmeasured from {base[:12]}" if base else "\nmeasured from HEAD: no trunk ref"
     print(text)
     return 1 if said else 0
 
 
-def gate_report(missing: list[str], *, item_id: str = "") -> str:
+def _pairs(flags: list[str], what: str) -> list[tuple[str, str]]:
+    out = []
+    for flag in flags or []:
+        key, sep, value = flag.partition("=")
+        if not sep or not key.strip() or not value.strip():
+            raise ValueError(f"{what} {flag!r}: expected PIECE=<value>")
+        out.append((key.strip(), value.strip()))
+    return out
+
+
+def _piece(args, *, start=None) -> int:
+    """`gbfleet piece plan|run` (GRPH-2838). `start` replaces the vendor launch in tests."""
+    import signal
+    import subprocess
+
+    from . import block as block_mod
+    from . import pieces as pieces_mod
+
+    def stopped(signum, _frame):
+        # `run` stops its subagents on the way out; the default action would not.
+        raise SystemExit(128 + signum)
+
+    if args.act not in ("plan", "run"):
+        print("gbfleet piece: say `plan` or `run`", file=sys.stderr)
+        return 2
+    try:
+        marks = dict(_pairs(args.tier, "--tier"))
+        if bad := sorted(t for t in marks.values() if t not in pieces_mod.TIERS):
+            raise ValueError(f"--tier: {', '.join(bad)} is not one of "
+                             f"{', '.join(pieces_mod.TIERS)}")
+        tree = Path(args.path).resolve()
+        handout = pieces_mod.read(tree)
+        done = block_mod.done_pieces(tree, handout.item, handout.block)
+        if args.act == "plan":
+            print(pieces_mod.plan_text(handout, done, marks))
+            return 0
+        if done is None:
+            # Not "nothing is done": a finished piece would be handed out again.
+            raise ValueError("the branch could not be read for finished pieces")
+        notes: dict[str, str] = {}
+        for pid, text in _pairs(args.note, "--note"):
+            notes[pid] = (notes[pid] + "\n" + text) if pid in notes else text
+        more: dict[str, list[str]] = {}
+        for pid, path in _pairs(args.widen, "--widen"):
+            more.setdefault(pid, []).append(path)
+        known = {p.id for p in handout.block.pieces}
+        if unknown := sorted({*marks, *notes, *more} - known):
+            raise ValueError(f"{handout.item} has no piece {', '.join(unknown)}")
+        wanted, refused = pieces_mod.select(handout, done, list(args.pieces))
+        wanted = [pieces_mod.widened(p, more) for p in wanted]
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(tree),
+                                capture_output=True, text=True).stdout.strip()
+        before = signal.signal(signal.SIGTERM, stopped)
+        try:
+            results = refused + pieces_mod.run(
+                handout, tree, wanted, start=start or pieces_mod.adapter_start(tree, branch),
+                marks=marks, notes=notes,
+                wall_clock=(pieces_mod.WALL_CLOCK if args.wall_clock is None
+                            else args.wall_clock),
+                say=lambda line: print(line, flush=True))
+        finally:
+            signal.signal(signal.SIGTERM, before)
+    except (pieces_mod.PiecesError, ValueError) as exc:
+        print(f"gbfleet piece: {exc}", file=sys.stderr)
+        return 2
+    pieces_mod.report(results)
+    if not results:
+        print(f"{handout.item}: no piece is waiting for a subagent")
+    return 0 if all(r.state == pieces_mod.DONE for r in results) else 1
+
+
+def gate_report(missing: list[str], *, item_id: str = "",
+                foreign: list[tuple[str, list[str]]] | None = None,
+                theirs: set[str] | None = None) -> str:
     """What to tell a child whose branch the touchpoint gate would refuse (GRPH-1393).
 
     Names the files and the exact call that declares them; that call's `evidence` note is the
     record of the declaration. "" when nothing is outside.
+
+    `foreign` are commits on the branch attributed to another item and `theirs` the files only
+    those commits changed (GRPH-2832). Those files are named as that item's and left out of the
+    `update_item` call: declaring them on the held item is how a branch carrying another item's
+    unmerged work would have been proposed under this one.
     """
     if not missing:
         return ""
+    theirs = theirs or set()
+    others = [f for f in missing if f in theirs]
+    own = [f for f in missing if f not in theirs]
     shown = ", ".join(missing)
-    return (
+    lines = [(
         f"touchpoint gate: {len(missing)} changed file(s) are outside every declared touchpoint "
-        f"and the supervisor will NOT open a PR for this branch: {shown}\n"
-        f"Declare them: update_item(id=\"{item_id or '<item>'}\", touchpoints={missing!r}, "
-        f"evidence=[{{\"kind\": \"note\", \"detail\": \"declared touchpoints: {shown}\"}}])"
-    )
+        f"and the supervisor will NOT open a PR for this branch: {shown}"
+    )]
+    if foreign and others:
+        from .worktree import describe_commits
+
+        named = sorted({i for _sha, ids in foreign for i in ids})
+        lines.append(
+            f"{len(others)} of them come only from commit(s) attributed to "
+            f"{', '.join(named)}, not {item_id or 'this item'}: {describe_commits(foreign)} "
+            f"({', '.join(others)}). Do NOT declare them here: this branch carries another "
+            "item's work. Rebuild on a branch cut from the base, or block the item naming "
+            "the commits."
+        )
+    if own:
+        own_shown = ", ".join(own)
+        lines.append(
+            f"Declare them: update_item(id=\"{item_id or '<item>'}\", touchpoints={own!r}, "
+            f"evidence=[{{\"kind\": \"note\", \"detail\": \"declared touchpoints: "
+            f"{own_shown}\"}}])"
+        )
+    return "\n".join(lines)
 
 
 def _teardown(args) -> int:
@@ -2769,7 +3470,7 @@ def _scripting(args: argparse.Namespace) -> int:
         if name == "prd-coverage":
             result = client.prd_coverage(args.prd_id)
         elif name == "fleet-status":
-            result = client.fleet_status()
+            result = client.fleet_status(view="lean")
         else:
             result = client.decompose_preview(args.prd_id)
     except ToolFailed as exc:
@@ -2786,6 +3487,48 @@ def _scripting(args: argparse.Namespace) -> int:
     else:
         print("\n".join(_summary(result)))
     return 0
+
+
+def _qwen_ledger(args: argparse.Namespace) -> int:
+    """Back-fill unreported qwen-code attempts from the usage ledger (GRPH-2715)."""
+    from datetime import datetime, timedelta, timezone
+
+    from .adapters.qwen_code import backfill_qwen_attempts, load_attempt_lines
+
+    days = int(args.days)
+    if days < 1:
+        print("gbfleet qwen-ledger: --days must be at least 1", file=sys.stderr)
+        return 2
+    runtime = Path(args.home) if args.home else None
+    if args.attempts:
+        try:
+            attempts = load_attempt_lines(Path(args.attempts))
+        except (OSError, ValueError) as exc:
+            print(f"gbfleet qwen-ledger: {exc}", file=sys.stderr)
+            return 2
+    else:
+        api_key = os.environ.get(API_KEY_ENV)
+        if not api_key:
+            print(f"gbfleet qwen-ledger: set ${API_KEY_ENV} to an agent key", file=sys.stderr)
+            return 2
+        if not args.server:
+            print("gbfleet qwen-ledger: --server is required to read attempts", file=sys.stderr)
+            return 2
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        try:
+            attempts = Graphban(
+                args.server, api_key, project_id=args.project or "",
+            ).get_unreported_qwen_attempts(since)
+        except ObservationRefused as exc:
+            print(f"gbfleet qwen-ledger: {exc}", file=sys.stderr)
+            return 2
+    api_key = os.environ.get(API_KEY_ENV)
+    if not api_key or not args.server:
+        def post(**_payload):
+            return None
+    else:
+        post = Graphban(args.server, api_key, project_id=args.project or "").post_attempt
+    return backfill_qwen_attempts(attempts, runtime=runtime, post=post, days=days)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2831,6 +3574,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "check-touchpoints":
         return _check_touchpoints(args)
+    if args.command == "prereview":
+        return _prereview(args)
+
+    if args.command == "piece":
+        return _piece(args)
+
+    if args.command == "qwen-ledger":
+        return _qwen_ledger(args)
 
     if args.command == "recover":
         return _recover(args)
@@ -2840,6 +3591,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "bench":
         return _bench(args)
+
+    if args.command == "harnesses":
+        from .harnesses import render
+        print(render(as_json=args.json))
+        return 0
 
     if args.command == "harness":
         return _harness(args)
@@ -2880,7 +3636,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         shared = _shared_servers(args)
-        seats = [replace(s, shared=shared) for s in
+        # GRPH-3117: a named model is declared, as `until` and `spawn` declare theirs.
+        declare = (matrix_mod.declaration(args.adapter, args.model)
+                   if args.model and not template else None)
+        seats = [replace(s, shared=shared, declare=declare) for s in
                  read_seats(args.seats_file, args.server, api_key)]
     except ValueError as exc:
         print(f"gbfleet up: {exc}", file=sys.stderr)

@@ -21,15 +21,17 @@ import { SyncLinkPanel } from "@/features/settings/SyncLinkPanel";
 import { PublishToOrgPanel } from "@/features/settings/PublishToOrgPanel";
 import { WatcherOptInOnApprovalPanel } from "@/features/settings/WatcherOptInOnApprovalPanel";
 import { ProjectArchivePanel } from "@/features/settings/ProjectArchivePanel";
+import { AuditExportPanel } from "@/features/settings/AuditExportPanel";
 import { ProjectLinksPanel } from "@/features/settings/ProjectLinksPanel";
 import { ProjectReposPanel } from "@/features/settings/ProjectReposPanel";
 import { CloudTag } from "@/components/shell/CloudTag";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { prefersReducedMotion } from "@/features/onboarding/WizardGraphic";
 import { copyText } from "@/lib/clipboard";
-import { api } from "@/lib/api";
+import { errorDetail } from "@/lib/errors";
+import { api, type GitLabAccountView, type InstallationView } from "@/lib/api";
 import { cn } from "@/lib/cn";
-import { keys, useConfig, useMembers, useMintIngestToken, usePlatform, useUpdateProject } from "@/lib/queries";
+import { keys, useConfig, useGitLabConsent, useInstallations, useMembers, useMintIngestToken, useInstallOriginApp, usePlatform, useProjectInstallations, usePullInstallations, useRotateGitLabToken, useUpdateProject } from "@/lib/queries";
 import { adminPath, settingsPath } from "@/lib/routes";
 import type { PlatformConfig, Project } from "@/lib/types";
 import { Link, NavLink, Navigate, useLocation } from "react-router-dom";
@@ -56,6 +58,10 @@ const SELF_HOST_NAV: { group: string; items: { to: string; label: string; end?: 
       // One App for the whole box, owned by the org rather than by a project or by Graphban
       // (GRPH-2631). Every drain host serving any of this box's projects acts as it.
       { to: settingsPath("deployment/github"), label: "GitHub" },
+      // Installations are box-held, listed by shelf (GRPH-2848). Their own entry, not a section
+      // under GitHub's repository list: that list has a row for every project on the box, and
+      // the GitLab and Origin forms here are not GitHub (GRPH-3120).
+      { to: settingsPath("deployment/installations"), label: "Installations" },
       { to: settingsPath("deployment/updates"), label: "Updates" },
       // Log export is here and NOT under "This project": one collector endpoint, one exporter
       // and one queue for the whole instance, so a per-project panel would be N editors for a
@@ -137,6 +143,7 @@ function SelfHostPane({ pathname }: { pathname: string }) {
   }
   if (pathname.startsWith(settingsPath("deployment/https"))) return <HttpsPanel />;
   if (pathname.startsWith(settingsPath("deployment/github"))) return <GitHubAppPanel />;
+  if (pathname.startsWith(settingsPath("deployment/installations"))) return <InstallationsSection />;
   if (pathname.startsWith(settingsPath("deployment/updates"))) return <UpdatesPanel />;
   if (pathname.startsWith(settingsPath("deployment/log-export"))) return <LogExportPanel />;
   if (pathname.startsWith(settingsPath("deployment/registration"))) return <RegistrationStatusPanel />;
@@ -257,6 +264,11 @@ function HostedPane({ pathname }: { pathname: string }) {
     // its App, not a tenant of it.
     return <Navigate to={settingsPath("deployment/providers")} replace />;
   }
+  if (pathname.startsWith(settingsPath("deployment/installations"))) {
+    // Never rendered on hosted (it sat under GitHub, which redirects): the box's operator holds
+    // the installations, not a tenant. Redirect rather than fall through to the catch-all.
+    return <Navigate to={settingsPath("deployment/providers")} replace />;
+  }
   if (pathname.startsWith(settingsPath("deployment/registration"))) {
     // The API 403s this on hosted: the operator reads it at /admin/registration, not a tenant.
     return <Navigate to={settingsPath("deployment/providers")} replace />;
@@ -299,14 +311,346 @@ function Label({ children }: { children: React.ReactNode }) {
   return <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wide text-faint">{children}</div>;
 }
 
-function IntegrationsPanel() {
+/** The installations on this box by shelf (GRPH-P136, GRPH-2848). A row whose connector this
+ *  version does not know is listed read-only with the server's label: no action is offered
+ *  for it, because the box never mints, calls or saves for it. */
+export function InstallationsSection() {
+  const { data, isLoading, error } = useInstallations();
+  const pull = usePullInstallations();
+  const rows: InstallationView[] = data
+    ? [...Object.values(data.shelves).flat(), ...data.other]
+    : [];
+  return (
+    <Section
+      title="Installations"
+      desc="Connectors installed for this box, from the org's catalog and saved here."
+      extra={
+        <Button size="sm" variant="outline" disabled={pull.isPending} onClick={() => pull.mutate()}>
+          <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+          {pull.isPending ? "Pulling…" : "Pull catalog"}
+        </Button>
+      }
+    >
+      {isLoading && <div className="text-body text-muted">Loading…</div>}
+      {error && <div className="text-body text-danger">Could not read the installations: {String(error)}</div>}
+      {data && data.catalog.state === "unknown" && (
+        <div className="mb-2 text-body text-muted" data-testid="installations-unknown">
+          Catalog unknown: {data.catalog.reason ?? "not pulled yet"}. The rows below are what this box last had.
+        </div>
+      )}
+      {data && rows.length === 0 && data.catalog.state === "known" && (
+        <div className="text-body text-muted">No installations.</div>
+      )}
+      <ul className="space-y-1.5">
+        {rows.map((r) => (
+          <li
+            key={r.id}
+            data-testid={`installation-${r.id}`}
+            data-read-only={r.read_only ? "true" : "false"}
+            className={cn("rounded border border-line px-3 py-2 text-body", r.read_only && "opacity-70")}
+          >
+            <span className="font-mono">{r.connector}</span>
+            <span className="text-muted"> · {r.shelf}</span>
+            {r.account_label && <span className="text-muted"> · {r.account_label}</span>}
+            <span className="text-faint"> · held by {r.holders.join(" and ")}</span>
+            {r.read_only && r.held_elsewhere ? (
+              <div className="mt-0.5 text-faint" data-testid={`installation-${r.id}-held-elsewhere`}>
+                Read-only: the Linear token is held by deployment{" "}
+                <span className="font-mono">{r.held_elsewhere.deployment_id}</span>. This deployment
+                offers no action on this row and makes no Linear call.
+              </div>
+            ) : r.read_only && (
+              <div className="mt-0.5 text-faint">Read-only: {r.unsupported_label}.</div>
+            )}
+            {r.token_stop && <div className="mt-0.5 text-danger">{r.token_stop.detail}</div>}
+            {r.connector === "gitlab" && r.gitlab && <GitLabTokenRow installationId={r.id} account={r.gitlab} />}
+            {r.derived === "linear_link" && (
+              <div className="mt-0.5 text-faint" data-testid={`installation-${r.id}-linear`}>
+                From this box's Linear link; the token stays on this box
+                {r.key_fingerprint && <> · <span className="font-mono">{r.key_fingerprint}</span></>}.
+                {r.grants.length === 0
+                  ? " No Linear team sends issues to a project yet."
+                  : " " + r.grants.map((g) => `${g.team_name || g.team_id} → ${g.project_id}`).join(", ") + "."}
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      <OriginAppInstallForm />
+      <GitLabConsentForm />
+    </Section>
+  );
+}
+
+/**
+ * The GitLab service account's token on a box-held GitLab row (GRPH-2859): its expiry and
+ * fingerprint, never the token, and a rotation that names the current token by that
+ * fingerprint. GitLab rotates the stored token itself; a stale fingerprint is refused (409)
+ * and nothing changes. A project token this box handed out is revoked at GitLab inside an
+ * hour; when GitLab has not accepted a revocation, the row says so, because that token is
+ * still live there.
+ */
+export function GitLabTokenRow({ installationId, account }: {
+  installationId: string; account: GitLabAccountView;
+}) {
+  const rotate = useRotateGitLabToken();
+  const [failure, setFailure] = React.useState<string | null>(null);
+  const onRotate = async () => {
+    setFailure(null);
+    try {
+      await rotate.mutateAsync({
+        installationId, body: { current_fingerprint: account.token_fingerprint },
+      });
+    } catch (err) {
+      setFailure(errorDetail(err, "The rotation failed; the stored token is unchanged."));
+    }
+  };
+  return (
+    <div className="mt-1 space-y-0.5" data-testid={`gitlab-token-${installationId}`}>
+      <div className="text-faint">
+        Service account {account.account_username} on {account.group} ·{" "}
+        <span data-testid="gitlab-token-expiry" className={cn(account.token_expired && "text-danger")}>
+          {account.token_expires_at
+            ? `${account.token_expired ? "expired" : "expires"} ${account.token_expires_at}`
+            : "GitLab named no expiry"}
+        </span>
+      </div>
+      <div className="font-mono text-small text-faint">Token {account.token_fingerprint}</div>
+      {(account.projects ?? []).filter((p) => p.reach !== "reachable").map((p) => (
+        <div key={p.repo_url} data-testid={`gitlab-reach-${p.repo_url}`}
+          className={cn("text-body", p.reach === "unreachable" ? "text-danger" : "text-faint")}>
+          {p.repo_url}: {p.reach}{p.reason ? ` — ${p.reason}` : ""}
+        </div>
+      ))}
+      {account.minted_revocations_failed > 0 && (
+        <div className="text-body text-danger" data-testid="gitlab-revocations-failed">
+          {account.minted_revocations_failed === 1
+            ? "1 handed-out token is past its hour and GitLab has not revoked it."
+            : `${account.minted_revocations_failed} handed-out tokens are past their hour and GitLab has not revoked them.`}
+          {" "}Each stays live at GitLab until the next midnight UTC. The box keeps trying.
+        </div>
+      )}
+      <Button size="sm" variant="outline" disabled={rotate.isPending} onClick={onRotate}>
+        {rotate.isPending ? "Rotating…" : "Rotate token"}
+      </Button>
+      {failure && <div className="text-body text-danger" data-testid="gitlab-rotate-failure">{failure}</div>}
+    </div>
+  );
+}
+
+/**
+ * Install the Origin App on this box (GRPH-P136 "Origin", parts 4, 5 and 7). The person uploads the
+ * App's private key with its app id; the box mints one test token before it saves anything.
+ * After a failed test mint the form keeps the app id and never the key: the key field is
+ * emptied, the mutation is reset so its variables do not hold the key either, and the person
+ * uploads the key again on the next attempt. Each attempt is judged alone.
+ *
+ * After any failure the form keeps the app id (part 7). The failure shown is the box's own
+ * sentence: a timeout or a 5xx reads "Origin could not be reached (…). Try again.", and a
+ * rejection reads "The test token mint failed…" with Origin's error text quoted.
+ */
+export function OriginAppInstallForm() {
+  const install = useInstallOriginApp();
+  const [appId, setAppId] = React.useState("");
+  const [originInstallationId, setOriginInstallationId] = React.useState("");
+  const [accountLabel, setAccountLabel] = React.useState("");
+  const [key, setKey] = React.useState("");
+  const [keyName, setKeyName] = React.useState("");
+  const [failure, setFailure] = React.useState<string | null>(null);
+  const [saved, setSaved] = React.useState(false);
+  const fileRef = React.useRef<HTMLInputElement>(null);
+
+  const dropKey = () => {
+    setKey("");
+    setKeyName("");
+    if (fileRef.current) fileRef.current.value = "";
+  };
+
+  const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0];
+    if (!f) return dropKey();
+    const text = await new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result ?? ""));
+      r.onerror = () => reject(r.error);
+      r.readAsText(f);
+    });
+    setKey(text);
+    setKeyName(f.name);
+  };
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFailure(null);
+    setSaved(false);
+    const body = {
+      app_id: appId, origin_installation_id: originInstallationId,
+      private_key: key, account_label: accountLabel,
+    };
+    // The key leaves the form with this attempt, whatever its outcome.
+    dropKey();
+    try {
+      await install.mutateAsync(body);
+      setAppId("");
+      setOriginInstallationId("");
+      setAccountLabel("");
+      setSaved(true);
+    } catch (err) {
+      setFailure(errorDetail(err, "The install failed; nothing was saved."));
+    } finally {
+      install.reset();
+    }
+  };
+
+  return (
+    <form onSubmit={submit} className="mt-4 space-y-2 border-t border-line pt-3" data-testid="origin-app-install">
+      <div className="text-body font-medium">Install the Origin App</div>
+      <div className="text-faint">
+        One test token is minted with the uploaded key before anything is saved. A failed test
+        mint saves nothing and keeps no copy of the key: upload it again to retry.
+      </div>
+      <label className="block text-body">
+        App id
+        <Input value={appId} onChange={(e) => setAppId(e.target.value)} aria-label="App id" />
+      </label>
+      <label className="block text-body">
+        Origin installation id
+        <Input
+          value={originInstallationId}
+          onChange={(e) => setOriginInstallationId(e.target.value)}
+          aria-label="Origin installation id"
+        />
+      </label>
+      <label className="block text-body">
+        Account label
+        <Input value={accountLabel} onChange={(e) => setAccountLabel(e.target.value)} aria-label="Account label" />
+      </label>
+      <label className="block text-body">
+        Private key
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".pem,.key,text/plain"
+          onChange={onFile}
+          aria-label="Private key"
+          className="block text-body"
+        />
+      </label>
+      {keyName && <div className="text-faint" data-testid="origin-app-key-name">Key: {keyName}</div>}
+      {failure && <div className="text-body text-danger" data-testid="origin-app-failure">{failure}</div>}
+      {saved && <div className="text-body text-muted" data-testid="origin-app-saved">Installed: the test mint succeeded.</div>}
+      <Button type="submit" size="sm" disabled={install.isPending || !appId.trim() || !key}>
+        {install.isPending ? "Minting a test token…" : "Install"}
+      </Button>
+    </form>
+  );
+}
+
+/**
+ * The box-held GitLab consent form (GRPH-P136 "GitLab", parts 4 and 5). The person names the
+ * top-level group, the projects (one per line: the Graphban project, then the GitLab
+ * project `group/project`) and pastes the service account's token. All three are mandatory:
+ * a submit with one missing is refused here, naming it, and the box refuses it again. There
+ * is no token-format check — GitLab's answer is the validation: the box asks GitLab what kind
+ * of token it is and whether the account is a member of each project, and a refusal saves
+ * nothing and names the project. The token leaves the form with each attempt.
+ */
+export function GitLabConsentForm() {
+  const consent = useGitLabConsent();
+  const [group, setGroup] = React.useState("");
+  const [projectLines, setProjectLines] = React.useState("");
+  const [token, setToken] = React.useState("");
+  const [baseUrl, setBaseUrl] = React.useState("");
+  const [failure, setFailure] = React.useState<string | null>(null);
+  const [saved, setSaved] = React.useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFailure(null);
+    setSaved(false);
+    const lines = projectLines.split("\n").map((l) => l.trim()).filter(Boolean);
+    const missing = [
+      !group.trim() && "group",
+      lines.length === 0 && "projects",
+      !token.trim() && "token",
+    ].filter(Boolean) as string[];
+    if (missing.length) {
+      setFailure(`Missing: ${missing.join(", ")}. Nothing was saved.`);
+      return;
+    }
+    const projects = lines.map((l) => l.split(/\s+/));
+    const half = projects.find((parts) => parts.length !== 2);
+    if (half) {
+      setFailure(`The projects line "${half.join(" ")}" needs the Graphban project, then the GitLab project. Nothing was saved.`);
+      return;
+    }
+    const body = {
+      group: group.trim(), token,
+      projects: projects.map(([project_id, repo_url]) => ({ project_id, repo_url })),
+      ...(baseUrl.trim() ? { base_url: baseUrl.trim() } : {}),
+    };
+    setToken("");
+    try {
+      await consent.mutateAsync(body);
+      setGroup("");
+      setProjectLines("");
+      setBaseUrl("");
+      setSaved(true);
+    } catch (err) {
+      setFailure(errorDetail(err, "The consent failed; nothing was saved."));
+    } finally {
+      consent.reset();
+    }
+  };
+
+  return (
+    <form onSubmit={submit} noValidate className="mt-4 space-y-2 border-t border-line pt-3" data-testid="gitlab-consent">
+      <div className="text-body font-medium">Connect GitLab</div>
+      <div className="text-faint">
+        The GitLab service account on the top-level group. GitLab is asked whether the account
+        is a member of each project before anything is saved.
+      </div>
+      <label className="block text-body">
+        Top-level group
+        <Input value={group} onChange={(e) => setGroup(e.target.value)} aria-label="Top-level group" />
+      </label>
+      <label className="block text-body">
+        Projects (one per line: Graphban project, then group/project)
+        <Textarea
+          value={projectLines}
+          onChange={(e) => setProjectLines(e.target.value)}
+          aria-label="Projects"
+          rows={3}
+          className="font-mono"
+        />
+      </label>
+      <label className="block text-body">
+        Service account token
+        <Input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} aria-label="Service account token" />
+      </label>
+      <label className="block text-body">
+        GitLab URL (gitlab.com when empty)
+        <Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} aria-label="GitLab URL" />
+      </label>
+      {failure && <div className="text-body text-danger" data-testid="gitlab-consent-failure">{failure}</div>}
+      {saved && <div className="text-body text-muted" data-testid="gitlab-consent-saved">Connected: GitLab confirmed every project.</div>}
+      <Button type="submit" size="sm" disabled={consent.isPending}>
+        {consent.isPending ? "Asking GitLab…" : "Connect"}
+      </Button>
+    </form>
+  );
+}
+
+export function IntegrationsPanel() {
   const { activeId } = useProjectCtx();
   const { data: cfg } = usePlatform(activeId);
+  const { data: boxConfig } = useConfig();
+  const hosted = boxConfig?.hosted_mode ?? false;
   const qc = useQueryClient();
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const invalidate = () => qc.invalidateQueries({ queryKey: ["platform"] });
-  const [ghAccount, setGhAccount] = React.useState("");
-  const [ghRepo, setGhRepo] = React.useState("");
+  const { data: projectInstalls } = useProjectInstallations(activeId);
+  const githubInstalls = (projectInstalls?.installations ?? []).filter((i) => i.connector === "github");
   const [drAccount, setDrAccount] = React.useState("");
   const [drFolder, setDrFolder] = React.useState("");
   const [copied, setCopied] = React.useState(false);
@@ -357,27 +701,44 @@ function IntegrationsPanel() {
         <div className="mb-3 flex items-center gap-2.5">
           <Github size={17} className="text-fg" />
           <div className="text-lead font-semibold">GitHub</div>
-          <StatusPill connected={cfg.github_connected} />
+          <StatusPill connected={githubInstalls.length > 0} />
         </div>
-        {cfg.github_connected ? (
-          <div className="space-y-3">
-            <Row label="Account" value={cfg.github_account} />
-            <Row label="Repository" value={cfg.github_repo} />
-            <Row label="Scope" value={cfg.github_scope} />
-            <Button variant="danger" size="sm" onClick={() => api.githubDisconnect(activeId).then(invalidate)}>
-              Disconnect
-            </Button>
-          </div>
+        {/* GRPH-P136: GitHub is an installation granted onto this project. The old
+            account-and-repo form is gone, and a project that only has those strings
+            (github_connected / github_account / github_repo) is not shown as connected. */}
+        {githubInstalls.length > 0 ? (
+          <ul className="space-y-1.5" data-testid="project-github-installations">
+            {githubInstalls.map((i) => (
+              <li key={i.id} data-testid={`project-installation-${i.id}`} className="rounded border border-line px-3 py-2 text-body">
+                <span className="font-mono">{i.account_label || i.id}</span>
+                {i.grants
+                  .filter((g) => g.project_id === activeId && g.repo_url)
+                  .map((g) => (
+                    <span key={g.repo_url} className="text-muted"> · {g.repo_url}</span>
+                  ))}
+                <span className="text-faint"> · held by {i.holders.join(" and ")}</span>
+              </li>
+            ))}
+          </ul>
         ) : (
-          <div className="space-y-3">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div><Label>Account / org</Label><Input value={ghAccount} onChange={(e) => setGhAccount(e.target.value)} placeholder="acme" /></div>
-              <div><Label>Repository</Label><Input value={ghRepo} onChange={(e) => setGhRepo(e.target.value)} placeholder="acme/app" /></div>
-            </div>
-            <Button size="sm" disabled={!ghAccount || !ghRepo} onClick={() => api.githubConnect(activeId, ghAccount, ghRepo).then(invalidate)}>
-              Connect
-            </Button>
-          </div>
+          <p className="text-small text-faint" data-testid="project-github-none">
+            No GitHub installation is granted onto this project.
+            {/* GRPH-3120: a link to the page, not a menu path to hunt for. Hosted has no
+                Installations page — the box's operator holds them. */}
+            {!hosted && (
+              <>
+                {" "}Installations are listed by shelf under{" "}
+                <Link
+                  to={settingsPath("deployment/installations")}
+                  className="text-accent hover:underline"
+                  data-testid="project-github-installations-link"
+                >
+                  Settings &gt; Installations
+                </Link>
+                .
+              </>
+            )}
+          </p>
         )}
         <div className="mt-4 border-t border-line pt-3">
           <Label>Inbound issues webhook</Label>
@@ -777,6 +1138,7 @@ function ProjectPanel() {
       <PublishToOrgPanel />
       <ProjectLinksPanel />
       <WatcherOptInOnApprovalPanel />
+      <AuditExportPanel />
       <ProjectArchivePanel />
       <div className="mb-4"><Label>Description</Label><Textarea rows={2} value={form.description ?? ""} onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))} /></div>
       {theme && (

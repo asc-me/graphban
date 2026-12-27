@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.errors import Refused
-from app.models import Agent, ApiKey, Item, Membership, OrgMembership, Project
+from app.models import Agent, ApiKey, Item, Membership, OrgMembership, Prd, Project
 
 
 WRITE_MEMBERSHIP_RULE = "project_links.write_membership"
@@ -147,13 +147,18 @@ def key_writable_ids(db: Session, key: ApiKey) -> list[str]:
 LINK_REACH_RULE = "project_links.reach"
 
 #: Reads a key scoped to A may make in B when a live link A→B exists. Nothing else
-#: except the edit window on an item A filed (`linked_item_write`): claim, review,
-#: sign-off, a status change and a PRD edit stay on B's own key.
+#: except filing, and the edit window on an item or a PRD A filed (`linked_item_write`,
+#: `linked_prd_write`): claim, review, sign-off, a status change, a grill, a decompose
+#: and an edit of any other PRD stay on B's own key.
 LINKED_READ_TOOLS = frozenset({
     "get_item_details", "search_items", "get_backlog", "related_work",
     "get_prd", "prd_coverage", "prd_acceptance",
     "get_document", "search_docs",
 })
+
+#: What files something on the other project. Refused with the gone sentence once the
+#: link is removed, and hinted when a link is missing.
+LINKED_FILING_TOOLS = frozenset({"create_item", "create_prd"})
 
 #: Arguments that name the call, not a change to the item.
 _LINK_CALL_ARGS = frozenset({"id", "agent_id", "idempotency_key", "project_id"})
@@ -202,8 +207,90 @@ def _link_notes_only(evidence) -> bool:
     )
 
 
+#: What may edit a PRD through a link, and how (GRPH-2914, GRPH-3115).
+LINKED_PRD_EDIT_HINT = (
+    f"{LINK_REACH_RULE}: over a live project link, in either direction, the project that "
+    "filed a PRD, or a project whose own PRD is joined to it by an accepted PRD link, may "
+    "edit its title and body until it is approved. Once the receiving project has taken it "
+    "up (left draft, a grill started, or an item filed), a body edit names one `section` "
+    "and carries the current `base_hash` from get_prd. Only the filing project withdraws, "
+    "and only before it is taken up. Nobody across the link sets status, grills, approves, "
+    "decomposes, closes or calls request_rebaseline: the receiving project does"
+)
+
+
+#: The hint a call back across a link carries (GRPH-2806, GRPH-2914). A link A→B lets B
+#: file a fix or a draft PRD on A; nothing else of A's is reached from B.
+REVERSE_FIX_HINT = (
+    f"{LINK_REACH_RULE}: a project link lets either side file a fix (kind=fix) or a "
+    "draft PRD (create_prd) on the other. The linked side may read back and add a note to "
+    "a fix it filed, and edit or withdraw it until the linking project claims it. It may "
+    "read back a PRD it filed or one its own PRD is joined to by an accepted PRD link, and "
+    "edit it until it is approved. It does not read the linking project's other items, "
+    "PRDs or specs, and does not file a feature or a chore there: work bigger than a fix "
+    "is a PRD. " + LINKED_PRD_EDIT_HINT
+)
+
+
+def filed_kind(args: dict) -> str:
+    """The kind `create_item` will store for these args: sent, else `fix` for a bug tag."""
+    kind = args.get("kind")
+    if kind is not None:
+        return str(kind)
+    tags = args.get("tags") or []
+    if any(isinstance(t, str) and t.strip().lower() == "bug" for t in tags):
+        return "fix"
+    return ""
+
+
+def _through_reverse(db: Session, back, home: str, target: str, tool: str,
+                     kind: str | None) -> str | None:
+    """What a link target→home lets a key on `home` do in `target` (GRPH-2806).
+
+    The linked side files a fix back (`file`), reads an item it filed
+    (`read_filed` — `_scoped_item` checks the item), and edits, withdraws or
+    notes that item (`edit` — `linked_item_write` checks the field). A draft PRD
+    files back the same way (GRPH-2914): `get_prd` is `read_filed` and `update_prd`
+    is `edit`, and `linked_prd_write` checks the row and the field. A removed
+    link refuses a filing and a read with the gone sentence. Anything else on a
+    live link is refused naming the rule.
+    """
+    from app.services import project_links as project_links_svc
+
+    if back.removed_at is not None:
+        if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
+            raise Refused(
+                403, project_links_svc.filing_block(db, target, home) or "",
+                rule_id=LINK_REACH_RULE,
+            )
+        return None
+    if tool == "create_item":
+        if (kind or "") != "fix":
+            raise Refused(
+                403,
+                f"a link from {target} to {home} lets {home} file only a fix on "
+                f"{target} (kind is {kind or 'empty'!r})",
+                rule_id=LINK_REACH_RULE,
+                hint=REVERSE_FIX_HINT,
+            )
+        return "file"
+    if tool == "create_prd":
+        return "file"
+    if tool in ("get_item_details", "get_prd"):
+        return "read_filed"
+    if tool in ("update_item", "update_prd"):
+        return "edit"
+    raise Refused(
+        403,
+        f"a link from {target} to {home} does not allow {tool} from {home}",
+        rule_id=LINK_REACH_RULE,
+        hint=REVERSE_FIX_HINT,
+    )
+
+
 def through_link(db: Session, key: ApiKey, tool: str,
-                 target_project_id: str | None) -> str | None:
+                 target_project_id: str | None, *,
+                 kind: str | None = None) -> str | None:
     """What a live outbound link lets `tool` do in `target_project_id`.
 
     ``None`` when this key has no home project, the target is that home, or
@@ -211,9 +298,12 @@ def through_link(db: Session, key: ApiKey, tool: str,
     link and a project the key was never aimed at stay one sentence.
 
     A removed row, for a read or a filing, raises the gone sentence (`filing_block`).
-    ``update_item`` on a live link returns ``edit``; `linked_item_write` then
-    decides the field. Any other tool on a live link raises naming the link and
-    the tool. Direct only: a link A→B does not reach what B links to. Membership
+    ``update_item`` and ``update_prd`` on a live link return ``edit``;
+    `linked_item_write` and `linked_prd_write` then decide the row and the field.
+    With no live row this way but a link target→home, the reverse reach decides
+    (`_through_reverse`, GRPH-2806): a fix (`kind`) or a draft PRD files back, and
+    only what home filed is read or edited. Any other tool on a live link raises
+    naming the link and the tool. Direct only: a link A→B does not reach what B links to. Membership
     of the target was checked when the link was created and is not checked again.
     """
     home = key.project_id
@@ -223,10 +313,14 @@ def through_link(db: Session, key: ApiKey, tool: str,
     from app.services import project_links as project_links_svc
 
     row = project_links_svc.find(db, home, target)
+    if row is None or row.removed_at is not None:
+        back = project_links_svc.find(db, target, home)
+        if back is not None and (row is None or back.removed_at is None):
+            return _through_reverse(db, back, home, target, tool, kind)
     if row is None:
         return None
     if row.removed_at is not None:
-        if tool in LINKED_READ_TOOLS or tool == "create_item":
+        if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
             raise Refused(
                 403, project_links_svc.filing_block(db, home, target) or "",
                 rule_id=LINK_REACH_RULE,
@@ -235,11 +329,12 @@ def through_link(db: Session, key: ApiKey, tool: str,
     if tool in LINKED_READ_TOOLS:
         refuse_if_narrowed(db, row, "read")
         return "read"
-    if tool == "create_item":
+    if tool in LINKED_FILING_TOOLS:
         refuse_if_narrowed(db, row, "file")
         return "file"
-    if tool == "update_item":
-        # The specific act (edit, withdraw, note) is checked in `linked_item_write`.
+    if tool in ("update_item", "update_prd"):
+        # The specific act (edit, withdraw, note) is checked in `linked_item_write`
+        # and `linked_prd_write`.
         # Refusing "edit" here would also refuse a note the rule still allows.
         return "edit"
     _refuse_link(
@@ -247,7 +342,10 @@ def through_link(db: Session, key: ApiKey, tool: str,
         f"{LINK_REACH_RULE}: a link allows reading items, PRDs and specs, "
         "filing an item, a dependency from one of your own items, and — until "
         "the linked project claims an item this project filed — editing its "
-        "description, acceptance and touchpoints, withdrawing it, or adding a note",
+        "description, acceptance and touchpoints, withdrawing it, or adding a note. "
+        "A fix can be filed in either direction: the linked project may file a "
+        "fix back on the linking project. A draft PRD can be filed in either direction "
+        "too (create_prd). " + LINKED_PRD_EDIT_HINT,
     )
 
 
@@ -258,7 +356,7 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
 
     ``None`` — today's refusal, unchanged — unless all of these hold: the key has a
     home project, the target is another project, `tool` is one a link allows (a
-    linked read, ``create_item``, or a dependency ``link_items``), no link row
+    linked read, a filing, or a dependency ``link_items``), no link row
     exists, and the key's OWNER already has write membership on the target. That
     last condition is the point: `through_link` keeps a missing link and a project
     the key was never aimed at as one sentence so a refusal does not reveal which
@@ -274,15 +372,30 @@ def missing_link_hint(db: Session, key: ApiKey, tool: str,
     target = target_project_id.strip() if isinstance(target_project_id, str) else ""
     if not home or not target or target == home:
         return None
+    from app.services import project_links as project_links_svc
+
+    # GRPH-2896: a live link target→home already lets this key file a fix in
+    # `target`, so the caller knows the link exists. Saying "there is no project
+    # link" here contradicts the filing it just made; name the link and what it
+    # reaches instead.
+    if project_links_svc.find(db, home, target) is None:
+        back = project_links_svc.find(db, target, home)
+        if back is not None and back.removed_at is None:
+            return (
+                f"{LINK_REACH_RULE}: the project link from {target} to {home} lets "
+                f"{home} file a fix or a draft PRD on {target} and read back or edit only "
+                f"what {home} filed there, or a PRD joined to one of {home}'s by an "
+                f"accepted PRD link; {tool} on anything else of {target} needs a "
+                f"link from {home} to {target}, which a planner on {home} creates with "
+                f"create_project_link(to_project_id={target!r})"
+            )
     if tool == "link_items":
         if (link_type or "dependency") != "dependency":
             return None
-    elif tool not in LINKED_READ_TOOLS and tool != "create_item":
+    elif tool not in LINKED_READ_TOOLS and tool not in LINKED_FILING_TOOLS:
         return None
     if target not in writable_project_ids(db, key.user_id):
         return None
-    from app.services import project_links as project_links_svc
-
     if project_links_svc.find(db, home, target) is not None:
         return None
     return (
@@ -383,6 +496,88 @@ def linked_item_write(db: Session, key: ApiKey, item: Item, args: dict) -> str:
     if act == "edit":
         return "text"
     return "note"
+
+
+#: Why a PRD edit through a link is refused once the PRD has frozen intent (GRPH-3115).
+LINKED_PRD_FROZEN_HINT = (
+    f"{LINK_REACH_RULE}: through a project link, a PRD is edited only until it is "
+    "approved. An approved or closed PRD, a withdrawn one, or one reopened by "
+    "request_rebaseline is read only from the other project: file a fix (kind=fix) or a "
+    "new PRD (create_prd) for further intent"
+)
+
+def linked_prd_editor(db: Session, home: str, prd: Prd) -> str | None:
+    """Why `home` may edit `prd` across a link: ``filed`` or ``prd_link``, else ``None``.
+
+    ``filed`` — `home` filed it through the link. ``prd_link`` — a PRD of `home`'s own is
+    joined to it by an accepted PRD link (GRPH-3115). A pending, declined or unlinked PRD
+    link gives nothing. Whether a live project link joins the two is `through_link`'s.
+    """
+    if not home:
+        return None
+    if prd.filed_from_project_id == home:
+        return "filed"
+    from app.services import links as links_svc
+
+    if links_svc.accepted_prd_link_with(db, prd.id, home) is not None:
+        return "prd_link"
+    return None
+
+
+def linked_prd_write(db: Session, key: ApiKey, prd: Prd, args: dict) -> str:
+    """What this `update_prd` may do to a PRD reached through a live link.
+
+    Who (`linked_prd_editor`): the project that filed it, or a project whose PRD is joined
+    to it by an accepted PRD link. When: until it is approved — an approved or closed PRD,
+    or one with a baseline (reopened by `request_rebaseline`), is refused naming a fix or
+    a new PRD. What: ``text`` — title and body. Once the receiving project has taken it up
+    (`prds.taken_up`) a body edit names one `section` and carries `base_hash`.
+    ``withdraw`` — the filing project only, before it is taken up. Never a status, grill,
+    approval, decompose or close. The whole call is refused, so a body sent beside a
+    status is not applied (GRPH-2914, GRPH-3115).
+    """
+    from app.services import prds as prd_svc
+    from app.services import project_links as project_links_svc
+
+    home = key.project_id or ""
+    target = prd.project_id
+    editor = linked_prd_editor(db, home, prd)
+    if editor is None:
+        _refuse_link(
+            home, target, "update_prd",
+            f"{LINK_REACH_RULE}: a link does not allow editing a PRD this project did not "
+            "file and is not joined to by an accepted PRD link",
+        )
+    sent = _link_args_sent(args) - {"prd_id", "base_hash"}
+    if sent - {"title", "body", "section", "withdraw"}:
+        _refuse_link(
+            home, target, "update_prd",
+            f"{LINK_REACH_RULE}: through a link a PRD's title and body may be edited, and "
+            "a PRD this project filed withdrawn. It never sets status: the receiving project "
+            "grills, approves, decomposes and closes it, and only it calls request_rebaseline",
+        )
+    if prd_svc.intent_frozen(db, prd):
+        _refuse_link(home, target, "update_prd", LINKED_PRD_FROZEN_HINT)
+    taken = prd_svc.taken_up(db, prd)
+    if "withdraw" in sent and (editor != "filed" or taken):
+        _refuse_link(
+            home, target, "update_prd",
+            f"{LINK_REACH_RULE}: only the project that filed a PRD withdraws it, and only "
+            "before the receiving project takes it up (leaves draft, starts a grill or "
+            "files an item on it)",
+        )
+    if taken and "body" in sent and ("section" not in sent or not args.get("base_hash")):
+        _refuse_link(
+            home, target, "update_prd",
+            f"{LINK_REACH_RULE}: the receiving project has taken this PRD up, so a body "
+            "edit through the link names one `section` and carries the current `base_hash` "
+            "from get_prd. A whole-body replace is refused",
+        )
+    act = "withdraw" if "withdraw" in sent else "edit"
+    row = project_links_svc.find(db, home, target)
+    if row is not None and row.removed_at is None:
+        refuse_if_narrowed(db, row, act)
+    return "withdraw" if act == "withdraw" else "text"
 
 
 def key_sync_ids(db: Session, key: ApiKey) -> list[str]:
@@ -616,3 +811,228 @@ def require_prd_key_item_write(db: Session, key: ApiKey, tool: str, args: dict) 
             403, f"api key {key.name!r} is limited to PRD {key.prd_id} and cannot {what}",
             rule_id=PRD_KEY_RULE,
             hint="this key writes only its own PRD; pass its PRD or ask the PRD's owner")
+
+
+# ── Review-seat keys (GRPH-3087, P149 "Running code from outside") ──────────────────────
+#
+# A key bound to ONE review-only enrolment and ONE item, for a reviewer running next to
+# outside code. If that code is hostile, the most it can take is the seat and the model
+# credential, and both can be revoked. So the key registers only on its own seat and then
+# makes only a reviewer's calls on its own item; every other tool is refused by name here,
+# whether or not the manifest advertises it.
+
+REVIEW_SEAT_KEY_RULE = "keys.review_seat_limited"
+
+#: Reads `gbfleet up` makes before a child exists. All three are answered from this key's
+#: own seat only (`mcp_server._review_seat_answer`).
+REVIEW_SEAT_KEY_ROSTER = frozenset({"fleet_status", "propose_allocation"})
+REVIEW_SEAT_KEY_STARTUP = REVIEW_SEAT_KEY_ROSTER | {"get_context"}
+#: A reviewer's reads, each limited to its own item (or that item's PRD).
+REVIEW_SEAT_KEY_READS = frozenset({"get_item_details", "get_prd"})
+#: A reviewer's acts. Each needs the agent this key registered on its seat.
+REVIEW_SEAT_KEY_ACTS = frozenset({"claim_review", "heartbeat", "sign_off", "bounce",
+                                  "report_entitlement_event"})
+REVIEW_SEAT_KEY_TOOLS = (REVIEW_SEAT_KEY_STARTUP | REVIEW_SEAT_KEY_READS
+                         | REVIEW_SEAT_KEY_ACTS | {"register_agent"})
+
+
+def _review_refused(key: ApiKey, why: str, hint: str | None = None) -> NoReturn:
+    raise Refused(403, f"api key {key.name!r} is limited to one review seat and one item; "
+                  f"{why}", rule_id=REVIEW_SEAT_KEY_RULE,
+                  hint=hint or "this key reviews only its own item, on its own seat")
+
+
+def review_seat_agent(db: Session, key: ApiKey, agent_id: str | None) -> Agent | None:
+    """The agent this review-seat key registered on its own seat, if `agent_id` names it."""
+    if not agent_id:
+        return None
+    agent = db.get(Agent, agent_id)
+    if (agent is None or agent.api_key_id != key.id
+            or agent.enrolment_id != key.review_seat_id):
+        return None
+    return agent
+
+
+def require_review_seat_key_call(db: Session, key: ApiKey, tool: str, args: dict,
+                                 agent_id: str | None) -> None:
+    """Refuse any MCP call a review-seat key may not make. An ordinary key returns at once.
+
+    `agent_id` is the caller as the dispatcher resolved it (the explicit `agent_id`, else
+    the single live agent on the connection). An explicit `agent_id` naming any other
+    agent is refused, so the key cannot act as an agent registered elsewhere.
+    """
+    if not key.review_seat_id:
+        return
+    from app.services import keys as keys_svc
+
+    if tool not in REVIEW_SEAT_KEY_TOOLS:
+        _review_refused(key, f"{tool} is not a reviewer's call on that item")
+    named = args.get("agent_id")
+    if isinstance(named, str) and named and review_seat_agent(db, key, named) is None:
+        _review_refused(key, f"agent {named!r} is not the agent this key registered on "
+                        "its seat", hint="pass the agent_id register_agent returned")
+    if tool == "register_agent":
+        code = args.get("enrolment_code")
+        if not isinstance(code, str) or not code.strip():
+            _review_refused(key, "register_agent needs this key's enrolment_code",
+                            hint="register_agent with the seat this key was minted for")
+        from app.models import Enrolment
+        from app.services.fleet import _hash_code
+
+        seat = db.scalar(select(Enrolment).where(Enrolment.code_hash == _hash_code(code)))
+        if seat is None or seat.id != key.review_seat_id:
+            _review_refused(key, "that enrolment code is not this key's seat",
+                            hint="register_agent with the seat this key was minted for")
+        return
+    if tool in REVIEW_SEAT_KEY_STARTUP:
+        return
+    item = db.get(Item, key.review_item_id) if key.review_item_id else None
+    if tool == "get_prd":
+        ref = args.get("prd_id")
+        stored = (keys_svc.resolve_prd_in(db, ref, item.project_id)
+                  if item is not None and isinstance(ref, str) and ref else None)
+        if item is None or not item.prd_id or stored != item.prd_id:
+            _review_refused(key, "get_prd reads only the PRD of the item this key reviews")
+        return
+    if tool in REVIEW_SEAT_KEY_ACTS and review_seat_agent(db, key, agent_id) is None:
+        _review_refused(key, f"{tool} needs the agent this key registered on its seat",
+                        hint="register_agent with this key's seat and pass the agent_id it "
+                             "returns")
+    if tool in ("claim_review", "report_entitlement_event"):
+        # claim_review narrows itself to this key's item (`fleet.claim_review`).
+        return
+    ref = args.get("id")
+    if tool == "heartbeat" and not ref:
+        return
+    stored = keys_svc.resolve_item(db, ref) or ref if isinstance(ref, str) and ref else None
+    if item is None or stored != item.id:
+        _review_refused(key, f"{tool} acts only on the item this key reviews"
+                        + (f" ({item.key})" if item is not None else ""))
+
+
+# ── Arbiter keys (GRPH-3109, P153 "The arbiter's key") ─────────────────────────────────
+#
+# Each arbiter child holds a key limited to ONE question (a decision wait). The key is an
+# ALLOWLIST: it registers on its own seat, reads items, PRDs, published memory and related
+# work in the question's project, and recommends an answer to its own question. Every other
+# tool — including one added to the manifest later — is refused here by one named rule.
+# Once the question is answered or the seat is revoked, the key authenticates no one
+# (`apikey.arbiter_key_alive`).
+
+ARBITER_KEY_RULE = "keys.arbiter_limited"
+
+#: Reads, each limited to the question's project.
+ARBITER_KEY_READS = frozenset({"get_item_details", "related_work", "search_items",
+                               "search_memory", "get_prd"})
+#: Acts. Each needs the agent this key registered on its seat.
+ARBITER_KEY_ACTS = frozenset({"recommend_ruling", "heartbeat", "report_entitlement_event"})
+ARBITER_KEY_TOOLS = (ARBITER_KEY_READS | ARBITER_KEY_ACTS
+                     | {"register_agent", "get_context"})
+
+
+def _arbiter_refused(key: ApiKey, why: str, hint: str | None = None) -> NoReturn:
+    raise Refused(403, f"api key {key.name!r} is limited to one question; {why}",
+                  rule_id=ARBITER_KEY_RULE,
+                  hint=hint or "this key reads its question's project and recommends an "
+                               "answer to its own question only")
+
+
+def arbiter_agent(db: Session, key: ApiKey, agent_id: str | None) -> Agent | None:
+    """The agent this arbiter key registered on its own seat, if `agent_id` names it."""
+    if not agent_id:
+        return None
+    agent = db.get(Agent, agent_id)
+    if (agent is None or agent.api_key_id != key.id
+            or agent.enrolment_id != key.arbiter_seat_id):
+        return None
+    return agent
+
+
+def arbiter_project(db: Session, key: ApiKey) -> str | None:
+    """The project of the question this arbiter key is bound to."""
+    question = db.get(Item, key.arbiter_question_id) if key.arbiter_question_id else None
+    return question.project_id if question is not None else None
+
+
+def require_arbiter_key_call(db: Session, key: ApiKey, tool: str, args: dict,
+                             agent_id: str | None) -> None:
+    """Refuse any MCP call an arbiter key may not make. An ordinary key returns at once.
+
+    `agent_id` is the caller as the dispatcher resolved it. An explicit `agent_id` naming
+    any other agent is refused, so the key cannot act as an agent registered elsewhere.
+    """
+    if not key.arbiter_seat_id:
+        return
+    from app.services import keys as keys_svc
+
+    if tool not in ARBITER_KEY_TOOLS:
+        _arbiter_refused(key, f"{tool} is not an arbiter's call")
+    named = args.get("agent_id")
+    if isinstance(named, str) and named and arbiter_agent(db, key, named) is None:
+        _arbiter_refused(key, f"agent {named!r} is not the agent this key registered on "
+                         "its seat", hint="pass the agent_id register_agent returned")
+    if tool == "register_agent":
+        code = args.get("enrolment_code")
+        if not isinstance(code, str) or not code.strip():
+            _arbiter_refused(key, "register_agent needs this key's enrolment_code",
+                             hint="register_agent with the seat this key was minted for")
+        from app.models import Enrolment
+        from app.services.fleet import _hash_code
+
+        seat = db.scalar(select(Enrolment).where(Enrolment.code_hash == _hash_code(code)))
+        if seat is None or seat.id != key.arbiter_seat_id:
+            _arbiter_refused(key, "that enrolment code is not this key's seat",
+                             hint="register_agent with the seat this key was minted for")
+        return
+    if tool == "get_context":
+        return
+    project = arbiter_project(db, key)
+    if project is None:
+        _arbiter_refused(key, "its question no longer exists")
+    if tool in ("get_item_details", "related_work"):
+        ref = args.get("id")
+        stored = keys_svc.resolve_item(db, ref) or ref if isinstance(ref, str) and ref else None
+        item = db.get(Item, stored) if stored else None
+        if item is None or item.project_id != project:
+            _arbiter_refused(key, f"{tool} reads only items in project {project}")
+        return
+    if tool == "get_prd":
+        ref = args.get("prd_id")
+        if not (isinstance(ref, str) and ref and keys_svc.resolve_prd_in(db, ref, project)):
+            _arbiter_refused(key, f"get_prd reads only PRDs in project {project}")
+        return
+    if tool in ("search_items", "search_memory"):
+        asked = args.get("project_id")
+        if asked not in (None, "", project):
+            _arbiter_refused(key, f"{tool} reads only project {project}")
+        if tool == "search_memory" and args.get("include_candidates"):
+            _arbiter_refused(key, "search_memory reads only published memory",
+                             hint="call search_memory without include_candidates")
+        return
+    # An act: it needs the agent this key registered on its seat.
+    if arbiter_agent(db, key, agent_id) is None:
+        _arbiter_refused(key, f"{tool} needs the agent this key registered on its seat",
+                         hint="register_agent with this key's seat and pass the agent_id it "
+                              "returns")
+    if tool == "report_entitlement_event":
+        return
+    if tool == "heartbeat":
+        if args.get("id"):
+            _arbiter_refused(key, "an arbiter holds no item; heartbeat without `id`")
+        return
+    ref = args.get("wait")
+    stored = keys_svc.resolve_item(db, ref) or ref if isinstance(ref, str) and ref else None
+    if stored != key.arbiter_question_id:
+        _arbiter_refused(key, "recommend_ruling recommends only on this key's own question")
+
+
+#: Searches an arbiter key makes, pinned to its question's project.
+ARBITER_KEY_PINNED = frozenset({"search_items", "search_memory"})
+
+
+def arbiter_key_args(db: Session, key: ApiKey, tool: str, args: dict) -> dict:
+    """The arguments an arbiter key's call runs with (GRPH-3109): a search is pinned to the
+    question's project, so a project link cannot widen the read. Others are unchanged."""
+    if not key.arbiter_seat_id or tool not in ARBITER_KEY_PINNED:
+        return args
+    return {**args, "project_id": arbiter_project(db, key)}

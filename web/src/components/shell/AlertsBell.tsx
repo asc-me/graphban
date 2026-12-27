@@ -193,6 +193,11 @@ export function AlertsBell() {
   const failed = q.isError && !q.data;
   const unread = q.data?.unread ?? 0;
   const label = failed ? "!" : q.data ? String(unread) : "…";
+  // Only an unread question for a person is "needs you"; drain notices are information.
+  const needsYou = !!q.data?.alerts.some((a) => !a.read && a.kind === "response_needed");
+  const reduceMotion =
+    typeof window !== "undefined" && typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   return (
     <div className="relative">
@@ -205,7 +210,16 @@ export function AlertsBell() {
         className="flex h-9 items-center gap-1.5 rounded-lg border border-control bg-surface px-2.5 text-muted transition-colors hover:border-control-hover"
       >
         <Bell size={14} />
-        <span data-testid="alerts-count" className="font-mono text-small">
+        <span
+          data-testid="alerts-count"
+          data-needs-you={needsYou ? "true" : undefined}
+          data-ring={needsYou ? (reduceMotion ? "still" : "pulse") : undefined}
+          className={
+            needsYou
+              ? `rounded-full border border-st-needs_you px-1.5 font-mono text-small text-st-needs_you${reduceMotion ? "" : " hold-pulse"}`
+              : "font-mono text-small"
+          }
+        >
           {label}
         </span>
       </button>

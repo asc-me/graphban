@@ -138,10 +138,9 @@ def _ci_red(item: Item):
 
 
 def _gaps(item: Item):
-    """Builder notes carrying the structured `done: false` flag, still on the item at sign-off.
+    """Builder notes carrying the structured `done: false` flag, still open at sign-off.
     Counted, not quoted: the note's prose never leaves the item."""
-    n = sum(1 for e in item.evidence or []
-            if isinstance(e, dict) and e.get("kind") == "note" and e.get("done") is False)
+    n = len(items_svc.open_gap_notes(item.evidence))
     if n and item.reviewed_by:
         yield ("gap_noted_at_sign_off", f"gap:{item.id}", None, {"notes": n})
 

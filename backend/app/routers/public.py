@@ -30,7 +30,9 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import get_db
-from app.models import Item, PlatformConfig, Request, RequestVote, User
+from app.models import (
+    Installation, InstallationGrant, Item, PlatformConfig, Request, RequestVote, User,
+)
 from app.schemas import (
     DuplicateHit,
     IngestTokenOut,
@@ -185,9 +187,16 @@ async def github_webhook(request: FastAPIRequest, db: Session = Depends(get_db))
     issue = payload.get("issue", {}) or {}
     repo = (payload.get("repository", {}) or {}).get("full_name", "")
 
-    # Route to the project whose platform_config names this repo.
+    # Route to the project a GitHub installation grants this repo onto (GRPH-P136); a box
+    # that still only has the old per-project repo string is routed by that.
     project_id = None
     if repo:
+        project_id = db.scalar(
+            select(InstallationGrant.project_id).join(Installation)
+            .where(Installation.connector == "github",
+                   func.lower(InstallationGrant.repo_url).like(f"%/{repo.lower()}"))
+            .order_by(InstallationGrant.id).limit(1))
+    if repo and project_id is None:
         match = db.scalar(
             select(PlatformConfig).where(func.lower(PlatformConfig.github_repo) == repo.lower())
         )

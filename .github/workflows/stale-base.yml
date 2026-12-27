@@ -63,6 +63,13 @@ on:
   pull_request:
     types: [opened, reopened, synchronize]
 
+# Same per-branch rule as ci.yml (GRPH-2822): a newer push to a PR branch cancels the older
+# freshness check, which could only comment on a head that is no longer the PR's. A push to
+# `main`/`stable` is grouped by its SHA, so it is never replaced or cancelled.
+concurrency:
+  group: base-freshness-${{ github.event_name == 'pull_request' && format('pr-{0}', github.head_ref) || format('{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
   pull-requests: write

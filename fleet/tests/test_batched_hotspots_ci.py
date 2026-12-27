@@ -191,7 +191,8 @@ def test_red_ci_on_one_batch_item_sends_only_that_item_back(tmp_path: Path, monk
     assert [p.get("delegation_id") for p in ledger.posts] == [None, "dlg_B"]
     mate = ledger.posts[1]
     assert (mate["session_id"], mate["adapter"]) == (SESSION, "fake") and mate["last_turn_at"]
-    assert set(mate) == {"delegation_id", "adapter", "session_id", "last_turn_at"}, \
+    assert set(mate) == {"delegation_id", "adapter", "session_id", "last_turn_at",
+                         "session_host"}, \
         "the run's cost and exit are reported once, on the worker's own row"
 
     # A has merged; B is offered again, alone, and its rework is the worker's session.

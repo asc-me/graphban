@@ -27,6 +27,7 @@ from __future__ import annotations
 import dataclasses
 import io
 import json
+import os
 import time
 from pathlib import Path
 
@@ -272,3 +273,278 @@ def test_spawn_carries_the_requested_model_onto_the_child():
     assert "model=launch.model" in src, "the launch's model is not carried onto the Child"
     # And the field exists to be carried into.
     assert "model" in {f.name for f in dataclasses.fields(Child)}
+
+
+# ---- the ledger, when the stream was killed before it could say (GRPH-2715) --------------
+#
+# Measured: attempt at_4960aa2bfbd9, qwen4-max, stopped by the wall clock. The stream was
+# empty. The chat file named session add95376-8853-44aa-8f17-010604501268, and the ledger
+# held 62 rows summing to input 4,638,696 and output 21,787. The box recorded NULL.
+
+_SESSION = "add95376-8853-44aa-8f17-010604501268"
+_LEDGER_IN = 4_638_696
+_LEDGER_OUT = 21_787
+
+
+class _Posts(_Quiet):
+    def __init__(self) -> None:
+        self.posts: list[dict] = []
+
+    def post_attempt(self, **payload):
+        self.posts.append(payload)
+        return {"id": "at-1"}
+
+
+def _plant(root: Path, worktree: Path, sessions: list[tuple[str, float]],
+          rows: list[dict] | None) -> None:
+    """A Qwen runtime: chat files dated in the window, and the usage rows those sessions own."""
+    from gbfleet.adapters.qwen_code import project_key
+
+    chats = root / "projects" / project_key(str(worktree)) / "chats"
+    chats.mkdir(parents=True)
+    for session, mtime in sessions:
+        path = chats / f"{session}.jsonl"
+        path.write_text("{}\n")
+        os.utime(path, (mtime, mtime))
+    # A sidecar Qwen writes beside the chat. It is not a second session.
+    side = chats / f"{_SESSION}.ledger.jsonl"
+    side.write_text("{}\n")
+    os.utime(side, (time.time(), time.time()))
+    if rows is None:
+        return
+    usage = root / "usage"
+    usage.mkdir(parents=True, exist_ok=True)
+    (usage / "token-usage-2026-12.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows))
+
+
+def _rows(session: str = _SESSION) -> list[dict]:
+    """Two real rows that sum to the measured incident, plus a bool row that must not count."""
+    return [
+        {"sessionId": session, "timestamp": "2026-12-21T15:00:00Z", "model": "other",
+         "inputTokens": True, "outputTokens": False, "cachedTokens": 4_518_648,
+         "thoughtsTokens": 9},
+        {"sessionId": session, "timestamp": "2026-12-21T15:30:00Z", "model": "qwen3.7-plus",
+         "inputTokens": 1_000_000, "outputTokens": 10_000, "cachedTokens": 900_000},
+        {"sessionId": session, "timestamp": "2026-12-21T16:50:00Z", "model": "qwen4-max",
+         "inputTokens": 3_638_696, "outputTokens": 11_787, "cachedTokens": 3_618_648},
+        {"sessionId": "someone-else", "timestamp": "2026-12-21T16:59:00Z", "model": "qwen4-max",
+         "inputTokens": 50, "outputTokens": 50},
+    ]
+
+
+def _held(log_dir: Path, worktree: Path, *, model: str, stream: str | None,
+          seat_id: str = "enr-wall") -> Child:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    if stream is not None:
+        (log_dir / "stdout.log").write_text(stream)
+    return Child(adapter="qwen-code", worktree=worktree, branch="gb/q-wall", base="",
+                 seat_path=Path("/tmp/seat.json"), process=_Dead(0),
+                 started_at=time.monotonic() - 600, log_dir=log_dir,
+                 binary_version="0.23.0", seat_id=seat_id, model=model)
+
+
+def test_an_empty_stream_sums_the_one_session_the_worktree_wrote(tmp_path, monkeypatch):
+    """The wall-clock kill. The stream is empty; the ledger has the calls. The reap posts
+    the sum and says the source was the ledger. Dropping that call in `_report_exits`
+    leaves the post with no tokens, and this fails."""
+    monkeypatch.setenv("QWEN_RUNTIME_DIR", str(tmp_path / "runtime"))
+    worktree = tmp_path / "watch-prd-approved-GRPH-P134-2-bounce"
+    when = time.time() - 60
+    _plant(tmp_path / "runtime", worktree, [(_SESSION, when)], _rows())
+    client = _Posts()
+    wave = Wave()
+    child = _held(tmp_path / "logs", worktree, model="qwen4-max", stream="")
+
+    watch_tick(wave, [child], Limits(), client, debug=False)
+
+    assert len(client.posts) == 1
+    posted = client.posts[0]
+    assert posted["tokens_in"] == _LEDGER_IN
+    assert posted["tokens_out"] == _LEDGER_OUT
+    assert posted["token_source"] == "ledger"
+    assert posted["model"] == "qwen4-max"
+    assert posted["served_model"] == "qwen4-max"
+    assert "ledger:" not in (posted.get("exit_meaning") or "")
+    assert wave.spend["gb/q-wall"]["tokens_in"] == _LEDGER_IN
+    assert wave.spend["gb/q-wall"]["token_source"] == "ledger"
+
+
+def test_no_session_in_the_window_stays_null_and_names_the_reason(tmp_path, monkeypatch):
+    """Nothing written during the attempt. Recording zero would say the run was free."""
+    monkeypatch.setenv("QWEN_RUNTIME_DIR", str(tmp_path / "runtime"))
+    worktree = tmp_path / "wt-none"
+    _plant(tmp_path / "runtime", worktree, [(_SESSION, time.time() - 10_000)], _rows())
+    client = _Posts()
+
+    watch_tick(Wave(), [_held(tmp_path / "logs", worktree, model="qwen4-max", stream=None)],
+               Limits(), client, debug=False)
+
+    posted = client.posts[0]
+    assert "tokens_in" not in posted and "tokens_out" not in posted
+    assert "token_source" not in posted
+    assert posted["exit_meaning"].endswith("ledger: no session")
+
+
+def test_two_sessions_in_the_window_stay_null_and_name_the_count(tmp_path, monkeypatch):
+    """Two chats in the window. Picking one would attribute the other's spend."""
+    monkeypatch.setenv("QWEN_RUNTIME_DIR", str(tmp_path / "runtime"))
+    worktree = tmp_path / "wt-two"
+    when = time.time() - 60
+    _plant(tmp_path / "runtime", worktree,
+           [(_SESSION, when), ("bbbbbbbb-8853-44aa-8f17-010604501268", when)], _rows())
+    client = _Posts()
+
+    watch_tick(Wave(), [_held(tmp_path / "logs", worktree, model="qwen4-max", stream="")],
+               Limits(), client, debug=False)
+
+    posted = client.posts[0]
+    assert "tokens_in" not in posted and "tokens_out" not in posted
+    assert posted["exit_meaning"].endswith("ledger: 2 sessions match")
+
+
+def test_a_session_with_no_numeric_rows_is_not_recorded_as_zero(tmp_path, monkeypatch):
+    """The session is named and its rows are not counts. Zero would be a measurement."""
+    monkeypatch.setenv("QWEN_RUNTIME_DIR", str(tmp_path / "runtime"))
+    worktree = tmp_path / "wt-blank"
+    _plant(tmp_path / "runtime", worktree, [(_SESSION, time.time() - 30)], [
+        {"sessionId": _SESSION, "timestamp": "2026-12-21T16:00:00Z", "model": "qwen4-max",
+         "inputTokens": True, "outputTokens": "nope"},
+    ])
+    client = _Posts()
+
+    watch_tick(Wave(), [_held(tmp_path / "logs", worktree, model="qwen4-max", stream="")],
+               Limits(), client, debug=False)
+
+    posted = client.posts[0]
+    assert "tokens_in" not in posted and "tokens_out" not in posted
+    assert posted["exit_meaning"].endswith("ledger: no rows")
+
+
+def test_a_stream_that_carries_usage_wins_over_the_ledger(tmp_path, monkeypatch):
+    """The stream's numbers are the measurement. The ledger is the gap-filler, not a second
+    opinion that replaces a record we could already read."""
+    monkeypatch.setenv("QWEN_RUNTIME_DIR", str(tmp_path / "runtime"))
+    worktree = tmp_path / "wt-stream"
+    _plant(tmp_path / "runtime", worktree, [(_SESSION, time.time() - 30)], _rows())
+    client = _Posts()
+    stream = _stream(model="qwen3.8-max", tokens_in=10, tokens_out=2)
+
+    watch_tick(Wave(), [_held(tmp_path / "logs", worktree, model="qwen3.8-max", stream=stream)],
+               Limits(), client, debug=False)
+
+    posted = client.posts[0]
+    assert posted["tokens_in"] == 10
+    assert posted["tokens_out"] == 2
+    assert posted["token_source"] == "stream"
+    assert posted["model"] == "qwen3.8-max"
+    assert "ledger:" not in (posted.get("exit_meaning") or "")
+
+
+def test_the_project_key_replaces_every_character_qwen_does(monkeypatch):
+    """Qwen's `sanitizeCwd`: every character outside ASCII `A-Z`, `a-z` and `0-9` becomes `-`.
+
+    Measured off the installed binary on macOS, where `/Users/alex/.grok/x` is
+    `-Users-alex--grok-x`. On Windows Qwen lowercases the cwd first
+    (QwenLM/qwen-code#1768) so `E:\\Work` and `e:\\work` share one projects
+    directory. Both branches are asserted here; the host's `os.name` is not
+    the contract.
+    """
+    from gbfleet.adapters import qwen_code
+
+    monkeypatch.setattr(qwen_code.os, "name", "posix")
+    assert qwen_code.project_key("/Users/alex/.grok/x") == "-Users-alex--grok-x"
+    monkeypatch.setattr(qwen_code.os, "name", "nt")
+    assert qwen_code.project_key("/Users/alex/.grok/x") == "-users-alex--grok-x"
+
+
+def _attempts_file(path: Path, rows: list[dict]) -> None:
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows) + "\n")
+
+
+def test_qwen_ledger_fills_a_fixture_and_names_what_it_could_not(tmp_path, monkeypatch, capsys):
+    """The command, against a fixture ledger. One session is posted. The ambiguous rows
+    are printed and not posted, including as zero."""
+    from gbfleet.cli import main
+
+    runtime = tmp_path / "home"
+    one = tmp_path / "wt-one"
+    two = tmp_path / "wt-two"
+    none = tmp_path / "wt-none"
+    now = time.time()
+    _plant(runtime, one, [(_SESSION, now - 30)], _rows())
+    _plant(runtime, two, [(_SESSION, now - 30), ("second-session", now - 30)], None)
+    _plant(runtime, none, [], None)
+    inside = {"started": now - 120, "ended": now - 10, "adapter": "qwen-code"}
+    path = tmp_path / "attempts.jsonl"
+    _attempts_file(path, [
+        {"enrolment_id": "enr-one", "worktree": str(one), **inside},
+        {"enrolment_id": "enr-two", "worktree": str(two), **inside},
+        {"enrolment_id": "enr-none", "worktree": str(none), **inside},
+        {"enrolment_id": "enr-old", "worktree": str(one), "adapter": "qwen-code",
+         "started": now - 10 * 86400 - 100, "ended": now - 10 * 86400},
+        {"enrolment_id": "enr-claude", "worktree": str(one), **inside, "adapter": "claude"},
+        {"id": "no-seat", "worktree": str(one), **inside},
+        {"enrolment_id": "enr-bare", **inside},
+    ])
+    posts: list[dict] = []
+
+    def _land(self, **payload):
+        posts.append(payload)
+        return {"id": "at"}
+
+    monkeypatch.setenv("GBFLEET_API_KEY", "test-key")
+    monkeypatch.setattr("gbfleet.client.Graphban.post_attempt", _land)
+
+    code = main(["qwen-ledger", "--days", "7", "--attempts", str(path),
+                 "--home", str(runtime), "--server", "http://127.0.0.1:9"])
+    text = capsys.readouterr().out
+
+    assert code == 0
+    assert posts == [{
+        "enrolment_id": "enr-one", "adapter": "qwen-code",
+        "tokens_in": _LEDGER_IN, "tokens_out": _LEDGER_OUT,
+        "token_source": "ledger", "served_model": "qwen4-max",
+        "backfill": True,
+    }]
+    assert f"filled enr-one: tokens_in={_LEDGER_IN} tokens_out={_LEDGER_OUT} model=qwen4-max source=ledger" in text
+    assert "could not enr-two: ledger: 2 sessions match" in text
+    assert "could not enr-none: ledger: no session" in text
+    assert "skipped enr-old: outside the last 7 days" in text
+    assert "skipped enr-claude: not qwen-code" in text
+    assert "could not no-seat: no enrolment" in text
+    assert "could not enr-bare: no worktree" in text
+
+
+def test_qwen_ledger_says_when_the_post_did_not_land(tmp_path, monkeypatch, capsys):
+    from gbfleet.cli import main
+
+    runtime = tmp_path / "home"
+    worktree = tmp_path / "wt"
+    now = time.time()
+    _plant(runtime, worktree, [(_SESSION, now - 30)], _rows())
+    path = tmp_path / "attempts.jsonl"
+    _attempts_file(path, [{
+        "enrolment_id": "enr-one", "worktree": str(worktree), "adapter": "qwen-code",
+        "started": now - 120, "ended": now - 10,
+    }])
+    monkeypatch.setenv("GBFLEET_API_KEY", "test-key")
+    monkeypatch.setattr("gbfleet.client.Graphban.post_attempt", lambda self, **payload: None)
+
+    code = main(["qwen-ledger", "--days", "7", "--attempts", str(path),
+                 "--home", str(runtime), "--server", "http://127.0.0.1:9"])
+
+    assert code == 1
+    assert "could not enr-one: the attempt post did not land" in capsys.readouterr().out
+
+
+def test_qwen_ledger_refuses_a_list_it_cannot_read_and_a_bad_window(tmp_path, capsys):
+    from gbfleet.cli import main
+
+    assert main(["qwen-ledger", "--days", "0"]) == 2
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("{not json}\n")
+    assert main(["qwen-ledger", "--attempts", str(bad)]) == 2
+    err = capsys.readouterr().err
+    assert "--days must be at least 1" in err
+    assert "not JSON" in err

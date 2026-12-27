@@ -292,7 +292,7 @@ def _count(db, table, column, project_id):
 def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, auth, walk):
     """One row per unlinked table for the doomed project and one for another id: the first is
     gone, the second is not (the purge is by project, not by table)."""
-    from app.models import PrdLink, Project
+    from app.models import Installation, PrdLink, Project
     from app.services import projects as svc
 
     tables = Project.__table__.metadata.tables
@@ -303,8 +303,12 @@ def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, a
         # walk from the doomed project does not reach the message by the link.
         db.add(PrdLink(id="plk_probe", prd_a_id="X-P1", prd_b_id="X-P2",
                        project_a_id="core", project_b_id="core"))
+        # installation_grants hangs on an installation, which is the org's and outlives the
+        # project (GRPH-2845).
+        db.add(Installation(id="ins_probe", connector="github"))
         db.flush()
-        parents = {"alerts": {"user_id": "u1"}, "prd_link_messages": {"link_id": "plk_probe"}}
+        parents = {"alerts": {"user_id": "u1"}, "prd_link_messages": {"link_id": "plk_probe"},
+                   "installation_grants": {"installation_id": "ins_probe"}}
         for name, column in svc._UNLINKED_PROJECT_REFS + tuple(svc._KEPT_PROJECT_REFS):
             if not column.endswith("project_id"):
                 continue  # names and the console's tag ride on a row inserted by its id column
@@ -316,7 +320,9 @@ def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, a
                 # the one about to be deleted, and that row is not the doomed
                 # project's to lose (GRPH-2577). project_id is a real foreign key, so
                 # the generic row builder leaves it out.
-                if (name, column) == ("items", "filed_from_project_id"):
+                # A filed PRD is the same (GRPH-2914).
+                if (name, column) in (("items", "filed_from_project_id"),
+                                      ("prds", "filed_from_project_id")):
                     extra["project_id"] = "core"
                     extra["number"] = 880_000 + n
                 row = _row_for(tables[name], column, pid)
@@ -338,11 +344,13 @@ def test_rows_holding_the_project_id_without_a_foreign_key_are_deleted(client, a
             assert _count(db, tables[name], column, other) == 1, \
                 f"{name}: the delete took another project's row"
         # Kept on purpose, by name: the spend, the withdrawal the next sync owes
-        # the console, and a filed item's provenance of the linking project.
+        # the console, and a filed item's or PRD's provenance of the linking project.
         for name in ("llm_call_spans", "spec_publish"):
             assert _count(db, tables[name], "project_id", walk["pid"]) == 1, name
-        assert _count(db, tables["items"], "filed_from_project_id", walk["pid"]) == 1
-        assert _count(db, tables["items"], "filed_from_project_id", other) == 1
+        for name in ("items", "prds"):
+            assert _count(db, tables[name], "filed_from_project_id", walk["pid"]) == 1, name
+            assert _count(db, tables[name], "filed_from_project_id", other) == 1, name
+        assert db.get(Installation, "ins_probe") is not None  # only its grant went
     finally:
         db.close()
 
@@ -413,7 +421,7 @@ def test_a_project_recreated_under_the_same_name_finds_nothing_of_the_old_one(cl
                              every_seconds=60))
         db.add(CodeSyncState(project_id=pid, manifest={"a.py": "hash"}))
         db.add(SyncProject(local_project_id=pid, cloud_project_id="cloud-doomed"))
-        db.add(SyncState(prd_id=prd_id, file_name="spec.md", last_hash="h"))
+        db.add(SyncState(project_id=pid, prd_id=prd_id, file_name="spec.md", last_hash="h"))
         db.commit()
         harness.mark_card(db, user_id="u1", scope="project", scope_id=pid, card_key="card",
                           evidence_hash="e", action="dismiss")
@@ -443,7 +451,7 @@ def test_a_project_recreated_under_the_same_name_finds_nothing_of_the_old_one(cl
         assert db.get(WatcherReport, (pid, "GRPH-stuck")) is None
         assert db.get(CodeSyncState, pid) is None  # else: "your code graph is already pushed"
         assert db.get(SyncProject, pid) is None  # else: mapped to a cloud project it never chose
-        assert db.get(SyncState, prd_id) is None
+        assert db.get(SyncState, (pid, prd_id)) is None
         assert not list(db.scalars(select(Prd.id).where(Prd.project_id == pid)))
         marks = {m.scope_id for m in db.scalars(select(RecommendationMark))}
         assert pid not in marks and "core" in marks

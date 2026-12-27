@@ -264,7 +264,7 @@ ACCESS_TARGET_TYPES = (
     "team", "agent", "fleet_profile", "org_request",
 )
 ACCESS_ACTIONS = (
-    "create_api_key", "revoke_api_key", "mint_fleet_key", "issue_seats", "reissue_seat",
+    "create_api_key", "revoke_api_key", "renew_api_key", "mint_fleet_key", "issue_seats", "reissue_seat",
     "revoke_unused_seats", "revoke_expired_keys", "assign_role", "role_refused",
     "create_platform_invite", "revoke_platform_invite", "create_org_invite",
     "revoke_org_invite", "accept_org_invite", "set_member_role", "remove_member",

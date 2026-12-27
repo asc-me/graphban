@@ -273,3 +273,59 @@ def test_coverage_names_a_blocker_in_another_project(client, auth, db):
     cov = prd_svc.coverage(db, db.get(Prd, prd_id))
     assert [(d["dependent"], d["blocker"]) for d in cov["deadlocks"]] == [
         (page, db.get(Item, far["id"]).key)]
+
+
+def _linked(client, key, a, b):
+    out = _mcp(client, key, "link_items", {"a": a, "b": b, "type": "dependency"})
+    assert out["type"] == "dependency", out
+    return out
+
+
+def test_a_shared_directory_with_files_on_the_base_does_not_refuse(client, auth, db):
+    """GRPH-2973: GRPH-2866 → GRPH-2865 was refused because both declared
+    `backend/alembic/versions/`, a directory that equals no file path in the code map."""
+    key = _key(client, auth)
+    dep = _item(client, key, "migration a", ["backend/alembic/versions/"])
+    pre = _item(client, key, "migration b", ["backend/alembic/versions/"])
+    _code_node(db, dep["project_id"], "backend/alembic/versions/0001_init.py")
+    _set(db, dep["id"], branch="gb/migration-a")
+
+    _linked(client, key, dep["id"], pre["id"])
+    assert len(_dep_links(db, dep["id"], pre["id"])) == 1
+
+
+def test_a_shared_symbol_whose_file_is_on_the_base_does_not_refuse(client, auth, db):
+    key = _key(client, auth)
+    tp = "backend/app/services/items.py::_branch_only_paths"
+    dep = _item(client, key, "fix the check", [tp])
+    pre = _item(client, key, "earlier fix", [tp])
+    _code_node(db, dep["project_id"], "backend/app/services/items.py")
+    _set(db, dep["id"], branch="gb/fix-the-check")
+
+    _linked(client, key, dep["id"], pre["id"])
+    assert len(_dep_links(db, dep["id"], pre["id"])) == 1
+
+
+def test_a_shared_directory_with_nothing_on_the_base_is_still_refused(client, auth, db):
+    key = _key(client, auth)
+    dep = _item(client, key, "new package", ["fleet/src/gbfleet/newpkg/", "fleet/README.md"])
+    pre = _item(client, key, "package follow-up", ["fleet/src/gbfleet/newpkg/"])
+    _code_node(db, dep["project_id"], "fleet/README.md")
+    _code_node(db, dep["project_id"], "fleet/src/gbfleet/newpkg_other.py")  # a sibling, not under it
+    _set(db, dep["id"], branch="gb/new-package")
+
+    text = _refused(client, key, dep["id"], pre["id"])
+    assert "fleet/src/gbfleet/newpkg/" in text and "exist only on" in text
+    assert _dep_links(db, dep["id"], pre["id"]) == []
+
+
+def test_a_shared_symbol_whose_file_is_not_on_the_base_is_still_refused(client, auth, db):
+    key = _key(client, auth)
+    tp = "web/src/views/Settings.tsx::SettingsPage"
+    dep = _item(client, key, "settings page", [tp, "web/src/lib/api.ts"])
+    pre = _item(client, key, "settings follow-up", [tp])
+    _code_node(db, dep["project_id"], "web/src/lib/api.ts")
+    _set(db, dep["id"], branch="gb/settings-page")
+
+    text = _refused(client, key, dep["id"], pre["id"])
+    assert tp in text and "exist only on" in text

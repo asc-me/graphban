@@ -60,8 +60,12 @@ def _get_unique_string(session: Session, cls, attr: str, ident: str, kwargs: dic
     complete = session.info.get("gb_complete_ids", {}).get(cls)
     if (complete is not None and ident in complete
             and not kwargs.get("options") and not kwargs.get("with_for_update")):
-        for obj in session.identity_map.values():
-            if isinstance(obj, cls) and getattr(obj, attr, None) == ident and id(obj) not in seen:
+        # A mapping names the rows; a bare set says only that the identity map holds them all.
+        rows = complete[ident] if isinstance(complete, dict) else [
+            obj for obj in session.identity_map.values()
+            if isinstance(obj, cls) and getattr(obj, attr, None) == ident]
+        for obj in rows:
+            if id(obj) not in seen:
                 found.append(obj)
                 seen.add(id(obj))
     else:

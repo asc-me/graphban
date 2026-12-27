@@ -98,7 +98,7 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
     from app.mcp_server import TOOLS
 
     assert {t["name"] for t in TOOLS} == {
-        "get_context", "list_projects", "setup_project", "create_item",
+        "get_context", "list_projects", "setup_project", "create_item", "request_review",
         # The ONE deliberate authority exception (AL-284), and it is narrow: refused in
         # hosted mode and refused once the instance is linked to a cloud org, so a
         # project can only be conjured where it cannot reach anyone else's tenant.
@@ -157,6 +157,9 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
         # GRPH-P117 (GRPH-2314). QUALITY: a read of the project's own savings rollup, the
         # figures `GET /api/harness/savings` already serves to the same key.
         "tier_savings",
+        # GRPH-2986. QUALITY: a read of the project's own Flow page, the figures
+        # `GET /api/flow` already serves to the same reader.
+        "get_flow",
         # PRD-P63 S2a (GRPH-1262). A read. Setting a toggle is deliberately NOT here: D10
         # keeps that a person's REST request, so no agent can switch off a rule reviewing it.
         "get_rule_toggles",
@@ -169,6 +172,9 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
         # P75 S1. QUALITY: records an answer on a decision wait. Refused for the filing agent,
         # and an agent answer must cite a source that resolves.
         "answer_wait",
+        # GRPH-3107 (P153). QUALITY: records a recommendation on a decision wait and nothing
+        # else — the wait stays open, its dependents stay blocked. A person still decides.
+        "recommend_ruling",
         # GRPH-P104 S3. QUALITY: a link request, a thread post and a read. The authority acts
         # behind them — accepting, declining or unlinking a link, filing a suggested item — are
         # `needs_person` for any agent unless the org's one setting lets agents decide, and an

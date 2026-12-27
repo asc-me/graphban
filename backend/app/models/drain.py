@@ -203,6 +203,37 @@ class DrainHost(Base):
     seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
 
+class DrainToken(Base):
+    """One GitHub installation token the box minted for a drain host (GRPH-2632, P134).
+
+    The token is stored ENCRYPTED (`app.security.secrets`), never shown on any read
+    surface, and kept until it expires: that is what lets revoking the host's drain
+    credential revoke the token on GitHub at once (owner decision 2026-12-17). A row
+    past `expires_at` is dead on GitHub's side and is swept; `revoked_at` records a
+    revocation GitHub confirmed, and `revoke_problem` names one it could not — an
+    unrevoked token must not read as revoked.
+    """
+
+    __tablename__ = "drain_tokens"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    drain_id: Mapped[str] = mapped_column(ForeignKey("drains.id", ondelete="CASCADE"),
+                                          index=True)
+    # The credential that asked. No FK: keys are soft-revoked, and the sweep reads by id.
+    api_key_id: Mapped[str] = mapped_column(String, index=True)
+    agent_id: Mapped[str] = mapped_column(String)
+    host: Mapped[str] = mapped_column(String)
+    host_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    # `owner/name`, the repository the token is scoped to.
+    repository: Mapped[str] = mapped_column(String)
+    installation_id: Mapped[str] = mapped_column(String)
+    token: Mapped[str] = mapped_column(String)
+    granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoke_problem: Mapped[str] = mapped_column(String, default="")
+
+
 class DrainCycle(Base):
     """One finished drain cycle on one host (GRPH-2627).
 
@@ -229,3 +260,26 @@ class DrainCycle(Base):
     finished_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     drain: Mapped[Drain] = relationship(back_populates="cycles")
+
+
+class DrainHeldSet(Base):
+    """The ready tickets a drain last said it held back, and why (GRPH-2935, P144).
+
+    One row per (project, drain key): the drain's name for a multi-scope drain, else the
+    PRD id its notice names. Each drain notice replaces the row whole. `held` NULL means
+    the last notice carried no held field (an older gbfleet): "not reported", which is not
+    the same as `[]`, a drain that said it held nothing. Each entry is
+    `{item, kind, detail}`.
+    """
+
+    __tablename__ = "drain_held_sets"
+    __table_args__ = (UniqueConstraint("project_id", "drain_key", name="uq_drain_held_key"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"),
+                                            index=True)
+    drain_key: Mapped[str] = mapped_column(String)
+    prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    drain: Mapped[str] = mapped_column(String, default="")
+    held: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    posted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)

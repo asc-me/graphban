@@ -1,8 +1,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
 import type { PrdCoverage, PrdCoverageSection } from "@/lib/types";
@@ -22,6 +22,8 @@ const mocks = vi.hoisted(() => ({
   prdCoverage: vi.fn(),
   items: vi.fn(),
   prdRenumbers: vi.fn(),
+  specLibrary: vi.fn(),
+  updatePrd: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -37,6 +39,8 @@ vi.mock("@/lib/api", () => ({
     prdCoverage: mocks.prdCoverage,
     items: mocks.items,
     prdRenumbers: mocks.prdRenumbers,
+    specLibrary: mocks.specLibrary,
+    updatePrd: mocks.updatePrd,
   },
 }));
 
@@ -66,11 +70,15 @@ function coverage(): PrdCoverage {
   };
 }
 
-async function show(status: string) {
+// GRPH-2996: a client built per render and never torn down left a notify batch on a
+// setTimeout that ran after jsdom was gone ("window is not defined"), turning a passing run red.
+const clients: QueryClient[] = [];
+
+async function show(status: string, at = "", extra: Record<string, unknown> = {}) {
   mocks.prd.mockResolvedValue({
     id: "GRPH-P103", title: "Closed one", status, version: "v1.0",
     linked: [], updated_at: "2026-12-01", project_id: "core",
-    body: "## S1\n\nBuild it.", created_at: "2026-11-01",
+    body: "## S1\n\nBuild it.", created_at: "2026-11-01", ...extra,
   });
   // Two items carrying the PRD's prd_id and one that does not; none linked explicitly.
   mocks.items.mockResolvedValue([
@@ -80,9 +88,10 @@ async function show(status: string) {
   ]);
   mocks.prdCoverage.mockResolvedValue(coverage());
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(qc);
   render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter initialEntries={["/prds/GRPH-P103"]}>
+      <MemoryRouter initialEntries={[`/prds/GRPH-P103${at}`]}>
         <ProjectProvider>
           <Routes>
             <Route path="/prds/:id" element={<PrdEditorView />} />
@@ -98,9 +107,20 @@ async function openTab(name: string) {
   await userEvent.setup().click(within(screen.getByTestId("prd-editor-tabs")).getByRole("button", { name }));
 }
 
+afterEach(async () => {
+  cleanup();
+  for (const qc of clients.splice(0)) {
+    await qc.cancelQueries();
+    qc.clear();
+  }
+  // Let any notify batch already scheduled run while the window still exists.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+});
+
 beforeEach(() => {
   Object.values(mocks).forEach((m) => m.mockReset());
   mocks.prdRenumbers.mockResolvedValue([]);
+  mocks.specLibrary.mockResolvedValue({ prds: [], preamble: null, documents: [], conflict_ids: [], documents_other: [] });
 });
 
 describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
@@ -113,6 +133,22 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     expect(within(list).getByText("Build S1")).toBeInTheDocument();
     expect(within(list).getByText("Build S2")).toBeInTheDocument();
     expect(within(list).queryByText("Elsewhere")).toBeNull();
+  });
+
+  it("lists the PRD's reference documents with a link to the reader (GRPH-2999)", async () => {
+    mocks.specLibrary.mockResolvedValue({
+      prds: [], preamble: null, documents: [], conflict_ids: [],
+      documents_other: [
+        { kind: "reference", id: "doc-1", title: "Runbook", version: 2, content_hash: "h", prd_id: "GRPH-P103" },
+        { kind: "reference", id: "doc-2", title: "Other PRD's notes", version: 1, content_hash: "h", prd_id: "GRPH-P9" },
+      ],
+    });
+    await show("approved");
+    await openTab("Linked");
+    const list = screen.getByTestId("prd-reference-documents");
+    expect(await within(list).findByText(/Reference documents · 1/)).toBeInTheDocument();
+    expect(within(list).getByTestId("prd-reference-doc-1")).toHaveAttribute("href", "/prds/documents/doc-1");
+    expect(within(list).queryByText("Other PRD's notes")).toBeNull();
   });
 
   it("counts demanding sections only and names the framing it left out", async () => {
@@ -158,10 +194,65 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     expect(screen.getByTestId("prd-renumber-notice")).toHaveTextContent("Renamed PRD-1 to PRD-4");
   });
 
+  it("opens at the heading the address names (GRPH-3000)", async () => {
+    const scrolled: string[] = [];
+    Element.prototype.scrollIntoView = function scrollIntoView(this: Element) {
+      scrolled.push(this.id);
+    };
+    await show("draft", "#s1");
+    expect(await screen.findByRole("heading", { name: "S1" })).toHaveAttribute("id", "s1");
+    await waitFor(() => expect(scrolled).toEqual(["s1"]));
+  });
+
   it("leaves an open PRD editable", async () => {
     await show("draft");
     expect(screen.getByTestId("prd-source")).not.toHaveAttribute("readonly");
     expect(screen.getByRole("button", { name: "Expand" })).toBeEnabled();
     expect(screen.getByTestId("prd-grill")).toBeEnabled();
+  });
+});
+
+describe("what cites this PRD (GRPH-3008)", () => {
+  it("lists each citation from cited_by, linking a citing PRD", async () => {
+    await show("draft", "", {
+      cited_by_state: "built",
+      cited_by: [
+        { source_kind: "prd", source_id: "GRPH-P9", title: "Upstream", token: "@prd:GRPH-P103#S1" },
+        { source_kind: "item", source_id: "GRPH-77", title: "A task", token: "@prd:GRPH-P103" },
+      ],
+    });
+    await openTab("Linked");
+    const list = screen.getByTestId("cited-by");
+    expect(list).toHaveTextContent("Cited by · 2");
+    const rows = within(list).getAllByTestId("cited-by-row");
+    expect(rows[0]).toHaveAttribute("href", "/prds/GRPH-P9");
+    expect(rows[0]).toHaveTextContent("@prd:GRPH-P103#S1");
+    expect(rows[1]).toHaveTextContent("A task");
+  });
+
+  it("says nothing cites it on an empty list, and not built on a null one", async () => {
+    await show("draft", "", { cited_by_state: "built", cited_by: [] });
+    await openTab("Linked");
+    expect(screen.getByTestId("cited-by-empty")).toHaveTextContent("Nothing cites this.");
+    cleanup();
+    await show("draft", "", { cited_by_state: "not_built", cited_by: null });
+    await openTab("Linked");
+    expect(screen.getByTestId("cited-by-not-built")).toBeInTheDocument();
+    expect(screen.queryByTestId("cited-by-empty")).toBeNull();
+  });
+
+  it("names the citations a save broke, and the save is not refused", async () => {
+    mocks.updatePrd.mockResolvedValue({
+      id: "GRPH-P103", status: "draft",
+      broken_citations: [{ source_kind: "prd", source_id: "GRPH-P9", token: "@prd:GRPH-P103#S1" }],
+    });
+    await show("draft");
+    const user = userEvent.setup();
+    await user.type(screen.getByTestId("prd-source"), "x");
+    await user.click(screen.getByTestId("prd-save"));
+    const notice = await screen.findByTestId("broken-citations");
+    expect(mocks.updatePrd).toHaveBeenCalled();
+    expect(notice).toHaveTextContent("Saved.");
+    expect(within(notice).getByTestId("broken-citation")).toHaveTextContent("GRPH-P9 cites @prd:GRPH-P103#S1");
   });
 });

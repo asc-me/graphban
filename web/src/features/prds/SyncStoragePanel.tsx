@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import type { RowSyncState, SyncPathFact, SyncReport, SyncStorageStatus } from "@/lib/api";
+import type { RowSyncState, SyncPathFact, SyncReport, SyncStorageStatus, SyncStoreFact } from "@/lib/api";
 import { useRunSyncStorage, useSaveSyncStorage } from "@/lib/queries";
 
 import type { ConflictRecordState } from "./ConflictRecordView";
@@ -32,9 +32,10 @@ interface Props {
   onRetry: () => void;
 }
 
-/** Sync storage, a panel on Specs (GRPH-1320). Three facts: the folder path, the blob
- * directory, the index. The publish destination is a publication fact (PublicationPanel). A failure on one fact is shown on that fact; it never clears the
- * documents listed above. */
+/** Sync storage, a panel on Specs (GRPH-1320). The store in use (GRPH-3018), then three facts:
+ * the folder path, the blob directory, the index. The publish destination is a publication fact
+ * (PublicationPanel). A failure on one fact is shown on that fact; it never clears the documents
+ * listed above. */
 export function SyncStoragePanel({ projectId, data, isLoading, isError, onRetry }: Props) {
   const navigate = useNavigate();
   const save = useSaveSyncStorage(projectId);
@@ -49,8 +50,8 @@ export function SyncStoragePanel({ projectId, data, isLoading, isError, onRetry 
     navigate(`/prds/conflict/${prdId}`, { state });
   }
 
-  async function runSync() {
-    const out = await run.mutateAsync();
+  async function runSync(exportPaths?: string[]) {
+    const out = await run.mutateAsync(exportPaths);
     setRanReport(out.run ?? null);
   }
 
@@ -69,7 +70,7 @@ export function SyncStoragePanel({ projectId, data, isLoading, isError, onRetry 
           >
             Open sync report
           </Button>
-          <Button size="sm" onClick={runSync} disabled={run.isPending || !data}>
+          <Button size="sm" onClick={() => runSync()} disabled={run.isPending || !data}>
             {run.isPending ? "Syncing…" : "Run sync"}
           </Button>
         </div>
@@ -92,6 +93,7 @@ export function SyncStoragePanel({ projectId, data, isLoading, isError, onRetry 
       ) : (
         <>
           <dl className="mt-3 grid gap-3">
+            <StoreFact store={data.store} />
             <PathFact
               testId="fact-folder"
               label="Folder path"
@@ -153,6 +155,36 @@ export function SyncStoragePanel({ projectId, data, isLoading, isError, onRetry 
             </div>
           )}
 
+          {report && report.store_changed && report.store_changed.length > 0 && (
+            <div className="mt-3" data-testid="store-changed">
+              <p className="text-small font-medium text-fg-2">Changed in the store, not imported</p>
+              <p className="text-meta text-faint">
+                Only PRDs/ is read back. These files no longer match the ledger, so sync leaves them as they are
+                until you export them again, which writes the ledger&apos;s copy over the store&apos;s.
+              </p>
+              <ul className="mt-1 space-y-0.5 text-small">
+                {report.store_changed.map((c) => (
+                  <li key={c.path}>
+                    <span className="font-mono text-meta">{c.path}</span>
+                    <span className="text-faint">
+                      {" "}
+                      · {c.kind} · {c.state}
+                    </span>
+                    {c.error && <span className="text-danger"> · {c.error}</span>}{" "}
+                    <button
+                      type="button"
+                      className="underline"
+                      disabled={run.isPending}
+                      onClick={() => runSync([c.path])}
+                    >
+                      Export again
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {report && report.conflicts.length > 0 && (
             <div className="mt-3" data-testid="sync-conflicts">
               <p className="text-small font-medium text-fg-2">Hash conflicts</p>
@@ -171,6 +203,45 @@ export function SyncStoragePanel({ projectId, data, isLoading, isError, onRetry 
         </>
       )}
     </section>
+  );
+}
+
+/** The adapter `SPEC_STORE` picked, and for `s3` the endpoint and bucket. The payload carries no
+ * credential, so there is none to show. An absent fact is "not reported", never "local". */
+function StoreFact({ store }: { store: SyncStoreFact | undefined }) {
+  const mono = "font-mono text-meta text-fg-2";
+  let value: React.ReactNode;
+  let help: string;
+  if (!store) {
+    value = <span className="text-faint">not reported by this box</span>;
+    help = "This box did not say which store holds its documents.";
+  } else if (store.adapter === "local") {
+    value = <span className="text-muted">local folders</span>;
+    help = "Set by SPEC_STORE in the box's environment. Documents and blobs are kept in the folders below.";
+  } else if (store.adapter === "s3") {
+    value = (
+      <span className="flex flex-wrap items-center gap-x-2">
+        <span className="text-muted">S3-compatible store</span>
+        <span className="text-faint">endpoint</span>
+        <span className={mono}>{store.endpoint || "not reported"}</span>
+        <span className="text-faint">bucket</span>
+        <span className={mono}>{store.bucket || "not reported"}</span>
+      </span>
+    );
+    help =
+      "Set by SPEC_STORE in the box's environment. Blobs are kept in this bucket; the blob directory below is not used. Access keys stay in the environment and are not shown.";
+  } else {
+    value = <span className={mono}>{store.adapter}</span>;
+    help = "Set by SPEC_STORE in the box's environment.";
+  }
+  return (
+    <div data-testid="fact-store">
+      <dt className="text-small font-medium text-fg-2">Store</dt>
+      <dd className="mt-0.5 text-small">
+        {value}
+        <span className="block text-faint">{help}</span>
+      </dd>
+    </div>
   );
 }
 
@@ -248,7 +319,9 @@ function PathFact({
           <span className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-meta text-fg-2">{fact.path}</span>
             {!fact.configured && <span className="text-faint">(default)</span>}
-            {fact.ok ? (
+            {fact.ok && fact.created_on_first_store ? (
+              <span className="text-muted">not there yet; it is created when the first file is stored</span>
+            ) : fact.ok ? (
               <span className="text-muted">readable{fact.writable ? "" : ", not writable"}</span>
             ) : (
               <span className="text-danger" role="status">

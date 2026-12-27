@@ -11,6 +11,7 @@ and this stops counting them as capacity.
 """
 from __future__ import annotations
 
+from gbfleet import scheduler, until, until_review
 from gbfleet.until import _free_and_blocked, _waiting
 
 
@@ -237,3 +238,110 @@ def test_clearing_lets_the_next_occurrence_report_at_once():
     seen.clear()
 
     assert seen.changed(key, now=lambda: clock[0]) is True
+
+
+# --- GRPH-2841: an item in review, reviewer live or not, does not keep its siblings waiting ----
+#
+# Sabotage: in `_wanted_workers`, drop `and not _nobody_waits(c)`. The second test fails: once
+# the sibling is claimed, the review cluster alone is reported as "Not spawning into work that
+# cannot be claimed" though nothing waits on it.
+
+REV, SIB, FILE = "GRPH-1", "GRPH-2", "backend/app/services/fleet.py"
+MIGRATION = "backend/alembic/versions/0305_x.py"
+
+
+def _in_review(*, holds=(), held=(), live="GRPH-A9"):
+    row = {"area": "", "reserved": "review", "by": REV, "holds": list(holds),
+           "held": list(held), "live_holder": live, "lapse": None,
+           "lapses_in": 3363 if live else None,
+           "rule": f"{REV} is in review with live reviewer {live}, so it holds none of its files"}
+    if holds:
+        row["hard"] = True
+    return {"items": [REV], "held_by": ["review"], "held_because": [row]}
+
+
+def _overlapped(live="GRPH-A9"):
+    return {"items": [SIB], "soft_overlap": [
+        {"area": FILE, "reserved": FILE, "by": REV, "review": True, "live_holder": live}]}
+
+
+class _Divvy:
+    def __init__(self, *clusters):
+        self.clusters = list(clusters)
+
+    def call(self, tool, **kw):
+        if tool == "collision_clusters":
+            return {"clusters": self.clusters, "total": len(self.clusters)}
+        if tool == "get_item_details":
+            return {"id": kw["id"], "status": "review", "blocked_by": []}
+        if tool == "fleet_status":
+            return {"agents": []}
+        raise AssertionError(tool)
+
+
+def _said(monkeypatch, server):
+    seen = []
+    monkeypatch.setattr(until.observe, "emit", lambda name, **f: seen.append((name, f)))
+    for repeats in (until._contention, until._sharing, until._stale_holds):
+        repeats.clear()
+    try:
+        need = until._wanted_workers(server, server, live_n=0, max_workers=2)
+    finally:
+        for repeats in (until._contention, until._sharing, until._stale_holds):
+            repeats.clear()
+    return need, [f["detail"] for n, f in seen if n == "contention"]
+
+
+def test_a_sibling_of_an_item_under_live_review_is_spawned_and_the_overlap_is_said(monkeypatch):
+    need, said = _said(monkeypatch, _Divvy(_in_review(), _overlapped()))
+
+    assert need == 1
+    (line,) = said
+    assert "Spawning anyway" in line and FILE in line
+    assert f"in review with a live reviewer ({REV} by GRPH-A9)" in line
+    assert "no live reviewer" not in line
+    assert "Not spawning into work that cannot be claimed" not in line
+
+
+def test_a_review_that_keeps_nobody_out_is_not_contention(monkeypatch):
+    need, said = _said(monkeypatch, _Divvy(_in_review()))
+
+    assert (need, said) == (0, [])
+    alone = _waiting([_in_review()])
+    assert "Not spawning" not in alone and "whole cluster" not in alone
+    assert "holds none of its files" in alone
+
+
+def test_a_sibling_on_a_hard_hold_still_waits_and_the_path_is_named(monkeypatch):
+    need, said = _said(monkeypatch, _Divvy(_in_review(holds=[MIGRATION], held=[SIB])))
+
+    assert need == 0
+    (line,) = said
+    assert MIGRATION in line and "Not spawning into work that cannot be claimed" in line
+
+
+def test_a_hard_hold_outlives_a_review_nobody_may_take(monkeypatch):
+    """GRPH-2426 frees the siblings of a review row withheld from every reviewer. A migration
+    stays held until the item LEAVES review. Sabotage: drop the `hard` check in
+    `_lift_stale_review_holds`; the sibling comes back in a free cluster."""
+    monkeypatch.setattr(until_review, "review_refusal", lambda row: "blocked by GRPH-9")
+    hard = _in_review(holds=[MIGRATION], held=[SIB], live=None)
+    server = _Divvy(hard)
+    got = until._lift_stale_review_holds(server, server.call("collision_clusters"))
+    assert got["clusters"] == [hard]
+
+    soft = _in_review(holds=[FILE], held=[SIB], live=None)
+    del soft["held_because"][0]["hard"]  # an older server, whose hold was any file
+    server = _Divvy(soft)
+    got = until._lift_stale_review_holds(server, server.call("collision_clusters"))
+    assert [c["items"] for c in got["clusters"]] == [[SIB]]
+
+
+def test_a_drain_that_cannot_name_its_seats_still_spawns_beside_a_review():
+    """`hold_own_seats` holds every soft overlap when it cannot tell its seats apart. A review
+    overlap names an item, not a seat."""
+    (free,) = scheduler.hold_own_seats([_overlapped()], None)
+    assert "held_by" not in free
+    seat = {"items": [SIB], "soft_overlap": [{"area": FILE, "reserved": FILE, "by": "GRPH-A3"}]}
+    (own,) = scheduler.hold_own_seats([seat], None)
+    assert own["held_by"] == [scheduler.OWN_SEAT]

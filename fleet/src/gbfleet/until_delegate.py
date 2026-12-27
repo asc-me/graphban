@@ -16,14 +16,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 from . import deps
+from . import cycle_ledger as ledger_mod
 from . import drain_outcome as outcome_mod
 from . import observe
 from . import watchdog as watchdog_mod
-from .client import Graphban, NotPermitted, ObservationRefused, ServerUnreachable, ToolFailed
+from .client import (Graphban, NotPermitted, ObservationRefused, ServerUnreachable, TickReads,
+                     ToolFailed)
+from . import block as block_mod
 from . import seat as seat_mod
 from . import worktree as wt_mod
 from .seat import Seat
-from .tiers import TierTable
+from .tiers import LaneTiers, TierTable, choose_tier
 from . import matrix as matrix_mod
 from .spawn import Child, build_holdings
 from . import heartbeat as heartbeat_mod
@@ -62,8 +65,10 @@ def _item_brief(client, item_id: str | None) -> dict | None:
     """
     if not item_id or client is None:
         return None
+    # A read WITH the brief is never answered from the cross-tick cache (GRPH-2795,
+    # `ItemCache.holds`): the item's `version` does not cover the mix this read is for.
     try:
-        details = client.call("get_item_details", id=item_id)
+        details = client.call("get_item_details", id=item_id, include_brief=True)
     except Exception:  # noqa: BLE001
         return None
     brief = details.get("brief") if isinstance(details, dict) else None
@@ -102,7 +107,7 @@ def _skip_exhausted(wave: Wave, check):
 
 
 def _live_lane(wave: Wave, chosen: tuple[str, str], factory, *, adapter: str,
-               tiers: TierTable | None, launch_for, launch_factory):
+               tiers: TierTable | None, launch_for, launch_factory, model: str = ""):
     """`(factory, chosen)` on an adapter this run has not called dead, or None (GRPH-2118).
 
     `chosen` itself when it is alive. Otherwise the first other configured lane that is:
@@ -118,7 +123,7 @@ def _live_lane(wave: Wave, chosen: tuple[str, str], factory, *, adapter: str,
                 return (launch_for(lane.adapter, lane.model, **lane.launch_kwargs()),
                         (lane.adapter, lane.model, lane.effort))
     if adapter and not wave.adapters.is_dead(adapter):
-        return launch_factory, (adapter, "")
+        return launch_factory, (adapter, model)
     return None
 
 
@@ -695,7 +700,7 @@ def _spawn_one(
     warm = warm_mod.Applied()
     if rework is not None and rework.item == seat.item:
         launch_factory = warm_mod.factory(launch_factory, rework, post=planner.post_attempt,
-                                          applied=warm)
+                                          applied=warm, host=host)
     # GRPH-2453 (P125 Batched hotspots). A batch seat's items each get a branch of their own,
     # cut from the trunk when the worktree exists. Outside the warm wrapper, so a resume turn
     # that quotes the instruction quotes the one that names those branches.
@@ -712,7 +717,12 @@ def _spawn_one(
         # a seat minted into a full machine is a consumed enrolment nothing registers on.
         # Passing one here would gate the same spawn twice and count the refusal as a
         # reviewer failure.
-        rows = _declared_into(wave, item_status(planner))
+        rows = item_status(planner)
+        if rework is not None and rework.item == seat.item:
+            # GRPH-2959. A failed board read, or a branch an unproductive child registered,
+            # used to cut a sent-back item from the base with its work sitting in the clone.
+            rows = warm_mod.seat_rows(repo, base, rows, rework)
+        rows = _declared_into(wave, rows)
         # GRPH-2563. The item's own branch, left in `occupied` by a child that has exited,
         # is the branch its PR is on: free it so `_start` resumes it.
         release_own_branch(occupied, children, seat.item, rows)
@@ -1106,6 +1116,19 @@ def _free_and_blocked(clusters: dict) -> tuple[list[dict], list[dict]]:
     return free, blocked
 
 
+def _nobody_waits(cluster: dict) -> bool:
+    """A review cluster that keeps no sibling out (GRPH-2841).
+
+    The server lists the siblings each review hold strips in `held`. All empty means the
+    cluster is only the review items themselves, which are not build work: nothing is waiting,
+    so it is not contention. A row without `held` (an older server) is unknown, not empty."""
+    if set(cluster.get("held_by") or []) != {"review"}:
+        return False
+    rows = [h for h in cluster.get("held_because") or []
+            if isinstance(h, dict) and h.get("reserved") == "review"]
+    return bool(rows) and all(h.get("held") == [] for h in rows)
+
+
 def _holders_key(blocked: list[dict]) -> str:
     """What makes a contention report NEW: who holds it and how much. Deliberately excludes
     the countdown, which changes every second and would defeat the deduplication."""
@@ -1139,7 +1162,8 @@ def _waiting(blocked: list[dict], *, repeat: int = 0) -> str:
             + review
             + _merged_on(blocked)
             + "".join(f"; {h}" for c in blocked for h in _held_files(c))
-            + ". Not spawning into work that cannot be claimed")
+            + (". No other item waits on it" if blocked and all(map(_nobody_waits, blocked))
+               else ". Not spawning into work that cannot be claimed"))
 
 
 def _review_hold_clause(blocked: list[dict]) -> str:
@@ -1190,14 +1214,28 @@ def _overlapping(free: list[dict]) -> str:
     Soft is the default: git reports a real conflict at merge time, and a conflict there
     bounces the item naming the files, so the drain spawns rather than idling. Said, so the
     log shows two waves sharing a file on purpose rather than a lock that failed to hold.
+
+    GRPH-2818, GRPH-2841: an overlap the server marks `review` is an item in review. It is
+    said the same way, naming the item and its live reviewer, or that it has none, rather
+    than as a lease.
     """
     shared = [c for c in free if c.get("soft_overlap")]
-    holders = sorted({str(o.get("by")) for c in shared for o in c["soft_overlap"]
-                      if isinstance(o, dict)})
-    pairs = [f"{o.get('reserved')} vs {o.get('area')}" for c in shared
-             for o in c["soft_overlap"] if isinstance(o, dict)][:3]
-    return (f"{len(shared)} cluster(s) overlap soft leases held by "
-            f"{', '.join(holders) or 'another agent'} ({', '.join(pairs)}). Spawning anyway: "
+    rows = [o for c in shared for o in c["soft_overlap"] if isinstance(o, dict)]
+    leases = sorted({str(o.get("by")) for o in rows if not o.get("review")})
+    reviews = sorted({str(o.get("by")) for o in rows
+                      if o.get("review") and not o.get("live_holder")})
+    reviewed = sorted({f"{o.get('by')} by {o['live_holder']}" for o in rows
+                       if o.get("review") and o.get("live_holder")})
+    pairs = [f"{o.get('reserved')} vs {o.get('area')}" for o in rows][:3]
+    whom = []
+    if leases:
+        whom.append(f"soft leases held by {', '.join(leases)}")
+    if reviews:
+        whom.append(f"items in review with no live reviewer ({', '.join(reviews)})")
+    if reviewed:
+        whom.append(f"items in review with a live reviewer ({', '.join(reviewed)})")
+    whom_said = " and ".join(whom) or "soft leases held by another agent"
+    return (f"{len(shared)} cluster(s) overlap {whom_said} ({', '.join(pairs)}). Spawning anyway: "
             "git reports a real conflict at merge, and a conflict bounces the item")
 
 
@@ -1227,7 +1265,11 @@ def _held_files(cluster: dict) -> list[str]:
     out = []
     for h in cluster.get("held_because") or []:
         if isinstance(h, dict) and "holds" in h:
-            out.append(_holds_sentence(str(h.get("by") or "?"), list(h.get("holds") or [])))
+            holds = list(h.get("holds") or [])
+            # No files is two answers: the item holds none, or it declared none. The server's
+            # `rule` says which (GRPH-2841).
+            out.append(str(h["rule"]) if not holds and h.get("rule")
+                       else _holds_sentence(str(h.get("by") or "?"), holds))
     return out
 
 
@@ -1246,7 +1288,8 @@ def _joined(cluster: dict) -> list[str]:
 
 def plan(planner: Graphban, prd: str | None, max_workers: int,
          repo: Path | None = None, base: str = "", line: str | None = None,
-         acknowledge_reach: set[str] | None = None) -> dict:
+         acknowledge_reach: set[str] | None = None, *,
+         host: str = "", wave: str = "wave") -> dict:
     """What this wave WOULD delegate, without delegating it (GRPH-819).
 
     Reported after a real wave: "you cannot ask what a wave would delegate before it does —
@@ -1266,6 +1309,12 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
     free, blocked = _free_and_blocked(clusters)
     would = [c for c in free[:max_workers]]
     outside_rows, no_file_rows = _scope_rows(planner, free, repo, base)
+    # GRPH-2776. The names a cut in this clone would take, one per seat the plan
+    # would hand out. Present only when the caller names the host: a plan with no
+    # host still prints what it printed before. Two clones of one machine pass the
+    # same host id and get disjoint names, because the clone id is part of each.
+    branches = (wt_mod.planned_branches(repo, wave or "wave", host, len(would))
+                if repo is not None and host else None)
     return {
         "prd": prd or None,
         "line": line or None,
@@ -1315,6 +1364,7 @@ def plan(planner: Graphban, prd: str | None, max_workers: int,
             "acknowledge_reach": sorted(
                 {str(i).strip() for i in acknowledge_reach if str(i).strip()}),
         }),
+        **({} if branches is None else {"branches": branches}),
     }
 
 
@@ -1338,7 +1388,9 @@ def _scope_rows(planner: Graphban, free: list[dict], repo: Path | None,
                 continue
             seen.add(item_id)
             try:
-                details = planner.call("get_item_details", id=item_id) or {}
+                # `_seed_ready` reads `brief.blocked_by`.
+                details = planner.call(
+                    "get_item_details", id=item_id, include_brief=True) or {}
             except (ToolFailed, NotPermitted, ServerUnreachable):
                 continue
             if not isinstance(details, dict) or not _seed_ready(details):
@@ -1373,7 +1425,9 @@ def _dependency_holds(planner: Graphban, free: list[dict], repo: Path | None,
                 continue
             seen.add(item_id)
             try:
-                details = planner.call("get_item_details", id=item_id) or {}
+                # `_seed_ready` reads `brief.blocked_by`.
+                details = planner.call(
+                    "get_item_details", id=item_id, include_brief=True) or {}
             except (ToolFailed, NotPermitted, ServerUnreachable):
                 continue
             if not isinstance(details, dict) or not _seed_ready(details):
@@ -1443,7 +1497,11 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
     got = _lift_stale_review_holds(planner, raw, rows)
     if not line:
         return got
-    return _line_clusters(got, rows or {}, line)
+    # GRPH-2816. The line's ready items, from the read this already makes: an exit names the
+    # ones no cluster offered, which the clusters alone cannot.
+    return {**_line_clusters(got, rows or {}, line),
+            "line_ready": sorted(i for i, r in (rows or {}).items()
+                                 if r.get("line_id") == line and sched._ready_row(r))}
 
 
 #: Statuses a collision cluster can hold a member in: the claim pool plus `review`, which
@@ -1703,9 +1761,16 @@ def _recheck_holds(planner: Graphban, held: dict[str, list[str]], delegated: set
     Still missing stays held. A dependency that is not done stays held too
     (GRPH-1605): reopen_on_red drops it out of the done-but-unmerged set, and that
     absence used to read as "in origin/main".
+
+    GRPH-2778. The forge can say MERGED while this clone's `origin/main` is still the
+    commit from wave start. Fetch that ref before the check, so "in origin/main" is the
+    commit the cut will rev-parse, not a stale tracking ref the PR state papered over.
     """
     if not base or repo is None:
         return
+    remote = wt_mod.remote_for(repo)
+    if remote and base.startswith(f"{remote}/"):
+        wt_mod.refresh_ref(repo, remote, base)
     for item_id in list(held):
         rework = _dependencies_not_done(planner, item_id)
         if rework:
@@ -1764,6 +1829,19 @@ def _normalise_touchpoint(tp: str) -> str:
     while path.startswith("./"):
         path = path[2:]
     return path.lstrip("/").rstrip("/")
+
+
+def _created_paths(details: dict) -> set[str]:
+    """The touchpoints this item declares it creates: each `creates:<path>` tag (GRPH-2912)."""
+    tag = outcome_mod.CREATES_TAG
+    out: set[str] = set()
+    for raw in details.get("tags") or []:
+        text = str(raw).strip()
+        if text.startswith(tag):
+            path = _normalise_touchpoint(text[len(tag):])
+            if path:
+                out.add(path)
+    return out
 
 
 def _touchpoint_present(tp: str, files: set[str], dirs: set[str]) -> bool:
@@ -1828,6 +1906,13 @@ def _classify_touchpoints(details: dict,
         return "here", []
     files, dirs = tree
     if any(_touchpoint_present(tp, files, dirs) for tp in tps):
+        return "here", []
+    # GRPH-2912. A touchpoint the item declares it creates (`creates:<path>`) names a file
+    # that does not exist yet, by design: a new module with its test, under a new directory.
+    # It belongs here when its top-level directory does. Only the paths the tag names are
+    # excused, so a mistyped path to a file that should exist is still `no_file`.
+    created = _created_paths(details)
+    if any(_normalise_touchpoint(tp) in created and _top_level_here(tp, dirs) for tp in tps):
         return "here", []
     if all(not _top_level_here(tp, dirs) for tp in tps):
         return "outside", tps
@@ -1937,20 +2022,83 @@ def _brief_of(details: dict) -> dict:
     return brief if isinstance(brief, dict) else {}
 
 
-def _tier_for(details: dict, request: str | None) -> str:
-    """The tier the drain asks for this item: `--tier`, else the brief's suggestion, and a
-    bounce that named the tier it needs outranks both (GRPH-933). Same rule as the seed's."""
-    suggested = _brief_of(details).get("tier")
-    suggested = suggested if isinstance(suggested, dict) else {}
-    want = str(request or suggested.get("value") or "cheap")
-    if suggested.get("basis") == "needs_tier" and suggested.get("value"):
-        want = str(suggested["value"])
+def _lane_of(details: dict) -> str:
+    return str(((_brief_of(details).get("lane") or {}).get("value")) or "backend")
+
+
+def _tier_for(details: dict, request: str | None,
+              lane_tiers: LaneTiers | None = None) -> str:
+    """The tier the drain asks for this item: a bounce that named the tier it needs
+    (GRPH-933), else the lane preference (GRPH-2913), else `--request`, else the brief's
+    suggestion. Same rule as the seed's (`tiers.choose_tier`)."""
+    want, _basis = choose_tier(_brief_of(details), _lane_of(details), request, lane_tiers)
+    if block_mod.is_block(details):
+        want = block_mod.parent_tier(want)
     return want
+
+
+def _block_ready(planner: Graphban, item_id: str, details: dict) -> "block_mod.Block | None":
+    """The item's block, with every path of it declared on the item (GRPH-2837).
+
+    The reservation the parent holds is the item's touchpoints, so a piece's path missing
+    from them would be a file the block edits and nobody holds. Raises `BlockUnreadable`
+    for a block record that cannot be read, and what the client raises when the
+    declaration does not land.
+    """
+    block = block_mod.block_of(details)
+    if block is None:
+        return None
+    declared = _touchpoints_of(details)
+    missing = [t for t in block.touchpoints if t not in declared]
+    if missing:
+        planner.call("update_item", id=item_id, touchpoints=missing)
+        details["touchpoints"] = [*declared, *missing]
+    return block_mod.with_bounce(block, details)
+
+
+def block_lane(chosen: tuple, factory, *, wave: Wave, tiers: TierTable | None, launch_for):
+    """`(factory, chosen)` for a block parent whose adapter may be dead, or None.
+
+    `_live_lane` falls back to any configured lane. A block parent falls back only to
+    another lane at frontier or above; with none, it is not spawned.
+    """
+    if not wave.adapters.is_dead(chosen[0]):
+        return factory, chosen
+    high = {n: lane for n, lane in (tiers.lanes if tiers is not None else {}).items()
+            if n in block_mod.PARENT_TIERS}
+    return _live_lane(wave, chosen, factory, adapter="", tiers=TierTable(lanes=high),
+                      launch_for=launch_for, launch_factory=factory)
 
 
 def _reach_of(details: dict) -> str:
     reach = _brief_of(details).get("reach")
     return str((reach.get("value") if isinstance(reach, dict) else reach) or "")
+
+
+def _bound_scope(candidate: str, under: str, scopes: "list[sched.Scope]",
+                 owner_map: dict[str, list[str]],
+                 live_scopes: dict | None) -> tuple[str | None, str]:
+    """The drain scope `candidate`'s seat is bound under, or None and why (GRPH-2971).
+
+    `under` is the scope `sched.plan` seated the cluster under, which is the best scope of
+    ANY member. A cluster joins items of several scopes, so that scope is not necessarily
+    this member's: a seat bound to a PRD the item is not on is refused at claim as
+    out-of-scope. The cluster's scope when the item is in it, else the item's own best scope
+    of this drain whose `max_seats` has room. None when no scope of this drain holds the
+    item, or when every one that does is at its ceiling — never another scope's seat."""
+    by_key = {s.key: s for s in scopes}
+    mine = sorted({k for k in owner_map.get(candidate) or [] if k in by_key},
+                  key=lambda k: (by_key[k].rank(), k))
+    if not mine:
+        return None, "in none of this drain's scopes"
+    if under in mine:
+        return under, ""
+    used = live_scopes or {}
+    for key in mine:
+        ceiling = by_key[key].max_seats
+        if ceiling is None or used.get(key, 0) < ceiling:
+            return key, ""
+    return None, f"its scope{'s' if len(mine) > 1 else ''} {', '.join(mine)} at max_seats"
 
 
 def _in_scope(details: dict, scope: str) -> bool:
@@ -1967,8 +2115,12 @@ def _carries_prior_work(details: dict,
     repository and so is the caller's to supply). Such an item is resumed on THAT branch by
     a seat of its own. As a batch mate it would be built on a new branch cut from the trunk:
     reviewed work rebuilt from nothing and a second PR opened for it (GRPH-1031).
+
+    A bounce saying "start over" is still not a mate (GRPH-2904): its own seat cuts the
+    fresh branch and marks it (`worktree.mark_restarted`), which a batch cut does not.
     """
-    if wt_mod.bounce_branch_of(details):
+    if (str(details.get("bounce_reason") or "").strip()
+            and str(details.get("branch") or "").strip()):
         return True
     return bool(prior is not None and prior(details))
 
@@ -1976,7 +2128,8 @@ def _carries_prior_work(details: dict,
 def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
                 request: str | None, cap: int | None = None,
                 scope: str | None = None,
-                prior: "Callable[[dict], bool] | None" = None) -> list[str]:
+                prior: "Callable[[dict], bool] | None" = None,
+                lane_tiers: LaneTiers | None = None) -> list[str]:
     """The other ready members of the seed's cluster that go to the seed's seat (GRPH-2451).
 
     `ranked` is the cluster's clean ready members in the drain's order — the same list the
@@ -1998,16 +2151,17 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
     that needs the repository) is not a mate: it keeps its own seat, which resumes it.
     """
     cap = BATCH_CAP if cap is None else cap
-    if cap <= 1 or seed not in details_for:
+    if cap <= 1 or seed not in details_for or block_mod.is_block(details_for[seed]):
+        # A block parent holds its block and nothing else (GRPH-2837).
         return []
     mine = _touchpoints_of(details_for[seed])
     if not mine:
         # Declared nothing: collides with everything, shares nothing in particular.
         return []
-    key = (_tier_for(details_for[seed], request), _reach_of(details_for[seed]))
+    key = (_tier_for(details_for[seed], request, lane_tiers), _reach_of(details_for[seed]))
     mates: list[str] = []
     for other in ranked:
-        if other == seed or other not in details_for:
+        if other == seed or other not in details_for or block_mod.is_block(details_for[other]):
             continue
         theirs = _touchpoints_of(details_for[other])
         if not theirs or not tp_mod.collide(theirs, mine):
@@ -2017,7 +2171,8 @@ def batch_mates(seed: str, ranked: list[str], details_for: dict[str, dict],
                          detail=f"{other}: shares files with {seed} but is not on {scope}, "
                                 "the scope its seat is bound under; not batched with it")
             continue
-        if (_tier_for(details_for[other], request), _reach_of(details_for[other])) != key:
+        if (_tier_for(details_for[other], request, lane_tiers),
+                _reach_of(details_for[other])) != key:
             observe.emit("batch_skipped", item=other,
                          detail=f"{other}: shares files with {seed} but not its tier and "
                                 "reach; not batched with it")
@@ -2175,6 +2330,26 @@ def _session_holder(details: dict, live: list | None) -> object | None:
     return None
 
 
+def _candidate_in_merge_set(merger: Merger, details: dict) -> bool:
+    """Whether this candidate may name a dependency as a merge (GRPH-2729).
+
+    `scopes is None` is a `--prd` or `--line` wave: a hold outside that one scope
+    is still the merge that clears it. A drain replaces `scopes` every cycle from
+    the merge choice, including the empty set when no PRD opted into
+    `watcher_merge`. A candidate outside that set opens a PR and does not merge,
+    so its dependency is not handed to the merger.
+    """
+    scopes = merger.scopes
+    if scopes is None:
+        return True
+    prds, lines = scopes
+    line = str(details.get("line_id") or "")
+    if line and line in lines:
+        return True
+    prd = str(details.get("prd_id") or "")
+    return bool(prd) and prd in prds
+
+
 def _delegate_next(
     planner: Graphban,
     agent_id: str,
@@ -2203,8 +2378,13 @@ def _delegate_next(
     refused_text: dict[str, str] | None = None,
     batch_cap: int | None = None,
     model_hold: Callable[[str, dict, str], str | None] | None = None,
+    lane_tiers: LaneTiers | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     """Write the delegation for the seed of the next free cluster, before its seat is minted.
+
+    GRPH-2913. `lane_tiers` is the drain's `--lane-tier`: a seed in a lane named there is
+    requested at that tier, every other lane at `--request` or the brief's suggestion.
+    A delegation a lane preference set says so in its note.
 
     GRPH-2451. Up to `batch_cap - 1` of the seed's cluster mates that share its files, tier
     and reach are handed to the seed's worker (`batch_mates`), each through a bound seat of
@@ -2243,15 +2423,29 @@ def _delegate_next(
     refused (the planner edited out the reach signal), it is offered again with the text
     just read. Refused again, the row names the current refusal, not the cached one.
     """
+    # GRPH-2816. The calls of this pass the server never answered. Handed back even when
+    # empty, so a pass that read everything clears what the last one could not.
+    unread: list[dict] = []
+    if bound_out is not None:
+        bound_out["unread"] = unread
+
+    def _missed(what: str, items: list[str], exc: BaseException) -> None:
+        if isinstance(exc, ServerUnreachable):
+            unread.append({"read": what, "items": list(items), "error": str(exc)})
+
     if scopes is not None and spend is not None:
         scopes = _spend_gate(scopes, spend)
         if not scopes:
             return None, None, None
+    if scopes is not None and owner is None:
+        # GRPH-2971. One map for the divvy and for each seat's binding below.
+        owner = sched.CycleOwners(scopes)
     try:
         clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner,
                              leased=leased)
     except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
         observe.emit("delegate_skipped", detail=f"collision_clusters: {exc}")
+        _missed(getattr(exc, "tool", "") or "collision_clusters", [], exc)
         return None, None, None
     scope_kind: dict[str, str] = {}
     if scopes is not None:
@@ -2307,9 +2501,10 @@ def _delegate_next(
             if item_id in delegated and not recheck:
                 continue
             try:
-                got = planner.call("get_item_details", id=item_id) or {}
+                got = _member_details(planner, item_id) or {}
             except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
                 observe.emit("delegate_refused", item=item_id, detail=str(exc))
+                _missed(f"get_item_details({item_id})", [item_id], exc)
                 continue
             if not isinstance(got, dict):
                 continue
@@ -2433,7 +2628,11 @@ def _delegate_next(
                 delegated.add(candidate)
                 if held is not None:
                     held[candidate] = [str(d.get("id") or "") for d in absent]
-                if merger is not None:
+                # GRPH-2729. A candidate whose own PRD is outside the drain's merge set
+                # does not hand its dependency to the merger. The merger is enabled on
+                # every shared drain (`--merge --follow-watcher-merge`); naming the hold
+                # anyway landed a PRD that never opted in.
+                if merger is not None and _candidate_in_merge_set(merger, details):
                     merger.note_hold(absent)
                 continue
             for row in unknown:
@@ -2475,27 +2674,78 @@ def _delegate_next(
     for row in ordered:
         details_for = row["details_for"]
         for candidate in row["ranked"]:
+            under = ""
+            if scopes is not None:
+                # The seat is bound to a scope the item is in (GRPH-2396, GRPH-2971): the
+                # cluster's when it holds this member, else the member's own. Checked before
+                # the lease, so a member no seat can carry does not lease its cluster.
+                got_scope, why_not = _bound_scope(
+                    candidate, row["seat_scope"], scopes,
+                    owner.get(planner) if owner is not None else {}, live_scopes)
+                if got_scope is None:
+                    observe.emit("delegate_out_of_scope", item=candidate,
+                                 detail=f"{candidate}: {why_not}; not delegated under "
+                                        f"{row['seat_scope'] or 'another scope'}")
+                    continue
+                under = got_scope
             # GRPH-2411. Several hosts serve one drain: the cluster is leased from the server
             # before it is seated, and the server grants it to one host only. Refused (another
             # host holds it, or a lapsed one is held for a person) or unread, this cluster is
             # not seated here; the next one in the drain's order is offered.
             if leases is not None and not leases.acquire(candidate, row["items"]):
+                lease_unread = str(getattr(leases, "unread", "") or "")
+                if lease_unread:
+                    unread.append({"read": "cluster lease", "items": list(row["clean"]),
+                                   "error": lease_unread})
+                elif bound_out is not None:
+                    # `acquire` says why once per change; the loop hears it every pass.
+                    bound_out.setdefault("lease_refused", []).extend(row["clean"])
                 break
             details = details_for[candidate]
             brief = details.get("brief") if isinstance(details.get("brief"), dict) else {}
             lane = str(((brief.get("lane") or {}).get("value")) or "backend")
-            suggested = brief.get("tier") if isinstance(brief.get("tier"), dict) else {}
-            want = str(request or suggested.get("value") or "cheap")
             # GRPH-933. A bounce that NAMED the tier the work needs outranks `--tier`: the
             # flag is a default for unknown work, and re-seating at a tier a reviewer has
             # already said cannot do it is the loop this closes (a cheap child bounced for a
             # sabotage receipt it cannot produce, re-seated cheap, bounced again).
-            if suggested.get("basis") == "needs_tier" and suggested.get("value") \
-                    and str(suggested["value"]) != want:
+            # GRPH-2913. Then the lane preference, then `--request`, then the brief.
+            want, tier_basis = choose_tier(brief, lane, request, lane_tiers)
+            if tier_basis == "needs_tier":
+                otherwise = (lane_tiers.for_lane(lane) if lane_tiers is not None
+                             else None) or request
+                if otherwise and otherwise != want:
+                    observe.emit("tier_raised", item=candidate,
+                                 detail=f"{candidate}: last bounce needs_tier={want}; "
+                                        f"requesting it instead of {otherwise}")
+            elif tier_basis.startswith("lane_preference"):
+                observe.emit("tier_lane_preference", item=candidate,
+                             detail=f"{candidate}: lane {lane}; requesting {want} "
+                                    f"({tier_basis})")
+            # GRPH-2837. A block goes to one parent at frontier or above, whatever `--tier`
+            # or the brief says. One whose record cannot be read is refused by name rather
+            # than built as a plain item.
+            try:
+                block = _block_ready(planner, candidate, details)
+            except block_mod.BlockUnreadable as exc:
+                why = f"block record unreadable: {exc}"
+                observe.emit("delegate_refused", item=candidate, detail=f"{candidate}: {why}")
+                if refused_text is not None:
+                    refused_text[candidate] = _refusal_print(details)
+                if bound_out is not None:
+                    bound_out.setdefault("refused", []).append((candidate, why))
+                delegated.add(candidate)
+                continue
+            except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+                observe.emit("delegate_refused", item=candidate,
+                             detail=f"{candidate}: its block's paths were not declared: {exc}")
+                _missed(f"update_item({candidate})", [candidate], exc)
+                continue
+            if block is not None and block_mod.parent_tier(want) != want:
                 observe.emit("tier_raised", item=candidate,
-                             detail=f"{candidate}: last bounce needs_tier={suggested['value']}; "
-                                    f"requesting it instead of {want}")
-                want = str(suggested["value"])
+                             detail=f"{candidate}: a block of {len(block.pieces)} pieces; "
+                                    f"requesting frontier instead of {want}")
+                want = block_mod.parent_tier(want)
+                tier_basis = "block"
             # GRPH-2665. A tier whose only model is usage-limited is not delegated until
             # the vendor's reset. The next candidate — another model on the same adapter —
             # is still seated. Not marked delegated: after the reset the same walk offers it.
@@ -2509,6 +2759,9 @@ def _delegate_next(
                             held_ids.append(candidate)
                     continue
             note = f"gbfleet until, wave {wave_name}"
+            if tier_basis.startswith("lane_preference"):
+                # The delegation record says why this item ran where it did (GRPH-2913).
+                note = f"{note}; tier {want} by {tier_basis}"
             code: str | None = None
             seed_delegation = ""
             # GRPH-1311. `acknowledge_reach=true` is recorded on the delegation the same
@@ -2516,8 +2769,6 @@ def _delegate_next(
             # it; every other call stays the call it was, with the argument absent.
             bind = (prd, line)
             if scopes is not None:
-                # The seat is bound to the scope this cluster was seated under (GRPH-2396).
-                under = row["seat_scope"]
                 bind = (None, under) if scope_kind.get(under) == "line" else (under, None)
             if bound_out is not None:
                 # GRPH-2395. Handed back so a seat the loop mints itself (a server that
@@ -2563,6 +2814,19 @@ def _delegate_next(
                         if pin_line not in lines:
                             lines.append(pin_line)
                     continue
+                if "s_attempt_cap=" in str(exc):
+                    # GRPH-2786. The server parked the item on a wait:decision after two
+                    # unsigned S attempts. A wait, not a spawn failure, and not retried
+                    # this cycle: the item is blocked, and `delegate_refused` would turn
+                    # an idle-with-waits exit into `stalled`.
+                    observe.emit("delegate_s_cap", item=candidate, detail=str(exc))
+                    if bound_out is not None:
+                        cap_line = f"{candidate}: S attempt cap"
+                        lines = bound_out.setdefault("pin_waits", [])
+                        if cap_line not in lines:
+                            lines.append(cap_line)
+                    delegated.add(candidate)
+                    continue
                 observe.emit("bound_seat_refused", item=candidate, detail=str(exc))
                 if refused_text is not None:
                     # GRPH-2430. What was refused, so a later pass can tell an edit.
@@ -2578,16 +2842,19 @@ def _delegate_next(
                 continue
             except (NotPermitted, ServerUnreachable) as exc:
                 observe.emit("delegate_refused", item=candidate, detail=str(exc))
+                _missed(f"delegate({candidate})", [candidate], exc)
                 continue
             seed = candidate
             if bound_out is not None:
+                bound_out["block"] = block
                 # GRPH-2447. What a rework of this item needs, from the details read above —
                 # before the spawn's launch post, after which the server answers "no session".
                 bound_out["rework"] = warm_mod.read(candidate, details)
             if code and bound_out is not None and not bound_out.get("bound_only"):
                 mates = batch_mates(seed, row["ranked"], details_for, request, batch_cap,
-                                    scope=row["seat_scope"] if scopes is not None else None,
-                                    prior=_prior_work_check(repo, base))
+                                    scope=under if scopes is not None else None,
+                                    prior=_prior_work_check(repo, base),
+                                    lane_tiers=lane_tiers)
                 if mates and row["predicted"]:
                     # GRPH-2452. Said, so "not batched" does not read as "nothing to batch".
                     observe.emit("batch_skipped", item=seed,
@@ -2633,6 +2900,20 @@ def _delegate_next(
             return seed, code, want
     # No cluster was delegable
     return None, None, None
+
+
+def _member_details(planner: Graphban, item_id: str) -> dict | None:
+    """A cluster member as `_delegate_next` needs it: with its brief, if it could be seeded.
+
+    The brief is what this read is for (lane, tier, `blocked_by`, session). A member this
+    tick already read in a status that cannot be a seed only occupies its touchpoints, and
+    the row it has says those: it is not read again for a brief nothing opens (GRPH-2791).
+    """
+    reads = getattr(planner, "reads", None)
+    seen = reads.seen_item(item_id) if isinstance(reads, TickReads) else None
+    if seen and str(seen.get("status") or "") not in ("", "next", "backlog"):
+        return seen
+    return planner.call("get_item_details", id=item_id, include_brief=True)
 
 
 def _refusal_print(details: dict) -> str:
@@ -2856,7 +3137,14 @@ def _cap_children(wave, limits, item: str | None = None) -> None:
     spawning into nothing (GRPH-803) is still bounded. A respawn for an item an EXITED
     child already held is free — but never unbounded: the process count is still held to
     twice the cap, so an item that kills every child it gets cannot spin the wave forever.
+
+    A standing drain (`limits.standing`, GRPH-2993) has no total: its queue is as long as
+    its record, and a total emptied every seat until the last child exited. It is held to
+    `_cap_standing` instead.
     """
+    if limits.standing:
+        _cap_standing(wave, item)
+        return
     counted, seen, exited_for = _children_counted(wave)
     spawned = len(wave.spawned)
     if spawned >= RESPAWN_CEILING * limits.max_children:
@@ -2873,6 +3161,67 @@ def _cap_children(wave, limits, item: str | None = None) -> None:
             f"max_children {limits.max_children} reached: {counted} item(s) across "
             f"{spawned} process(es) spawned this wave",
         )
+
+
+#: A standing drain ends `cap` after this many exited children in a row delivered nothing,
+#: or after this many exited children for one item (GRPH-2993).
+STANDING_FRUITLESS_CHILDREN = 8
+
+
+def _cap_standing(wave, item: str | None = None) -> None:
+    """The runaway guard of a drain with no total (GRPH-803, GRPH-949, GRPH-2993).
+
+    In a row, not in total: a run that lives for days meets eight unlucky children among
+    hundreds, and ending on them would empty its seats again. The second limit is for an
+    item that takes every child it gets while other items deliver, which never makes a row.
+    """
+    streak = _fruitless_streak(wave)
+    if streak >= STANDING_FRUITLESS_CHILDREN:
+        raise CapError(
+            "cap",
+            f"standing drain: the last {streak} children that exited delivered nothing "
+            f"(limit {STANDING_FRUITLESS_CHILDREN}); {len(wave.spawned)} process(es) "
+            "spawned this wave",
+        )
+    if not item:
+        return
+    tries = sum(1 for c in wave.spawned if not c.running and item in _items_of(c))
+    if tries >= STANDING_FRUITLESS_CHILDREN:
+        raise CapError(
+            "cap",
+            f"standing drain: {tries} children have exited for {item} and it is ready again "
+            f"(limit {STANDING_FRUITLESS_CHILDREN})",
+        )
+
+
+def _items_of(child) -> set[str]:
+    """Every build item the roster read this child holding."""
+    return {str(i) for i in (*(getattr(child, "ever_held", None) or []),
+                             *(getattr(child, "held_items", None) or [])) if i}
+
+
+def _fruitless_streak(wave) -> int:
+    """Exited children, newest first, up to the first that delivered or still holds work.
+
+    A child delivered nothing when it never claimed anything, or when every item it held was
+    still its own at reap and was released. An item that moved on without it (to review, or
+    to another holder) counts as delivered here: this side cannot tell the two apart. A
+    child adopted from another run without a known claim is skipped; its history is not ours.
+    """
+    streak = 0
+    for child in reversed(wave.spawned):
+        items = _items_of(child)
+        claimed = bool(items or getattr(child, "ever_claimed", False))
+        if child.running:
+            if claimed:
+                break
+            continue
+        if not claimed and getattr(child, "attached", False):
+            continue
+        if claimed and not (items and items <= set(getattr(child, "gave_back", None) or [])):
+            break
+        streak += 1
+    return streak
 
 
 #: How many processes per `--max-children` a wave may spend on respawns (GRPH-949).
@@ -2935,9 +3284,12 @@ def _wanted_workers(
     # 63 registrations against a project with nothing left to do — and `--max-children`
     # never bound. Review work is not this function's job: the unheld-review branch in the
     # loop spawns for that, once, and counts its own failures.
+    ledger = ledger_mod.of(wave)
     if scopes is not None and spend is not None:
         scopes = _spend_gate(scopes, spend)
         if not scopes:
+            if ledger is not None:
+                ledger.note_divvy(stopped="no slot: a spend limit stops every scope")
             return 0
     clusters = _clusters(planner, prd, line, scopes=scopes, ours=ours, owner=owner,
                          leased=leased)
@@ -2948,6 +3300,14 @@ def _wanted_workers(
     # exited — one real wave burned all ten children and minted nothing, failing purely by
     # arriving early.
     free, blocked = _free_and_blocked(clusters)
+    if ledger is not None:
+        # GRPH-2816. Before the review-unstaffed clusters are dropped below: those are held
+        # with no `contention` line, so this is the only place that says so per item.
+        ledger.note_divvy(_held_items(blocked))
+        if line and not prd:
+            ledger.note_ready(line, clusters.get("line_ready") or ())
+        for key, items in (owner.ready if owner is not None else {}).items():
+            ledger.note_ready(key, items)
     # GRPH-2612. Every cluster the divvy returned, before review-unstaffed clusters are
     # dropped from the contention log. A spend-gate return above never got this far: a
     # failed read is not "nobody waited".
@@ -2955,7 +3315,9 @@ def _wanted_workers(
     total = len(free)
     # GRPH-1832: a review hold nobody is reviewing is a wait for a reviewer, which the
     # unheld-review branch staffs. It still spawns no builder, but it is not contention.
-    blocked = [c for c in blocked if not c.get("review_unstaffed")]
+    blocked_all = blocked
+    # GRPH-2841: nor is a review cluster that keeps nobody out.
+    blocked = [c for c in blocked if not c.get("review_unstaffed") and not _nobody_waits(c)]
     if total <= 0:
         if blocked:
             # Reported ON CHANGE, not every tick (GRPH-817). This loop polls once a second, so
@@ -2990,9 +3352,9 @@ def _wanted_workers(
     # only its children online, that term reads 0, and the free cluster hides again. Ghosts on
     # the roster can only inflate it, which `total` already bounds (the PRD-39 runaway).
     # The roster is still read: `fleet_status` is what requeues an offline child's items.
-    # `view="roster"` (GRPH-2301): this read wants the requeue and nothing else, and every
-    # other view builds the whole measured matrix — 371KB of a 382KB reply on the box, which
-    # timed the poll out at 45s and exited drains `roster_unreadable`. An older server reads
+    # `view="roster"` (GRPH-2301; the client's default since GRPH-2791): this read wants the
+    # requeue and nothing else, and every other view builds the whole measured matrix — 371KB
+    # of a 382KB reply on the box, which timed the poll out at 45s and exited drains `roster_unreadable`. An older server reads
     # an unknown view as `lean`, so this is no worse there.
     # GRPH-2675: this read fires the offline sweep too, so count what it clears here — the
     # sweep is idempotent and a later watch_tick read would report nothing for the same row.
@@ -3006,8 +3368,24 @@ def _wanted_workers(
                 observe.emit("drain_bound", detail=_bound_sentence(seated, capacity))
         else:
             _drain_bound.clear()
+        if ledger is not None:
+            chosen = {i for c in seated.chosen for i in c.get("items") or []}
+            why = "no slot: " + _bound_sentence(seated, capacity)
+            ledger.note_divvy({**_held_items(blocked_all),
+                               **{i: why for c in free for i in c.get("items") or []
+                                  if i not in chosen}})
         return len(seated.chosen)
-    return max(0, min(max_workers - live_n, total))
+    need = max(0, min(max_workers - live_n, total))
+    if ledger is not None and not need:
+        why = f"no slot: max_workers is {max_workers} with {live_n} child(ren) live"
+        ledger.note_divvy({**_held_items(blocked_all),
+                           **{i: why for c in free for i in c.get("items") or []}})
+    return need
+
+
+def _held_items(blocked: list[dict]) -> dict[str, str]:
+    """`{item: "held: ..."}` for every member of a held cluster (GRPH-2816)."""
+    return {str(i): "held: " + _waiting([c]) for c in blocked for i in c.get("items") or []}
 
 
 #: The cap that bound a multi-scope drain's seat count, reported once per change (GRPH-817).
@@ -3168,7 +3546,7 @@ def _mint(
             last = CapError("mint", "mint_enrolment returned no enrolment_code")
         if attempt + 1 < tries:
             sleep(min(5.0, max(0.0, mint_deadline - time.monotonic()) / max(1, tries - attempt - 1)))
-    raise CapError("cap", f"mint: {last}" if last else "mint budget exhausted")
+    raise CapError("cap", f"mint: {last}" if last else "mint budget exhausted") from last
 
 
 def _is_config(exc: ToolFailed) -> bool:

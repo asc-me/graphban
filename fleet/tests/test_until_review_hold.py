@@ -221,3 +221,69 @@ def test_delegate_next_seeds_the_freed_cluster_from_a_restored_sibling(tmp_path,
 
     assert seed in (SIBLING, SIBLING2)
     assert server.delegated and server.delegated[0] == seed
+
+
+# --- GRPH-2818: a review member nobody reviews holds nothing; its sibling spawns -----------
+#
+# The server no longer strips a sibling for a review member with no live review claim: it
+# comes back in its own free cluster with a `soft_overlap` row marked `review`. `until` spawns
+# it and says the overlap, as it does for a soft lease.
+#
+# Sabotage: in `_overlapping`, drop the `review` branch (report every overlap as a soft
+# lease) → the test fails: the overlap line never says the item is in review with no live
+# reviewer.
+
+WAITING = "GRPH-2900"   # in review, waiting on CI, nobody reviewing it
+SHARER = "GRPH-2901"    # shares its file; ready
+
+
+class _UnreviewedServer:
+    def __init__(self):
+        self.delegated: list[str] = []
+
+    def call(self, tool, **kw):
+        if tool == "collision_clusters":
+            return {"clusters": [
+                {"items": [WAITING], "held_by": ["review"], "held_because": [{
+                    "reserved": "review", "by": WAITING, "holds": [], "held": [],
+                    "rule": f"{WAITING} is in review with no live reviewer, so it holds "
+                            "none of its files",
+                    "live_holder": None, "lapse": None, "lapses_in": None,
+                }]},
+                {"items": [SHARER], "soft_overlap": [{
+                    "area": "fleet/src/gbfleet/until.py",
+                    "reserved": "fleet/src/gbfleet/until.py",
+                    "by": WAITING, "review": True, "live_holder": None,
+                }]},
+            ], "total": 2}
+        if tool == "get_item_details":
+            status = "review" if kw["id"] == WAITING else "next"
+            return {"id": kw["id"], "status": status, "brief": _brief(),
+                    "blocker": "", "review_claimed_by": "", "claimed_by": "",
+                    "touchpoints": ["fleet/src/gbfleet/until.py"]}
+        if tool == "related_work":
+            return {"results": []}
+        if tool == "delegate":
+            self.delegated.append(kw["id"])
+            return {"enrolment_code": "WORKER-X", "bound_only": True}
+        if tool == "fleet_status":
+            return {"agents": []}
+        raise AssertionError(tool)
+
+
+def test_until_spawns_the_sibling_of_an_unreviewed_review_item_and_says_the_overlap(
+        tmp_path, events):
+    until._sharing.clear()
+    server = _UnreviewedServer()
+
+    need, seed = _cycle(server, tmp_path)
+
+    assert need == 1
+    assert seed == SHARER and server.delegated == [SHARER]
+    said = [f["detail"] for n, f in events if n == "contention"]
+    assert not [d for d in said if "Not spawning into work that cannot be claimed" in d]
+    overlap = [d for d in said if "Spawning anyway" in d]
+    assert overlap, said
+    assert "in review with no live reviewer" in overlap[0] and WAITING in overlap[0]
+    assert "fleet/src/gbfleet/until.py" in overlap[0]
+    until._sharing.clear()

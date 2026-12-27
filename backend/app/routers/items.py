@@ -18,6 +18,7 @@ from app.services import collision as collision_svc
 from app.services import fleet as fleet_svc
 from app.services import items as items_svc
 from app.services import projects as projects_svc
+from app.services import rulings as rulings_svc
 from app.services import handles
 from app.services import touchpoint_check
 from app.services import waits as waits_svc
@@ -86,6 +87,9 @@ def create_item(
     pid = body.project_id or (writable[0] if writable else None)
     authz.require_writable(db, user.id, pid)
     projects_svc.refuse_if_archived(db, pid, "creating an item")  # GRPH-1955
+    if (body.subject or "").strip() and not body.project_id and len(writable) > 1:
+        # GRPH-3108: a subject belongs to one project; with several, the caller names it.
+        raise HTTPException(422, "a question with a subject names its project: send project_id")
     reporter = {"name": user.name, "handle": handles.project_handle(db, user, pid), "avatar": user.avatar}
     try:
         created = items_svc.create_item(
@@ -102,6 +106,8 @@ def create_item(
             reporter=reporter,
             question=body.question,
             options=body.options,
+            question_kind=body.question_kind,
+            subject=body.subject,
             kind=body.kind,
             line_id=body.line_id,
             severity=body.severity,
@@ -113,6 +119,9 @@ def create_item(
         return written
     except items_svc.MissingAttestation as e:
         raise HTTPException(409, str(e))
+    except waits_svc.SubjectOpen as e:
+        raise errors.Refused(409, str(e), rule_id="decision.one_open_per_subject",
+                             target=("item", e.open_item.key)) from e
     except ValueError as e:
         raise HTTPException(422, str(e))
 
@@ -226,6 +235,22 @@ def get_item(item_id: str, db: Session = Depends(get_db), user: User = Depends(g
     # read any item by id, across tenants (AL-76 caught this). 404 hides existence.
     authz.require_readable(db, user.id, item.project_id, "item")
     return item
+
+
+@router.get("/{item_id}/pieces")
+def get_item_pieces(item_id: str, db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user)):
+    """A block's pieces, each done, running or waiting (GRPH-2840). `pieces` is null when the
+    item is not a block, which is not the same as a block with nothing done."""
+    from app.services import pieces as pieces_svc
+
+    item = items_svc.get_item(db, item_id)
+    if item is None:
+        raise HTTPException(404, "item not found")
+    authz.require_readable(db, user.id, item.project_id, "item")
+    pieces = pieces_svc.for_item(db, item)
+    return {"item": item.key, "pieces": pieces,
+            "counts": pieces_svc.counts(pieces) if pieces is not None else None}
 
 
 @router.patch("/{item_id}", response_model=ItemWritten)
@@ -352,16 +377,25 @@ def _blocker_action(db: Session, user: User, item_id: str, run):
         return run(existing.id)
     except waits_svc.ActionRefused as e:
         raise HTTPException(409, str(e))
+    except rulings_svc.AcceptNeedsPerson as e:
+        raise errors.Refused(403, str(e), rule_id="ruling.accept_by_person")
+    except rulings_svc.QuestionChanged as e:
+        raise errors.Refused(409, str(e), rule_id="ruling.accept_current_version",
+                             meta={"question_version": e.version})
+    except rulings_svc.SaysSameNeeded as e:
+        raise errors.Refused(422, str(e), rule_id="ruling.says_same_needed")
     except ValueError as e:
         raise HTTPException(422, str(e))
 
 
 @router.post("/{item_id}/answer")
-def answer_wait(item_id: str, body: WaitAnswerIn, db: Session = Depends(get_db),
-                user: User = Depends(get_current_user)):
+def answer_wait(item_id: str, body: WaitAnswerIn, background: BackgroundTasks,
+                db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """Answer a decision wait: stores the answer, marks it done, releases what waited on it."""
     return _blocker_action(db, user, item_id, lambda i: waits_svc.answer_wait(
-        db, i, choice=body.option, text=body.text, actor=user))
+        db, i, choice=body.option, text=body.text, actor=user, defer=background.add_task,
+        accept_ruling=body.accept_ruling, shown_version=body.question_version,
+        says_same=body.says_same))
 
 
 @router.post("/{item_id}/unblock")

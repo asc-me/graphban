@@ -29,6 +29,8 @@ router = APIRouter(prefix="/linear", tags=["linear"])
 
 class LinearStatusOut(ORMModel):
     linked: bool
+    # `sha256:<16 hex>` over the token (GRPH-2879); never the token itself.
+    token_fingerprint: str | None = None
     workspace_id: str
     workspace_name: str
     token_set: bool

@@ -277,6 +277,85 @@ def test_delegation_skips_a_scope_at_its_ceiling(tmp_path: Path):
     assert seed == "B-1"
 
 
+def _shared(clusters, items, scopes, *, delegated=None, live_scopes=None, tmp_path):
+    details = {k: _detail(k) for k in items}
+    server = _Server(clusters, items, details)
+    seed, _c, _w = until._delegate_next(server, "GRPH-A1", "w", delegated or set(), None,
+                                        repo=tmp_path, base="", scopes=scopes, ours=set(),
+                                        live_scopes=live_scopes)
+    return server, seed
+
+
+@pytest.mark.parametrize("first", ["A-1", "B-1"])
+def test_a_mixed_cluster_binds_each_seat_to_its_own_items_prd(tmp_path: Path, first):
+    """GRPH-2971. One cluster holds an item of each PRD; the cluster is seated under the
+    better scope (A). Whichever member is delegated, its seat carries ITS PRD. Sabotage: bind
+    to the cluster's `seat_scope` (the code before) and B-1's seat says A — refused at claim
+    as out-of-scope."""
+    other = "B-1" if first == "A-1" else "A-1"
+    server, seed = _shared([{"items": ["A-1", "B-1"]}],
+                           {"A-1": {"prd_id": A}, "B-1": {"prd_id": B}},
+                           [Scope(A, priority=1), Scope(B, priority=2)],
+                           delegated={other}, tmp_path=tmp_path)
+    assert seed == first
+    assert server.delegated[-1]["scope"] == {"A-1": A, "B-1": B}[first]
+
+
+def test_a_member_in_none_of_the_drains_scopes_is_passed_over(tmp_path: Path):
+    """X-1 is on a PRD this drain does not serve: it is never delegated, and the next member
+    that is in scope is."""
+    server, seed = _shared([{"items": ["X-1", "A-1"]}],
+                           {"X-1": {"prd_id": "GRPH-P9"}, "A-1": {"prd_id": A}},
+                           SCOPES, tmp_path=tmp_path)
+    assert seed == "A-1" and server.delegated[-1]["scope"] == A
+    assert [kw["id"] for kw in server.delegated] == ["A-1"]
+
+
+def test_bound_scope_passes_over_an_item_out_of_every_scope():
+    from gbfleet import until_delegate
+    assert until_delegate._bound_scope("X-1", A, SCOPES, {"A-1": [A]}, None) == (
+        None, "in none of this drain's scopes")
+
+
+def test_an_item_whose_scope_is_full_is_not_delegated_under_another(tmp_path: Path):
+    """A is at max_seats, so the cluster is seated under B. A-1 (first by rank) is not put on
+    a B seat; B-1 is delegated under B."""
+    server, seed = _shared([{"items": ["A-1", "B-1"]}],
+                           {"A-1": {"prd_id": A}, "B-1": {"prd_id": B}},
+                           [Scope(A, priority=1, max_seats=1), Scope(B, priority=2)],
+                           live_scopes=Counter({A: 1}), tmp_path=tmp_path)
+    assert seed == "B-1"
+    assert [(kw["id"], kw.get("scope")) for kw in server.delegated] == [("B-1", B)]
+
+
+def test_a_member_off_the_clusters_scope_takes_its_own_when_it_has_room(tmp_path: Path):
+    """B has room but A does too: the cluster is seated under A, and B-1 (A-1 already
+    delegated) is bound under B, counted against B's ceiling, not A's."""
+    server, seed = _shared([{"items": ["A-1", "B-1"]}],
+                           {"A-1": {"prd_id": A}, "B-1": {"prd_id": B}},
+                           [Scope(A, priority=1), Scope(B, priority=2, max_seats=2)],
+                           delegated={"A-1"}, live_scopes=Counter({B: 1}), tmp_path=tmp_path)
+    assert seed == "B-1" and server.delegated[-1]["scope"] == B
+    # B full: B-1 waits, and is not seated under A, whose ceiling has room.
+    server, seed = _shared([{"items": ["A-1", "B-1"]}],
+                           {"A-1": {"prd_id": A}, "B-1": {"prd_id": B}},
+                           [Scope(A, priority=1), Scope(B, priority=2, max_seats=1)],
+                           delegated={"A-1"}, live_scopes=Counter({B: 1}), tmp_path=tmp_path)
+    assert seed is None and server.delegated == []
+
+
+def test_a_line_item_and_a_prd_item_in_one_cluster_get_their_own_kind(tmp_path: Path):
+    items = {"L-1": {"line_id": L}, "A-1": {"prd_id": A}}
+    scopes = [Scope(A, "prd", priority=1), Scope(L, "line")]
+    server, seed = _shared([{"items": ["L-1", "A-1"]}], items, scopes,
+                           delegated={"A-1"}, tmp_path=tmp_path)
+    assert seed == "L-1"
+    assert server.delegated[-1].get("bound_only") is True and "scope" not in server.delegated[-1]
+    server, seed = _shared([{"items": ["L-1", "A-1"]}], items, scopes,
+                           delegated={"L-1"}, tmp_path=tmp_path)
+    assert seed == "A-1" and server.delegated[-1]["scope"] == A
+
+
 def test_a_single_scope_wave_sends_what_it_sent_before(tmp_path: Path):
     """No `scopes`: the `--prd` divvy is still filtered by the server, as before."""
     server = _Server([{"items": ["A-1"]}], {"A-1": {"prd_id": A}}, {"A-1": _detail("A-1")})
@@ -437,3 +516,723 @@ def test_an_item_moved_between_cycles_is_seated_under_its_new_scope(
     _go(git_repo, tmp_path, scripts, state, board, delegations=delegations)
     assert [(d["id"], d.get("scope")) for d in delegations] == [("GRPH-1", A), ("GRPH-2", B)]
     assert board.seated["GRPH-2"] > board.seated["GRPH-1"]
+
+
+# ---- Read-only verification, beside the existing divvy and CI gate (GRPH-2955) -----------
+
+#: The repository as the roster's drain record spells it, and the base as the loop holds it:
+#: the REF `resolve_wave_base` answers, not the branch name. The capacity sample is keyed by
+#: the branch, as its documentation says.
+REPO = "github.com/org/repo"
+BASE_REF = "origin/main"
+
+
+def _candidate(key, scope=A, **fields):
+    """A row as the review listing sends it: in review the build lease stamp is empty.
+
+    `review_since` is absent unless a test gives one, the way a server without the stage
+    record (or a row older than it) answers."""
+    kind = "line_id" if scope == L else "prd_id"
+    return {"id": key, "project_id": "core", "branch": "gb/" + key, "claimed_at": "",
+            "status": "review", "evidence": [], kind: scope, **fields}
+
+
+def _record(*scopes, agent="host-a"):
+    return {"project_id": "core", "repo": REPO,
+            "scopes": [{"kind": "line" if s == L else "prd", "scope": s} for s in scopes],
+            "leases": [], "merger": {"agent_id": agent, "live": True, "expires_at": "later"}}
+
+
+def _lease(item, *, live, head=None, branch=None, agent="host-a", host="dead"):
+    """A lease row as `drains.leases_payload` sends it."""
+    return {"item": item, "agent_id": agent, "host": host, "branch": branch, "head": head,
+            "expires_at": "lease-end", "live": live}
+
+
+def _pool(heads, free=1):
+    return {REPO: {"main": {"free_runners": free, "expires_at": 2_000_000_000,
+                            "heads": {h: {"demand": 1, "pending_updates": 0} for h in heads}}}}
+
+
+def _verification(monkeypatch, rows, agent="host-a", free=1):
+    monkeypatch.setenv("GB_VERIFY_OBSERVE_PROJECTS", "other, core")
+    run = scheduler.Verification.start("core", agent, BASE_REF, rows)
+    run.drains = [_record(A, B, L)]
+    run.checked = {key: ("unknown", f"tip-{key}") for key in run.rows}
+    run.capacity = _pool([head for _, head in run.checked.values()], free)
+    return run
+
+
+@pytest.mark.parametrize("count", [1, 40])
+@pytest.mark.parametrize("scopes", [[Scope(A)], [Scope(L, "line")], [Scope(A), Scope(L, "line")]])
+def test_observation_reuses_the_scoped_queue_without_calls(monkeypatch, count, scopes):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(scheduler, "time", SimpleNamespace(time=lambda: 100))
+    server = _Server([], {})
+    rows = [_candidate(f"I-{i}", scopes[i % len(scopes)].key) for i in range(count)]
+    # The same item was returned by two scope listings. The second project even
+    # reuses an item name. Neither is an additional verification.
+    run = _verification(monkeypatch, rows + [rows[0], _candidate("outside", B),
+                                           _candidate("wrong", project_id="other")])
+    result = scheduler.cycle(server, scopes, verification=run)["verification"]
+    assert sorted(d["item"] for d in result) == sorted(row["id"] for row in rows)
+    assert server.calls == []
+    assert sum(d["would"] == "admit" for d in result) == 1
+
+
+def test_the_project_must_opt_in_even_for_a_gb_branch(monkeypatch):
+    rows = [_candidate("I-1")]
+    monkeypatch.delenv("GB_VERIFY_OBSERVE_PROJECTS", raising=False)
+    assert scheduler.Verification.start("core", "a", BASE_REF, rows) is None
+    monkeypatch.setenv("GB_VERIFY_OBSERVE_PROJECTS", "core-backup")
+    assert scheduler.Verification.start("core", "a", BASE_REF, rows) is None
+
+
+def test_two_drains_one_owner_expiry_and_no_lost_update(monkeypatch):
+    rows = [_candidate("shared"), _candidate("free", B), _candidate("dep", blocked_by=["shared"])]
+    records = [_record(A), _record(B, agent="host-b")]
+    lease = _lease("shared", live=True)
+    records[0]["leases"].append(lease)
+
+    def replay(host):
+        run = _verification(monkeypatch, rows, host)
+        run.drains = records
+        return {r["item"]: r for r in run.decisions(SCOPES, 100)}
+
+    for host in ("host-a", "host-b"):
+        held = replay(host)["shared"]
+        assert (held["would"], held["owner"], held["reconsider"]) == ("hold", "host-a", "lease-end")
+        assert (held["reason"], held["lease"]) == ("outstanding delegation", "live")
+    assert replay("host-b")["free"]["would"] == "admit"
+    assert replay("host-a")["free"]["would"] == "hold"
+    assert replay("host-b")["dep"]["reason"] == "blocked dependency"
+    # The host dies. The server reports the lease lapsed and elects the next merger, and
+    # the row STAYS on the roster: no host takes a lease for an item already in review,
+    # and the server deletes none. The branch did not move, so nothing is held for it.
+    lease.update(live=False, branch="gb/shared", head="tip-shared")
+    records[0]["merger"]["agent_id"] = "host-b"
+    for _cycle in range(2):
+        recovered = replay("host-b")["shared"]
+        assert (recovered["would"], recovered["owner"]) == ("admit", "host-b")
+        assert (recovered["lease"], recovered["lease_branch"], recovered["lease_head"]) == (
+            "lapsed", "gb/shared", "tip-shared")
+    assert replay("host-a")["shared"]["would"] == "hold"
+    assert replay("host-a")["shared"]["reason"] == "another merger"
+    assert records[0]["leases"] == [lease] and lease["head"] == "tip-shared"
+
+
+def test_a_lapsed_lease_holds_only_work_the_remote_may_not_have(monkeypatch):
+    """The dead host's lease recorded a head. Only an unexplained difference is a hold."""
+    gone, head = "0123456789abcdef", "fedcba9876543210"
+
+    def replay(lease, ci="unknown", evidence=()):
+        run = _verification(monkeypatch, [_candidate("I", evidence=list(evidence))])
+        run.drains[0]["leases"].append(lease)
+        run.checked["I"] = (ci, head)
+        run.capacity = _pool([head])
+        return run.decisions(SCOPES, 100)[0]
+
+    # Git abbreviates: the lease's twelve characters are the head just checked.
+    assert replay(_lease("I", live=False, branch="gb/I", head=head[:12]))["would"] == "admit"
+    # The branch moved after the lease recorded it, to a commit nothing on the item names.
+    moved = replay(_lease("I", live=False, branch="gb/I", head=gone))
+    assert (moved["would"], moved["lease"], moved["lease_head"]) == ("hold", "lapsed", gone)
+    assert "head moved" in moved["reason"] and gone[:12] in moved["reason"]
+    # It moved to a commit gbfleet recorded on the item: the item's own known work
+    # (the GRPH-2990 rule), e.g. the P143 rebase that keeps a row in review.
+    for note in (f"gbfleet: head is {head}", f"gbfleet: committed {head[:12]} on `gb/I`"):
+        known = replay(_lease("I", live=False, branch="gb/I", head=gone),
+                       evidence=[{"kind": "note", "detail": note}])
+        assert (known["would"], known["lease"]) == ("admit", "lapsed")
+    # A branch with no recorded head cannot be compared.
+    blind = replay(_lease("I", live=False, branch="gb/I"))
+    assert blind["would"] == "hold" and "recorded no head" in blind["reason"]
+    # A lapsed lease that never had a branch left nothing behind.
+    assert replay(_lease("I", live=False))["would"] == "admit"
+    # What CI says of the head is reported before any of it: the loop is already past it.
+    for ci, said in (("pending", "verification in progress"), ("green", "already verified")):
+        for lease in (_lease("I", live=False, branch="gb/I", head=gone),
+                      _lease("I", live=False, branch="gb/I")):
+            seen = replay(lease, ci)
+            assert (seen["reason"], seen["ci"], seen["lease"]) == (said, ci, "lapsed")
+
+
+def test_verification_priorities_and_holds_never_change_the_input(monkeypatch):
+    import copy
+
+    names = ["old", "new", "dep", "expensive", "updates", "repair", "busy", "wide", "same",
+             "pending", "delegated"]
+    extra = {"dep": {"blocked_by": ["new"]}, "repair": {"kind": "fix"},
+             "busy": {"review_claimed_by": "reviewer"}}
+    scope = {"repair": L, "wide": B}
+    # Every row has an age, and the newest name entered review first: were the item name
+    # or the listing order the tie-break in use, "old" and "new" would swap below.
+    rows = [_candidate(name, scope.get(name, A), review_since=1_000 + at, **extra.get(name, {}))
+            for at, name in enumerate(reversed(names))]
+    run = _verification(monkeypatch, rows, free=4)
+    run.checked["pending"] = ("pending", "tip-pending")
+    run.checked["same"] = ("unknown", "tip-new")
+    run.delegated.add("delegated")
+    run.spend = {"stopped": {B: "spend ceiling"}}
+    heads = run.capacity[REPO]["main"]["heads"]
+    heads["tip-expensive"]["demand"] = 5
+    heads["tip-updates"]["pending_updates"] = 2
+    before = copy.deepcopy(run)
+    decisions = run.decisions([*SCOPES, Scope(L, "line")], 100)
+    assert run == before
+    assert [d["item"] for d in decisions if d["would"] == "admit"] == [
+        "repair", "new", "old", "updates"]
+    by_item = {d["item"]: d for d in decisions}
+    assert {d["age_order"] for d in decisions} == {"measured"}
+    assert by_item["old"]["review_since"] > by_item["new"]["review_since"]
+    assert by_item["busy"]["owner"] == "reviewer"
+    assert by_item["wide"]["reason"] == "spend ceiling"
+    assert by_item["same"]["reason"] == "same head already queued"
+    assert by_item["pending"]["reason"] == "verification in progress"
+    assert by_item["delegated"]["reason"] == "outstanding delegation"
+    assert "consolidate" in by_item["updates"]["reason"]
+    assert "exceeds" in by_item["expensive"]["reason"]
+
+
+def test_capacity_is_project_repo_base_and_head_specific_and_expires(monkeypatch, tmp_path):
+    import json
+
+    run = _verification(monkeypatch, [_candidate("I")])
+    path = tmp_path / "verification-capacity.json"
+    good = run.capacity
+    path.write_text(json.dumps({"core": good}))
+    for when, want in [(100, "admit"), (2_000_000_000, "unknown")]:
+        run.read_capacity(tmp_path)
+        assert run.decisions(SCOPES, when)[0]["would"] == want
+    for data in ({"other": good}, {"core": {"org/repo": good[REPO]}},
+                 {"core": {REPO: {"other": good[REPO]["main"]}}},
+                 {"core": {REPO: {BASE_REF: good[REPO]["main"]}}}, None):
+        path.write_text(json.dumps(data) if data else "{")
+        run.read_capacity(tmp_path)
+        decision = run.decisions(SCOPES, 100)[0]
+        assert decision["capacity"] == decision["would"] == "unknown"
+    run.capacity = good
+    run.checked["I"] = ("unknown", "new-head")
+    assert run.decisions(SCOPES, 100)[0]["would"] == "unknown"
+    run.checked["I"] = ("unknown", "tip-I")
+    good[REPO]["main"]["free_runners"] = 0
+    assert run.decisions(SCOPES, 100)[0]["would"] == "hold"
+
+
+def test_observed_loop_still_waits_for_the_exact_head_before_minting(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    from gbfleet import until_merge
+    from gbfleet.supervisor import Limits
+    from tests.test_supervisor import KEY, _factory
+    from tests.test_until import _clients
+
+    monkeypatch.setenv("GB_VERIFY_OBSERVE_PROJECTS", "core")
+    sequence = []
+    events = []
+    verdicts = iter(["pending", "green"])
+
+    def verdict(repo, branch):
+        name = next(verdicts, "green")
+        sequence.append(name)
+        return name, "exact-head", ""
+
+    monkeypatch.setattr(until_merge, "ci_verdict", verdict)
+    workspace = tmp_path / "ws"
+    rows = [_candidate("GRPH-9"), _candidate("GRPH-10", B)]
+    planner, supervisor = _clients(workspace, review=rows, on_mint=lambda role: sequence.append("mint"))
+    planner.project_id = supervisor.project_id = "core"
+    with until.observe.listening(lambda event, fields: events.append((event, fields))):
+        result = until.run(git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+                           api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+                           workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=3,
+                           prd=A, limits=Limits(max_workers=1))
+    assert sequence[:3] == ["pending", "green", "mint"]
+    assert result.reason == "review-unsigned"
+    decisions = [fields for event, fields in events if event == "verification_observation"]
+    assert {d["item"] for d in decisions} == {"GRPH-9"}
+    assert [(d["ci"], d["head"]) for d in decisions[:2]] == [
+        ("pending", "exact-head"), ("green", "exact-head")]
+    assert all(d["capacity"] == "unknown" for d in decisions)
+
+
+@pytest.mark.parametrize("mode", ["prd", "line", "drain"])
+@pytest.mark.parametrize("count", [1, 8])
+def test_observing_a_real_tick_adds_no_ledger_or_github_reads(
+        mode, count, git_repo, tmp_path, scripts, monkeypatch):
+    import json
+
+    from gbfleet import until_merge
+    from gbfleet.supervisor import Limits
+    from tests.test_supervisor import KEY, _factory
+    from tests.test_until import _clients
+    from tests.test_until_drain_record import Board, Ledger, _drain_clients, _scope
+
+    class PollComplete(Exception):
+        pass
+
+    def finish(_seconds):
+        raise PollComplete
+
+    scopes = {"prd": [A], "line": [L], "drain": [A, L]}[mode]
+    rows = [_candidate(f"GRPH-{i}", scopes[i % len(scopes)]) for i in range(count)]
+    expected = {r["id"] for r in rows}
+    rows.append(_candidate("GRPH-outside", B))
+    if mode == "drain":
+        rows.append(dict(rows[0]))
+
+    def tick(enabled):
+        monkeypatch.setenv("GB_VERIFY_OBSERVE_PROJECTS", "core" if enabled else "")
+        calls, observed = [], []
+        workspace = tmp_path / str(enabled) / "ws"
+        state = workspace.parent / "state"
+        state.mkdir(parents=True)
+        options = {mode: {"prd": A, "line": L, "drain": "main"}[mode]}
+        if mode == "drain":
+            board = Board(Ledger([_scope(A), _scope(L, kind="line")]))
+            payload = board.ledger.payload
+            board.ledger.payload = lambda: [{**payload()[0], **_record(A, L, agent="GRPH-P1")}]
+            planner, supervisor = _drain_clients(workspace, board, review=rows)
+        else:
+            planner, supervisor = _clients(workspace, review=rows, maintenance_line={"key": L, "id": L})
+        planner.project_id = supervisor.project_id = "core"
+
+        def count_requests(handler):
+            def record(request):
+                name = request.url.path
+                if name == "/api/mcp":
+                    name = json.loads(request.content).get("params", {}).get("name", "init")
+                calls.append(name)
+                return handler(request)
+            return record
+
+        for transport in {planner.transport, supervisor.transport}:
+            transport.handler = count_requests(transport.handler)
+
+        def verdict(repo, branch):
+            calls.append(("github", branch))
+            return "pending", "head-" + branch, ""
+
+        def heard(event, fields):
+            if event == "verification_observation":
+                observed.append(fields)
+
+        monkeypatch.setattr(until_merge, "ci_verdict", verdict)
+        with until.observe.listening(heard), pytest.raises(PollComplete):
+            until.run(git_repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+                      api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+                      workspace=workspace, poll=0, sleep=finish, empty_ticks=3,
+                      limits=Limits(max_workers=1), **options)
+        return calls, observed
+
+    baseline, off = tick(False)
+    measured, on = tick(True)
+    assert not off
+    assert sorted(row["item"] for row in on) == sorted(expected)
+    if mode == "drain":
+        assert {row["owner"] for row in on} == {"GRPH-P1"}
+    assert any(isinstance(call, tuple) and call[0] == "github" for call in baseline)
+    assert measured == baseline
+
+
+def test_two_mergers_budget_the_same_head_once_and_respect_the_live_scope(monkeypatch):
+    rows = [_candidate("first", review_since=1), _candidate("twin", B, review_since=2),
+            _candidate("later", B, review_since=3)]
+    for agent in ("host-a", "host-b"):
+        run = _verification(monkeypatch, rows, agent, free=2)
+        run.drains = [_record(A), _record(B, agent="host-b")]
+        run.checked["twin"] = run.checked["first"]
+        seen = {d["item"]: d for d in run.decisions(SCOPES, 100)}
+        assert seen["first"]["would"] == ("admit" if agent == "host-a" else "hold")
+        assert seen["twin"]["owner"] == "host-a" and seen["twin"]["would"] == "hold"
+        assert seen["later"]["would"] == ("admit" if agent == "host-b" else "hold")
+        run.drains[0]["spend"] = {"reached": True, "cap": 100, "spent": 100}
+        capped = run.decisions([Scope(A)], 100)
+        assert len(capped) == 1 and "spend cap" in capped[0]["reason"]
+
+
+def test_existing_review_refusals_prioritize_the_unblocker(monkeypatch):
+    from gbfleet.until_review import review_refusal
+
+    run = _verification(monkeypatch, [_candidate("first", review_since=1),
+                                      _candidate("new", review_since=2), _candidate("wait")])
+    run.withheld = {"wait": review_refusal(_candidate("wait", blocked_by=["new"]))}
+    admitted = [r["item"] for r in run.decisions(SCOPES, 100) if r["would"] == "admit"]
+    assert admitted == ["new"]
+
+
+def test_a_running_check_holds_another_item_at_the_same_tip(monkeypatch):
+    run = _verification(monkeypatch, [_candidate("new"), _candidate("running")])
+    run.checked["running"] = ("pending", "tip-new")
+    seen = {r["item"]: r for r in run.decisions(SCOPES, 100)}
+    assert seen["new"]["reason"] == "same head already queued"
+    assert {d["would"] for d in seen.values()} == {"hold"}
+
+
+def test_the_documented_capacity_file_matches_the_ref_the_loop_holds(monkeypatch, tmp_path):
+    """The loop's base is the ref `resolve_wave_base` answers; the file is keyed by branch."""
+    import json
+
+    from gbfleet import worktree
+    from gbfleet.supervisor import resolve_wave_base
+    from tests.test_supervisor import _cloned_repo, _g
+
+    repo = _cloned_repo(tmp_path)
+    # A branch name with a slash of its own, pushed from the other clone.
+    _g(tmp_path / "seed", "push", "-q", "origin", "main:refs/heads/release/1.2")
+    state = tmp_path / "state"
+    state.mkdir()
+    default = resolve_wave_base(repo, None)
+    flagged = resolve_wave_base(repo, None, base_branch="main")
+    release = resolve_wave_base(repo, None, base_branch="release/1.2")
+    assert default.ref == flagged.ref == worktree.default_ref(repo, "origin") == BASE_REF
+    assert release.ref == "origin/release/1.2"
+    monkeypatch.setenv("GB_VERIFY_OBSERVE_PROJECTS", "core")
+    for base, branch in ((default, "main"), (flagged, "main"), (release, "release/1.2")):
+        run = scheduler.Verification.start("core", "host-a", base.ref, [_candidate("I")])
+        run.drains = [_record(A)]
+        run.checked["I"] = ("unknown", "tip-I")
+        pool = {"expires_at": 2_000_000_000, "free_runners": 2,
+                "heads": {"tip-I": {"demand": 1, "pending_updates": 0}}}
+        # Exactly the documented shape: project, the roster's repo, the base branch.
+        (state / "verification-capacity.json").write_text(
+            json.dumps({"core": {REPO: {branch: pool}}}))
+        run.read_capacity(state)
+        seen = run.decisions(SCOPES, 100)[0]
+        assert (seen["would"], seen["capacity"], seen["free_runners"], seen["base"]) == (
+            "admit", "measured", 2, branch)
+        # A sample for another branch of the same repository is not this base's.
+        other = "release/1.2" if branch == "main" else "main"
+        (state / "verification-capacity.json").write_text(
+            json.dumps({"core": {REPO: {other: pool}}}))
+        run.read_capacity(state)
+        assert run.decisions(SCOPES, 100)[0]["capacity"] == "unknown"
+    assert scheduler.base_branch("") == "" and scheduler.base_branch("main") == "main"
+
+
+def test_age_is_when_the_row_entered_review_and_a_missing_age_is_not_a_young_one(monkeypatch):
+    """One free runner, rows as the server sends them: `claimed_at` "" on every one."""
+    def replay(rows):
+        run = _verification(monkeypatch, rows)
+        return {d["item"]: d for d in run.decisions(SCOPES, 100)}
+
+    # The row longest in review goes first, whatever its number or its place in the list.
+    aged = replay([_candidate("G-999", review_since=2_000), _candidate("G-1000", review_since=1_000)])
+    assert (aged["G-1000"]["would"], aged["G-999"]["would"]) == ("admit", "hold")
+    assert aged["G-999"]["reason"] == "runner demand exceeds capacity"
+    assert {d["age_order"] for d in aged.values()} == {"measured"}
+    assert aged["G-1000"]["review_since"] == 1_000
+    # No age on any row. It is said, and the tie falls to the item NUMBER, not to its
+    # spelling: "G-1000" sorts before "G-999" as text.
+    for rows in ([_candidate("G-1000"), _candidate("G-999")],
+                 [_candidate("G-999"), _candidate("G-1000")]):
+        blind = replay(rows)
+        assert (blind["G-999"]["would"], blind["G-1000"]["would"]) == ("admit", "hold")
+        assert {(d["review_since"], d["age_order"]) for d in blind.values()} == {
+            ("unknown", "unknown")}
+    # The build lease stamp is not an age. An older row whose builder handed its lease
+    # back ("") beside a newer row whose builder is still alive (a recent stamp): the
+    # stamp ranks nothing, in either direction.
+    for stamp in (1, 1_798_000_000):
+        mixed = replay([_candidate("G-999"), _candidate("G-1000", claimed_at=stamp)])
+        assert (mixed["G-999"]["would"], mixed["G-1000"]["would"]) == ("admit", "hold")
+    # One row with an age and one without: the unknown one is not ranked as the youngest
+    # (the row with an age does not jump it), and age is reported as not ordering.
+    for known in ("G-999", "G-1000"):
+        other = "G-1000" if known == "G-999" else "G-999"
+        part = replay([_candidate(known, review_since=5), _candidate(other)])
+        assert (part["G-999"]["would"], part["G-1000"]["would"]) == ("admit", "hold")
+        assert (part[known]["review_since"], part[other]["review_since"]) == (5, "unknown")
+        assert {d["age_order"] for d in part.values()} == {"unknown"}
+    # A malformed age is no age.
+    for bad in ("", 0, -5, "1798000000", True, None):
+        assert replay([_candidate("G-1", review_since=bad)])["G-1"]["review_since"] == "unknown"
+
+
+def _dead_host_tick(repo, tmp_path, scripts, monkeypatch, ci):
+    """One real drain cycle over GRPH-0, whose cluster lease expired with its host.
+
+    The lease row stays on the roster, as the server leaves it. The documented capacity
+    file is on disk. Returns the observations and the roles the loop minted."""
+    import json
+
+    from gbfleet import until_merge
+    from gbfleet.supervisor import Limits
+    from tests.test_supervisor import KEY, _factory
+    from tests.test_until_drain_record import Board, Ledger, _drain_clients, _scope
+
+    class PollComplete(Exception):
+        pass
+
+    def finish(_seconds):
+        raise PollComplete
+
+    workspace = tmp_path / "ws"
+    state = tmp_path / "state"
+    state.mkdir()
+    head = "head-gb/GRPH-0"
+    (state / "verification-capacity.json").write_text(json.dumps({"core": {REPO: {"main": {
+        "expires_at": 4_000_000_000, "free_runners": 2,
+        "heads": {head: {"demand": 1, "pending_updates": 0}}}}}}))
+    rows = [_candidate("GRPH-0", review_since=1_798_000_000)]
+    board = Board(Ledger([_scope(A)]))
+    payload = board.ledger.payload
+    record = _record(A, agent="GRPH-P1")
+    record["leases"] = [_lease("GRPH-0", live=False, branch="gb/GRPH-0", head=head)]
+    board.ledger.payload = lambda: [{**payload()[0], **record}]
+    seen, minted = [], []
+    planner, supervisor = _drain_clients(workspace, board, review=rows,
+                                         on_mint=lambda role: minted.append(role))
+    planner.project_id = supervisor.project_id = "core"
+    monkeypatch.setenv("GB_VERIFY_OBSERVE_PROJECTS", "core")
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda repo, branch: (ci, "head-" + branch, ""))
+
+    def heard(event, fields):
+        if event == "verification_observation":
+            seen.append(fields)
+
+    with until.observe.listening(heard), pytest.raises(PollComplete):
+        until.run(repo, _factory(scripts, "works_then_exits"), planner, supervisor,
+                  api_key=KEY, server="http://gb.invalid", adapter="fake", state=state,
+                  workspace=workspace, poll=0, sleep=finish, empty_ticks=3,
+                  limits=Limits(max_workers=1), drain="main")
+    assert seen and {d["item"] for d in seen} == {"GRPH-0"}
+    assert {(d["lease"], d["lease_head"], d["lease_branch"]) for d in seen} == {
+        ("lapsed", head, "gb/GRPH-0")}
+    assert {(d["review_since"], d["age_order"]) for d in seen} == {(1_798_000_000, "measured")}
+    return seen, minted
+
+
+def test_the_running_loop_matches_the_documented_capacity_file(tmp_path, scripts, monkeypatch):
+    """A clone with a remote: the loop holds `origin/main`, the file says `main`."""
+    from tests.test_supervisor import _cloned_repo
+
+    seen, _ = _dead_host_tick(_cloned_repo(tmp_path), tmp_path, scripts, monkeypatch, "green")
+    assert {(d["base"], d["repo"], d["capacity"], d["free_runners"]) for d in seen} == {
+        ("main", REPO, "measured", 2)}
+
+
+@pytest.mark.parametrize("ci, reason", [
+    ("green", "already verified"), ("pending", "verification in progress")])
+def test_the_running_loop_does_not_hold_a_dead_hosts_row_for_a_takeover(
+        ci, reason, git_repo, tmp_path, scripts, monkeypatch):
+    """The loop goes on to staff the row, so the observation says what CI said of its head.
+
+    Nothing takes over a lease for an item already in review. A hold "until the takeover"
+    was repeated every cycle while the loop spawned reviewers for the same row."""
+    seen, minted = _dead_host_tick(git_repo, tmp_path, scripts, monkeypatch, ci)
+    assert {(d["ci"], d["reason"], d["head"]) for d in seen} == {(ci, reason, "head-gb/GRPH-0")}
+    assert bool(minted) == (ci == "green")
+
+
+# ---------------------------------------------------------------------------------------------
+# Grouped integration in shadow (GRPH-2957). Acceptance: a clean pair, a pair that fails only
+# together, an excluded Alembic revision under the existing hard hold and a moved head. No
+# scenario writes to an original branch or satisfies a required check, and the report carries
+# the cost and safety evidence for a future go/no-go.
+# ---------------------------------------------------------------------------------------------
+
+import subprocess  # noqa: E402
+
+from gbfleet import worktree  # noqa: E402
+from gbfleet.scheduler import ShadowInput  # noqa: E402
+
+
+def _g(repo, *args):
+    return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def _pr(repo, name, files, base="HEAD"):
+    """A PR branch off `base` with `files`; the checkout is left where it was."""
+    here = _g(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    _g(repo, "checkout", "-q", "-b", name, base)
+    for path, text in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+    _g(repo, "add", "-A")
+    _g(repo, "commit", "-q", "-m", name)
+    sha = _g(repo, "rev-parse", "HEAD")
+    _g(repo, "checkout", "-q", here)
+    return sha
+
+
+def _refs(repo):
+    return (_g(repo, "for-each-ref", "--format=%(refname) %(objectname)"),
+            _g(repo, "worktree", "list", "--porcelain"))
+
+
+def _input(key, sha, paths, **kw):
+    return ShadowInput(key, sha, tuple(paths), kw.pop("depends_on", ()), **kw)
+
+
+#: The required checks of this toy repo: a.txt and b.txt each fit the budget alone, not both.
+#: bad.txt fails on its own.
+CHECK = ["sh", "-c", "test ! -e bad.txt && { test ! -e a.txt || test ! -e b.txt; }"]
+
+
+@pytest.fixture
+def shadow_repo(git_repo):
+    base = _g(git_repo, "rev-parse", "HEAD")
+    heads = {
+        "GRPH-1": _pr(git_repo, "pr/c", {"c.txt": "c\n"}),
+        "GRPH-2": _pr(git_repo, "pr/d", {"d.txt": "d\n"}),
+        "GRPH-3": _pr(git_repo, "pr/a", {"a.txt": "a\n"}),
+        "GRPH-4": _pr(git_repo, "pr/b", {"b.txt": "b\n"}),
+        "GRPH-5": _pr(git_repo, "pr/bad", {"bad.txt": "x\n"}),
+        "GRPH-6": _pr(git_repo, "pr/mig", {"backend/alembic/versions/0002_x.py": "rev\n"}),
+    }
+    return git_repo, base, heads
+
+
+def _verify(repo):
+    return lambda commit: worktree.verify_in_checkout(repo, commit, CHECK, timeout=60)
+
+
+def test_merge_tree_conflicts_answers_three_ways(shadow_repo):
+    repo, base, heads = shadow_repo
+    clash = _pr(repo, "pr/clash", {"c.txt": "other\n"})
+    assert worktree.merge_tree_conflicts(repo, heads["GRPH-1"], heads["GRPH-2"]) is False
+    assert worktree.merge_tree_conflicts(repo, heads["GRPH-1"], clash) is True
+    assert worktree.merge_tree_conflicts(repo, heads["GRPH-1"], "no-such-ref") is None
+
+
+def test_a_clean_pair_passes_in_shadow_and_approves_nothing(shadow_repo):
+    repo, base, heads = shadow_repo
+    before = _refs(repo)
+    pair = [_input("GRPH-1", heads["GRPH-1"], ["c.txt"], minutes=10.0, ready_since=100.0),
+            _input("GRPH-2", heads["GRPH-2"], ["d.txt"], minutes=12.0, ready_since=160.0)]
+    out = scheduler.evaluate_group(repo, base, pair, verify=_verify(repo),
+                                   read_head=heads.get, budget=3)
+    assert out["outcome"] == "passed" and out["attribution"] is None
+    step = out["steps"][0]
+    assert step["order"] == ["GRPH-1", "GRPH-2"]
+    assert step["heads"] == [heads["GRPH-1"], heads["GRPH-2"]] and step["base"] == base
+    files = _g(repo, "ls-tree", "--name-only", step["tree"]).split()
+    assert {"c.txt", "d.txt"} <= set(files)
+    assert out["cost"]["shadow_runs"] == 1 and out["cost"]["individual_runner_minutes"] == 22.0
+    assert out["cost"]["wait_to_form_seconds"] == 60.0 and out["cost"]["isolate_seconds"] is None
+    for key, value in scheduler.SHADOW_ONLY.items():
+        assert out[key] == value
+    assert _refs(repo) == before  # no branch, trunk, tag or worktree moved
+
+
+def test_a_pair_that_fails_only_together_is_the_combinations_failure(shadow_repo):
+    repo, base, heads = shadow_repo
+    before = _refs(repo)
+    pair = [_input("GRPH-3", heads["GRPH-3"], ["a.txt"]),
+            _input("GRPH-4", heads["GRPH-4"], ["b.txt"])]
+    out = scheduler.evaluate_group(repo, base, pair, verify=_verify(repo),
+                                   read_head=heads.get, budget=3)
+    assert out["outcome"] == "failed"
+    assert out["attribution"] == {"combination": ["GRPH-3", "GRPH-4"]}
+    assert [s["outcome"] for s in out["steps"]] == ["failed", "passed", "passed"]
+    assert out["cost"]["shadow_runs"] == 3 and out["cost"]["isolate_seconds"] is not None
+    assert out["rejects"] is False and out["merges"] is False
+    assert _refs(repo) == before
+
+
+def test_a_member_that_fails_alone_is_evidence_against_it_alone(shadow_repo):
+    repo, base, heads = shadow_repo
+    pair = [_input("GRPH-1", heads["GRPH-1"], ["c.txt"]),
+            _input("GRPH-5", heads["GRPH-5"], ["bad.txt"])]
+    out = scheduler.evaluate_group(repo, base, pair, verify=_verify(repo),
+                                   read_head=heads.get, budget=3)
+    assert out["attribution"] == {"members": ["GRPH-5"]}
+
+
+def test_a_split_past_the_budget_stops_unattributed(shadow_repo):
+    repo, base, heads = shadow_repo
+    pair = [_input("GRPH-3", heads["GRPH-3"], ["a.txt"]),
+            _input("GRPH-4", heads["GRPH-4"], ["b.txt"])]
+    out = scheduler.evaluate_group(repo, base, pair, verify=_verify(repo),
+                                   read_head=heads.get, budget=1)
+    assert out["outcome"] == "failed" and out["attribution"] is None
+    assert [s.get("reason") for s in out["steps"][1:]] == ["run budget spent"] * 2
+
+
+def test_an_alembic_revision_stays_under_the_hard_hold(shadow_repo):
+    repo, base, heads = shadow_repo
+    rows = [_input("GRPH-6", heads["GRPH-6"], ["backend/alembic/versions/0002_x.py"]),
+            _input("GRPH-1", heads["GRPH-1"], ["c.txt"]),
+            _input("GRPH-2", heads["GRPH-2"], ["d.txt"])]
+    groups, excluded = scheduler.shadow_groups(rows)
+    assert excluded == {"GRPH-6": "hard-held path backend/alembic/versions/0002_x.py"}
+    assert [[m.item for m in g] for g in groups] == [["GRPH-1", "GRPH-2"]]
+
+
+def test_coupled_and_ambiguous_inputs_are_excluded():
+    rows = [ShadowInput("GRPH-1", "a" * 40, ("x.py",), ()),
+            ShadowInput("GRPH-2", "b" * 40, ("x.py",), ()),           # shares x.py
+            ShadowInput("GRPH-3", "c" * 40, None, ()),                # paths unknown
+            ShadowInput("GRPH-4", "d" * 40, ("y.py",), None),         # deps unknown
+            ShadowInput("GRPH-5", "e" * 40, ("z.py",), ("GRPH-6",)),  # depends on a peer
+            ShadowInput("GRPH-6", "f" * 40, ("w.py",), ()),
+            ShadowInput("GRPH-7", "1" * 40, ("v.py",), (), coupled=True),
+            ShadowInput("GRPH-8", "2" * 40, ("u.py",), ("GRPH-99",)),  # outside: independent
+            ShadowInput("GRPH-9", "3" * 40, ("t.py",), ())]
+    groups, excluded = scheduler.shadow_groups(rows, size=2)
+    assert set(excluded) == {"GRPH-1", "GRPH-2", "GRPH-3", "GRPH-4", "GRPH-5", "GRPH-6",
+                             "GRPH-7"}
+    assert [[m.item for m in g] for g in groups] == [["GRPH-8", "GRPH-9"]]
+    with pytest.raises(ValueError):
+        scheduler.shadow_groups(rows, size=4)
+
+
+def test_a_moved_head_discards_the_result(shadow_repo):
+    repo, base, heads = shadow_repo
+    pair = [_input("GRPH-1", heads["GRPH-1"], ["c.txt"]),
+            _input("GRPH-2", heads["GRPH-2"], ["d.txt"])]
+    seen = []
+
+    def read_head(item):  # GRPH-2 is pushed to while the group runs
+        seen.append(item)
+        return "9" * 40 if item == "GRPH-2" and len(seen) > 2 else heads[item]
+
+    out = scheduler.evaluate_group(repo, base, pair, verify=_verify(repo),
+                                   read_head=read_head, budget=3)
+    assert out["outcome"] == "stale" and out["moved"] == ["GRPH-2"]
+    assert out["steps"] == [] and out["attribution"] is None
+    assert out["approves"] is False
+
+    # Moved before it starts: nothing runs at all.
+    calls = []
+    out = scheduler.evaluate_group(repo, base, pair, verify=lambda c: calls.append(c) or True,
+                                   read_head=lambda item: "9" * 40, budget=3)
+    assert out["outcome"] == "stale" and calls == []
+
+
+def test_the_budget_never_takes_a_required_checks_runner():
+    assert scheduler.shadow_budget(5, 3, max_runs=4) == 2
+    assert scheduler.shadow_budget(2, 3, max_runs=4) == 0
+    assert scheduler.shadow_budget(None, 0, max_runs=4) == 0
+    assert scheduler.shadow_budget(9, None, max_runs=4) == 0
+    assert scheduler.shadow_budget(9, 0, max_runs=4) == 4
+
+
+def test_the_experiment_leaves_the_seat_plan_and_report_shadow_only(shadow_repo):
+    repo, base, heads = shadow_repo
+    clusters = [{"items": ["GRPH-1"], "scopes": [A]}, {"items": ["GRPH-3"], "scopes": [B]}]
+    planned = scheduler.plan(clusters, SCOPES, live_n=0, max_workers=4, capacity=None)
+    rows = [_input("GRPH-1", heads["GRPH-1"], ["c.txt"], minutes=10.0, ready_since=0.0),
+            _input("GRPH-2", heads["GRPH-2"], ["d.txt"], minutes=10.0, ready_since=30.0),
+            _input("GRPH-3", heads["GRPH-3"], ["a.txt"], minutes=10.0, ready_since=0.0),
+            _input("GRPH-4", heads["GRPH-4"], ["b.txt"], minutes=10.0, ready_since=0.0),
+            _input("GRPH-6", heads["GRPH-6"], ["backend/alembic/versions/0002_x.py"])]
+    groups, excluded = scheduler.shadow_groups(rows)
+    budget = scheduler.shadow_budget(6, 2, max_runs=4)
+    results = [scheduler.evaluate_group(repo, base, g, verify=_verify(repo),
+                                        read_head=heads.get, budget=budget) for g in groups]
+    report = scheduler.shadow_report(results, excluded)
+    assert report["groups"] == 2 and report["passed"] == 1
+    assert report["combination_failures"] == [["GRPH-3", "GRPH-4"]]
+    assert report["member_failures"] == [] and report["stale_discarded"] == 0
+    assert report["excluded"] == {"GRPH-6": "hard-held path backend/alembic/versions/0002_x.py"}
+    assert report["individual_runner_minutes"] == 40.0
+    assert report["shadow_runner_minutes"] is not None and report["isolate_seconds"] is not None
+    assert report["wait_to_form_seconds"] == 30.0
+    for key, value in scheduler.SHADOW_ONLY.items():
+        assert report[key] == value
+    # Shadow work takes no seat and changes no decision the drain makes.
+    assert scheduler.plan(clusters, SCOPES, live_n=0, max_workers=4, capacity=None) == planned
+    assert len(planned.chosen) == 2

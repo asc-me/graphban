@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import time
 
+from . import github_budget
 from . import host_id as host_id_mod
 from . import observe
+from . import propose as propose_mod
 from . import worktree as wt_mod
 from .client import ObservationRefused
 
@@ -316,13 +318,53 @@ def remote_tip(repo):
     return tip
 
 
+def remote_behind(repo):
+    """`(head, sha) -> bool | None` for `DrainLeases(behind=…)` (GRPH-3059): is the remote tip
+    `sha` an ancestor of `head`, the last commit the lease holder reported? None when this
+    clone lacks either commit, so the ancestry cannot be read here."""
+    def behind(head: str, sha: str) -> bool | None:
+        return wt_mod.reaches(repo, head, sha)
+    return behind
+
+
+def continue_at(repo):
+    """`(branch, sha) -> str` for `DrainLeases(place=…)` (GRPH-3059): the commit this clone's
+    local `branch` is at once it was asked to be at `sha`, "" when there is no such ref.
+
+    Rework resumes the LOCAL branch when there is one. A clone whose ref is gone, or is older
+    than the commit the takeover continues from, would resume without that commit. The ref is
+    created or fast-forwarded only: one that holds other commits, or that a worktree has
+    checked out, is left where it is, and the answer says where that is.
+    """
+    def place(branch: str, sha: str) -> str:
+        ref = f"refs/heads/{branch}"
+        want = wt_mod._commit_sha(repo, sha)
+        if not want:
+            remote = wt_mod.remote_for(repo)
+            if remote:
+                wt_mod._bounded_git(["git", "fetch", "--quiet", remote, branch], repo)
+            want = wt_mod._commit_sha(repo, sha)
+        old = wt_mod._commit_sha(repo, ref)
+        if not want or old == want:
+            return old
+        if old and (not wt_mod.is_ancestor(repo, old, want)
+                    or wt_mod.worktree_holding(repo, branch) is not None):
+            return old
+        # Compare-and-swap: all zeros means "only if the ref still does not exist".
+        wt_mod._bounded_git(["git", "update-ref", ref, want, old or "0" * len(want)], repo)
+        return wt_mod._commit_sha(repo, ref)
+    return place
+
+
 def merged_landed(repo):
     """`(branch, head) -> bool | None` for `DrainLeases(landed=…)` (GRPH-2677).
 
     True when the branch's PR is MERGED and the remote head's tree is exactly the merge
-    commit's tree: the move carries nothing a person needs to look at, so a lapsed lease on
-    it is taken, not held. False when the forge could be read and the PR is not merged, or
-    the trees could be read and differ. None when any of it could not be read — an unread
+    commit's tree, or merging the head into the merge commit's first parent is clean and gives
+    exactly that tree (main moved before the squash, GRPH-2989): the move carries nothing a
+    person needs to look at, so a lapsed lease on it is taken, not held. False when the forge
+    could be read and the PR is not merged, or the trees could be read and the head carries
+    work the merge does not. None when any of it could not be read — an unread
     landing is not a landed one, and the hold stands.
 
     `head` is the last commit the lease holder reported: it tells this branch's PR apart from
@@ -358,7 +400,26 @@ def merged_landed(repo):
                                  f"{merge}^{{tree}}", check=False).strip()
         if not tip_tree or not merge_tree:
             return None
-        return tip_tree == merge_tree
+        if tip_tree == merge_tree:
+            return True
+        # Main may have moved between the head's last merge from trunk and the squash
+        # (GRPH-2989): the trees then differ by other work that landed first. The head has
+        # landed when merging it into the merge commit's first parent is clean and gives
+        # exactly the merge commit's tree.
+        parent = wt_mod._git(repo, "rev-parse", "--verify", "--quiet", f"{merge}^1",
+                             check=False).strip()
+        if not parent:
+            return None
+        proc = wt_mod._bounded_git(
+            ["git", "merge-tree", "--write-tree", parent, named.sha], repo)
+        if proc.returncode == 1:
+            return False  # conflicts: the head carries work the merge does not
+        if proc.returncode != 0:
+            return None
+        replayed = (proc.stdout.splitlines() or [""])[0].strip()
+        if not replayed:
+            return None
+        return replayed == merge_tree
 
     return landed
 
@@ -394,7 +455,9 @@ class CapabilityCache:
 
     Adapter names are joined on each read, so a change of adapter does not wait
     on the probe. A probe that raises replaces the cached extras: the last True
-    is not kept.
+    is not kept, with one exception (GRPH-3143). While the REST budget is held the
+    probe is not asked, so its None says nothing about the login: a `gh` confirmed
+    earlier in this run, and not refused since, stays declared until the reset.
     """
 
     def __init__(self, repo, *, interval: float = 50.0, clock=time.monotonic,
@@ -410,16 +473,39 @@ class CapabilityCache:
         self._known = False
         # Last `can_push` result. None is unread, which is not "cannot push".
         self.push: bool | None = None
+        # The last DECIDED `gh` reading, and the count of refused logins when it was taken.
+        self._gh: bool | None = None
+        self._losses = 0
+        #: Why `gh` could not be read at the last measurement; "" when it was read, or when
+        #: the last reading that was decided is "no". The merger says it in place of
+        #: "lacks gh", which is only true of a host that has none. None is not measured yet.
+        self.gh_unread: str | None = None
+
+    def _gh_now(self) -> bool:
+        """Whether this host declares `gh`, and why it could not be read when it was not."""
+        gh = _probe(self.gh_probe or wt_mod.gh_can_read_prs, self.repo)
+        self.gh_unread = ""
+        losses = github_budget.auth_losses()
+        if gh is not None:
+            self._gh, self._losses = gh, losses
+            return gh is True
+        if self._gh is True and self._losses != losses:
+            self._gh = False  # another `gh` call was refused the login since
+        if self._gh is False or not propose_mod.find():
+            return False
+        held = wt_mod.gh_hold(self.repo, limit="rest")
+        self.gh_unread = "this host's gh login could not be read" + (f": {held}" if held else "")
+        return self._gh is True and bool(held)
 
     def current(self, adapters=()) -> list[str]:
         self.probed = False
         moment = self.clock()
         if not self._known or moment - self._at >= self.interval:
-            gh = _probe(self.gh_probe or wt_mod.gh_can_read_prs, self.repo)
+            gh = self._gh_now()
             push = _probe(self.push_probe or wt_mod.can_push, self.repo)
             self.push = push
             extras: list[str] = []
-            if gh is True:
+            if gh:
                 extras.append("gh")
             if push is True:
                 extras.append("push")
@@ -439,7 +525,10 @@ class DrainLeases:
     supervisor's Graphban client (`post_cluster_lease`, `post_drain_host`); `tip(branch)` is how
     a moved branch is read (`remote_tip(repo)`), injectable so the decision is tested without git.
     `landed(branch, head)` is how a moved branch whose work already landed is read
-    (`merged_landed(repo)`, GRPH-2677): its PR merged and the head's tree the merge commit's.
+    (`merged_landed(repo)`, GRPH-2677/2989): its PR merged and the head's work in the merge commit.
+    `behind(head, sha)` is how a remote tip older than the reported head is told from a moved one
+    (`remote_behind(repo)`), and `place(branch, sha)` puts the local branch at the commit the
+    rework continues from (`continue_at(repo)`, both GRPH-3059).
     Every failure to reach the server fails CLOSED: a cluster whose lease was not granted is
     never seated, an unread remote tip never takes a lapsed lease, and an unread landing is
     not a landed one — the hold stands.
@@ -447,13 +536,15 @@ class DrainLeases:
 
     def __init__(self, client, *, drain: str, agent_id: str, host: str, tip,
                  clock=time.monotonic, state_dir=None, scopes: list[str] | None = None,
-                 landed=None):
+                 landed=None, behind=None, place=None):
         self.client = client
         self.drain = drain
         self.agent_id = agent_id
         self.host = host
         self.tip = tip
         self.landed_probe = landed
+        self.behind_probe = behind
+        self.place = place
         self.clock = clock
         # Where this machine's host id is saved (GRPH-2596). None keeps the id in memory
         # only, so a unit test that never passes a directory does not write ~/.config.
@@ -474,6 +565,10 @@ class DrainLeases:
         self._kept_at = 0.0
         self._kept_key: tuple | None = None
         self._said: dict[str, str] = {}
+        #: The remote tip `moved` last read per branch (GRPH-2990).
+        self._tips: dict[str, str | None] = {}
+        #: Why the last `acquire` got no answer; "" when it got one (GRPH-2816).
+        self.unread = ""
 
     def _say(self, key: str, event: str, detail: str, **kw) -> None:
         """Once per change per key: the loop polls every second (the GRPH-817 rule)."""
@@ -488,10 +583,13 @@ class DrainLeases:
             got = self.client.post_cluster_lease(agent_id=self.agent_id, drain=self.drain,
                                                  items=items, host=self.host, **limited, **kw)
         except Exception as exc:  # noqa: BLE001 — unread is not granted
+            # GRPH-2816. No status is no answer; a 4xx is one, and repeats for ever.
+            self.unread = str(exc) if getattr(exc, "status", None) is None else ""
             self._say("unread", "cluster_lease_unread",
                       f"cluster lease on drain {self.drain!r} not read ({exc}); "
                       "seating nothing until it answers")
             return None
+        self.unread = ""
         self._said.pop("unread", None)
         return got if isinstance(got, dict) else None
 
@@ -506,11 +604,52 @@ class DrainLeases:
             return None
         if not known:
             return None
+        self._tips[branch] = sha
         if sha is None:
             return False
         if not head:
             return True
         return not _same_commit(sha, head)
+
+    def behind(self, branch: str, head: str | None) -> bool | None:
+        """Whether the tip `moved` just read is an ancestor of `head` (GRPH-3059): the dead host
+        reported a commit it never pushed, so the remote carries nothing new. None when the
+        ancestry cannot be read — no probe, one that raised, or a commit this clone lacks. An
+        unread ancestry is not an ancestor."""
+        sha = self._tips.get(branch)
+        if self.behind_probe is None or not sha or not head:
+            return None
+        try:
+            got = self.behind_probe(head, sha)
+        except Exception:  # noqa: BLE001 — an unread ancestry is not an ancestor
+            return None
+        return got if isinstance(got, bool) else None
+
+    def _placed(self, branch: str, sha: str) -> str:
+        """Put the local branch where the takeover continues from, and say where it is."""
+        if self.place is None:
+            return ""
+        try:
+            at = self.place(branch, sha)
+        except Exception as exc:  # noqa: BLE001 — the lease is granted either way
+            return f"; local {branch} could not be put at {sha[:12]} ({exc})"
+        if at and _same_commit(at, sha):
+            return f"; rework continues from {at[:12]}"
+        return (f"; local {branch} is left at {at[:12]}, not {sha[:12]}" if at
+                else f"; {sha[:12]} could not be read into this clone")
+
+    def known_tip(self, branch: str, commits) -> str | None:
+        """The branch tip `moved` just read when it is one of `commits` — what gbfleet recorded
+        on the item that owns the branch (GRPH-2990) — else None. A lease that lapsed while
+        the same drain's child kept building and pushing moves the branch only to commits the
+        ledger already knows; that move is the item's own work, not a stranger's push."""
+        sha = self._tips.get(branch)
+        if not sha:
+            return None
+        for c in commits or ():
+            if isinstance(c, str) and _same_commit(sha, c):
+                return sha
+        return None
 
     def landed(self, branch: str, head: str | None) -> bool | None:
         """Whether a moved branch's work already landed (GRPH-2677): its PR merged and the
@@ -533,6 +672,7 @@ class DrainLeases:
 
     def acquire(self, seed: str, items: list[str]) -> bool:
         """Lease the cluster `items` (seated under `seed`) for this host. True when granted."""
+        self.unread = ""
         if self.id_blocked:
             return False
         # GRPH-2599. The call. An explicit list without `push` seats nothing,
@@ -570,7 +710,14 @@ class DrainLeases:
         branches = sorted({(str(x.get("branch") or ""), x.get("head") or None,
                             str(x.get("host") or "another host"),
                             str(x.get("lapsed_at") or "")) for x in lapsed})
+        # GRPH-2990. The commits gbfleet recorded on the items that own each branch.
+        recorded: dict[str, set[str]] = {}
+        for x in lapsed:
+            recorded.setdefault(str(x.get("branch") or ""), set()).update(
+                str(c) for c in x.get("known_commits") or [] if c)
         landed_branches: list[str] = []
+        own_branches: list[tuple[str, str]] = []
+        behind_branches: list[tuple[str, str]] = []
         for branch, head, host, lapsed_at in branches:
             moved = self.moved(branch, head)
             if moved is None:
@@ -579,6 +726,27 @@ class DrainLeases:
                           "not be read on the remote; not taken until it can be", item=seed)
                 return False
             if moved:
+                # GRPH-3059. The holder died before it pushed: the remote is at an older
+                # commit of the same branch. Nothing was pushed, so nobody has to look.
+                if head and self.behind(branch, head) is True:
+                    if (branch, head) not in behind_branches:
+                        behind_branches.append((branch, head))
+                    self._say(f"behind:{seed}:{branch}", "cluster_lapse_remote_behind",
+                              f"{seed}: host {host}'s lease lapsed, and its branch {branch} on "
+                              f"the remote, at {self._tips[branch][:12]}, is behind the "
+                              f"reported head {head[:12]}; nothing was pushed since", item=seed)
+                    continue
+                # GRPH-2990. A tip the ledger recorded as this item's own commit is known
+                # work: the lease lapsed while its child kept building. Taken over, from it.
+                own = self.known_tip(branch, recorded.get(branch))
+                if own:
+                    if (branch, own) not in own_branches:
+                        own_branches.append((branch, own))
+                    self._say(f"own:{seed}:{branch}", "cluster_lapse_own_commits",
+                              f"{seed}: host {host}'s branch {branch} moved after its cluster "
+                              f"lease lapsed, to {own[:12]}, a commit gbfleet recorded on the "
+                              "item; taken over from that tip", item=seed)
+                    continue
                 # GRPH-2677. A move whose work already landed — the branch's PR merged and
                 # the head's tree the merge commit's — carries nothing a person must look at.
                 if self.landed(branch, head) is True:
@@ -602,12 +770,21 @@ class DrainLeases:
         took = self._ask(items, takeover=True)
         if took is not None and took.get("granted"):
             self.held[seed] = items
-            branch_note = (
-                f"the moved branch {', '.join(landed_branches)} already landed (PR merged, "
-                "identical tree)" if landed_branches else "its branch did not move")
+            notes = []
+            if landed_branches:
+                notes.append(f"the moved branch {', '.join(landed_branches)} already landed "
+                             "(PR merged, identical tree)")
+            if own_branches:
+                notes.append("the branch moved only to its own recorded commit "
+                             + ", ".join(f"{b} at {sha[:12]}" for b, sha in own_branches))
+            if behind_branches:
+                notes.append("the remote is behind the reported head "
+                             + ", ".join(f"{b} at {sha[:12]}" for b, sha in behind_branches))
+            placed = "".join(self._placed(b, sha) for b, sha in own_branches + behind_branches)
+            branch_note = "; ".join(notes) or "its branch did not move"
             observe.emit("cluster_taken_over", item=seed,
                          detail=f"{seed}: host {branches[0][2]}'s cluster lease lapsed and "
-                                f"{branch_note}; this host builds it")
+                                f"{branch_note}; this host builds it{placed}")
             return True
         return False
 

@@ -26,6 +26,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from gban.output import Output, Problem, Step, rows
+
 SKILL = "graphban-rules-import"
 
 #: The prose sources (P92 D1). Kept in step with `app.services.import_runs.is_prose`.
@@ -186,31 +188,36 @@ BUCKET_WORDS = {"proposed": "proposed", "external": "EXTERNAL", "gap": "guidance
                 "notice": "notice"}
 
 
-def import_summary(run: dict, prog: str = "gban") -> str:
+def _in_your_agent(run: dict) -> Step:
+    return Step(invocation(run), "in your own agent (any harness with the Graphban MCP "
+                                 "server): it reads the prose sources")
+
+
+def import_summary(run: dict, prog: str = "gban") -> Output:
     """The run's report in three buckets, unread sources first, refusals named."""
     unread = run.get("sources_unread") or []
     findings = run.get("findings") or []
-    lines = [f"{prog}: import run {run.get('id')} at {str(run.get('commit'))[:12]}: "
-             f"{len(findings)} findings, {len(unread)} unread"
-             + ("" if run.get("clean") else " (not clean)")]
-    lines += [f"     unread  {s.get('path')}: {s.get('reason') or ''}".rstrip(": ")
+    result = (f"{prog}: import run {run.get('id')} at {str(run.get('commit'))[:12]}: "
+              f"{len(findings)} findings, {len(unread)} unread"
+              + ("" if run.get("clean") else " (not clean)"))
+    lines = [f"unread  {s.get('path')}: {s.get('reason') or ''}".rstrip(": ")
               for s in unread]
     for b in ("proposed", "external", "gap"):
         for f in (x for x in findings if x.get("bucket") == b):
             tag = BUCKET_WORDS[b]
             what = f.get("label") or (f.get("proposal") or {}).get("rule_id") or ""
-            lines.append(f"     {tag:<14}  {f.get('stage')}: {what} — {f.get('quote')}"
+            lines.append(f"{tag:<14}  {f.get('stage')}: {what} — {f.get('quote')}"
                          + (f"  REFUSED: {f['refused']}" if f.get("refused") else ""))
-    lines += [f"     {'notice':<14}  {f.get('label')}: {f.get('text')}"
+    lines += [f"{'notice':<14}  {f.get('label')}: {f.get('text')}"
               for f in findings if f.get("bucket") == "notice"]
-    if any(s.get("reader") == "agent" for s in unread):
-        lines += ["     prose is read by your own agent (any harness with the Graphban MCP "
-                  "server):", f"       {invocation(run)}"]
-    lines.append("     nothing is adopted here: a person adopts the batch from the run's report "
+    lines.append("nothing is adopted here: a person adopts the batch from the run's report "
                  "on the Rules page; a notice is shown, never acted on.")
-    if failed(run):
-        lines.append("     NOT CLEAN: a source went unread or a finding was refused.")
-    return "\n".join(lines)
+    problems = [Problem("NOT CLEAN: a source went unread or a finding was refused.",
+                        "fix each source marked unread or REFUSED below, then import again")
+                ] if failed(run) else []
+    return Output(result=result, problems=problems, details=rows(lines),
+                  next=[_in_your_agent(run)] if any(s.get("reader") == "agent" for s in unread)
+                  else [])
 
 
 def failed(run: dict) -> bool:
@@ -225,17 +232,14 @@ def invocation(run: dict) -> str:
     return (f"/{SKILL} import_run={run.get('id')} commit={run.get('commit')}")
 
 
-def summary(run: dict, prog: str = "gban") -> str:
+def summary(run: dict, prog: str = "gban") -> Output:
     unread = run.get("sources_unread") or []
     head = (f"{prog}: import run {run.get('id')} at {str(run.get('commit'))[:12]}: "
             f"{len(unread)} prose sources, all unread until an agent reads them")
-    lines = [head]
-    lines += [f"     unread  {s.get('path')}" for s in unread]
-    lines += ["     in your agent (any harness with the Graphban MCP server), run:",
-              f"       {invocation(run)}",
-              ("     it files through `propose_rule` with that run; a person adopts the batch "
-               "from the run's report.")]
-    return "\n".join(lines)
+    lines = [f"unread  {s.get('path')}" for s in unread]
+    lines.append("your agent files through `propose_rule` with that run; a person adopts the "
+                 "batch from the run's report.")
+    return Output(result=head, details=rows(lines), next=[_in_your_agent(run)])
 
 
 def _cli_version() -> str:

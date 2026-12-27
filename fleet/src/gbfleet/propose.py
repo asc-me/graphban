@@ -1,8 +1,14 @@
-"""Propose a reaped branch for merge (GRPH-804).
+"""Propose a pushed branch for merge (GRPH-804, GRPH-2758).
 
 The other half of "done does not mean merged". GRPH-798 made the supervisor HOLD an item whose
 dependency's commit is not in the base; this is what makes that hold clear on its own, because
 nothing in the loop ever proposed the merge.
+
+The same draft is opened when a running child pushes its own branch while it still holds
+the claim (GRPH-2758). CI runs on a pull request, so waiting until reap left a migration
+item unable to collect `suite_green` until the child had already exited. Reap still
+proposes a child that never pushed, and a branch this already opened reads "already
+proposed" rather than a sibling.
 
 Reported from super-arc: SA-417 reached `done` with its commit only on `origin/gb/p11-m1-4`,
 while SA-416 — which only reached `review` — did have a PR. **The more complete item is the one
@@ -47,6 +53,11 @@ class Proposed:
     ok: bool = False
     skipped: bool = False
     reason: str = ""
+    #: GRPH-2834. Set when this PR was opened for a branch whose earlier PR had already
+    #: MERGED: "#<number> (<url>)" of that merged PR. Rework pushed after a bounce that
+    #: landed once the PR merged is the case it names: the reviewed work is on the trunk,
+    #: and this PR carries only what came after it.
+    merged_before: str = ""
 
 
 def find() -> str:
@@ -67,19 +78,192 @@ def _call_limit(args: tuple[str, ...]) -> str:
     return "graphql"
 
 
+#: GRPH-2872 (P136 Origin). A repository whose remote is on this host named Origin as its
+#: source of truth. Neither GitHub nor `gh` is called for it; with no Origin installation the
+#: call fails here, before `gh`. A mirror whose remote is still on github.com stays on `gh`.
+ORIGIN_HOST = "cursor.com"
+ORIGIN_NO_INSTALLATION = "origin_no_installation"
+
+
+def _git_config(repo: Path) -> Path | None:
+    """The config file of the repository at `repo`, read off disk (no `git` call, so a
+    stubbed `subprocess.run` sees only the `gh` argv it expects). A worktree's `.git` is a
+    file naming its gitdir; that gitdir's `commondir` holds the shared config."""
+    dot = Path(repo) / ".git"
+    try:
+        if dot.is_file():
+            text = dot.read_text(encoding="utf-8", errors="replace").strip()
+            if not text.startswith("gitdir:"):
+                return None
+            gitdir = Path(text[len("gitdir:"):].strip())
+            if not gitdir.is_absolute():
+                gitdir = (Path(repo) / gitdir).resolve()
+            common = gitdir / "commondir"
+            if common.is_file():
+                rel = common.read_text(encoding="utf-8", errors="replace").strip()
+                gitdir = (gitdir / rel).resolve() if rel else gitdir
+            config = gitdir / "config"
+        elif dot.is_dir():
+            config = dot / "config"
+        else:
+            return None
+        return config if config.is_file() else None
+    except OSError:
+        return None
+
+
+def remote_url(repo: Path, remote: str = "origin") -> str:
+    """`remote`'s url in the repository at `repo`, read off disk; "" when unknown."""
+    config = _git_config(repo)
+    if config is None:
+        return ""
+    try:
+        lines = config.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    section = ""
+    want = f'[remote "{remote}"]'
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith("["):
+            section = line
+            continue
+        if section != want or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.strip().lower() == "url":
+            return value.strip()
+    return ""
+
+
+def remote_host(repo: Path, remote: str = "origin") -> str:
+    """The host of `remote`'s url in the repository at `repo`, lowercased; "" when unknown.
+
+    `https://cursor.com/codebase/x`, `git@cursor.com:codebase/x` and
+    `ssh://git@cursor.com:22/codebase/x` all answer `cursor.com`.
+    """
+    config = _git_config(repo)
+    if config is None:
+        return ""
+    try:
+        lines = config.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    section = ""
+    want = f'[remote "{remote}"]'
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith("["):
+            section = line
+            continue
+        if section != want or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.strip().lower() != "url":
+            continue
+        m = re.match(r"^(?:[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)|(?:[^@/]*@)?([^/:]+):)",
+                     value.strip(), re.IGNORECASE)
+        return (m.group(1) or m.group(2)).lower() if m else ""
+    return ""
+
+
+def on_gitlab(repo: Path) -> bool:
+    """True when `repo`'s remote is on a GitLab host (GRPH-2862). The forge calls of the
+    merge path ask this and go to `gitlab_remote` instead of `gh`; every gate around them
+    is the same code for both forges."""
+    from . import gitlab_remote
+    return gitlab_remote.remote(repo) is not None
+
+
+def origin_refusal(repo: Path) -> subprocess.CompletedProcess | None:
+    """A failed answer, made without running `gh`, when `repo` is an Origin repository.
+
+    This box has no Origin client and holds no Origin installation, so the call cannot be
+    made; it is never handed to `gh`, which would fail inside GitHub with a misleading
+    error. None for any other remote — a GitHub mirror of an Origin repository included."""
+    if remote_host(repo) != ORIGIN_HOST:
+        return None
+    return subprocess.CompletedProcess(
+        ["gh"], 1, "",
+        f"{ORIGIN_NO_INSTALLATION}: this repository's remote is on {ORIGIN_HOST} (Origin); "
+        "no Origin installation is held, so neither GitHub nor gh was called\n")
+
+
 def _gh(repo: Path, *args: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
     # GRPH-2633. The identity's budget gates every gh call: while a rate limit holds the
     # budget this call draws on, no real call is made before the reset — the answer reads
     # as the same limit, so the caller waits exactly as it would on a real one. A call that
     # dies on the limit records one event naming the limit, the identity and the reset.
-    from . import github_rate
+    from . import github_budget, github_rate, github_token
+    # GRPH-2872. Origin is refused first: the rate gate may itself ask `gh` who it is.
+    refused = origin_refusal(repo)
+    if refused is not None:
+        return refused
+    # GRPH-2862. A GitLab remote is never `gh`'s: each MR goes through the GitLab
+    # connector with the installation holder's token (`gitlab_remote`).
+    from . import gitlab_remote
+    refused = gitlab_remote.refusal(repo)
+    if refused is not None:
+        return refused
+    # GRPH-2874. A GitHub holder that gave no token is not replaced by the person's login:
+    # the call answers the holder's refusal without running (before the rate gate, which
+    # may itself ask `gh` who it is).
+    refused = github_token.refused_gh(args)
+    if refused is not None:
+        return refused
     blocked = github_rate.gate(repo, limit=_call_limit(args))
     if blocked is not None:
         return blocked
+    # GRPH-2632. While the box's App token is in use it is the credential this call acts
+    # as (GH_TOKEN outranks the host's stored gh login); None keeps the person's login.
     done = subprocess.run(["gh", *args], cwd=str(repo), capture_output=True, text=True,
-                          timeout=timeout)
+                          timeout=timeout, env=github_token.env())
     github_rate.note(done, repo=repo)
+    github_budget.note_call(args)
+    github_budget.note_result(done)
+    from . import github_pulls
+    if github_pulls.is_write(args):
+        # GRPH-2828. A write may have moved the PR a reused read describes.
+        github_pulls.clear()
     return done
+
+
+def _pr_view(repo: Path, selector: str, fields: str,
+             timeout: float = 60.0) -> subprocess.CompletedProcess:
+    """`gh pr view <selector> --json <fields>`, read over REST (GRPH-2828).
+
+    The same JSON, from the REST `core` quota instead of the shared GraphQL allowance,
+    and reused within one cycle.
+    """
+    from . import github_pulls
+    return github_pulls.view(repo, selector, fields, _gh, timeout=timeout)
+
+
+def _pr_list_head(repo: Path, branch: str, fields: str, limit: int = 20,
+                  timeout: float = 60.0) -> subprocess.CompletedProcess:
+    """`gh pr list --head <branch> --state all --json <fields>`, over REST (GRPH-2828)."""
+    from . import github_pulls
+    return github_pulls.list_head(repo, branch, fields, _gh, limit=limit, timeout=timeout)
+
+
+def _read_rate_limited(done: subprocess.CompletedProcess) -> bool:
+    """True when a read died on a GitHub rate limit, GraphQL or REST (GRPH-2828).
+
+    The reads moved to REST, whose limit line is `API rate limit exceeded for ...`; the
+    GraphQL sentence alone no longer covers them. Not "no such PR" either way.
+    """
+    if done.returncode == 0:
+        return False
+    return _graphql_rate_limited(done) or rest_rate_limited(_gh_text(done))
+
+
+def rest_rate_limited(text: str) -> bool:
+    """True when the text carries REST's primary or secondary limit sentence."""
+    for line in (text or "").splitlines():
+        low = line.lower()
+        if "api rate limit exceeded" in low or "secondary rate limit" in low:
+            return True
+    return False
 
 
 def _gh_text(done: subprocess.CompletedProcess) -> str:
@@ -212,6 +396,9 @@ def is_rate_limit_hold(text: str) -> bool:
     # `github_rate_limited` was gutted, and the item would not be blocked.
     if github_rate_limited(text):
         return True
+    # GRPH-2828: the status reads are REST now, and their limit says it in REST's words.
+    if text.startswith(GH_RATE_LIMITED) and rest_rate_limited(text):
+        return True
     low = text.lower()
     if "rest create failed:" in low:
         detail = low.split("rest create failed:", 1)[1]
@@ -271,16 +458,27 @@ def _existing(repo: Path, branch: str) -> tuple[str, str]:
 
     Any other failure is `("", "")` — the "no open PR" `existing` has always returned.
     `propose` must not treat the rate-limit line as that (GRPH-1752).
+
+    Only an OPEN PR is an answer (GRPH-2834). `gh pr view <branch>` falls back to the
+    branch's closed or merged PR when none is open, and reading that as "already
+    proposed" left rework pushed after a merge with no PR and no CI. A row that does not
+    say its state is the pre-GRPH-2834 answer and still counts.
     """
-    done = _gh(repo, "pr", "view", branch, "--json", "url")
-    if _graphql_rate_limited(done):
+    done = _pr_view(repo, branch, "url,state")
+    if _read_rate_limited(done):
         return "", _rate_limit_line(done)
     if done.returncode != 0:
         return "", ""
     try:
-        return str(json.loads(done.stdout or "{}").get("url") or ""), ""
+        row = json.loads(done.stdout or "{}")
     except ValueError:
         return "", ""
+    if not isinstance(row, dict):
+        return "", ""
+    state = str(row.get("state") or "").upper()
+    if state and state != "OPEN":
+        return "", ""
+    return str(row.get("url") or ""), ""
 
 
 #: A check-rollup entry that counts as passing. Anything else (pending, failed, cancelled)
@@ -426,8 +624,7 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
     if not branch or not find():
         return "unknown", "", ""
     try:
-        done = _gh(repo, "pr", "view", branch, "--json",
-                   "headRefOid,baseRefName,statusCheckRollup")
+        done = _pr_view(repo, branch, "headRefOid,baseRefName,statusCheckRollup")
     except (OSError, subprocess.SubprocessError):
         return "unknown", "", ""
     if done.returncode != 0:
@@ -558,9 +755,9 @@ def pr_head_state(repo: Path, branch: str) -> PrHead:
     if not branch or not find():
         return PrHead(False)
     try:
-        done = _gh(repo, "pr", "view", branch, "--json",
-                   "mergeable,mergeStateStatus,headRefOid,baseRefName,"
-                   "statusCheckRollup,commits,updatedAt")
+        done = _pr_view(repo, branch,
+                        "mergeable,mergeStateStatus,headRefOid,baseRefName,"
+                        "statusCheckRollup,commits,updatedAt")
     except (OSError, subprocess.SubprocessError):
         return PrHead(False)
     if done.returncode != 0:
@@ -665,6 +862,9 @@ def existing_any(repo: Path, branch: str) -> dict:
     #643 for one item. A closed or merged PR is still this branch's PR: update it, or say
     why not — do not open another.
     """
+    if on_gitlab(repo):
+        from . import gitlab_remote
+        return gitlab_remote.existing_any(repo, branch)
     return _existing_any(repo, branch)[0]
 
 
@@ -779,9 +979,8 @@ def _existing_any(repo: Path, branch: str, head: str = "",
     A closed or merged PR from an earlier branch that only shares this name is skipped
     (GRPH-2221, GRPH-2239); see `_not_this_branch`.
     """
-    done = _gh(repo, "pr", "list", "--head", branch, "--state", "all",
-               "--json", "url,state,number,headRefOid", "--limit", "20")
-    if _graphql_rate_limited(done):
+    done = _pr_list_head(repo, branch, "url,state,number,headRefOid", limit=20)
+    if _read_rate_limited(done):
         return {}, _rate_limit_line(done)
     if done.returncode != 0:
         return {}, ""
@@ -808,6 +1007,9 @@ def _existing_any(repo: Path, branch: str, head: str = "",
         "url": str(row.get("url") or ""),
         "state": str(row.get("state") or "").upper(),
         "number": row.get("number"),
+        # The merged head, so a branch that has moved past it can open a new PR
+        # instead of treating the merged one as this head's (GRPH-2776).
+        "head": str(row.get("headRefOid") or ""),
     }, ""
 
 
@@ -822,7 +1024,21 @@ def _listed_checked(repo: Path, state: str, fields: str) -> tuple[list[dict], st
     A listing that cannot be read still answers [] to callers of `open_prs` /
     `merged_prs`. The line is how `propose` tells "GitHub said nothing" from "GitHub
     refused to say", and only the second one stops a create.
+
+    The merged listing is the one every cycle re-read in full over GraphQL (GRPH-2635).
+    It is a conditional REST GET: a 304 costs no quota and returns the rows already read.
     """
+    if state in ("merged", "open"):
+        # GRPH-2828: the open listing too. Both are conditional REST GETs.
+        from . import github_budget
+
+        def _run(argv, timeout=120.0):
+            return _gh(repo, *argv[1:], timeout=timeout)
+
+        rows, line = github_budget.listing(repo, state, fields, 200, run=_run)
+        if line:
+            return [], line
+        return rows or [], ""
     done = _gh(repo, "pr", "list", "--state", state, "--limit", "200", "--json", fields)
     if _graphql_rate_limited(done):
         return [], _rate_limit_line(done)
@@ -849,7 +1065,12 @@ def open_prs_for_item(repo: Path, item_id: str) -> list[str]:
     [] — the receipts already in hand — not "the item has no other PR".
     """
     urls: list[str] = []
-    for pr in open_prs(repo):
+    if on_gitlab(repo):
+        from . import gitlab_remote
+        rows = gitlab_remote.open_requests(repo)
+    else:
+        rows = open_prs(repo)
+    for pr in rows:
         if not _carries_item(pr, item_id):
             continue
         url = str(pr.get("url") or "").strip()
@@ -896,6 +1117,43 @@ def _carries_item(pr: dict, item: str) -> bool:
     return _names(str(pr.get("title") or ""), item)
 
 
+def _commit_of(repo: Path, ref: str) -> str:
+    """The commit `ref` names, or "" when this clone cannot resolve it."""
+    if not ref:
+        return ""
+    try:
+        done = subprocess.run(
+            ["git", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
+            cwd=str(repo), capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if done.returncode != 0:
+        return ""
+    return (done.stdout or "").strip()
+
+
+def _moved_past_merged(repo: Path, branch: str, prior: dict, head: str) -> bool:
+    """True when this branch's tip is a different commit from the merged PR's head.
+
+    GRPH-2776. A merged PR whose head is this tip is still that head's PR: another
+    PR for the same commit is the defect (GRPH-1031, GRPH-1709). A branch that
+    continued after the merge — new commits on the same name — has no PR for the
+    new tip, and treating the merged one as its PR is how the item sat in review
+    with nothing for CI to run on.
+    """
+    merged = _oid(str(prior.get("head") or ""))
+    # No recorded head: this is the pre-GRPH-2776 answer (the merged PR stands).
+    # Do not ask git first — a lookup with nothing to compare against is not
+    # "the tip moved", and callers that stub `gh` do not answer `git`.
+    if not merged:
+        return False
+    tip = _oid(head) or _oid(_commit_of(repo, branch))
+    if not tip:
+        return False
+    return not same_commit(merged, tip)
+
+
 def _oid(value: str) -> str:
     """A hex commit id, or "". Anything else must not be interpolated into a compare URL."""
     text = str(value or "").strip().lower()
@@ -915,7 +1173,7 @@ def _keeper_head(repo: Path, number: int) -> str:
     if not number:
         return ""
     try:
-        done = _gh(repo, "pr", "view", str(number), "--json", "headRefOid")
+        done = _pr_view(repo, str(number), "headRefOid")
     except (OSError, subprocess.SubprocessError):
         return ""
     if done.returncode != 0:
@@ -1020,13 +1278,16 @@ def _html_url(done: subprocess.CompletedProcess) -> str:
 
 
 def _opened(repo: Path, branch: str, url: str,
-            items: tuple[str, ...] | list[str]) -> Proposed:
+            items: tuple[str, ...] | list[str], merged_before: str = "") -> Proposed:
     """A PR exists at `url`. Older drafts of the same item are superseded (GRPH-1396)."""
     by = f"#{_pr_number(url)}" if _pr_number(url) else url
     for item in items:
         close_item_prs(repo, item, url, comment=f"Superseded by {by}",
                        older_drafts_only=True)
-    return Proposed(branch=branch, url=url, ok=True)
+    reason = (f"opened for commits beyond merged PR {merged_before}"
+              if merged_before else "")
+    return Proposed(branch=branch, url=url, ok=True, reason=reason,
+                    merged_before=merged_before)
 
 
 def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
@@ -1039,20 +1300,34 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
 
     A branch whose head already has a PR — open, closed, or merged — is not given a
     sibling (GRPH-1031). Open: the push already updated it. Closed: reopen, or say why
-    not. Merged: say so; another PR for the same head is the defect. The merged half is asked
-    twice, by branch and then by COMMIT (GRPH-1709): a branch-keyed answer is "" whenever
-    `gh` did not exit zero, and which head landed is a fact about a commit, not about a ref.
+    not. Merged at this tip: say so; another PR for the same head is the defect. Merged
+    at an earlier tip, with new commits on the branch: open a PR for the new tip
+    (GRPH-2776). The merged half is asked twice, by branch and then by COMMIT
+    (GRPH-1709): a branch-keyed answer is "" whenever `gh` did not exit zero, and which
+    head landed is a fact about a commit, not about a ref.
 
     A GraphQL rate limit is not "no PR" (GRPH-1752). A lookup that dies on that text
     returns not-ok and does not create. `gh pr create` dying on it opens the same draft
     through the REST pulls endpoint. Any other create failure is reported as before.
     """
+    refused = origin_refusal(repo)
+    if refused is not None:
+        # GRPH-2872. Origin before `gh`: a missing `gh` is not why an Origin branch was
+        # not proposed, and `gh` is never the client for it.
+        return Proposed(branch=branch, skipped=True,
+                        reason=f"nothing proposed {branch}: {refused.stderr.strip()}")
+    from . import gitlab_remote
+    if gitlab_remote.remote(repo) is not None:
+        # GRPH-2862. GitLab before `gh`: the holder's token opens or updates the merge
+        # request, and a missing token is named, not handed to `gh`.
+        return gitlab_remote.propose(repo, branch, base, title=title, body=body)
     if not find():
         return Proposed(branch=branch, skipped=True,
                         reason=f"gh is not installed, so nothing proposed {branch}. {INSTALL}")
     if not base:
         return Proposed(branch=branch, skipped=True,
                         reason="no base branch to propose against")
+    merged_before = ""
     try:
         already, limited = _existing(repo, branch)
         if limited:
@@ -1067,7 +1342,10 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
             state = prior.get("state") or ""
             url = prior.get("url") or ""
             number = prior.get("number")
-            if state == "MERGED":
+            # GRPH-2776. The merged PR covers this tip only when the tip IS that
+            # head. New commits on the branch need their own PR.
+            moved = state == "MERGED" and _moved_past_merged(repo, branch, prior, head)
+            if state == "MERGED" and not moved:
                 return Proposed(
                     branch=branch, url=url, skipped=True,
                     reason=f"head already merged as PR #{number}; not opening a sibling",
@@ -1085,9 +1363,14 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                     branch=branch, url=url, skipped=True,
                     reason=f"branch already has closed PR #{number}; not opening a sibling",
                 )
-            if url:
+            if url and state == "OPEN":
                 return Proposed(branch=branch, url=url, skipped=True,
                                 reason="already proposed")
+            # `moved`: the merged PR is an earlier tip. Fall through and open one
+            # for the commits it does not carry, and say which PR merged before it
+            # (GRPH-2834).
+            if moved:
+                merged_before = f"#{number} ({url})" if number else url
         if head:
             # GRPH-1396: another branch whose open PR already carries this commit (a salvage
             # of a stopped child, a re-reap). A second PR for the same commit is the defect.
@@ -1138,7 +1421,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
             if rest.returncode == 0:
                 url = _html_url(rest)
                 if url:
-                    return _opened(repo, branch, url, items)
+                    return _opened(repo, branch, url, items, merged_before)
                 return Proposed(
                     branch=branch,
                     reason="gh pr create rate limited; REST create reported success without a URL")
@@ -1167,7 +1450,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                 if line.strip().startswith("http")), "")
     if url:
         # GRPH-1396: this attempt replaces older drafts of the same item.
-        return _opened(repo, branch, url, items)
+        return _opened(repo, branch, url, items, merged_before)
     return Proposed(branch=branch, reason="gh reported success without a URL")
 
 
@@ -1306,7 +1589,8 @@ def replay_onto(repo: Path, base: str, commits: list[str], *,
                         f"{tail[-1][:160] if tail else added.returncode}")
         for sha in commits:
             picked = subprocess.run(
-                ["git", "-c", "commit.gpgsign=false", "cherry-pick", "--ff", sha],
+                ["git", "-c", "commit.gpgsign=false", "cherry-pick", "--ff", "--allow-empty",
+                 sha],
                 cwd=str(wt), capture_output=True, text=True, env=env)
             if picked.returncode != 0:
                 subprocess.run(["git", "cherry-pick", "--abort"], cwd=str(wt),
@@ -1729,6 +2013,11 @@ def _pr_field_url(pr) -> str:
     return ""
 
 
+def _is_pr_url(url: str) -> bool:
+    """A pull request URL (GitHub) or a merge request URL (GitLab, GRPH-2862)."""
+    return "/pull/" in url or "/-/merge_requests/" in url
+
+
 def pr_selector(item: dict) -> str:
     """What to hand `gh pr view`: the item's PR if it names one, else the PR receipt the
     supervisor wrote when it proposed the item's branch, else the LATEST PR receipt, else
@@ -1760,7 +2049,7 @@ def pr_selector(item: dict) -> str:
         if not isinstance(e, dict) or e.get("kind") != "url":
             continue
         url = str(e.get("url") or "").strip()
-        if "/pull/" not in url:
+        if not _is_pr_url(url):
             continue
         latest = url
         if branch and _receipt_branch(str(e.get("detail") or "")) == branch:
@@ -1780,7 +2069,7 @@ def pr_receipts(item: dict) -> list[str]:
         if not isinstance(e, dict) or e.get("kind") != "url":
             continue
         url = str(e.get("url") or "").strip()
-        if "/pull/" in url and url not in urls:
+        if _is_pr_url(url) and url not in urls:
             urls.append(url)
     return urls
 
@@ -1842,10 +2131,14 @@ def merge_receipt(item: dict) -> str:
 
 def _pr_ref(pr: dict | None, fallback: str) -> str:
     """`#9` when the forge gave a number or the URL ends in one, else `fallback`."""
+    url = str((pr or {}).get("url") or fallback or "")
+    lab = re.search(r"/-/merge_requests/(\d+)", url)
+    if lab:
+        return f"!{lab.group(1)}"  # GitLab's own spelling of a merge request (GRPH-2862)
     number = (pr or {}).get("number")
     if isinstance(number, int):
         return f"#{number}"
-    m = re.search(r"/pull/(\d+)", str((pr or {}).get("url") or fallback or ""))
+    m = re.search(r"/pull/(\d+)", url)
     return f"#{m.group(1)}" if m else (fallback or "?")
 
 
@@ -1872,9 +2165,15 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
 
     A branch whose PR is MERGED or CLOSED still resolves: `pr view` is OPEN-only, so a miss
     is retried against `pr list --state all` (GRPH-1032).
+
+    A GitLab repository's merge request comes back under the same field names
+    (`gitlab_remote.as_pr`), read with the holder's token; `gh` is not asked (GRPH-2862).
     """
+    if on_gitlab(repo):
+        from . import gitlab_remote
+        return gitlab_remote.view(repo, selector)
     try:
-        done = _gh(repo, "pr", "view", selector, "--json", _PR_FIELDS)
+        done = _pr_view(repo, selector, _PR_FIELDS)
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"gh could not run: {exc}"
     if done.returncode != 0:
@@ -1883,7 +2182,7 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
             # GRPH-2588: gh could not be asked. That is not "no PR", and every fallback
             # lookup below needs the same credential, so none is tried.
             return None, _unauthenticated_reason(f"the PR for {selector}", done)
-        if github_rate_limited(text):
+        if github_rate_limited(text) or rest_rate_limited(text):
             # GRPH-2636. A spent limit is not "no PR". The listings below share it,
             # and reading the miss as "no PR" is what blocked a signed-off item.
             return None, rate_limit_reason("pr view", text)
@@ -1895,7 +2194,7 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
     try:
         payload = json.loads(done.stdout or "{}")
     except ValueError:
-        return None, "gh pr view returned something that was not JSON"
+        return None, "the PR read returned something that was not JSON"
     return (payload if isinstance(payload, dict) else None), ""
 
 
@@ -1977,6 +2276,11 @@ def merged_alembic_heads(repo: Path, base: str, head: str) -> list[str] | None:
         return None
 
 
+#: What `merge` records in `checked` when the PR head is the signed-off commit replayed
+#: onto a newer trunk with no conflict and nothing added (GRPH-2843).
+CLEAN_REBASE = "clean-rebase"
+
+
 def rebase_conflicts(repo: Path, base: str, head: str) -> list[str]:
     """Files a merge of `head` onto `base` would conflict on (empty when none or unknown)."""
     if not Path(repo).is_dir():
@@ -1997,6 +2301,50 @@ def rebase_conflicts(repo: Path, base: str, head: str) -> list[str]:
     return names
 
 
+def replays_clean(repo: Path, reviewed: str, head: str, base: str, *,
+                  branch: str = "") -> bool:
+    """True when `head` is exactly what git makes of `reviewed` on the trunk it sits on.
+
+    GRPH-2843 (P143 "Re-review of conflicted hunks", item 4): a clean rebase of a signed-off
+    item needs a new `suite_green` on its head and no new review. Clean is asked of git, not
+    read off a note: `reviewed` is merged onto the `base` commit `head` sits on, and the
+    tree that gives must be `head`'s tree, byte for byte. A conflict, an edit made after
+    the rebase, or a resolution a child wrote all give a different tree, and those are a
+    review. Any command that cannot answer is False: unread is not clean.
+
+    `branch` is the PR's head branch. A rebase the forge made (`gh pr update-branch`) is on
+    the remote only, so a `head` this clone has not got is fetched once before the answer.
+    """
+    if not (reviewed or "").strip() or not (head or "").strip() or not Path(repo).is_dir():
+        return False
+
+    def git(*args: str, timeout: float = 60.0) -> subprocess.CompletedProcess | None:
+        try:
+            return subprocess.run(["git", *args], cwd=str(repo), capture_output=True,
+                                  text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def out(*args: str) -> str:
+        got = git(*args)
+        return (got.stdout or "").strip() if got is not None and got.returncode == 0 else ""
+
+    if branch and not _commit_here(repo, head):
+        git("fetch", "-q", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+            timeout=120.0)
+    if not _commit_here(repo, reviewed) or not _commit_here(repo, head):
+        return False
+    onto = out("merge-base", head, base)
+    want = out("rev-parse", "--verify", "-q", f"{head}^{{tree}}")
+    if not onto or not want:
+        return False
+    replay = git("merge-tree", "--write-tree", "--no-messages", onto, reviewed)
+    if replay is None or replay.returncode != 0:
+        return False
+    made = (replay.stdout or "").strip().splitlines()
+    return bool(made) and made[0].strip() == want
+
+
 def _update_branch(repo: Path, item_id: str, selector: str, url: str, base_ref: str, head: str,
                    checked: list[str], method: str = "squash") -> Merged:
     """A PR behind its base is rebased and left for CI to run at the new head (GRPH-1389).
@@ -2006,27 +2354,38 @@ def _update_branch(repo: Path, item_id: str, selector: str, url: str, base_ref: 
     is a conflict, and the item is bounced naming the files instead of left as a PR that can
     never run CI."""
     base = f"origin/{base_ref}" if base_ref else "origin/HEAD"
+    lab = on_gitlab(repo)
     try:
         if Path(repo).is_dir():
             subprocess.run(["git", "fetch", "origin", base_ref] if base_ref else ["git", "fetch"],
                            cwd=str(repo), capture_output=True, text=True, timeout=120)
         # `--rebase` under squash/rebase (today's behaviour); a merge update under merge.
-        update = ["pr", "update-branch", selector] + ([] if method == "merge" else ["--rebase"])
-        done = _gh(repo, *update, timeout=120.0)
+        # GitLab has one call, a rebase (GRPH-2862).
+        if lab:
+            from . import gitlab_remote
+            done = gitlab_remote.update_branch(repo, selector)
+        else:
+            update = (["pr", "update-branch", selector]
+                      + ([] if method == "merge" else ["--rebase"]))
+            done = _gh(repo, *update, timeout=120.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=f"gh could not run: {exc}")
     if done.returncode != 0:
         files = rebase_conflicts(repo, base, head)
         tail = (done.stderr or done.stdout or "").strip().splitlines()
-        if files or any("conflict" in t.lower() for t in tail):
+        # GitLab's rebase is queued, so a refusal of the call is never a file conflict —
+        # its `409 Conflict` is "a rebase is already running". Only git's own answer is.
+        if files or (not lab and any("conflict" in t.lower() for t in tail)):
             return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                           conflicts=tuple(files) or ("(files not reported)",),
                           reason="rebase onto the base conflicts in "
                                  + (", ".join(files) or "files the forge did not name"))
+        said = tail[-1][:200] if tail else done.returncode
         return Merged(item=item_id, selector=selector, url=url, skipped=True,
                       checked=tuple(checked),
-                      reason=f"gh pr update-branch failed: {tail[-1][:200] if tail else done.returncode}")
+                      reason=(f"GitLab did not rebase the merge request: {said}" if lab
+                              else f"gh pr update-branch failed: {said}"))
     return Merged(item=item_id, selector=selector, url=url, pending=True,
                   checked=tuple(checked) + ("rebased",),
                   reason="PR was behind its base and has been rebased; waiting for CI "
@@ -2101,6 +2460,10 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     those paths byte-identical to `reviewed` — is not a new review (GRPH-1032). Empty `paths`
     cannot prove that, so the head must still match.
 
+    A head that is `reviewed` replayed onto a newer trunk with no conflict and nothing added
+    (`replays_clean`) is not a new review either, though the trunk changed the item's own
+    files (GRPH-2843). `suite_green` is then required on that head, as for unchanged paths.
+
     A reviewed commit that the remote branch does not contain, but this clone does, and
     that fast-forwards the PR head, is pushed and then held for CI on that commit
     (GRPH-1412). One that is present locally and is not a descendant of the PR head is
@@ -2140,9 +2503,15 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     the PR for `branch` is used instead of giving up (GRPH-1348). Empty, or equal to
     `selector`, leaves the lookup `view` already does for a branch name.
 
+    A repository on GitLab is held to every rule above (GRPH-2862). Its merge request is read,
+    marked ready, rebased, merged and closed with the installation holder's token through
+    `gitlab_remote`, and `gh` is never asked; nothing else differs.
+
     Never raises and never fails a wave. Every path returns a `Merged` that says what it did,
     and names the release ref it used.
     """
+    # GRPH-2862. A GitLab merge request goes through `_merge` too: every gate above is the
+    # same code, and only the forge calls inside it go to `gitlab_remote` (`on_gitlab`).
     got = _merge(repo, item_id, selector, reviewed=reviewed, green=green, paths=paths,
                  release=release, method=method, scans=scans, siblings=tuple(siblings or ()),
                  covering=covering if callable(covering) else tuple(covering or ()),
@@ -2176,7 +2545,11 @@ def _close_superseded(repo: Path, got: Merged, siblings) -> tuple[str, ...]:
                 continue
             if str(pr.get("url") or "") == got.url:
                 continue
-            done = _gh(repo, "pr", "close", s, "--comment", f"Superseded by {by}")
+            if on_gitlab(repo):
+                from . import gitlab_remote
+                done = gitlab_remote.close(repo, s, f"Superseded by {by}")
+            else:
+                done = _gh(repo, "pr", "close", s, "--comment", f"Superseded by {by}")
         except (OSError, subprocess.SubprocessError):
             continue
         if done.returncode == 0:
@@ -2274,14 +2647,23 @@ def _outside_files(repo: Path, selector: str, paths, covering) -> tuple[list[str
 
     if not (paths or []):
         return [], ""
-    try:
-        done = _gh(repo, "pr", "diff", selector, "--name-only")
-    except (OSError, subprocess.SubprocessError) as exc:
-        return [], f"could not read the PR's changed files: {exc}"
-    if done.returncode != 0:
-        tail = (done.stderr or done.stdout or "").strip().splitlines()
-        return [], f"could not read the PR's changed files: {tail[-1][:200] if tail else done.returncode}"
-    files = [f.strip() for f in (done.stdout or "").splitlines() if f.strip()]
+    if on_gitlab(repo):
+        # GRPH-2862. The merge request's own diff, every page of it; a listing GitLab cut
+        # short is an error there too.
+        from . import gitlab_remote
+        files, why = gitlab_remote.changed_files(repo, selector)
+        if why:
+            return [], why
+    else:
+        try:
+            done = _gh(repo, "pr", "diff", selector, "--name-only")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [], f"could not read the PR's changed files: {exc}"
+        if done.returncode != 0:
+            tail = (done.stderr or done.stdout or "").strip().splitlines()
+            return [], ("could not read the PR's changed files: "
+                        f"{tail[-1][:200] if tail else done.returncode}")
+        files = [f.strip() for f in (done.stdout or "").splitlines() if f.strip()]
     own = [p for p in paths if isinstance(p, str) and p.strip()]
     outside = tp_mod.undeclared(files, own)
     if not outside:
@@ -2348,7 +2730,15 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
            method: str = "squash", covering=(), local_full: bool = False,
            red: frozenset[str] = frozenset(), branch: str = "") -> Merged:
     checked: list[str] = []
-    if not find():
+    from . import gitlab_remote
+    lab = on_gitlab(repo)
+    if lab:
+        if not gitlab_remote.find():
+            # This host, not the item: held (not skipped), as a `gh` that cannot run is.
+            return Merged(item=item_id, selector=selector,
+                          reason=f"glab (GitLab's CLI) is not installed on this host, so "
+                                 f"nothing merged {item_id}; gh was not tried")
+    elif not find():
         return Merged(item=item_id, selector=selector, skipped=True,
                       reason=f"gh is not installed, so nothing merged {item_id}. {INSTALL}")
     if not reviewed:
@@ -2372,6 +2762,11 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         # GRPH-2636. Same shape as the unauthenticated hold: not skipped, so the merger
         # keeps watching, and not a leave-done marker, so the item is not blocked.
         # The reset, when GitHub named one, is in the reason.
+        return Merged(item=item_id, selector=selector, reason=err)
+    if pr is None and err.startswith((gitlab_remote.TOKEN_MISSING, gitlab_remote.UNREADABLE)):
+        # GRPH-2862. The holder gave no token, or GitLab did not answer. Neither is "no
+        # merge request": the item stays `done` and is asked about again, and the reason
+        # names the holder. Nothing is proposed in its place and `gh` is not tried.
         return Merged(item=item_id, selector=selector, reason=err)
     if pr is None and branch and branch != selector:
         found = existing_any(repo, branch)
@@ -2404,10 +2799,15 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
         unchanged = paths_unchanged(repo, reviewed, head, paths)
         renumbered = (not unchanged and not same_commit(head, reviewed)
                       and migration_renumber.renumber_only(repo, reviewed, head, paths, base_rev))
-        if same_commit(head, reviewed) or unchanged or renumbered:
+        # GRPH-2843: a head that is the signed-off commit replayed clean is covered too.
+        replayed = (not unchanged and not renumbered and not same_commit(head, reviewed)
+                    and replays_clean(repo, reviewed, head, base_rev,
+                                      branch=str(pr.get("headRefName") or "").strip()))
+        if same_commit(head, reviewed) or unchanged or renumbered or replayed:
             checked_merged = ["state=MERGED"]
             if head and not same_commit(head, reviewed):
-                checked_merged.append("paths-unchanged" if unchanged else "migration-renumbered")
+                checked_merged.append("paths-unchanged" if unchanged else
+                                      "migration-renumbered" if renumbered else CLEAN_REBASE)
             return Merged(item=item_id, selector=selector, url=url, commit=commit,
                           ok=bool(commit), checked=tuple(checked_merged),
                           reason="" if commit else "merged, but gh reported no merge commit")
@@ -2494,6 +2894,13 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
             # The head moved because the merger renumbered migrations (GRPH-2608), the
             # same exemption as a rebase: the bodies signed off are still the bodies here.
             checked.append("migration-renumbered")
+        elif replays_clean(repo, reviewed, head, base_rev,
+                           branch=str(pr.get("headRefName") or "").strip()):
+            # GRPH-2843. The head moved because the branch was rebased onto a trunk that
+            # changed one of this item's own files, so the paths are not byte-identical.
+            # git replayed the signed-off commit with no conflict and nothing was added:
+            # no new review, and `suite_green` on this head below, as after any push.
+            checked.append(CLEAN_REBASE)
         else:
             # A sibling already at the reviewed commit was returned above. What is
             # left is publishing the signed-off commit onto THIS branch when no
@@ -2521,7 +2928,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # commit, that is `reviewed`. When the head moved and this item's paths did not
     # (GRPH-1032), the suite that matters is the one on `head`: the reviewed commit can
     # stay red forever while the follow-up commit is the one CI attested.
-    vouched = (head if ("paths-unchanged" in checked or "migration-renumbered" in checked)
+    vouched = (head if ("paths-unchanged" in checked or "migration-renumbered" in checked
+                        or CLEAN_REBASE in checked)
                else reviewed)
     # Green first: CI reruns at the same commit (`attempts/N`), and one passing run there was
     # always enough to merge. A flaky red attempt a later green rerun overturned must not hold
@@ -2571,7 +2979,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
 
     if pr.get("isDraft"):
         try:
-            done = _gh(repo, "pr", "ready", selector)
+            done = (gitlab_remote.ready(repo, selector) if lab
+                    else _gh(repo, "pr", "ready", selector))
         except (OSError, subprocess.SubprocessError) as exc:
             return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                           reason=f"gh could not run: {exc}")
@@ -2584,11 +2993,12 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                 # leave-done marker, so the item stays `done` and the next tick retries.
                 return Merged(item=item_id, selector=selector, url=url,
                               checked=tuple(checked),
-                              reason=f"gh pr ready hit a forge transient; retried next "
-                                     f"tick: {last}")
+                              reason=f"{'GitLab' if lab else 'gh pr ready'} hit a forge "
+                                     f"transient; retried next tick: {last}")
             return Merged(item=item_id, selector=selector, url=url, skipped=True,
                           checked=tuple(checked),
-                          reason=f"gh pr ready failed: {last}")
+                          reason=(f"{gitlab_remote.READY_FAILED}: {last}" if lab
+                                  else f"gh pr ready failed: {last}"))
         checked.append("marked-ready")
         # Re-read: the forge recomputes mergeability once a draft is ready, and the answer
         # a moment ago was about a draft.
@@ -2608,6 +3018,10 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     mergeable = str(pr.get("mergeable") or "").upper()
     status = str(pr.get("mergeStateStatus") or "").upper()
     base_ref = str(pr.get("baseRefName") or "").strip()
+    # GitLab's own word for the state, when the forge is GitLab (`as_pr`): the reason a
+    # person reads should name `not_approved`, not only the GitHub word it was mapped to.
+    its_word = str(pr.get("mergeStatusDetail") or "").strip()
+    its_word = f"; GitLab says {its_word}" if its_word else ""
     if status == "BEHIND":
         # GRPH-2608. A stale migration has to be rewritten and pushed BEFORE
         # `pr update-branch`. Rebasing first replays the branch's file beside the
@@ -2652,13 +3066,14 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                 return Merged(item=item_id, selector=selector, url=url,
                               checked=tuple(checked),
                               reason="not mergeable yet: a required check is still "
-                                     "running (mergeStateStatus BLOCKED)")
+                                     f"running (mergeStateStatus BLOCKED{its_word})")
             return Merged(item=item_id, selector=selector, url=url, skipped=True,
                           checked=tuple(checked),
-                          reason="branch protection blocks it (mergeStateStatus BLOCKED)")
+                          reason="branch protection blocks it (mergeStateStatus "
+                                 f"BLOCKED{its_word})")
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=f"not mergeable yet: mergeable={mergeable or '?'}, "
-                             f"mergeStateStatus={status or '?'}")
+                             f"mergeStateStatus={status or '?'}{its_word}")
     checked.append("mergeable=CLEAN")
 
     # GRPH-2608. A chain whose down_revision is no longer this base's head — or whose
@@ -2688,9 +3103,16 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
     # this call merges a head the sign-off does not cover; with it `gh` refuses instead.
     pin = ["--match-head-commit", head] if head else []
     try:
-        done = _gh(repo, "pr", "merge", selector,
-                    f"--{method if method in MERGE_METHODS else 'squash'}", "--auto", *pin,
-                    timeout=120.0)
+        if lab:
+            # The same pin as `--match-head-commit`: GitLab's `sha`. The request is CLEAN
+            # here, so there is nothing to arm — it merges now or GitLab refuses.
+            done = gitlab_remote.merge(
+                repo, selector, head=head,
+                method=method if method in MERGE_METHODS else "squash")
+        else:
+            done = _gh(repo, "pr", "merge", selector,
+                       f"--{method if method in MERGE_METHODS else 'squash'}", "--auto", *pin,
+                       timeout=120.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
                       reason=f"gh could not run: {exc}")
@@ -2704,19 +3126,73 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                           ok=bool(commit), checked=tuple(checked) + ("merged",),
                           reason="" if commit else "merged, but gh reported no merge commit")
         tail = (done.stderr or done.stdout or "").strip().splitlines()
+        if not lab and auto_merge_not_allowed(_gh_text(done)):
+            # GRPH-3032. A repository with "Allow auto-merge" off refuses `--auto` whenever
+            # GitHub does not see the PR as mergeable this instant. That is a setting, not a
+            # defect in the item: ask once more as a plain merge, still pinned to the
+            # reviewed head, and if the forge is not ready either, hold for a later tick.
+            return _merge_without_auto(repo, item_id, selector, url, method, pin, checked)
+        said = tail[-1][:200] if tail else done.returncode
         return Merged(item=item_id, selector=selector, url=url, skipped=True,
                       checked=tuple(checked),
-                      reason=f"gh pr merge failed: {tail[-1][:200] if tail else done.returncode}")
+                      reason=(f"{gitlab_remote.MERGE_FAILED}: {said}" if lab
+                              else f"gh pr merge failed: {said}"))
     after, err = view(repo, selector)
     if after is not None and str(after.get("state") or "").upper() == "MERGED":
         commit = _merge_commit(after)
         return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
                       checked=tuple(checked) + ("merged",),
                       reason="" if commit else "merged, but gh reported no merge commit")
+    if lab:
+        # GitLab took the pinned merge and the request does not read merged yet. The next
+        # tick reads it again, and a MERGED request is checked against the sign-off there.
+        return Merged(item=item_id, selector=selector, url=url, pending=True,
+                      checked=tuple(checked) + ("merge-accepted",),
+                      reason="GitLab accepted the merge pinned to the checked head; waiting "
+                             "for the merge request to read merged" + (f" ({err})" if err else ""))
     return Merged(item=item_id, selector=selector, url=url, pending=True,
                   checked=tuple(checked) + ("auto-merge-armed",),
                   reason="auto-merge enabled; the forge merges when its requirements are met"
                          + (f" ({err})" if err else ""))
+
+
+#: GitHub's refusal when `--auto` is asked of a repository with "Allow auto-merge" off:
+#: `GraphQL: Auto merge is not allowed for this repository (enablePullRequestAutoMerge)`.
+_AUTO_MERGE_NOT_ALLOWED = re.compile(
+    r"auto[- ]?merge is not allowed|enablePullRequestAutoMerge", re.IGNORECASE)
+
+
+def auto_merge_not_allowed(text: str) -> bool:
+    """True when `gh pr merge --auto` failed because the repository disallows auto-merge."""
+    return bool(_AUTO_MERGE_NOT_ALLOWED.search(text or ""))
+
+
+def _merge_without_auto(repo: Path, item_id: str, selector: str, url: str, method: str,
+                        pin: list[str], checked: list[str]) -> Merged:
+    """Merge with no `--auto`, pinned like the first try; a refusal is a hold (GRPH-3032).
+
+    Neither `skipped` nor a leave-done marker: the item keeps its sign-off and no builder is
+    handed a repository setting. The next tick asks again, and merges once the PR is ready.
+    The forge's own words are not quoted into the reason, so none of them can read as a
+    leave-done marker.
+    """
+    hold = ("the repository does not allow auto-merge, and the PR is not mergeable at once; "
+            "the merge is tried again on a later tick")
+    try:
+        _gh(repo, "pr", "merge", selector,
+            f"--{method if method in MERGE_METHODS else 'squash'}", *pin, timeout=120.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Merged(item=item_id, selector=selector, url=url,
+                      checked=tuple(checked) + ("auto-merge=disallowed",),
+                      reason=f"{hold} (gh could not run: {exc})")
+    after, _ = view(repo, selector)
+    if after is not None and str(after.get("state") or "").upper() == "MERGED":
+        commit = _merge_commit(after)
+        return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
+                      checked=tuple(checked) + ("auto-merge=disallowed", "merged"),
+                      reason="" if commit else "merged, but gh reported no merge commit")
+    return Merged(item=item_id, selector=selector, url=url,
+                  checked=tuple(checked) + ("auto-merge=disallowed",), reason=hold)
 
 
 # --- backport onto stable (GRPH-2622) -----------------------------------------------------------
@@ -2949,22 +3425,15 @@ def _load_pr(repo: Path, selector: str) -> tuple[dict | None, str]:
 
 
 def _open_stable_pr(repo: Path, item_id: str, branch: str) -> dict | None:
-    """An open PR into `stable` that names this item, or None."""
+    """An open PR into `stable` that names this item, or None.
+
+    Read from the open REST listing (GRPH-2828), which holds every base, so the base is
+    compared here rather than asked of GitHub.
+    """
     try:
-        done = _gh(
-            repo, "pr", "list", "--state", "open", "--base", STABLE_BRANCH,
-            "--limit", "100", "--json",
-            "number,url,headRefName,headRefOid,baseRefName,title,body,state,isDraft",
-        )
+        rows, _line = _listed_checked(
+            repo, "open", "number,url,headRefName,headRefOid,baseRefName,title,body,state,isDraft")
     except (OSError, subprocess.SubprocessError):
-        return None
-    if done.returncode != 0:
-        return None
-    try:
-        rows = json.loads(done.stdout or "[]")
-    except ValueError:
-        return None
-    if not isinstance(rows, list):
         return None
     for pr in rows:
         if not isinstance(pr, dict):

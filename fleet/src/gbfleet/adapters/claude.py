@@ -8,6 +8,7 @@ directory, never anywhere git could see it.
 from __future__ import annotations
 
 import os
+import re
 
 import tempfile
 from pathlib import Path
@@ -15,7 +16,9 @@ from pathlib import Path
 from ..seat import Seat
 from ..spawn import Launch
 from ..worktree import Worktree
-from . import Adapter, AdapterError, Support, Tuning, result_record, usage_facts
+from . import (
+    Adapter, AdapterError, Support, Tuning, home_dir, result_record, stored_under, usage_facts,
+)
 
 #: What `claude --effort` accepts (GRPH-2338): `low|medium|high|xhigh|max`.
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -63,6 +66,10 @@ REGISTRATION_WINDOW = 240.0
 #: signal". The resume cap then limits the session, and a resume of it that starts no child
 #: is "session gone" — a fresh child either way.
 CONTEXT_FULL = "prompt_too_long"
+
+#: The program a refused shell command starts with (`refused_tools`): its name and nothing
+#: after it. A command that starts with anything else (`VAR=x cmd`, a subshell) is "Bash".
+_PROGRAM = re.compile(r"(?:[\w./-]*/)?([\w.-]{1,40})(?=\s|$)")
 
 
 class ClaudeCode(Adapter):
@@ -120,6 +127,36 @@ class ClaudeCode(Adapter):
         return usage_facts(result_record(stdout))
 
     @staticmethod
+    def refused_tools(stdout: str) -> list[str]:
+        """The tool calls claude's `--output-format json` record lists as refused (GRPH-3145).
+
+        Measured on 2.1.348 with no user settings: the `type: result` record carries
+        `permission_denials`, one `{tool_name, tool_use_id, tool_input}` per refused call,
+        and the run still exits 0 with `is_error: false`. A refused shell command is
+        `tool_name: "Bash"` with the command in `tool_input.command`; it is named
+        `Bash(<program>)`, since "Bash" alone would not say what to grant. Only the program's
+        name is kept: the arguments are text the model wrote, and this goes into a log and a
+        notice. Each name once, in the order refused. No record, or one without the list,
+        is [].
+        """
+        record = result_record(stdout)
+        denials = record.get("permission_denials") if isinstance(record, dict) else None
+        names: list[str] = []
+        for denial in denials if isinstance(denials, list) else []:
+            if not isinstance(denial, dict) or not isinstance(denial.get("tool_name"), str):
+                continue
+            name = denial["tool_name"]
+            asked = denial.get("tool_input")
+            command = asked.get("command") if isinstance(asked, dict) else None
+            if name == "Bash" and isinstance(command, str):
+                program = _PROGRAM.match(command.strip())
+                if program:
+                    name = f"Bash({program.group(1)})"
+            if name and name not in names:
+                names.append(name)
+        return names
+
+    @staticmethod
     def session_facts(stdout: str) -> dict:
         """The `session_id` claude's `--output-format json` record names (GRPH-2449).
 
@@ -159,6 +196,15 @@ class ClaudeCode(Adapter):
         if not argv or argv[-1] != POINTER or "--resume" in argv:
             return None
         return replace(launch, argv=[*argv[:-1], "--resume", session_id, POINTER])
+
+    def holds_session(self, session_id: str, env: dict[str, str]) -> bool | None:
+        """Is the transcript `projects/<directory>/<session_id>.jsonl` on this host? (GRPH-3101)
+
+        Under `CLAUDE_CONFIG_DIR`, else `~/.claude`. Any project directory counts: claude
+        finds a session from another directory (`resume`).
+        """
+        return stored_under(home_dir(env, "CLAUDE_CONFIG_DIR", ".claude") / "projects",
+                            "*/{id}.jsonl", session_id)
 
     def context_full(self, stdout: str, stderr: str) -> str:
         """What claude said when its context was full, or "" (GRPH-2450).

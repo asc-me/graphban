@@ -212,6 +212,11 @@ def test_the_saving_is_real_and_measured(client, auth, proj):
     # to see whether it is gone. The planner pays for the two gated tools. Measured on this
     # tree: planner 6.40%, worker 14.68%. The floor moves 6.5% -> 6% for those two and no
     # further.
+    # GRPH-2986 (P146): `get_flow`, the Flow page's read, is open to every role like every
+    # other read (OPEN_TOOLS). Gating it would not help this figure: the planner is the role
+    # that reads where build time goes, so it carries the tool under any gate that keeps it
+    # useful. Measured on this tree: planner 5.95%, worker 14.01%. The floor moves 6% -> 5.5%
+    # for that one tool and no further.
     # GRPH-2727: `update_item.ack_reach` is fleet-only (the core manifest has no headroom)
     # and planner-only in use. A planner key carrying every tier pays for the argument.
     # Measured on this tree after shortening its description: planner 5.86%.

@@ -127,7 +127,13 @@ def test_latest_says_whether_the_watcher_started_since(client, auth, db, pushes)
 
 def test_another_keys_watcher_does_not_see_this_notice(client, auth, db, pushes):
     proj, _hand, setup = _setup(client, auth, db)
-    other, _oid = _setup_key(client, auth, proj)
+    # Setup uniqueness is per session+project: a second live setup key needs a second sign-in.
+    other_login = client.post("/api/auth/login", json={
+        "email": "alex@ascme-labs.com", "password": "graphban",
+        "machine_id": "gbm_cap_other", "label": "other-box"})
+    assert other_login.status_code == 200, other_login.text
+    other_auth = {"Authorization": f"Bearer {other_login.json()['access_token']}"}
+    other, _oid = _setup_key(client, other_auth, proj)
     _cap(client, setup, proj)
     assert _latest(client, other, proj).json()["condition"] is None
 

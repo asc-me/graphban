@@ -412,6 +412,7 @@ function LessonListPage() {
                 </span>
               </div>
 
+              <style>{ROW_ENTER_CSS}</style>
               {rows.map((row, i) => (
                 <LessonQueueRow
                   key={row.id}
@@ -439,6 +440,20 @@ function LessonListPage() {
 
 // ── Queue row ────────────────────────────────────────────────────────────────
 
+
+// Rows enter once: a 4px rise and fade on mount. Keyed rows keep their element across
+// re-renders, so the animation never replays. Under prefers-reduced-motion rows render still.
+const ROW_ENTER_CSS =
+  "@keyframes lessonRowEnter{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}"
+  + "@media (prefers-reduced-motion: reduce){[data-row-enter]{animation:none!important}}";
+
+function rowEnterStyle(): React.CSSProperties | undefined {
+  const reduce = typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  return reduce ? undefined : { animation: "lessonRowEnter 200ms ease-out both" };
+}
+
 function LessonQueueRow({
   row,
   focused,
@@ -457,6 +472,8 @@ function LessonQueueRow({
 
   return (
     <div
+      data-row-enter=""
+      style={rowEnterStyle()}
       className={cn(
         "flex items-start gap-2.5 rounded-[10px] border px-3 py-2.5 transition-colors",
         focused ? "border-line-hover bg-surface-2" : "border-line-2 bg-surface-2/60",

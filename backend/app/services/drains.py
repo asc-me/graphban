@@ -29,6 +29,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
+import httpx
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -36,13 +37,30 @@ from sqlalchemy.orm import Session, selectinload
 from app import tagging
 from app.config import settings as app_settings
 from app.models import Agent, AttemptTelemetry, Item, Line, Prd, Project
-from app.models.drain import Drain, DrainCycle, DrainHost, DrainLease, DrainScope
+from app.models.drain import Drain, DrainCycle, DrainHost, DrainLease, DrainScope, DrainToken
+from app.security import secrets as secret_store
 from app.services import keys as keys_svc
 from app.services.delegation import LANES, TIERS
 
 
 class DrainRefused(ValueError):
     """A drain write the record will not take. The message names the reason."""
+
+
+class HolderRefused(DrainRefused):
+    """A token refusal from a box where a GitHub holder exists (GRPH-2874, P136 "Drains and
+    CI"). `holder` names it: `box` (this box holds the App), `the org`, or `deployment …`.
+    The drain host reads it as "do not fall back to the person's `gh` login"; a plain
+    `DrainRefused` "no GitHub App is connected" is the only refusal that says no holder exists.
+    """
+
+    def __init__(self, message: str, *, holder: str) -> None:
+        super().__init__(message)
+        self.holder = holder
+
+
+#: The one token refusal that says this box has no GitHub holder at all for the drain.
+NO_GITHUB_HOLDER = "no GitHub App is connected to this box — connect one in Settings → GitHub"
 
 
 class DrainNotFound(LookupError):
@@ -130,13 +148,25 @@ SPEND_WINDOW = timedelta(hours=24)
 
 def _spend_limits(db: Session, project_id: str) -> dict:
     """The deployment's and the org's limits — the same for every drain in the project."""
+    return project_spend_limits(db, project_id)
+
+
+def project_spend_limits(db: Session, project_id: str) -> dict:
+    """The deployment's and the org's ceilings for one project (GRPH-2746).
+
+    `{deployment, org, org_basis}`. Null is "looked, and none is stated", never "not read":
+    a caller that could not load this is the unread answer, and must not treat a missing
+    call as no ceiling. Reads no items — spend in the window is a different route. Drains
+    and watchers both bind to this, so a watcher cannot see a deployment ceiling a drain
+    does not, or the other way around.
+    """
     from app.services import entitlements as entitlements_svc
 
     project = db.get(Project, project_id)
     org = entitlements_svc.org_spend_limit(db, project.org_id if project is not None else None)
     deployment = app_settings.fleet_spend_cap
-    return {"deployment": deployment if isinstance(deployment, int) and deployment >= 0
-            else None,
+    return {"deployment": deployment if isinstance(deployment, int) and not isinstance(deployment, bool)
+            and deployment >= 0 else None,
             "org": org["limit"], "org_basis": org["basis"]}
 
 
@@ -1009,23 +1039,29 @@ def hosts_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
     return out
 
 
+def _lease_holder(lease: DrainLease, now: datetime) -> dict:
+    """One owner and branch tip for both a lease refusal and the cycle's roster.
+
+    A host looking at an outstanding delegation must be able to distinguish a
+    lease on the same head from a branch which has moved since it was recorded.
+    """
+    expires = _aware(lease.expires_at)
+    return {
+        "item": lease.item_key,
+        "agent_id": lease.agent_id,
+        "host": lease.host,
+        "branch": lease.branch,
+        "head": lease.head,
+        "expires_at": expires.isoformat() if expires else None,
+        "live": _live(expires, now),
+    }
+
+
 def leases_payload(drain: Drain, *, now: datetime | None = None) -> list[dict]:
     """Every leased item: who holds it and whether the lease is still live. A lapsed row is
     reported `live: false` until another host takes it or a person clears it."""
     now = now or datetime.now(timezone.utc)
-    out = []
-    for lease in drain.leases:
-        expires = _aware(lease.expires_at)
-        out.append({
-            "item": lease.item_key,
-            "agent_id": lease.agent_id,
-            "host": lease.host,
-            "branch": lease.branch,
-            "head": lease.head,
-            "expires_at": expires.isoformat() if expires else None,
-            "live": _live(expires, now),
-        })
-    return out
+    return [_lease_holder(lease, now) for lease in drain.leases]
 
 
 def _lease_drain(db: Session, project_id: str, drain_ref: str) -> Drain:
@@ -1155,6 +1191,29 @@ def _refuse_outside_scopes(db: Session, drain: Drain, *, host: str, agent_id: st
         f"this host seats only {allowed}; {', '.join(outside)} is outside those scopes")
 
 
+def _known_commits(db: Session, item_id: str) -> list[str]:
+    """The heads gbfleet recorded on the item that owns a lapsed lease's branch (GRPH-2990).
+
+    Every note that names a head counts, not only `gbfleet: committed` (GRPH-3059): a build
+    outcome, a trunk merge and a rebase name one too, and an item's first commit may be on
+    the build outcome alone. The base a branch was cut from is not a head. The supervisor
+    writes them all about the item's own branch, so a branch tip among these is the item's own known work — the lease lapsed while
+    its child kept building — not somebody else's push. The caller takes such a cluster over
+    from that tip instead of holding it for a person; a tip the ledger does not know holds."""
+    from app.services import items as items_svc
+
+    item = db.get(Item, item_id)
+    if item is None:
+        return []
+    seen: list[str] = []
+    for sha in (*items_svc.committed_commits(item.evidence),
+                *items_svc.recorded_heads(item.evidence),
+                *(sha for _i, _branch, sha in items_svc.branch_heads(item.evidence))):
+        if sha not in seen:
+            seen.append(sha)
+    return seen
+
+
 def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str,
                   items: Iterable[str], host: str = "", takeover: bool = False,
                   release: bool = False, now: datetime | None = None,
@@ -1209,12 +1268,12 @@ def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str
         if row.agent_id == agent_id:
             continue
         if _live(row.expires_at, now):
-            held_by.append({"item": key, "host": row.host, "agent_id": row.agent_id,
-                            "expires_at": _aware(row.expires_at).isoformat()})
+            held_by.append(_lease_holder(row, now))
         elif row.branch and not takeover:
             lapsed.append({"item": key, "host": row.host, "agent_id": row.agent_id,
                            "branch": row.branch, "head": row.head,
-                           "lapsed_at": _aware(row.expires_at).isoformat()})
+                           "lapsed_at": _aware(row.expires_at).isoformat(),
+                           "known_commits": _known_commits(db, item_id)})
     refused = {"drain": drain.name, "drain_id": drain.id, "granted": False,
                "held_by": held_by, "lapsed": lapsed, "items": [k for _, k in wanted],
                "expires_at": None}
@@ -1246,9 +1305,8 @@ def cluster_lease(db: Session, *, project_id: str, agent_id: str, drain_ref: str
     except (IntegrityError, _LeaseRaced):
         db.rollback()
         holders = db.scalars(select(DrainLease).where(DrainLease.item_id.in_(ids))).all()
-        refused["held_by"] = [{"item": r.item_key, "host": r.host, "agent_id": r.agent_id,
-                               "expires_at": _aware(r.expires_at).isoformat()}
-                              for r in holders if r.agent_id != agent_id]
+        refused["held_by"] = [_lease_holder(r, now) for r in holders
+                              if r.agent_id != agent_id]
         return refused
     db.commit()
     return {"drain": drain.name, "drain_id": drain.id, "granted": True, "held_by": [],
@@ -2001,3 +2059,393 @@ def list_cycles(db: Session, project_id: str) -> dict:
     rows = [_cycle_payload(cycle, drain) for drain in drains for cycle in drain.cycles]
     rows.sort(key=lambda row: row["finished_at"] or "")
     return {"governed": True, "cycles": rows, "project_id": project_id}
+
+
+# ---- GitHub installation tokens (GRPH-2632, P134 "Tokens for drain hosts") -------------------
+#
+# A drain host asks the box for a token for the repository its drain is pinned to, on the
+# credential it already declares with. The box mints it from the connected App (GRPH-2631),
+# scoped to that one repository and the App's permissions, valid at most one hour, and records
+# which host asked and when. The token goes to the asking host only: it is stored encrypted
+# until it expires so that revoking the credential can revoke every outstanding token on
+# GitHub at once (owner decision 2026-12-17). No read surface returns it.
+
+#: GitHub's own ceiling for an installation token. The box records no longer life even if
+#: GitHub's answer names one.
+TOKEN_TTL = timedelta(hours=1)
+_TOKEN_TIMEOUT = 10.0
+
+
+def _token_repository(db: Session, drain: Drain) -> tuple[str, str, str]:
+    """`(host, owner, name)` of the repository this drain covers, or a refusal naming why not.
+
+    The drain's pinned repo, or its project's when the drain was made before the project said
+    (`_pin_repo`'s two sources). A drain covers one repo, so the token is scoped to it without
+    the host naming one — a host cannot ask for a repository its drain does not cover.
+    """
+    repo = drain.repo
+    if repo is None:
+        project = db.get(Project, drain.project_id)
+        repo = project.repo_url if project is not None else None
+    match = re.match(r"^([^/]+)/([^/]+)/([^/]+)$", (repo or "").strip())
+    if match is None:
+        raise DrainRefused(
+            "this drain has no repository recorded, so there is nothing to scope a token to")
+    return match.group(1), match.group(2), match.group(3)
+
+
+def _mint_installation_token(jwt_token: str, installation_id: str, repo_name: str,
+                             now: datetime) -> tuple[str, datetime]:
+    """One repository-scoped installation token from GitHub, and its expiry capped at an hour."""
+    from app.services import github_app
+
+    try:
+        resp = httpx.post(
+            f"{github_app.API}/app/installations/{installation_id}/access_tokens",
+            headers={"Authorization": f"Bearer {jwt_token}",
+                     "Accept": "application/vnd.github+json"},
+            json={"repositories": [repo_name], "permissions": dict(github_app.PERMISSIONS)},
+            timeout=_TOKEN_TIMEOUT)
+    except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
+        raise DrainRefused(
+            f"the box could not reach GitHub to mint a token: {type(exc).__name__}") from exc
+    status = int(getattr(resp, "status_code", 0) or 0)
+    if status not in (200, 201):
+        raise DrainRefused(f"GitHub refused the token mint ({status})")
+    try:
+        body = resp.json()
+    except (ValueError, TypeError) as exc:
+        raise DrainRefused("GitHub's answer could not be read") from exc
+    token = str(body.get("token") or "") if isinstance(body, dict) else ""
+    raw_expiry = str(body.get("expires_at") or "") if isinstance(body, dict) else ""
+    if not token or not raw_expiry:
+        raise DrainRefused("GitHub's answer carried no token or expiry")
+    try:
+        expires = datetime.fromisoformat(raw_expiry.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise DrainRefused("GitHub's answer carried an unreadable expiry") from exc
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    return token, min(expires, now + TOKEN_TTL)
+
+
+def grant_github_token(db: Session, *, project_id: str, agent_id: str, api_key_id: str,
+                       drain_ref: str = "", scope_ref: str = "", host: str,
+                       host_id: str | None = None,
+                       allowed_project_ids: Iterable[str] | None = None,
+                       now: datetime | None = None) -> dict:
+    """One installation token for a drain host, on its drain credential: minted here when
+    this box holds the App's key, pulled from the holder when it does not (GRPH-2857).
+
+    Refusals name which gate failed: no App connected and no installation that names a holder,
+    a holder that gave no token, a repository the App does not reach (`not_installed` is
+    GitHub saying no; a failure to ask is said as that, never as "no"), a drain with no
+    repository, or a host that did not declare itself. The grant is recorded with the host,
+    the credential and the time; the token itself is returned here only.
+    """
+    from app.services import github_app
+
+    now = now or datetime.now(timezone.utc)
+    allowed = {project_id, *(allowed_project_ids or ())}
+    if (drain_ref or "").strip():
+        drain = get(db, project_id, drain_ref)
+    elif (scope_ref or "").strip():
+        drain, key = _lease_drain_for_scope(db, scope_ref, allowed)
+        if drain is None:
+            raise DrainNotFound(f"{key} is in no drain")
+    else:
+        raise DrainRefused("name the drain, or the scope this host serves")
+    name = (host or "").strip()[:128]
+    if not name:
+        raise DrainRefused("declare the host this token is for")
+    row = github_app.get_row(db)
+    if not github_app.connected(row):
+        # The key is not on this box. A box that can pull a token still hands the host one,
+        # so the drain's `gh` calls act as the installation and not as a person.
+        pulled = _pull_github_token(db, drain, now)
+        if pulled is None:
+            raise DrainRefused(NO_GITHUB_HOLDER)
+        return _record_github_grant(
+            db, drain=drain, api_key_id=api_key_id, agent_id=agent_id, host=name,
+            host_id=host_id, now=now, **pulled)
+    # This box holds the App: every refusal from here names it as the holder, so the host
+    # does not fall back to a person's `gh` login (GRPH-2874).
+    try:
+        rhost, owner, rname = _token_repository(db, drain)
+        if rhost != "github.com":
+            raise DrainRefused(f"{rhost} is not GitHub, so a GitHub App cannot reach it")
+        try:
+            jwt_token = github_app.app_jwt(row)
+        except github_app.GitHubAppError as exc:
+            raise DrainRefused(str(exc)) from exc
+        answer = github_app.ask_installation(jwt_token, owner, rname)
+        if answer["state"] == "not_installed":
+            raise DrainRefused(f"the App is not installed on {owner}/{rname}")
+        if answer["state"] != "reachable":
+            raise DrainRefused(
+                f"could not ask GitHub whether the App reaches {owner}/{rname}: "
+                f"{answer['detail']}")
+        token, expires = _mint_installation_token(
+            jwt_token, answer["installation_id"], rname, now)
+    except HolderRefused:
+        raise
+    except DrainRefused as exc:
+        raise HolderRefused(str(exc), holder="box") from exc
+    return _record_github_grant(
+        db, drain=drain, api_key_id=api_key_id, agent_id=agent_id, host=name, host_id=host_id,
+        now=now, token=token, expires=expires, repository=f"{owner}/{rname}",
+        installation_id=answer["installation_id"], holder="box",
+        identity=f"{row.slug}[bot]" if row.slug else f"app:{row.app_id}",
+        app={"slug": row.slug, "name": row.name, "owner": row.owner})
+
+
+def _record_github_grant(db: Session, *, drain: Drain, api_key_id: str, agent_id: str,
+                         host: str, host_id: str | None, now: datetime, token: str,
+                         expires: datetime, repository: str, installation_id: str,
+                         holder: str, identity: str, app: dict) -> dict:
+    """Record one grant — the host, the credential, the time — and answer the host."""
+    # Expired rows are dead on GitHub's side; the table holds only what revocation can act on.
+    # synchronize_session=False: SQLite hands the column back naive, and the in-Python
+    # evaluator cannot compare it against an aware `now` (the SQL side compares fine).
+    db.execute(delete(DrainToken).where(DrainToken.expires_at <= now)
+               .execution_options(synchronize_session=False))
+    db.add(DrainToken(
+        id=f"dtk_{uuid.uuid4().hex[:12]}", drain_id=drain.id, api_key_id=api_key_id,
+        agent_id=agent_id, host=host, host_id=_host_id_token(host_id) or None,
+        repository=repository, installation_id=installation_id,
+        token=secret_store.encrypt(token), granted_at=now, expires_at=expires))
+    db.commit()
+    return {
+        "token": token,
+        "expires_at": expires.isoformat(),
+        "repository": repository,
+        "kind": "app",
+        # GRPH-2875: the drain's start line names the connector and the holder it used.
+        "connector": "github",
+        "identity": identity,
+        "holder": holder,
+        "app": app,
+    }
+
+
+#: A pulled token with less life than this is not handed to a host: the host asks again
+#: inside its own refresh margin, and a cache that answers the same dying token each time
+#: would have it ask on every `gh` call until the token expired.
+_PULL_MIN_LIFE = timedelta(minutes=10)
+
+
+def _pull_github_token(db: Session, drain: Drain, now: datetime) -> dict | None:
+    """The token for this drain's repository from the installation's holder, for a box that
+    does not hold the App's key itself (GRPH-2857, GRPH-P136 "GitHub").
+
+    None when no `github` installation is granted on the drain's project and repository —
+    there is no holder to ask, and the caller's "no App" refusal stands. A holder that gives
+    no token is a refusal naming the holder and its reason; nothing else is tried for it.
+    The token is the box's cached one while it is live (`installation_sync.forge_token`).
+    """
+    from app.models import Installation, InstallationGrant
+    from app.services import installation_sync
+    from app.services.registration import deployment_id
+
+    try:
+        rhost, owner, rname = _token_repository(db, drain)
+    except DrainRefused:
+        return None
+    if rhost != "github.com":
+        return None
+    repo_url = f"{rhost}/{owner}/{rname}"
+    rows = db.execute(
+        select(Installation, InstallationGrant)
+        .join(InstallationGrant, InstallationGrant.installation_id == Installation.id)
+        .where(Installation.connector == "github",
+               InstallationGrant.project_id == drain.project_id)
+        .order_by(Installation.created_at, Installation.id)).all()
+    inst = next((i for i, grant in rows
+                 if (grant.repo_url or "").strip().lower() == repo_url.lower()), None)
+    if inst is None:
+        return None
+    if inst.holder == "box" and inst.holder_deployment_id == deployment_id(db):
+        raise HolderRefused(
+            f"the holder for {owner}/{rname} is this box, and it holds no GitHub App key — "
+            f"connect the App again in Settings → GitHub", holder="box")
+    who = "the org" if inst.holder == "org" else (
+        f"deployment {inst.holder_deployment_id or 'unnamed'}")
+
+    def ask():
+        got = installation_sync.forge_token(db, installation_id=inst.id, repo=repo_url, now=now)
+        when = None
+        if got.status == "ok" and got.token and got.expires_at:
+            try:
+                when = datetime.fromisoformat(got.expires_at.replace("Z", "+00:00"))
+            except ValueError:
+                when = None
+            if when is not None and when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+        return got, when
+
+    minted, expires = ask()
+    if expires is not None and minted.cached and expires - now < _PULL_MIN_LIFE:
+        installation_sync.forget_token(db, installation_id=inst.id, repo=repo_url)
+        minted, expires = ask()
+    if minted.status != "ok" or not minted.token:
+        why = minted.reason or minted.status
+        if minted.detail:
+            why = f"{why}: {minted.detail}"
+        raise HolderRefused(f"no token from the holder ({who}) for {owner}/{rname}: {why}",
+                            holder=who)
+    if expires is None or expires <= now:
+        raise HolderRefused(
+            f"the holder ({who}) answered a token for {owner}/{rname} with no readable expiry",
+            holder=who)
+    label = (inst.account_label or "").strip()
+    return {
+        "token": minted.token, "expires": min(expires, now + TOKEN_TTL),
+        "repository": f"{owner}/{rname}", "installation_id": inst.id, "holder": inst.holder,
+        "identity": f"the GitHub App installation on {label or owner} (held by {who})",
+        "app": {"slug": "", "name": "", "owner": label},
+    }
+
+
+def grant_gitlab_token(db: Session, *, project_id: str, agent_id: str, api_key_id: str,
+                       drain_ref: str = "", scope_ref: str = "", host: str,
+                       host_id: str | None = None,
+                       allowed_project_ids: Iterable[str] | None = None,
+                       now: datetime | None = None) -> dict:
+    """The holder's GitLab token for a drain host's repository (GRPH-2862, P136 "GitLab").
+
+    `gbfleet` opens, updates and merges a merge request with this token. The repository is
+    the drain's own (a host cannot name another), on `gitlab.com` or any other GitLab host a
+    person named on an installation. The token comes from the installation's holder through
+    the box's cache (`installation_sync.forge_token`): minted here with the stored service
+    account's token when this box holds it, pulled from the org — a project access token that
+    expires within the hour — when the org does. Two calls for one repository inside one
+    `expires_at` make one token call.
+
+    Every refusal names the holder and its reason. A missing token is that; an org that
+    answers `gitlab_token_unavailable` is that, and the box never hands out a stored
+    service-account token in its place. Nothing here falls back to `gh`.
+    """
+    from app.services import gitlab, installation_sync
+    from app.services import projects as projects_svc
+
+    now = now or datetime.now(timezone.utc)
+    allowed = {project_id, *(allowed_project_ids or ())}
+    if (drain_ref or "").strip():
+        drain = get(db, project_id, drain_ref)
+    elif (scope_ref or "").strip():
+        drain, key = _lease_drain_for_scope(db, scope_ref, allowed)
+        if drain is None:
+            raise DrainNotFound(f"{key} is in no drain")
+    else:
+        raise DrainRefused("name the drain, or the scope this host serves")
+    if not (host or "").strip():
+        raise DrainRefused("declare the host this token is for")
+    raw = drain.repo
+    if raw is None:
+        project = db.get(Project, drain.project_id)
+        raw = project.repo_url if project is not None else None
+    try:
+        repo_url = projects_svc.normalize_repo_url(raw) or ""
+    except ValueError:
+        repo_url = ""
+    if not repo_url:
+        raise DrainRefused(
+            "this drain has no repository recorded, so there is nothing to scope a token to")
+    if not gitlab.is_gitlab_repo(db, repo_url):
+        raise DrainRefused(f"{repo_url} is not on a GitLab host this box serves "
+                           f"(gitlab.com, or a host named on a GitLab installation)")
+    rhost, _, path = repo_url.partition("/")
+    inst = gitlab.installation_for(db, drain.project_id, repo_url)
+    if inst is None:
+        raise DrainRefused(f"no GitLab installation is granted on {repo_url}, so there is no "
+                           f"holder to ask for a token; gh is not tried")
+    who = gitlab.holder_words(db, inst)
+
+    def ask():
+        got = installation_sync.forge_token(db, installation_id=inst.id, repo=repo_url, now=now)
+        when = None
+        if got.status == "ok" and got.token and got.expires_at:
+            try:
+                when = datetime.fromisoformat(got.expires_at.replace("Z", "+00:00"))
+            except ValueError:
+                when = None
+            if when is not None and when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+        return got, when
+
+    minted, expires = ask()
+    if expires is not None and minted.cached and expires - now < _PULL_MIN_LIFE:
+        installation_sync.forget_token(db, installation_id=inst.id, repo=repo_url)
+        minted, expires = ask()
+    if minted.status != "ok" or not minted.token:
+        why = minted.reason or minted.status
+        if minted.detail:
+            why = f"{why}: {minted.detail}"
+        raise DrainRefused(f"no GitLab token from the holder ({who}) for {repo_url}: {why}")
+    if expires is None or expires <= now:
+        raise DrainRefused(
+            f"the holder ({who}) answered a token for {repo_url} with no readable expiry")
+    label = (inst.account_label or "").strip()
+    return {
+        "token": minted.token,
+        "expires_at": min(expires, now + TOKEN_TTL).isoformat(),
+        "repository": path,
+        "base_url": f"https://{rhost}",
+        "kind": "gitlab",
+        "forge": "gitlab",
+        "connector": "gitlab",
+        "holder": inst.holder,
+        "installation_id": inst.id,
+        "identity": f"the GitLab service account on {label or path.split('/')[0]} "
+                    f"(held by {who})",
+    }
+
+
+def revoke_github_tokens_for_key(db: Session, key_id: str, *,
+                                 now: datetime | None = None) -> dict:
+    """Revoke on GitHub every unexpired token minted on this credential (owner decision 7).
+
+    Best effort per token: a GitHub failure must not undo the credential's revocation, and a
+    token GitHub would not revoke is left UNREVOKED with the problem named — a failed revoke
+    must not read as a dead token. Expired rows are swept: GitHub has already killed them.
+    """
+    from app.services import github_app
+
+    now = now or datetime.now(timezone.utc)
+    rows = db.scalars(select(DrainToken).where(
+        DrainToken.api_key_id == key_id, DrainToken.revoked_at.is_(None),
+        DrainToken.expires_at > now)).all()
+    revoked, problems = 0, []
+    for row in rows:
+        token = secret_store.decrypt(row.token)
+        if not token:
+            row.revoke_problem = ("the stored token could not be read — "
+                                  "SECRET_ENCRYPTION_KEY may have been rotated")
+            problems.append(f"{row.repository}: {row.revoke_problem}")
+            continue
+        try:
+            resp = httpx.delete(
+                f"{github_app.API}/installation/token",
+                headers={"Authorization": f"token {token}",
+                         "Accept": "application/vnd.github+json"},
+                timeout=_TOKEN_TIMEOUT)
+            status = int(getattr(resp, "status_code", 0) or 0)
+            detail = ""
+        except (httpx.TimeoutException, httpx.HTTPError, OSError) as exc:
+            status, detail = 0, f"the box could not reach GitHub: {type(exc).__name__}"
+        if status == 204:
+            row.revoked_at = now
+            row.revoke_problem = ""
+            revoked += 1
+            # A pulled token is also the box's cached one for that repository (GRPH-2857).
+            # It is dead on GitHub now, so the cache must not hand it to the next caller.
+            from app.services import installation_sync
+            installation_sync.forget_token(db, installation_id=row.installation_id,
+                                           repo=f"github.com/{row.repository}")
+        else:
+            row.revoke_problem = detail or f"GitHub answered {status}"
+            problems.append(f"{row.repository}: {row.revoke_problem}")
+    db.execute(delete(DrainToken).where(DrainToken.expires_at <= now)
+               .execution_options(synchronize_session=False))
+    db.commit()
+    return {"revoked": revoked, "failed": len(problems), "problems": problems}

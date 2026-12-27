@@ -28,7 +28,7 @@ from sqlalchemy import select, and_
 from sqlalchemy.orm import Session
 
 from app.models import SyncFingerprint, TrackerMirror, TrackerLink, utcnow
-from app.services.linear import LinearIssue, LINEAR_STATE_TYPE_TO_STATUS
+from app.services.linear import LinearIssue, LINEAR_STATE_TYPE_TO_STATUS, NEVER_WRITTEN_BACK
 
 logger = logging.getLogger("graphban.sync_engine")
 
@@ -103,7 +103,12 @@ def fingerprint_write(
 
     Returns the fingerprint row. The write_token is deterministic from the
     components, so a second call with the same inputs produces the same token.
+
+    Description is never written back, so there is no outbound description write
+    to fingerprint: a call for it is refused rather than recorded.
     """
+    if field_name in NEVER_WRITTEN_BACK:
+        raise ValueError(f"'{field_name}' is never written back to the tracker; nothing to fingerprint")
     token = _write_token(link_id, issue_id, field_name, expected_version)
     fp = SyncFingerprint(
         id=_gen_fp_id(),
@@ -212,6 +217,10 @@ def mirror_issue(
         )
         db.add(mirror)
     else:
+        # Matched by Linear issue id. A row mirrored under an earlier link (a new OAuth, or
+        # the project relinked) is the same issue: it moves to the incoming link and syncs
+        # again in place — never a second row, never a stale marker (GRPH-2884).
+        existing.link_id = link_id
         for k, v in _issue_to_mirror_fields(issue).items():
             setattr(existing, k, v)
         existing.mirrored_at = utcnow()
@@ -281,6 +290,12 @@ def reconcile_issue(
         diff.applied = incoming_fields
         return diff
 
+    # A row mirrored under an earlier link is adopted by this one, matched by issue id
+    # (GRPH-2884). Rebinding is not an edit: it reports no changed field.
+    rebound = mirror.link_id != link.id
+    if rebound:
+        mirror.link_id = link.id
+
     # Compare each tracker-owned field.
     for field_name, incoming_value in incoming_fields.items():
         if field_name not in TRACKER_OWNED_FIELDS:
@@ -319,6 +334,9 @@ def reconcile_issue(
             "sync: applied external edit issue=%s fields=%s",
             incoming.id, diff.changed_fields,
         )
+    elif rebound:
+        db.commit()
+        db.refresh(mirror)
 
     return diff
 

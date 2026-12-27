@@ -14,12 +14,13 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
+import { DiagramBaselineRefusal } from "@/lib/diagram-baseline";
 import { lineDiff } from "@/lib/diff";
 import { Markdown } from "@/lib/markdown";
 import { publicApi } from "@/lib/publicApi";
 import { keys, useDismissPrdRenumber, useGrillState, useIntentDiff, useItems, usePrd, usePrdRenumbers, usePrdRequests, usePrdVersions, useSpecPrd, useUpdateItem } from "@/lib/queries";
 import { useProjectCtx } from "@/features/ProjectContext";
-import type { Item, PrdStatus, PrdVersion, PrototypeVerdictOut } from "@/lib/types";
+import type { BrokenCitation, Item, PrdStatus, PrdVersion, PrototypeVerdictOut } from "@/lib/types";
 
 import { AssistantPanel } from "@/features/assistant/AssistantPanel";
 import { GrillPanel } from "./GrillPanel";
@@ -27,11 +28,13 @@ import { PRD_SETTABLE_STATUSES, PRD_STATUS_META, prdStatusMeta } from "./meta";
 import { ApprovalEval } from "./ApprovalEval";
 import { ApprovedIsEarned, GrillProgress } from "./GrillProgress";
 import { PrdRequestsPanel } from "./PrdRequests";
+import { useOpenAtHeading } from "./SpecReaderView";
 import { AcceptancePanel } from "./AcceptancePanel";
 import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
 import { TargetActivity } from "@/features/activity/TargetActivity";
-import { DesignSetSummary, HashChip, LinkedItemsList, ReaderHeader, errText } from "./SpecReaderView";
+import { CitedByList, DesignSetSummary, HashChip, LinkedItemsList, PrdReferenceDocuments, ReaderHeader, errText } from "./SpecReaderView";
+import { diagramFenceSignature, DiagramTextSlot } from "./DiagramTextEditor";
 import { RenumberNotice } from "./RenumberNotice";
 
 const AI_COMMANDS = [
@@ -73,6 +76,8 @@ export function PrdEditorView() {
   // The list's request dots open the editor on `?tab=requests`.
   const [params] = useSearchParams();
   const [rightTab, setRightTab] = React.useState<RightTab>(params.get("tab") === "requests" ? "requests" : "preview");
+  // A search hit or a `@prd:` citation names a heading in the address (GRPH-3000).
+  useOpenAtHeading(rightTab === "preview" && body !== "");
   const { data: linkedReqs = [] } = usePrdRequests(id);
   // An item whose `prd_id` is this PRD is linked to it, whether or not anyone also ran
   // link_prd on it (GRPH-2140): decompose files items that way, and the chip used to read
@@ -81,6 +86,8 @@ export function PrdEditorView() {
   const [diffVersion, setDiffVersion] = React.useState<PrdVersion | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [saveErr, setSaveErr] = React.useState("");
+  // GRPH-3008: the last save's reply named citations it broke. The save is stored either way.
+  const [broken, setBroken] = React.useState<BrokenCitation[]>([]);
   const [aiBusy, setAiBusy] = React.useState<string | null>(null);
 
   // Load draft when the PRD arrives / changes id.
@@ -100,6 +107,7 @@ export function PrdEditorView() {
 
   const dirty = title !== prd.title || body !== prd.body;
   const closed = prd.status === "closed";
+  const diagramLocked = prd.status === "approved" ? { prdId: id } : undefined;
   const linkedIds = linkedItemIds(prd.id, prd.linked, projectItems);
 
   const refresh = () => {
@@ -114,9 +122,17 @@ export function PrdEditorView() {
     setSaving(true);
     setSaveErr("");
     try {
+      // A diagram edit on an approved PRD is not a new draft. The baseline stays, and
+      // the editors name the rebaseline action instead of writing a copy.
+      if (prd?.status === "approved" && prd.body != null
+          && diagramFenceSignature(body) !== diagramFenceSignature(prd.body)) {
+        setSaveErr("This diagram is part of the approved PRD's frozen baseline. The PRD needs a rebaseline.");
+        return;
+      }
       // Saving an approved PRD writes the next draft on the same row; the baseline stays
       // what default search returns. A closed PRD is terminal and the server says so.
-      await api.updatePrd(id, prd?.status === "approved" ? { title, body, status: "draft" } : { title, body });
+      const saved = await api.updatePrd(id, prd?.status === "approved" ? { title, body, status: "draft" } : { title, body });
+      setBroken(saved?.broken_citations ?? []);
       refresh();
     } catch (e) {
       setSaveErr(errText(e));
@@ -185,6 +201,7 @@ export function PrdEditorView() {
       </ReaderHeader>
 
       <SpecFactsBand status={prd.status} facts={facts} closed={closed} />
+      {diagramLocked && <RebaselineAction prdId={id} onDone={refresh} />}
       <RenumberNotice
         notices={renumbers}
         busy={dismissRenumber.isPending}
@@ -192,6 +209,18 @@ export function PrdEditorView() {
       />
       <WatcherOptInBand prdId={id} />
       {saveErr && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{saveErr}</p>}
+      {broken.length > 0 && (
+        <div className="mx-5 mt-2 text-small text-st-blocked" data-testid="broken-citations">
+          <p>Saved. This save broke {broken.length === 1 ? "a citation" : `${broken.length} citations`} in other documents, which cite a heading it removed or renamed:</p>
+          <ul className="ml-4 list-disc">
+            {broken.map((c) => (
+              <li key={`${c.source_kind}:${c.source_id}:${c.token}`} data-testid="broken-citation">
+                <span className="font-mono text-small">{c.source_id}</span> cites <span className="font-mono text-small">{c.token}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Toolbar */}
       <div className="flex flex-none items-center gap-2 border-b border-line px-5 py-2">
@@ -234,29 +263,39 @@ export function PrdEditorView() {
 
       <NoModelBanner className="mx-5 mt-2 flex-none" />
 
-      {/* Body: editor | right pane */}
+      {/* Body: editor | right pane. A diagram fence can open as its own text beside a preview. */}
+      <DiagramTextSlot body={body} onBody={setBody} readOnly={closed} diagramLocked={diagramLocked}>
       <div className="grid min-h-0 flex-1 grid-cols-2">
+        <div className="flex min-h-0 flex-col">
+        {diagramLocked && <DiagramBaselineRefusal prdId={id} />}
         <textarea
           value={body}
           readOnly={closed}
           aria-label="PRD source"
           data-testid="prd-source"
-          onChange={(e) => setBody(e.target.value)}
+          onChange={(e) => {
+            const next = e.target.value;
+            if (diagramLocked && diagramFenceSignature(next) !== diagramFenceSignature(body)) return;
+            setBody(next);
+          }}
           spellCheck={false}
           className={cn(
-            "min-h-0 resize-none border-r border-control bg-surface/40 p-5 font-mono text-body leading-relaxed text-fg-2 outline-none",
+            "min-h-0 flex-1 resize-none border-r border-control bg-surface/40 p-5 font-mono text-body leading-relaxed text-fg-2 outline-none",
             closed && "cursor-default text-muted",
           )}
         />
+        </div>
         <div className="min-h-0 overflow-y-auto p-5">
           {rightTab === "preview" ? (
-            <Markdown source={body} />
+            <Markdown source={body} onChange={closed ? undefined : setBody} diagramLocked={diagramLocked} />
           ) : rightTab === "requests" ? (
             <div className="space-y-3">
               <div className="flex justify-end">
                 <LinkItemsMenu prdId={id} linked={prd.linked} onChange={refresh} />
               </div>
               <LinkedItemsList projectId={prd.project_id} linked={linkedIds} />
+              <PrdReferenceDocuments projectId={prd.project_id} prdId={prd.id} />
+              <CitedByList citedBy={prd.cited_by} state={prd.cited_by_state} />
               <PrdRequestsPanel prdId={id} projectId={prd.project_id} />
             </div>
           ) : rightTab === "assistant" ? (
@@ -288,7 +327,67 @@ export function PrdEditorView() {
           )}
         </div>
       </div>
+      </DiagramTextSlot>
     </div>
+  );
+}
+
+/** The rebaseline action an approved diagram links to. The baseline stays until the grill earns a new one. */
+function RebaselineAction({ prdId, onDone }: { prdId: string; onDone: () => void }) {
+  const [reasonType, setReasonType] = React.useState("correction");
+  const [reason, setReason] = React.useState("");
+  const [err, setErr] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setErr("");
+    try {
+      await api.requestRebaseline(prdId, { reason_type: reasonType, reason });
+      setReason("");
+      onDone();
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form
+      id="request-rebaseline"
+      data-testid="request-rebaseline"
+      onSubmit={submit}
+      className="flex flex-none flex-wrap items-center gap-2 border-b border-line px-5 py-2 text-small text-muted"
+    >
+      <span className="text-fg-2">Request a rebaseline to change a diagram in this approved PRD.</span>
+      <select
+        aria-label="Rebaseline reason type"
+        value={reasonType}
+        onChange={(e) => setReasonType(e.target.value)}
+        className="rounded border border-control bg-surface px-1 py-0.5"
+      >
+        <option value="learning">learning</option>
+        <option value="scope-change">scope-change</option>
+        <option value="correction">correction</option>
+      </select>
+      <input
+        aria-label="Rebaseline reason"
+        value={reason}
+        onChange={(e) => setReason(e.target.value)}
+        className="min-w-48 flex-1 rounded border border-control bg-surface px-1.5 py-0.5 text-fg-2"
+      />
+      <button
+        type="submit"
+        data-testid="request-rebaseline-submit"
+        disabled={busy || !reason.trim()}
+        className="rounded border border-control px-2 py-0.5 text-fg-2 disabled:opacity-50"
+      >
+        {busy ? "Requesting…" : "Request rebaseline"}
+      </button>
+      {err && <p className="basis-full text-st-blocked" data-testid="rebaseline-error">{err}</p>}
+    </form>
   );
 }
 
@@ -355,6 +454,7 @@ function NewPrdReader({ projectId }: { projectId: string }) {
         <span data-testid="draft-line">A draft is not the spec. Default search does not return it.</span>
       </div>
       {err && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{err}</p>}
+      <DiagramTextSlot body={body} onBody={setBody}>
       <div className="grid min-h-0 flex-1 grid-cols-2">
         <textarea
           value={body}
@@ -363,9 +463,10 @@ function NewPrdReader({ projectId }: { projectId: string }) {
           className="min-h-0 resize-none border-r border-control bg-surface/40 p-5 font-mono text-body leading-relaxed text-fg-2 outline-none"
         />
         <div className="min-h-0 overflow-y-auto p-5">
-          <Markdown source={body} />
+          <Markdown source={body} onChange={setBody} />
         </div>
       </div>
+      </DiagramTextSlot>
     </div>
   );
 }

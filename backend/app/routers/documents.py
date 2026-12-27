@@ -1,6 +1,12 @@
-"""Document byte read (GRPH-1276 / GRPH-P64). Bytes come only from here, never from the row."""
+"""Document byte read (GRPH-1276 / GRPH-P64). Bytes come only from here, never from the row.
+
+Citation checks (GRPH-2705, GRPH-3005) are a read of the project the document is in:
+one POST carries every token in that document — prose and all of its diagrams
+together.
+"""
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app import errors
@@ -11,6 +17,26 @@ from app.security.deps import get_current_user
 from app.services import documents as docs_svc
 
 router = APIRouter(prefix="/documents", tags=["documents"])
+
+
+class ResolveCitationsIn(BaseModel):
+    project_id: str
+    citations: list[str]
+
+
+@router.post("/citations/resolve")
+def resolve_citations(
+    body: ResolveCitationsIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Every citation in one document, prose and diagrams in one batch. A miss is `unresolved` in a 200, not an error.
+
+    An error status is reserved for a check that did not run (the client shows
+    "could not check"). A stranger's project is 404, the same as any other read.
+    """
+    authz.require_readable(db, user.id, body.project_id)
+    return docs_svc.resolve_citations(db, body.project_id, body.citations)
 
 
 @router.get("/{doc_id}/bytes")
@@ -26,4 +52,7 @@ def read_bytes(doc_id: str, db: Session = Depends(get_db), user: User = Depends(
             "error": "conflict", "code": e.code, "detail": str(e), "hint": e.hint})
     except errors.NotFound as e:
         raise HTTPException(404, str(e))
+    except errors.Unavailable as e:
+        return JSONResponse(status_code=503, content={
+            "error": "unavailable", "code": e.code, "detail": str(e), "hint": e.hint})
     return Response(content=data, media_type=mime or "application/octet-stream")

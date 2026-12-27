@@ -35,7 +35,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import (Agent, AttemptTelemetry, Delegation, Enrolment,
-                        HarnessRollup, Item)
+                        HarnessRollup, Item, RecommendationMark)
 from app.services import harness_surface as surface_svc
 
 logger = logging.getLogger(__name__)
@@ -494,6 +494,20 @@ def _merge(row: AttemptTelemetry, values: dict) -> bool:
     return changed
 
 
+#: What an attempt was an attempt at (GRPH-2840): NULL is a plain item.
+GRAIN_PIECE, GRAIN_BLOCK, GRAIN_UNATTRIBUTED = "piece", "block", "unattributed"
+
+
+def in_a_cell(row: AttemptTelemetry) -> bool:
+    """Whether this attempt is one a measured cell counts.
+
+    A block's work is measured on its pieces, so the block parent's delegation is not: it
+    would put every capability the block touches on one model's record. A piece attempt whose
+    ending is not about its model is not either. Both keep their row, for the tokens.
+    """
+    return row.grain not in (GRAIN_BLOCK, GRAIN_UNATTRIBUTED)
+
+
 def derive(db: Session, row: Delegation) -> AttemptTelemetry | None:
     """Write this finished attempt's half of the record. Called at the outcome event.
 
@@ -525,6 +539,10 @@ def derive(db: Session, row: Delegation) -> AttemptTelemetry | None:
     if getattr(row, "tier_basis", None):
         telemetry.tier_source = row.tier_basis
         telemetry.tier_head = getattr(row, "tier_head", None)
+    from app.services import blocks
+
+    telemetry.grain = (GRAIN_BLOCK if item is not None
+                       and blocks.is_block(item.description or "") else None)
     telemetry.task_class = task_class(item, db)
     telemetry.size_band = size_band(item)
     telemetry.attempt_no = _attempt_no(db, row)
@@ -772,6 +790,59 @@ def watcher_attempts(db: Session, api_key, since: datetime, wave_prefix: str) ->
     return out
 
 
+def unreported_qwen_attempts(db: Session, api_key, since: datetime) -> list[dict]:
+    """qwen-code attempts on `api_key`'s project with both token counts still null
+    (GRPH-2715), reported at or after `since`.
+
+    A key with no project returns nothing: listing every project's gaps would be a
+    read this credential was not scoped to. An attempt with no enrolment is skipped,
+    because a back-fill posts by enrolment. Two agents on the same enrolment with
+    different worktrees yield `worktree: ""` — naming one would be a guess. The
+    window is `reported_at - wall_seconds` through `reported_at`; a row with no
+    wall time has no start, and the caller says so instead of searching a point.
+    """
+    key_project = getattr(api_key, "project_id", None)
+    if not key_project:
+        return []
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    stmt = (
+        select(AttemptTelemetry, Agent.worktree)
+        .outerjoin(Agent, Agent.enrolment_id == AttemptTelemetry.enrolment_id)
+        .where(AttemptTelemetry.adapter_launched == "qwen-code",
+               AttemptTelemetry.tokens_in.is_(None),
+               AttemptTelemetry.tokens_out.is_(None),
+               AttemptTelemetry.reported_at.is_not(None),
+               AttemptTelemetry.reported_at >= since,
+               AttemptTelemetry.enrolment_id.is_not(None),
+               AttemptTelemetry.project_id == key_project)
+    )
+    grouped: dict[str, list[tuple[AttemptTelemetry, str]]] = {}
+    for row, worktree in db.execute(stmt).all():
+        grouped.setdefault(row.id, []).append((row, worktree or ""))
+    out: list[dict] = []
+    for pairs in grouped.values():
+        row = pairs[0][0]
+        trees = {tree for _row, tree in pairs if tree}
+        worktree = trees.pop() if len(trees) == 1 else ""
+        reported = row.reported_at
+        if reported.tzinfo is None:
+            reported = reported.replace(tzinfo=timezone.utc)
+        wall = row.wall_seconds if isinstance(row.wall_seconds, int) and row.wall_seconds >= 0 \
+            else None
+        started = reported - timedelta(seconds=wall) if wall is not None else None
+        out.append({
+            "id": row.id,
+            "enrolment_id": row.enrolment_id,
+            "worktree": worktree,
+            "adapter": "qwen-code",
+            "started": started.isoformat() if started is not None else None,
+            "ended": reported.isoformat(),
+        })
+    out.sort(key=lambda item: item["ended"] or "")
+    return out
+
+
 def record_launch(db: Session, *, target: Target, winner: str | None,
                   runner_up: str | None = None, source: str | None = None,
                   adapter: str | None = None,
@@ -820,7 +891,8 @@ def record_launch(db: Session, *, target: Target, winner: str | None,
     return row
 
 
-def record_exit(db: Session, *, target: Target, values: dict) -> AttemptTelemetry:
+def record_exit(db: Session, *, target: Target, values: dict,
+                backfill: bool = False) -> AttemptTelemetry:
     """The runtime facts only the supervisor saw, posted at child exit.
 
     Addressed by the delegation when the caller knows it and by the SEAT when it does not —
@@ -831,6 +903,13 @@ def record_exit(db: Session, *, target: Target, values: dict) -> AttemptTelemetr
     Idempotent by the merge rule rather than by refusing a second post: a supervisor that
     restarts and re-reports is doing the right thing, and a route that answered it with an
     error would train it to stop.
+
+    `backfill` is `gbfleet qwen-ledger` filling tokens on an attempt that already exited
+    (GRPH-2715). That post merges the counts and leaves `reported_at` and `report_count`
+    as they were: the watcher's 24-hour spend window and `unreported_qwen_attempts` both
+    key on `reported_at`, so moving it would pull last week's spend into today's window
+    and erase when the attempt actually ended. A first post with no `reported_at` still
+    stamps one — a back-fill of a row that never exited is still the report.
     """
     delegation, seat = target.delegation, target.seat
     if delegation is None and seat is None:
@@ -856,8 +935,10 @@ def record_exit(db: Session, *, target: Target, values: dict) -> AttemptTelemetr
     if seat is not None and row.enrolment_id is None:
         row.enrolment_id = seat.id
     _merge(row, values)
-    row.report_count = (row.report_count or 0) + 1
-    row.reported_at = _now()
+    # A back-fill of an already-reported row is a token merge, not a new exit.
+    if not (backfill and row.reported_at is not None):
+        row.report_count = (row.report_count or 0) + 1
+        row.reported_at = _now()
     # Diff shape arriving after the outcome must re-tag: the set at derive-time had no
     # diff, and leaving it would make criterion 1's A2 unreachable whenever the supervisor
     # posted second (the ordinary order).
@@ -891,6 +972,9 @@ def session_for(db: Session, item_id: str) -> dict | None:
         "adapter": row.adapter_launched,
         "last_turn_at": (_aware(row.last_turn_at).isoformat()
                          if row.last_turn_at is not None else None),
+        # GRPH-3101: the machine that ran it, or None when not recorded. A drain on another
+        # host starts fresh: the adapter kept the session on that machine only.
+        "host": row.session_host,
         # GRPH-2447 (part 6): how many of this item's attempts resumed a session, counted
         # from its attempt records so a drain restart does not reset it. The drain starts a
         # fresh child once this reaches its cap.
@@ -999,12 +1083,16 @@ def row_dict(row: AttemptTelemetry) -> dict:
         "turns_used": row.turns_used,
         "turn_budget": row.turn_budget,
         "wall_seconds": row.wall_seconds,
+        "setup_seconds": row.setup_seconds,
+        "test_seconds": row.test_seconds,
         "tokens_in": row.tokens_in,
         "tokens_out": row.tokens_out,
+        "token_source": row.token_source,
         "exit_meaning": row.exit_meaning,
         "session_id": row.session_id,
         "last_turn_at": (_aware(row.last_turn_at).isoformat()
                          if row.last_turn_at is not None else None),
+        "session_host": row.session_host,
         "resumed_session": row.resumed_session,
         "context_full": row.context_full,
         "derived": row.derived_at is not None,
@@ -1049,6 +1137,8 @@ def _caps_of(row: AttemptTelemetry) -> list[str]:
 
 
 def _cell_keys_of(row: AttemptTelemetry) -> list[tuple]:
+    if not in_a_cell(row):
+        return []
     base = (row.vendor or "", row.model or "", row.binary_version or "", row.size_band or "")
     return [(*base[:3], cap, base[3]) for cap in _caps_of(row)]
 
@@ -1965,7 +2055,7 @@ def _coverage(db: Session, project_ids: list[str], cutoff: str) -> dict:
     rows = [r for r in db.scalars(select(AttemptTelemetry).where(
         AttemptTelemetry.project_id.in_(project_ids),
         AttemptTelemetry.derived_at.is_not(None))).all()
-            if week_of(r.derived_at) >= cutoff]
+            if in_a_cell(r) and week_of(r.derived_at) >= cutoff]
     attempts = len(rows)
     with_leaf = sum(1 for r in rows if any(c in CAPABILITY_LEAVES for c in _caps_of(r)))
     return {"attempts": attempts, "with_leaf": with_leaf,
@@ -3301,7 +3391,9 @@ def _record_review_verdict(db: Session, item, reviewer_agent_id: str, verdict: s
     if verdict not in ("signed_off", "bounced") or not reviewer_agent_id:
         return
     tel = db.scalar(select(AttemptTelemetry).where(
-        AttemptTelemetry.item_id == item.id).order_by(AttemptTelemetry.derived_at.desc()))
+        AttemptTelemetry.item_id == item.id,
+        # The review is of the block, not of one piece of it (GRPH-2840).
+        AttemptTelemetry.piece_id.is_(None)).order_by(AttemptTelemetry.derived_at.desc()))
     if tel is None or not tel.delegation_id:
         return
     existing = db.scalar(select(HarnessReviewCheck).where(

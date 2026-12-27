@@ -46,7 +46,7 @@ import time
 # bandit B405/B314: ET only parses back the unit THIS process rendered (`secrets_in`), never
 # input from anyone else, so there is no untrusted XML for an entity attack to ride in on.
 import xml.etree.ElementTree as ET  # nosec B405
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -143,6 +143,13 @@ SETTLE = 2.0
 #: `until` is still running at the end of the window, so the cost is this long on success.
 HEALTH_WINDOW = 8.0
 HEALTH_POLL = 1.0
+
+#: How long a reload waits for launchd to let go of the job it booted out, and for the
+#: bootstrap after it to take (GRPH-2790). `launchctl bootout` returns while the old process
+#: is still exiting, and a drain with children reaps them first. launchd's own default
+#: `ExitTimeOut` is 20s, after which it kills; this leaves room past that.
+UNLOAD_WINDOW = 90.0
+UNLOAD_POLL = 1.0
 
 
 def err_reason(name: str, *, limit: int = 400) -> str:
@@ -770,12 +777,33 @@ _NOTHING_TO_RUN = (
 )
 
 
-def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
+def _silent_cap_refusal(adapter: str, able: list[str]) -> str:
+    return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
+            "reached and would only look like protection. "
+            + (f"Adapters that report: {', '.join(able)}" if able else ""))
+
+
+def watcher_refusal(ons: list[str], cap: int | None, adapter: str, *,
+                    cap_required: bool = True) -> str:
     """Why a standing watcher may not be installed or run, or "" (GRPH-P115 D2, GRPH-2288).
 
-    One event per watcher, a spend cap chosen by the person installing it (no default, so
-    nobody gets a budget they did not choose), and an adapter that reports tokens, because a
-    cap over a vendor that prints no result record can never be reached.
+    One event per watcher. `cap_required` (the default) is the old install refusal: an
+    adapter that reports tokens had to name `--cap`. `make_plan` passes `cap_required=False`
+    (GRPH-2750), and `gbfleet until --on` does the same (GRPH-2746). With no `--cap` the
+    deployment and org limits bind, and with none stated there is no ceiling. Deleting
+    that argument from `make_plan` puts the required-cap sentence back.
+
+    A known adapter that does not report tokens, with no `--cap`, installs and runs
+    (GRPH-2747). There is no ceiling to pretend to enforce, and its attempts stay
+    unreported rather than a measured zero. `--cap` on that adapter is still refused:
+    a cap over a vendor that prints no result record can never be reached. An unknown
+    name is not that case — it is still refused, with or without a cap.
+
+    An org or deployment ceiling is not known here. The spend gate reads it each cycle.
+    While one is in force on this adapter, the gate pauses and posts a notice naming
+    the limit, instead of counting the window as zero and spending past it unseen
+    (GRPH-2749). A limit that was absent when the process started and appears on a
+    later cycle is that pause, not a second refusal at argv time.
 
     Every event qualifies (GRPH-2309): answer and unstick children run on seats carrying the
     watcher's tag (an unstick seat's `unstick:` wave is read under `watch-stuck-`), and the
@@ -786,15 +814,19 @@ def watcher_refusal(ons: list[str], cap: int | None, adapter: str) -> str:
     if len(ons) != 1:
         return (f"a watcher watches one event, and {len(ons)} --on flags were given. Install "
                 "one watcher per event")
-    if not cap or cap < 1:
+    # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
+    vendor = adapter.partition(":")[0]
+    reports = reports_tokens(vendor)
+    silent = vendor in ADAPTERS and not reports
+    stated = bool(cap) and cap >= 1
+    able = sorted(n for n in ADAPTERS if reports_tokens(n))
+    if stated and not reports:
+        return _silent_cap_refusal(adapter, able)
+    if cap_required and not stated and not silent:
         return ("--cap TOKENS is required with --on: one spend cap per watcher per rolling 24 "
                 "hours, and there is no default")
-    # `vendor[:model]`, as every `until --adapter` is written: the vendor is what reports.
-    if not reports_tokens(adapter.partition(":")[0]):
-        able = sorted(n for n in ADAPTERS if reports_tokens(n))
-        return (f"the {adapter!r} adapter reports no token usage, so the cap could never be "
-                "reached and would only look like protection. "
-                + (f"Adapters that report: {', '.join(able)}" if able else ""))
+    if not reports and not silent:
+        return _silent_cap_refusal(adapter, able)
     return ""
 
 
@@ -846,7 +878,8 @@ def make_plan(
         cap = _value_of(until_args, "--cap")
         problem = watcher_refusal(
             ons, int(cap) if cap and cap.isdigit() else None,
-            _value_of(until_args, "--adapter") or "")
+            _value_of(until_args, "--adapter") or "",
+            cap_required=False)
         if problem:
             raise Refused(problem)
     if "--strict-spend" in until_args and not ons:
@@ -1352,7 +1385,10 @@ def _status_after_load(name: str, kind: str) -> Status:
 
 
 def _load_existing(name: str, kind: str, path: Path) -> str:
-    """Hand the supervisor the unit file that is already written. Do not render another."""
+    """Hand the supervisor the unit file that is already written. Do not render another.
+
+    The return is the supervisor's own words. Whether it took is `status`'s to say.
+    """
     if kind == "launchd":
         domain = _launchd_gui_domain()
         if domain is None:
@@ -1361,12 +1397,8 @@ def _load_existing(name: str, kind: str, path: Path) -> str:
                 "cannot be bootstrapped")
         # The plist path is the job. No bootout first: this is the not-loaded case,
         # and bootout of a label launchd does not have is not the load.
-        code, out = _run(["launchctl", "bootstrap", domain, str(path)])
-        if code != 0:
-            # A job that is already loaded answers non-zero. One retry covers the
-            # asynchronous gap the installer already knows; status is the verdict.
-            code, out = _run(["launchctl", "bootstrap", domain, str(path)])
-        return out
+        # A job launchd already has is left alone, and status is the verdict on it.
+        return _bootstrap_launchd(domain, label_for(name), path, booted_out=False)[1]
     if kind == "schtasks":
         tn = task_name(name)
         # `/Create /F` re-registers the task from the XML already on disk. It does
@@ -1477,7 +1509,14 @@ def install(plan: Plan, api_key: str, *,
         restrict_to_owner(runner)
         detail = _load_schtasks(plan)
     elif plan.kind == "launchd":
-        detail = _load_launchd(plan)
+        loaded, detail = _load_launchd(plan)
+        if not loaded:
+            # Not asked of `status` alone: a job still being torn down is listed with a pid,
+            # and that is the OLD drain, which nothing will start again (GRPH-2790).
+            state = replace(status(plan.name, kind=plan.kind), running=False, last_exit=None,
+                            not_loaded=True)
+            return Installed(plan=plan, running=False, detail=detail, warnings=warnings,
+                             state=state)
     else:
         detail = _load_systemd(plan)
     # A beat before asking, then the health window (GRPH-1312). One reading is a coin flip
@@ -1698,7 +1737,47 @@ def stop_restarting(name: str) -> str:
     return found.why
 
 
-def _bootout_and_bootstrap(label: str, unit: Path) -> str:
+def _launchd_lacks(printed: str) -> bool:
+    """`launchctl print` looked and the job is not there, as opposed to not answering."""
+    return "could not find service" in printed.lower()
+
+
+def _bootstrap_launchd(domain: str, label: str, unit: Path, *,
+                       booted_out: bool) -> tuple[bool, str]:
+    """Bootstrap `unit` once launchd no longer has `label`. `(loaded, launchctl's words)`.
+
+    BOOTOUT IS ASYNCHRONOUS. A bootstrap while the old job is still exiting fails with a
+    message that names the wrong problem ("Bad request", "service already loaded"), and an
+    immediate retry fails the same way when the old job is a drain reaping its children
+    (GRPH-2790). So after a bootout this polls ``launchctl print`` until the label is gone,
+    then bootstraps, and retries a refused bootstrap, all inside `UNLOAD_WINDOW`.
+
+    With ``booted_out=False`` a label launchd already has is simply loaded.
+    """
+    deadline = time.monotonic() + UNLOAD_WINDOW
+    gone = not booted_out
+    while True:
+        code, printed = _run(["launchctl", "print", f"{domain}/{label}"])
+        # An exit 0 that describes nothing is not a job.
+        if code == 0 and printed.strip():
+            if gone:
+                # The old job had left, so this one is ours, whatever bootstrap exited with.
+                return True, printed
+            said = f"launchd still has the old job {UNLOAD_WINDOW:.0f}s after bootout"
+        else:
+            # A print that could not answer is not proof the old job left, so it does not
+            # set `gone`. Trying the bootstrap is harmless either way: launchd refuses it.
+            gone = gone or _launchd_lacks(printed)
+            code, said = _run(["launchctl", "bootstrap", domain, str(unit)])
+            if code == 0:
+                return True, said
+            said = said or f"launchctl bootstrap exited {code}"
+        if time.monotonic() >= deadline:
+            return False, said
+        time.sleep(UNLOAD_POLL)
+
+
+def _bootout_and_bootstrap(label: str, unit: Path) -> tuple[bool, str]:
     """Replace a launchd job with the unit on disk. Never ``kickstart``.
 
     ``launchctl kickstart -k`` on a job whose state is ``spawn scheduled`` blocks
@@ -1706,6 +1785,9 @@ def _bootout_and_bootstrap(label: str, unit: Path) -> str:
     by default, and there is no ``until`` process while launchd waits, so the
     command looks hung (GRPH-2592). ``bootout`` drops the scheduled spawn;
     ``bootstrap`` loads the plist again and ``RunAtLoad`` starts it without that wait.
+
+    False means launchd does not have the new job. Nothing will load it later: KeepAlive
+    does not apply to a job that was booted out, so the caller has to say so.
     """
     domain = _launchd_gui_domain()
     if domain is None:
@@ -1714,17 +1796,19 @@ def _bootout_and_bootstrap(label: str, unit: Path) -> str:
             "cannot be bootstrapped")
     # Idempotent: booting out something that is not loaded is not interesting.
     _run(["launchctl", "bootout", f"{domain}/{label}"])
-    code, out = _run(["launchctl", "bootstrap", domain, str(unit)])
-    if code != 0:
-        # BOOTOUT IS ASYNCHRONOUS. Bootstrapping into the gap fails with a message that names
-        # the wrong problem ("service already loaded"), and an identical retry a moment later
-        # succeeds. The server's installer learned this the same way.
-        code, out = _run(["launchctl", "bootstrap", domain, str(unit)])
-    return out
+    return _bootstrap_launchd(domain, label, unit, booted_out=True)
 
 
-def _load_launchd(plan: Plan) -> str:
+def _load_launchd(plan: Plan) -> tuple[bool, str]:
     return _bootout_and_bootstrap(plan.label, plan.unit_path)
+
+
+def not_loaded_line(name: str, kind: str, unit: Path | None, why: str) -> str:
+    """A reload that left the unit on disk with no job behind it, and what fixes it."""
+    # launchctl answers over several lines; this is one.
+    said = " ".join(why.split()) or "the supervisor gave no reason"
+    return (f"{name}: installed but NOT loaded, so it will not restart ({kind}, {unit}) — "
+            f"{said}. Run `gbfleet service install --name {name}`")
 
 
 #: What ``launchctl print`` says while KeepAlive is waiting out ThrottleInterval.
@@ -1769,7 +1853,9 @@ class Restarted:
 def restart(name: str = DEFAULT_NAME, *, kind: str = "") -> Restarted:
     """Reload an installed service and return without waiting on a spawn throttle.
 
-    On launchd this is bootout then bootstrap, then one ``launchctl print``. A job
+    On launchd this is bootout, a wait of at most `UNLOAD_WINDOW` for the old job to
+    leave, bootstrap, then one ``launchctl print``. A job launchd does not have at the end
+    is reported as not loaded and is never `accepted` (GRPH-2790). A job
     still in ``spawn scheduled`` is reported with its next start (now plus the
     unit's ``ThrottleInterval``). It does not call ``kickstart -k`` (GRPH-2592).
     """
@@ -1796,11 +1882,19 @@ def restart(name: str = DEFAULT_NAME, *, kind: str = "") -> Restarted:
 
 def _restart_launchd(name: str, path: Path) -> Restarted:
     label = label_for(name)
-    _bootout_and_bootstrap(label, path)
+    loaded, said = _bootout_and_bootstrap(label, path)
+    if not loaded:
+        # No print here: while the old job is still exiting, print describes that one.
+        return _restarted_not_loaded(name, path, said)
     domain = _launchd_gui_domain()
     target = f"{domain}/{label}" if domain else label
     code, printed = _run(["launchctl", "print", target])
     return _restarted_from_launchd_print(name, path, code, printed)
+
+
+def _restarted_not_loaded(name: str, path: Path, why: str) -> Restarted:
+    return Restarted(name=name, kind="launchd", running=False, unit_path=path,
+                     detail=not_loaded_line(name, "launchd", path, why))
 
 
 def _launchctl_value(text: str, key: str) -> str:
@@ -1851,6 +1945,8 @@ def _restarted_from_launchd_print(name: str, path: Path, code: int, printed: str
         return Restarted(name=name, kind="launchd", running=False, scheduled=True,
                          accepted=True, next_start=_next_start_utc(path), unit_path=path,
                          detail=printed)
+    if code != 0 and _launchd_lacks(printed):
+        return _restarted_not_loaded(name, path, printed)
     why = printed or f"launchctl print exited {code}"
     return Restarted(name=name, kind="launchd", running=None, unit_path=path, detail=why)
 
@@ -2366,7 +2462,7 @@ def value_of(args: list[str], flag: str) -> str | None:
     return _value_of(args, flag)
 
 
-def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
+def uninstall(name: str = DEFAULT_NAME, *, kind: str = "", keep_env: bool = False) -> list[str]:
     """Stop it and remove what was written. Returns what was actually removed.
 
     **The environment file goes too** — when this unit wrote it. It exists only to feed this
@@ -2375,6 +2471,11 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
     another service's file, and deleting it would break that service: it is left alone, and
     so is any `<name>.env` the borrowing unit never wrote. On Windows the cmd runner that
     sources it is removed with it.
+
+    This deletes files only; it never asks the server anything. `uninstall_revoking` is the
+    command's path: it revokes the key this service was minted first (GRPH-2697), and passes
+    `keep_env=True` when that revoke did not happen, so the file is not deleted while the key
+    it holds is still live.
     """
     found = host()
     kind = kind or found.kind
@@ -2393,7 +2494,7 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
         _run(["schtasks", "/Delete", "/TN", task_name(name), "/F"])
     else:
         _run(["systemctl", "--user", "disable", "--now", unit_name(name)])
-    paths = [unit] if borrowed else [unit, env_path_for(name)]
+    paths = [unit] if borrowed or keep_env else [unit, env_path_for(name)]
     if kind == "schtasks":
         paths.append(runner_path_for(name))
     for path in paths:
@@ -2403,3 +2504,142 @@ def uninstall(name: str = DEFAULT_NAME, *, kind: str = "") -> list[str]:
     if kind == "systemd":
         _run(["systemctl", "--user", "daemon-reload"])
     return removed
+
+
+@dataclass
+class Uninstalled:
+    """What `uninstall_revoking` did. `lines` go to stdout, `problems` to stderr; any problem
+    means the service's own key is still live and the command exits non-zero."""
+
+    removed: list[str] = field(default_factory=list)
+    lines: list[str] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def revoke_server_path(name: str) -> Path:
+    """The server `name`'s recorded key is revoked on. Not a secret. It outlives the unit."""
+    return CONFIG_DIR / f"{name}.revoke-server"
+
+
+def _revoke_server(name: str, kind: str, gban_url) -> str:
+    """The server holding `name`'s key, or "" when nothing says (GRPH-2800).
+
+    The unit says, while it exists; what it said is written beside the key id, because a
+    failed revoke removes the unit and keeps the key. With no unit and no record the default
+    login is NOT an answer: another server says "not one of your keys" about a live key.
+    """
+    saved = revoke_server_path(name)
+    args = until_args_of(name, kind)
+    if args is None:
+        try:
+            return saved.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+    server = value_of(args, "--server") or gban_url()
+    if server:
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        saved.write_text(f"{server}\n", encoding="utf-8")
+    return server
+
+
+def uninstall_revoking(name: str = DEFAULT_NAME, *, kind: str = "") -> Uninstalled:
+    """`gbfleet service uninstall`: revoke the key minted for this service, then remove it.
+
+    GRPH-2697. Deleting `<name>.env` without asking the server left a credential with no
+    expiry valid for anyone holding a copy. So, before the file goes:
+
+    - **Only a key gbfleet minted for this service is revoked**, named by the id `drain
+      create` recorded beside it (`<name>.key-id`), through the same checks `drain remove`
+      uses (`drain.resolve_key_id`). A key from `$GBFLEET_API_KEY` has no record: it is the
+      person's own, and is never revoked. A borrowed credential (`--credential`) belongs to
+      another service and is neither revoked nor removed. A key another installed service's
+      env file also holds is not revoked: that would stop the other service.
+    - **Revoke, then delete.** When the revoke cannot happen — no server, no session, a
+      record that does not check out — the unit is still stopped and removed, but the env
+      file and its record are kept, the problem says the key is still live and how to revoke
+      it, and the caller exits non-zero. Running uninstall again retries, on the server the
+      unit named (`<name>.revoke-server`); with neither, it says so and asks no server.
+    """
+    found = host()
+    kind = kind or found.kind
+    if not kind:
+        raise Refused(found.why)
+    from . import client as client_mod
+    from . import drain as drain_mod
+
+    done = Uninstalled()
+    env = env_path_for(name)
+    # Read BEFORE the unit goes: the borrowing and the server both live in it.
+    borrowed = borrowed_credential(name, kind)
+    record = drain_mod.key_id_path(name)
+    recorded = "" if borrowed else drain_mod._recorded_key_id(name)
+    keep_env = False
+    if borrowed:
+        done.lines.append(f"key: borrowed from {borrowed!r}; not revoked, and its file is "
+                          "left alone")
+    elif not recorded:
+        if env.exists():
+            done.lines.append(f"key: not revoked: no {record.name} records a key gbfleet "
+                              "minted for this service, so the key in its file is yours "
+                              f"(from ${API_KEY_ENV}). Revoke it in Settings > API keys if "
+                              "nothing else uses it")
+    else:
+        key = drain_mod._read_key(env)
+        others = drain_mod.sharers(name, key, kind) if key else []
+        if others:
+            done.lines.append(f"key: {recorded} NOT revoked: the env file of "
+                              f"{', '.join(others)} holds the same key, and revoking it "
+                              "would stop them")
+        else:
+            server = _revoke_server(name, kind, client_mod.gban_url)
+            if not server:
+                keep_env = True
+                done.problems.append(
+                    f"key {recorded} was NOT revoked and is still LIVE: no unit or "
+                    f"{revoke_server_path(name).name} says which server this drain used, so "
+                    "none was asked. Revoke it in Settings > API keys on that server, then "
+                    f"delete {env} and {record}")
+            else:
+                why = _revoke_recorded(drain_mod, client_mod, server, name, key, kind, done)
+                if why:
+                    keep_env = True
+                    done.problems.append(
+                        f"key {recorded} was NOT revoked and is still LIVE on {server}: "
+                        f"{why}. Revoke it in Settings > API keys, or run `gbfleet service "
+                        f"uninstall --name {name}` again once that is fixed. {env} is kept "
+                        "until then")
+        key = ""
+    done.removed = uninstall(name, kind=kind, keep_env=keep_env)
+    if not keep_env and not borrowed:
+        for path in (record, revoke_server_path(name)):
+            try:
+                path.unlink()
+                done.removed.append(str(path))
+            except OSError:
+                pass
+    return done
+
+
+def _revoke_recorded(drain_mod, client_mod, server: str, name: str, key: str, kind: str,
+                     done: Uninstalled) -> str:
+    """Revoke `name`'s recorded key on `server`. "" when revoked, else why it was not."""
+    try:
+        ledger = drain_mod.open_ledger(server)
+    except client_mod.NoSession as exc:
+        return f"{exc}; run `gban --server {server} login` first"
+    except (client_mod.ServerUnreachable, client_mod.ToolFailed) as exc:
+        return f"cannot reach the server: {exc}"
+    lookup = drain_mod.resolve_key_id(ledger, name, key, kind)
+    if not lookup.key_id:
+        return lookup.why
+    try:
+        ledger.revoke_key(lookup.key_id)  # type: ignore[attr-defined]
+    except (client_mod.ServerUnreachable, client_mod.ToolFailed) as exc:
+        return f"the revoke failed: {exc}"
+    shown = f", prefix {lookup.prefix}" if lookup.prefix else ""
+    done.lines.append(f"key: revoked {lookup.key_id}{shown}")
+    return ""

@@ -23,6 +23,7 @@ from app.schemas import (
     PrdRequestLinkIn,
     CloseIn,
     PromoteIn,
+    PrdDetailOut,
     PrdOut,
     PrdSummary,
     PrdUpdate,
@@ -166,7 +167,7 @@ def prd_grill_state(prd_id: str, db: Session = Depends(get_db), user: User = Dep
     This is the endpoint that proves the item: before it, "has this PRD been grilled?"
     was only answerable by whoever happened to be holding the conversation."""
     prd = _require_readable_prd(db, user, prd_id)
-    return prd_svc.grill_state(db, prd.id)
+    return prd_svc.grill_state(db, prd.id, project_id=prd.project_id)
 
 
 @router.post("/{prd_id}/grill/defer")
@@ -183,14 +184,14 @@ def prd_grill_defer(prd_id: str, body: GrillDeferIn, db: Session = Depends(get_d
     authz.require_writable(db, user.id, prd.project_id, "prd")
     try:
         prd_svc.set_dimension(db, prd.id, body.dimension, "deferred", note=body.reason,
-                              graded_by="author")
+                              graded_by="author", project_id=prd.project_id)
     except ValueError as e:
         raise HTTPException(422, str(e))
     prd_svc.sync_status(db, prd)  # a deferral can be what completes the grill
     events_svc.record_user(db, user, action="grill_defer", target_type="prd",
                            target_id=prd.id, project_id=prd.project_id,
                            meta={"dimension": body.dimension, "reason": body.reason})
-    return prd_svc.grill_state(db, prd.id)
+    return prd_svc.grill_state(db, prd.id, project_id=prd.project_id)
 
 
 def _load_writable_prd_and_item(db, user, prd_id: str, item_id: str):
@@ -482,7 +483,7 @@ def prd_baseline_chain(prd_id: str, db: Session = Depends(get_db),
     """The whole chain, oldest first — reading it is how you tell a spec that was
     corrected once from one that kept moving."""
     prd = _require_readable_prd(db, user, prd_id)
-    return prd_svc.baseline_chain(db, prd.id)
+    return prd_svc.baseline_chain(db, prd.id, project_id=prd.project_id)
 
 
 @router.post("/{prd_id}/decompose")
@@ -542,12 +543,23 @@ def dismiss_prd_renumber(prd_id: str, notice_id: int, db: Session = Depends(get_
     return {"dismissed": True}
 
 
-@router.get("/{prd_id}", response_model=PrdOut)
+@router.get("/{prd_id}", response_model=PrdDetailOut)
 def get_prd(prd_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return _require_readable_prd(db, user, prd_id)
+    prd = _require_readable_prd(db, user, prd_id)
+    # GRPH-3008: what cites this PRD; null with `not_built` while the table is not built.
+    return _detail(db, prd)
 
 
-@router.patch("/{prd_id}", response_model=PrdOut)
+def _detail(db: Session, prd) -> PrdDetailOut:
+    """The PRD with `cited_by`, and `broken_citations` when a save in this request set it."""
+    from app.services import citations as citations_svc
+
+    for name, value in citations_svc.cited_by_prd(db, prd).items():
+        setattr(prd, name, value)  # plain attributes, read by from_attributes
+    return PrdDetailOut.model_validate(prd)
+
+
+@router.patch("/{prd_id}", response_model=PrdDetailOut)
 def update_prd(prd_id: str, body: PrdUpdate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     _require_writable_prd(db, user, prd_id)
     try:
@@ -571,7 +583,8 @@ def update_prd(prd_id: str, body: PrdUpdate, db: Session = Depends(get_db), user
         raise HTTPException(422, str(e))
     if prd is None:
         raise HTTPException(404, "prd not found")
-    return prd
+    # GRPH-3008: a save that removed or renamed a cited heading says so; it is still stored.
+    return _detail(db, prd)
 
 
 @router.get("/{prd_id}/versions", response_model=list[PrdVersionOut])
@@ -587,7 +600,7 @@ def prd_baseline(prd_id: str, db: Session = Depends(get_db), user: User = Depend
     Every PRD-12 judgement cites this — "measured against v1.0" is only meaningful if the
     thing measured against is fetchable and immutable."""
     prd = _require_readable_prd(db, user, prd_id)
-    return prd_svc.baseline_of(db, prd.id)
+    return prd_svc.baseline_of(db, prd.id, project_id=prd.project_id)
 
 
 @router.post("/{prd_id}/versions", response_model=PrdOut, status_code=201)

@@ -1,7 +1,7 @@
 """Specs REST (GRPH-P66).
 
 `GET /library` is the Specs list (GRPH-1318). The other routes are the Spec reader
-(GRPH-1319). Reads come from `services/specs.py`. Writes go to the services that own each
+(GRPH-1319), with `GET /documents/{doc_id}` its read of a reference document (GRPH-2998). Reads come from `services/specs.py`. Writes go to the services that own each
 record — `design_sets.put_preamble`, `design_sets.accept_set_constraints`,
 `design_sets.compile_prompts`.
 """
@@ -44,13 +44,29 @@ def _person(user: User) -> str:
 @router.get("/library")
 def library(project_id: str, db: Session = Depends(get_db),
             user: User = Depends(get_current_user)):
-    """One list: PRDs, the preamble or null, and design-set documents. No bodies.
+    """One list: PRDs, the preamble or null, design-set documents, and `documents_other`
+    (reference documents and live-link contracts). No bodies.
 
     The text filter on the Specs page is not this endpoint. `conflict_ids` counts rows
     whose sync state is conflict, not a failed export and not a file that could not be read.
     """
     authz.require_readable(db, user.id, project_id)
     return _call(specs_svc.library, db, project_id)
+
+
+@router.get("/search")
+def search(project_id: str, q: str, kinds: str | None = None, status: str | None = None,
+           top_k: int = 20, db: Session = Depends(get_db),
+           user: User = Depends(get_current_user)):
+    """The REST form of `search_docs` (GRPH-3000), read by the Specs page search box.
+
+    `kinds` is comma-separated (`prd`, `draft`, `design`, `preamble`, `reference`,
+    `contract`) and defaults to `prd,draft`. Every hit names its `kind`. An empty query or an
+    unknown kind is a 422.
+    """
+    authz.require_readable(db, user.id, project_id)
+    return _call(specs_svc.search, db, project_id, q, kinds=kinds, status=status,
+                 top_k=top_k)
 
 
 @router.get("/prds/{prd_id}")
@@ -68,6 +84,16 @@ def get_preamble(project_id: str, db: Session = Depends(get_db),
     if out is None:
         raise HTTPException(404, "no preamble in this project")
     return out
+
+
+@router.get("/documents/{doc_id}")
+def get_reference_document(doc_id: str, project_id: str, db: Session = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """One reference document for the reader: `body_state`, the body when it hashes to its
+    row (null otherwise, never an empty string), the row's sections, and the versions of its
+    title. Read-only. 404 for an id that is not a reference document of this project."""
+    authz.require_readable(db, user.id, project_id)
+    return _call(specs_svc.reference_view, db, project_id, doc_id)
 
 
 class PreambleIn(BaseModel):

@@ -17,12 +17,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from gban import codemap
+from gban import codemap, output
 from gban.client import TimedOut
 
 DEFAULT_TIMEOUT = 600
@@ -1029,8 +1030,12 @@ def origin_remote(repo: Path) -> str:
         return ""
 
 
+def _note(text: str) -> None:
+    output.progress(text, sys.stdout)
+
+
 def check_repo(repo: Path, call, *, project_named: bool = False,
-               out: Callable[[str], None] = print) -> None:
+               out: Callable[[str], None] = _note) -> None:
     """Refuse to scan a checkout that is not the configured project's repository (GRPH-2167).
 
     The plan comes from the project's `scans_due`, not from the repo, so scanning another
@@ -1059,7 +1064,7 @@ def check_repo(repo: Path, call, *, project_named: bool = False,
 
 
 def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: Runner = run_process,
-             timeout: int = DEFAULT_TIMEOUT, out: Callable[[str], None] = print,
+             timeout: int = DEFAULT_TIMEOUT, out: Callable[[str], None] = _note,
              project_named: bool = False) -> dict:
     """Plan and run every scanner at `sha`. Returns counts; raises ScanError/MapError when components or the worktree fail."""
     check_repo(repo, call, project_named=project_named, out=out)

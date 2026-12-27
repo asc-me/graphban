@@ -10,6 +10,21 @@ on:
     branches: [main, stable]
   pull_request:
 
+# A newer push to a PR branch supersedes the older run (GRPH-2822): only the head's
+# `suite_green` is ever read, by the drain and by the sign-off gate, so a superseded run only
+# holds self-hosted runners that the head's run is queued behind. For a pull request the
+# group is the PR's head ref and the older run is cancelled, queued or in progress.
+#
+# A push to `main` or `stable` is NEVER cancelled: each merged commit's run attests the items
+# it carries. Its group is the commit SHA, so no other run ever shares it — and that matters
+# beyond `cancel-in-progress: false`, because GitHub also replaces a PENDING run when a newer
+# one joins its group. A group of only the branch name would drop a queued trunk run.
+#
+# `security-scans` keeps its own job-level group; this one sits above it.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.head_ref) || format('{0}-{1}', github.ref, github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # What actually changed. Every other job gates on this, so a web-only PR does not pay
   # for two backend suites and a backend-only PR does not pay for a frontend build.
@@ -63,6 +78,18 @@ jobs:
             --run-url "$RUN_URL" \
             --title "$PR_TITLE" \
             --body "$PR_BODY"
+      # GRPH-2967: undefined names, syntax errors and misplaced statements in every Python
+      # tree, on every run whatever changed. A STEP of this job, not a job of its own: every
+      # suite already waits for `changes`, so a red lint skips them all and the `CI` gate
+      # reports this job's failure; a separate job would queue for another runner to do
+      # under a second of work. The rules are in ruff.toml; the version is pinned here so a
+      # ruff release cannot turn main red. `concise` prints `file:line:col: code message`.
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
+      - name: Lint Python for undefined names (ruff)
+        run: uvx ruff@0.17.8 check --output-format concise backend fleet cli scripts
       - name: Is this only a release stamp?
         id: stamp
         env:
@@ -76,6 +103,12 @@ jobs:
           filters: |
             backend:
               - 'backend/**'
+              # GRPH-2768: the decompose corpus runs in this suite. These two are
+              # named even though backend/** already covers them, so a later
+              # narrowing of that glob still has to say it kept decompose and
+              # the frozen PRDs.
+              - 'backend/app/services/prds.py'
+              - 'backend/tests/fixtures/prds/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/stale-base.yml'
               # The release workflows call scripts/graphban_release.py, whose guards the
@@ -102,10 +135,18 @@ jobs:
               # or a new skill must fail it until backend/scripts/gban_skills.json is regenerated.
               - 'cli/pyproject.toml'
               - 'cli/src/gban/skills/**'
+              # Backend tests import or read gban modules from the checkout
+              # (test_rules_import_buckets, test_collision, test_fleet_observations,
+              # test_local_harness_provider), and those import others. A CLI-only PR that gave
+              # rules.py a new import skipped them and turned main red on the next backend PR.
+              - 'cli/src/gban/*.py'
               # test_fleet_blocker_contract scans every gbfleet module for blocker writes
               # and runs the server's real rule on them. A fleet-only PR that adds a writer
               # skipped it and turned main red on the next backend PR.
               - 'fleet/src/gbfleet/*.py'
+              # GRPH-2967: test_ci_shape holds ruff.toml's rule selection, so a PR that
+              # touches only the lint config must run it; scripts/scan_ci.py maps it too.
+              - 'ruff.toml'
             frontend:
               - 'web/**'
               - '.github/workflows/ci.yml'
@@ -131,6 +172,9 @@ jobs:
               # green tick, which is the exact failure that guard exists to prevent.
               - 'docs/fleet-adapters.md'
               - 'docs/fleet-supervisor-walk.md'
+              # GRPH-2991: test_worktree_setup reads the repository's own .gbagent.toml, so a
+              # PR that touches only it must run this suite; scripts/scan_ci.py maps it too.
+              - '.gbagent.toml'
               - '.github/workflows/ci.yml'
 
   # Both refusal counts must not go up (GRPH-1158). Pure AST scan, no install needed.
@@ -159,6 +203,11 @@ jobs:
   # history was readable either), and a number that is not measured says so instead of
   # implying one. Where the measured work is smaller than the checkout + setup + install a
   # job pays before it starts, the bound is a stated 10-minute floor rather than 2x nothing.
+  #
+  # backend-sqlite and backend-postgres (GRPH-1928 / GRPH-2757): the 15-minute bound is on
+  # the pytest step, and the 30-minute job ceiling covers checkout and setup, so a slow
+  # runner setup cannot cancel the tests. The stackdump watchdog (GRPH-2384) still fires
+  # before that step's 15-minute bound.
   backend-sqlite:
     name: Backend tests (SQLite) (${{ matrix.shard }}/3)
     needs: changes
@@ -171,13 +220,15 @@ jobs:
     # 15.1-15.3 min with pytest at 99% — red with no FAILED line (runs 45907109154 and
     # 45910684910 on gb/line-535 were the same). The quiet-seat figure the old bound was set
     # from (190.36s for `pytest -q -n auto`, 4 workers, 2026-11-25 on darwin) is ~4x under
-    # what these runners take, so that measurement is not what sizes this one. A third of the
-    # files by measured weight (tests/sharding.py) puts each leg's pytest near 4 min of the
-    # lone 13.2, plus the ~1 min checkout+install every leg pays: ~5 min, a third of the
-    # 15-minute bound, leaving the overlap that took the whole job past 15 a ~3x margin
-    # before a leg nears it. Those per-leg figures are derived from the 13.2-min run, not
-    # yet measured per leg; the first runs of this shape are the measurement to check.
-    timeout-minutes: 15
+    # what these runners take, so that measurement is not what sizes the pytest bound. A
+    # third of the files by measured weight (tests/sharding.py) puts each leg's pytest near
+    # 4 min of the lone 13.2. GRPH-1928 / GRPH-2757: that 15-minute bound is on the pytest
+    # step, so a hung pytest still cannot hold a runner. The job ceiling is 30 minutes and
+    # covers checkout and setup — actions/checkout has taken 9-15 minutes here and setup-uv
+    # has hit its download timeout, and a 15-minute job cancelled the shard before pytest
+    # started (GRPH-2734). The stackdump watchdog (GRPH-2384) still fires at 9 and 11.5 min,
+    # before the step's 15-minute bound.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -187,14 +238,47 @@ jobs:
         working-directory: backend
     env:
       GRAPHBAN_TEST_SHARD: ${{ matrix.shard }}/3
-      # One worker per core would be 16 here, on a host shared with other jobs. Four matches
-      # the hosted runners this suite was tuned on (see backend-postgres).
+      # One worker per core would be 16 here (32 on ms-s1-ubt), on a host shared with other
+      # jobs. Four matches the hosted runners this suite was tuned on (see backend-postgres),
+      # and it is the worker count the per-runner memory budget in docs/ci-runners.md was
+      # sized for (GRPH-2961): test_ci_shape.py fails if the two disagree.
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
+      # GRPH-2921: where the last step's look at the host's kernel log starts from.
+      - id: oom_window
+        run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
+      # GRPH-2956: every self-hosted runner on a host runs as one user, and pytest puts its
+      # basetemp under the temp directory. On 2026-12-24 that was one RAM-backed /tmp for up
+      # to 19 busy runners: parallel jobs filled it (ENOSPC, runs 51646584578, 51646615870)
+      # and collided on /tmp/pytest-of-alex/pytest-N (runs 51633753188, 51635571681).
+      # RUNNER_TEMP belongs to one runner, is on disk, and is emptied for every job. The
+      # directory is made here because Python's tempfile falls back to /tmp, saying nothing,
+      # when TMPDIR names one that does not exist. Every job that runs pytest has this step;
+      # backend/tests/test_ci_shape.py holds it.
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+      # GRPH-2823: the Actions cache is for GitHub-hosted runners only. Measured 2026-12-24
+      # on the ms-s1-ubt self-hosted runners: this action's post step spent 459-587s
+      # uploading the uv cache to the Actions cache in each successful backend job (runs
+      # 51510723251, 51507920477, 51509416947), about 60% of the job; on rog-om-01 it takes
+      # 1-2s. On run 51504058142 that upload (0.1 MB/s, 96% sent) ran `Backend wheel
+      # installs` into its 10-minute bound after every work step had passed.
+      # A self-hosted runner keeps its disk, so it has nothing to upload. But turning the
+      # upload off is not enough at this tag: setup-uv@v5 exports
+      # UV_CACHE_DIR=$RUNNER_TEMP/setup-uv-cache whether the Actions cache is on or off
+      # (src/setup-uv.ts and src/utils/inputs.ts at v5, read 2026-12-24), and the runner
+      # empties RUNNER_TEMP for every job, so each job would download every dependency
+      # again. `cache-local-path` points uv at its own default directory, which outlives the
+      # job. The five setup-uv steps that install a suite all carry these two inputs;
+      # backend/tests/test_ci_shape.py holds both.
       - uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
           cache-dependency-glob: backend/pyproject.toml
       - run: uv venv --python 3.12 .venv
       # Held to uv.lock, the set the SHIPPED installs use (GRPH-1615 held the Dockerfile and
@@ -217,9 +301,12 @@ jobs:
       # GB_SCHEMA_PROBE_DIR is a known path so the every-tool ratchet's observations (and the
       # manifest this shard ran against) can leave the job: see backend-sqlite-ratchet.
       # GRPH-2384: the watchdog makes every pytest process print its running test and every
-      # thread's stack at 9 and 11.5 min of this step, before the job's 15-minute bound
-      # cancels it with no FAILED line (see scripts/stackdump_watchdog.sh, tests/stackdump.py).
+      # thread's stack at 9 and 11.5 min of this step, before this step's 15-minute bound
+      # (GRPH-1928, on the step since GRPH-2757) cancels it with no FAILED line. The job's
+      # 30-minute ceiling covers checkout and setup (see scripts/stackdump_watchdog.sh,
+      # tests/stackdump.py).
       - name: pytest (this shard)
+        timeout-minutes: 15
         env:
           GB_SCHEMA_PROBE_DIR: ${{ runner.temp }}/schema-probe
           GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
@@ -232,6 +319,13 @@ jobs:
           path: ${{ runner.temp }}/schema-probe
           if-no-files-found: error
           retention-days: 1
+      # GRPH-2921: the runners share hosts, and a neighbour's job can exhaust the memory. On
+      # run 51635571681 the kernel was OOM-killing another runner's pytest workers while five
+      # tests failed here, and nothing in this log said so. Prints the kernel's OOM lines
+      # since `oom_window`, and nothing when there were none (see scripts/host_oom.sh).
+      - name: Host OOM kills during this job
+        if: failure() && steps.oom_window.outcome == 'success'
+        run: scripts/host_oom.sh "${{ steps.oom_window.outputs.since }}"
 
   # The every-tool ratchet (GRPH-495) needs the WHOLE suite's calls, which is why SQLite used
   # to stay unsharded. Its rule is a union — each declared key emitted by some call somewhere
@@ -269,10 +363,13 @@ jobs:
     # in-progress. Measured 215.00s (3.6 min) for `GRAPHBAN_TEST_SHARD=1/3 pytest -q -n auto`
     # against pgvector/pgvector:pg16 — 2593 passed, slowest single test 6.22s against the
     # 300s per-test ceiling — plus ~4s for the container to accept connections. 2x is ~7.3
-    # min; the bound is 15 because the job also pays checkout, venv, install and the service
-    # container's health checks, none of which are in that measurement, on hosts that run up
-    # to six jobs at once. Per matrix leg, so one wedged shard cannot spend another's budget.
-    timeout-minutes: 15
+    # min. GRPH-1928 / GRPH-2757: the 15-minute bound is on the pytest step, so a hung
+    # pytest still cannot hold a runner. The job ceiling is 30 minutes and covers checkout,
+    # venv, install and the service container's health checks, on hosts that run up to six
+    # jobs at once — a 15-minute job let a slow checkout cancel the tests (GRPH-2734). Per
+    # matrix leg, so one wedged shard cannot spend another's budget. The stackdump watchdog
+    # (GRPH-2384) still fires at 9 and 11.5 min, before the step's 15-minute bound.
+    timeout-minutes: 30
     # Three runners, one third of the test FILES each (tests/sharding.py packs them by measured
     # time). The three shards run in parallel on separate self-hosted runners. A
     # shard is not a full run, so the every-tool ratchet (GRPH-495) is left to
@@ -313,13 +410,26 @@ jobs:
       GRAPHBAN_TEST_SHARD: ${{ matrix.shard }}/3
       # `-n auto` would start one worker per core (16 here). Several jobs share a host, and
       # 16 workers each cloning a database exhausts Postgres's lock table ("out of shared
-      # memory"). Four is what the 4-core hosted runners gave this suite.
+      # memory"). Four is what the 4-core hosted runners gave this suite, and what the
+      # per-runner memory budget in docs/ci-runners.md assumes (GRPH-2961).
       PYTEST_XDIST_AUTO_NUM_WORKERS: "4"
     steps:
       - uses: actions/checkout@v4
+      # The host OOM window, as in backend-sqlite (GRPH-2921).
+      - id: oom_window
+        run: echo "since=$(date +%s)" >> "$GITHUB_OUTPUT"
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          # Actions cache on GitHub-hosted runners only; uv's own directory on the
+          # self-hosted ones (GRPH-2823, measured at the first setup-uv step above).
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
           cache-dependency-glob: backend/pyproject.toml
       - run: uv venv --python 3.12 .venv
       # Held to uv.lock exactly like backend-sqlite; the comment there says why the test jobs
@@ -332,7 +442,9 @@ jobs:
         run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
       # -n auto: one worker per core, each with its own database (see tests/conftest.py).
       # The suite is serial otherwise and the runner has cores going spare.
-      # The same stack-dump watchdog as backend-sqlite (GRPH-2384).
+      # The same stack-dump watchdog as backend-sqlite (GRPH-2384). It fires at 9 and 11.5
+      # min, before this step's 15-minute bound (GRPH-1928, on the step since GRPH-2757).
+      # The job's 30-minute ceiling covers checkout and setup.
       # --dist worksteal (GRPH-2033). xdist's default `load` hands each worker its tests in
       # chunks and never moves them again, so every test queued behind a slow or wedged one
       # waits for it while the other workers sit idle. That is the shape run 48500483335 died
@@ -346,14 +458,19 @@ jobs:
       # at 246s and 187s with the containers swapped. Total wall was the same within 6%, so
       # this does not make a loaded host faster, and it does not name what held the worker on
       # that run — the watchdog's dump does that. It makes one held worker cost the job that
-      # one test and not the queue behind it. Same four workers, same bounds, no retry.
+      # one test and not the queue behind it. Same four workers, no retry.
       - name: pytest (this shard)
+        timeout-minutes: 15
         run: scripts/stackdump_watchdog.sh 540,690 -- .venv/bin/python -m pytest -q -n auto --dist worksteal
         env:
           GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
           # The service's host port is assigned per job (see `ports` above), and the `job`
           # context is only readable at step level.
           DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:${{ job.services.db.ports['5432'] }}/graphban_test
+      # The host's OOM kills during this job, as in backend-sqlite (GRPH-2921).
+      - name: Host OOM kills during this job
+        if: failure() && steps.oom_window.outcome == 'success'
+        run: scripts/host_oom.sh "${{ steps.oom_window.outputs.since }}"
 
   backend-packaging:
     # The install backend/Dockerfile runs: `pip install --no-cache-dir .` —
@@ -370,10 +487,18 @@ jobs:
     # No suite here: one non-editable wheel install and four import checks. Measured 6s of
     # its own work on this seat against a warm uv cache — `uv venv` 0s, `uv pip install .
     # -c <lock constraints>` 1s, `lock_constraints.py check uv.lock --strict` clean, the
-    # import checks 5s. 2x six seconds is not a bound for a job whose real cost is the
-    # checkout and a cold dependency download this seat cannot measure, so it takes the
-    # workflow's 10-minute floor. A hang here is a wedged wheel build or a stalled index.
-    timeout-minutes: 10
+    # import checks 5s. 2x six seconds is not a bound for a step that may meet a cold
+    # dependency download this seat cannot measure, so the install keeps the workflow's
+    # 10-minute floor. A hang there is a wedged wheel build or a stalled index.
+    # GRPH-2823, the GRPH-2757 treatment: that floor used to be the JOB's bound, so it also
+    # timed checkout, setup-uv and setup-uv's post step. Run 51504058142 (job 159170490094,
+    # ms-s1-ubt-ci-4) passed every work step and was cancelled at 10:00 inside the post
+    # step's cache upload — red with no failing step, on a pull request that touched only
+    # fleet/. The bounds are now on the work: 10 minutes on the install, 5 on each other
+    # `run` step (local scripts and import checks, measured in seconds). The job ceiling is
+    # 30 like the backend shards', so checkout (9-15 minutes on these runners, GRPH-2734)
+    # and setup have their own room and cannot cancel work that passed.
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: backend
@@ -381,26 +506,37 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          # Actions cache on GitHub-hosted runners only; uv's own directory on the
+          # self-hosted ones (GRPH-2823, measured at the first setup-uv step above).
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
           cache-dependency-glob: backend/pyproject.toml
       - run: uv venv --python 3.12 .venv
+        timeout-minutes: 5
       # No `.git`, like the build context a deploy ships.
       - run: rm -rf ../.git
+        timeout-minutes: 5
       # Refusal coverage is written at package build time, never committed (GRPH-1185):
       # gitignored, so hatchling ships it only as a declared `artifacts` entry. Publish it here
       # the way the packer does, and require the INSTALLED wheel to report it.
       - run: python3 ../scripts/refusal_ratchet.py publish app/data/refusal_coverage.json "$GITHUB_SHA"
+        timeout-minutes: 5
       # The gban skills manifest (GRPH-1194), written from cli/ the way the packer does.
       - run: python3 ../scripts/graphban_pack.py --skills-manifest app/data/gban_skills.json
+        timeout-minutes: 5
       # Held to uv.lock the way the Dockerfile is (GRPH-1615): the lock is what pip-audit scans.
       - run: python3 scripts/lock_constraints.py write uv.lock "$RUNNER_TEMP/lock-constraints.txt"
+        timeout-minutes: 5
       - run: uv pip install . -c "$RUNNER_TEMP/lock-constraints.txt"
+        timeout-minutes: 10
       - name: The installed wheel's packages equal uv.lock
+        timeout-minutes: 5
         run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
       # Both checks below run from a fresh empty directory, never /tmp: a script on stdin puts
       # the cwd first on sys.path, and a stray /tmp/app.py on a runner shadowed the installed
       # wheel ("'app' is not a package", GRPH-2132). An empty dir leaves site-packages' `app`.
       - name: The installed wheel ships the refusal coverage
+        timeout-minutes: 5
         run: |
           rm app/data/refusal_coverage.json
           cd "$(mktemp -d)" && "$GITHUB_WORKSPACE/backend/.venv/bin/python" - <<'EOF'
@@ -412,6 +548,7 @@ jobs:
           print(f"installed wheel: {got['n']} of {got['m']} refusal sites name their rule")
           EOF
       - name: The installed wheel ships the gban skills
+        timeout-minutes: 5
         run: |
           rm app/data/gban_skills.json
           want=$(python3 -c "import tomllib; print(tomllib.load(open('../cli/pyproject.toml','rb'))['project']['version'])")
@@ -431,6 +568,7 @@ jobs:
       # reports `absent` on every install (the GRPH-224 claim). 4 is the
       # extract_lessons golden set; `None`/short means the wheel dropped them.
       - name: The installed wheel ships the eval cases
+        timeout-minutes: 5
         run: |
           .venv/bin/python - <<'EOF'
           from app.services import evals as e
@@ -542,9 +680,18 @@ jobs:
         working-directory: fleet
     steps:
       - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          # Actions cache on GitHub-hosted runners only; uv's own directory on the
+          # self-hosted ones (GRPH-2823, measured at the first setup-uv step above).
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
           cache-dependency-glob: fleet/pyproject.toml
       - run: uv venv --python 3.12 .venv
       # Installed, not just on the path: the suite asserts against the console script
@@ -570,9 +717,18 @@ jobs:
         working-directory: cli
     steps:
       - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
         with:
-          enable-cache: true
+          # Actions cache on GitHub-hosted runners only; uv's own directory on the
+          # self-hosted ones (GRPH-2823, measured at the first setup-uv step above).
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
           cache-dependency-glob: cli/pyproject.toml
       - run: uv venv --python 3.12 .venv
       # Installed, not just importable: the packaging guard asserts against the declared
@@ -620,6 +776,12 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
       # Fleet is a separate distribution (PRD-22 D-e) with its own pyproject and venv —
       # same rules as the Ubuntu job: pytest is not on the host PATH, use the venv.
@@ -722,6 +884,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
       # CLI is a separate distribution (PRD-40 D2) with its own pyproject and venv.
       # bash and stdin from /dev/null for the reasons on `windows-fleet` (PR #759, GRPH-855).
@@ -743,6 +911,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
       - uses: actions/download-artifact@v4
         with:
@@ -756,6 +930,146 @@ jobs:
           uv pip install -e ".[dev]"
           .venv/Scripts/python -m pytest -q --collect-only </dev/null > all-ids.txt
           .venv/Scripts/python ../scripts/windows_shard_check.py verify all-ids.txt ../shard-ids/*/shard-ids.txt
+
+  # GRPH-2953 (GRPH-P145): run GRPH-2952's cheaper fleet-only selection BESIDE the full path
+  # and record whether it would have reached the same answer, and at what runner cost.
+  # An experiment, never enforcement:
+  #   - TRUNK PUSHES ONLY, never a pull request. The fleet reads a PR head through one check
+  #     rollup (`propose.ci_rollup`) that has no notion of an advisory job: any Actions job
+  #     still queued or running there reads `pending` (review and merge wait, and the forge
+  #     does not report CLEAN), and one that failed or timed out reads `red` and returns the
+  #     item. This job starts after the suites, so on a PR it would hold every fleet-touching
+  #     head for its whole wall time. On a pull request its `if` is false, the forge reports
+  #     it SKIPPED the moment the suites finish, and SKIPPED reads as passing. A merged
+  #     commit's run is read only through the `CI` check by name and the gate's attestation.
+  #     `test_ci_shape` pins the condition; fleet/tests/test_ci_shadow_off_pr_head.py pins
+  #     the reading.
+  #   - NOT in `ci.needs`, `continue-on-error: true` on the job AND on every step but the
+  #     temp-directory one, so a broken install or selection cannot make the job conclude
+  #     anything but success. `test_ci_shape` holds both.
+  #   - It holds no gate key and never calls the attestation script: it cannot attest.
+  #   - It removes no job. Every job it compares with still runs and still gates.
+  # It waits for the full backend path and the existing fleet and Windows checks (part of
+  # both plans) so it can compare finished results. On a push both sides run the same tree,
+  # `github.sha`, and the record names it. scripts/fleet_shadow.py holds the rules: mixed
+  # changes are not eligible; an unclassified input, a missing result or a failure only the
+  # full suite saw blocks promotion. A selection that changed in this diff (scan_ci.py, or
+  # this workflow) lands outside fleet/, so it keeps the full path.
+  fleet-shadow:
+    name: Fleet-only shadow selection (advisory)
+    needs: [changes, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, fleet, windows-fleet, windows-shard-check]
+    if: always() && github.event_name == 'push' && needs.changes.outputs.fleet == 'true' && needs.changes.outputs.stamp_only != 'true'
+    runs-on: [self-hosted, graphban-ci]
+    continue-on-error: true
+    # The selection is a handful of backend test files; the plan alone is under a second.
+    # 30 covers checkout, venv and install on a host running six jobs, like the backend jobs.
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      # First, before checkout, so the measured cost includes this job's own overhead.
+      - name: Start the cost clock
+        id: clock
+        continue-on-error: true
+        working-directory: .
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+      # The default ref: on a push that is `github.sha`, the tree every compared job ran.
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          fetch-depth: 0
+      # Not the host's shared /tmp (GRPH-2956). The one step here that may fail the job: its
+      # guard refuses a TMPDIR step that can be skipped or fail quietly, because pytest
+      # would then write to /tmp. It is a mkdir and an echo.
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+      - name: Propose the selection
+        id: plan
+        continue-on-error: true
+        working-directory: .
+        env:
+          BASE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          echo "tree=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          python3 scripts/scan_ci.py --fleet-plan --base "$BASE_SHA" --head "$HEAD_SHA" > "$RUNNER_TEMP/fleet-plan.json"
+          cat "$RUNNER_TEMP/fleet-plan.json"
+          python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print("mode=" + p["mode"]); print("tests=" + " ".join(t.removeprefix("backend/") for t in p["tests"]))' "$RUNNER_TEMP/fleet-plan.json" >> "$GITHUB_OUTPUT"
+      - uses: astral-sh/setup-uv@v5
+        if: steps.plan.outputs.mode == 'shadow'
+        continue-on-error: true
+        with:
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
+          cache-dependency-glob: backend/pyproject.toml
+      # Held to uv.lock like every backend install (GRPH-1932). A step that fails here does
+      # not fail the job, so the selection runs only when the lock check itself passed: it
+      # is never run against a half-built or floating venv.
+      - id: venv
+        if: steps.plan.outputs.mode == 'shadow'
+        continue-on-error: true
+        run: uv venv --python 3.12 .venv
+      - id: lock_write
+        if: steps.plan.outputs.mode == 'shadow' && steps.venv.outcome == 'success'
+        continue-on-error: true
+        run: python3 scripts/lock_constraints.py write uv.lock "$RUNNER_TEMP/lock-constraints.txt"
+      - id: install
+        if: steps.plan.outputs.mode == 'shadow' && steps.lock_write.outcome == 'success'
+        continue-on-error: true
+        run: uv pip install -e ".[dev]" -c "$RUNNER_TEMP/lock-constraints.txt"
+      - name: The suite's venv equals uv.lock
+        id: lock_check
+        if: steps.plan.outputs.mode == 'shadow' && steps.install.outcome == 'success'
+        continue-on-error: true
+        run: .venv/bin/python scripts/lock_constraints.py check uv.lock --strict
+      - name: pytest (the shadow selection only)
+        id: selection
+        if: steps.plan.outputs.mode == 'shadow' && steps.lock_check.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          GB_STACKDUMP_DIR: ${{ runner.temp }}/stackdump
+          SELECTED: ${{ steps.plan.outputs.tests }}
+        run: |
+          # Word-split on purpose: SELECTED is space-separated test paths from the plan.
+          # shellcheck disable=SC2086
+          scripts/stackdump_watchdog.sh 540,690 -- .venv/bin/python -m pytest -q -n auto $SELECTED
+      - name: Compare with the full gate and record the cost
+        if: always()
+        continue-on-error: true
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          SHADOW: ${{ steps.selection.outcome }}
+          STARTED: ${{ steps.clock.outputs.started }}
+          SHADOW_TREE: ${{ steps.plan.outputs.tree }}
+          FULL_TREE: ${{ github.sha }}
+        run: |
+          FINISHED=$(date +%s)
+          gh run view "$RUN_ID" --json jobs > "$RUNNER_TEMP/jobs.json" 2>/dev/null || echo '{}' > "$RUNNER_TEMP/jobs.json"
+          python3 scripts/fleet_shadow.py \
+            --plan-file "$RUNNER_TEMP/fleet-plan.json" \
+            --needs-json "$NEEDS_JSON" \
+            --shadow "${SHADOW:-not-run}" \
+            --shadow-tree "$SHADOW_TREE" --full-tree "$FULL_TREE" \
+            --jobs-file "$RUNNER_TEMP/jobs.json" \
+            --started "$STARTED" --finished "$FINISHED" \
+            --out "$RUNNER_TEMP/fleet-shadow.json" \
+            --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: fleet-shadow
+          path: ${{ runner.temp }}/fleet-shadow.json
+          if-no-files-found: warn
+          retention-days: 30
 
   # GRPH-P57 D2: the security scans that a fleet merge into the RELEASE ref requires, attested
   # as `scans_clean` on the pull request's head. Deliberately NOT in `ci.needs` and never a
@@ -863,6 +1177,21 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0  # `git rev-list base..head` for the receipt's range (GRPH-1411)
+      # GRPH-2771. A step, not a job: a new job would have to join `ci.needs` to satisfy
+      # `test_ci_gate_covers_every_job`. Main's unweighted count must not fail the suite,
+      # so the script exits 0 and this step continues on error. Values cross through env,
+      # never through `${{ }}` inside `run` — same reason as the attest step below.
+      - name: Warn when shard weights are stale
+        if: always()
+        continue-on-error: true
+        env:
+          GRAPHBAN_URL: ${{ vars.GRAPHBAN_URL }}
+          GRAPHBAN_GATE_KEY: ${{ secrets.GRAPHBAN_GATE_KEY }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # GRPH-2908: the PR base above can predate main's tip, so the script fetches main
+        # itself and judges main's count there. The base only names the PR's new files.
+        run: python3 scripts/shard_weight_refresh.py --base "$BASE_SHA" --head "$HEAD_SHA" --main-remote origin --main-branch main
       # BEFORE the attestation and unconditionally, which is the whole point (GRPH-555).
       # A failing run writes no receipt — but it must still move the head, or the last
       # PASSING attestation goes on opening the gate for code that has since broken. That is

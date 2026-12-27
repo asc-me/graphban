@@ -49,7 +49,7 @@ def server(monkeypatch):
 
 CASES = [
     (["prd-coverage", "GRPH-P96"], "prd_coverage", {"prd_id": "GRPH-P96"}),
-    (["fleet-status"], "fleet_status", {}),
+    (["fleet-status"], "fleet_status", {"view": "lean"}),
     (["decompose", "GRPH-P96", "--preview"], "decompose_prd",
      {"prd_id": "GRPH-P96", "create": False}),
 ]

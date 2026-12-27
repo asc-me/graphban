@@ -280,3 +280,26 @@ def test_editing_the_description_clears_the_prds_reach_notice(
     _ok(_mcp(client, key, "update_item",
              {"id": item, "description": ORDINARY, "agent_id": planner}))
     assert _ok(_mcp(client, key, "get_prd", {"prd_id": prd}))["drain_outcome"] is None
+
+
+@pytest.mark.parametrize("change", ["acknowledge", "edit"])
+def test_a_running_drains_stale_refusal_does_not_bring_the_notice_back(
+        client, auth, key, db, proj, planner, change):
+    """A shared drain outlives the write that cleared the notice and still carries the old
+    refusal. Taking its post at its word would leave the PRD skipped for good.
+
+    Sabotage: make `_reach_notice_is_stale` return False. drain_outcome is reach_refused.
+    """
+    prd = _prd(client, auth, proj)
+    item = _item(client, key, "quote a platform command", SIGNAL, prd_id=prd)
+    stale = [(item, "bound_seat_refused (reach)")]
+    _notice(client, key, prd, "reach_refused", stale)
+    if change == "acknowledge":
+        _ack(client, key, planner, item)
+    else:
+        _ok(_mcp(client, key, "update_item",
+                 {"id": item, "description": ORDINARY, "agent_id": planner}))
+
+    _notice(client, key, prd, "reach_refused", stale)
+    assert _ok(_mcp(client, key, "get_prd", {"prd_id": prd}))["drain_outcome"] is None
+    assert _live(db) == []

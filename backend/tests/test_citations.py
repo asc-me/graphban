@@ -1,0 +1,479 @@
+"""GRPH-3011 — write feedback: `diagram_problems` and `unresolved_citations` on every write
+that carries a body, over MCP as a real client sees them."""
+from __future__ import annotations
+
+import pytest
+
+from app.services.citations import citation_tokens
+
+BODY = "## Goals\n\nShip it.\n"
+NO_SHAPES = "```sketch\n{\"arrows\": []}\n```\n"
+
+
+@pytest.fixture()
+def mcp_key(client, auth):
+    return client.post("/api/api-keys", json={"name": "feedback"},
+                       headers=auth).json()["plaintext"]
+
+
+def _call(client, key, name, **args):
+    res = client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": name, "arguments": args}},
+        headers={"X-API-Key": key},
+    ).json()["result"]
+    assert not res.get("isError"), res
+    return res["structuredContent"]
+
+
+def _prd(client, key):
+    return _call(client, key, "create_prd", title="P", body=BODY, project_id="core")
+
+
+def test_tokens_are_read_like_the_reader_reads_them():
+    body = ("Prose cites @item:GRPH-1 and @prd:GRPH-P2#Goals. Then more.\n"
+            "A `@item:GRPH-3` code span and a [@item:GRPH-4](https://x.test) link are not read.\n"
+            "<!-- @item:GRPH-5 -->\n"
+            "```python\n@item:GRPH-6\n```\n"
+            "```mermaid\nflowchart LR\n  A[\"@code:app/x.py\"] --> B\n%% @item:GRPH-7\n```\n"
+            "- list @stack:redis\n- again @item:GRPH-1\n")
+    assert citation_tokens(body) == [
+        "@item:GRPH-1", "@prd:GRPH-P2#Goals", "@code:app/x.py", "@stack:redis"]
+
+
+def test_update_prd_sketch_missing_shapes_is_reported_and_the_body_is_stored(client, mcp_key):
+    prd = _prd(client, mcp_key)
+    out = _call(client, mcp_key, "update_prd", prd_id=prd["id"], section="Goals",
+                body="Ship it.\n\n" + NO_SHAPES)
+    assert out["diagram_problems"] == [
+        {"block": 1, "lang": "sketch", "reason": "did not render: missing shapes"}]
+    assert out["unresolved_citations"] == []
+    stored = _call(client, mcp_key, "get_prd", prd_id=prd["id"])["body"]
+    assert NO_SHAPES.strip() in stored
+
+
+def test_update_prd_mermaid_with_no_known_type_is_one_problem(client, mcp_key):
+    prd = _prd(client, mcp_key)
+    out = _call(client, mcp_key, "update_prd", prd_id=prd["id"], section="Goals",
+                body="```mermaid\nboxes LR\n  A-->B\n```\n")
+    assert len(out["diagram_problems"]) == 1
+    assert out["diagram_problems"][0]["block"] == 1
+    assert out["diagram_problems"][0]["lang"] == "mermaid"
+
+
+def test_a_plain_body_answers_both_fields_as_empty_lists(client, mcp_key):
+    """Empty means checked and clean. Absent would mean not checked: the sabotage that drops
+    the fields from the reply fails the `in` checks here."""
+    prd = _prd(client, mcp_key)
+    assert prd["diagram_problems"] == [] and prd["unresolved_citations"] == []
+    out = _call(client, mcp_key, "update_prd", prd_id=prd["id"], section="Goals",
+                body="Plain words.\n")
+    assert "diagram_problems" in out and "unresolved_citations" in out
+    assert out["diagram_problems"] == [] and out["unresolved_citations"] == []
+    doc = _call(client, mcp_key, "put_document", kind="reference", title="R",
+                body="Nothing cited.\n", project_id="core")
+    assert doc["diagram_problems"] == [] and doc["unresolved_citations"] == []
+
+
+def test_put_document_over_mcp_names_a_missing_item(client, mcp_key):
+    doc = _call(client, mcp_key, "put_document", kind="reference", title="R",
+                body="See @item:GRPH-999999.\n", project_id="core")
+    assert doc["unresolved_citations"] == [{"token": "@item:GRPH-999999", "reason": "no such item"}]
+
+
+def test_item_description_writes_carry_feedback(client, mcp_key):
+    item = _call(client, mcp_key, "create_item", title="T", project_id="core",
+                 description="Needs @item:GRPH-999999.\n\n" + NO_SHAPES)
+    assert item["unresolved_citations"] == [{"token": "@item:GRPH-999999", "reason": "no such item"}]
+    assert item["diagram_problems"][0]["block"] == 1
+    upd = _call(client, mcp_key, "update_item", id=item["id"], description="Clean now.\n")
+    assert upd["diagram_problems"] == [] and upd["unresolved_citations"] == []
+    # A write with no description has no body to check.
+    plain = _call(client, mcp_key, "update_item", id=item["id"], title="T2")
+    assert "diagram_problems" not in plain
+
+
+# --- Stored citations (GRPH-3007) ------------------------------------------------------
+
+import importlib.util  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from sqlalchemy import delete, select  # noqa: E402
+
+from app.hashing import content_hash  # noqa: E402
+from app.models import Citation, CitationIndexState, Document  # noqa: E402
+from app.services import citations as citations_svc  # noqa: E402
+from app.services import documents as documents_svc  # noqa: E402
+from app.services import items as items_svc  # noqa: E402
+from app.services import prds as prds_svc  # noqa: E402
+
+
+@pytest.fixture()
+def db(client):
+    from app.db import SessionLocal
+    s = SessionLocal()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def _rows(db, kind, source_id):
+    return list(db.scalars(select(Citation).where(
+        Citation.source_kind == kind, Citation.source_id == source_id).order_by(Citation.id)))
+
+
+def _three(db):
+    item = items_svc.create_item(db, project_id="core", title="cited")
+    other = prds_svc.create_prd(db, title="Other", project_id="core", body="## Goals\n\nx\n")
+    return item, other, (f"## Goals\n\nSee @item:{item.key} and @prd:{other.key}#Goals.\n\n"
+                         "Also @code:no/such/file.py here.\n")
+
+
+def test_a_prd_save_writes_one_row_per_citation_and_a_resave_replaces_them(db):
+    item, other, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Cites", project_id="core", body="## Goals\n\nnone\n")
+    assert _rows(db, "prd", prd.id) == []
+    prds_svc.update_prd(db, prd.id, body=body)
+    rows = _rows(db, "prd", prd.id)
+    assert [r.token for r in rows] == [
+        f"@item:{item.key}", f"@prd:{other.key}#Goals", "@code:no/such/file.py"]
+    assert [(r.target_kind, r.target_ref, r.target_section) for r in rows] == [
+        ("item", item.key, ""), ("prd", other.key, "Goals"), ("code", "no/such/file.py", "")]
+    assert [r.status for r in rows] == ["resolved", "resolved", "unresolved"]
+    assert rows[2].reason and rows[2].checked_at is not None
+    assert {r.source_hash for r in rows} == {content_hash(body)}
+    assert {r.project_id for r in rows} == {"core"}
+
+    trimmed = body.replace(f" and @prd:{other.key}#Goals", "")
+    prds_svc.update_prd(db, prd.id, body=trimmed)
+    rows = _rows(db, "prd", prd.id)
+    assert [r.token for r in rows] == [f"@item:{item.key}", "@code:no/such/file.py"]
+    assert {r.source_hash for r in rows} == {content_hash(trimmed)}
+
+
+def test_create_prd_and_item_descriptions_write_rows(db):
+    item, other, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Imported", project_id="core", body=body)
+    assert len(_rows(db, "prd", prd.id)) == 3
+    it = items_svc.create_item(db, project_id="core", title="t",
+                               description=f"needs @prd:{other.key}")
+    assert [r.token for r in _rows(db, "item", it.id)] == [f"@prd:{other.key}"]
+    items_svc.update_item(db, it.id, description="no citations now")
+    assert _rows(db, "item", it.id) == []
+
+
+def test_a_new_reference_version_replaces_the_older_versions_rows(db):
+    item, other, _ = _three(db)
+    v1 = documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                                    title="Review", body=f"cites @item:{item.key}",
+                                    created_by="key:t")
+    assert [r.token for r in _rows(db, "reference", v1["id"])] == [f"@item:{item.key}"]
+    v2 = documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                                    title="Review", body=f"now @prd:{other.key}",
+                                    created_by="key:t")
+    assert v2["id"] != v1["id"]
+    assert _rows(db, "reference", v1["id"]) == []
+    assert [r.token for r in _rows(db, "reference", v2["id"])] == [f"@prd:{other.key}"]
+
+
+def test_a_contract_version_writes_rows(db):
+    item, _, _ = _three(db)
+    doc, wrote = documents_svc.write_contract_version(
+        db, project_id="core", set_id="link-1", body=f"## Terms\n\nSee @item:{item.key}\n",
+        created_by="key:t")
+    db.commit()
+    assert wrote and [r.token for r in _rows(db, "contract", doc.id)] == [f"@item:{item.key}"]
+
+
+def test_a_failure_writing_rows_never_refuses_the_save(db, monkeypatch):
+    _, _, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Cites", project_id="core", body="## Goals\n\nx\n")
+
+    def boom(*a, **k):
+        raise RuntimeError("citation table unavailable")
+
+    monkeypatch.setattr(citations_svc, "_replace", boom)
+    saved = prds_svc.update_prd(db, prd.id, body=body)
+    db.expire_all()
+    assert saved.body == body
+    assert prds_svc.get_prd(db, prd.id).body == body
+
+
+def test_a_save_while_not_built_is_stored_writes_rows_and_leaves_not_built(db):
+    _, _, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Cites", project_id="core", body="## Goals\n\nx\n")
+    citations_svc.set_state(db, citations_svc.NOT_BUILT, "rebuild in progress")
+    db.commit()
+    prds_svc.update_prd(db, prd.id, body=body)
+    db.expire_all()
+    assert prds_svc.get_prd(db, prd.id).body == body
+    assert len(_rows(db, "prd", prd.id)) == 3
+    assert citations_svc.cited_by_state(db) == "not_built"
+
+
+def test_no_state_row_reads_not_built_and_a_rebuild_reads_built(db):
+    _, _, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Cites", project_id="core", body=body)
+    db.execute(delete(CitationIndexState))  # a failed backfill writes no `built` row
+    db.commit()
+    assert citations_svc.cited_by_state(db) == "not_built"
+    db.execute(delete(Citation))
+    db.commit()
+    out = citations_svc.rebuild(db)
+    assert out["cited_by_state"] == "built" and citations_svc.cited_by_state(db) == "built"
+    assert len(_rows(db, "prd", prd.id)) == 3
+
+
+def test_saves_between_two_steps_of_a_rebuild_keep_their_rows_and_it_finishes_built(
+        db, monkeypatch):
+    """P142 part 5: a save during a rebuild is never blocked and keeps its rows. The rebuild
+    replaces rows one source at a time, never the table, and reads each body when it gets
+    to it, so neither a PRD saved after its step nor a document version saved before its
+    step is overwritten with what was stored when the rebuild began."""
+    item, other, body = _three(db)
+    item_b = items_svc.create_item(db, project_id="core", title="second",
+                                   description="Plain.")
+    items_svc.update_item(db, item.id, description="Also plain.")
+    prd = prds_svc.create_prd(db, title="Saved mid-rebuild", project_id="core",
+                              body="## Goals\n\nnone\n")
+    documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                               title="Ref", created_by="tester",
+                               body="Old reference, cites nothing.")
+    ref_body = f"New reference cites @item:{item.key} and @prd:{other.key}#Goals."
+
+    real_record, saved = citations_svc.record, []
+
+    def record_then_save(db_, **kw):
+        out = real_record(db_, **kw)
+        # Between two item steps: the PRD step is over and the document step is to come.
+        if kw["source_kind"] == "item" and not saved:
+            saved.append(True)
+            prds_svc.update_prd(db_, prd.id, body=body)
+            documents_svc.put_document(db_, project_id="core", kind="reference",
+                                       prd_id=None, title="Ref", created_by="tester",
+                                       body=ref_body)
+            assert citations_svc.cited_by_state(db_) == "not_built"
+        return out
+
+    monkeypatch.setattr(citations_svc, "record", record_then_save)
+    out = citations_svc.rebuild(db)
+    monkeypatch.undo()
+    db.expire_all()
+
+    assert saved and item_b.id  # the save ran mid-rebuild and was not refused
+    assert out["cited_by_state"] == "built" and citations_svc.cited_by_state(db) == "built"
+    assert [r.token for r in _rows(db, "prd", prd.id)] == [
+        f"@item:{item.key}", f"@prd:{other.key}#Goals", "@code:no/such/file.py"]
+    newest = db.scalars(select(Document).where(
+        Document.project_id == "core", Document.kind == "reference",
+    ).order_by(Document.version.desc())).first()
+    assert ref_body in documents_svc.body_text(newest)
+    assert [r.token for r in _rows(db, "reference", newest.id)] == [
+        f"@item:{item.key}", f"@prd:{other.key}#Goals"]
+    assert {r.source_id for r in db.scalars(select(Citation).where(
+        Citation.source_kind == "reference"))} == {newest.id}
+    assert citations_svc.cited_by_prd(db, other)["cited_by_state"] == "built"
+
+
+
+def _migration():
+    path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0318_citations.py"
+    spec = importlib.util.spec_from_file_location("migration_0318", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_migration_backfills_prds_reference_documents_and_item_descriptions(db):
+    item, other, body = _three(db)
+    prd = prds_svc.create_prd(db, title="Old", project_id="core", body=body)
+    ref = documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                                     title="Old review", body=f"## Notes\n\n@prd:{other.key}\n",
+                                     created_by="key:t")
+    it = items_svc.create_item(db, project_id="core", title="old",
+                               description=f"see @item:{item.key}")
+    # Stored before the table existed: no rows.
+    db.execute(delete(Citation))
+    db.commit()
+    mod = _migration()
+    with db.get_bind().begin() as conn:
+        written = mod.backfill(conn)
+        mod.set_state(conn, "built")
+    assert written >= 5
+    db.expire_all()
+    prd_rows = _rows(db, "prd", prd.id)
+    assert [r.token for r in prd_rows] == [
+        f"@item:{item.key}", f"@prd:{other.key}#Goals", "@code:no/such/file.py"]
+    assert {r.status for r in prd_rows} == {"unchecked"}
+    assert {r.source_hash for r in prd_rows} == {content_hash(body)}
+    assert [(r.target_kind, r.target_ref) for r in _rows(db, "reference", ref["id"])] == [
+        ("prd", other.key)]
+    assert [r.token for r in _rows(db, "item", it.id)] == [f"@item:{item.key}"]
+    assert citations_svc.cited_by_state(db) == "built"
+    # Idempotent: a second run replaces rather than duplicates.
+    with db.get_bind().begin() as conn:
+        assert mod.backfill(conn) == written
+    db.expire_all()
+    assert len(_rows(db, "prd", prd.id)) == 3
+
+
+# ---------------------------------------------------------------------------------------
+# GRPH-3008 — the three reads: `cited_by`, `broken_citations` on a save.
+# ---------------------------------------------------------------------------------------
+
+
+def _built(db):
+    citations_svc.set_state(db, citations_svc.BUILT)
+    db.commit()
+
+
+def test_get_prd_returns_a_section_citation_in_cited_by_and_an_uncited_prd_reads_empty(
+        db, client, auth, mcp_key):
+    _built(db)
+    target = prds_svc.create_prd(db, title="Target", project_id="core", body="## Goals\n\nx\n")
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\nSee @prd:{target.key}#Goals.\n")
+    lonely = prds_svc.create_prd(db, title="Lonely", project_id="core", body="## Goals\n\nx\n")
+    want = [{"source_kind": "prd", "source_id": source.key, "title": "Source",
+             "token": f"@prd:{target.key}#Goals"}]
+
+    rest = client.get(f"/api/prds/{target.key}", headers=auth).json()
+    assert rest["cited_by_state"] == "built" and rest["cited_by"] == want
+    assert "broken_citations" not in rest
+    mcp = _call(client, mcp_key, "get_prd", prd_id=target.key)
+    assert mcp["cited_by_state"] == "built" and mcp["cited_by"] == want
+
+    empty = client.get(f"/api/prds/{lonely.key}", headers=auth).json()
+    assert empty["cited_by"] == [] and empty["cited_by_state"] == "built"
+    assert _call(client, mcp_key, "get_prd", prd_id=lonely.key)["cited_by"] == []
+
+
+def test_before_the_table_is_built_cited_by_is_null_and_a_rebuild_returns_the_list(
+        db, client, auth, mcp_key):
+    """An unbuilt table is not an empty one: the sabotage that answers `[]` while not built
+    fails the null checks here."""
+    target = prds_svc.create_prd(db, title="Target", project_id="core", body="## Goals\n\nx\n")
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\nWhole @prd:{target.key} cited.\n")
+    citations_svc.set_state(db, citations_svc.NOT_BUILT, "backfill failed")
+    db.commit()
+
+    rest = client.get(f"/api/prds/{target.key}", headers=auth).json()
+    assert rest["cited_by"] is None and rest["cited_by_state"] == "not_built"
+    mcp = _call(client, mcp_key, "get_prd", prd_id=target.key)
+    assert "cited_by" in mcp and mcp["cited_by"] is None
+    assert mcp["cited_by_state"] == "not_built"
+
+    citations_svc.rebuild(db)
+    want = [{"source_kind": "prd", "source_id": source.key, "title": "Source",
+             "token": f"@prd:{target.key}"}]
+    rest = client.get(f"/api/prds/{target.key}", headers=auth).json()
+    assert rest["cited_by_state"] == "built" and rest["cited_by"] == want
+    assert _call(client, mcp_key, "get_prd", prd_id=target.key)["cited_by"] == want
+
+
+def test_renaming_a_cited_heading_returns_broken_citations_and_the_save_is_stored(
+        db, client, auth, mcp_key):
+    _built(db)
+    target = prds_svc.create_prd(db, title="Target", project_id="core",
+                                 body="## Goals\n\nx\n\n## Scope\n\ny\n")
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\n- @prd:{target.key}#Goals\n"
+                                      f"- @prd:{target.key}#Scope\n")
+    renamed = "## Aims\n\nx\n\n## Scope\n\ny\n"
+    res = client.patch(f"/api/prds/{target.key}", json={"body": renamed}, headers=auth)
+    assert res.status_code == 200, res.text
+    out = res.json()
+    assert out["broken_citations"] == [
+        {"source_kind": "prd", "source_id": source.key, "token": f"@prd:{target.key}#Goals"}]
+    assert out["body"] == renamed
+    db.expire_all()
+    assert prds_svc.get_prd(db, target.id).body == renamed
+    stored = {r.token: (r.status, r.reason) for r in _rows(db, "prd", source.id)}
+    assert stored[f"@prd:{target.key}#Goals"] == ("unresolved", "renamed section")
+    assert stored[f"@prd:{target.key}#Scope"] == ("resolved", "")
+
+    # Over MCP, removing the other cited heading: same reply field, body stored.
+    out = _call(client, mcp_key, "update_prd", prd_id=target.key,
+                body="## Aims\n\nx\n", base_hash=prds_svc.body_hash(renamed))
+    assert out["broken_citations"] == [
+        {"source_kind": "prd", "source_id": source.key, "token": f"@prd:{target.key}#Scope"}]
+    assert _call(client, mcp_key, "get_prd", prd_id=target.key)["body"] == "## Aims\n\nx\n"
+
+    # A save that touches no cited heading breaks nothing.
+    out = _call(client, mcp_key, "update_prd", prd_id=target.key, section="Aims",
+                body="changed words\n")
+    assert out["broken_citations"] == []
+
+
+def test_get_document_and_get_item_details_return_cited_by(db, client, mcp_key):
+    _built(db)
+    item = items_svc.create_item(db, project_id="core", title="cited item")
+    ref = documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                                     title="Review", body="nothing\n", created_by="key:t")
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\n@item:{item.key} and @doc:{ref['id']}\n")
+    doc = _call(client, mcp_key, "get_document", id=ref["id"])
+    assert doc["cited_by_state"] == "built"
+    assert doc["cited_by"] == [{"source_kind": "prd", "source_id": source.key,
+                                "title": "Source", "token": f"@doc:{ref['id']}"}]
+    details = _call(client, mcp_key, "get_item_details", id=item.key)
+    assert details["cited_by"] == [{"source_kind": "prd", "source_id": source.key,
+                                    "title": "Source", "token": f"@item:{item.key}"}]
+    lonely = items_svc.create_item(db, project_id="core", title="uncited")
+    assert _call(client, mcp_key, "get_item_details", id=lonely.key)["cited_by"] == []
+
+
+def test_the_reference_reader_shows_the_same_cited_by_list(db, client, auth):
+    _built(db)
+    ref = documents_svc.put_document(db, project_id="core", kind="reference", prd_id=None,
+                                     title="Review", body="nothing\n", created_by="key:t")
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\nSee @doc:{ref['id']}\n")
+    res = client.get(f"/api/specs/documents/{ref['id']}?project_id=core", headers=auth)
+    assert res.status_code == 200, res.text
+    assert res.json()["cited_by"] == [{"source_kind": "prd", "source_id": source.key,
+                                       "title": "Source", "token": f"@doc:{ref['id']}"}]
+
+
+# ---------------------------------------------------------------------------------------
+# GRPH-3009 — a citation into an approved baseline is checked against the baseline.
+# ---------------------------------------------------------------------------------------
+
+
+def test_a_section_only_in_the_live_draft_of_an_approved_prd_is_unresolved(db, client, auth):
+    _built(db)
+    target = prds_svc.create_prd(db, title="Target", project_id="core",
+                                 body="## Goals\n\nx\n\n## Scope\n\ny\n")
+    prds_svc.freeze_baseline(db, target)
+    source = prds_svc.create_prd(db, title="Source", project_id="core",
+                                 body=f"## Why\n\n- @prd:{target.key}#Scope\n")
+    # The draft drops Scope and adds Later after approval: neither is agreed intent yet.
+    draft = "## Goals\n\nx\n\n## Later\n\nz\n"
+    res = client.patch(f"/api/prds/{target.key}", json={"body": draft}, headers=auth)
+    assert res.status_code == 200, res.text
+    assert res.json()["broken_citations"] == []
+    db.expire_all()
+    assert prds_svc.get_prd(db, target.id).body == draft
+
+    body = (f"- @prd:{target.key}#Later\n- @prd:{target.key}#Scope\n"
+            f"- @prd:{target.key}#Goals\n")
+    assert citations_svc.unresolved_citations(db, "core", body) == [
+        {"token": f"@prd:{target.key}#Later", "reason": "renamed section"}]
+    stored = {r.token: (r.status, r.reason) for r in _rows(db, "prd", source.id)}
+    assert stored[f"@prd:{target.key}#Scope"] == ("resolved", "")
+
+    # A rebaseline freezes the draft: now Later resolves and the Scope citation breaks.
+    prds_svc.freeze_baseline(db, prds_svc.get_prd(db, target.id))
+    assert citations_svc.unresolved_citations(db, "core", body) == [
+        {"token": f"@prd:{target.key}#Scope", "reason": "renamed section"}]
+    db.expire_all()
+    stored = {r.token: (r.status, r.reason) for r in _rows(db, "prd", source.id)}
+    assert stored[f"@prd:{target.key}#Scope"] == ("unresolved", "renamed section")
+
+
+def test_a_prd_never_approved_is_cited_by_its_live_body(db):
+    target = prds_svc.create_prd(db, title="Target", project_id="core", body="## Goals\n\nx\n")
+    assert citations_svc.unresolved_citations(db, "core", f"@prd:{target.key}#Goals") == []

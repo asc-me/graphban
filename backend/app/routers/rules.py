@@ -253,6 +253,70 @@ def set_project_rule_toggles(body: RuleToggleBatchWrite, project_id: str = "core
 
 
 # ---- custom rules (GRPH-1774 / P91 D1) ---------------------------------------------------
+# ---- a repository with no CI (GRPH-3052) ---------------------------------------------------
+class NoCIWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    #: The command a reviewer runs in place of CI; null says the repository has CI.
+    test_command: str | None = None
+    reason: str = ""
+
+
+class SettleNotCheckedWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    point: str
+    reason: str = ""
+
+
+def _no_ci_view(db: Session, project_id: str) -> dict:
+    s = rule_toggles.no_ci(db, project_id)
+    return {"project_id": project_id, "no_ci": s is not None,
+            "test_command": s["test_command"] if s else None,
+            "set_by": s.get("set_by") if s else None, "set_at": s.get("set_at") if s else None,
+            "reason": s.get("reason") if s else None}
+
+
+@router.get("/projects/{project_id}/no-ci")
+def get_no_ci(project_id: str, db: Session = Depends(get_db),
+              user: User = Depends(get_current_user)):
+    """Whether the project's repository has no CI, and the test command a reviewer runs."""
+    authz.require_readable(db, user.id, project_id)
+    return _no_ci_view(db, project_id)
+
+
+@router.put("/projects/{project_id}/no-ci")
+def set_no_ci(project_id: str, body: NoCIWrite, db: Session = Depends(get_db),
+              principal=Depends(get_user_or_agent_key)):
+    """A signed-in project owner or admin marks the repository as having no CI and names its
+    test command (or clears it with `test_command: null`). Either credential reaches here only
+    so an API key is refused by name (`rules.person_adopts`), not by a bare 401."""
+    try:
+        rule_toggles.set_no_ci(db, project_id, actor=principal, test_command=body.test_command,
+                               reason=body.reason)
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except Validation as e:
+        raise HTTPException(422, str(e) + (f" — {e.hint}" if e.hint else "")) from e
+    return _no_ci_view(db, project_id)
+
+
+@router.post("/items/{item_id}/settle-not-checked")
+def settle_not_checked(item_id: str, body: SettleNotCheckedWrite, db: Session = Depends(get_db),
+                       principal=Depends(get_user_or_agent_key)):
+    """A person settles a point a reviewer marked not checked, so the item can be signed off.
+    An API key is refused naming `rules.person_adopts`."""
+    from app.services import outside_review
+    try:
+        item = outside_review.settle_not_checked(db, item_id, actor=principal,
+                                                 point=body.point, reason=body.reason)
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except Validation as e:
+        raise HTTPException(422, str(e) + (f" — {e.hint}" if e.hint else "")) from e
+    return {"id": item.id, "key": item.key,
+            "not_checked": outside_review.marked_not_checked(item),
+            "unsettled": outside_review.unsettled(item)}
+
+
 @router.get("/projects/{project_id}/rules/custom", response_model=list[CustomRuleOut])
 def list_custom_rules(project_id: str, db: Session = Depends(get_db),
                       user: User = Depends(get_current_user)):

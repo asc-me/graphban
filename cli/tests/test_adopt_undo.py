@@ -257,7 +257,7 @@ def test_undo_preview_in_words_names_each_change_and_how_to_do_it(world, capsys,
     assert "delete: .graphban/playbooks.json" in out
     assert "uninstall: harness bridge" in out and "revoke: credential key_1" in out
     assert "project core on" in out and "kept, with its rules and history" in out
-    assert "`gban adopt --undo --apply` does it; nothing was changed" in out
+    assert "nothing was changed" in out and "  gban adopt --undo --apply  # does it" in out
 
 
 def test_undo_on_a_terminal_asks_and_no_changes_nothing(world, capsys, monkeypatch):
