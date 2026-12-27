@@ -100,3 +100,36 @@ def test_a_red_run_on_the_older_push_does_not_bounce_even_with_the_column_moved_
     row = _stored(db, item)
     assert row.status == "review", (row.status, row.bounce_reason)
     assert not row.bounce_reason
+
+
+def _red_with(client, key, item, commit: str, detail: str) -> None:
+    _ok(_mcp(client, key, "update_item", {"id": item, "head_commit": commit}))
+    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [{
+        "kind": "attestation", "adapter": "github-actions", "commit": commit,
+        "run_ref": RUN, "branch": "gb/p95",
+        "predicates": [{"name": items_svc.CI_PREDICATE, "passed": False, "detail": detail}]}]}))
+
+
+KILLED = ("CI failed on gb/p95 at dddddddddddd — failing jobs: backend; timed out: backend "
+          "timed out after 40m — killed by its 40-minute timeout-minutes, not a test failure")
+
+
+def test_a_held_head_whose_jobs_were_only_killed_is_not_bounced(client, key, proj, db):
+    """Sabotage: drop the `_only_killed` check in `bounce_on_red_hold`. The row bounces."""
+    planner, item = _pushed_a_then_b(client, key, db)
+    _park(client, key, proj, db, planner, item)
+
+    _red_with(client, key, item, NEW, KILLED)
+
+    row = _stored(db, item)
+    assert row.status == "review", (row.status, row.bounce_reason)
+    assert not row.bounce_reason
+
+
+def test_a_killed_job_beside_a_failing_test_still_bounces(client, key, proj, db):
+    planner, item = _pushed_a_then_b(client, key, db)
+    _park(client, key, proj, db, planner, item)
+
+    _red_with(client, key, item, NEW, KILLED + "; first failing tests: tests/test_x.py::t")
+
+    assert _stored(db, item).status == "next"
