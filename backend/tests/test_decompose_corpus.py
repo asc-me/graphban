@@ -10,8 +10,15 @@ The dry-run uses the repository's own code graph: one file node per path
 none are invented. ``check_corpus_file`` (GRPH-2769) is the checker. A failure
 names the PRD, the section and the rule.
 
-The whole dry-run has a 120-second budget. Over that, the failure names the
-slowest PRD.
+The dry-run's budget is CPU, not wall clock (GRPH-3215). The self-hosted CI
+runners share a host with other runners and run ``pytest -n auto``, so a wall
+clock there measures the neighbours: run 52152844174 took 120.8s for the ~15s
+this takes alone. The process CPU the dry-run spends (decompose runs on threads
+of this process) is divided by the CPU a fixed reference workload spends on the
+same box, so a slower core moves both. Over ``CPU_BUDGET`` reference units the
+failure names the slowest PRD. The wall clock stays only as a hang guard. A
+green run writes its CPU, ratio and wall clock to stderr, where the CI log
+keeps them: search a backend-sqlite log for ``corpus dry-run:``.
 
 Sabotage: in ``decompose``, pass section bodies to ``propose_section_links``
 without their acceptance clauses (the GRPH-2731 caller, ``link_texts``).
@@ -26,6 +33,7 @@ import ast
 import fnmatch
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -58,7 +66,48 @@ REQUIRED = (
     "GRPH-P155",
 )
 
-BUDGET_S = 120.0
+# GRPH-3215. The dry-run's process CPU over the reference workload's process CPU.
+# Measured on a 32-core Linux box (2026-12-27): 793x and 799x alone (39s wall), 701x
+# with 48 busy processes on its 32 cores (122.5s wall, which the old 120s wall-clock
+# budget failed). 2000x is ~2.5x the green run, so a decompose that becomes three
+# times slower fails here and a busy runner does not.
+CPU_BUDGET = 2000.0
+# A hang guard, not a speed check: a decompose job that never finishes.
+HANG_S = 900.0
+
+
+def _reference_work() -> None:
+    """Fixed Python and SQLite work, the two things a decompose spends CPU on."""
+    import sqlite3
+
+    words = re.compile(r"[a-z]+")
+    db = sqlite3.connect(":memory:")
+    db.execute("create table t (id integer primary key, path text, n integer)")
+    db.executemany("insert into t (path, n) values (?, ?)",
+                   ((f"backend/app/services/m{i}.py", i % 97) for i in range(20000)))
+    for n in range(0, 97, 3):
+        db.execute("select count(*), max(path) from t where n = ?", (n,)).fetchone()
+    db.close()
+    seen: dict[str, int] = {}
+    text = "the decompose places a section onto the files its clauses name " * 40
+    for _ in range(300):
+        for word in words.findall(text):
+            seen[word] = seen.get(word, 0) + 1
+    sorted(seen.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def reference_cpu_s() -> float:
+    """CPU one reference workload costs on this box: the fastest of five.
+
+    The fastest is the one the fewest neighbours disturbed; process CPU already
+    leaves out the time this process was not running.
+    """
+    best = float("inf")
+    for _ in range(5):
+        started = time.process_time()
+        _reference_work()
+        best = min(best, time.process_time() - started)
+    return best
 
 # One-PRD decompose tests that already exist. A new file whose name matches
 # ``test_decompose_.*p<digits>`` is the thing this corpus replaced.
@@ -176,8 +225,8 @@ def _dry_run(client, auth, prd_key: str, corpus_id: str, deadline: float,
         if time.perf_counter() > deadline:
             name = slowest[0] or corpus_id
             pytest.fail(
-                f"corpus dry-run exceeded the {BUDGET_S:.0f}s budget while "
-                f"{corpus_id} was still running; slowest was {name} at {slowest[1]:.1f}s")
+                f"corpus dry-run passed the {HANG_S:.0f}s hang guard while "
+                f"{corpus_id} was still running; slowest was {name} at {slowest[1]:.1f}s CPU")
         job = body.get("job")
         assert job, body
         time.sleep(0.25)
@@ -385,15 +434,18 @@ def test_the_backend_filter_covers_decompose_and_the_corpus():
         + ", ".join(uncovered))
 
 
-def _over_budget(total: float, slowest: tuple[str, float], seed_s: float) -> str:
+def _over_budget(units: float, cpu: float, ref: float, wall: float,
+                 slowest: tuple[str, float], seed_s: float) -> str:
     return (
-        f"corpus dry-run took {total:.1f}s, over the {BUDGET_S:.0f}s budget; "
-        f"slowest was {slowest[0]} at {slowest[1]:.1f}s"
-        + (f" (seeding the graph took {seed_s:.1f}s)" if seed_s else "")
+        f"corpus dry-run spent {cpu:.1f}s CPU = {units:.0f}x the reference workload "
+        f"({ref * 1000:.0f}ms on this box), over the {CPU_BUDGET:.0f}x budget; "
+        f"slowest was {slowest[0]} at {slowest[1]:.1f}s CPU (wall clock {wall:.1f}s"
+        + (f", seeding the graph took {seed_s:.1f}s CPU" if seed_s else "")
+        + ")"
     )
 
 
-def test_every_corpus_prd_dry_runs_against_the_repo_graph(client, auth):
+def test_every_corpus_prd_dry_runs_against_the_repo_graph(client, auth, capsys):
     loaded = []
     for path in corpus_files():
         prd_id, _version, body = read_corpus(path)
@@ -401,14 +453,24 @@ def test_every_corpus_prd_dry_runs_against_the_repo_graph(client, auth):
     have = {prd_id for prd_id, _path, _body in loaded}
     missing = [prd_id for prd_id in REQUIRED if prd_id not in have]
     assert not missing, missing
-    started = time.perf_counter()
-    deadline = started + BUDGET_S
+    ref = reference_cpu_s()
+    wall_started = time.perf_counter()
+    started = time.process_time()
+    deadline = wall_started + HANG_S
     slowest = ("", 0.0)
     seed_s = 0.0
     failures: list[str] = []
     seeded = False
+
+    def over() -> str | None:
+        cpu = time.process_time() - started
+        if cpu / ref <= CPU_BUDGET:
+            return None
+        return _over_budget(cpu / ref, cpu, ref, time.perf_counter() - wall_started,
+                            slowest, seed_s)
+
     for prd_id, path, body in loaded:
-        one = time.perf_counter()
+        one = time.process_time()
         created = client.post(
             "/api/prds",
             json={"title": prd_id, "body": body},
@@ -417,23 +479,32 @@ def test_every_corpus_prd_dry_runs_against_the_repo_graph(client, auth):
         assert created.status_code == 201, created.text
         prd = created.json()
         if not seeded:
-            seed_started = time.perf_counter()
+            seed_started = time.process_time()
             count = seed_repo_graph(prd["project_id"])
-            seed_s = time.perf_counter() - seed_started
+            seed_s = time.process_time() - seed_started
             assert count > 100, f"repo graph seeded {count} files; that is not this checkout"
             seeded = True
-            one = time.perf_counter()
+            one = time.process_time()
         result = _dry_run(client, auth, prd["id"], prd_id, deadline, slowest)
         for finding in check_corpus_file(path, result):
             failures.append(f"{prd_id} {finding}")
-        elapsed = time.perf_counter() - one
+        elapsed = time.process_time() - one
         if elapsed > slowest[1]:
             slowest = (prd_id, elapsed)
-        total = time.perf_counter() - started
-        if total > BUDGET_S:
-            pytest.fail(_over_budget(total, slowest, seed_s))
-    total = time.perf_counter() - started
-    assert total <= BUDGET_S, _over_budget(total, slowest, seed_s)
+        message = over()
+        if message:
+            pytest.fail(message)
+    cpu = time.process_time() - started
+    # A green run says how near the budget it is, in the log CI keeps. CI runs
+    # `pytest -q -n auto`: a passing test's captured output is dropped, and an xdist
+    # worker's stdout is not the terminal, so the line goes to stderr with capture off.
+    with capsys.disabled():
+        print(f"\ncorpus dry-run: {cpu:.1f}s CPU = {cpu / ref:.0f}x reference "
+              f"({ref * 1000:.0f}ms), wall clock "
+              f"{time.perf_counter() - wall_started:.1f}s, budget {CPU_BUDGET:.0f}x",
+              file=sys.stderr, flush=True)
+    message = over()
+    assert message is None, message
     assert not failures, "\n".join(failures)
 
 
@@ -491,7 +562,7 @@ def test_p136_pieces_are_not_given_the_machine_and_harness_files(client, auth):
     finally:
         db.close()
     result = _dry_run(client, auth, prd["id"], "GRPH-P136",
-                      time.perf_counter() + BUDGET_S, ("", 0.0))
+                      time.perf_counter() + HANG_S, ("", 0.0))
     by = {p["section"]: p for p in result["proposals"]}
     for section in ("Origin", "Linear on the record"):
         subs = by[section]["sub_items"]
@@ -569,7 +640,7 @@ def test_p142_rerun_places_what_the_box_left_out(client, auth):
     seed_repo_graph(prd["project_id"])
     assert seed_owns_edges(prd["project_id"]) > 1000
     result = _dry_run(client, auth, prd["id"], "GRPH-P142",
-                      time.perf_counter() + BUDGET_S, ("", 0.0))
+                      time.perf_counter() + HANG_S, ("", 0.0))
     by = {p["section"]: p for p in result["proposals"]}
 
     layout = by["Stored layout"]
