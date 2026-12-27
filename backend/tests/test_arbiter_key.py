@@ -467,8 +467,23 @@ def test_an_arbiter_key_never_carries_gate_and_a_read_write_key_mints_it(
                      "scopes": ["read", "write"]}, headers=auth).json()["plaintext"]
     planner = _ok(client, rw, "register_agent",
                   {"label": "planner2", "role_hint": "planner"})["agent_id"]
-    seat_id, _code = _seat(client, rw, planner)
+    seat_id, code = _seat(client, rw, planner)
     r = _mint(client, proj, seat_id=seat_id, question=bound["wait"], key=rw)
+    assert r.status_code == 201, r.text
+    assert sorted(db.get(ApiKey, r.json()["id"]).scopes) == ["read", "write"]
+    # ...and that key registers on its seat and records a recommendation on its question.
+    minted = {"key": r.json()["plaintext"], "code": code}
+    me = _register(client, minted)
+    out = _ok(client, minted["key"], "recommend_ruling",
+              _recommend(client, minted["key"], me, bound["wait"]))
+    assert out["ruling"]["agent_id"] == me
+    # A signed-in person asking, for a seat that person issued, gets the same two scopes.
+    from app.models import Enrolment
+
+    seat_id, _code = _seat(client, rw, planner)
+    db.get(Enrolment, seat_id).issued_by = db.get(ApiKey, r.json()["id"]).user_id
+    db.commit()
+    r = _mint(client, proj, seat_id=seat_id, question=bound["wait"], headers=auth)
     assert r.status_code == 201, r.text
     assert sorted(db.get(ApiKey, r.json()["id"]).scopes) == ["read", "write"]
     # An ordinary worker key asked for by a read/write key is still refused.
