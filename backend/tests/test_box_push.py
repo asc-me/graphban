@@ -1426,3 +1426,16 @@ def test_a_console_without_rule_level_is_never_sent_level(client, monkeypatch):
     _go(db)
     assert all("level" not in r for b in fake.bodies for p in b["projects"] for r in p["rules"])
     db.close()
+
+
+def test_each_scan_category_capability_is_read_on_its_own(client, monkeypatch):
+    """GRPH-3163: one receipt capability per repository-wide scan category."""
+    db, fake = _gated_setup(monkeypatch, ["scan_secrets", "scan_config", "scan_unknown"])
+    assert box_push.scan_categories_seen() == frozenset()
+    _go(db)
+    assert box_push.scan_categories_seen() == frozenset({"secrets", "config"})
+    fake.capabilities = []
+    _go(db)
+    assert box_push.scan_categories_seen() == frozenset()
+    box_push.reset_refusal()
+    db.close()

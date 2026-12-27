@@ -10,6 +10,12 @@ The console accepts four scan states and refuses a whole report with `422` on an
 category whose worst row is in another state (`tool_missing`, `incomplete`,
 `not_applicable`, `not_computable`) is left out. The console then reads it as having no
 scanner, which is not clean.
+
+The four repository-wide categories (GRPH-P152 S3: `secrets`, `inventory`, `config`,
+`branch_protection`) are sent once per project in `health.repository`, never on a component,
+and each only after a box-push receipt has advertised its `scan_<category>` capability. There
+`tool_missing`, `incomplete` and `not_applicable` are sent as they are; a category with no
+record is omitted, never sent as null.
 """
 from __future__ import annotations
 
@@ -25,8 +31,23 @@ from app.services import scans as scans_svc
 ACCEPTED_STATES = ("has_findings", "clean_at_sha", "never_scanned", "stale")
 
 #: The categories the console's signals read today. `work` lists tracker items and is not a
-#: scan. GRPH-P152 S3 adds its categories here.
+#: scan. The GRPH-P152 S3 categories go in `health.repository` (`REPOSITORY_CATEGORIES`).
 SENT_CATEGORIES = ("security", "tests", "refactor", "stub", "deadcode", "coverage")
+
+#: The repository-wide categories, sent in `health.repository` (GRPH-P152 S3).
+REPOSITORY_CATEGORIES = ("secrets", "inventory", "config", "branch_protection")
+#: The states a repository category (or a `config` sub-result) is sent with. `never_scanned`
+#: is not one: a category with no record is omitted.
+REPOSITORY_STATES = (
+    "has_findings", "clean_at_sha", "stale", "tool_missing", "incomplete", "not_applicable",
+    "not_read",
+)
+#: The only fields `health.repository` carries.
+REPOSITORY_FIELDS = ("head_sha", "categories")
+#: The only fields a `config` sub-result carries.
+SUB_RESULT_FIELDS = ("state", "counts")
+#: The `config` sub-results, in the order the box records them.
+CONFIG_SUB_RESULTS = tuple(scans_svc.CONFIG_SUB_RESULTS)
 
 #: Worst first. Anything not accepted ranks between findings and stale, so a clean or stale
 #: row never hides a blocked one.
@@ -89,6 +110,64 @@ def _fold_category(cells: list[dict]) -> dict | None:
     return {k: out[k] for k in CATEGORY_FIELDS}
 
 
+def _sub_counts(raw: object) -> dict[str, int]:
+    src = raw if isinstance(raw, dict) else {}
+    out = {}
+    for sev in COUNT_SEVERITIES:
+        v = src.get(sev)
+        out[sev] = v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+    return out
+
+
+def _repository_category(cat: str, cell: object) -> dict | None:
+    """One repository-wide category from the repo cell, or `None` when there is no record."""
+    if not isinstance(cell, dict) or cell.get("state") in (None, "never_scanned"):
+        return None
+    base = {
+        "scanned_sha": cell.get("scanned_sha") or None,
+        "scanned_at": cell.get("scanned_at") or None,
+    }
+    if cat == scans_svc.CONFIG:
+        raw = cell.get("sub_results")
+        if not isinstance(raw, dict):
+            return None
+        subs = {}
+        for name in CONFIG_SUB_RESULTS:
+            sub = raw.get(name)
+            if not isinstance(sub, dict) or sub.get("state") not in REPOSITORY_STATES:
+                continue
+            item = {"state": sub["state"], "counts": _sub_counts(sub.get("counts"))}
+            subs[name] = {k: item[k] for k in SUB_RESULT_FIELDS}
+        if not subs:
+            return None
+        return {**base, "sub_results": subs}
+    state = cell.get("state")
+    if state not in REPOSITORY_STATES or state == "not_read":
+        return None
+    out = {"state": state, **base, "counts": _counts([cell])}
+    return {k: out[k] for k in CATEGORY_FIELDS}
+
+
+def _repository(rows: list[dict], advertised: frozenset[str]) -> dict | None:
+    """`health.repository` from the repository root cell: each advertised category the box
+    has a record for. `None` when there is nothing to send."""
+    repo = next((r for r in rows if str(r.get("id") or "") == topo_svc.REPO_CELL_ID), None)
+    if repo is None:
+        return None
+    cells = repo.get("categories") or {}
+    cats = {}
+    for cat in REPOSITORY_CATEGORIES:
+        if cat not in advertised:
+            continue
+        folded = _repository_category(cat, cells.get(cat))
+        if folded is not None:
+            cats[cat] = folded
+    if not cats:
+        return None
+    out = {"head_sha": repo.get("head_sha") or None, "categories": cats}
+    return {k: out[k] for k in REPOSITORY_FIELDS}
+
+
 def _labels(record) -> dict[str, str]:
     out: dict[str, str] = {}
     for comp in list(getattr(record, "components", None) or []):
@@ -122,10 +201,20 @@ def _owner(path: str, dirs: list[dict]) -> dict | None:
     return best
 
 
-def build_report(db: Session, project_id: str, *, head_sha: str = "") -> dict | None:
+def build_report(
+    db: Session, project_id: str, *, head_sha: str = "",
+    advertised: frozenset[str] | None = None,
+) -> dict | None:
     """The `{topology, health}` document for one project, or `None` when there is nothing
-    true to send: no posted app topology, one that cannot be read, or no components."""
+    true to send: no posted app topology, one that cannot be read, or no components.
+
+    `advertised` names the repository-wide categories the console has advertised; by default
+    the ones the latest box-push receipt listed (`box_push.scan_categories_seen`)."""
+    from app.services import box_push
     from app.services import stack as stack_svc
+
+    if advertised is None:
+        advertised = box_push.scan_categories_seen()
 
     record, unreadable = stack_svc._load_app_record(db, project_id)
     if unreadable or record is None:
@@ -189,6 +278,10 @@ def build_report(db: Session, project_id: str, *, head_sha: str = "") -> dict | 
         {"id": c["id"], "label": labels.get(c["id"]) or c["id"], "kind": "deployable"}
         for c in components
     ]
+    health_doc: dict[str, Any] = {"generated_at": generated, "components": components}
+    repository = _repository(rows, frozenset(advertised))
+    if repository is not None:
+        health_doc["repository"] = repository
     return {
         "topology": {
             "generated_at": generated,
@@ -197,10 +290,7 @@ def build_report(db: Session, project_id: str, *, head_sha: str = "") -> dict | 
             "edges": [],
             "empties": [],
         },
-        "health": {
-            "generated_at": generated,
-            "components": components,
-        },
+        "health": health_doc,
     }
 
 

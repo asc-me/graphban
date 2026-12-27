@@ -88,6 +88,16 @@ _rule_level_seen = False
 #: item it created (`item_id`). Same seen-capabilities state as `box_build`.
 PROPOSAL_ITEM_CAPABILITY = "proposal_item_id"
 _proposal_item_seen = False
+#: GRPH-P152 S3 (GRPH-3163): one receipt capability per repository-wide scan category, so each
+#: scanner can ship on its own. The stack report carries a category in `health.repository`
+#: only once the latest receipt has listed its capability.
+SCAN_CATEGORY_CAPABILITIES = {
+    "secrets": "scan_secrets",
+    "inventory": "scan_inventory",
+    "config": "scan_config",
+    "branch_protection": "scan_branch_protection",
+}
+_scan_categories_seen: frozenset[str] = frozenset()
 #: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
 #: later push in this process sends the 9-week window. A restart backfills again, which the
 #: console's last-write-wins makes harmless.
@@ -111,6 +121,8 @@ def reset_refusal() -> None:
     """Tests start from a box that has not just been refused."""
     global _refused_key, _box_build_seen, _assignable_self_seen, _failing_since
     global _work_summary_seen, _work_summary_v2_seen, _rule_level_seen, _proposal_item_seen
+    global _scan_categories_seen
+    _scan_categories_seen = frozenset()
     _rule_level_seen = False
     _proposal_item_seen = False
     _refused_key = None
@@ -445,9 +457,10 @@ def push_box_view(db: Session, *, cloud_url: str, api_key: str) -> dict:
 
 def _read_receipt(resp: object) -> None:
     """Note whether the receipt's `capabilities` names `box_build`, `assignable_self`,
-    `work_summary`, `work_summary_v2`, `rule_level` and `proposal_item_id`."""
+    `work_summary`, `work_summary_v2`, `rule_level`, `proposal_item_id` and each
+    `scan_<category>`."""
     global _box_build_seen, _assignable_self_seen, _work_summary_seen, _work_summary_v2_seen
-    global _rule_level_seen, _proposal_item_seen
+    global _rule_level_seen, _proposal_item_seen, _scan_categories_seen
     try:
         data = resp.json()
     except Exception:  # noqa: BLE001 — a receipt we cannot read grants nothing
@@ -460,11 +473,19 @@ def _read_receipt(resp: object) -> None:
     _work_summary_v2_seen = listed and WORK_SUMMARY_V2_CAPABILITY in caps
     _rule_level_seen = listed and RULE_LEVEL_CAPABILITY in caps
     _proposal_item_seen = listed and PROPOSAL_ITEM_CAPABILITY in caps
+    _scan_categories_seen = frozenset(
+        cat for cat, cap in SCAN_CATEGORY_CAPABILITIES.items() if listed and cap in caps)
 
 
 def assignable_self_seen() -> bool:
     """Has the latest box-push receipt listed `assignable_self`? Until it has, no `self`."""
     return _assignable_self_seen
+
+
+def scan_categories_seen() -> frozenset[str]:
+    """The repository-wide scan categories whose `scan_<category>` capability the latest
+    box-push receipt listed. Until a receipt lists one, the stack report omits it."""
+    return _scan_categories_seen
 
 
 def proposal_item_seen() -> bool:
