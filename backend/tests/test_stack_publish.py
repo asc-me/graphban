@@ -288,3 +288,189 @@ def test_every_accepted_state_passes_the_console_validation(db):
     bad = json.loads(json.dumps(doc))
     bad["health"]["components"][0]["categories"]["security"] = {"state": "incomplete"}
     assert _console_validate(bad) is not None
+
+
+# ---- S2: sent on the normal sync (GRPH-3182) ---------------------------------------------
+
+_CONSOLE = "https://console.example"
+
+
+class _FakeConsole:
+    """Fakes `httpx.post`. The stack route answers `stack`, a (status, json) or exception, or
+    a callable of the header's cloud project; every other route answers 200 `{}`."""
+
+    def __init__(self):
+        self.stack = (200, {"ok": True})
+        self.sent: list[tuple[str, dict, int]] = []
+        self.other: list[str] = []
+
+    def post(self, url, json=None, content=None, headers=None, timeout=None, **kw):
+        import httpx
+
+        req = httpx.Request("POST", url)
+        if not url.endswith(pub.STACK_PATH):
+            self.other.append(url)
+            return httpx.Response(200, json={}, request=req)
+        cloud = (headers or {}).get("X-Cloud-Project", "")
+        self.sent.append((cloud, _json_loads(content), len(content)))
+        answer = self.stack(cloud) if callable(self.stack) else self.stack
+        if isinstance(answer, Exception):
+            raise answer
+        code, body = answer
+        return httpx.Response(code, json=body, request=req)
+
+
+def _json_loads(raw):
+    return json.loads(raw.decode("utf-8")) if isinstance(raw, (bytes, bytearray)) else raw
+
+
+@pytest.fixture()
+def console(monkeypatch):
+    import httpx
+
+    f = _FakeConsole()
+    monkeypatch.setattr(httpx, "post", f.post)
+    monkeypatch.setattr(httpx, "get", lambda url, **kw: httpx.Response(
+        200, json={"projects": []}, request=httpx.Request("GET", url)))
+    return f
+
+
+@pytest.fixture()
+def mapped(db):
+    """A signed-in deployment with `core` and `side` mapped, each with a posted topology."""
+    from app.models import AppTopology, Project, SyncLink, SyncProject
+    from app.security import secrets
+
+    db.add(Project(id="side", name="Side", tag="SIDE"))
+    db.flush()
+    core = db.get(AppTopology, "core")
+    db.add(AppTopology(project_id="side", **{
+        k: getattr(core, k) for k in (
+            "producer_id", "producer_version", "mapped_sha", "mapped_at", "previous_mapped_sha",
+            "posted_by", "components", "infrastructure", "external_services", "unresolved",
+            "edges")}))
+    link = db.get(SyncLink, "instance") or SyncLink(id="instance")
+    link.console_url = link.cloud_url = _CONSOLE
+    link.token_enc = secrets.encrypt("gb_dep_tokensecretTOKENSECRET")
+    db.add(link)
+    db.add(SyncProject(local_project_id="core", cloud_project_id="c1"))
+    db.add(SyncProject(local_project_id="side", cloud_project_id="c2"))
+    db.commit()
+    return db
+
+
+def _sync(db):
+    from app.services import code_sync
+
+    return {r["project_id"]: r for r in code_sync.push_mapped(db)}
+
+
+def test_a_sync_sends_one_report_per_mapped_project_with_its_own_header(mapped, console):
+    out = _sync(mapped)
+    assert sorted(c for c, _, _ in console.sent) == ["c1", "c2"]
+    assert all(_console_validate(body) is None for _, body, _ in console.sent)
+    assert out["core"]["stack"]["status"] == "sent"
+    assert out["side"]["stack"]["status"] == "sent"
+    # After the other per-project pushes in the sync.
+    assert console.other and all("/api/sync/code-graph" in u for u in console.other)
+
+
+def test_a_second_sync_with_nothing_changed_sends_again(mapped, console):
+    _sync(mapped)
+    _sync(mapped)
+    assert [c for c, _, _ in console.sent].count("c1") == 2
+
+
+@pytest.mark.parametrize("failure,status", [
+    ((403, {"reason": "no_grant"}), "refused"),
+    ((503, {}), "unknown"),
+])
+def test_a_failed_stack_push_never_fails_the_rest_of_the_sync(mapped, console, failure, status):
+    import httpx
+
+    console.stack = lambda cloud: failure if cloud == "c1" else (200, {})
+    out = _sync(mapped)
+    assert out["core"]["status"] == "done" and out["side"]["status"] == "done"
+    assert out["core"]["stack"]["status"] == status
+    assert out["core"]["stack"]["project_id"] == "core" and out["core"]["stack"]["reason"]
+    assert out["side"]["stack"]["status"] == "sent"
+    console.stack = httpx.ConnectError("down")
+    out = _sync(mapped)
+    assert out["core"]["stack"]["status"] == "unknown"
+    assert "could not reach" in out["core"]["stack"]["reason"]
+    console.stack = (200, {})
+    assert _sync(mapped)["core"]["stack"]["status"] == "sent"
+
+
+def test_a_404_is_not_served_and_the_sync_reads_successful(mapped, console):
+    console.stack = (404, {"error": "not found"})
+    out = _sync(mapped)
+    assert {r["status"] for r in out.values()} == {"done"}
+    assert out["core"]["stack"] == {"project_id": "core", "status": "not_served"}
+
+
+def test_a_report_over_one_mib_is_not_sent_and_says_too_large(mapped, console, monkeypatch):
+    real = pub.build_report
+
+    def huge(db, project_id, **kw):
+        doc = real(db, project_id, **kw)
+        doc["health"]["components"][0]["path"] = "x" * pub.MAX_BYTES
+        return doc
+
+    monkeypatch.setattr(pub, "build_report", huge)
+    out = _sync(mapped)
+    assert console.sent == []
+    assert out["core"]["stack"]["status"] == "too_large"
+    assert out["core"]["stack"]["bytes"] > pub.MAX_BYTES
+    assert out["core"]["status"] == "done"
+
+
+def test_the_switch_is_on_untouched_and_off_sends_nothing(mapped, console):
+    from app.models import Project
+
+    assert mapped.get(Project, "core").publish_stack_health is True
+    mapped.get(Project, "side").publish_stack_health = False
+    mapped.commit()
+    out = _sync(mapped)
+    assert [c for c, _, _ in console.sent] == ["c1"]
+    assert out["side"]["stack"]["status"] == "off"
+
+
+def test_an_unlinked_box_sends_nothing(db):
+    from app.services import box_push
+
+    assert box_push.publish_enabled(db, "core", "stack_health") is False
+
+
+def test_a_project_with_its_graph_kept_local_still_sends(mapped, console):
+    from app.models import PlatformConfig
+
+    cfg = mapped.get(PlatformConfig, "core") or PlatformConfig(project_id="core")
+    cfg.sync_graph = False
+    mapped.add(cfg)
+    mapped.commit()
+    out = _sync(mapped)
+    assert "c1" in [c for c, _, _ in console.sent]
+    assert out["core"]["stack"]["status"] == "sent"
+
+
+def test_a_sync_key_box_sends_from_the_sync_tail(db, console, monkeypatch):
+    from app.models import SyncLink
+    from app.security import secrets
+    from app.services import code_sync
+
+    link = db.get(SyncLink, "instance") or SyncLink(id="instance")
+    link.cloud_url = _CONSOLE
+    link.api_key_enc = secrets.encrypt("gb_key")
+    db.add(link)
+    db.commit()
+    out = code_sync._sync_tail(db, _CONSOLE, "gb_key", project_id="core")
+    assert out["stack"] == [{"project_id": "core", "status": "sent"}]
+    assert len(console.sent) == 1 and console.sent[0][0] == ""
+
+
+def test_the_switch_is_not_in_the_box_push_publishing_object(mapped):
+    from app.models import Project
+    from app.services import box_push
+
+    assert set(box_push._publishing(mapped.get(Project, "core"))) == {"specs", "item_digests"}

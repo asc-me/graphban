@@ -1730,7 +1730,7 @@ export function useUpdateGitops(projectId: string) {
 export function useSetPublishToOrg(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: { specs?: boolean; item_digests?: boolean }) => api.setPublishToOrg(projectId, body),
+    mutationFn: (body: { specs?: boolean; item_digests?: boolean; stack_health?: boolean }) => api.setPublishToOrg(projectId, body),
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.projects }),
   });
 }

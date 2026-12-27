@@ -6,6 +6,12 @@ import { useSetPublishToOrg } from "@/lib/queries";
 const PUBLISH_FLAGS = [
   { key: "specs", label: "Specs", sends: "spec title, body and status" },
   { key: "item_digests", label: "Item digests", sends: "item title, kind, status and touchpoints — never the item body" },
+  // GRPH-P155 S2: the stack report. Turning it off stops new reports; the console keeps the last one.
+  {
+    key: "stack_health",
+    label: "Scan health",
+    sends: "scan states, finding counts, scanned commits and component folders — never finding text or paths",
+  },
 ] as const;
 
 /** Per-project "publish to org" switches (GRPH-1674). On by default; an unlinked box sends nothing.
@@ -14,14 +20,15 @@ export function PublishToOrgPanel() {
   const { active } = useProjectCtx();
   const set = useSetPublishToOrg(active?.id ?? "");
   if (!active) return null;
-  const flags = active.publish_to_org ?? { specs: true, item_digests: true };
+  const flags = { specs: true, item_digests: true, stack_health: true, ...active.publish_to_org };
   return (
     <div className="mb-4" data-testid="publish-to-org">
       <div className="text-body font-medium text-fg-2">Publish to org</div>
       <p className="mb-2 text-[12px] text-faint">
-        What a linked box sends your org for this project. An unlinked box sends nothing. Turning a
-        switch off removes what was published; turning it back on republishes on the next sync.
-        Only a project owner or admin can change these.
+        What a linked box sends your org for this project. An unlinked box sends nothing. Turning
+        specs or item digests off removes what was published; turning one back on republishes on the
+        next sync. Turning scan health off stops new reports, and the console keeps the last one it
+        received, with its time. Only a project owner or admin can change these.
       </p>
       <div className="space-y-2">
         {PUBLISH_FLAGS.map((f) => (

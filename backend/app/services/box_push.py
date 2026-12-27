@@ -589,10 +589,11 @@ def _push_work_summary_locked(db: Session, *, now: datetime | None) -> dict:
 
 
 def publish_enabled(db: Session, project_id: str, flag: str) -> bool:
-    """May this box publish `flag` ("specs" | "item_digests") for this project? (GRPH-1674)
+    """May this box publish `flag` ("specs" | "item_digests" | "stack_health") for this
+    project? (GRPH-1674, GRPH-P155 S2)
 
     False on an unlinked box whatever the flags say, and False when the project opted out.
-    Every spec or digest publish path asks this before it makes a call.
+    Every spec, digest or stack report publish path asks this before it makes a call.
     """
     from app.services import code_sync, projects as projects_svc
 

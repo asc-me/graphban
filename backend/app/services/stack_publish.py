@@ -202,3 +202,73 @@ def build_report(db: Session, project_id: str, *, head_sha: str = "") -> dict | 
             "components": components,
         },
     }
+
+
+# ---- sending it on the normal sync (GRPH-P155 S2) ----------------------------------------
+
+#: The console's body limit for `POST /api/sync/stack`. A report over it is never cut to fit.
+MAX_BYTES = 1024 * 1024
+STACK_PATH = "/api/sync/stack"
+_TIMEOUT = 15.0
+
+
+def encode_report(doc: dict) -> bytes:
+    """The exact bytes sent, so the size checked is the size the console receives."""
+    import json
+
+    return json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def send_report(db: Session, base: str, headers: dict, project_id: str) -> dict:
+    """Send one project's report and say what happened. Never raises.
+
+    `sent` · `off` (the project's switch is off, or the box is not linked) · `nothing`
+    (no report to build) · `too_large` (over 1 MiB: not sent, never cut) · `not_served`
+    (the console answered `404`: it does not serve the route — not an error) · `refused` /
+    `unknown` with the console's reason, sent again on the next sync.
+    """
+    import httpx
+
+    from app.services import box_push, code_sync
+
+    out: dict[str, Any] = {"project_id": project_id}
+    try:
+        if not box_push.publish_enabled(db, project_id, "stack_health"):
+            return {**out, "status": "off"}
+        doc = build_report(db, project_id)
+        if doc is None:
+            return {**out, "status": "nothing"}
+        body = encode_report(doc)
+        if len(body) > MAX_BYTES:
+            return {**out, "status": "too_large", "bytes": len(body), "limit": MAX_BYTES}
+        try:
+            resp = httpx.post(f"{base.rstrip('/')}{STACK_PATH}", content=body,
+                              headers={**headers, "Content-Type": "application/json"},
+                              timeout=_TIMEOUT)
+        except (httpx.HTTPError, OSError) as e:
+            raise code_sync.ConsoleUnknown(
+                f"could not reach {base.rstrip('/')}: {e.__class__.__name__}")
+        if resp.status_code == 404:
+            return {**out, "status": "not_served"}
+        code_sync._classify(resp)
+        return {**out, "status": "sent"}
+    except code_sync.ConsoleRefused as e:
+        db.rollback()
+        return {**out, "status": "refused", "reason": e.reason}
+    except code_sync.ConsoleUnknown as e:
+        db.rollback()
+        return {**out, "status": "unknown", "reason": e.reason}
+    except Exception as e:  # noqa: BLE001 — never fails the rest of the sync
+        db.rollback()
+        return {**out, "status": "error", "reason": f"{type(e).__name__}: {e}"}
+
+
+def send_reports(db: Session, base: str, auth: dict, rows: list) -> list[dict]:
+    """One report per mapped project, each with that project's `X-Cloud-Project` (the
+    header every per-project push uses; none when the mapping has no cloud project)."""
+    results = []
+    for row in sorted(rows, key=lambda m: m.local_project_id):
+        headers = ({**auth, "X-Cloud-Project": row.cloud_project_id}
+                   if row.cloud_project_id else dict(auth))
+        results.append(send_report(db, base, headers, row.local_project_id))
+    return results
