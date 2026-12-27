@@ -286,10 +286,10 @@ def test_a_failed_or_never_made_download_changes_neither_the_record_nor_the_push
 
 # ── GRPH-3190: totals only from a complete record; the newest kept; a safe filename ───────
 
-def _inv(db):
+def _inv(db, head_sha="h1"):
     box_push._read_receipt(type("R", (), {"json": lambda self: {
         "capabilities": ["scan_inventory"]}})())
-    return pub.build_report(db, "core", head_sha="h1")["health"]["repository"]["categories"][
+    return pub.build_report(db, "core", head_sha=head_sha)["health"]["repository"]["categories"][
         "inventory"]
 
 
@@ -312,10 +312,26 @@ def test_a_run_that_did_not_complete_is_sent_with_no_counts_with_or_without_a_ke
 
 def test_a_stale_complete_record_is_sent_with_its_own_totals(client, auth, db, head):
     key = _key(client, auth)
-    _complete(client, key, "h1", [LICENSED, UNLICENSED])
+    # A clean inventory: one with findings reads has_findings even at an older commit.
+    _complete(client, key, "h1", [LICENSED, {**LICENSED, "name": "uvicorn"}])
     head["sha"] = "h2"
-    inv = _inv(db)
-    assert inv["counts"] == {"components": 2, "no_licence": 1}
+    inv = _inv(db, head_sha="h2")
+    assert inv["state"] == "stale"
+    assert inv["counts"] == {"components": 2, "no_licence": 0}
+
+
+@pytest.mark.parametrize("result", ["tool_missing", "incomplete"])
+def test_a_stale_run_that_did_not_complete_sends_no_counts_from_an_earlier_one_at_its_commit(
+        client, auth, db, head, result):
+    key = _key(client, auth)
+    _complete(client, key, "h1", [LICENSED])
+    extra = ({"findings": [{"severity": "info", "summary": "did not finish"}]}
+             if result == "incomplete" else {})
+    assert _post(client, key, "h1", result=result, **extra).status_code == 200
+    inv = _inv(db, head_sha="h2")
+    # The cell describes the later run (stale, or has_findings for an incomplete run's
+    # finding), never the earlier complete one: no counts either way.
+    assert inv["state"] in ("stale", "has_findings") and "counts" not in inv
 
 
 def test_an_older_complete_record_is_stored_and_does_not_replace_the_kept_inventory(

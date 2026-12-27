@@ -249,8 +249,9 @@ def download(db: Session, project_id: str, scan_id: str, *, head_sha: str = "") 
 
 
 def latest_totals(db: Session, project_id: str, scanned_sha: str | None) -> dict | None:
-    """The two totals of the newest complete inventory record at `scanned_sha`, or None when
-    there is none: a run that did not complete has no totals to send."""
+    """The two totals of the newest inventory record at `scanned_sha` when that record is a
+    complete one, else None: a run that did not complete has no totals to send, even when an
+    earlier complete run at the same commit had some."""
     sha = (scanned_sha or "").strip()
     if not sha:
         return None
@@ -259,11 +260,12 @@ def latest_totals(db: Session, project_id: str, scanned_sha: str | None) -> dict
             CodeScan.project_id == project_id,
             CodeScan.category == CATEGORY,
             CodeScan.path == PATH,
-            CodeScan.result == "complete",
             CodeScan.scanned_sha == sha,
         ).order_by(CodeScan.scanned_at.desc()).limit(1)
     ).first()
-    return record_totals(scan) if scan is not None else None
+    if scan is None or scan.result != "complete":
+        return None
+    return record_totals(scan)
 
 
 _SAFE = re.compile(r"[^A-Za-z0-9._-]")
