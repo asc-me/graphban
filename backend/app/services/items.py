@@ -4248,6 +4248,8 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # else left, because `sign_off` gates on the stored ones (GRPH-494).
         old_len = len(item.evidence or [])
         item.evidence = append_evidence(item.evidence, fields["evidence"])
+        from app.services import delegation as delegation_svc
+        delegation_svc.on_red_hold(db, item, fields["evidence"])  # GRPH-3210
         # Stamped from the INCOMING rows, not the merged record, so the clock starts when the
         # link actually arrived (GRPH-567). First link wins — see `pr_linked_at`.
         item.pr_linked_at = pr_linked_at(fields["evidence"], item.pr_linked_at)

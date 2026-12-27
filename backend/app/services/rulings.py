@@ -349,6 +349,11 @@ TRY_ENDINGS = ("exited", "timed_out", "failed_to_start")
 #: What is recorded when the last try left nothing (`decision.arbiter_left_to_person`).
 LEFT_TO_PERSON = ("{n} arbiter tries on this version of the question ended without a "
                   "recommendation; it is left to the person")
+#: What is recorded when a try never started (GRPH-3214). The watcher records `failed_to_start`
+#: when the server refused the arbiter's key by rule, and starts no other child on that version,
+#: so the first one is final: the person reads why on the Triage page, where a try's `detail`
+#: is not shown.
+COULD_NOT_START = "The arbiter could not start{why}; it is left to the person"
 
 
 class ArbiterTryRefused(RulingRefused):
@@ -387,7 +392,8 @@ def _asker_model(db: Session, item: Item) -> str:
 def wanted(db: Session, project_id: str) -> list[dict]:
     """The questions in `project_id` an arbiter may be started for now: a decision wait that is
     open, already handed to a person (`decision.needs_person_at`), carries no recommendation on
-    its current version, and has fewer than `MAX_TRIES` tries on that version.
+    its current version, has fewer than `MAX_TRIES` tries on that version, and none of them
+    failed to start.
 
     A question not handed yet is never here: the answering child looks for a source first, and
     the arbiter is started only for what that left to a person."""
@@ -402,6 +408,10 @@ def wanted(db: Session, project_id: str) -> list[dict]:
         version = question_version(item)
         tries = _tries(item, version)
         if len(tries) >= MAX_TRIES or _has_ruling(db, item, version) or _outside_work(db, item):
+            continue
+        if any(t.get("ended") == "failed_to_start" for t in tries):
+            # GRPH-3214. A start the server refused is refused again while nothing changed;
+            # the question is left to the person until it is edited.
             continue
         out.append({"id": item.key, "question_version": version, "tries": tries,
                     "asker_model": _asker_model(db, item)})
@@ -418,8 +428,8 @@ def arbiter_state(db: Session, project, *, can_change: bool) -> dict:
 def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended: str,
                detail: str = "", question_version: str = "") -> dict:
     """Record one arbiter child on the question it ran for: its model, the asker's model beside
-    it, and how it ended. The last try on a version that left no recommendation also records
-    `decision.arbiter_left_to_person` with why. Touches nothing but `decision`.
+    it, and how it ended. The last try on a version that left no recommendation, and one that
+    never started, also record `decision.arbiter_left_to_person` with why. Touches nothing but `decision`.
 
     The try counts on `question_version`, the version the child was started for, so an edit
     while it ran neither costs the new version a try nor turns a recommendation made on the old
@@ -460,7 +470,11 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
                  "recommended": recommended, "detail": detail, "at": utcnow().isoformat()}
         tries.append(entry)
         d["arbiter_tries"] = tries
-        if not recommended and entry["n"] >= MAX_TRIES:
+        if not recommended and ended == "failed_to_start":
+            d["arbiter_left_to_person"] = {
+                "question_version": version, "at": entry["at"],
+                "reason": COULD_NOT_START.format(why=f": {detail}" if detail else "")}
+        elif not recommended and entry["n"] >= MAX_TRIES:
             d["arbiter_left_to_person"] = {"question_version": version, "at": entry["at"],
                                            "reason": LEFT_TO_PERSON.format(n=entry["n"])}
         wait.decision = d

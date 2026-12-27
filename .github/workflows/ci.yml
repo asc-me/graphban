@@ -44,6 +44,7 @@ jobs:
       frontend: ${{ steps.filter.outputs.frontend }}
       fleet: ${{ steps.filter.outputs.fleet }}
       cli: ${{ steps.filter.outputs.cli }}
+      instructions: ${{ steps.filter.outputs.instructions }}
       # `true` when the diff is precisely a release stamp: one version string in each of
       # backend/app/version.py, backend/pyproject.toml, backend/uv.lock and
       # web/package.json, agreeing, CalVer, and nothing else. Decided from the diff by
@@ -176,6 +177,15 @@ jobs:
               # PR that touches only it must run this suite; scripts/scan_ci.py maps it too.
               - '.gbagent.toml'
               - '.github/workflows/ci.yml'
+            # GRPH-3201: what gbagent puts in its prompt from this repository. One fleet
+            # test file holds it to the instruction budget, so these paths run that file
+            # (`fleet-instructions`) and not the whole suite on two platforms.
+            instructions:
+              - 'AGENTS.md'
+              - 'CLAUDE.md'
+              - '.claude/skills/**'
+              - '.grok/skills/**'
+              - '.agents/skills/**'
 
   # Both refusal counts must not go up (GRPH-1158). Pure AST scan, no install needed.
   refusal-ratchet:
@@ -699,6 +709,37 @@ jobs:
       - run: uv pip install -e ".[dev]"
       - run: .venv/bin/python -m pytest -q -n auto --durations=25
 
+  # GRPH-3201: a skill that outgrows gbagent's instruction budget went unseen until the next
+  # fleet PR failed on it. Skipped when the `fleet` job runs, which includes this file.
+  # The bound is the 10-minute floor: the work is an install and a test file of under 1s.
+  fleet-instructions:
+    name: gbagent project instructions
+    needs: changes
+    if: needs.changes.outputs.instructions == 'true' && needs.changes.outputs.fleet != 'true'
+    runs-on: [self-hosted, graphban-ci]
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: fleet
+    steps:
+      - uses: actions/checkout@v4
+      # Not the host's shared /tmp (GRPH-2956, measured at the first of these steps above).
+      - name: Temp files in this job's own directory
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          # Actions cache on GitHub-hosted runners only; uv's own directory on the
+          # self-hosted ones (GRPH-2823, measured at the first setup-uv step above).
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
+          cache-dependency-glob: fleet/pyproject.toml
+      - run: uv venv --python 3.12 .venv
+      - run: uv pip install -e ".[dev]"
+      - run: .venv/bin/python -m pytest -q tests/test_gbagent_project_instructions.py
+
   cli-tests:
     name: CLI tests
     needs: changes
@@ -1140,7 +1181,7 @@ jobs:
     # Every job defined above must appear here. A job that runs but is not needed by this
     # gate is worse than no job: it burns the minutes and reports nowhere.
     # `test_ci_gate_covers_every_job` in the backend suite is what enforces that.
-    needs: [changes, refusal-ratchet, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, frontend, fleet, cli-tests, windows-fleet, windows-cli, windows-shard-check]
+    needs: [changes, refusal-ratchet, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, frontend, fleet, fleet-instructions, cli-tests, windows-fleet, windows-cli, windows-shard-check]
     # `always()` so a failed/skipped suite still runs the gate (otherwise a broken
     # filter looks like a green PR). Fork PRs are excluded: this job talks to the
     # LAN ledger on ubuntu-srv, and a public repo must not run untrusted checkout

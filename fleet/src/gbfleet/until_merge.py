@@ -1821,14 +1821,21 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                 # Asked first: its `Bad Gateway` also reads as a transport flake.
                 waiting.append(row)
                 continue
-            if planner is not None and _rerun_transport_flake(
+            killed_rerun = _rerun_killed_jobs(planner, repo, branch, item, head, logged,
+                                              job_logs, agent_id) if planner is not None else ""
+            if killed_rerun == RERUN_WAITS:
+                # GRPH-3209: every red job was stopped before it could fail a test.
+                waiting.append(row)
+                continue
+            # A head that had that one rerun gets no second one, whatever is red now.
+            if planner is not None and not killed_rerun and _rerun_transport_flake(
                     repo, branch, item, head, logged, job_logs):
                 # GRPH-1501: the check could not run; it was rerun, so wait for it.
                 waiting.append(row)
                 continue
             if planner is not None and _return_or_block_ci_red(
                     planner, row, head, job, agent_id,
-                    repo=repo, branch=branch):
+                    repo=repo, branch=branch, rerun=killed_rerun):
                 blocked.append(row)
                 continue
         if (state == "green" and planner is not None
@@ -1882,15 +1889,25 @@ _ATTEST_WRITE_FAILURE = re.compile(
 ATTEST_RERUN_LIMIT = 3
 
 
+#: The aggregate gate job's own line (`ci` in .github/workflows/ci.yml): it is red because a job
+#: it needs is red. It ran no test, so beside a red job it says nothing new (GRPH-3209,
+#: GRPH-3212). Whole line only: the log also echoes the step's script, which holds the same words
+#: with `$r` in them.
+_GATE_LINE = re.compile(r"^(?:\d{4}-\d\d-\d\dT[\d:.]+Z\s+)?a required job reported "
+                        r"'(?:failure|cancelled)'\s*$", re.M)
+
+
 def transport_flake_jobs(repo: Path, branch: str, logs: dict | None = None,
                          names: dict | None = None) -> list[str]:
     """Job ids of failed checks whose log shows a transport error and no test failure.
 
     GRPH-1501: a check that could not talk to the server did not run, which is not a fail.
     A log with any pytest `FAILED` or `ERROR <nodeid>` line is a real failure and is never listed.
-    `names`, when given, is filled with each listed id's `check_name`.
+    The gate job that is red because of a listed job is not listed: GitHub reruns it with the
+    job it needs (GRPH-3212). `names`, when given, is filled with each listed id's `check_name`.
     """
-    return _red_jobs_matching(repo, branch, _TRANSPORT_ERROR, logs=logs, names=names)
+    return _red_jobs_matching(repo, branch, _TRANSPORT_ERROR, logs=logs, names=names,
+                              skip=_GATE_LINE)
 
 
 def check_name(check: dict) -> str:
@@ -1904,10 +1921,12 @@ def check_name(check: dict) -> str:
 
 def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
                        stderr_ok: bool = True, logs: dict | None = None,
-                       names: dict | None = None) -> list[str]:
+                       names: dict | None = None,
+                       skip: re.Pattern | None = None) -> list[str]:
     """Job ids of the failed checks when EVERY one matches `pattern`, else [].
 
     `stderr_ok` lets a failed log read match on gh's own error. `logs` caches reads by job id.
+    A job whose log matches `skip` and names no failed test is left out and decides nothing.
     """
     from . import propose
     logs = {} if logs is None else logs
@@ -1939,7 +1958,11 @@ def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
                 return []
         else:
             log = _ANSI.sub("", got.stdout or "")
-            if _failed_tests_from_log(log) or not pattern.search(log):
+            if _failed_tests_from_log(log):
+                return []
+            if skip is not None and skip.search(log):
+                continue
+            if not pattern.search(log):
                 return []
         jobs.append(m.group(1))
         if names is not None:
@@ -2141,6 +2164,196 @@ def _rerun_transport_flake(repo: Path, branch: str, item: str, head: str, logged
                             f"{head[:12]}: {refusal}. Taken: {','.join(taken)}; rerun {','.join(left)} "
                             "once the run has finished")
     return True
+
+
+#: `_rerun_killed_jobs`: the head waits. Any other non-empty answer is the bounce's sentence.
+RERUN_WAITS = "waits"
+_STEP_STOPPED_LINE = re.compile(r"##\[error\]The action '.*' has timed out after \d+ minutes?")
+_STEP_EXIT_LINE = re.compile(r"##\[error\]Process completed with exit code [1-9]")
+#: The rerun record on the item. The server keeps evidence, so a restarted drain reads it back.
+_KILLED_RERUN_NOTE = re.compile(
+    r"^gbfleet: killed CI job rerun (\d+) (asked|refused) at ([0-9a-f]+): (\[.*\])$", re.M)
+
+
+def _was_killed(log: str, verdict: str) -> bool:
+    """True when a red job's log, already read, shows it was stopped and names no failed test.
+
+    A job GitHub calls failed can hold a step that failed by itself and a later step that was
+    stopped. The first one is the failure, so that job was not killed.
+    """
+    log = _ANSI.sub("", log or "")
+    if not log.strip() or _failed_tests_from_log(log):
+        return False
+    if verdict in ("CANCELLED", "TIMED_OUT"):
+        return True
+    ends = [m.start() for m in (_TIMEOUT_LINE.search(log), _CANCELED_LINE.search(log),
+                                _STEP_STOPPED_LINE.search(log)) if m]
+    failed = _STEP_EXIT_LINE.search(log)
+    return bool(ends) and not (failed and failed.start() < min(ends))
+
+
+def killed_red_jobs(repo: Path, branch: str, logs: dict | None = None) -> dict[str, str]:
+    """`{job id: check_name}` of the killed jobs when nothing else is red, else {} (GRPH-3209).
+
+    The gate job is red with them and is left out: GitHub reruns it after the job it needs. A
+    log that could not be read is not a killed job, whatever GitHub's conclusion says. A
+    third-party status is not a job and is not looked at.
+    """
+    from . import propose
+    logs = {} if logs is None else logs
+    try:
+        done = propose._pr_view(repo, branch, "statusCheckRollup")
+        if done.returncode != 0:
+            return {}
+        rollup = json.loads(done.stdout or "{}").get("statusCheckRollup") or []
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    killed: dict[str, str] = {}
+    for check in rollup:
+        if not isinstance(check, dict) or not propose.is_actions_job(check):
+            continue
+        verdict = propose._check_verdict(check)
+        if verdict in propose._PASSING | propose._RUNNING:
+            continue
+        m = _JOB_ID.search(str(check.get("detailsUrl") or check.get("targetUrl") or ""))
+        if not m:
+            return {}
+        try:
+            got = logs.get(m.group(1)) or read_job_log(repo, m.group(1))
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        logs[m.group(1)] = got
+        if got.returncode != 0:
+            return {}
+        if _was_killed(got.stdout or "", verdict):
+            killed[m.group(1)] = check_name(check)
+        elif (_failed_tests_from_log(got.stdout or "")
+              or not _GATE_LINE.search(_ANSI.sub("", got.stdout or ""))):
+            return {}
+    return killed
+
+
+def _killed_rerun_record(planner: Graphban, item: str, head: str,
+                         logged: set) -> tuple[int, set[str], set[str]] | None:
+    """(asks so far, checks rerun, checks GitHub refused) at `head`, or None if unreadable."""
+    try:
+        details = planner.call("get_item_details", id=item)
+    except (ToolFailed, NotPermitted, ServerUnreachable):
+        return None
+    if not isinstance(details, dict):
+        return None
+    asks = 0
+    taken: set[str] = set()
+    refused: set[str] = set()
+    for ev in details.get("evidence") or []:
+        m = _KILLED_RERUN_NOTE.search(str(ev.get("detail") or "")) if isinstance(ev, dict) else None
+        if not m or m.group(3) != head:
+            continue
+        try:
+            names = {str(n) for n in json.loads(m.group(4))}
+        except ValueError:
+            continue
+        if m.group(2) == "asked":
+            asks = max(asks, int(m.group(1)))
+            # A refusal whose note the server did not take is remembered by this process.
+            lost = {n for n in names
+                    if ("ci_killed_refused", item, head, int(m.group(1)), n) in logged}
+            taken |= names - lost
+            refused = (refused - names) | lost
+        else:
+            taken -= names
+            refused |= names
+    return asks, taken, refused
+
+
+def _note_killed_rerun(planner: Graphban, item: str, head: str, n: int, what: str,
+                       names: list[str], prose: str, agent_id: str) -> None:
+    args: dict = {"id": item, "evidence": [{"kind": "note", "detail": (
+        f"gbfleet: killed CI job rerun {n} {what} at {head}: {json.dumps(sorted(names))}\n"
+        f"{prose}")}]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    planner.call("update_item", **args)
+
+
+def _rerun_killed_jobs(planner: Graphban, repo: Path, branch: str, item: str, head: str,
+                       logged: set, logs: dict, agent_id: str) -> str:
+    """Rerun a red head's jobs ONCE when each was killed and none names a failed test (GRPH-3209).
+
+    `RERUN_WAITS` while the head should wait. A sentence for the bounce when this head already
+    had its rerun. "" when the red is not a killed job, or could not be rerun: handled as a red.
+
+    The rerun is recorded on the item BEFORE GitHub is asked, so a drain that restarts between
+    the two does not ask again. A job GitHub refused was not rerun and is asked again later.
+    """
+    if not branch:
+        return ""
+    jobs = killed_red_jobs(repo, branch, logs)
+    record = _killed_rerun_record(planner, item, head, logged)
+    if record is None:
+        if not jobs:
+            return ""
+        _say_once(logged, "review_ci_killed_waits", item, head,
+                  f"{item}: CI was stopped at {head[:12]} and the item's record could not be "
+                  "read, so whether it was already rerun is unknown; asked again on a later pass")
+        return RERUN_WAITS
+    asks, taken, refused = record
+    names = set(jobs.values())
+    if not taken and jobs:
+        # The transport rerun of this same head was its one rerun.
+        taken = {k[3] for k in logged if k[:3] == ("ci_flake_taken", item, head)}
+    spent = (f"The failed CI job was already rerun once at this head ({', '.join(sorted(taken))}), "
+             "and the head is red again.") if taken else ""
+    if not jobs or (taken and not names <= refused):
+        return spent
+    if _refused_reruns(logged, item, head) >= RERUN_REFUSED_LIMIT:
+        return spent
+    if _actions_running(repo, branch):
+        # GitHub refuses a rerun in a run still in progress, and a job still running can yet
+        # name a failed test.
+        _say_once(logged, "review_ci_killed_waits", item, head,
+                  f"{item}: CI job {', '.join(sorted(names))} was stopped at {head[:12]}; other "
+                  "jobs are still running, so it is rerun when they finish")
+        return RERUN_WAITS
+    n = asks + 1
+    try:
+        _note_killed_rerun(planner, item, head, n, "asked", list(names),
+                           "The job was stopped before it finished and its log names no failed "
+                           "test. Rerun once; red again, the item goes back to its author.",
+                           agent_id)
+    except ServerUnreachable:
+        return RERUN_WAITS
+    except (ToolFailed, NotPermitted) as exc:
+        observe.emit("review_ci_killed_unrecorded", item=item, detail=str(exc))
+        return spent
+    took, refusal = _rerun_jobs(repo, list(jobs))
+    left = [j for j in jobs if j not in took]
+    if left:
+        for job in left:
+            logged.add(("ci_killed_refused", item, head, n, jobs[job]))
+        try:
+            _note_killed_rerun(planner, item, head, n, "refused", [jobs[j] for j in left],
+                               f"GitHub did not take this rerun: {refusal}. Not counted as one.",
+                               agent_id)
+        except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+            observe.emit("review_ci_killed_unrecorded", item=item, detail=str(exc))
+    if not took:
+        again = _rerun_refused(repo, branch, item, head, logged, left, refusal,
+                               "review_ci_killed_rerun_refused")
+        return RERUN_WAITS if again else spent
+    observe.emit("review_ci_killed_rerun", item=item, commit=head,
+                 detail=f"{item}: CI was stopped at {head[:12]} with no failed test named; rerun "
+                        f"{', '.join(jobs[j] for j in took)}"
+                        + (f"; {', '.join(jobs[j] for j in left)} refused ({refusal}), asked "
+                           "again once the run has finished" if left else ""))
+    return RERUN_WAITS
+
+
+def _say_once(logged: set, event: str, item: str, head: str, detail: str) -> None:
+    key = (event, item, head, detail)
+    if key not in logged:
+        logged.add(key)
+        observe.emit(event, item=item, commit=head, detail=detail)
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -2537,12 +2750,20 @@ def _step_timed_out(log: str) -> str:
     return ""
 
 
-def failed_test_summary(repo: Path, branch: str) -> str:
+#: A summary line that names a test: pytest `FAILED`/`ERROR`, or vitest `FAIL`. A tally or a
+#: tsc `error TS` line does not.
+_NAMES_A_TEST = re.compile(r"^(?:FAILED|ERROR|FAIL)\s+\S", re.M)
+
+
+def failed_test_summary(repo: Path, branch: str, named: list[str] | None = None) -> str:
     """The failing tests of `branch`'s red CI jobs, or why they could not be read (GRPH-1458).
 
     `gh` works here (the planner's machine) and not in a child's sandbox, so the cause is read
     once, now, and travels in the note. A bare job name is never the whole answer: when the
     log cannot be read the summary says so.
+
+    `named`, when given, is filled with each job that ran to its end and named a failing test
+    (GRPH-3210). A job that was killed or hit a time limit is left out whatever it printed.
     """
     from . import propose
     not_failed = propose._PASSING | propose._RUNNING
@@ -2578,6 +2799,8 @@ def failed_test_summary(repo: Path, branch: str) -> str:
         bounded = _step_timed_out(got.stdout or "")
         if body:
             parts.append(f"{name}:\n{body}")
+            if named is not None and not killed and not bounded and _NAMES_A_TEST.search(body):
+                named.append(name)
         elif bounded:
             # GRPH-3177: where the run was stuck comes before the tail, which seldom says.
             step = _failed_step_from_log(got.stdout or "")
@@ -2656,30 +2879,45 @@ def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = 
 REVIEW_CI_RED = "gbfleet.review_ci_red"
 
 
+def red_head_mark(head: str) -> str:
+    """The mark the server counts towards the next tier up (GRPH-3210).
+
+    `delegation.RED_HEAD_MARK` in the backend reads this exact text on the note's first line.
+    """
+    return f"[gbfleet red head {head[:12]} names a failing test]"
+
+
 def ci_red_reopen_note(head: str, job: str, tests: str = "", *, standing: str = "",
-                       compared: str = "") -> str:
+                       compared: str = "", rerun: str = "", named: bool = False) -> str:
     """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471).
 
     `standing` is the item's bounce reason when this note is a hold and not a bounce
     (GRPH-2920). The note then names it (`warm.hold_mark`), before the test names so a cut
     note keeps it: the next spawn reads from that whether the hold or the bounce came last.
     `compared` names the heads the red one was compared with (`_compared_heads`).
+    `rerun` says the head's killed job already had its one rerun (GRPH-3209).
+    `named` says a job that ran to its end named a failing test, so the head is marked.
     """
     lead = (f"{REVIEW_CI_RED}: CI red at {head[:12]} — failing check: {job}. "
             "gbfleet held review until the branch is green; fix on the branch, then move "
             "back to review.")
     if compared:
         lead = f"{lead} {compared}"
+    if rerun:
+        lead = f"{lead} {rerun}"
     if standing:
         lead = f"{lead} {warm_mod.hold_mark(standing)}"
+    if named and head:
+        lead = f"{lead} {red_head_mark(head)}"
     if tests:
         return f"{lead}\nFailing tests:\n{tests}"
     return lead
 
 
-def ci_red_blocker(head: str, job: str, tests: str = "", *, compared: str = "") -> str:
+def ci_red_blocker(head: str, job: str, tests: str = "", *, compared: str = "",
+                   rerun: str = "", named: bool = False) -> str:
     """Legacy name for the prose in a red-CI reopen note (GRPH-1392, GRPH-1471)."""
-    return ci_red_reopen_note(head, job, tests, compared=compared)
+    return ci_red_reopen_note(head, job, tests, compared=compared, rerun=rerun, named=named)
 
 
 #: The prefix `bounce_reason` carries when `_return_or_block_ci_red` sent the row back.
@@ -2687,7 +2925,8 @@ CI_RED_BOUNCE = "gbfleet CI red:"
 
 
 def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, agent_id: str,
-                            *, repo: Path | None = None, branch: str = "") -> bool:
+                            *, repo: Path | None = None, branch: str = "",
+                            rerun: str = "") -> bool:
     """Bounce a red review row to its author once; reopen a later red head to `next`.
 
     False when the write was refused (the row then falls back to a reviewer).
@@ -2707,9 +2946,11 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
     compared = _compared_heads(repo, branch, row)
     if str(reason or "").startswith(CI_RED_BOUNCE):
         return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch,
-                             standing=str(reason), compared=compared)
-    tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    blocker = ci_red_blocker(head, job, tests, compared=compared)
+                             standing=str(reason), compared=compared, rerun=rerun)
+    named: list[str] = []
+    tests = failed_test_summary(repo, branch, named) if repo is not None and branch else ""
+    blocker = ci_red_blocker(head, job, tests, compared=compared, rerun=rerun,
+                             named=bool(named))
     args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {blocker}",
                   "failure_class": "delivery"}
     if agent_id:
@@ -2726,7 +2967,7 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
 
 def _block_ci_red(planner: Graphban, item: str, head: str, job: str, agent_id: str,
                   *, repo: Path | None = None, branch: str = "",
-                  standing: str = "", compared: str = "") -> bool:
+                  standing: str = "", compared: str = "", rerun: str = "") -> bool:
     """Reopen a review row to `next` when its CI is red. False when the write was refused.
 
     GRPH-1471: a free-text `blocked` blocker is not claimable — the builder must get the item
@@ -2735,8 +2976,10 @@ def _block_ci_red(planner: Graphban, item: str, head: str, job: str, agent_id: s
     `standing` is the bounce reason the item carried when this hold was decided
     (GRPH-2920); the note names it so the next spawn is told the hold, not that bounce.
     """
-    tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    note = ci_red_reopen_note(head, job, tests, standing=standing, compared=compared)
+    named: list[str] = []
+    tests = failed_test_summary(repo, branch, named) if repo is not None and branch else ""
+    note = ci_red_reopen_note(head, job, tests, standing=standing, compared=compared,
+                              rerun=rerun, named=bool(named))
     args: dict = {
         "id": item,
         "status": "next",
@@ -2866,6 +3109,21 @@ def _apply_builder_ci_blockers(
             # named, not re-delegated in a loop.
             key = ("builder_ci_red", item_id, head)
             first = key not in logged
+            rerun = ""
+            if first:
+                # GRPH-3213: the review gate's one rerun of a head whose jobs were only killed
+                # (GRPH-3209) or died on a transport error (GRPH-1501) is owed here too, and
+                # is waited on like CI pending. A head that had it is reopened, saying so.
+                job_logs: dict = {}
+                rerun = _rerun_killed_jobs(planner, repo, branch, item_id, head, logged,
+                                           job_logs, agent_id)
+                if rerun == RERUN_WAITS or (not rerun and _rerun_transport_flake(
+                        repo, branch, item_id, head, logged, job_logs)):
+                    pending = True
+                    wait_line = f"{item_id}: CI rerun at {head[:12]}"
+                    if wait_line not in waits:
+                        waits.append(wait_line)
+                    continue
             if first:
                 logged.add(key)
                 observe.emit(
@@ -2875,7 +3133,8 @@ def _apply_builder_ci_blockers(
                 )
             if first and _block_ci_red(planner, item_id, head, job, agent_id,
                                        repo=repo, branch=branch,
-                                       compared=_compared_heads(repo, branch, row)):
+                                       compared=_compared_heads(repo, branch, row),
+                                       rerun=rerun):
                 reopened = True
             else:
                 wait_line = f"{item_id}: CI red ({job})"

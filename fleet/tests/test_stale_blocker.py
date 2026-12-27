@@ -7,7 +7,10 @@ alone. A client that cannot write does not pretend it checked.
 import ast
 import inspect
 
-from gbfleet.client import ToolFailed
+import pytest
+
+from gbfleet import item_cache
+from gbfleet.client import ServerUnreachable, ToolFailed
 from gbfleet.supervisor import (
     Wave, blocker_left_alone, clear_stale_blockers, removed_link_status,
     sync_cross_project_waits, watch_tick,
@@ -552,3 +555,117 @@ def test_the_loop_notes_the_wait_and_does_not_count_it_as_empty():
     finish = inspect.getsource(until_mod._finish)
     assert "cross_project_covers" in finish
     assert 'reason = "waiting"' in finish
+
+
+class _Asked(_Client):
+    """Counts item reads, answers `not_found` as the server does, and holds the real cache
+    on a clock the test moves."""
+
+    def __init__(self, blocker, details):
+        super().__init__(
+            rows=[{"id": "GRPH-9", "status": "blocked", "blocker": blocker, "tags": []}],
+            details=details)
+        self.now = 0.0
+        self.item_cache = item_cache.ItemCache(clock=lambda: self.now)
+        self.asked = []
+
+    def call(self, tool, **kwargs):
+        if tool == "get_item_details":
+            self.asked.append(kwargs["id"])
+            got = self.details.get(kwargs["id"])
+            if got is None:
+                raise ToolFailed(tool, "not_found", f"no item {kwargs['id']}")
+            if isinstance(got, Exception):
+                raise got
+        return super().call(tool, **kwargs)
+
+
+@pytest.mark.parametrize("name", [
+    "GRPH-P109", "PRD-P10", "GRPH-A137", "GRPH-L1", "GRPH-R31", "grph-p109"])
+def test_a_name_that_is_not_an_item_is_never_asked_for(name):
+    client = _Asked(f"needs {name} first", {})
+    assert clear_stale_blockers(client) == []
+    assert client.asked == []
+
+
+def test_a_blocker_that_names_a_done_item_and_a_prd_stays():
+    """Not asking about the PRD must not drop it from what the blocker waits on."""
+    client = _Asked("needs GRPH-8 and GRPH-P109", {"GRPH-8": {"status": "done"}})
+    assert clear_stale_blockers(client) == []
+    assert client.updates == []
+
+
+def test_a_blocker_that_names_only_done_items_is_read_and_cleared():
+    client = _Asked("needs GRPH-8 and GRPH-7", {
+        "GRPH-8": {"status": "done"},
+        "GRPH-7": {"status": "done", "pr": _OPEN_PR, "evidence": [_OPENED, _MERGED]}})
+    assert clear_stale_blockers(client) == ["GRPH-9"]
+    assert client.asked == ["GRPH-8", "GRPH-7"]
+
+
+def test_a_not_found_is_remembered_across_passes_for_a_bounded_time():
+    """`PRD-10` could be item 10 of a project tagged PRD, so the server is asked, once."""
+    client = _Asked("needs PRD-10", {})
+    clear_stale_blockers(client)
+    client.now = item_cache.ABSENT_S
+    assert clear_stale_blockers(client) == []
+    assert client.asked == ["PRD-10"]
+
+    client.now = item_cache.ABSENT_S + 1
+    client.details["PRD-10"] = {"status": "done"}  # filed, and finished, since
+    assert clear_stale_blockers(client) == ["GRPH-9"]
+    assert client.asked == ["PRD-10", "PRD-10"]
+
+
+@pytest.mark.parametrize("failure", [
+    ServerUnreachable("timed out"),
+    ToolFailed("get_item_details", "internal", "safe to retry once"),
+], ids=["timeout", "internal"])
+def test_a_read_that_failed_another_way_is_asked_again_next_pass(failure):
+    client = _Asked("needs GRPH-8", {"GRPH-8": failure})
+    assert clear_stale_blockers(client) == []
+    client.details["GRPH-8"] = {"status": "done"}
+    assert clear_stale_blockers(client) == ["GRPH-9"]
+    assert client.asked == ["GRPH-8", "GRPH-8"]
+
+
+def test_a_not_found_is_kept_per_project():
+    """One process drains several projects on one key, and shares the cache between them."""
+    cache = item_cache.ItemCache()
+    cache.note_absent("alpha", "PRD-10")
+    assert cache.absent("alpha", "PRD-10")
+    assert not cache.absent("beta", "PRD-10")
+
+
+def test_a_real_client_remembers_the_not_found_the_server_sent():
+    """Over the wire: the error code the client parses is the one the sweep keys on, and a
+    second client on the same key shares the answer."""
+    import json
+
+    import httpx
+
+    from gbfleet.client import Graphban
+
+    asked = []
+
+    def server(request):
+        body = json.loads(request.content)
+        name, args = body["params"]["name"], body["params"]["arguments"]
+        if name == "get_item_details":
+            asked.append(args["id"])
+            result = {"isError": True, "structuredContent": {
+                "error": {"code": "not_found", "message": "no such item"}}}
+        else:
+            rows = [{"id": "GRPH-9", "status": "blocked", "blocker": "needs PRD-10",
+                     "tags": []}] if args.get("status") == "blocked" else []
+            result = {"structuredContent": {
+                "results": rows, "has_more": False, "total": len(rows)}}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    transport = httpx.MockTransport(server)
+    for _ in range(2):
+        client = Graphban(
+            "http://box", "k", transport=transport, project_id="alpha",
+            allowed=frozenset({"search_items", "update_item", "get_item_details"}))
+        assert clear_stale_blockers(client) == []
+    assert asked == ["PRD-10"]
