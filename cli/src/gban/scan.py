@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from gban import codemap, output
+from gban import codemap, output, scan_secrets
 from gban.client import TimedOut
 
 DEFAULT_TIMEOUT = 600
@@ -728,7 +728,7 @@ def uv_export_argv(out: Path) -> list[str]:
 
 #: The categories `gban scan` can record. Any other due category (tests, stub, coverage, work)
 #: has another producer, so it never makes a component due for `gban scan` (GRPH-2169).
-PRODUCED_CATEGORIES = frozenset(sc.category for sc in SCANNERS)
+PRODUCED_CATEGORIES = frozenset(sc.category for sc in SCANNERS) | {scan_secrets.CATEGORY}
 
 
 def due_categories(comp: dict) -> frozenset[str]:
@@ -896,8 +896,8 @@ EMPTY_REASON_WORDS = {
     "coverage_not_computable": "the only cells left are coverage the server cannot compute",
     "all_clean_or_not_applicable": "every component is clean or not applicable at this sha",
     NOTHING_PRODUCED_DUE: "the only due categories are ones `gban scan` does not record "
-                          "(tests, stub, coverage, work); every security, deadcode and refactor "
-                          "cell is current",
+                          "(tests, stub, coverage, work, inventory, config, branch_protection); "
+                          "every security, deadcode, refactor and secrets cell is current",
 }
 
 
@@ -960,6 +960,27 @@ def record(call, sha: str, row: dict, status: str, outcome: Outcome | None) -> N
         args["findings"] = findings
         args["note"] = outcome.note
     call("record_scan", args, timeout=RECORD_TIMEOUT)
+
+
+def secrets_planned(components: list[dict]) -> bool:
+    """True when the repository cell (`.`) is due for `secrets` (GRPH-3185)."""
+    return any(c["path"] == scan_secrets.PATH and scan_secrets.CATEGORY in due_categories(c)
+               for c in components)
+
+
+def run_secrets(call, root: Path, sha: str, run: Runner, timeout: int, counts: dict,
+                out: Callable[[str], None]) -> None:
+    """One gitleaks record at `.`: its own row, independent of every other (GRPH-3185)."""
+    result, _ = scan_secrets.scan(root, sha, call, run, timeout, RECORD_TIMEOUT)
+    try:
+        scan_secrets.record(call, sha, result, RECORD_TIMEOUT)
+    except (codemap.MapError, TimedOut) as exc:
+        counts["failed"] += 1
+        out(f"{scan_secrets.PATH}\t{scan_secrets.SCANNER_ID}\trecord failed: {exc}")
+        return
+    counts["recorded"] += 1
+    if result.status in ("tool_missing", "incomplete"):
+        counts[result.status] += 1
 
 
 def retire_unplanned(call, sha: str, components: list[dict], rows: list[dict],
@@ -1089,6 +1110,7 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
             wt.link_node_modules(comp["path"])
         rows = plan(root, components)
         gaps = plan_gaps(root, components)
+        secrets_due = secrets_planned(components)
         # The retire pass keeps every scanner and gap that still applies, due or current:
         # a scanner skipped because its category is current is not retired (GRPH-2169).
         keep_rows = applicable(root, components)
@@ -1100,6 +1122,9 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
                 out(f"{r['path']}\t{r['scanner'].id}\t{state}")
             for g in gaps:
                 out(f"{g['path']}\t{gap_scanner_id(g['category'])}\tno scanner for {', '.join(g['ecosystems'])}")
+            if secrets_due:
+                state = "installed" if scan_secrets.installed() else "not installed"
+                out(f"{scan_secrets.PATH}\t{scan_secrets.SCANNER_ID}\t{state}")
             return {**counts, "dry_run": True}
         for r in rows:
             status, outcome = execute(r["scanner"], root / r["path"], run, timeout)
@@ -1122,5 +1147,7 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
                 continue
             counts["recorded"] += 1
             counts["tool_missing"] += 1
+        if secrets_due:
+            run_secrets(call, root, target, run, timeout, counts, out)
         counts["retired"] = retire_unplanned(call, target, components, keep_rows, out, keep_gaps)
     return counts
