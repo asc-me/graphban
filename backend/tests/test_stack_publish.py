@@ -744,7 +744,7 @@ def test_a_changed_scan_record_sends_on_the_next_pass(mapped, console):
     _record(mapped, scanner_id="pip-audit", category="security", path="backend/pyproject.toml",
             result="complete", findings=[{"severity": "high", "summary": "x",
                                           "path": "backend/pyproject.toml"}])
-    _due(mapped, 1, st)
+    _due(mapped, 5, st)
     assert len(console.sent) > n
 
 
@@ -820,3 +820,122 @@ def test_the_running_sync_holds_no_transaction_while_it_posts(mapped, console, m
     assert seen == [False, False]
     assert sorted(builds) == ["core", "side"]
     assert "gb_release_before_request" not in mapped.info  # the flag is put back
+
+
+# ---- the running sync does not rebuild the report to see whether it changed (GRPH-3195) ----
+
+def _count_builds(monkeypatch):
+    builds: list[str] = []
+    orig = pub.build_report
+
+    def build(db, pid, **kw):
+        builds.append(pid)
+        return orig(db, pid, **kw)
+
+    monkeypatch.setattr(pub, "build_report", build)
+    return builds
+
+
+def _new_scan(db):
+    _record(db, scanner_id="pip-audit", category="security", path="backend/pyproject.toml",
+            result="complete", findings=[{"severity": "high", "summary": "x",
+                                          "path": "backend/pyproject.toml"}])
+
+
+def test_unchanged_passes_build_nothing_and_stay_within_five_queries(mapped, console,
+                                                                     monkeypatch):
+    from sqlalchemy import event
+
+    st = pub._Sent()
+    _due(mapped, 0, st)
+    builds = _count_builds(monkeypatch)
+    statements: list[str] = []
+    engine = mapped.get_bind()
+
+    def count(conn, cursor, statement, *a):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        for i in range(100):
+            _due(mapped, 1 + i * 0.01, st)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert builds == []
+    assert not any("code_edges" in q or "FROM code_nodes" in q and "count(" not in q.lower()
+                   for q in statements)
+    # per pass: the link and the mappings once, then at most five queries for each project
+    assert len(statements) <= 100 * (2 + 2 * 5)
+
+
+def test_a_new_scan_record_is_sent_after_five_minutes_and_ten_cause_one_build(
+        mapped, console, monkeypatch):
+    st = pub._Sent()
+    _due(mapped, 0, st)
+    n = len(console.sent)
+    builds = _count_builds(monkeypatch)
+    for _ in range(10):
+        _new_scan(mapped)
+    _due(mapped, 1, st)  # inside five minutes of the last build: nothing built
+    assert builds == [] and len(console.sent) == n
+    _due(mapped, 5, st)
+    assert builds == ["core"]  # the new record is core's
+    assert len(console.sent) > n
+    m = len(console.sent)
+    _due(mapped, 6, st)
+    assert len(console.sent) == m and len(builds) == 1
+
+
+def test_nothing_changed_builds_and_sends_again_an_hour_after_the_last_send(
+        mapped, console, monkeypatch):
+    st = pub._Sent()
+    _due(mapped, 0, st)
+    n = len(console.sent)
+    builds = _count_builds(monkeypatch)
+    _due(mapped, 59, st)
+    assert builds == []
+    _due(mapped, 60, st)
+    assert sorted(builds) == ["core", "side"]
+    assert len(console.sent) == 2 * n
+
+
+@pytest.mark.parametrize("raw", ["inf", "nan", "-5", "10000000000", "-inf", "x"])
+def test_an_unusable_retry_after_leaves_a_wait_of_five_minutes_to_an_hour(
+        mapped, console, monkeypatch, raw):
+    import httpx
+
+    orig = console.post
+
+    def post(url, **kw):
+        r = orig(url, **kw)
+        if r.status_code == 429:
+            r.headers["Retry-After"] = raw
+        return r
+
+    monkeypatch.setattr(httpx, "post", post)
+    console.stack = lambda cloud: (429, {}) if cloud == "c1" else (200, {})
+    st = pub._Sent()
+    out = _due(mapped, 0, st)
+    assert {r["project_id"]: r["status"] for r in out} == {"core": "unknown", "side": "sent"}
+    from datetime import timedelta
+
+    t0 = st.by_project["core"]["not_before"] - st.by_project["core"]["built_at"]
+    assert timedelta(minutes=5) <= t0 <= timedelta(hours=1)
+
+
+def test_a_report_over_the_limit_is_logged_once_and_not_built_again(
+        mapped, console, monkeypatch, caplog):
+    monkeypatch.setattr(pub, "MAX_BYTES", 10)
+    builds = _count_builds(monkeypatch)
+    st = pub._Sent()
+    with caplog.at_level("WARNING"):
+        _due(mapped, 0, st)
+        _due(mapped, 6, st)
+        _due(mapped, 7, st)
+    big = [m for m in caplog.messages if "over the" in m]
+    assert len(big) == 2 and any("core" in m and "bytes" in m for m in big)
+    assert sorted(builds) == ["core", "side"]
+    assert console.sent == []
+    _new_scan(mapped)
+    _due(mapped, 8, st)  # a new record for core only
+    assert builds.count("core") == 2 and builds.count("side") == 1
