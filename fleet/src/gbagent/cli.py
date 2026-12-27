@@ -93,8 +93,11 @@ INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
 #: Where project skills live, relative to the worktree. Never a home directory: the operator's
 #: personal skills are theirs, and copying them into a child's prompt is the MCP leak again.
 SKILL_DIRS = (".claude/skills", ".grok/skills", ".agents/skills")
-#: One budget for all of it — the same order as `orient.MAX_RESULT_CHARS`.
-INSTRUCTIONS_CAP = 24_000
+#: One budget for all of it. It must hold this repository's own worker skills and loop
+#: sections whole: they reached 25,027 characters when graphban-scan gained the inventory,
+#: config and branch protection categories (GRPH-3186, 3187, 3188), and at 24,000 the end of
+#: graphban-work was cut from every gbagent worker's prompt (GRPH-3199).
+INSTRUCTIONS_CAP = 26_000
 #: Skills a worker follows while building and reviewing. Parent skills (wave, delegation,
 #: answer, grill, prd, ship, unstick, watch-wave) are named when they do not fit.
 WORKER_SKILLS = frozenset({"graphban-orient", "graphban-work", "graphban-review",

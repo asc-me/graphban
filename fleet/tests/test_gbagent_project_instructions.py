@@ -139,6 +139,16 @@ def test_this_repository_shows_worker_skills():
     assert "--- .claude/skills/graphban-wave/SKILL.md ---" in text
 
 
+def test_this_repositorys_worker_units_fit_the_budget():
+    """When a skill or loop section outgrows the cap, say which and by how much (GRPH-3199)."""
+    root = cli.Path(__file__).resolve().parents[2]
+    first = {name: len(text) for name, text, is_first in cli._units(root) if is_first}
+    assert len(first) == len(cli.WORKER_SKILLS) + len(cli.LOOP_SECTIONS), first
+    assert sum(first.values()) <= cli.INSTRUCTIONS_CAP, (
+        f"{sum(first.values())} characters of worker instructions, over the "
+        f"{cli.INSTRUCTIONS_CAP} budget: shorten one or raise it with the reason. {first}")
+
+
 def test_this_repository_is_truncated_not_dropped():
     """The real worktree: not everything fits, so a cut file says how much went unread."""
     root = cli.Path(__file__).resolve().parents[2]
