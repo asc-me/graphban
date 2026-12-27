@@ -232,6 +232,8 @@ export interface ArbiterState {
   on: boolean;
   /** Only a signed-in project owner or admin may turn it on or off. */
   can_change: boolean;
+  /** GRPH-3200: "Look up industry standards" — the arbiter may web-search. Off by default; absent on an older server. */
+  standards?: boolean;
   max_tries: number;
   wanted: { id: string; question_version: string; tries: ArbiterTry[]; asker_model: string }[];
 }
@@ -254,6 +256,9 @@ export interface RulingKindSummary extends RulingOutcomes {
   middle_seconds: number | null;
   /** Those the person answered before seeing the recommendation (also in the totals). */
   answer_first: RulingOutcomes;
+  /** GRPH-3200: the same outcomes split by whether the arbiter searched for industry standards. Absent on an older server. */
+  searched?: RulingOutcomes;
+  not_searched?: RulingOutcomes;
 }
 export interface RulingsSummary {
   project_id: string;
@@ -2135,6 +2140,12 @@ export const api = {
     request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`, {
       method: "PUT",
       body: JSON.stringify({ on }),
+    }),
+  /** GRPH-3200: turn "Look up industry standards" on or off. Owner or admin, signed in; an API key is refused. */
+  setArbiterStandards: (id: string, standards: boolean) =>
+    request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`, {
+      method: "PUT",
+      body: JSON.stringify({ standards }),
     }),
   /** GRPH-3112: the agreement numbers, per question kind. */
   rulingsSummary: (id: string) =>

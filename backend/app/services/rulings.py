@@ -15,6 +15,11 @@ The person decides through `answer_wait` (REST or MCP), exactly as before.
   limit, never as proof — it is not a source kind. The server stores the version in force on
   each row (0 = none); the arbiter may name a `purpose_conflict`, refused on a decline and
   when the project has no preamble.
+- Industry standards (GRPH-3200): with the project's "Look up industry standards" switch on,
+  the arbiter may send `standards`, `[{title, url, applies}]` its web search found, and
+  `standards_searched`. A standard is never a source kind and never makes a question
+  "recorded"; https URLs only, bounded counts and lengths, and the server never opens a URL.
+  Either is refused while the switch is off (rule `ruling.standards_need_switch`).
 """
 from __future__ import annotations
 
@@ -26,7 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Agent, Item, Ruling
+from app.models import Agent, Item, Project, Ruling
 from app.services import waits as waits_svc
 
 KINDS = ("recommend", "decline")
@@ -84,6 +89,76 @@ class QuestionChanged(RulingRefused):
 class PurposeConflictRefused(RulingRefused):
     """A `purpose_conflict` on a decline, or where the project has no preamble to conflict with
     (rule `ruling.purpose_conflict_needs_preamble`)."""
+
+
+class StandardsRefused(RulingRefused):
+    """`standards` or `standards_searched` sent while the project's "Look up industry
+    standards" switch is off, or a standard that is malformed: not https, too many, too long
+    (rule `ruling.standards_need_switch`, GRPH-3200)."""
+
+
+#: The most standards one recommendation carries, and the longest title, URL and `applies`.
+MAX_STANDARDS = 8
+STANDARD_TITLE_MAX = 200
+STANDARD_URL_MAX = 500
+STANDARD_APPLIES_MAX = 400
+
+#: What the person reads beside the standards: who found them, and that nobody checked them.
+STANDARDS_NOTE = "Found by the arbiter's web search; not checked by Graphban."
+#: What the person reads when the arbiter searched and listed none.
+NO_STANDARD_FOUND = "No clear standard found."
+
+
+def check_standards(standards, searched: bool, *, switch_on: bool) -> list[dict]:
+    """The standards as they are stored, or `StandardsRefused`. Nothing is fetched."""
+    from urllib.parse import urlsplit
+
+    if standards is None and not searched:
+        return []
+    if not switch_on:
+        raise StandardsRefused(
+            "this project's \"Look up industry standards\" switch is off: send no `standards` "
+            "and no `standards_searched` (a project owner or admin turns it on from the Triage "
+            "page)")
+    if standards is None:
+        return []
+    if not isinstance(standards, list):
+        raise StandardsRefused("`standards` is a list of {title, url, applies}")
+    if len(standards) > MAX_STANDARDS:
+        raise StandardsRefused(f"at most {MAX_STANDARDS} standards on one recommendation")
+    out: list[dict] = []
+    for i, std in enumerate(standards, 1):
+        if not isinstance(std, dict):
+            raise StandardsRefused(f"standard {i} is not an object {{title, url, applies}}")
+        title = str(std.get("title") or "").strip()
+        url = str(std.get("url") or "").strip()
+        applies = str(std.get("applies") or "").strip()
+        if not title or not url or not applies:
+            raise StandardsRefused(f"standard {i} needs a `title`, a `url` and `applies`, one "
+                                   "sentence on how it bears on the question")
+        if len(title) > STANDARD_TITLE_MAX or len(url) > STANDARD_URL_MAX \
+                or len(applies) > STANDARD_APPLIES_MAX:
+            raise StandardsRefused(
+                f"standard {i} is too long: title at most {STANDARD_TITLE_MAX}, url at most "
+                f"{STANDARD_URL_MAX}, applies at most {STANDARD_APPLIES_MAX} characters")
+        # The URL comes from search results others wrote: one `urlsplit` cannot parse (an
+        # unclosed IPv6 bracket, a bad port) is refused by the same rule, never a bare error.
+        try:
+            parts = urlsplit(url)
+            host, _port = parts.hostname, parts.port
+            has_userinfo = parts.username is not None or parts.password is not None
+        except ValueError as e:
+            raise StandardsRefused(f"standard {i}: the url cannot be read ({e})") from e
+        if parts.scheme != "https" or not host or any(c.isspace() for c in url):
+            raise StandardsRefused(f"standard {i}: the url must be an https address")
+        if has_userinfo or "@" in parts.netloc:
+            # `https://owasp.org@evil.example/` reads as OWASP and opens another site.
+            raise StandardsRefused(f"standard {i}: the url must not carry a user name or "
+                                   "password (`user@host`)")
+        if any(seen["url"] == url for seen in out):
+            continue  # the same address twice: the first is kept
+        out.append({"title": title, "url": url, "applies": applies})
+    return out
 
 
 class SaysSameNeeded(RulingRefused):
@@ -169,6 +244,12 @@ def to_dict(row: Ruling, current_version: str | None = None, *, answered: bool =
             "preamble_version": row.preamble_version,
             "purpose_conflict": row.purpose_conflict or "",
             "no_preamble": NO_PREAMBLE if row.preamble_version == 0 else "",
+            # GRPH-3200. Hidden with the rest on an answer-first row still open.
+            "standards": list(row.standards or []),
+            "standards_searched": bool(row.standards_searched),
+            "standards_note": STANDARDS_NOTE if row.standards else "",
+            "no_standard_found": NO_STANDARD_FOUND
+            if row.standards_searched and not row.standards else "",
         })
     if current_version is not None:
         out["out_of_date"] = row.question_version != current_version
@@ -243,7 +324,8 @@ def preamble_for_arbiter(db: Session, project_id: str | None) -> dict | None:
 def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
               option: str | None = None, text: str | None = None, reason: str | None = None,
               would_change: str | None = None, sources: list | None = None,
-              nothing_recorded: bool = False, purpose_conflict: str | None = None) -> dict:
+              nothing_recorded: bool = False, purpose_conflict: str | None = None,
+              standards: list | None = None, standards_searched: bool = False) -> dict:
     """Record a recommendation (or a decline) on the current version of a decision wait.
 
     Writes one `Ruling` row and nothing else.
@@ -280,6 +362,10 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
     if sources is not None and not isinstance(sources, list):
         raise RulingRefused("`sources` is a list")
     for src in sources or []:
+        if isinstance(src, dict) and str(src.get("kind") or "").strip().lower() in (
+                "standard", "standards"):
+            raise SourceRefused("a standard is not a source: send it in `standards`, never "
+                                "`sources`; it decides nothing recorded")
         try:
             resolved.append(waits_svc._resolve_source(db, src))
         except ValueError as e:
@@ -305,6 +391,11 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
             f"project {wait.project_id} has no preamble, so there is no stated purpose for a "
             "recommendation to go against: send no `purpose_conflict`")
 
+    project = db.get(Project, wait.project_id)
+    stored = check_standards(standards, bool(standards_searched),
+                             switch_on=bool(project is not None and project.arbiter_standards))
+    searched = bool(standards_searched) or bool(stored)
+
     version = question_version(wait)
     existing = db.scalars(select(Ruling).where(
         Ruling.item_id == wait.id, Ruling.question_version == version)).first()
@@ -319,6 +410,7 @@ def recommend(db: Session, wait_id: str, *, agent: str, kind: str = "recommend",
         reason=reason, would_change=would_change, sources=resolved, nothing_recorded=note,
         agent_id=agent or "", model=_model_of(db, agent),
         preamble_version=preamble_version, purpose_conflict=purpose_conflict,
+        standards=stored, standards_searched=searched,
         answer_first=kind == "recommend" and _draw_answer_first(),
     )
     try:
@@ -422,6 +514,9 @@ def arbiter_state(db: Session, project, *, can_change: bool) -> dict:
     """The project's arbiter switch and, while it is on, the questions wanted now."""
     on = bool(project.arbiter_on)
     return {"project_id": project.id, "on": on, "can_change": can_change,
+            # GRPH-3200: may the default child search for industry standards. A watcher that
+            # reads no such field grants no web tool.
+            "standards": bool(project.arbiter_standards),
             "max_tries": MAX_TRIES, "wanted": wanted(db, project.id) if on else []}
 
 
@@ -613,8 +708,12 @@ def _aware(dt):
     return dt.replace(tzinfo=timezone.utc) if dt is not None and dt.tzinfo is None else dt
 
 
+def _empty_outcomes() -> dict:
+    return {"accepted": 0, "answered_differently": 0, "passed_on": 0, "agreement": None}
+
+
 def _empty_kind(kind: str) -> dict:
-    return {"kind": kind, "recommendations": 0, "accepted": 0, "answered_differently": 0,
+    return {"searched": _empty_outcomes(), "not_searched": _empty_outcomes(),"kind": kind, "recommendations": 0, "accepted": 0, "answered_differently": 0,
             "passed_on": 0, "declined": 0, "open": 0, "out_of_date": 0, "not_recorded": 0,
             "agreement": None, "middle_seconds": None,
             "answer_first": {"accepted": 0, "answered_differently": 0, "passed_on": 0,
@@ -634,6 +733,8 @@ def summary(db: Session, project_id: str) -> dict:
     - `agreement`: accepted / (accepted + answered differently); None with no such answers.
     - `answer_first`: the same outcomes and share for those the person answered before seeing
       the recommendation. They are also in the kind's totals.
+    - `searched` / `not_searched` (GRPH-3200): the same outcomes and share split by whether the
+      arbiter searched for industry standards. Every settled recommendation is in one of them.
     - `middle_seconds`: the median time from the question's creation to its answer, over the
       recommendations with an outcome.
 
@@ -665,6 +766,7 @@ def summary(db: Session, project_id: str) -> dict:
             out[r.outcome] += 1
             if r.answer_first:
                 out["answer_first"][r.outcome] += 1
+            out["searched" if r.standards_searched else "not_searched"][r.outcome] += 1
             at, made = _aware(_answered_at(item, r)), _aware(item.created_at)
             if at is not None and made is not None:
                 waits[kind].append(max(0.0, (at - made).total_seconds()))
@@ -678,6 +780,9 @@ def summary(db: Session, project_id: str) -> dict:
         out["agreement"] = _share(out["accepted"], out["answered_differently"])
         af = out["answer_first"]
         af["agreement"] = _share(af["accepted"], af["answered_differently"])
+        for split in ("searched", "not_searched"):
+            out[split]["agreement"] = _share(out[split]["accepted"],
+                                             out[split]["answered_differently"])
         out["middle_seconds"] = int(median(waits[kind])) if waits[kind] else None
     return {"project_id": project_id, "kinds": list(kinds.values()),
             "decides_nothing": DECIDES_NOTHING}

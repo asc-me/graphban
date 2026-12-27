@@ -335,7 +335,10 @@ ARBITER_PERSON_RULE = "project.arbiter_person_only"
 
 
 class ArbiterWrite(BaseModel):
-    on: bool
+    #: Either or both; a field left out is left as it is.
+    on: bool | None = None
+    #: GRPH-3200: "Look up industry standards" — may the default arbiter child web-search.
+    standards: bool | None = None
 
 
 class ArbiterTryIn(BaseModel):
@@ -421,20 +424,30 @@ def get_rulings_summary(project_id: str, db: Session = Depends(get_db),
 @router.put("/{project_id}/arbiter")
 def set_arbiter(project_id: str, body: ArbiterWrite, db: Session = Depends(get_db),
                 user: User = Depends(_arbiter_person)):
-    """Turn the arbiter on or off (GRPH-3110). Owner or admin of the project; an API key and
-    any other member are refused (`project.arbiter_person_only`). Off is the default."""
+    """Turn the arbiter on or off (GRPH-3110), and its "Look up industry standards" switch
+    (`standards`, GRPH-3200). Owner or admin of the project; an API key and any other member
+    are refused (`project.arbiter_person_only`). Both are off by default."""
     authz.require_writable(db, user.id, project_id)
     if authz.project_role(db, user.id, project_id) not in ("owner", "admin"):
         raise Refused(403, "turning the arbiter on or off requires the project owner or an admin",
                       rule_id=ARBITER_PERSON_RULE)
     project = _arbiter_project(db, project_id)
-    was = bool(project.arbiter_on)
-    project.arbiter_on = bool(body.on)
+    if body.on is None and body.standards is None:
+        raise HTTPException(422, "send `on`, `standards` or both")
+    was, was_standards = bool(project.arbiter_on), bool(project.arbiter_standards)
+    if body.on is not None:
+        project.arbiter_on = bool(body.on)
+    if body.standards is not None:
+        project.arbiter_standards = bool(body.standards)
     db.commit()
-    if was != bool(body.on):
+    if body.on is not None and was != bool(body.on):
         events_svc.record_user(db, user, action="set_arbiter", target_type="project",
                                target_id=project_id, project_id=project_id,
                                meta={"from": was, "to": bool(body.on)})
+    if body.standards is not None and was_standards != bool(body.standards):
+        events_svc.record_user(db, user, action="set_arbiter_standards", target_type="project",
+                               target_id=project_id, project_id=project_id,
+                               meta={"from": was_standards, "to": bool(body.standards)})
     return rulings_svc.arbiter_state(db, project, can_change=True)
 
 

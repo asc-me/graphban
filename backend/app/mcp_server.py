@@ -5834,7 +5834,10 @@ def tool_recommend_ruling(call: ToolCall) -> Any:
             option=args.get("option"), text=args.get("text"), reason=args.get("reason"),
             would_change=args.get("would_change"), sources=args.get("sources"),
             nothing_recorded=bool(args.get("nothing_recorded")),
-            purpose_conflict=args.get("purpose_conflict"))
+            purpose_conflict=args.get("purpose_conflict"), standards=args.get("standards"),
+            standards_searched=bool(args.get("standards_searched")))
+    except rulings_svc.StandardsRefused as e:
+        raise errors.Refused(422, str(e), rule_id="ruling.standards_need_switch") from e
     except rulings_svc.PurposeConflictRefused as e:
         raise errors.Refused(422, str(e), rule_id="ruling.purpose_conflict_needs_preamble") from e
     except rulings_svc.AlreadyRecommended as e:

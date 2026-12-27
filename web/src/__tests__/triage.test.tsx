@@ -93,6 +93,7 @@ const m = vi.hoisted(() => ({
   me: vi.fn(async () => ({ id: "u1", name: "Alex Smith", handle: "alex", email: "", avatar: "", initials: "AS" })),
   arbiter: vi.fn(),
   setArbiter: vi.fn(),
+  setArbiterStandards: vi.fn(),
   rulingsSummary: vi.fn(),
 }));
 
@@ -171,6 +172,34 @@ const kindRow = (kind: string, over: Record<string, unknown> = {}) => ({
   ...outcomes(), answer_first: outcomes(), ...over,
 });
 
+describe("Look up industry standards switch (GRPH-3200)", () => {
+  it("is off by default, separate from the arbiter switch, and an owner or admin turns it on", async () => {
+    m.arbiter.mockResolvedValue(arbiterState());
+    m.setArbiterStandards.mockResolvedValue(arbiterState({ standards: true }));
+    renderTriage();
+    const sw = await screen.findByRole("switch", { name: "Look up industry standards" });
+    expect(sw).toHaveAttribute("aria-checked", "false");
+    expect(sw).toHaveTextContent("Look up industry standards: off");
+    await userEvent.click(sw);
+    await waitFor(() => expect(m.setArbiterStandards).toHaveBeenCalledWith("prj_core", true));
+    await waitFor(() => expect(sw).toHaveAttribute("aria-checked", "true"));
+    expect(m.setArbiter).not.toHaveBeenCalled();
+  });
+
+  it("is not shown to a member who cannot change it, and says why a change is refused", async () => {
+    m.arbiter.mockResolvedValue(arbiterState({ can_change: false, standards: true }));
+    const view = renderTriage();
+    await waitFor(() => expect(m.arbiter).toHaveBeenCalled());
+    expect(screen.queryByTestId("arbiter-standards-switch")).toBeNull();
+    view.unmount();
+    m.arbiter.mockResolvedValue(arbiterState());
+    m.setArbiterStandards.mockRejectedValue(new Error("turning the arbiter on or off requires the project owner or an admin"));
+    renderTriage();
+    await userEvent.click(await screen.findByRole("switch", { name: "Look up industry standards" }));
+    expect(await screen.findByText(/requires the project owner or an admin/)).toBeInTheDocument();
+  });
+});
+
 describe("Agreement numbers (GRPH-3112)", () => {
   it("shows each kind's counts and shares, says a kind has none, and that the numbers decide nothing", async () => {
     m.rulingsSummary.mockResolvedValue({
@@ -181,6 +210,8 @@ describe("Agreement numbers (GRPH-3112)", () => {
           recommendations: 6, accepted: 3, answered_differently: 1, passed_on: 1, declined: 2, open: 1,
           out_of_date: 1, agreement: 0.75, middle_seconds: 720,
           answer_first: outcomes({ accepted: 1, answered_differently: 1, agreement: 0.5 }),
+          searched: outcomes({ accepted: 2, agreement: 1 }),
+          not_searched: outcomes({ accepted: 1, answered_differently: 1, passed_on: 1, agreement: 0.5 }),
         }),
         kindRow("scope", { recommendations: 1, passed_on: 1, middle_seconds: 30 }),
         kindRow("priority"),
@@ -201,6 +232,11 @@ describe("Agreement numbers (GRPH-3112)", () => {
     const scope = screen.getByTestId("rulings-kind-scope");
     expect(scope).toHaveTextContent("No answers to compare");
     expect(scope).not.toHaveTextContent("%");
+    // GRPH-3200: searched and not searched read separately; an older server shows a dash.
+    const split = screen.getByTestId("rulings-searched-release");
+    expect(split).toHaveTextContent(/searched\s*100% of 2/);
+    expect(split).toHaveTextContent(/not searched\s*50% of 2/);
+    expect(screen.getByTestId("rulings-searched-scope")).toHaveTextContent("—");
     const none = screen.getByTestId("rulings-kind-priority");
     expect(none).toHaveTextContent("No recommendations yet");
     expect(none).not.toHaveTextContent("%");
@@ -1115,6 +1151,38 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     expect(within(card).getByText(/What would change it: a cache-only workload/)).toBeInTheDocument();
     expect(within(card).getByRole("link", { name: "m_store" })).toBeInTheDocument();
     expect(within(card).getByText(/Made by an agent \(opus\)/)).toBeInTheDocument();
+  });
+
+  it("shows each industry standard with its title, link and line, labelled as not checked (GRPH-3200)", async () => {
+    const std = { title: "OWASP Password Storage Cheat Sheet", url: "https://cheatsheetseries.owasp.org/x.html",
+      applies: "It recommends a slow salted hash." };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [{ ...ruling, standards: [std],
+      standards_searched: true, standards_note: "Found by the arbiter's web search; not checked by Graphban." }] })]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    const link = within(card).getByRole("link", { name: std.title });
+    expect(link).toHaveAttribute("href", std.url);
+    expect(link).toHaveAttribute("rel", expect.stringContaining("noopener"));
+    expect(within(card).getByTestId("ruling-standard")).toHaveTextContent(std.applies);
+    // The site the link opens is shown in plain text beside the title.
+    expect(within(card).getByTestId("ruling-standard-host")).toHaveTextContent("(cheatsheetseries.owasp.org)");
+    expect(within(card).getByTestId("ruling-standards")).toHaveTextContent(/Found by the arbiter's web search; not checked by Graphban/);
+    expect(within(card).queryByTestId("ruling-no-standard")).toBeNull();
+  });
+
+  it("says no clear standard was found when the arbiter searched and listed none, and nothing when it did not search", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [{ ...ruling, standards: [],
+      standards_searched: true, no_standard_found: "No clear standard found." }] })]));
+    const view = renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(within(card).getByTestId("ruling-no-standard")).toHaveTextContent("No clear standard found.");
+    expect(within(card).queryByTestId("ruling-standards")).toBeNull();
+    view.unmount();
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    renderTriage();
+    const plain = await screen.findByTestId("recommendation");
+    expect(within(plain).queryByTestId("ruling-no-standard")).toBeNull();
+    expect(within(plain).queryByTestId("ruling-standards")).toBeNull();
   });
 
   it("Accept sends the recommendation and the version the page showed", async () => {

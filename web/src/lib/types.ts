@@ -1470,6 +1470,14 @@ export interface TriageRuling {
   purpose_conflict?: string;
   /** The sentence to show when the project had no preamble; "" otherwise. */
   no_preamble?: string;
+  /** GRPH-3200: industry standards the arbiter's web search found. Not checked by Graphban. */
+  standards?: { title: string; url: string; applies: string }[];
+  /** True when the arbiter searched (with or without a standard to show). */
+  standards_searched?: boolean;
+  /** The label shown beside the standards; "" when there are none. */
+  standards_note?: string;
+  /** "No clear standard found." when it searched and listed none; "" otherwise. */
+  no_standard_found?: string;
 }
 
 /** One arbiter child on the current version of a question. `same_model` is false when either model is blank. */

@@ -362,6 +362,15 @@ export function sourceHref(kind: string | undefined, ref: string, tag: string | 
   return tag ? projectPath(tag, sub) : `/${sub}`;
 }
 
+/** The hostname a standard's link opens ("owasp.org"), or the address itself when it cannot be read. */
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname || url;
+  } catch {
+    return url;
+  }
+}
+
 /** One full sentence per outcome; none says "you", since another person may have answered. */
 export const OUTCOME_COPY: Record<string, string> = {
   accepted: "This recommendation was accepted.",
@@ -390,6 +399,30 @@ function RulingCard({ r }: { r: TriageRuling }) {
       {r.preamble_version === 0 && (
         <p data-testid="ruling-no-preamble" className="mt-1 text-small text-muted">
           {r.no_preamble || "The arbiter had no statement of what the app is for: this project has no preamble."}
+        </p>
+      )}
+      {!!r.standards?.length && (
+        <div data-testid="ruling-standards" className="mt-1 text-small">
+          <p className="text-muted">
+            Industry standards — {r.standards_note || "Found by the arbiter's web search; not checked by Graphban."}
+          </p>
+          <ul className="mt-0.5 space-y-0.5">
+            {r.standards.map((s) => (
+              <li key={s.url} data-testid="ruling-standard" className="text-muted">
+                <a href={s.url} target="_blank" rel="noopener noreferrer nofollow" className="text-purple underline">
+                  {s.title}
+                </a>{" "}
+                {/* GRPH-3200 bounce: the site a link opens, in plain text, so a title cannot pass for another site. */}
+                <span data-testid="ruling-standard-host" className="font-mono text-micro text-faint-2">({hostOf(s.url)})</span>
+                {` — ${s.applies}`}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {r.standards_searched && !r.standards?.length && (
+        <p data-testid="ruling-no-standard" className="mt-1 text-small text-muted">
+          {r.no_standard_found || "No clear standard found."}
         </p>
       )}
       {!!r.sources?.length && (

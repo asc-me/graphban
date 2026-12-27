@@ -49,7 +49,7 @@ function KindRow({ k }: { k: RulingKindSummary }) {
     return (
       <tr data-testid={`rulings-kind-${k.kind}`} className="border-t border-line">
         <th scope="row" className="py-1.5 pr-3 text-left font-normal text-fg-2">{kindWord(k.kind)}</th>
-        <td colSpan={9} className="py-1.5 text-faint-2">No recommendations yet</td>
+        <td colSpan={10} className="py-1.5 text-faint-2">No recommendations yet</td>
       </tr>
     );
   }
@@ -70,6 +70,15 @@ function KindRow({ k }: { k: RulingKindSummary }) {
       <td className="py-1.5 pr-3 font-sans"><Share o={k} /></td>
       <td className="py-1.5 pr-3 font-sans" data-testid={`rulings-answer-first-${k.kind}`}>
         {afAnswered === 0 ? <span className="text-faint-2">None answered first</span> : <Share o={af} />}
+      </td>
+      <td className="py-1.5 pr-3 font-sans" data-testid={`rulings-searched-${k.kind}`}>
+        {k.searched && k.not_searched ? (
+          <>
+            <span className="text-faint-2">searched </span><Share o={k.searched} />
+            <br />
+            <span className="text-faint-2">not searched </span><Share o={k.not_searched} />
+          </>
+        ) : <span className="text-faint-2">—</span>}
       </td>
       <td className="py-1.5">{durationText(k.middle_seconds)}</td>
     </tr>
@@ -111,6 +120,7 @@ export function RulingsSummary({ projectId }: { projectId: string }) {
                       <th scope="col" className="pb-1 pr-3 font-normal">Still open</th>
                       <th scope="col" className="pb-1 pr-3 font-normal">Agreement</th>
                       <th scope="col" className="pb-1 pr-3 font-normal">Agreement, answered first</th>
+                      <th scope="col" className="pb-1 pr-3 font-normal">Agreement, standards searched or not</th>
                       <th scope="col" className="pb-1 font-normal">Middle time to answer</th>
                     </tr>
                   </thead>
@@ -122,6 +132,7 @@ export function RulingsSummary({ projectId }: { projectId: string }) {
               <p className="mt-2 text-meta text-faint-2">
                 Agreement is accepted out of accepted and answered differently; answers an agent passed on from a
                 session are in neither. Answered first: the person answered before the recommendation was shown.
+                Standards searched: the arbiter looked up industry standards for that recommendation.
               </p>
             </>
           )}

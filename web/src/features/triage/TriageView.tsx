@@ -9,7 +9,7 @@ import { FETCH_FAILED, PlannerError, TriageQueueSkeleton } from "@/components/pl
 import { useProjectCtx } from "@/features/ProjectContext";
 import { tagFromPath } from "@/lib/routes";
 import { errorDetail } from "@/lib/errors";
-import { keys, useArbiter, useMaintenanceLine, useSetArbiter, useTriageFeed } from "@/lib/queries";
+import { keys, useArbiter, useMaintenanceLine, useSetArbiter, useSetArbiterStandards, useTriageFeed } from "@/lib/queries";
 import type { DrainNote as DrainNoteData, TriageFeedRow } from "@/lib/types";
 
 import { SaysSameNeeded, TABS, actionsFor, answerTextAction, answeredMetaCopy, duplicateHintCopy, formatAge, inTab, rowTitle, type TriageAction, type Undo } from "./actions";
@@ -58,8 +58,10 @@ const kindWord = (r: TriageFeedRow) =>
 export function ArbiterSwitch({ projectId }: { projectId: string }) {
   const q = useArbiter(projectId);
   const set = useSetArbiter(projectId);
+  const setStd = useSetArbiterStandards(projectId);
   if (!q.data?.can_change) return null;
   const on = q.data.on;
+  const std = !!q.data.standards;
   return (
     <span className="flex items-center gap-2" data-testid="arbiter-switch">
       <button
@@ -74,7 +76,22 @@ export function ArbiterSwitch({ projectId }: { projectId: string }) {
       >
         Arbiter: <strong>{on ? "on" : "off"}</strong>
       </button>
+      {/* GRPH-3200: a separate switch, off by default (Graphban works offline by default). */}
+      <button
+        type="button"
+        role="switch"
+        aria-checked={std}
+        aria-label="Look up industry standards"
+        title="While on, the arbiter may web-search for industry standards on a question the project's own record does not settle. It never opens pages, and the project's own decisions come first."
+        data-testid="arbiter-standards-switch"
+        disabled={setStd.isPending}
+        onClick={() => setStd.mutate(!std)}
+        className="h-7 rounded-[6px] border border-control bg-surface-2 px-2 text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
+      >
+        Look up industry standards: <strong>{std ? "on" : "off"}</strong>
+      </button>
       {set.isError && <span className="text-small text-red-500">{errorDetail(set.error, "Could not save")}</span>}
+      {setStd.isError && <span className="text-small text-red-500">{errorDetail(setStd.error, "Could not save")}</span>}
     </span>
   );
 }

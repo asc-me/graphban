@@ -434,7 +434,7 @@ def test_the_whole_start_through_gbfleet_with_the_real_refusals(client, auth, db
 
     procs = []
     out = watcher.cycle_rulings(view, directory=tmp_path, log=lambda s: None,
-                                start=lambda w, n, v: procs.append(start(w, n, v)))
+                                start=lambda w, n, v, **_: procs.append(start(w, n, v)))
     assert out == [wait.key] and len(keys) == 1 and keys[0] != watcher_key
     procs[0].wait(timeout=20)
     seen = _json.loads((tmp_path / "env.json").read_text())
@@ -444,7 +444,7 @@ def test_the_whole_start_through_gbfleet_with_the_real_refusals(client, auth, db
     # The next cycle records the try with the watcher's key; the server reads it recommended,
     # and nothing more is wanted.
     assert watcher.cycle_rulings(view, directory=tmp_path, log=lambda s: None,
-                                 start=lambda w, n, v: pytest.fail("no second child")) == []
+                                 start=lambda w, n, v, **_: pytest.fail("no second child")) == []
     db.refresh(wait)
     [tried] = wait.decision["arbiter_tries"]
     assert (tried["ended"], tried["model"], tried["asker_model"], tried["same_model"]) == (
@@ -905,6 +905,199 @@ def test_mcp_purpose_conflict_names_its_rule(client, auth, db):
         "purpose_conflict": "against it"})["result"]
     assert not ok.get("isError"), ok
     assert ok["structuredContent"]["ruling"]["purpose_conflict"] == "against it"
+
+
+# ---- industry standards (GRPH-3200) ----------------------------------------------------------
+
+STD = {"title": "OWASP Password Storage Cheat Sheet",
+       "url": "https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html",
+       "applies": "It recommends a slow salted hash, which only the postgres option keeps."}
+
+
+def _standards_on(db, on=True):
+    from app.models import Project
+
+    db.get(Project, "core").arbiter_standards = on
+    db.commit()
+
+
+def test_the_standards_switch_is_off_by_default_and_a_key_cannot_change_it(client, auth, db):
+    """An API key is refused when it tries to change the switch, and a project owner or admin can change it from the Triage page."""
+    from app.models import Project
+
+    seen = client.get("/api/projects/core/arbiter", headers=auth).json()
+    assert seen["standards"] is False
+    key = _key(client, auth)
+    for headers in ({"X-API-Key": key}, {"Authorization": f"Bearer {key}"}):
+        r = client.put("/api/projects/core/arbiter", json={"standards": True}, headers=headers)
+        assert r.status_code == 403 and "project.arbiter_person_only" in r.text
+    member = _member(client, db, uid="u_std_member")
+    r = client.put("/api/projects/core/arbiter", json={"standards": True}, headers=member)
+    assert r.status_code == 403 and "project.arbiter_person_only" in r.text
+    db.expire_all()
+    assert db.get(Project, "core").arbiter_standards is False
+    r = client.put("/api/projects/core/arbiter", json={"standards": True}, headers=auth)
+    assert r.status_code == 200, r.text
+    assert (r.json()["standards"], r.json()["on"]) == (True, False)  # `on` left as it was
+    assert client.get("/api/projects/core/arbiter",
+                      headers={"X-API-Key": key}).json()["standards"] is True
+    assert client.put("/api/projects/core/arbiter", json={}, headers=auth).status_code == 422
+    off = client.put("/api/projects/core/arbiter", json={"standards": False}, headers=auth)
+    assert off.json()["standards"] is False
+
+
+def test_a_recommendation_with_standards_stores_and_shows_them(client, auth, db, monkeypatch):
+    """A recommendation with `standards` stores them, and the Triage page shows each title, link and line; one with `standards_searched` and no standards shows that no clear standard was found."""
+    _standards_on(db)
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    r = _rec(db, wait, answer_first=False, monkeypatch=monkeypatch, standards=[STD])
+    assert r["standards"] == [STD] and r["standards_searched"] is True
+    assert r["standards_note"] == rulings.STANDARDS_NOTE and r["no_standard_found"] == ""
+    assert r["nothing_recorded"] == rulings.NOTHING_RECORDED  # still nothing recorded
+    feed = client.get("/api/projects/core/triage", headers=auth).json()["rows"]
+    [row] = [x for x in feed if x["id"] == wait.key]
+    assert row["decision"]["rulings"][0]["standards"] == [STD]
+    _, other = _pair(db)
+    none = _rec(db, other, monkeypatch=monkeypatch, standards_searched=True)
+    assert (none["standards"], none["standards_searched"]) == ([], True)
+    assert none["no_standard_found"] == rulings.NO_STANDARD_FOUND
+    _, third = _pair(db)
+    plain = _rec(db, third, monkeypatch=monkeypatch)
+    assert (plain["standards_searched"], plain["no_standard_found"]) == (False, "")
+
+
+@pytest.mark.parametrize("bad", [
+    [{**STD, "url": "http://owasp.org/x"}],
+    [{**STD, "url": "javascript:alert(1)"}],
+    [{**STD, "url": "https:///nohost"}],
+    [{**STD, "applies": ""}],
+    [{**STD, "title": "t" * (rulings.STANDARD_TITLE_MAX + 1)}],
+    [STD] * (rulings.MAX_STANDARDS + 1),
+    "https://owasp.org",
+])
+def test_a_malformed_standard_is_refused_and_nothing_stored(db, bad):
+    """`standards` with a URL that is not https, or sent while the switch is off, is refused by a named rule and nothing is stored."""
+    _standards_on(db)
+    _, wait = _pair(db)
+    with pytest.raises(rulings.StandardsRefused):
+        rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
+                          nothing_recorded=True, standards=bad)
+    assert db.query(Ruling).filter(Ruling.item_id == wait.id).count() == 0
+
+
+def test_standards_sent_while_the_switch_is_off_are_refused_by_name(client, auth, db):
+    """`standards` with a URL that is not https, or sent while the switch is off, is refused by a named rule and nothing is stored."""
+    _, wait = _pair(db)
+    for extra in ({"standards": [STD]}, {"standards_searched": True},
+                  {"standards": [{**STD, "url": "http://x.org"}]}):
+        bad = _mcp(client, auth, "recommend_ruling", {
+            "wait": wait.key, "option": "redis", "reason": "r", "nothing_recorded": True,
+            **extra})
+        assert "ruling.standards_need_switch" in str(bad), bad
+    assert db.query(Ruling).filter(Ruling.item_id == wait.id).count() == 0
+    _standards_on(db)
+    bad = _mcp(client, auth, "recommend_ruling", {
+        "wait": wait.key, "option": "redis", "reason": "r", "nothing_recorded": True,
+        "standards": [{**STD, "url": "http://owasp.org"}]})
+    assert "ruling.standards_need_switch" in str(bad)
+    assert db.query(Ruling).filter(Ruling.item_id == wait.id).count() == 0
+    ok = _mcp(client, auth, "recommend_ruling", {
+        "wait": wait.key, "option": "redis", "reason": "r", "nothing_recorded": True,
+        "standards": [STD], "standards_searched": True})["result"]
+    assert not ok.get("isError"), ok
+    assert ok["structuredContent"]["ruling"]["standards"] == [STD]
+
+
+def test_nothing_recorded_goes_with_standards_and_a_standard_is_no_source(db):
+    """`nothing_recorded=true` is accepted together with `standards`, and a standard is refused as a `sources` kind."""
+    _standards_on(db)
+    _, wait = _pair(db)
+    for kind in ("standard", "standards"):
+        with pytest.raises(rulings.SourceRefused, match="not a source"):
+            rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
+                              sources=[{"kind": kind, "ref": STD["url"], "quote": "x"}])
+    out = rulings.recommend(db, wait.id, agent="GRPH-A9", option="postgres", reason="r",
+                            nothing_recorded=True, standards=[STD])["ruling"]
+    assert out["sources"] == [] and out["standards"] == [STD]
+    assert out["nothing_recorded"] == rulings.NOTHING_RECORDED
+
+
+def test_answer_first_standards_are_read_by_nobody_until_the_person_answers(
+        client, auth, db, monkeypatch):
+    """On an answer-first question, no read returns the standards or whether a search was made until the person has answered."""
+    _standards_on(db)
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    secret = {**STD, "title": "SECRETSTANDARD"}
+    out = _rec(db, wait, answer_first=True, monkeypatch=monkeypatch, standards=[secret])
+    _, other = _pair(db)
+    waits.hand_to_person(db, other)
+    out2 = _rec(db, other, answer_first=True, monkeypatch=monkeypatch, standards_searched=True)
+    seen = [out, out2, _mcp(client, auth, "get_item_details", {"id": wait.key}),
+            _mcp(client, auth, "get_item_details", {"id": other.key}),
+            client.get("/api/projects/core/triage", headers=auth).json(),
+            rulings.for_item(db, db.get(Item, wait.id)),
+            rulings.for_item(db, db.get(Item, other.id))]
+    for read in seen:
+        blob = str(read)
+        assert "SECRETSTANDARD" not in blob and "standards" not in blob, blob
+        assert rulings.NO_STANDARD_FOUND not in blob
+    assert _answer(client, auth, wait, option="redis").status_code == 200
+    db.expire_all()
+    assert rulings.for_item(db, db.get(Item, wait.id))[0]["standards"] == [secret]
+
+
+def test_the_agreement_numbers_split_searched_from_not_searched(client, auth, db, monkeypatch):
+    """The agreement numbers report recommendations that searched separately from those that did not."""
+    _standards_on(db)
+    _, a = _pair(db)
+    ra = _rec(db, a, monkeypatch=monkeypatch, standards=[STD])
+    assert _answer(client, auth, a, accept_ruling=ra["id"],
+                   question_version=ra["question_version"]).status_code == 200
+    _, b = _pair(db)
+    _rec(db, b, monkeypatch=monkeypatch, standards_searched=True)
+    assert _answer(client, auth, b, option="redis").status_code == 200
+    _, c = _pair(db)
+    _rec(db, c, monkeypatch=monkeypatch)
+    assert _answer(client, auth, c, option="redis").status_code == 200
+    got = client.get("/api/projects/core/rulings/summary", headers=auth).json()
+    kind = next(k for k in got["kinds"] if k["recommendations"])
+    assert kind["searched"] == {"accepted": 1, "answered_differently": 1, "passed_on": 0,
+                                "agreement": 0.5}
+    assert kind["not_searched"] == {"accepted": 0, "answered_differently": 1, "passed_on": 0,
+                                    "agreement": 0.0}
+
+
+@pytest.mark.parametrize("url", ["https://[::1", "https://owasp.org:99999/x",
+                                 "https://user:pw@owasp.org/", "https://owasp.org@evil.example/",
+                                 "https://@owasp.org/"])
+def test_an_unreadable_url_or_one_with_a_user_part_is_refused_by_name(client, auth, db, url):
+    """Bounce of GRPH-3200: a URL `urlsplit` cannot parse, or one carrying a user name or
+    password (`https://owasp.org@evil.example/` reads as OWASP and opens another site), is
+    refused under `ruling.standards_need_switch` through recommend_ruling, and nothing is stored."""
+    _standards_on(db)
+    _, wait = _pair(db)
+    bad = _mcp(client, auth, "recommend_ruling", {
+        "wait": wait.key, "option": "redis", "reason": "r", "nothing_recorded": True,
+        "standards": [{**STD, "url": url}]})
+    assert "ruling.standards_need_switch" in str(bad), bad
+    assert db.query(Ruling).filter(Ruling.item_id == wait.id).count() == 0
+
+
+def test_the_same_url_twice_is_stored_once_keeping_the_first(client, auth, db):
+    """Bounce of GRPH-3200: the first of each URL is kept, so the card never repeats a link."""
+    _standards_on(db)
+    _, wait = _pair(db)
+    other = {"title": "NIST SP 800-63B", "url": "https://pages.nist.gov/800-63-4/sp800-63b.html",
+             "applies": "It sets the memorized-secret rules."}
+    ok = _mcp(client, auth, "recommend_ruling", {
+        "wait": wait.key, "option": "redis", "reason": "r", "nothing_recorded": True,
+        "standards": [STD, other, {**STD, "title": "copy", "applies": "again"}]})["result"]
+    assert not ok.get("isError"), ok
+    assert ok["structuredContent"]["ruling"]["standards"] == [STD, other]
+    db.expire_all()
+    assert db.query(Ruling).filter(Ruling.item_id == wait.id).one().standards == [STD, other]
 
 
 def test_a_try_that_never_started_is_shown_to_the_person_with_the_reason(client, auth, db):

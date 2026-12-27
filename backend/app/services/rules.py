@@ -549,6 +549,14 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "is refused on a decline and when the project has no preamble (GRPH-3156).",
          "enforced", _src("app/services/rulings.py", "PurposeConflictRefused"), "code",
          risk="standard"),
+    Rule("ruling.standards_need_switch", "build",
+         "Industry standards only when the project allows the search",
+         "An arbiter's recommendation may carry the industry standards its web search found, "
+         "and whether it searched, only while the project's \"Look up industry standards\" "
+         "switch is on; each needs an https URL, within bounded counts and lengths, and is "
+         "never a source (GRPH-3200).",
+         "enforced", _src("app/services/rulings.py", "StandardsRefused"), "code",
+         risk="standard"),
     Rule("ruling.accept_by_person", "build", "Only a signed-in person accepts a recommendation",
          "Accept on an arbiter's recommendation records it as the person's own answer; an agent "
          "or an API key cannot accept one, and an answer an agent passes on is stored as "
