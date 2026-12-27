@@ -263,9 +263,12 @@ def test_a_scan_recorded_after_its_change_merged_is_exported_with_after_merge(db
 
 
 def test_each_attestation_carries_its_recorded_time_or_says_it_has_none(db):
-    """Attestation receipts are stored from a closed key set with no time today, so each one
-    says its recorded time is `data_missing` and is never read as "before the merge"."""
+    """A receipt stored before GRPH-3142 carries no time, so it says its recorded time is
+    `data_missing` and is never read as "before the merge". One stored since carries the
+    server's time (tests/test_attestation_recorded_at.py)."""
     item = _merged(db, 1, merged_at=T0 + timedelta(hours=2))
+    item.evidence = [{k: v for k, v in e.items() if k != "recorded_at"} for e in item.evidence]
+    db.commit()
     (row,) = ax.build(db, PROJ, T0, T0 + timedelta(days=1))["changes"]
     assert row["attestations"]
     for a in row["attestations"]:
