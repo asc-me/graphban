@@ -1071,6 +1071,12 @@ def _merges_hold_changes(repo: Path, onto: str, head: str) -> bool:
     return made.returncode != 0 or bool((made.stdout or "").strip())
 
 
+#: `git rerere` off for the replay and the merge. With `rerere.autoupdate` on, git stages a
+#: resolution recorded in this repository and still stops, so the conflict is left with no
+#: unmerged file and reads as a rebase that failed (GRPH-3217).
+_NO_RERERE = ("-c", "rerere.enabled=false")
+
+
 def _merge_trunk(tree: Path, branch: str, onto: str, onto_sha: str, lease: str,
                  env: dict) -> tuple[tuple[str, ...], str, str]:
     """Merge the trunk into `lease` in the detached `tree`: `(files, hunks, failure)`.
@@ -1081,7 +1087,7 @@ def _merge_trunk(tree: Path, branch: str, onto: str, onto_sha: str, lease: str,
     back = _g(tree, "checkout", "-q", "-f", "--detach", lease)
     if back.returncode != 0:
         return (), "", f"could not return to {lease[:12]} to merge {onto}"
-    proc = _g(tree, "merge", "--no-ff", "--no-edit", "--no-verify", "-m",
+    proc = _g(tree, *_NO_RERERE, "merge", "--no-ff", "--no-edit", "--no-verify", "-m",
               f"Merge {onto} into {branch}", onto_sha, env=env)
     if proc.returncode == 0:
         return (), "", ""
@@ -1135,7 +1141,7 @@ def rebase_branch(repo: Path, branch: str, onto: str, lease: str, *,
     env["GIT_EDITOR"] = "true"
     env["GIT_SEQUENCE_EDITOR"] = "true"
     try:
-        proc = _g(tree, "rebase", onto_sha, env=env)
+        proc = _g(tree, *_NO_RERERE, "rebase", onto_sha, env=env)
         unfit = ""
         if proc.returncode != 0:
             files = _names(_g(tree, "diff", "--name-only", "--diff-filter=U"))

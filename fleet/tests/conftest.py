@@ -402,6 +402,22 @@ def roomy_machine(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_wave_repo_from_an_earlier_test():
+    """Clear `until_delegate`'s wave repository before and after every fleet test (GRPH-3217).
+
+    `until.run` sets it once per run through `set_wave_repo`, and `_clusters` adds it as
+    `repo` to every `collision_clusters` call. It is a module-level value, so a test that ran
+    a wave earlier in the same worker left it set, and a later test saw a `repo` it never
+    asked for — `test_shim_and_dryrun` failed only on the shards where such a test ran first.
+    """
+    from gbfleet import until_delegate
+
+    until_delegate.set_wave_repo("")
+    yield
+    until_delegate.set_wave_repo("")
+
+
+@pytest.fixture(autouse=True)
 def no_ledger_on_unit_removal(monkeypatch):
     """Removing a `--prd` / `--line` unit asks the ledger to release its drain record
     (GRPH-2395). No test reaches a real server for that: the ask is refused here, which is

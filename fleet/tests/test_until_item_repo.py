@@ -37,13 +37,6 @@ def _record(name, scope, repo):
             "scopes": [{"scope": scope, "kind": "prd"}], "spend": {}}
 
 
-@pytest.fixture(autouse=True)
-def _reset():
-    until_delegate.set_wave_repo("")
-    yield
-    until_delegate.set_wave_repo("")
-
-
 def test_record_repo_is_the_pinned_repository_of_the_record_holding_the_scope():
     """Sabotage: return the first record's repo regardless of scope and the second
     assertion (a scope in the unpinned record) reads API."""
@@ -78,3 +71,24 @@ def test_clusters_sends_the_wave_repository_and_nothing_when_unset():
     until_delegate.set_wave_repo("")
     until_delegate._clusters(led, "GRPH-P1")
     assert "repo" not in led.cluster_calls[0]
+
+
+# The wave repository is reset by `no_wave_repo_from_an_earlier_test` in conftest.py, not by
+# a fixture of this module: a test in any file that sets it must not leak it into the next
+# test on the same worker (GRPH-3217). Each of the pair below starts by asserting nothing is
+# set and ends by setting it without clearing, so whichever runs second on a worker fails
+# if the conftest fixture is removed. Sabotage: delete that fixture and run this module —
+# the second of the pair fails with the first one's repository.
+
+def test_a_repository_set_by_one_test_is_not_seen_by_the_next():
+    led = Ledger([])
+    until_delegate._clusters(led, "GRPH-P1")
+    assert "repo" not in led.cluster_calls[0]
+    until_delegate.set_wave_repo(API)
+
+
+def test_a_repository_set_by_the_previous_test_is_gone():
+    led = Ledger([])
+    until_delegate._clusters(led, "GRPH-P1")
+    assert "repo" not in led.cluster_calls[0]
+    until_delegate.set_wave_repo(API)
