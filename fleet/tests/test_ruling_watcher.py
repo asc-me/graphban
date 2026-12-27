@@ -856,3 +856,30 @@ def test_the_ruling_watcher_command_retires_the_seat_and_records_why(tmp_path, m
         "GRPH-9", "failed_to_start", "v1")
     assert tried["detail"] == ("the server refused the arbiter's key: " + refusal["detail"]
                                + " (rule keys.fleet_mint_within_asking_key)")
+
+
+def _watch_rulings(tmp_path, server):
+    """Drive `watcher.watch` (not `cycle_rulings`) for one wanted question; return the calls
+    its `start` got (GRPH-3218)."""
+    quick, procs = _quick(tmp_path)
+    calls = []
+
+    def start(*args, **kw):
+        calls.append((args, kw))
+        return quick(*args, **kw)
+    watcher.watch(server, directory=tmp_path, start=start, every=0, event=watcher.RULING_WANTED,
+                  log=lambda s: None, sleep=lambda s: None)
+    _drain(procs)
+    return calls
+
+
+def test_watch_hands_a_wanted_question_to_start_without_raising(tmp_path):
+    calls = _watch_rulings(tmp_path, FakeServer(wanted=("GRPH-9",)))
+    assert len(calls) == 1
+    assert calls[0][0] == ("GRPH-9", 1, calls[0][0][2])
+
+
+@pytest.mark.parametrize("standards,expected", [(True, True), (False, False), (None, False)])
+def test_watch_passes_search_from_the_standards_switch(tmp_path, standards, expected):
+    calls = _watch_rulings(tmp_path, FakeServer(standards=standards))
+    assert len(calls) == 1 and calls[0][1].get("search") is expected
