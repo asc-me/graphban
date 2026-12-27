@@ -230,7 +230,8 @@ def test_the_hold_the_gate_writes_is_the_hold_the_respawn_reads(git_repo: Path, 
     planner = _Planner()
     row = {**_row(new), "bounce_reason": OLD_BOUNCE}
     assert _ci_attested([row], git_repo, set(), planner=planner) == ([], [], [row])
-    (tool, args), = planner.calls
+    # The gate also reads the item, for the head's rerun record (GRPH-3209). One write.
+    (tool, args), = [c for c in planner.calls if c[0] != "get_item_details"]
     assert tool == "update_item" and args["status"] == "next"
     note = args["evidence"][0]["detail"]
     rework = warm.read("GRPH-1", _details(OLD_BOUNCE, ["bounced", None], note))
