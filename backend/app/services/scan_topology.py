@@ -87,17 +87,24 @@ def _under(prefix: str, path: str) -> bool:
     return p == pref or p.startswith(pref + "/")
 
 
-def mapping_for_scans(db: Session, project_id: str) -> dict[str, Any]:
+def mapping_for_scans(db: Session, project_id: str, *, nodes: list | None = None,
+                      done: list | None = None) -> dict[str, Any]:
     """Same honesty as GET /api/platform/stack `mapping`, for the health overlay."""
     from app.services import stack as stack_svc
 
     record, unreadable = stack_svc._load_app_record(db, project_id)
-    return stack_svc.mapping_for(db, project_id, record, unreadable)
+    return stack_svc.mapping_for(db, project_id, record, unreadable, nodes=nodes, done=done)
 
 
-def scan_cells(db: Session, project_id: str) -> tuple[dict[str, Any], list[ScanCell]]:
-    """`(mapping, cells)`. Empty cells only when unmapped or the record cannot be read."""
-    mapping = mapping_for_scans(db, project_id)
+def scan_cells(db: Session, project_id: str, *, nodes: list | None = None,
+               done: list | None = None) -> tuple[dict[str, Any], list[ScanCell]]:
+    """`(mapping, cells)`. Empty cells only when unmapped or the record cannot be read.
+
+    `nodes` is the project's already-read `code_graph.node_facts` and `done` its recently
+    finished items; the nodes are read once here without it (GRPH-3196)."""
+    if nodes is None:
+        nodes = code_svc.node_facts(db, project_id)
+    mapping = mapping_for_scans(db, project_id, nodes=nodes, done=done)
     if mapping.get("state") == "unmapped":
         return mapping, []
 
@@ -169,8 +176,7 @@ def scan_cells(db: Session, project_id: str) -> tuple[dict[str, Any], list[ScanC
             exact_path=True,
         ))
 
-    total_nodes = sum(1 for _ in code_svc.list_nodes(db, project_id))
-    if total_nodes == 0:
+    if not nodes:
         cells.append(ScanCell(
             id="_coverage:not_computable",
             path="__coverage__",
@@ -188,10 +194,7 @@ def scan_cells(db: Session, project_id: str) -> tuple[dict[str, Any], list[ScanC
             if is_file:
                 continue
             raw_id = str(comp.get("id") or "").strip()
-            has_nodes = any(
-                _under(path, n.path) for n in code_svc.list_nodes(db, project_id)
-            )
-            if not has_nodes:
+            if not any(_under(path, n.path) for n in nodes):
                 continue
             cov_id = f"cov:{raw_id}" if raw_id else f"cov:{path.rstrip('/')}"
             if any(c.id == cov_id for c in cells):

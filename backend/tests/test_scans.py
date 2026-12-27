@@ -1016,3 +1016,164 @@ def test_retired_row_state_is_never_clean(db, head):
     rows = scans_svc.scan_status(db, "core", path=_SEC, head_sha=head)["scans"]
     retired = [r for r in rows if r["result"] == "retired"]
     assert retired and all(r["state"] == "not_applicable" for r in retired)
+
+
+# --- GRPH-3196: the graph and the items are read once per call, not once per component ---
+
+def _component(cid: str) -> dict:
+    return {"id": cid, "dir": cid, "label": cid,
+            "provenance": {"file": "compose.yml", "rule": "test", "line": 1}}
+
+
+def _overlay_project(db, pid: str, components: int) -> None:
+    """`components` directories c0.. with fresh and retired nodes, edges, refs, open work,
+    a filed item, a merge seen on the default branch, and scans at an old commit."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.models import AppTopology, CodeEdge, CodeNode, CodeRef, Item, Project
+
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    db.add(Project(id=pid, name=pid, tag=pid.upper()))
+    db.flush()
+    dirs = [f"c{i}" for i in range(components)]
+    for d in dirs:
+        for name, fresh in (("a.py", True), ("old.py", False)):
+            db.add(CodeNode(
+                id=f"cn_{pid}_{d}_{name}", project_id=pid, path=f"{d}/{name}", kind="file",
+                content_hash="sha256:1", fresh=fresh, revision="head1" if fresh else "head0",
+                producer="gban-codemap/1", updated_at=t0))
+        db.add(CodeEdge(project_id=pid, src=f"{d}/a.py", dst="c0/a.py", type="imports"))
+    db.add(AppTopology(
+        project_id=pid, mapped_sha="head1", mapped_at=t0, components=[_component(d) for d in dirs]))
+    stub_key = scans_svc.filed_key("c0", "stub", "c0/a.py", "TODO left in")
+    for n, fields in enumerate([
+        {"status": "next", "touchpoints": ["c0/*", "gone/x.py"]},
+        {"status": "review", "touchpoints": ["c1/old.py", "gone/x.py"]},
+        {"status": "done", "touchpoints": ["c1/a.py"], "tags": [stub_key]},
+        {"status": "done", "evidence": [
+            {"kind": "attestation", "branch": "main", "commit": "head2"}]},
+        {"status": "in_progress", "touchpoints": ["c1/missing.py"]},
+    ], start=1):
+        db.add(Item(id=f"{pid}-i{n}", project_id=pid, number=n, title=f"t{n}", sort_order=n,
+                    updated_at=t0 + timedelta(minutes=n), **fields))
+    db.add(CodeRef(project_id=pid, ref_type="item", ref_id=f"{pid.upper()}-1",
+                   path="c1/a.py", relation="fixes"))
+    db.add(CodeRef(project_id=pid, ref_type="item", ref_id=f"{pid.upper()}-3",
+                   path="c0/a.py", relation="fixes"))
+    db.commit()
+    for d in dirs:
+        scans_svc.record_scan(db, project_id=pid, scanner_id="ruff", category="refactor",
+                              path=f"{d}/", scanned_sha="head0", findings=[], result="complete")
+    scans_svc.record_scan(
+        db, project_id=pid, scanner_id="stubscan", category="stub", path="c0/",
+        scanned_sha="head1", result="complete",
+        findings=[{"severity": "low", "summary": "TODO left in", "path": "c0/a.py"}])
+
+
+@pytest.fixture()
+def statements(db):
+    from sqlalchemy import event
+
+    from app.db import engine
+
+    seen: list[str] = []
+
+    def hook(conn, cursor, statement, *_):
+        seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", hook)
+    try:
+        yield seen
+    finally:
+        event.remove(engine, "before_cursor_execute", hook)
+
+
+def _reads(statements: list[str], table: str) -> list[str]:
+    import re
+
+    return [s for s in statements for _ in re.finditer(rf"\b(?:FROM|JOIN) {table}\b", s)]
+
+
+def test_the_overlay_reads_what_each_component_says(db):
+    """Every answer that is derived from the shared reads, written out: these values are what
+    the per-component reads gave before GRPH-3196."""
+    _overlay_project(db, "ova", 2)
+    doc = scans_svc.component_health(db, "ova")
+    assert doc["head_sha"] == "head1"
+    head = doc["mapping"]["head"]
+    assert doc["mapping"]["state"] == "stale"
+    assert (head["state"], head["commit"], head["commit_source"], head["commit_item"]) == (
+        "behind", "head2", "ci_attestation", "OVA-4")
+    cells = {c["id"]: c for c in doc["components"]}
+    assert list(cells) == ["c0", "c1", "cov:c0", "cov:c1", "repo"]
+
+    def said(cid, cat):
+        cell = cells[cid]["categories"][cat]
+        return cell["state"], [
+            (f["severity"], f["summary"], f["path"], f["link_ref"]) for f in cell["findings"]]
+
+    assert said("cov:c0", "coverage") == ("has_findings", [
+        ("med", "OVA-1: open work still claims stale paths c0/old.py", "c0/old.py", "OVA-1")])
+    assert said("cov:c1", "coverage") == ("has_findings", [
+        ("med", "OVA-2: open work still claims stale paths c1/old.py", "c1/old.py", "OVA-2"),
+        ("low", "Touchpoint 'c1/missing.py' resolves to no described node (items: OVA-5)",
+         "c1/missing.py", "OVA-5")])
+    assert said("c0", "work") == ("has_findings", [
+        ("low", "In flight: OVA-1 (next) touches c0/*", "c0/*", "OVA-1")])
+    assert said("c1", "work") == ("has_findings", [
+        ("high", "Defect (fixes): OVA-1 [next]", "c1/a.py", "OVA-1"),
+        ("low", "In flight: OVA-2 (review) touches c1/old.py", "c1/old.py", "OVA-2"),
+        ("low", "In flight: OVA-5 (in_progress) touches c1/missing.py", "c1/missing.py", "OVA-5")])
+    assert said("c0", "refactor") == ("stale", [])
+    stub = cells["c0"]["categories"]["stub"]
+    assert [f["filed_item"] for f in stub["findings"]] == ["OVA-3"]
+
+
+def test_the_query_count_does_not_grow_with_the_components(db, statements):
+    counts = {}
+    for pid, n in (("ovb", 2), ("ovc", 10)):
+        _overlay_project(db, pid, n)
+        db.expire_all()
+        statements.clear()
+        doc = scans_svc.component_health(db, pid)
+        assert len(doc["components"]) == 2 * n + 1
+        counts[n] = len(statements)
+    assert counts[2] == counts[10], counts
+
+
+@pytest.mark.parametrize("head_sha", ["", "head1"])
+def test_nodes_edges_and_items_are_each_read_at_most_once(db, statements, head_sha):
+    _overlay_project(db, "ovd", 3)
+    db.expire_all()
+    statements.clear()
+    scans_svc.component_health(db, "ovd", head_sha=head_sha)
+    assert len(_reads(statements, "code_nodes")) == 1
+    assert len(_reads(statements, "items")) == 1
+    assert len(_reads(statements, "code_edges")) <= 1
+    # Only what is used: no node text or vector, no item body.
+    nodes, items = _reads(statements, "code_nodes")[0], _reads(statements, "items")[0]
+    assert "summary" not in nodes and "embedding" not in nodes
+    assert "description" not in items
+
+
+def test_only_the_newest_done_items_carry_evidence(db, monkeypatch):
+    from app.services import stack as stack_svc
+
+    _overlay_project(db, "ove", 2)
+    monkeypatch.setattr(stack_svc, "KNOWN_COMMIT_ITEMS", 1)
+    rows = {i.key: i for i in scans_svc._overlay_items(db, "ove")}
+    assert list(rows) == [f"OVE-{n}" for n in range(1, 6)]
+    assert rows["OVE-4"].recency == 1 and rows["OVE-4"].evidence[0]["commit"] == "head2"
+    assert all(rows[k].recency is None and rows[k].evidence is None for k in rows if k != "OVE-4")
+
+
+def test_the_area_index_answers_as_area_matches_does():
+    from app.services.code_graph import AreaIndex, area_matches
+
+    paths = ["a/b.py", "a/b.py::f", "a", "a/c/d.py", "ab/c.py", "/x/y.py", " a/pad.py ", "",
+             "a//e.py", "b.md", "a/[z].py", "a/c/d.py::g::h"]
+    areas = ["a", "a/", "a/b.py", "a/b.py::f", "a/*", "*.md", "a/c", "a/c/", "/", "", "  a/c ",
+             "a/?.py", "a/[bz].py", "a/[z].py", "b", "*", "nope/**", "a//", "a/pad.py", "*::f"]
+    index = AreaIndex(paths)
+    for area in areas:
+        assert index.matching(area) == {p for p in paths if area_matches(area, p)}, area
