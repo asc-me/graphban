@@ -292,6 +292,6 @@ def test_gban_scan_runs_checkov_once_at_the_repo_cell_when_config_is_due(repo):
 
 
 def test_gban_scan_does_not_run_checkov_when_config_is_not_due(repo):
-    srv, fake = Srv("branch_protection"), FakeCheckov()
+    srv, fake = Srv("tests"), FakeCheckov()
     scan.run_scan(repo, codemap.head(repo), srv, run=fake)
     assert srv.records == [] and fake.calls == []
