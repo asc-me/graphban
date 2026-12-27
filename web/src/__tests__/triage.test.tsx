@@ -1164,6 +1164,8 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     expect(link).toHaveAttribute("href", std.url);
     expect(link).toHaveAttribute("rel", expect.stringContaining("noopener"));
     expect(within(card).getByTestId("ruling-standard")).toHaveTextContent(std.applies);
+    // The site the link opens is shown in plain text beside the title.
+    expect(within(card).getByTestId("ruling-standard-host")).toHaveTextContent("(cheatsheetseries.owasp.org)");
     expect(within(card).getByTestId("ruling-standards")).toHaveTextContent(/Found by the arbiter's web search; not checked by Graphban/);
     expect(within(card).queryByTestId("ruling-no-standard")).toBeNull();
   });

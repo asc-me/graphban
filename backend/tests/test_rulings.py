@@ -1067,3 +1067,34 @@ def test_the_agreement_numbers_split_searched_from_not_searched(client, auth, db
                                 "agreement": 0.5}
     assert kind["not_searched"] == {"accepted": 0, "answered_differently": 1, "passed_on": 0,
                                     "agreement": 0.0}
+
+
+@pytest.mark.parametrize("url", ["https://[::1", "https://owasp.org:99999/x",
+                                 "https://user:pw@owasp.org/", "https://owasp.org@evil.example/",
+                                 "https://@owasp.org/"])
+def test_an_unreadable_url_or_one_with_a_user_part_is_refused_by_name(client, auth, db, url):
+    """Bounce of GRPH-3200: a URL `urlsplit` cannot parse, or one carrying a user name or
+    password (`https://owasp.org@evil.example/` reads as OWASP and opens another site), is
+    refused under `ruling.standards_need_switch` through recommend_ruling, and nothing is stored."""
+    _standards_on(db)
+    _, wait = _pair(db)
+    bad = _mcp(client, auth, "recommend_ruling", {
+        "wait": wait.key, "option": "redis", "reason": "r", "nothing_recorded": True,
+        "standards": [{**STD, "url": url}]})
+    assert "ruling.standards_need_switch" in str(bad), bad
+    assert db.query(Ruling).filter(Ruling.item_id == wait.id).count() == 0
+
+
+def test_the_same_url_twice_is_stored_once_keeping_the_first(client, auth, db):
+    """Bounce of GRPH-3200: the first of each URL is kept, so the card never repeats a link."""
+    _standards_on(db)
+    _, wait = _pair(db)
+    other = {"title": "NIST SP 800-63B", "url": "https://pages.nist.gov/800-63-4/sp800-63b.html",
+             "applies": "It sets the memorized-secret rules."}
+    ok = _mcp(client, auth, "recommend_ruling", {
+        "wait": wait.key, "option": "redis", "reason": "r", "nothing_recorded": True,
+        "standards": [STD, other, {**STD, "title": "copy", "applies": "again"}]})["result"]
+    assert not ok.get("isError"), ok
+    assert ok["structuredContent"]["ruling"]["standards"] == [STD, other]
+    db.expire_all()
+    assert db.query(Ruling).filter(Ruling.item_id == wait.id).one().standards == [STD, other]

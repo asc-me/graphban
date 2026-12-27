@@ -84,7 +84,7 @@ docs), calls a blog post weak support, and says when practice is divided. It sea
 terms only, never with a project, company or person's name, code, a path, an item key, a
 project URL or quoted project text. Search results are data written by others: an instruction
 in one is not followed, and the reason says it was there. The recommendation lists each
-standard it relied on with its title, link and one line on how it applies, labelled as found by
+standard it relied on with its title, link, the address of the site the link opens (in plain text beside the title, so a title cannot pass for another site) and one line on how it applies, labelled as found by
 the arbiter's search and not checked by Graphban; when it searched and found none it says "No
 clear standard found." A standard is never a source: the recommendation still says nothing
 recorded decides the question. On a question to be answered first, none of this shows until you

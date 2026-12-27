@@ -362,6 +362,15 @@ export function sourceHref(kind: string | undefined, ref: string, tag: string | 
   return tag ? projectPath(tag, sub) : `/${sub}`;
 }
 
+/** The hostname a standard's link opens ("owasp.org"), or the address itself when it cannot be read. */
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname || url;
+  } catch {
+    return url;
+  }
+}
+
 /** One full sentence per outcome; none says "you", since another person may have answered. */
 export const OUTCOME_COPY: Record<string, string> = {
   accepted: "This recommendation was accepted.",
@@ -402,7 +411,9 @@ function RulingCard({ r }: { r: TriageRuling }) {
               <li key={s.url} data-testid="ruling-standard" className="text-muted">
                 <a href={s.url} target="_blank" rel="noopener noreferrer nofollow" className="text-purple underline">
                   {s.title}
-                </a>
+                </a>{" "}
+                {/* GRPH-3200 bounce: the site a link opens, in plain text, so a title cannot pass for another site. */}
+                <span data-testid="ruling-standard-host" className="font-mono text-micro text-faint-2">({hostOf(s.url)})</span>
                 {` — ${s.applies}`}
               </li>
             ))}

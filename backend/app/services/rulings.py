@@ -141,9 +141,22 @@ def check_standards(standards, searched: bool, *, switch_on: bool) -> list[dict]
             raise StandardsRefused(
                 f"standard {i} is too long: title at most {STANDARD_TITLE_MAX}, url at most "
                 f"{STANDARD_URL_MAX}, applies at most {STANDARD_APPLIES_MAX} characters")
-        parts = urlsplit(url)
-        if parts.scheme != "https" or not parts.hostname or any(c.isspace() for c in url):
+        # The URL comes from search results others wrote: one `urlsplit` cannot parse (an
+        # unclosed IPv6 bracket, a bad port) is refused by the same rule, never a bare error.
+        try:
+            parts = urlsplit(url)
+            host, _port = parts.hostname, parts.port
+            has_userinfo = parts.username is not None or parts.password is not None
+        except ValueError as e:
+            raise StandardsRefused(f"standard {i}: the url cannot be read ({e})") from e
+        if parts.scheme != "https" or not host or any(c.isspace() for c in url):
             raise StandardsRefused(f"standard {i}: the url must be an https address")
+        if has_userinfo or "@" in parts.netloc:
+            # `https://owasp.org@evil.example/` reads as OWASP and opens another site.
+            raise StandardsRefused(f"standard {i}: the url must not carry a user name or "
+                                   "password (`user@host`)")
+        if any(seen["url"] == url for seen in out):
+            continue  # the same address twice: the first is kept
         out.append({"title": title, "url": url, "applies": applies})
     return out
 
