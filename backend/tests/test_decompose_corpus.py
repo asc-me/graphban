@@ -16,7 +16,9 @@ clock there measures the neighbours: run 52152844174 took 120.8s for the ~15s
 this takes alone. The process CPU the dry-run spends (decompose runs on threads
 of this process) is divided by the CPU a fixed reference workload spends on the
 same box, so a slower core moves both. Over ``CPU_BUDGET`` reference units the
-failure names the slowest PRD. The wall clock stays only as a hang guard.
+failure names the slowest PRD. The wall clock stays only as a hang guard. A
+green run writes its CPU, ratio and wall clock to stderr, where the CI log
+keeps them: search a backend-sqlite log for ``corpus dry-run:``.
 
 Sabotage: in ``decompose``, pass section bodies to ``propose_section_links``
 without their acceptance clauses (the GRPH-2731 caller, ``link_texts``).
@@ -31,6 +33,7 @@ import ast
 import fnmatch
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -442,7 +445,7 @@ def _over_budget(units: float, cpu: float, ref: float, wall: float,
     )
 
 
-def test_every_corpus_prd_dry_runs_against_the_repo_graph(client, auth):
+def test_every_corpus_prd_dry_runs_against_the_repo_graph(client, auth, capsys):
     loaded = []
     for path in corpus_files():
         prd_id, _version, body = read_corpus(path)
@@ -492,10 +495,14 @@ def test_every_corpus_prd_dry_runs_against_the_repo_graph(client, auth):
         if message:
             pytest.fail(message)
     cpu = time.process_time() - started
-    # Printed on every run, so `pytest -s` shows how near the budget a green run is.
-    print(f"corpus dry-run: {cpu:.1f}s CPU = {cpu / ref:.0f}x reference "
-          f"({ref * 1000:.0f}ms), wall clock {time.perf_counter() - wall_started:.1f}s, "
-          f"budget {CPU_BUDGET:.0f}x")
+    # A green run says how near the budget it is, in the log CI keeps. CI runs
+    # `pytest -q -n auto`: a passing test's captured output is dropped, and an xdist
+    # worker's stdout is not the terminal, so the line goes to stderr with capture off.
+    with capsys.disabled():
+        print(f"\ncorpus dry-run: {cpu:.1f}s CPU = {cpu / ref:.0f}x reference "
+              f"({ref * 1000:.0f}ms), wall clock "
+              f"{time.perf_counter() - wall_started:.1f}s, budget {CPU_BUDGET:.0f}x",
+              file=sys.stderr, flush=True)
     message = over()
     assert message is None, message
     assert not failures, "\n".join(failures)
