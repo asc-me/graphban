@@ -33,3 +33,29 @@ commands = [
     # refuses this file.
     { run = "pnpm install --frozen-lockfile", cwd = "web" },
 ]
+
+# The quick checks `gbfleet prereview` runs before a child moves its item to review
+# (GRPH-3208). Of 34 red-CI returns from 2026-12-25 to 27, 8 were a stale committed file
+# and 4 the refusal ratchet — each found in seconds here, or by a 10-minute CI run there.
+# ruff, a second Alembic head and `pnpm typecheck` caused none, so none is declared; add one
+# here when a count says it pays. Measured together on this repo: about 30s.
+#
+# gbagent's loader reads only [tests] and [setup], so graphban-fleet 0.18.78rc20 and older
+# ignore this table and still start children. A check whose program is missing (an unbuilt
+# backend/.venv) is reported NOT RUN, never passed.
+[[prereview.check]]
+name = "refusal ratchet"
+run = "python3 scripts/refusal_ratchet.py check"
+paths = ["backend/app/*", "scripts/refusal_ratchet.py"]
+timeout = 120
+
+# AGENTS.md's committed-file checks: generated files, doc coverage, recorded counts, plus
+# test_flow_stages (GRPH-3049's unlisted status writer). They read from every corner of the
+# repo (agents, skills, docs, the MCP surface), so they run on every change.
+[[prereview.check]]
+name = "committed-file checks"
+run = """./.venv/bin/python -m pytest -q -n 4 -p no:cacheprovider tests/test_playbooks.py
+  tests/test_subagent_fleet.py tests/test_docs_completeness.py tests/test_docs_sync.py
+  tests/test_tool_tiers.py tests/test_refusals.py tests/test_flow_stages.py"""
+cwd = "backend"
+timeout = 240
