@@ -326,6 +326,10 @@ def encode_report(doc: dict) -> bytes:
     return json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+def _wait(wait: list[float]) -> dict:
+    return {"retry_after": wait[0]} if wait else {}
+
+
 def send_report(db: Session, base: str, headers: dict, project_id: str) -> dict:
     """Send one project's report and say what happened. Never raises.
 
@@ -339,6 +343,7 @@ def send_report(db: Session, base: str, headers: dict, project_id: str) -> dict:
     from app.services import box_push, code_sync
 
     out: dict[str, Any] = {"project_id": project_id}
+    wait: list[float] = []  # the console's Retry-After, when it sent one
     try:
         if not box_push.publish_enabled(db, project_id, "stack_health"):
             return {**out, "status": "off"}
@@ -357,14 +362,19 @@ def send_report(db: Session, base: str, headers: dict, project_id: str) -> dict:
                 f"could not reach {base.rstrip('/')}: {e.__class__.__name__}")
         if resp.status_code == 404:
             return {**out, "status": "not_served"}
+        if resp.status_code >= 400:
+            try:
+                wait.append(float(resp.headers.get("Retry-After", "")))
+            except (TypeError, ValueError):
+                pass
         code_sync._classify(resp)
         return {**out, "status": "sent"}
     except code_sync.ConsoleRefused as e:
         db.rollback()
-        return {**out, "status": "refused", "reason": e.reason}
+        return {**out, "status": "refused", "reason": e.reason, **_wait(wait)}
     except code_sync.ConsoleUnknown as e:
         db.rollback()
-        return {**out, "status": "unknown", "reason": e.reason}
+        return {**out, "status": "unknown", "reason": e.reason, **_wait(wait)}
     except Exception as e:  # noqa: BLE001 — never fails the rest of the sync
         db.rollback()
         return {**out, "status": "error", "reason": f"{type(e).__name__}: {e}"}
@@ -378,4 +388,92 @@ def send_reports(db: Session, base: str, auth: dict, rows: list) -> list[dict]:
         headers = ({**auth, "X-Cloud-Project": row.cloud_project_id}
                    if row.cloud_project_id else dict(auth))
         results.append(send_report(db, base, headers, row.local_project_id))
+    return results
+
+
+# ---- sending it from the box's running sync (GRPH-3193) ----------------------------------
+
+#: Send an unchanged report this often, so the console's "last reported" time stays true.
+RESEND_SECONDS = 3600
+#: Wait at least this long after a refused or failed send (the console's Retry-After if longer).
+RETRY_SECONDS = 300
+
+
+class _Sent:
+    """What the running sync last did for each project: `{project_id: [digest, sent_at,
+    not_before]}`. In memory: a restart sends once, which is the safe side."""
+
+    def __init__(self) -> None:
+        self.by_project: dict[str, list] = {}
+
+
+_PROCESS = _Sent()
+
+
+def _digest(doc: dict) -> str:
+    """The report without its `generated_at` stamps, so a clock tick is not a change."""
+    import copy
+    import hashlib
+
+    d = copy.deepcopy(doc)
+    for part in ("topology", "health"):
+        if isinstance(d.get(part), dict):
+            d[part].pop("generated_at", None)
+    return hashlib.sha256(encode_report(d)).hexdigest()
+
+
+def send_due(db: Session, now: datetime | None = None, state: _Sent | None = None) -> list[dict]:
+    """The stack report from the running sync (GRPH-3193): for each mapped project with the
+    `stack_health` switch on, send when the report changed since the last send, else once an
+    hour. After a refused or failed send, wait five minutes or the console's `Retry-After`.
+    Sends nothing else (no code graph, specs or digests). Never raises."""
+    import logging
+    from datetime import timedelta
+
+    from app.services import box_push, code_sync, link_device
+
+    log = logging.getLogger(__name__)
+    state = _PROCESS if state is None else state
+    now = now or _utcnow()
+    try:
+        base, auth = code_sync._console_auth(db)
+        rows = sorted(link_device.mappings(db).values(), key=lambda m: m.local_project_id)
+    except code_sync.NotLinked:
+        return []
+    except Exception:  # noqa: BLE001 — never fails the rest of the sync
+        db.rollback()
+        log.warning("stack report: could not read the link", exc_info=True)
+        return []
+    results = []
+    for row in rows:
+        pid = row.local_project_id
+        try:
+            if not box_push.publish_enabled(db, pid, "stack_health"):
+                continue
+            last = state.by_project.get(pid)
+            if last and last[2] is not None and now < last[2]:
+                continue
+            doc = build_report(db, pid)
+            if doc is None:
+                continue
+            digest = _digest(doc)
+            if (last and last[0] == digest and last[1] is not None
+                    and now < last[1] + timedelta(seconds=RESEND_SECONDS)):
+                continue
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            log.warning("stack report for %s: could not build it", pid, exc_info=True)
+            continue
+        headers = ({**auth, "X-Cloud-Project": row.cloud_project_id}
+                   if row.cloud_project_id else dict(auth))
+        out = send_report(db, base, headers, pid)
+        results.append(out)
+        status = out.get("status")
+        if status in ("sent", "not_served"):
+            state.by_project[pid] = [digest, now, None]
+        elif status in ("refused", "unknown", "error"):
+            gap = max(RETRY_SECONDS, float(out.get("retry_after") or 0))
+            state.by_project[pid] = [last[0] if last else None, last[1] if last else None,
+                                     now + timedelta(seconds=gap)]
+            log.warning("stack report for %s not sent (%s): %s", pid, status, out.get("reason"))
     return results
