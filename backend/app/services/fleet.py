@@ -5670,14 +5670,20 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
                     f"because {dep_why}"
                 ),
             })
-        fresh, merged = fresh + attestation, merged + attestation
+        # GRPH-3178. Stored through `append_evidence`, not concatenated: that is the one
+        # door that stamps an attestation with the server's `recorded_at`, which the auditor
+        # export orders against the merge. Concatenating stored this receipt, the
+        # `external_ci` citation and the no-CI receipt below with no time, so the export
+        # could not say whether the review came before the merge. The same door makes a
+        # sign-off retried at the same commit one receipt that keeps its first time.
+        fresh, merged = fresh + attestation, items_svc.append_evidence(merged, attestation)
     if external_ci:
         # GRPH-1619: the deliverable is in a repo whose CI does not report to Graphban, so the
         # reviewer cites that run. Recorded as the REVIEWER's receipt under its own adapter —
         # never as `suite_green`, which only this repo's CI may attest.
         cited = items_svc.normalize_evidence([_external_ci_receipt(db, item, agent_id, commit,
                                                                    external_ci)])
-        fresh, merged = fresh + cited, merged + cited
+        fresh, merged = fresh + cited, items_svc.append_evidence(merged, cited)
     else:
         cited = []
     # GRPH-3052. A repository with no CI: the reviewer's recorded run of the project's named
@@ -5685,7 +5691,8 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     # sign-off until a person settles it. With the setting off nothing here applies.
     no_ci = _no_ci_gate(db, item, agent_id, commit, evidence)
     if no_ci:
-        fresh, merged, cited = fresh + no_ci, merged + no_ci, cited + no_ci
+        fresh, merged, cited = (fresh + no_ci, items_svc.append_evidence(merged, no_ci),
+                                cited + no_ci)
     # THE CALL (GRPH-567). `update_item` already refuses `done` inside the cooldown;
     # this path used to write the status directly, so a reviewer who linked a PR and
     # signed it off in the same minute — the defect the cooldown tests name — sailed
