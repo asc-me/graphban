@@ -1882,15 +1882,24 @@ _ATTEST_WRITE_FAILURE = re.compile(
 ATTEST_RERUN_LIMIT = 3
 
 
+#: The aggregate gate job's own output (`ci` in .github/workflows/ci.yml, GRPH-3212). It is red
+#: because a job it needs is red, so beside a red job it says nothing new. Whole line only: the
+#: log also echoes the step's script, which holds the same words with `$r` in them.
+_GATE_REPORTS_RED = re.compile(
+    r"^(?:\d{4}-\d\d-\d\dT[\d:.]+Z )?a required job reported '(?:failure|cancelled)'\s*$", re.M)
+
+
 def transport_flake_jobs(repo: Path, branch: str, logs: dict | None = None,
                          names: dict | None = None) -> list[str]:
     """Job ids of failed checks whose log shows a transport error and no test failure.
 
     GRPH-1501: a check that could not talk to the server did not run, which is not a fail.
     A log with any pytest `FAILED` or `ERROR <nodeid>` line is a real failure and is never listed.
-    `names`, when given, is filled with each listed id's `check_name`.
+    The gate job that is red because of a listed job is not listed: GitHub reruns it with the
+    job it needs (GRPH-3212). `names`, when given, is filled with each listed id's `check_name`.
     """
-    return _red_jobs_matching(repo, branch, _TRANSPORT_ERROR, logs=logs, names=names)
+    return _red_jobs_matching(repo, branch, _TRANSPORT_ERROR, logs=logs, names=names,
+                              skip=_GATE_REPORTS_RED)
 
 
 def check_name(check: dict) -> str:
@@ -1904,10 +1913,12 @@ def check_name(check: dict) -> str:
 
 def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
                        stderr_ok: bool = True, logs: dict | None = None,
-                       names: dict | None = None) -> list[str]:
+                       names: dict | None = None,
+                       skip: re.Pattern | None = None) -> list[str]:
     """Job ids of the failed checks when EVERY one matches `pattern`, else [].
 
     `stderr_ok` lets a failed log read match on gh's own error. `logs` caches reads by job id.
+    A job whose log matches `skip` and names no failed test is left out and decides nothing.
     """
     from . import propose
     logs = {} if logs is None else logs
@@ -1939,7 +1950,11 @@ def _red_jobs_matching(repo: Path, branch: str, pattern: re.Pattern, *,
                 return []
         else:
             log = _ANSI.sub("", got.stdout or "")
-            if _failed_tests_from_log(log) or not pattern.search(log):
+            if _failed_tests_from_log(log):
+                return []
+            if skip is not None and skip.search(log):
+                continue
+            if not pattern.search(log):
                 return []
         jobs.append(m.group(1))
         if names is not None:
