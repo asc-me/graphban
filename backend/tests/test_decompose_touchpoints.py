@@ -5,6 +5,7 @@ and the proposal came back with `web/src/features/provider/ProviderView.tsx`, a 
 origin/main does not have. The server holds no checkout; a node `describe_code` marked
 stale (`fresh=False`) is the graph saying the file is gone, and decompose must read it.
 """
+import pytest
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
@@ -1910,3 +1911,95 @@ def test_a_section_beside_what_another_makes_depends_on_it():
     # "The builder" with no place is as likely a person.
     said = {"S2. Send it": "Tell the builder in the reply. See `a/pub.py`."}
     assert prd_svc.propose_colocated_links(order[:2], said, {}, set(order), []) == []
+
+
+# GRPH-3189. A `touchpoints` or `splits` key that matches nothing used to be dropped
+# without a word: P152's four piece lists keyed by heading alone were all lost, and the
+# items went out with the bare touchpoint `scripts`.
+
+def test_touchpoint_keys_resolve_to_a_section_a_piece_or_are_named():
+    sections = ["1. Secrets", "2. Scans"]
+    pieces = {"1. Secrets": ["Part 1: rotate", "Shared"], "2. Scans": ["Shared"]}
+    out, ignored = prd_svc.resolve_touchpoint_keys({
+        "secrets": ["a.py"],
+        "Secrets - Shared": ["b.py"],
+        "part 1: rotate": ["c.py"],
+        "Shared": ["d.py"],
+        "Nowhere": ["e.py"],
+    }, sections, pieces)
+    assert out == {"1. Secrets": ["a.py"], "1. Secrets — Shared": ["b.py"],
+                   "1. Secrets — Part 1: rotate": ["c.py"]}
+    assert [e["key"] for e in ignored] == ["Shared", "Nowhere"]
+    assert "1. Secrets, 2. Scans" in ignored[0]["reason"]
+    assert ignored[1]["reason"] == "names no proposed section and no offered piece"
+    assert all(e["accepted"] == prd_svc.TOUCHPOINT_KEY_FORMS for e in ignored)
+
+
+def _p99_call(client, auth, *, create=False, **kwargs):
+    from app.db import SessionLocal
+    from tests.prd_approve import approve_id
+    from tests.test_decompose_prd import _p99_prd
+
+    prd = _p99_prd(client, auth)
+    if create:
+        approve_id(prd["id"])
+    db = SessionLocal()
+    try:
+        return prd, prd_svc.decompose(db, prd_svc.get_prd(db, prd["id"]),
+                                      create=create, **kwargs)
+    finally:
+        db.close()
+
+
+def test_a_bare_piece_heading_keys_that_piece_and_an_unmatched_key_is_named(client, auth):
+    from tests.test_decompose_prd import _P99_GIVEN, _P99_S3_HEADING
+
+    own = ["web/src/features/alerts/DrainAlert.tsx"]
+    _prd, out = _p99_call(client, auth, touchpoints={
+        _P99_S3_HEADING: _P99_GIVEN, "Bell": own, "part 9: nothing": ["x.py"]})
+    s3 = next(p for p in out["proposals"] if p["section"] == _P99_S3_HEADING)
+    by = {s["heading"]: s for s in s3["sub_items"]}
+    assert by["Bell"]["touchpoints"] == own
+    assert [e["key"] for e in out["touchpoints_ignored"]] == ["part 9: nothing"]
+    assert out["splits_ignored"] == []
+
+
+def test_create_files_nothing_when_a_touchpoints_key_matches_nothing(client, auth):
+    from app.db import SessionLocal
+    from app.models import Item
+    from tests.test_decompose_prd import _P99_S3_HEADING
+
+    with pytest.raises(prd_svc.DecomposeKeysUnmatched) as e:
+        prd, _out = _p99_call(client, auth, create=True,
+                              splits={_P99_S3_HEADING: ["Server", "Bell"]},
+                              touchpoints={"part 9: nothing": ["x.py"]})
+    assert "'part 9: nothing'" in str(e.value)
+    assert "<section> — <piece heading>" in str(e.value)
+    db = SessionLocal()
+    try:
+        titles = [r.title for r in db.query(Item).all()]
+    finally:
+        db.close()
+    assert not [t for t in titles if _P99_S3_HEADING in t]
+
+
+def test_an_unmatched_splits_heading_is_named_and_refused(client, auth):
+    from tests.test_decompose_prd import _P99_GIVEN, _P99_S3_HEADING
+
+    given = {_P99_S3_HEADING: _P99_GIVEN}
+    _prd, dry = _p99_call(client, auth, touchpoints=given,
+                          splits={_P99_S3_HEADING: ["Server", "Gong"],
+                                  "No such section": ["Server"]})
+    assert [(e["section"], e.get("heading")) for e in dry["splits_ignored"]] == [
+        (_P99_S3_HEADING, "Gong"), ("No such section", None)]
+    with pytest.raises(prd_svc.DecomposeKeysUnmatched) as e:
+        _p99_call(client, auth, create=True, touchpoints=given,
+                  splits={_P99_S3_HEADING: ["Gong"]})
+    assert "'Gong'" in str(e.value)
+
+
+def test_the_tool_description_states_the_piece_key_form():
+    from app.mcp_server import TOOLS
+
+    tool = next(t for t in TOOLS if t["name"] == "decompose_prd")
+    assert '"<section> - <piece heading>"' in tool["description"]
