@@ -1098,3 +1098,54 @@ def test_the_same_url_twice_is_stored_once_keeping_the_first(client, auth, db):
     assert ok["structuredContent"]["ruling"]["standards"] == [STD, other]
     db.expire_all()
     assert db.query(Ruling).filter(Ruling.item_id == wait.id).one().standards == [STD, other]
+
+
+def test_a_try_that_never_started_is_shown_to_the_person_with_the_reason(client, auth, db):
+    """GRPH-3214. Acceptance: A refused start is shown to the person outside the watcher's log,
+    with the reason. One `failed_to_start` try is enough: the Triage row carries why, and no
+    other arbiter is wanted for that version of the question."""
+    key = {"X-API-Key": _key(client, auth)}
+    _arbiter_on(client, auth)
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+
+    def row():
+        return [r for r in client.get("/api/projects/core/triage", headers=auth).json()["rows"]
+                if r["id"] == wait.key][0]["decision"]
+
+    def wanted():
+        return [w["id"] for w in
+                client.get("/api/projects/core/arbiter", headers=key).json()["wanted"]]
+    # The control: a try that started and timed out says nothing yet, and is tried again.
+    assert wanted() == [wait.key] and row()["arbiter_left_to_person"] is None
+    why = ("the server refused the arbiter's key: a key never out-ranks the key that minted "
+           "it (rule keys.fleet_mint_within_asking_key)")
+    out = client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "", "ended": "failed_to_start", "detail": why})
+    assert out.status_code == 201, out.text
+    assert out.json()["try"]["n"] == 1
+    reason = row()["arbiter_left_to_person"]["reason"]
+    assert reason == f"The arbiter could not start: {why}; it is left to the person"
+    assert out.json()["left_to_person"]["reason"] == reason
+    assert wanted() == []
+    # The question edited is a new version: nothing is said about it, and it is wanted again.
+    db.refresh(wait)
+    wait.decision = {**wait.decision, "question": "Which store, now?"}
+    db.commit()
+    assert row()["arbiter_left_to_person"] is None and wanted() == [wait.key]
+
+
+def test_a_try_that_timed_out_is_still_tried_again(client, auth, db):
+    """The control for the test above: only a start that failed is final on the first try."""
+    key = {"X-API-Key": _key(client, auth)}
+    _arbiter_on(client, auth)
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    out = client.post("/api/projects/core/arbiter/tries", headers=key, json={
+        "wait": wait.key, "model": "opus", "ended": "timed_out"}).json()
+    assert out["left_to_person"] is None
+    assert [w["id"] for w in
+            client.get("/api/projects/core/arbiter", headers=key).json()["wanted"]] == [wait.key]
+    # Without a detail the sentence still stands alone.
+    assert rulings.record_try(db, "core", wait.key, model="", ended="failed_to_start")[
+        "left_to_person"]["reason"] == "The arbiter could not start; it is left to the person"

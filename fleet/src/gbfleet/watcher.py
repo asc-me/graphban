@@ -57,6 +57,7 @@ from typing import Callable, Protocol
 from .client import (
     ArbiterKeyUnsupported,
     Graphban,
+    NotPermitted,
     ObservationRefused,
     ProtocolError,
     ReviewSeatKeyUnsupported,
@@ -233,6 +234,11 @@ UNSTICK_DENIED_TOOLS = ("Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch"
 WATCHER_TOOLS: frozenset[str] = frozenset(
     {"search_items", "get_prd", "fleet_status", "mint_enrolment", "register_agent",
      "add_to_drain", "remove_from_drain"})
+
+#: What the `ruling-wanted` watcher adds (GRPH-3214): `retire_wave`, to revoke the seat it
+#: minted for an arbiter whose key the server then refused. It reaches only seats this
+#: watcher's own agent minted, on the one question's wave.
+ARBITER_TOOLS: frozenset[str] = frozenset({"retire_wave"})
 
 _OPEN = ("backlog", "next", "in_progress", "review", "blocked")
 
@@ -1621,6 +1627,66 @@ def _unsay(directory: Path, name: str) -> None:
     (directory / f".said-{name}").unlink(missing_ok=True)
 
 
+def _refused_path(directory: Path, wait: str) -> Path:
+    return directory / f".refused-{wait}"
+
+
+def _refusal(directory: Path, wait: str) -> dict | None:
+    """`{version, detail, recorded}` for the question whose arbiter key the server refused by
+    rule (GRPH-3214), or None. `recorded` is false until the try has landed on the question."""
+    try:
+        got = json.loads(_refused_path(directory, wait).read_text())
+    except (OSError, ValueError):
+        return None
+    return got if isinstance(got, dict) else None
+
+
+def _mark_refused(directory: Path, wait: str, version: str, detail: str,
+                  recorded: bool) -> None:
+    try:
+        _refused_path(directory, wait).write_text(json.dumps(
+            {"version": version, "detail": detail, "recorded": recorded}))
+    except OSError:
+        pass
+
+
+def _unmark_refused(directory: Path, wait: str) -> None:
+    _refused_path(directory, wait).unlink(missing_ok=True)
+
+
+def refusal_reason(exc: BaseException) -> str:
+    """Why the server refused, in its own words: the reply's `detail` and the rule it names,
+    else the error as raised."""
+    try:
+        body = json.loads(getattr(exc, "body", "") or "")
+    except ValueError:
+        body = None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if not isinstance(detail, str) or not detail.strip():
+        return str(exc)
+    rule = body.get("rule_id")
+    return detail.strip() + (f" (rule {rule})" if isinstance(rule, str) and rule else "")
+
+
+def _record_refusal(view: ArbiterView, directory: Path, wait: str, version: str, detail: str,
+                    log: Callable[[str], None]) -> None:
+    """Record a refused start on its question as a `failed_to_start` try with the reason: the
+    server shows that reason to the person on the Triage page. A record that did not land is
+    kept in the mark and sent again next cycle, with no seat minted; one the server refused
+    (4xx) is dropped with a log line."""
+    try:
+        view.record(wait=wait, model="", ended="failed_to_start", detail=detail,
+                    question_version=version)
+    except (OSError, ToolFailed, ObservationRefused) as why:
+        status = getattr(why, "status", None)
+        final = isinstance(status, int) and 400 <= status < 500
+        log(f"watcher: {wait} refused start not recorded"
+            f"{'' if final else '; it is sent again next cycle'}: {why}")
+        _mark_refused(directory, wait, version, detail, recorded=final)
+        return
+    _mark_refused(directory, wait, version, detail, recorded=True)
+
+
 def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float] = time.time,
                   limit: int = ARBITER_LIMIT,
                   kill: Callable[[int, str | None], None] = stop_arbiter,
@@ -1718,12 +1784,21 @@ def cycle_rulings(view: ArbiterView, *, directory: Path,
         if _arbiter_files(directory, wait)[0].exists():
             log(f"watcher: {wait} skipped: its arbiter is still running")
             continue
+        version = str(row.get("question_version") or "")
+        refused = _refusal(directory, wait)
+        if refused is not None and refused.get("version") == version:
+            # GRPH-3214. The server refused this question's key by rule on this version;
+            # asking again mints another seat and is refused again. Wait for a new version.
+            if not refused.get("recorded"):
+                _record_refusal(view, directory, wait, version,
+                                str(refused.get("detail") or ""), log)
+            continue
         if (stop := gate()):
             log(f"watcher: {wait} waiting: {stop}")
             break
         n = len(row.get("tries") or []) + 1
         try:
-            start(wait, n, str(row.get("question_version") or ""), search=search)
+            start(wait, n, version, search=search)
         except ArbiterKeyUnsupported as exc:
             _log_once(directory, "unknown-key",
                       f"watcher: this box will not mint a key limited to one question ({exc}); "
@@ -1733,7 +1808,16 @@ def cycle_rulings(view: ArbiterView, *, directory: Path,
         except (OSError, ToolFailed, ObservationRefused) as exc:
             # One bad start is logged and tried again next cycle, never a crash loop.
             log(f"watcher: {wait} could not start an arbiter: {exc}")
+            if getattr(exc, "status", None) == 403:
+                # GRPH-3214. The server refused the key by rule, and asking again changes
+                # nothing. Mark the question's version refused, so no later cycle mints a
+                # seat for it until the version moves, and record the try as failed to start
+                # with the reason: that is what the person sees on the question.
+                _record_refusal(view, directory, wait, version,
+                                f"the server refused the arbiter's key: "
+                                f"{refusal_reason(exc)}"[:500], log)
             continue
+        _unmark_refused(directory, wait)
         _unsay(directory, "unknown-key")
         log(f"watcher: {wait} started arbiter try {n}")
         started.append(wait)
@@ -3125,6 +3209,35 @@ class Minter:
         if not code or not got.get("seat_id"):
             raise ToolFailed("mint_enrolment", "error", "no enrolment_code or seat_id returned")
         return str(code), str(got["seat_id"])
+
+    def retire_arbiter_seat(self, wait: str) -> None:
+        """Revoke the seat `arbiter_seat(wait)` minted when its key was refused (GRPH-3214), so
+        a refused start leaves no live seat behind. Its wave names this one question, and no
+        arbiter runs for it while a start is tried, so nothing else is on that wave."""
+        self.client.call("retire_wave", agent_id=self.register(),
+                         wave=f"{wave_tag(RULING_WANTED)}{wait}")
+
+    def arbiter_credentials(self, wait: str, *, project: str = "",
+                            log: Callable[[str], None] = print) -> tuple[str, str, str]:
+        """`(code, seat_id, key)` for one arbiter child: its seat, then the key limited to that
+        seat and this one question, both on the watcher's own credential. When the key is
+        refused the seat just minted is retired before the refusal is raised (GRPH-3214), so
+        a refused start leaves no live seat behind."""
+        code, seat_id = self.arbiter_seat(wait)
+        try:
+            key = self.client.mint_arbiter_key(
+                seat=seat_id, question=wait, wave=f"{wave_tag(RULING_WANTED)}{wait}",
+                project_id=project)
+        except ObservationRefused:
+            try:
+                self.retire_arbiter_seat(wait)
+            except (OSError, ToolFailed, ObservationRefused, NotPermitted,
+                    ProtocolError, ServerUnreachable) as why:
+                # Never in place of the refusal: the cycle acts on that one.
+                log(f"watcher: {wait}: the seat of a refused arbiter key was not retired: "
+                    f"{why}")
+            raise
+        return code, seat_id, key
 
     def answer_seat(self, wait: str) -> tuple[str, str]:
         """`(code, seat_id)` of the seat one answer child runs on (GRPH-2309).

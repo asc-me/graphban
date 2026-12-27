@@ -340,3 +340,20 @@ def test_gbfleet_up_starts_a_child_on_the_key(client, bound):
     gitops_base_branch(gb)
     gb.fleet_status()
     assert paths and set(paths) <= REVIEW_SEAT_KEY_ROUTES, paths
+
+
+def test_a_read_write_key_cannot_mint_a_review_seat_key(client, auth, proj, fleet, watcher_key):
+    """GRPH-3214: the review child signs off and so carries `gate`; a read/write asking key is
+    refused by the mint-within rule, and docs/fleet.md says the watcher needs a gate key."""
+    rw = client.post("/api/api-keys", json={"name": "rw", "project_id": proj,
+                     "scopes": ["read", "write"]}, headers=auth).json()["plaintext"]
+    item = _in_review(client, watcher_key, fleet["worker"], "needs review")
+    seat_id, _code = _seat(client, watcher_key, fleet["planner"])
+    # The control: the same mint with a gate-scoped asking key goes through.
+    assert _mint(client, proj, seat_id=seat_id, item=item, key=watcher_key).status_code == 201
+    planner = _ok(client, rw, "register_agent",
+                  {"label": "rw planner", "role_hint": "planner"})["agent_id"]
+    seat2, _c = _seat(client, rw, planner)
+    r = _mint(client, proj, seat_id=seat2, item=item, key=rw)
+    assert r.status_code == 403, r.text
+    assert "gate scope" in r.text and "fleet_mint_within_asking_key" in r.text

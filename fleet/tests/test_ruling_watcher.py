@@ -656,3 +656,203 @@ def test_spawn_arbiter_carries_the_switch_into_the_childs_command_line(tmp_path)
                                  watcher_key=WATCHER_KEY, search=True)
     proc.wait(timeout=20)
     assert "WebSearch" in json.loads(dump.read_text())[-1]
+
+
+def test_a_key_the_server_refuses_by_rule_mints_no_further_seat_for_that_version(tmp_path):
+    """GRPH-3214: a 403 on the arbiter key is recorded once as a failed start with its reason,
+    so the person sees it on the question, and no later cycle mints another seat for that
+    question version. A new version of the question is tried again."""
+    from gbfleet.client import ObservationRefused
+
+    server = FakeServer(wanted=("GRPH-1",))
+    calls: list[tuple[str, str]] = []
+    version = {"v": "v1"}
+    real = server.arbiter
+
+    def arbiter():
+        got = real()
+        for row in got["wanted"]:
+            row["question_version"] = version["v"]
+        return got
+    server.arbiter = arbiter
+
+    def start(wait, n, v="", **_):
+        calls.append((wait, v))
+        raise ObservationRefused("/api/fleet/keys: HTTP 403: a key never out-ranks the key "
+                                 "that minted it", status=403)
+    for _ in range(5):
+        watcher.cycle_rulings(server, directory=tmp_path, start=start, log=lambda _l: None)
+    assert calls == [("GRPH-1", "v1")]
+    assert [r["ended"] for r in server.recorded] == ["failed_to_start"]
+    assert "out-ranks" in server.recorded[0]["detail"]
+    # The question changed: one more start on the new version, and only one.
+    version["v"] = "v2"
+    for _ in range(3):
+        watcher.cycle_rulings(server, directory=tmp_path, start=start, log=lambda _l: None)
+    assert calls == [("GRPH-1", "v1"), ("GRPH-1", "v2")]
+
+
+def test_a_failure_that_is_not_a_rule_refusal_is_tried_again(tmp_path):
+    from gbfleet.client import ObservationRefused
+
+    server = FakeServer(wanted=("GRPH-1",))
+    calls: list[str] = []
+
+    def start(wait, n, v="", **_):
+        calls.append(wait)
+        raise ObservationRefused("/api/fleet/keys: HTTP 503", status=503)
+    for _ in range(3):
+        watcher.cycle_rulings(server, directory=tmp_path, start=start, log=lambda _l: None)
+    assert calls == ["GRPH-1"] * 3 and server.recorded == []
+
+
+class _Minting:
+    """A client whose arbiter key mint is refused by rule; `retire` may fail too."""
+
+    def __init__(self, retire=None):
+        self.calls: list[tuple[str, dict]] = []
+        self.retire = retire
+
+    def call(self, tool, **kw):
+        self.calls.append((tool, kw))
+        if tool == "register_agent":
+            return {"agent_id": "GRPH-A1", "tools_off_limits": []}
+        if tool == "retire_wave" and self.retire is not None:
+            raise self.retire
+        return {"enrolment_code": "SEAT-1", "seat_id": "s1"}
+
+    def mint_arbiter_key(self, **kw):
+        self.calls.append(("mint_arbiter_key", kw))
+        raise ObservationRefused("/api/fleet/keys: HTTP 403: refused", status=403)
+
+
+def test_the_seat_of_a_refused_key_is_retired_before_the_refusal_is_raised():
+    """GRPH-3214: the seat minted for an arbiter whose key is then refused is revoked, on the
+    wave it was minted on, and the refusal still reaches the cycle."""
+    c = _Minting()
+    with pytest.raises(ObservationRefused) as err:
+        watcher.Minter(c, label="t").arbiter_credentials("GRPH-9", project="core")
+    assert err.value.status == 403
+    assert [t for t, _ in c.calls] == ["register_agent", "mint_enrolment", "mint_arbiter_key",
+                                       "retire_wave"]
+    minted = c.calls[1][1]["wave"]
+    assert c.calls[2][1] == {"seat": "s1", "question": "GRPH-9", "wave": minted,
+                             "project_id": "core"}
+    assert c.calls[3] == ("retire_wave", {"agent_id": "GRPH-A1", "wave": minted})
+
+
+@pytest.mark.parametrize("failure", [
+    client_mod.NotPermitted("this credential may not call 'retire_wave'"),
+    client_mod.ToolFailed("retire_wave", "forbidden", "planner only"),
+    OSError("gone"),
+])
+def test_a_seat_that_cannot_be_retired_never_hides_the_refusal(failure):
+    lines: list[str] = []
+    with pytest.raises(ObservationRefused) as err:
+        watcher.Minter(_Minting(retire=failure), label="t").arbiter_credentials(
+            "GRPH-9", project="core", log=lines.append)
+    assert err.value.status == 403
+    assert len(lines) == 1 and "was not retired" in lines[0]
+
+
+def test_the_reason_a_person_reads_is_the_servers_own_words():
+    exc = ObservationRefused(
+        "/api/fleet/keys: HTTP 403: {...}", status=403,
+        body=json.dumps({"detail": "a key never out-ranks the key that minted it",
+                         "rule_id": "keys.fleet_mint_within_asking_key"}))
+    assert watcher.refusal_reason(exc) == ("a key never out-ranks the key that minted it "
+                                           "(rule keys.fleet_mint_within_asking_key)")
+    # A reply that is not the server's JSON is said as it was raised.
+    assert watcher.refusal_reason(ObservationRefused("boom", status=403, body="<html>")) == "boom"
+
+
+def test_a_refusal_whose_record_did_not_land_is_sent_again_without_another_seat(tmp_path):
+    """GRPH-3214: the person reads the refusal from the recorded try, so a record the server
+    did not take is sent again on later cycles; no seat is minted for it meanwhile."""
+    server = FakeServer(wanted=("GRPH-1",))
+    real, down = server.record, {"on": True}
+
+    def record(**kw):
+        if down["on"]:
+            raise ObservationRefused("tries: HTTP 503", status=503)
+        return real(**kw)
+    server.record = record
+    calls: list[str] = []
+
+    def start(wait, n, v="", **_):
+        calls.append(wait)
+        raise ObservationRefused("/api/fleet/keys: HTTP 403: refused", status=403)
+    for _ in range(2):
+        watcher.cycle_rulings(server, directory=tmp_path, start=start, log=lambda _l: None)
+    assert calls == ["GRPH-1"] and server.recorded == []
+    down["on"] = False
+    for _ in range(3):
+        watcher.cycle_rulings(server, directory=tmp_path, start=start, log=lambda _l: None)
+    assert calls == ["GRPH-1"]
+    assert [r["ended"] for r in server.recorded] == ["failed_to_start"]
+    assert "refused" in server.recorded[0]["detail"]
+
+
+def test_the_ruling_watcher_command_retires_the_seat_and_records_why(tmp_path, monkeypatch):
+    """GRPH-3214, through `gbfleet until --on ruling-wanted` itself: the client the command
+    builds may call `retire_wave`, its `start` retires the seat of a refused key, and the
+    cycle records the server's reason on the question and mints no second seat."""
+    import functools
+
+    import httpx
+
+    from gbfleet import cli
+
+    seen: list[tuple[str, dict]] = []
+    refusal = {"detail": "the asking key does not carry the gate scope the minted key would",
+               "rule_id": "keys.fleet_mint_within_asking_key"}
+
+    def tool(payload: dict, id_: int) -> httpx.Response:
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": id_, "result": {
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+            "structuredContent": payload}})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content) if request.content else {}
+        if path == "/api/fleet/keys":
+            seen.append(("fleet/keys", body))
+            return httpx.Response(403, json=refusal)
+        if path == "/api/projects/core/arbiter":
+            return httpx.Response(200, json={"on": True, "wanted": [
+                {"id": "GRPH-9", "question_version": "v1", "tries": []}]})
+        if path == "/api/projects/core/arbiter/tries":
+            seen.append(("tries", body))
+            return httpx.Response(201, json={"wait": "GRPH-9", "try": body,
+                                             "left_to_person": None})
+        if body.get("method") == "tools/call":
+            name = body["params"]["name"]
+            seen.append((name, body["params"]["arguments"]))
+            if name == "register_agent":
+                return tool({"agent_id": "GRPH-A1", "tools_off_limits": []}, body["id"])
+            if name == "mint_enrolment":
+                return tool({"enrolment_code": "SEAT-1", "seat_id": "s1"}, body["id"])
+            return tool({"revoked": 1}, body["id"])
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
+
+    monkeypatch.setattr(cli, "Graphban", functools.partial(
+        client_mod.Graphban, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(watcher, "state_dir", lambda on: tmp_path / "state")
+    monkeypatch.setenv(watcher.WATCHER_KEY_ENV, WATCHER_KEY)
+    wired: dict = {}
+    monkeypatch.setattr(watcher, "watch", lambda view, **kw: wired.update(kw, view=view))
+    rc = cli.main(["until", "--on", "ruling-wanted", "--project", "core", "--adapter",
+                   "claude:opus", "--server", "http://gb.invalid", "--repo", str(tmp_path),
+                   "--", "mytool", "{prompt}"])
+    assert rc == 0 and wired["event"] == "ruling-wanted"
+    for _ in range(3):
+        assert watcher.cycle_rulings(wired["view"], directory=tmp_path / "state",
+                                     start=wired["start"], log=lambda _l: None) == []
+    names = [n for n, _ in seen]
+    assert names == ["register_agent", "mint_enrolment", "fleet/keys", "retire_wave", "tries"]
+    assert dict(seen)["retire_wave"]["wave"] == dict(seen)["mint_enrolment"]["wave"]
+    tried = dict(seen)["tries"]
+    assert (tried["wait"], tried["ended"], tried["question_version"]) == (
+        "GRPH-9", "failed_to_start", "v1")
+    assert tried["detail"] == ("the server refused the arbiter's key: " + refusal["detail"]
+                               + " (rule keys.fleet_mint_within_asking_key)")
