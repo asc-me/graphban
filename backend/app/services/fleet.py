@@ -7668,6 +7668,10 @@ def mint_fleet_key(db: Session, *, user_id: str, project_id: str, role: str,
         arbiter, bound_question = _arbiter_binding(
             db, project_id=project_id, seat_ref=arbiter_seat, question_ref=question,
             role=role, also=also, user_id=user_id, asking_key=asking_key)
+        # GRPH-3214. An arbiter only recommends: it never builds, signs off or attests, so it
+        # has no use for `gate`. Read and write whoever asks, so a read/write asking key can
+        # mint it while `_check_fleet_mint_within` still holds for every other key.
+        scopes = ["read", "write"]
     if asking_key is not None:
         # Every refusal comes before anything is minted. The owner first: a key from before
         # owners is told to sign in whatever else it asked for.
