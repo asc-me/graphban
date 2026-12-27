@@ -617,3 +617,144 @@ def test_a_symbol_touchpoint_warns_as_its_file():
 
     assert _warning_areas(["pkg/a.py::foo", "pkg/b.py", "web/src/*", "pkg/a.py::foo::bar"]) == [
         "pkg/a.py", "pkg/b.py", "web/src/*", "pkg/a.py::foo::bar"]
+
+
+# ---- GRPH-3206: one load of the open items, without their bodies ------------------------------
+
+def _statements(db):
+    """`with _statements(db) as seen:` collects every statement the engine runs in the block."""
+    from contextlib import contextmanager
+
+    from sqlalchemy import event
+
+    @contextmanager
+    def _collect():
+        seen: list[str] = []
+
+        def hit(conn, cursor, statement, *a, **k):
+            seen.append(" ".join(statement.split()))
+
+        event.listen(db.get_bind(), "before_cursor_execute", hit)
+        try:
+            yield seen
+        finally:
+            event.remove(db.get_bind(), "before_cursor_execute", hit)
+    return _collect()
+
+
+def _open_item_loads(seen: list[str]) -> list[str]:
+    """Statements that list the project's open items: `FROM items` filtered `status != done`."""
+    import re
+
+    return [s for s in seen if re.search(r"\bFROM items\b", s)
+            and re.search(r"items\.status != ", s) and "items.id IN" not in s]
+
+
+def _mixed_project(db, n: int, tag: str):
+    """`n` ready items of every shape `clusters_for_project` treats apart: PRD items, a line
+    fix, an item in review, a held reservation, a blocked dependent, a done blocker."""
+    from datetime import timedelta
+
+    from app.models import Agent, Item
+    from app.services import fleet as fleet_svc
+    from app.services import lines as lines_svc
+    from app.services import prds as prds_svc
+
+    prd = prds_svc.create_prd(db, title=f"P {tag}", project_id="core")
+    try:
+        line_id = lines_svc.create_line(db, "core").id
+    except Exception:  # noqa: BLE001 — the project's one line already exists
+        from app.models import Line
+        line_id = db.query(Line).filter(Line.project_id == "core").first().id
+    made = []
+    for i in range(n):
+        tp = [f"backend/app/m{tag}_{i % 7}.py"] if i % 5 else []
+        made.append(_item(db, f"{tag} item {i}", touchpoints=tp, desc="body " * 400))
+    for i, it in enumerate(made):
+        row = db.get(Item, it.id)
+        row.evidence = [{"kind": "note", "detail": "x" * 2000}]
+        if i % 3 == 0:
+            row.prd_id = prd.id
+        elif i % 3 == 1 and i % 2:
+            row.kind, row.line_id = "fix", line_id
+    db.commit()
+    items_svc.update_item(db, made[1].id, status="review")
+    links_svc.create_link(db, a=made[2].id, b=made[3].id, type_="dependency", project_id="core")
+    done = _item(db, f"{tag} done blocker", touchpoints=["backend/app/done.py"])
+    db.get(Item, done.id).status = "done"  # the row, not the attested path to done
+    db.commit()
+    links_svc.create_link(db, a=made[4].id, b=done.id, type_="dependency", project_id="core")
+    agent = Agent(id=f"CORE-A{tag}", project_id="core", number=3206 + len(tag),
+                  label=tag, active_role="worker")
+    db.add(agent)
+    db.commit()
+    fleet_svc.reserve_areas(db, agent_id=agent.id, item_id=made[6].id,
+                            areas=list(made[6].touchpoints or ["backend/app/held.py"]),
+                            expires_at=items_svc.utcnow() + timedelta(seconds=600),
+                            predicted=False)
+    db.commit()
+    return prd.id, line_id, made
+
+
+def test_clusters_load_the_open_items_once_and_without_their_bodies(db, monkeypatch):
+    """GRPH-3206. `collision_clusters` listed the open items, then `prio.context` listed them
+    again, both with every description and evidence: 20% of a box's API time.
+
+    Sabotage: pass no `items=` to `prio.context` in `clusters_for_project` (two loads), or
+    drop `light=True` there (the bodies come back)."""
+    _no_code_hits(monkeypatch)
+    _mixed_project(db, 12, "once")
+    db.expunge_all()
+    with _statements(db) as seen:
+        collision.clusters_for_project(db, "core")
+    loads = _open_item_loads(seen)
+    assert len(loads) == 1, loads
+    assert "items.evidence" not in loads[0] and "items.description" not in loads[0]
+
+
+def test_clusters_query_count_does_not_grow_with_open_items(db, monkeypatch):
+    """GRPH-3206. Deferring the bodies must not turn one slow select into one per row: the
+    touch-area prediction reads a description, and so does nothing else.
+
+    Sabotage: delete the `load_whole` call in `_areas_for`; the count grows with the items
+    that have no touchpoints."""
+    _no_code_hits(monkeypatch)
+    _mixed_project(db, 10, "small")
+    db.expunge_all()
+    with _statements(db) as small:
+        collision.clusters_for_project(db, "core")
+    _mixed_project(db, 40, "large")
+    db.expunge_all()
+    with _statements(db) as large:
+        collision.clusters_for_project(db, "core")
+    assert len(large) == len(small), (len(small), len(large))
+
+
+def test_clusters_answer_is_unchanged_by_the_single_light_load(db, monkeypatch):
+    """GRPH-3206. Same answer as the two whole loads it replaces, for every scope a drain asks.
+
+    Sabotage: filter the pool with `status == "next"` instead of keeping every open item; the
+    review member and the backlog items drop out of the new answer."""
+    from app.services import prioritization as prio
+
+    _no_code_hits(monkeypatch)
+    prd_id, line_id, _ = _mixed_project(db, 18, "same")
+
+    def answers():
+        out = []
+        for kw in ({}, {"prd_id": prd_id}, {"line_id": line_id}, {"status": "backlog"}):
+            db.expunge_all()
+            out.append(collision.clusters_for_project(db, "core", **kw))
+        return out
+
+    new = answers()
+    real_list, real_ctx = items_svc.list_items, prio.context
+    monkeypatch.setattr(items_svc, "list_items",
+                        lambda *a, light=False, **k: real_list(*a, **k))
+    monkeypatch.setattr(prio, "context",
+                        lambda db_, pid, *, open_only=False, items=None:
+                        real_ctx(db_, pid, open_only=open_only))
+    old = answers()
+    assert new == old
+    assert any(c.get("held_by") for c in new[0]), "the fixture holds a reservation"
+    assert any(len(c["items"]) for c in new[1]) and any(len(c["items"]) for c in new[2])

@@ -184,7 +184,7 @@ def test_the_answers_match_a_partition_over_every_item(db, monkeypatch):
     new = answers()
     real = items_svc.list_items
 
-    def full_then_filter(db, project_id=None, status=None, *, open_only=False):
+    def full_then_filter(db, project_id=None, status=None, *, open_only=False, light=False):
         return [i for i in real(db, project_id, status) if not (open_only and i.status == "done")]
 
     monkeypatch.setattr(items_svc, "list_items", full_then_filter)

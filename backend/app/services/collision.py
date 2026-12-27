@@ -176,7 +176,11 @@ def _areas_for(db: Session, items: list[Item],
     `related_items` does not list the project per item."""
     areas: dict[str, list[str]] = {}
     predicted: dict[str, bool] = {}
-    bare = [it.id for it in items if not it.touchpoints]
+    bare_items = [it for it in items if not it.touchpoints]
+    bare = [it.id for it in bare_items]
+    # A prediction reads the item's description (GRPH-3206): fill the bodies of the items that
+    # need one in one statement per chunk, not one lazy select per row.
+    items_svc.load_whole(db, bare_items)
     pool = clustering.load_pool(db, project_id, linked_to=bare) if bare else None
     index = _symbol_index(db, project_id, items)
     for it in items:
@@ -419,8 +423,21 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     from app.services import prioritization as prio
 
     # GRPH-2970: neither rule below ever keeps a done item, so the query leaves them out.
-    pool = items_svc.list_items(db, project_id=project_id, status=status,
-                                open_only=status is None)
+    # GRPH-3206: the open items are loaded ONCE, without their bodies, and the same list is
+    # the readiness context's below. It was loaded twice, bodies and all: 20% of a box's
+    # API time.
+    open_items = items_svc.list_items(db, project_id=project_id, open_only=True, light=True)
+    if status is None:
+        pool = list(open_items)
+    elif status != "done":
+        pool = [it for it in open_items if it.status == status]
+    else:
+        pool = items_svc.list_items(db, project_id=project_id, status=status, light=True)
+    # The two named readers of a body, filled in one statement per chunk rather than one lazy
+    # select per row: `claimable` (a live claim's evidence, a line item's description) and a
+    # touch-area prediction (the description of an item with no touchpoints).
+    items_svc.load_whole(db, [it for it in pool
+                              if not it.touchpoints or items_svc.claimable_bodies(it)])
     if status is None:
         # GRPH-886: include items in `review`. Reservations are released on the way to review,
         # so what an item there still holds is `_occupy_review_globs`' answer: the paths git
@@ -451,7 +468,7 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     # item is a promise the divvy cannot keep — the seed may be pinned or refused, and the
     # rest of the glob becomes the seed, skip-ahead the DAG. Withholding blocked items from
     # the pool means the partition only contains work that can actually be delegated.
-    ctx = prio.context(db, project_id, open_only=True)
+    ctx = prio.context(db, project_id, open_only=True, items=open_items)
     pool = [it for it in pool if it.status in ("in_progress", "review") or prio.ready(ctx, it)]
     areas, predicted = _areas_for(db, pool, project_id)
     from app.services import fleet as fleet_svc

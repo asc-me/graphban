@@ -39,14 +39,24 @@ class Context:
         return self.by_id.get(item_id) or self.external.get(item_id)
 
 
-def context(db: Session, project_id: str | None, *, open_only: bool = False) -> Context:
+def context(db: Session, project_id: str | None, *, open_only: bool = False,
+            items: list[Item] | None = None) -> Context:
     """`open_only` builds no finished item of this project (GRPH-2970), for a caller that asks
     only about open ones. `blocked_by`, `ready` and `cross_project_waits` answer the
     same for those: a finished same-project blocker blocks nothing, and is absent here instead
     of present and `done`. `dependents` then names only open items, so `unblocks`
-    and `score` can be lower."""
-    items = (items_svc.list_items(db, project_id=project_id, open_only=True) if open_only
-             else items_svc.list_items_done_light(db, project_id))
+    and `score` can be lower.
+
+    `items` is that open list when the caller has already loaded it (GRPH-3206): with
+    `open_only`, every open item of the project, in `list_items` order. `collision_clusters`
+    loaded the open items and then loaded them again here, bodies and all, on every call.
+    Nothing here reads a same-project item's body; a linked project's blocker is loaded
+    whole below."""
+    if items is not None and not open_only:
+        raise ValueError("context(items=...) is the open list: pass open_only=True")
+    if items is None:
+        items = (items_svc.list_items(db, project_id=project_id, open_only=True) if open_only
+                 else items_svc.list_items_done_light(db, project_id))
     by_id = {it.id: it for it in items}
     ctx = Context(items=items, by_id=by_id, now=utcnow())
 

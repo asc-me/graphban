@@ -705,10 +705,17 @@ def _prd_held_by_another_project(db: Session, ref: str, project_id: str) -> str 
 
 
 def list_items(db: Session, project_id: str | None = None, status: str | None = None,
-               *, open_only: bool = False) -> list[Item]:
+               *, open_only: bool = False, light: bool = False) -> list[Item]:
     """`open_only` leaves done items out in the query. A caller that keeps only open work paid
-    for every finished item's body and evidence first (GRPH-2970)."""
+    for every finished item's body and evidence first (GRPH-2970).
+
+    `light` leaves the bodies (evidence, description, bounce reason) unloaded (GRPH-3206), for
+    a caller that reads none of them. One that reads a body on some rows after all should
+    `load_whole` those rows first: reading it row by row is one select per row."""
     stmt = select(Item)
+    if light:
+        stmt = stmt.options(
+            defer(Item.evidence), defer(Item.description), defer(Item.bounce_reason))
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
     if status:
@@ -5251,8 +5258,10 @@ def _is_claimable(it: Item, cutoff) -> bool:
     # GRPH-2637. A live claim waiting on CI for its own push is not handed to a second
     # child. The hold ends with the lease: a holder quiet past `cutoff` is gone, and
     # keeping the item unclaimable then is how a head CI never reports stays stuck.
-    if (awaiting_own_ci(it) and it.claimed_by and it.claimed_at is not None
-            and _aware(it.claimed_at) >= cutoff):
+    # The live claim is asked first (GRPH-3206): `awaiting_own_ci` reads the evidence, and a
+    # caller that listed the items without it then paid one select per unclaimed row.
+    if (it.claimed_by and it.claimed_at is not None
+            and _aware(it.claimed_at) >= cutoff and awaiting_own_ci(it)):
         return False
     stale = it.claimed_by is not None and it.claimed_at is not None and _aware(it.claimed_at) < cutoff
     if stale:
@@ -5270,6 +5279,9 @@ def _is_claimable(it: Item, cutoff) -> bool:
 def claimable(item: Item, *, lease_seconds: int = DEFAULT_LEASE_SECONDS, now=None) -> bool:
     """Could some agent take this item right now? (GRPH-397)
 
+    Bodies read (GRPH-3206): the evidence of an item with a live claim, and the description
+    of an unclaimed line item. `claimable_bodies` names those rows for a light-listed pool.
+
     Public because the answer must be the SAME everywhere it is asked, and it was not: this
     predicate governed `claim_next`, while `clusters_for_project` decided the divvy's pool with
     its own rule — `status in ("backlog", "next")`. An item whose holder died stays
@@ -5282,6 +5294,11 @@ def claimable(item: Item, *, lease_seconds: int = DEFAULT_LEASE_SECONDS, now=Non
     """
     cutoff = (now or utcnow()) - timedelta(seconds=lease_seconds)
     return _is_claimable(item, cutoff)
+
+
+def claimable_bodies(item: Item) -> bool:
+    """Whether `claimable` may read this item's evidence or description (GRPH-3206)."""
+    return bool(item.claimed_by or item.line_id)
 
 
 def _ready_candidates(db: Session, project_id: str | None, lease_seconds: int) -> list[Item]:

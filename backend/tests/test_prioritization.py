@@ -244,3 +244,43 @@ def test_mcp_get_backlog_carries_priority_metadata(client, auth):
     assert "total" in bl and bl["results"]
     top = bl["results"][0]
     assert {"ready", "blocked_by", "unblocks", "votes", "score"} <= set(top)
+
+
+def test_context_takes_the_open_items_the_caller_already_loaded(client, auth):
+    """GRPH-3206. `collision_clusters` listed the open items and `context` listed them again.
+    Given the list, `context` lists no items of its own and answers the same.
+
+    Sabotage: ignore `items` in `context` (always list); the statement count below fails."""
+    import pytest
+    from sqlalchemy import event
+
+    from app.services import links as links_svc
+
+    client.post("/api/projects", json={"name": "Prio"}, headers=auth)
+    db = SessionLocal()
+    try:
+        dep = _mk(db, "first", status="backlog")
+        blocked = _mk(db, "second")
+        links_svc.create_link(db, a=blocked.id, b=dep.id, type_="dependency", project_id="prio")
+        given = items_svc.list_items(db, project_id="prio", open_only=True, light=True)
+        seen: list[str] = []
+
+        def hit(conn, cursor, statement, *a, **k):
+            seen.append(statement)
+
+        event.listen(db.get_bind(), "before_cursor_execute", hit)
+        try:
+            ctx = prio.context(db, "prio", open_only=True, items=given)
+        finally:
+            event.remove(db.get_bind(), "before_cursor_execute", hit)
+        listed = [s for s in seen if "FROM items" in s and "items.status !=" in s
+                  and "items.id IN" not in s]
+        assert listed == []
+        whole = prio.context(db, "prio", open_only=True)
+        assert ctx.items is given and [i.id for i in whole.items] == [i.id for i in given]
+        assert prio.blocked_by(ctx, blocked) == prio.blocked_by(whole, blocked) == [dep.id]
+        assert prio.ready(ctx, dep) and not prio.ready(ctx, blocked)
+        with pytest.raises(ValueError):
+            prio.context(db, "prio", items=given)
+    finally:
+        db.close()
