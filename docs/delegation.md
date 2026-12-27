@@ -209,7 +209,20 @@ reviewer's bounce, or a block on the work itself — escalates (`cheap` → `fro
 `frontier` or `s` → `s`). A lost lease (`released`), a gbfleet delivery bounce (CI red,
 conflict with the base, no PR / no commits beyond the base), and a stale-base block keep
 the tier that was asked, basis `previous`. The bounce class is the stored
-`failure_class` (`work` or `delivery`), not a match on the reason prose. `needs_tier`,
+`failure_class` (`work` or `delivery`), not a match on the reason prose.
+
+Repeated red CI is the exception (GRPH-3210). After red CI on two different heads at the
+same tier, each naming a failing test, the brief suggests the next tier up with basis
+`red_ci` and lists the heads in `red_heads`; a delegation that follows it stores `red_ci` as
+its `tier_basis`. gbfleet marks such a head on the first line of its bounce, or of the note
+that reopens a later red head without a bounce, and the server keeps the mark on the attempt
+that built it. A job that was killed or hit a time limit, a conflict with the base, a
+third-party check, and a red that names no test (a scan, a type error) are not marked and do
+not count. Neither does a red on a head already signed off (`merge.reopen_on_red`). The new
+tier starts its own count, `s` has no tier above it, and these reds spend no capped `s`
+attempt. A `needs_tier` bounce and the drain's `--request` or lane tier still win.
+
+`needs_tier`,
 the `tier:s` planner mark, and `stale_base` keep their earlier behaviour. An item with
 two finished `s` delegations, neither signed off, gets no third delegation: `delegate`
 refuses, names the cap and both attempts, and parks the item on a `wait:decision` that

@@ -2537,12 +2537,20 @@ def _step_timed_out(log: str) -> str:
     return ""
 
 
-def failed_test_summary(repo: Path, branch: str) -> str:
+#: A summary line that names a test: pytest `FAILED`/`ERROR`, or vitest `FAIL`. A tally or a
+#: tsc `error TS` line does not.
+_NAMES_A_TEST = re.compile(r"^(?:FAILED|ERROR|FAIL)\s+\S", re.M)
+
+
+def failed_test_summary(repo: Path, branch: str, named: list[str] | None = None) -> str:
     """The failing tests of `branch`'s red CI jobs, or why they could not be read (GRPH-1458).
 
     `gh` works here (the planner's machine) and not in a child's sandbox, so the cause is read
     once, now, and travels in the note. A bare job name is never the whole answer: when the
     log cannot be read the summary says so.
+
+    `named`, when given, is filled with each job that ran to its end and named a failing test
+    (GRPH-3210). A job that was killed or hit a time limit is left out whatever it printed.
     """
     from . import propose
     not_failed = propose._PASSING | propose._RUNNING
@@ -2578,6 +2586,8 @@ def failed_test_summary(repo: Path, branch: str) -> str:
         bounded = _step_timed_out(got.stdout or "")
         if body:
             parts.append(f"{name}:\n{body}")
+            if named is not None and not killed and not bounded and _NAMES_A_TEST.search(body):
+                named.append(name)
         elif bounded:
             # GRPH-3177: where the run was stuck comes before the tail, which seldom says.
             step = _failed_step_from_log(got.stdout or "")
@@ -2656,14 +2666,23 @@ def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = 
 REVIEW_CI_RED = "gbfleet.review_ci_red"
 
 
+def red_head_mark(head: str) -> str:
+    """The mark the server counts towards the next tier up (GRPH-3210).
+
+    `delegation.RED_HEAD_MARK` in the backend reads this exact text on the note's first line.
+    """
+    return f"[gbfleet red head {head[:12]} names a failing test]"
+
+
 def ci_red_reopen_note(head: str, job: str, tests: str = "", *, standing: str = "",
-                       compared: str = "") -> str:
+                       compared: str = "", named: bool = False) -> str:
     """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471).
 
     `standing` is the item's bounce reason when this note is a hold and not a bounce
     (GRPH-2920). The note then names it (`warm.hold_mark`), before the test names so a cut
     note keeps it: the next spawn reads from that whether the hold or the bounce came last.
     `compared` names the heads the red one was compared with (`_compared_heads`).
+    `named` says a job that ran to its end named a failing test, so the head is marked.
     """
     lead = (f"{REVIEW_CI_RED}: CI red at {head[:12]} — failing check: {job}. "
             "gbfleet held review until the branch is green; fix on the branch, then move "
@@ -2672,14 +2691,17 @@ def ci_red_reopen_note(head: str, job: str, tests: str = "", *, standing: str = 
         lead = f"{lead} {compared}"
     if standing:
         lead = f"{lead} {warm_mod.hold_mark(standing)}"
+    if named and head:
+        lead = f"{lead} {red_head_mark(head)}"
     if tests:
         return f"{lead}\nFailing tests:\n{tests}"
     return lead
 
 
-def ci_red_blocker(head: str, job: str, tests: str = "", *, compared: str = "") -> str:
+def ci_red_blocker(head: str, job: str, tests: str = "", *, compared: str = "",
+                   named: bool = False) -> str:
     """Legacy name for the prose in a red-CI reopen note (GRPH-1392, GRPH-1471)."""
-    return ci_red_reopen_note(head, job, tests, compared=compared)
+    return ci_red_reopen_note(head, job, tests, compared=compared, named=named)
 
 
 #: The prefix `bounce_reason` carries when `_return_or_block_ci_red` sent the row back.
@@ -2708,8 +2730,9 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
     if str(reason or "").startswith(CI_RED_BOUNCE):
         return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch,
                              standing=str(reason), compared=compared)
-    tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    blocker = ci_red_blocker(head, job, tests, compared=compared)
+    named: list[str] = []
+    tests = failed_test_summary(repo, branch, named) if repo is not None and branch else ""
+    blocker = ci_red_blocker(head, job, tests, compared=compared, named=bool(named))
     args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {blocker}",
                   "failure_class": "delivery"}
     if agent_id:
@@ -2735,8 +2758,10 @@ def _block_ci_red(planner: Graphban, item: str, head: str, job: str, agent_id: s
     `standing` is the bounce reason the item carried when this hold was decided
     (GRPH-2920); the note names it so the next spawn is told the hold, not that bounce.
     """
-    tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    note = ci_red_reopen_note(head, job, tests, standing=standing, compared=compared)
+    named: list[str] = []
+    tests = failed_test_summary(repo, branch, named) if repo is not None and branch else ""
+    note = ci_red_reopen_note(head, job, tests, standing=standing, compared=compared,
+                              named=bool(named))
     args: dict = {
         "id": item,
         "status": "next",
