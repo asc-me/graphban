@@ -39,6 +39,7 @@ import contextvars
 import copy
 import fnmatch
 import logging
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -62,9 +63,9 @@ LANES = ("frontend", "backend", "mixed")
 #: Ordered: `cheap < frontier < s` (GRPH-P118). `s` is above frontier — Fable, Sol, high effort.
 TIERS = ("cheap", "frontier", "s")
 #: What sent a delegation to `s` (GRPH-P118): a frontier attempt that failed, or a planner who
-#: asked for it. Never `decider` or `holdout` — the scorer does not choose S, so the savings
+#: asked for it, or repeated red CI at frontier (`red_ci`, GRPH-3210). Never `decider` or `holdout` — the scorer does not choose S, so the savings
 #: report (GRPH-P117), which counts those two, never counts an S attempt.
-S_BASES = ("escalation", "planner")
+S_BASES = ("escalation", "planner", "red_ci")
 #: The tag a planner puts on an item it knows is S-class work (GRPH-P118): its first
 #: delegation suggests `s` with basis `planner`, and the tier scorer is not asked.
 S_TAG = "tier:s"
@@ -74,9 +75,6 @@ S_TAG = "tier:s"
 #: Owner decision 2026-12-23: S retries are capped at 2 finished unsigned attempts per item.
 #: Only attempts that failed on the work count toward that cap (GRPH-2902).
 ESCALATES_TO_S = ("frontier", "s")
-#: Outcomes that can escalate. `released` is not among them (GRPH-2786). A bounce
-#: escalates only when `failure_class` is not `delivery`.
-FAILED_OUTCOMES = ("bounced", "blocked")
 FAILURE_WORK = "work"
 FAILURE_DELIVERY = "delivery"
 FAILURE_CLASSES = (FAILURE_WORK, FAILURE_DELIVERY)
@@ -85,6 +83,21 @@ S_ATTEMPT_CAP = 2
 S_CAP_FIELD = "s_attempt_cap"
 #: The one option on the cap wait. Any answer lifts the cap for the attempts it listed.
 S_CAP_ALLOW = f"allow {S_ATTEMPT_CAP} more S attempts"
+#: GRPH-3210. Red CI verdicts on this many different heads, each naming a failing test, while
+#: the item ran at one tier ask for the next tier up. One red head does not.
+RED_HEADS_TO_RAISE = 2
+#: The basis of that suggestion, stored as `Delegation.tier_basis` when it is followed.
+RED_CI_BASIS = "red_ci"
+#: The mark gbfleet writes on the first line of a red-CI bounce or hold note, only when a job
+#: that ran to its end named a failing test (`gbfleet.until_merge.red_head_mark`). A killed
+#: job, a conflict and a third-party check carry no mark, so they never count.
+RED_HEAD_MARK = re.compile(r"\[gbfleet red head ([0-9a-f]{7,40}) names a failing test\]")
+#: The server's own red-CI bounce (`fleet.bounce_on_red_hold`), whose reason is CI's receipt.
+_RED_HOLD_HEAD = re.compile(r"gbfleet CI red: suite_green failed at ([0-9a-f]{7,40}), ")
+#: What CI's receipt says when it names the failing tests (`fleet.CI_RED_CAUSE_MARKS`).
+_RED_HOLD_NAMES = "first failing tests: "
+#: The start of the note gbfleet writes when a later red head reopens the item unbounced.
+RED_HOLD_NOTE = "gbfleet.review_ci_red:"
 #: GRPH-2778. The drain handed the child a base from before the dependency merged, and
 #: the child blocked asking for a re-cut. That is the drain's stale slot, not a failed
 #: attempt: it is recorded, and it does not escalate the next tier.
@@ -399,6 +412,34 @@ def _decider_failed_recently(asked: tuple[str, str, str]) -> bool:
         return asked in _decider_failures
 
 
+def red_heads(text: str) -> set[str]:
+    """The heads a red-CI record says failed a NAMED test, as 12-digit prefixes (GRPH-3210).
+
+    Only the first line is read. gbfleet writes the mark there and the tests' own output on
+    the lines after it, so a log that prints a mark cannot add a head."""
+    first = (text or "").split("\n", 1)[0]
+    heads = {h[:12] for h in RED_HEAD_MARK.findall(first)}
+    held = _RED_HOLD_HEAD.search(first)
+    if held and _RED_HOLD_NAMES in first:
+        heads.add(held.group(1)[:12])
+    return heads
+
+
+def _red_heads_at_tier(db: Session, item: Item, previous: Delegation) -> set[str]:
+    """Distinct red heads recorded since the item started running at `previous`'s tier.
+
+    An attempt at another tier ends the run, so the reds that raised the tier are not counted
+    again at the new one. A delegation nobody claimed built nothing and is passed over."""
+    heads: set[str] = set()
+    for row in reversed(attempts_for(db, item)):
+        if not row.agent_id:
+            continue
+        if row.requested_tier != previous.requested_tier:
+            break
+        heads |= red_heads(row.bounce_reason)
+    return heads
+
+
 def _first_delegation_tier_basis(db: Session, item: Item,
                                  tier: str) -> tuple[str | None, str | None]:
     """(basis, head): `decider` or `holdout` when this is the item's first delegation ever and the tier the
@@ -410,12 +451,13 @@ def _first_delegation_tier_basis(db: Session, item: Item,
     lookup, not a second decide, when the brief already asked. `head` is the scorer head that
     routed it (GRPH-2315); (None, None) when the decider did not route it.
 
-    An `s` delegation always records a basis, `escalation` or `planner` (GRPH-P118), and
+    A later delegation records `red_ci` when it follows the brief's raise for repeated red CI
+    (GRPH-3210). An `s` delegation always records a basis, one of `S_BASES` (GRPH-P118), and
     never `decider` or `holdout`: the scorer does not choose S."""
     if tier == "s":
         return _s_tier_basis(db, item), None
     if db.scalar(select(Delegation.id).where(Delegation.item_id == item.id).limit(1)):
-        return None, None
+        return (RED_CI_BASIS if _raised_by_red_ci(db, item, tier) else None), None
     suggested = tier_for(None, _fleet().bounce_needs_tier(item), db=db, item=item)
     if suggested.get("basis") in ("decider", "holdout") and suggested.get("value") == tier:
         return suggested["basis"], (suggested.get("head") or None)
@@ -424,7 +466,8 @@ def _first_delegation_tier_basis(db: Session, item: Item,
 
 def _s_tier_basis(db: Session, item: Item) -> str:
     """`escalation` when the item's latest FINISHED attempt was a frontier or S one that
-    failed on the work (a reviewer bounce or a block); else `planner` — whoever asked for S
+    failed on the work (a reviewer bounce or a block); `red_ci` when repeated red CI at
+    frontier is what the brief raised it for (GRPH-3210); else `planner` — whoever asked for S
     without that history chose it (GRPH-P118). A lost lease and a delivery bounce are not
     work failures (GRPH-2786). Rows with no outcome (withdrawn, superseded, expired, open)
     taught nothing, so a re-delegation after a withdraw still reads the failure behind it."""
@@ -437,7 +480,18 @@ def _s_tier_basis(db: Session, item: Item) -> str:
     ).order_by(Delegation.created_at.desc(), Delegation.id.desc()).limit(1)).first()
     if last is not None and last.requested_tier in ESCALATES_TO_S and _work_failure(last):
         return "escalation"
+    if _raised_by_red_ci(db, item, "s"):
+        return RED_CI_BASIS
     return "planner"
+
+
+def _raised_by_red_ci(db: Session, item: Item, tier: str) -> bool:
+    """Whether the brief suggests `tier` for this item because of repeated red CI."""
+    history = attempts_for(db, item)
+    if not history:
+        return False
+    suggested = tier_for(history[-1], _fleet().bounce_needs_tier(item), db=db, item=item)
+    return suggested["value"] == tier and suggested["basis"] == RED_CI_BASIS
 
 
 def marked_s(item: Item | None) -> bool:
@@ -454,7 +508,9 @@ def tier_for(previous: Delegation | None, needs: str | None = None, *,
     decider (GRPH-P105 D3) after `needs` and the failure rule, and before the default.
     A prior work failure (a reviewer bounce or a block on the work) suggests one tier up.
     A lost lease, a delivery bounce, a stale-base block, and any other prior attempt
-    (withdrawn, superseded, expired) suggest what was asked last time.
+    (withdrawn, superseded, expired) suggest what was asked last time, unless CI was red on
+    `RED_HEADS_TO_RAISE` different heads at that tier, each naming a failing test: then one
+    tier up, basis `red_ci`, with the heads in `red_heads` (GRPH-3210). `s` has no tier up.
 
     `needs` is the tier the last bounce NAMED (GRPH-933). It outranks every inference, and its
     basis is `needs_tier` so a harness can tell a reviewer's statement from a suggestion.
@@ -475,19 +531,18 @@ def tier_for(previous: Delegation | None, needs: str | None = None, *,
             if suggested is not None:
                 return suggested
         return {"value": "cheap", "basis": "none"}
-    if previous.outcome == STALE_BASE_OUTCOME:
-        # The drain's stale cut. Same tier again; nothing was learned about the work.
-        return {"value": previous.requested_tier, "basis": "previous"}
-    if previous.outcome == "released":
-        # A crash or a handed-back lease says nothing about the work (GRPH-2786).
-        return {"value": previous.requested_tier, "basis": "previous"}
-    if previous.outcome == "bounced" and previous.failure_class == FAILURE_DELIVERY:
-        # gbfleet delivery bounce, keyed on the stored class, not the reason prose.
-        return {"value": previous.requested_tier, "basis": "previous"}
-    if previous.outcome in FAILED_OUTCOMES:
+    if _work_failure(previous):
         if previous.requested_tier in ESCALATES_TO_S:
             return {"value": "s", "basis": "escalation"}
         return {"value": "frontier", "basis": previous.outcome}
+    # The rest say nothing about the work on their own: the drain's stale cut, a crash or a
+    # handed-back lease (GRPH-2786), a delivery bounce (the stored class, not the reason
+    # prose), a withdrawn or expired spawn. Same tier again, unless red CI keeps naming tests.
+    if db is not None and item is not None and previous.requested_tier in TIERS[:-1]:
+        heads = _red_heads_at_tier(db, item, previous)
+        if len(heads) >= RED_HEADS_TO_RAISE:
+            return {"value": TIERS[TIERS.index(previous.requested_tier) + 1],
+                    "basis": RED_CI_BASIS, "red_heads": sorted(heads)}
     return {"value": previous.requested_tier, "basis": "previous"}
 
 
@@ -2052,6 +2107,36 @@ def on_claim(db: Session, item: Item, claimant_id: str) -> None:
         db.rollback()
 
 
+def _with_red_heads(text: str, heads: set[str]) -> str:
+    """`text` with a mark at its start for each head it does not already name."""
+    marks = [f"[gbfleet red head {h} names a failing test]"
+             for h in sorted(heads - red_heads(text))]
+    return " ".join([*marks, text]).strip()
+
+
+def on_red_hold(db: Session, item: Item, evidence: list | None) -> None:
+    """Record a red head that reopened the item without a bounce (GRPH-3210).
+
+    gbfleet bounces the first red head and only reopens the item for a later one, leaving a
+    note. Evidence says nothing about which attempt built the head, so the mark is copied to
+    the item's latest claimed delegation here, while that is still the attempt that built it.
+    The attempt's outcome is left alone. Flushes; the caller's transaction commits.
+    """
+    heads: set[str] = set()
+    for ev in evidence or []:
+        detail = str(ev.get("detail") or "") if isinstance(ev, dict) else ""
+        if detail.startswith(RED_HOLD_NOTE):
+            heads |= red_heads(detail)
+    if not heads:
+        return
+    row = db.scalars(select(Delegation).where(
+        Delegation.item_id == item.id, Delegation.agent_id.is_not(None),
+    ).order_by(Delegation.created_at.desc(), Delegation.id.desc()).limit(1)).first()
+    if row is not None:
+        row.bounce_reason = _with_red_heads(row.bounce_reason or "", heads)
+        db.flush()
+
+
 def on_outcome(db: Session, item: Item, outcome: str, *,
                failure_class: str | None = None,
                bounce_reason: str | None = None) -> None:
@@ -2082,7 +2167,8 @@ def on_outcome(db: Session, item: Item, outcome: str, *,
                 row.finished_at = now
                 row.failure_class = stored_class
                 if stored_reason:
-                    row.bounce_reason = stored_reason
+                    row.bounce_reason = _with_red_heads(
+                        stored_reason, red_heads(row.bounce_reason))
                 finished.append(row)
         db.flush()
         # PRD-38 D1: the attempt record is derived HERE, at the event, for the same reason
