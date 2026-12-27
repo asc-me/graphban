@@ -2366,6 +2366,10 @@ def _rotate_logs(log_dir: Path, keep: int = EARLIER_LOGS_KEPT) -> None:
 _BLOCKER_KEY = re.compile(
     r"(?<![\w/.-])([A-Za-z][A-Za-z0-9]{1,3}-[RrPpAaLl]?\d+)(?![\w/.-])"
 )
+#: The keys above that name a request, a PRD, an agent or a line. The letter is the server's
+#: (`tagging.KIND_LETTER`), and an item's key has none, so `get_item_details` can only answer
+#: `not_found` for these. `PRD-10` is not one: `PRD` is also a legal project tag.
+_NOT_AN_ITEM_KEY = re.compile(r"-[RPAL]\d+\Z", re.IGNORECASE)
 _PERSON_OR_DECISION = re.compile(r"\b(?:person|human|decision)\b", re.IGNORECASE)
 _BLOCKING_FIX_SUFFIX = ": blocking fix filed on this item"
 _WAIT_TAGS = frozenset({
@@ -2564,12 +2568,26 @@ def _dependency_landed(item: dict) -> bool:
     return not _names_open_pr(item)
 
 
+def _names_no_item(client: Graphban, key: str) -> bool:
+    """`key` is known not to be an item without asking: by its form, or because the server
+    said `not_found` within `item_cache.ABSENT_S` (GRPH-3205). False means ask."""
+    if _NOT_AN_ITEM_KEY.search(key):
+        return True
+    held = getattr(client, "item_cache", None)
+    return (isinstance(held, item_cache.ItemCache)
+            and held.absent(str(getattr(client, "project_id", "") or ""), key))
+
+
 def _named_item(client: Graphban, key: str, cache: dict[str, dict | None]) -> dict | None:
     if key in cache:
         return cache[key]
     try:
         got = client.call("get_item_details", id=key) or {}
-    except (ToolFailed, NotPermitted, ServerUnreachable):
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        held = getattr(client, "item_cache", None)
+        if (isinstance(exc, ToolFailed) and exc.code == "not_found"
+                and isinstance(held, item_cache.ItemCache)):
+            held.note_absent(str(getattr(client, "project_id", "") or ""), key)
         cache[key] = None
         return None
     cache[key] = got if isinstance(got, dict) else None
@@ -2667,6 +2685,10 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
     item is done and landed, and at least one is in a project this one
     live-links to. A gone link is not that link. A same-project hold is not
     that hold. Links that were not read are not a reason to clear.
+
+    A name that is not an item (a PRD, an agent, a key nobody filed) is
+    unresolved, so its blocker stays, and it is not looked up again each pass
+    (GRPH-3205).
     """
     allowed = getattr(client, "allowed", ())
     if "update_item" not in allowed or "search_items" not in allowed:
@@ -2700,6 +2722,10 @@ def clear_stale_blockers(client: Graphban, *, prd: str | None = None) -> list[st
                 continue
             keys = blocker_item_keys(text)
             if not keys:
+                continue
+            # One name that is no item keeps the blocker, whatever the others say, so none
+            # of them is read. These lookups were 16% of a box's API calls (GRPH-3205).
+            if any(_names_no_item(client, key) for key in keys):
                 continue
             named = [_named_item(client, key, named_items) for key in keys]
             # An open PR is not on the base. Clearing on `done` alone is how a
