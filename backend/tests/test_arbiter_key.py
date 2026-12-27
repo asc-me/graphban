@@ -22,6 +22,7 @@ own question, and `test_a_party_to_the_question_cannot_recommend` fails.
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import select
 
 from app.models import ApiKey, Item
 
@@ -453,3 +454,40 @@ def test_other_keys_get_context_carries_no_preamble(client, watcher_key, proj, d
 def test_the_arbiter_key_still_cannot_read_documents(client, bound):
     _refused(client, bound["key"], "get_document", {"id": "x"})
     _refused(client, bound["key"], "search_docs", {"query": "x"})
+
+
+def test_an_arbiter_key_never_carries_gate_and_a_read_write_key_mints_it(
+        client, auth, proj, bound, db):
+    """GRPH-3214: the arbiter only recommends, so it holds read and write, whoever asks."""
+    # Asking key with gate: the minted arbiter key still has no gate.
+    row = db.scalars(select(ApiKey).where(ApiKey.arbiter_seat_id.is_not(None))).first()
+    assert row is not None and sorted(row.scopes) == ["read", "write"]
+    # Asking key with read and write only: mints it too.
+    rw = client.post("/api/api-keys", json={"name": "rw", "project_id": proj,
+                     "scopes": ["read", "write"]}, headers=auth).json()["plaintext"]
+    planner = _ok(client, rw, "register_agent",
+                  {"label": "planner2", "role_hint": "planner"})["agent_id"]
+    seat_id, code = _seat(client, rw, planner)
+    r = _mint(client, proj, seat_id=seat_id, question=bound["wait"], key=rw)
+    assert r.status_code == 201, r.text
+    assert sorted(db.get(ApiKey, r.json()["id"]).scopes) == ["read", "write"]
+    # ...and that key registers on its seat and records a recommendation on its question.
+    minted = {"key": r.json()["plaintext"], "code": code}
+    me = _register(client, minted)
+    out = _ok(client, minted["key"], "recommend_ruling",
+              _recommend(client, minted["key"], me, bound["wait"]))
+    assert out["ruling"]["agent_id"] == me
+    # A signed-in person asking, for a seat that person issued, gets the same two scopes.
+    from app.models import Enrolment
+
+    seat_id, _code = _seat(client, rw, planner)
+    db.get(Enrolment, seat_id).issued_by = db.get(ApiKey, r.json()["id"]).user_id
+    db.commit()
+    r = _mint(client, proj, seat_id=seat_id, question=bound["wait"], headers=auth)
+    assert r.status_code == 201, r.text
+    assert sorted(db.get(ApiKey, r.json()["id"]).scopes) == ["read", "write"]
+    # An ordinary worker key asked for by a read/write key is still refused.
+    r = client.post("/api/fleet/keys", json={"project_id": proj, "role": "worker"},
+                    headers={"X-API-Key": rw})
+    assert r.status_code == 403, r.text
+    assert "fleet_mint_within_asking_key" in r.text or "gate" in r.text

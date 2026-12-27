@@ -488,7 +488,14 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0335"]
+    # GRPH-3208: the head is DERIVED from the versions directory, so a new migration
+    # does not edit this test. One head, the newest numbered file, every revision on
+    # the one before it: two branches that both add the next number fail here.
+    newest = max(p.name[:4] for p in (_BACKEND / "alembic" / "versions").glob("[0-9][0-9][0-9][0-9]_*.py"))
+    assert script.get_heads() == [newest]
+    for rev in script.walk_revisions():
+        if rev.down_revision is not None:
+            assert rev.down_revision == f"{int(rev.revision) - 1:04d}", rev.revision
     assert script.get_revision("0335").down_revision == "0334"  # GRPH-3186, scan_inventory
     assert script.get_revision("0334").down_revision == "0333"  # GRPH-2727, item reach acknowledgement
     assert script.get_revision("0333").down_revision == "0332"  # GRPH-3185, secrets_scan_state
