@@ -33,12 +33,14 @@ import hashlib
 import json
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import CodeRef, CodeScan, Item, ScanFinding
+from app import tagging
+from app.models import CodeRef, CodeScan, Item, Project, ScanFinding
 from app.services import code_graph as code_svc
 from app.services import scan_inventory as inventory_svc
 from app.services import scan_topology as topo_svc
@@ -1036,11 +1038,20 @@ def _coverage_not_computable() -> dict:
     }
 
 
-def _coverage_category(db: Session, project_id: str, prefix: str, head_sha: str) -> dict:
-    """Built-in: code-graph health rolled to this component path."""
-    h = code_svc.health(db, project_id, limit=80)
+def _coverage_category(
+    db: Session, project_id: str, prefix: str, head_sha: str, *,
+    nodes: list | None = None, claims: dict | None = None,
+) -> dict:
+    """Built-in: code-graph health rolled to this component path.
+
+    `nodes` (`code_graph.node_facts`) and `claims` (`_graph_claims`) are the project's, the
+    same for every component; without them they are read here."""
+    if nodes is None:
+        nodes = code_svc.node_facts(db, project_id)
+    if claims is None:
+        claims = _graph_claims(nodes, _open(_overlay_items(db, project_id)))
     findings: list[dict] = []
-    if not h.get("ever_described"):
+    if not nodes:
         return {
             "state": "never_scanned",
             "scanner": "code-graph health",
@@ -1050,7 +1061,7 @@ def _coverage_category(db: Session, project_id: str, prefix: str, head_sha: str)
             "findings": [],
             "note": "No describe_code pass has run — coverage cannot be judged.",
         }
-    for row in h.get("stale_but_claimed") or []:
+    for row in claims["stale_but_claimed"]:
         paths = [p for p in (row.get("paths") or []) if _under(prefix, p)]
         if paths or _under(prefix, row.get("area") or ""):
             findings.append({
@@ -1063,7 +1074,7 @@ def _coverage_category(db: Session, project_id: str, prefix: str, head_sha: str)
                 "link_kind": "item",
                 "link_ref": row.get("item"),
             })
-    for row in h.get("unresolvable") or []:
+    for row in claims["unresolvable"]:
         area = row.get("area") or ""
         if _under(prefix, area) or any(_under(prefix, a) for a in [area]):
             findings.append({
@@ -1077,7 +1088,7 @@ def _coverage_category(db: Session, project_id: str, prefix: str, head_sha: str)
                 "link_ref": (row.get("items") or [None])[0],
             })
     # Freshness of described nodes under this prefix.
-    nodes = [n for n in code_svc.list_nodes(db, project_id) if _under(prefix, n.path)]
+    nodes = [n for n in nodes if _under(prefix, n.path)]
     if not nodes:
         return {
             "state": "never_scanned",
@@ -1135,17 +1146,20 @@ def _touches_component(touchpoint: str, prefix: str) -> bool:
     return False
 
 
-def _work_category(db: Session, project_id: str, prefix: str) -> dict:
+def _code_refs(db: Session, project_id: str) -> list:
+    """The project's code refs, in the order of their unique key so a cell lists them the
+    same way on every read and engine."""
+    return list(db.execute(
+        select(CodeRef.ref_type, CodeRef.ref_id, CodeRef.path, CodeRef.relation)
+        .where(CodeRef.project_id == project_id)
+        .order_by(CodeRef.ref_type, CodeRef.ref_id, CodeRef.path, CodeRef.relation)
+    ).all())
+
+
+def _work_category(prefix: str, refs: list, open_items: dict[str, OverlayItem]) -> dict:
     """Built-in: open CodeRefs + open items whose touchpoints hit this component."""
     findings: list[dict] = []
     seen: set[str] = set()
-    refs = list(db.scalars(
-        select(CodeRef).where(CodeRef.project_id == project_id)
-    ).all())
-    open_items = {
-        it.key: it for it in items_list(db, project_id)
-        if it.status not in ("done",)
-    }
     for ref in refs:
         if not _under(prefix, ref.path):
             continue
@@ -1202,9 +1216,63 @@ def _work_category(db: Session, project_id: str, prefix: str) -> dict:
     }
 
 
-def items_list(db: Session, project_id: str) -> list[Item]:
-    from app.services import items as items_svc
-    return items_svc.list_items(db, project_id=project_id)
+@dataclass(frozen=True)
+class OverlayItem:
+    """What the overlay reads of an item (GRPH-3196): not its text, and evidence only where
+    `recency` is set."""
+
+    key: str
+    status: str
+    tags: list | None
+    touchpoints: list | None
+    updated_at: datetime | None
+    evidence: list | None
+    #: 1 = the most recently updated done item. None outside the newest `KNOWN_COMMIT_ITEMS`.
+    recency: int | None
+
+
+def _overlay_items(db: Session, project_id: str) -> list[OverlayItem]:
+    """Every item of the project in tracker order, in one read.
+
+    Evidence is most of an item's size, and only the newest done items' is used (the commits
+    seen on the default branch), so the query leaves the rest out."""
+    from app.services import stack as stack_svc
+
+    rank = func.row_number().over(
+        partition_by=Item.status, order_by=Item.updated_at.desc())
+    recent = and_(Item.status == "done", rank <= stack_svc.KNOWN_COMMIT_ITEMS)
+    rows = db.execute(
+        select(
+            Item.number, Item.status, Item.tags, Item.touchpoints, Item.updated_at,
+            case((recent, Item.evidence)).label("evidence"),
+            case((recent, rank)).label("recency"),
+            Project.tag,
+        ).join(Project, Project.id == Item.project_id)
+        .where(Item.project_id == project_id)
+        .order_by(Item.sort_order.asc(), Item.created_at.desc())
+    ).all()
+    return [
+        OverlayItem(
+            key=tagging.render(r.tag, "item", r.number), status=r.status, tags=r.tags,
+            touchpoints=r.touchpoints, updated_at=r.updated_at, evidence=r.evidence,
+            recency=r.recency,
+        )
+        for r in rows
+    ]
+
+
+def _open(items: list[OverlayItem]) -> list[OverlayItem]:
+    return [it for it in items if it.status != "done"]
+
+
+#: Rows of each kind of graph claim the coverage cells consider.
+_CLAIM_ROWS = 80
+
+
+def _graph_claims(nodes: list, open_items: list[OverlayItem]) -> dict:
+    """The stale and unresolvable touchpoints of open work, over the whole project."""
+    claims = code_svc.touchpoint_health(nodes, open_items)
+    return {k: claims[k][:_CLAIM_ROWS] for k in ("stale_but_claimed", "unresolvable")}
 
 
 def scan_status(
@@ -1590,10 +1658,10 @@ def _roll_component(
     }
 
 
-def _filed_items(db: Session, project_id: str) -> dict[str, str]:
+def _filed_items(items: list[OverlayItem]) -> dict[str, str]:
     """filed-key tag → item key, for every item the overlay has already filed."""
     out: dict[str, str] = {}
-    for it in items_list(db, project_id):
+    for it in items:
         for t in it.tags or []:
             if isinstance(t, str) and t.startswith(FILED_TAG_PREFIX):
                 out.setdefault(t, it.key)
@@ -1629,14 +1697,25 @@ def _attach_offers(
 
 
 def component_health(db: Session, project_id: str, *, head_sha: str = "") -> dict:
-    """Stack overlay payload: one entry per scan cell from the posted app topology."""
+    """Stack overlay payload: one entry per scan cell from the posted app topology.
+
+    The code nodes and the items are read once here and passed down, so neither the queries
+    nor the graph's share of the work grows with the components (GRPH-3196). No cell uses an
+    edge, so none is read."""
+    nodes = code_svc.node_facts(db, project_id)
+    items = _overlay_items(db, project_id)
     head = (head_sha or "").strip()
     if not head:
         from app.services import stack as stack_svc
 
-        head = stack_svc.project_head_sha(db, project_id) or ""
-    filed = _filed_items(db, project_id)
-    mapping, cells = topo_svc.scan_cells(db, project_id)
+        head = stack_svc.project_head_sha(db, project_id, nodes=nodes) or ""
+    filed = _filed_items(items)
+    done = sorted((it for it in items if it.recency is not None), key=lambda it: it.recency)
+    mapping, cells = topo_svc.scan_cells(db, project_id, nodes=nodes, done=done)
+    open_items = _open(items)
+    claims = _graph_claims(nodes, open_items) if cells else None
+    refs = _code_refs(db, project_id) if cells else []
+    open_by_key = {it.key: it for it in open_items}
     # Read once per call, not per cell, and only the current row per scanner+path — the
     # cost does not grow with history (GRPH-2170).
     current = _current_scans(db, project_id) if cells else []
@@ -1665,9 +1744,10 @@ def component_health(db: Session, project_id: str, *, head_sha: str = "") -> dic
                 if cell.id == "_coverage:not_computable":
                     cats[cat] = _coverage_not_computable()
                 else:
-                    cats[cat] = _coverage_category(db, project_id, prefix, head)
+                    cats[cat] = _coverage_category(
+                        db, project_id, prefix, head, nodes=nodes, claims=claims)
             elif cat == "work":
-                cats[cat] = _work_category(db, project_id, prefix)
+                cats[cat] = _work_category(prefix, refs, open_by_key)
             else:
                 cats[cat] = _merge_category_scans(
                     db, scans, cat, head, prefix=prefix, found=found)

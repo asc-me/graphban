@@ -249,7 +249,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             # GRPH-3108: trimmed to pay for create_item's question_kind and subject.
             "First-run bootstrap: an ordered, resumable checklist from empty to useful (project, "
-            "code graph, memories, work items). Read-only; each step reports done/pending/unknown "
+            "code graph, memories, work items, rules). Read-only; steps report done/pending/unknown "
             "from current state, so re-run any time. Call when get_context flags an empty project."
         ),
         "inputSchema": {"type": "object", "properties": {"project_id": {"type": "string"}}},
@@ -760,8 +760,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "propose_rule",
         "description": (
-            "Cited rule suggestion; agents tighten only. guidance: draft{stage,label,text}. "
-            "import_run: onto that run, +quote, sources_read"
+            "Cited rule suggestion; kind change may loosen, needs why. "
+            "guidance: draft{stage,label,text}. import_run: +quote, sources_read"
         ),
         "inputSchema": {
             "type": "object",
@@ -5012,17 +5012,18 @@ def tool_propose_rule(call: ToolCall) -> Any:
     if args.get("import_run") is not None:
         # P92 D4 (GRPH-1952): the skill's findings land on the run the CLI opened, still
         # filed as this agent, so every agent refusal applies unchanged.
-        return import_runs_svc.attach(
+        out = import_runs_svc.attach(
             db, pid, args["import_run"], proposer=who, kind=args.get("kind"),
             draft=draft, citations=args.get("citations"), quote=args.get("quote"),
             sources_read=args.get("sources_read"))
+        return rule_proposals_svc.for_agent(db, pid, out) if args.get("kind") else out
     if args.get("kind") == rule_proposals_svc.GUIDANCE_KIND:
         # P91 D8: advisory text, cited; a person adopts it (rules.person_adopts).
         g = rule_proposals_svc.file_guidance(
             db, project_id=pid, proposer_kind="agent", proposer=who,
             stage=draft.get("stage"), label=draft.get("label"), text=draft.get("text"),
             citations=args.get("citations"))
-        return rule_proposals_svc.guidance_view(g)
+        return rule_proposals_svc.for_agent(db, pid, rule_proposals_svc.guidance_view(g))
     row, folded = rule_proposals_svc.propose(
         db, project_id=pid, proposer_kind="agent",
         proposer=fleet_svc.caller_identity(args.get("agent_id"), key),
@@ -5030,7 +5031,7 @@ def tool_propose_rule(call: ToolCall) -> Any:
         rule_id=draft.get("rule_id"),
         slug=draft.get("slug"), primitive=draft.get("primitive"), title=draft.get("title"),
         why=draft.get("why"), params=draft.get("params"))
-    return rule_proposals_svc.view(row, folded=folded)
+    return rule_proposals_svc.for_agent(db, pid, rule_proposals_svc.view(row, folded=folded))
 
 
 def tool_list_entitlements(call: ToolCall) -> Any:

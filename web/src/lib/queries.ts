@@ -1134,6 +1134,7 @@ export function useDecideRuleGuidance(projectId: string) {
     mutationFn: (v: { id: number; decision: "adopt" | "dismiss" }) => api.decideRuleGuidance(projectId, v.id, v.decision),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["rule-guidance", projectId] });
+      void qc.invalidateQueries({ queryKey: keys.waitingOnYou(projectId) });
     },
   });
 }
@@ -1191,6 +1192,7 @@ export function useCreateCustomRule(projectId: string) {
 }
 
 function invalidateProposals(qc: ReturnType<typeof useQueryClient>) {
+  qc.invalidateQueries({ queryKey: ["waiting-on-you"] }); // the Rules badge counts these
   qc.invalidateQueries({ queryKey: ["rule-proposals"] });
   qc.invalidateQueries({ queryKey: ["custom-rules"] });
   invalidateRuleToggles(qc);

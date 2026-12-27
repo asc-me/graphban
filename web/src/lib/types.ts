@@ -402,6 +402,8 @@ export interface WaitingOnYou {
   project_id: string;
   /** Items in review: the Tracker's Review column. */
   review_unsigned: number;
+  /** Open rule proposals and guidance: the Rules page's Proposals count. Absent on an older server. */
+  rule_proposals?: number;
   stalled_drains: {
     /** null while the stuck watcher is not reporting — unknown, never 0. */
     count: number | null;
@@ -4981,8 +4983,10 @@ export interface RuleProposal {
   label?: string | null;
   current?: ProposalValue | null;
   proposed?: ProposalValue | null;
-  change?: "turn_on" | "tighten" | "loosen" | "new_rule" | null;
+  change?: "turn_on" | "tighten" | "loosen" | "new_rule" | "unranked" | null;
   effect?: string | null;
+  /** Why the proposer wants it, in the proposer's words. Shown as theirs, never as Graphban's. */
+  why?: string | null;
   created_at: string;
   decided_by?: string | null;
   decided_reason?: string | null;

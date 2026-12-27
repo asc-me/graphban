@@ -85,7 +85,7 @@ def test_agent_cannot_turn_off_and_loosening_tighten_refused(client, env):
     assert tight["structuredContent"]["direction"] == "tighten"
 
 
-def test_generated_files_loosening_agent_refused_import_accepted(client, env, monkeypatch):
+def test_a_loosening_new_rule_is_flagged_whoever_files_it(client, env, monkeypatch):
     # GRPH-1873: this test is about proposal mechanics, not evaluation of the primitive.
     monkeypatch.setattr("app.services.custom_rules.EVALUATED", tuple(__import__("app.services.rule_pack", fromlist=["x"]).PRIMITIVES))
     args = {"kind": "new_rule",
@@ -93,7 +93,10 @@ def test_generated_files_loosening_agent_refused_import_accepted(client, env, mo
                        "params": {"paths": ["x"]}},
             "citations": env["cites"]}
     r = _call(client, env["key"], "propose_rule", args)
-    assert r["isError"] is True and "loosen" in str(r)
+    assert not r.get("isError"), r
+    assert r["structuredContent"]["loosens"] is True
+    assert r["structuredContent"]["proposer_kind"] == "agent"
+    args["draft"] = {**args["draft"], "slug": "gen2", "params": {"paths": ["y"]}}
     ok = client.post(f"/api/projects/{env['pid']}/rules/proposals", headers=env["h"],
                      json={**args["draft"], **{k: v for k, v in args.items() if k != "draft"},
                            "import_run": "run-1"})
@@ -213,3 +216,154 @@ def test_proposal_reads_carry_stage_label_current_proposed_change_effect(client,
     assert g["change"] == "loosen" and g["loosens"] is True and g["stage"] == "Build"
     assert "gen/**" in g["effect"] and g["current"]["source"] in (
         "project", "org", "platform default", "off")
+
+
+# ---- an agent recommends a loosening; a person decides it ---------------------------------
+
+def _change(env, rule_id, params, why="no hosted CI, so no ticket can be signed off", **kw):
+    return {"kind": "change", "draft": {"rule_id": rule_id, "params": params, "why": why},
+            "citations": env["cites"], **kw}
+
+
+def _live(client, env, paths=("a", "b")):
+    r = client.post(f"/api/projects/{env['pid']}/rules/custom", headers=env["h"], json={
+        "slug": "live", "primitive": "exclusive_areas", "title": "L", "why": "w",
+        "params": {"paths": list(paths)}, "reason": "r"})
+    assert r.status_code == 201, r.text
+
+
+def _toggle(client, env, rule_id):
+    r = client.get(f"/api/rules/toggles?project_id={env['pid']}", headers=env["h"]).json()
+    return next(x for x in r["toggles"] if x["rule_id"] == rule_id)
+
+
+@pytest.fixture()
+def scope_rule(monkeypatch):
+    """`build.test_scope` as the pack ships it: its `mode` has no comparator."""
+    from app.services import rules as R
+    from app.services import rule_toggles as T
+    monkeypatch.setattr(T, "LIBRARY", {})
+    T.register(T.LibraryRule(
+        id=T.TEST_SCOPE_RULE, stage="build", title="Where the test suites run", summary="s",
+        enforcement="checked", enforcer=R.Enforcer("doc", "docs/rules.md"),
+        default_on=True, default_params={"mode": T.TEST_SCOPE_DEFAULT, "engines": []}))
+
+
+def _adopt(client, env, ids, headers=None, reason="agreed"):
+    return client.post(f"/api/projects/{env['pid']}/rules/proposals/adopt",
+                       headers=headers or env["h"], json={"proposal_ids": ids, "reason": reason})
+
+
+def test_agent_change_that_loosens_is_filed_flagged_with_its_reason_and_where_to_decide(client, env):
+    _live(client, env)
+    r = _call(client, env["key"], "propose_rule",
+              _change(env, "custom.live", {"paths": ["a"]}, why="b is gone"))
+    assert not r.get("isError"), r
+    out = r["structuredContent"]
+    assert (out["kind"], out["direction"], out["loosens"]) == ("change", "loosen", True)
+    assert out["status"] == "open"
+    assert out["review_at"].endswith("/rules?proposals=open") and "/p/" in out["review_at"]
+    assert out["review_at"] in out["next"] and "Not in force" in out["next"]
+    # the person's list carries the reason
+    rows = client.get(f"/api/projects/{env['pid']}/rules/proposals?status=open",
+                      headers=env["h"]).json()
+    card = next(x for x in rows if x["id"] == out["id"])
+    assert card["why"] == "b is gone" and "paths goes from a, b to a." in card["effect"]
+
+
+def test_the_unbound_case_a_mode_change_is_filed_unranked_and_a_person_adopts_it(client, env, scope_rule):
+    """The repo has no hosted CI. Its agent could only tell the user which fields to retype."""
+    before = _toggle(client, env, "build.test_scope")
+    r = _call(client, env["key"], "propose_rule", _change(
+        env, "build.test_scope", {"mode": "agent_full", "engines": ["local"]}))
+    assert not r.get("isError"), r
+    out = r["structuredContent"]
+    assert out["direction"] == "unranked" and out["loosens"] is True
+    assert _toggle(client, env, "build.test_scope")["params"] == before["params"]  # nothing applied
+    # an agent's key does not adopt it; a person does
+    assert _adopt(client, env, [out["id"]], headers={"X-API-Key": env["key"]}).status_code in (401, 403)
+    ok = _adopt(client, env, [out["id"]])
+    assert ok.status_code == 200, ok.text
+    now = str(_toggle(client, env, "build.test_scope")["params"])
+    assert "agent_full" in now and "local" in now
+
+
+def test_a_flagged_change_is_refused_from_a_batch(client, env, scope_rule):
+    a = _call(client, env["key"], "propose_rule", _change(
+        env, "build.test_scope", {"mode": "agent_full", "engines": ["local"]}))["structuredContent"]
+    b = _call(client, env["key"], "propose_rule", _new_rule(env))["structuredContent"]
+    r = _adopt(client, env, [a["id"], b["id"]])
+    assert r.status_code == 422 and "batch" in r.text
+
+
+def test_change_is_refused_when_a_person_could_not_decide_or_adopt_it(client, env, scope_rule):
+    _live(client, env)
+    for args, says in (
+        (_change(env, "custom.live", {"paths": ["a"]}, why=" "), "why"),
+        (_change(env, "custom.live", {"paths": ["a"]}, why="x" * (RP.WHY_MAX + 1)), "600"),
+        (_change(env, "build.test_scope", {"mode": "nope"}), "nope"),
+        (_change(env, "build.test_scope", {"bogus": 1}), "bogus"),
+        (_change(env, "custom.live", {"bogus": 1}), "bogus"),
+        (_change(env, "custom.live", {}), "params"),
+        (_change(env, "rules.person_adopts", {"x": 1}), "invariant"),
+        (_change(env, "custom.live", {"paths": ["a"]}, citations=[]), "cit"),
+    ):
+        r = _call(client, env["key"], "propose_rule", args)
+        assert r["isError"] is True and says in str(r), (args["draft"], r)
+
+
+def test_change_folds_with_tighten_and_a_dismissed_one_stays_dismissed(client, env):
+    _live(client, env)
+    args = {"rule_id": "custom.live", "params": {"paths": ["a", "b", "c"]}}
+    a = _call(client, env["key"], "propose_rule", {
+        "kind": "tighten", "draft": args, "citations": env["cites"]})["structuredContent"]
+    b = _call(client, env["key"], "propose_rule",
+              _change(env, args["rule_id"], args["params"]))["structuredContent"]
+    assert b["id"] == a["id"] and b["folded"] is True and b["loosens"] is False
+    loose = _call(client, env["key"], "propose_rule",
+                  _change(env, "custom.live", {"paths": ["a"]}))["structuredContent"]
+    r = client.post(f"/api/projects/{env['pid']}/rules/proposals/{loose['id']}/dismiss",
+                    headers=env["h"], json={"reason": "no"})
+    assert r.status_code == 200, r.text
+    again = _call(client, env["key"], "propose_rule", _change(env, "custom.live", {"paths": ["a"]}))
+    assert again["isError"] is True
+
+
+def test_a_folded_change_gives_its_reason_to_a_proposal_that_had_none(client, env):
+    _live(client, env)
+    args = {"rule_id": "custom.live", "params": {"paths": ["a", "b", "c"]}}
+
+    def why():
+        r = client.get(f"/api/projects/{env['pid']}/rules/proposals", headers=env["h"])
+        assert r.status_code == 200, r.text
+        rows = r.json()
+        rows = rows if isinstance(rows, list) else rows["proposals"]
+        return [p["draft"].get("why") for p in rows if p["rule_id"] == "custom.live"]
+
+    _call(client, env["key"], "propose_rule", {
+        "kind": "tighten", "draft": args, "citations": env["cites"]})
+    assert why() == [None]
+    for reason in ("the first reason", "a later reason"):
+        body = _change(env, args["rule_id"], args["params"])
+        body["draft"] = {**body["draft"], "why": reason}
+        out = _call(client, env["key"], "propose_rule", body)["structuredContent"]
+        assert out["folded"] is True
+        assert why() == ["the first reason"]
+
+
+def test_a_refused_tighten_names_the_way_to_recommend_it(client, env):
+    _live(client, env)
+    r = _call(client, env["key"], "propose_rule", {
+        "kind": "tighten", "draft": {"rule_id": "custom.live", "params": {"paths": ["a"]}},
+        "citations": env["cites"]})
+    assert r["isError"] is True and "`change`" in str(r)
+
+
+def test_review_at_is_a_full_url_only_when_the_deployment_knows_its_own(client, env, monkeypatch):
+    from app.config import settings
+    from app.db import SessionLocal
+    with SessionLocal() as db:
+        monkeypatch.setattr(settings, "app_base_url", "https://gb.example.com/")
+        assert RP.review_at(db, env["pid"]).startswith("https://gb.example.com/p/")
+        monkeypatch.setattr(settings, "app_base_url", RP.DEFAULT_APP_BASE_URL)
+        assert RP.review_at(db, env["pid"]).startswith("/p/")

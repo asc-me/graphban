@@ -8,9 +8,12 @@ adopts, dismisses or promotes one. What this module owns is what a proposal must
   A citation that cannot be checked is a refusal, never a pass.
 - **Valid.** A `new_rule` draft passes `rule_pack.validate_draft`.
 - **Direction computed, not claimed.** `rule_pack.direction` against the rule's resolved value.
-  An agent may only tighten; a person or an import run may propose a loosening, flagged `loosens`.
+  Anyone may recommend a loosening; it is flagged `loosens`, so a person adopts it alone with
+  its own reason. A `tighten` that would loosen is refused: the claim and the verdict disagree.
+- **Unranked is said, not guessed.** A `change` to a param with no comparator (a mode) has
+  direction `unranked` and is flagged like a loosening, because it may be one.
 - **Never off.** Turning a rule off or removing it is refused for every proposer, as is any
-  invariant of `docs/rule-candidates.md` "The line", and a param change with no comparator.
+  invariant of `docs/rule-candidates.md` "The line".
 - **Folded.** The same primitive and params as an open proposal appends citations to it.
 """
 from __future__ import annotations
@@ -20,12 +23,13 @@ import re
 from datetime import datetime, timezone
 from collections.abc import Callable
 from typing import NoReturn
+from urllib.parse import quote
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import settings
+from app.config import DEFAULT_APP_BASE_URL, settings
 from app.errors import NotFound, Refused, Validation
 from app.models import (CustomRule, Item, MemoryShard, Observation, PrimitiveGapCount, Project,
                         RuleGuidance, RuleProposal, utcnow)
@@ -37,7 +41,15 @@ from app.services import rule_toggles as T
 #: The registry rule every refusal of a malformed or uncited proposal names.
 CITED_RULE = "rules.proposal_cited"
 
-KINDS = ("new_rule", "turn_on", "tighten")
+#: `tighten` claims a direction and is refused when the server computes another; `change` claims
+#: none, so it is how a loosening, or a change the contract cannot rank, is recommended.
+KINDS = ("new_rule", "turn_on", "tighten", "change")
+PARAM_KINDS = ("tighten", "change")
+#: The direction of a change to a param with no comparator: it may loosen, so it is flagged.
+UNRANKED = "unranked"
+WHY_MAX = 600
+#: Where a person decides a proposal: the Rules page with its Proposals window open.
+REVIEW_PATH = "/p/{tag}/rules?proposals=open"
 OFF_KINDS = ("turn_off", "off", "remove", "delete", "disable")
 CITATION_KINDS = ("file", "item", "observation", "lesson", "url")
 PROPOSER_KINDS = ("agent", "person", "import")
@@ -178,6 +190,41 @@ def _primitive_of(rule_id: str, project_id: str, db: Session) -> str | None:
     return _PRIMITIVE_OF.get(rule_id)
 
 
+def _checked_params(rule_id: str, primitive: str, params: dict, cur: dict) -> dict:
+    """`cur` with `params` applied, refused when a person's adoption of it would be: an unknown
+    param, a wrong type, a value outside a mode's choices. A `change` has no direction check to
+    catch these, and a card nobody can adopt is worse than a refusal now."""
+    if rule_id in T.LIBRARY:
+        return T._check_params(T._rule(rule_id), params, cur)
+    new = {**cur, **params}
+    prim = rule_pack.PRIMITIVES[primitive]
+    bad = rule_pack.validate_draft({"id": rule_id, "stage": prim.stage, "title": rule_id,
+                                    "summary": rule_id, "primitive": primitive,
+                                    "claims": prim.level, "params": new})
+    if bad:
+        raise Validation(bad)
+    return new
+
+
+# ---- where a person decides it -----------------------------------------------------------
+
+def review_at(db: Session, project_id: str) -> str:
+    """The address of the project's open proposals: a full url when the deployment knows its
+    own (`APP_BASE_URL`), else the path."""
+    project = db.get(Project, project_id)
+    path = REVIEW_PATH.format(tag=quote(project.tag or project.id, safe="")) if project else ""
+    base = (settings.app_base_url or "").rstrip("/")
+    return path if not base or base == DEFAULT_APP_BASE_URL else base + path
+
+
+def for_agent(db: Session, project_id: str, filed: dict) -> dict:
+    """What `propose_rule` returns: the record, plus where a person decides it and what to say.
+    An agent that files and does not say so leaves a recommendation nobody opens."""
+    at = review_at(db, project_id)
+    return {**filed, "review_at": at,
+            "next": f"Not in force. Tell the user it is waiting for their decision at {at}"}
+
+
 # ---- the write ---------------------------------------------------------------------------
 
 def propose(db: Session, *, project_id: str, proposer_kind: str, proposer: str, kind: str,
@@ -195,7 +242,8 @@ def propose(db: Session, *, project_id: str, proposer_kind: str, proposer: str, 
         raise Refused(403, f"turning off or removing rule {target or '(unnamed)'!r} is not a "
                       "proposal; only a person changes a rule off",
                       rule_id=T.PERSON_RULE,
-                      hint="propose a `tighten`, or ask a person to switch it off")
+                      hint="recommend a `change` to its params, or ask a person to switch it "
+                      f"off at {review_at(db, project_id)}")
     if kind not in KINDS:
         raise Validation(f"kind must be one of {KINDS}")
     for inv, why_inv in INVARIANTS.items():
@@ -204,6 +252,9 @@ def propose(db: Session, *, project_id: str, proposer_kind: str, proposer: str, 
                           "setting", rule_id=T.PERSON_RULE)
     if params is not None and not isinstance(params, dict):
         raise Validation("`params` must be an object")
+    if why is not None and (not isinstance(why, str) or len(why) > WHY_MAX):
+        raise Validation(f"`why` is text of at most {WHY_MAX} characters")
+    why = (why or "").strip()
     cites = _citations(db, project, citations)
     params = copy.deepcopy(params or {})
 
@@ -220,7 +271,7 @@ def propose(db: Session, *, project_id: str, proposer_kind: str, proposer: str, 
         custom_rules.refuse_unevaluated(primitive)
         rule_id = custom_rules.PREFIX + slug
         draft = {"id": rule_id, "stage": prim.stage, "title": (title or "").strip(),
-                 "summary": (why or "").strip(), "primitive": primitive,
+                 "summary": why, "primitive": primitive,
                  "claims": claims or prim.level, "params": params}
         if not draft["title"] or not draft["summary"]:
             raise Validation("a `new_rule` needs a `title` and a `why`")
@@ -242,26 +293,43 @@ def propose(db: Session, *, project_id: str, proposer_kind: str, proposer: str, 
         # GRPH-1971: an import run reading a project that never set a rule whose platform
         # default is this repo's own paths proposes the project's first value: measured as
         # off -> on with those params, never against (or merged with) the default.
-        if (proposer_kind == "import" and kind in ("turn_on", "tighten") and params
+        if (proposer_kind == "import" and kind in ("turn_on", *PARAM_KINDS) and params
                 and T.repo_path_default(rule_id, cur)):
             new_params = params
             direction = rule_pack.direction(primitive, None, new_params)
         elif kind == "turn_on":
             if cur["on"]["value"]:
-                _refuse(f"{rule_id!r} is already on")
+                _refuse(f"{rule_id!r} is already on",
+                        hint="to set its params, file a `change` with a `why`")
             new_params = {**cur_params, **params}
             direction = rule_pack.direction(primitive, None, new_params)
-        else:  # tighten
+        else:  # tighten | change
             if not params:
-                raise Validation("a `tighten` needs the `params` to change")
-            new_params = {**cur_params, **params}
+                raise Validation(f"a `{kind}` needs the `params` to change")
+            if kind == "change":
+                if not cur["on"]["value"]:
+                    _refuse(f"{rule_id!r} is off, so changing its params changes nothing",
+                            hint="propose a `turn_on` with the params")
+                if not why:
+                    raise Validation("a `change` needs a `why`: the person deciding reads it")
+                new_params = _checked_params(rule_id, primitive, params, cur_params)
+            else:
+                new_params = {**cur_params, **params}
             if new_params == cur_params:
                 _refuse(f"{rule_id!r} already has those params")
-            direction = rule_pack.direction(primitive, cur_params, new_params)
+            # GRPH-1971, for an agent too: a blanked repo-path default is no value to compare with,
+            # so the project's first value is measured as turning the rule on.
+            first = kind == "change" and T.repo_path_default(rule_id, cur)
+            direction = rule_pack.direction(primitive, None if first else cur_params, new_params)
             if direction == "not_proposable":
-                _refuse(f"{rule_id!r} has a changed param with no comparator, so its "
-                              "direction cannot be computed; a person sets it")
-        draft = {"params": new_params}
+                if kind != "change":
+                    _refuse(f"{rule_id!r} has a changed param with no comparator, so its "
+                            "direction cannot be computed",
+                            hint="file it as a `change` with a `why`; a person decides")
+                direction = UNRANKED
+            if kind == "change" and direction == "tighten":
+                kind = "tighten"  # one name for one thing: it folds with, and reads as, a tighten
+        draft = {"params": new_params, **({"why": why} if why else {})}
     if primitive == "link_reach":
         # Before direction is refused: an act outside the default is a widen,
         # including for a person, and it must not read as a direction problem.
@@ -270,23 +338,25 @@ def propose(db: Session, *, project_id: str, proposer_kind: str, proposer: str, 
             db, project_id, params if kind == "new_rule" else new_params)
     if direction == "not_proposable":
         _refuse(f"the change to {rule_id!r} has no computable direction")
-    loosens = direction == "loosen"
-    if loosens and proposer_kind == "agent":
-        raise Refused(403, f"proposing {rule_id!r} would loosen it; an agent may only tighten",
+    loosens = direction in ("loosen", UNRANKED)
+    if loosens and proposer_kind == "agent" and kind == "tighten":
+        raise Refused(403, f"this `tighten` of {rule_id!r} would loosen it",
                       rule_id=T.PERSON_RULE,
-                      hint="a person or an import run may propose a loosening")
+                      hint="recommend it as a `change` with a `why`; a person decides")
+    # A param change folds whichever of the two kinds it was filed under.
+    kinds = PARAM_KINDS if kind in PARAM_KINDS else (kind,)
 
     # Fold: same primitive and params as an open proposal of the same kind. A new rule folds
     # whatever slug it was given; a change to an existing rule folds only on that rule.
     q = select(RuleProposal).where(
         RuleProposal.project_id == project_id, RuleProposal.status == "open",
-        RuleProposal.kind == kind, RuleProposal.primitive == primitive)
+        RuleProposal.kind.in_(kinds), RuleProposal.primitive == primitive)
     if kind != "new_rule":
         q = q.where(RuleProposal.rule_id == rule_id)
     # A dismissed proposal stays dismissed until it brings a citation it did not have.
     dq = select(RuleProposal).where(
         RuleProposal.project_id == project_id, RuleProposal.status == "dismissed",
-        RuleProposal.kind == kind, RuleProposal.primitive == primitive)
+        RuleProposal.kind.in_(kinds), RuleProposal.primitive == primitive)
     if kind != "new_rule":
         dq = dq.where(RuleProposal.rule_id == rule_id)
     for dis in db.scalars(dq.order_by(RuleProposal.id)):
@@ -298,6 +368,10 @@ def propose(db: Session, *, project_id: str, proposer_kind: str, proposer: str, 
         if open_p.params == new_params:
             have = list(open_p.citations or [])
             open_p.citations = have + [c for c in cites if c not in have]
+            # The first reason stays; a proposal filed without one takes the later one, since
+            # the person deciding reads it on the card.
+            if kind != "new_rule" and why and not (open_p.draft or {}).get("why"):
+                open_p.draft = {**(open_p.draft or {}), "why": why}
             db.commit()
             return open_p, True
     row = RuleProposal(project_id=project_id, kind=kind, rule_id=rule_id, primitive=primitive,
@@ -319,10 +393,10 @@ def _paths_text(v) -> str:
 
 
 def _change(row: RuleProposal) -> str:
-    """The four-way read of what adopting does: `new_rule`, `turn_on`, `loosen` or `tighten`.
-    `direction` keeps the server's tighten/loosen verdict; this adds the on/new axis."""
-    if row.direction == "loosen":
-        return "loosen"
+    """What adopting does: `new_rule`, `turn_on`, `loosen`, `tighten` or `unranked` (a change the
+    contract cannot rank). `direction` keeps the server's verdict; this adds the on/new axis."""
+    if row.direction in ("loosen", UNRANKED):
+        return row.direction
     if row.kind == "new_rule":
         return "new_rule"
     if row.kind == "turn_on":
@@ -334,9 +408,13 @@ def _effect(change: str, primitive: str, label: str, cur_on: bool, cur: dict, ne
     """One plain sentence, built from the primitive and the before/after values (never from
     text the proposer wrote)."""
     verb = {"new_rule": "adds", "turn_on": "turns on", "tighten": "tightens",
-            "loosen": "loosens"}[change]
+            "loosen": "loosens", UNRANKED: "changes"}[change]
     head = f"This {verb} \u201c{label}\u201d"
-    if primitive in ("exclusive_areas", "generated_files"):
+    # A list that loses entries is told as before and after: the sentences below name only
+    # what is added, and would describe a removal as if it were a claim.
+    lost = cur_on and any(isinstance(v, list) and set(v) - set(new.get(k) or [])
+                          for k, v in cur.items())
+    if primitive in ("exclusive_areas", "generated_files") and not lost:
         old_paths = list(cur.get("paths") or []) if cur_on else []
         added = [x for x in (new.get("paths") or []) if x not in old_paths]
         if primitive == "exclusive_areas":
@@ -347,14 +425,21 @@ def _effect(change: str, primitive: str, label: str, cur_on: bool, cur: dict, ne
     if primitive == "evidence_required":
         return (f"{head}: work touching {new.get('path') or 'the path'} must show test evidence "
                 f"from the {new.get('engine') or 'named'} engine.")
-    if primitive == "done_predicates":
+    if primitive == "done_predicates" and not lost:
         added = [x for x in (new.get("predicates") or []) if x not in (cur.get("predicates") or [])]
         return f"{head}: an item is not done until {_paths_text(added or new.get('predicates'))} holds."
     changed = sorted(k for k in set(cur) | set(new) if cur.get(k) != new.get(k))
     if changed:
-        return head + ": " + ", ".join(f"{k} goes from {cur.get(k)!r} to {new.get(k)!r}"
+        return head + ": " + ", ".join(f"{k} goes from {_value_text(cur.get(k))} to {_value_text(new.get(k))}"
                                        for k in changed) + "."
     return head + "."
+
+
+def _value_text(v: object) -> str:
+    """A param's value in a sentence a person reads, not its Python repr."""
+    if isinstance(v, list):
+        v = ", ".join(map(str, v))
+    return "nothing" if v is None or v == "" else str(v)
 
 
 def explain(db: Session, row: RuleProposal) -> dict:
@@ -366,6 +451,7 @@ def explain(db: Session, row: RuleProposal) -> dict:
     label = (lib.title if lib else None) or draft.get("title") or row.rule_id
     stage = (lib.stage if lib else None) or draft.get("stage") or (prim.stage if prim else "")
     stage = str(stage).capitalize()
+    observing = False
     if row.kind == "new_rule":
         cur_on, cur, src = False, {}, "off"
     else:
@@ -373,14 +459,18 @@ def explain(db: Session, row: RuleProposal) -> dict:
             res = T.resolve(db, row.rule_id, row.project_id)
             cur_on, cur = bool(res["on"]["value"]), copy.deepcopy(res["params"]["value"] or {})
             src = res["on"]["source"] if cur_on else "off"
+            observing = cur_on and res.get("state") == "observing"
         except Exception:  # an unloaded library still reads: nothing is known of today's value
             cur_on, cur, src = False, {}, "off"
     new = copy.deepcopy(row.params or {})
     change = _change(row)
+    effect = _effect(change, row.primitive, label, cur_on, cur, new)
+    if observing:
+        effect += " The rule is only being observed today; promote it for the change to apply."
     return {"stage": stage, "label": label,
             "current": {"on": cur_on, "params": cur, "source": src},
             "proposed": {"on": True, "params": new}, "change": change,
-            "effect": _effect(change, row.primitive, label, cur_on, cur, new)}
+            "why": draft.get("why") or draft.get("summary") or None, "effect": effect}
 
 
 def view(row: RuleProposal, *, folded: bool = False, db: Session | None = None) -> dict:

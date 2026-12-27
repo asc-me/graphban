@@ -1000,7 +1000,7 @@ _FORBIDDEN_KEYS = frozenset({
 _GROUPS = ("components", "infrastructure", "external", "unresolved")
 
 
-def project_head_sha(db: Session, project_id: str) -> str | None:
+def project_head_sha(db: Session, project_id: str, *, nodes: list | None = None) -> str | None:
     """The revision a project's map and scans compare against, or None.
 
     That is the project's code-graph map revision (`code_graph.map_revision`) when every
@@ -1008,18 +1008,19 @@ def project_head_sha(db: Session, project_id: str) -> str | None:
     are hand-described annotations the map producer never maps, so they do not count: a
     symbol with no or an old revision never makes the head unknown. No file-level nodes or
     mixed/unknown revisions among them is None, which reads as `freshness_unknown`. It is NOT the box's own build sha: that identifies Graphban, not
-    the project's code.
+    the project's code. `nodes` is the project's already-read `code_graph.node_facts`.
     """
-    return _map_head(db, project_id)[0]
+    return _map_head(db, project_id, nodes)[0]
 
 
-def _map_head(db: Session, project_id: str) -> tuple[str | None, list]:
+def _map_head(db: Session, project_id: str,
+              facts: list | None = None) -> tuple[str | None, list]:
     """`(revision or None, the nodes that pin it)` — see `project_head_sha`."""
     from app.services import code_graph
 
     try:
         nodes = [
-            n for n in code_graph.list_nodes(db, project_id)
+            n for n in (code_graph.node_facts(db, project_id) if facts is None else facts)
             if n.kind != "symbol" and "::" not in n.path
             # Retired nodes keep their old revision; directory nodes have no content and
             # never get one. Neither describes the current tree.
@@ -1052,7 +1053,7 @@ def _map_head(db: Session, project_id: str) -> tuple[str | None, list]:
 #: A map with no newer commit known reads `current` for this long after its last refresh.
 HEAD_CONFIRM_WINDOW_SECONDS = 48 * 3600
 #: Done items scanned, most recently updated first, for default-branch commits.
-_KNOWN_COMMIT_ITEMS = 200
+KNOWN_COMMIT_ITEMS = 200
 #: Branch names taken as the default branch when the project names no base branch. A
 #: guess can only make a map read `behind`, never `current`, so guessing is the safe side.
 _DEFAULT_BRANCH_GUESS = ("main", "master")
@@ -1068,13 +1069,15 @@ def _aware(value: Any) -> datetime | None:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def newest_known_base_commit(db: Session, project_id: str) -> dict[str, Any] | None:
+def newest_known_base_commit(db: Session, project_id: str, *,
+                             done: list | None = None) -> dict[str, Any] | None:
     """The newest commit this box has seen land on the default branch, or None.
 
     Sources: the gbfleet Merger's merge receipt (a `url` row with the merge `commit`), and
     a CI attestation whose `branch` is the base branch. Receipts carry no timestamp of
     their own, so a commit's `seen_at` is its item's last update — an upper bound. The
-    newest item wins; within an item, the last receipt does.
+    newest item wins; within an item, the last receipt does. `done` is the already-read
+    `KNOWN_COMMIT_ITEMS` most recently updated done items, newest first.
     """
     from app.models import Item, Project
     from app.services.fleet import MERGE_RECEIPT_PREFIX
@@ -1083,11 +1086,11 @@ def newest_known_base_commit(db: Session, project_id: str) -> dict[str, Any] | N
         project = db.get(Project, project_id)
         base = (getattr(project, "gitops_base_branch", None) or "").strip()
         branches = {base} if base else set(_DEFAULT_BRANCH_GUESS)
-        rows = db.scalars(
+        rows = done if done is not None else db.scalars(
             select(Item)
             .where(Item.project_id == project_id, Item.status == "done")
             .order_by(Item.updated_at.desc())
-            .limit(_KNOWN_COMMIT_ITEMS)
+            .limit(KNOWN_COMMIT_ITEMS)
         ).all()
     except Exception:  # noqa: BLE001 — no read is no known commit, not a crash
         logger.debug("known base commits unreadable", exc_info=True)
@@ -1120,7 +1123,8 @@ def newest_known_base_commit(db: Session, project_id: str) -> dict[str, Any] | N
 
 
 def head_status(db: Session, project_id: str, record=None, *,
-                now: datetime | None = None) -> dict[str, Any]:
+                now: datetime | None = None, nodes: list | None = None,
+                done: list | None = None) -> dict[str, Any]:
     """`current | behind | unconfirmed | unknown` for the code map's revision.
 
     - `unknown`: the map has no single revision (`project_head_sha` is None).
@@ -1132,12 +1136,18 @@ def head_status(db: Session, project_id: str, record=None, *,
 
     `refreshed_at` is the newest update to the nodes pinning the revision, or the stack
     record's `mapped_at` when that record was mapped at the same revision.
+
+    `nodes` and `done` are what the caller already read (`project_head_sha`,
+    `newest_known_base_commit`); without them they are read here.
     """
     now = _aware(now) or _utcnow()
-    rev = project_head_sha(db, project_id)
-    map_rev, nodes = _map_head(db, project_id) if rev is not None else (None, [])
-    if map_rev != rev:
-        nodes = []
+    if nodes is None:
+        rev = project_head_sha(db, project_id)
+        map_rev, pinning = _map_head(db, project_id) if rev is not None else (None, [])
+        if map_rev != rev:
+            pinning = []
+    else:
+        rev, pinning = _map_head(db, project_id, nodes)
     out: dict[str, Any] = {
         "state": "unknown",
         "map_revision": rev,
@@ -1151,7 +1161,7 @@ def head_status(db: Session, project_id: str, record=None, *,
     }
     if rev is None:
         return out
-    stamps = [t for t in (_aware(getattr(n, "updated_at", None)) for n in nodes) if t]
+    stamps = [t for t in (_aware(getattr(n, "updated_at", None)) for n in pinning) if t]
     if record is not None and (record.mapped_sha or "").strip() == rev:
         mapped_at = _aware(record.mapped_at)
         if mapped_at is not None:
@@ -1160,7 +1170,7 @@ def head_status(db: Session, project_id: str, record=None, *,
     if refreshed is not None:
         out["refreshed_at"] = refreshed.isoformat()
         out["refresh_age_seconds"] = max(0, int((now - refreshed).total_seconds()))
-    known = newest_known_base_commit(db, project_id)
+    known = newest_known_base_commit(db, project_id, done=done)
     if known is not None and known["commit"] != rev:
         seen = known["_seen"]
         if refreshed is None or seen is None or seen > refreshed:
@@ -1213,9 +1223,11 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def mapping_for(db: Session, project_id: str, record, unreadable: bool, *,
-                now: datetime | None = None) -> dict[str, Any]:
+                now: datetime | None = None, nodes: list | None = None,
+                done: list | None = None) -> dict[str, Any]:
     """The `mapping` block with the head checked for staleness (GRPH-2174)."""
-    status = head_status(db, project_id, None if unreadable else record, now=now)
+    status = head_status(db, project_id, None if unreadable else record, now=now,
+                         nodes=nodes, done=done)
     return _mapping_block(record, unreadable, status["map_revision"], status)
 
 

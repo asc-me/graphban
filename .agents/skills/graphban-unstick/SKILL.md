@@ -21,6 +21,7 @@ Name the item first. A stuck drain is one item, one holder, one timer. Run `flee
 - Live child with empty holdings — the child is running and holds nothing. That is not an idle wave, and `WAVE_IDLE` does not mean done while it keeps the drain open. Report it. Do not fix it from `watch-wave`.
 - `WAVE_IDLE` while items are still `next` — a collision or a pin holds them. Name what holds them.
 - Red CI — the drain holds on a red PR, or a head with no `suite_green`. Triage it with `graphban-red-ci`. Do not skip, retry or rebudget a test to get green.
+- A rule this project cannot meet (it needs `suite_green` and the repo has no CI, or an engine that cannot run here) — no retry clears it. Recommend the change with `graphban-rules-recommend` and give the user the link. Do not work around the rule.
 
 ## Do not
 

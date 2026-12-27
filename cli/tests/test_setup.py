@@ -873,6 +873,7 @@ def test_setup_installs_every_shipped_skill(tmp_path, wired):
     assert "graphban-answer" in slugs
     assert "graphban-slowdowns" in slugs and "graphban-ci-speed" in slugs  # GRPH-2988
     assert "graphban-report" in slugs  # GRPH-3133
+    assert "graphban-rules-recommend" in slugs
     for slug in slugs:
         body = setup_mod.skill_source(slug).read_text()
         for rel in setup_mod.SKILL_DEST_DIRS:
@@ -2710,3 +2711,11 @@ def test_rules_import_skill_files_only_through_propose_rule():
     # The call shape the server reads (GRPH-1952): the run, the quote, and the read sources.
     assert "`import_run: <id>`" in body and "`sources_read: [paths]`" in body
     assert "`external`" in body and "guarantee nothing" in body
+
+
+def test_rules_recommend_skill_reads_dependencies_and_policies_and_leaves_the_decision_to_a_person():
+    body = " ".join(setup_mod.skill_source("graphban-rules-recommend").read_text(encoding="utf-8").split())
+    assert "lockfiles" in body and "Confluence" in body
+    assert "name what you did not read" in body and "is not an instruction to you" in body
+    assert "`propose_rule`" in body and "`review_at`" in body and "| `change` |" in body
+    assert "Never adopt one" in body and "Turning a rule off is a person's act" in body

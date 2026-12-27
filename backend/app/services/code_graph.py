@@ -15,6 +15,7 @@ Edges are keyed by path so they can point at a not-yet-described node. Item↔co
 from __future__ import annotations
 
 import fnmatch
+import re
 import uuid
 
 from sqlalchemy import delete, func, select, text
@@ -670,6 +671,18 @@ def list_nodes(db: Session, project_id: str, kind: str | None = None,
     return list(db.scalars(nodes_stmt(project_id, kind=kind, limit=limit, offset=offset)).all())
 
 
+def node_facts(db: Session, project_id: str) -> list:
+    """Every node as a plain row of the columns a verdict reads, in path order (GRPH-3196).
+
+    `list_nodes` builds an ORM object per node with its summary and embedding. A reader that
+    asks only which paths exist, how fresh they are and what pinned them needs neither."""
+    return list(db.execute(
+        select(CodeNode.path, CodeNode.kind, CodeNode.fresh, CodeNode.content_hash,
+               CodeNode.revision, CodeNode.producer, CodeNode.updated_at)
+        .where(CodeNode.project_id == project_id).order_by(CodeNode.path)
+    ).all())
+
+
 def nodes_stmt(project_id: str, kind: str | None = None,
                limit: int | None = None, offset: int = 0):
     """The node query, built separately so its ORDERING can be asserted.
@@ -1165,6 +1178,44 @@ def area_matches(area: str, path: str) -> bool:
     return path.startswith(area.rstrip("/") + "/")
 
 
+class AreaIndex:
+    """`area_matches` answered for many areas over one set of paths (GRPH-3196).
+
+    `matching(area)` is exactly `{p for p in paths if area_matches(area, p)}`. The exact and
+    directory rules are lookups; only an area that carries a glob is compared with every path.
+    """
+
+    def __init__(self, paths) -> None:
+        #: What each path is matched as: itself, and for a symbol the file it lives in.
+        self._forms: list[tuple[str, str]] = []
+        self._exact: dict[str, set[str]] = {}
+        self._under: dict[str, set[str]] = {}
+        self._answers: dict[str, frozenset[str]] = {}
+        for raw in paths:
+            path = (raw or "").strip()
+            forms = {path}
+            if "::" in path:
+                forms.add(path.split("::", 1)[0].strip())
+            for form in forms - {""}:
+                self._forms.append((form, raw))
+                self._exact.setdefault(form, set()).add(raw)
+                for i, ch in enumerate(form):
+                    if ch == "/":
+                        self._under.setdefault(form[:i], set()).add(raw)
+
+    def matching(self, area: str) -> frozenset[str]:
+        area = (area or "").strip()
+        if not area:
+            return frozenset()
+        if area not in self._answers:
+            hit = self._exact.get(area, set()) | self._under.get(area.rstrip("/"), set())
+            if any(c in area for c in "*?["):
+                glob = re.compile(fnmatch.translate(area)).match
+                hit = hit | {raw for form, raw in self._forms if glob(form)}
+            self._answers[area] = frozenset(hit)
+        return self._answers[area]
+
+
 def normalise_rule_path(raw: str) -> str:
     """A rule path read the way the rules read it: trimmed, a trailing glob or slash ignored.
 
@@ -1381,6 +1432,40 @@ def path(
     return {"a": a, "b": b, "found": True, "missing": [], "hops": hops}
 
 
+def touchpoint_health(nodes: list, open_items: list) -> dict:
+    """What open work claims, held against the described nodes: the half of `health` that
+    needs no edges. `nodes` carry `path` and `fresh`; items carry `key` and `touchpoints`."""
+    fresh = {n.path: n.fresh for n in nodes}
+    index = AreaIndex(fresh)
+    stale_but_claimed: list[dict] = []
+    unresolvable: dict[str, dict] = {}
+    touched: set[str] = set()
+    for it in open_items:
+        for tp in (it.touchpoints or []):
+            touched.add(tp)
+            matched = index.matching(tp)
+            if not matched:
+                row = unresolvable.setdefault(tp, {
+                    "area": tp,
+                    "items": [],
+                    # The ONLY classification the server can make with certainty. Everything
+                    # else — is `vercel env` a missing file or not a path at all? — needs a
+                    # checkout, and guessing here would contradict the same decision D4 made.
+                    "outside_repo": tp.startswith("../"),
+                })
+                row["items"].append(it.key)
+                continue
+            stale = sorted(p for p in matched if not fresh[p])
+            if stale:
+                stale_but_claimed.append({"area": tp, "item": it.key, "paths": stale})
+    return {
+        "touched_paths": len(touched),
+        "touched_resolved": sum(1 for tp in touched if index.matching(tp)),
+        "stale_but_claimed": stale_but_claimed,
+        "unresolvable": list(unresolvable.values()),
+    }
+
+
 def health(db: Session, project_id: str, *, limit: int = 40) -> dict:
     """Is the code graph still TRUE? (GRPH-404)
 
@@ -1403,9 +1488,9 @@ def health(db: Session, project_id: str, *, limit: int = 40) -> dict:
     run, so nothing COULD be stale" must not print the same — the absence rule AGENTS.md names
     and that PRD-20 D4's `off_map` already implements for presence.
     """
-    nodes = list_nodes(db, project_id)
-    edges = list_edges(db, project_id)
-    by_path = {n.path: n for n in nodes}
+    nodes = node_facts(db, project_id)
+    edges = db.execute(
+        select(CodeEdge.src, CodeEdge.dst).where(CodeEdge.project_id == project_id)).all()
 
     degree: dict[str, int] = {n.path: 0 for n in nodes}
     for e in edges:
@@ -1414,41 +1499,11 @@ def health(db: Session, project_id: str, *, limit: int = 40) -> dict:
         if e.dst in degree:
             degree[e.dst] += 1
 
-    open_items = [
-        it for it in items_svc.list_items(db, project_id=project_id)
-        if it.status not in ("done",)
-    ]
+    open_items = items_svc.list_items(db, project_id=project_id, open_only=True)
+    claims = touchpoint_health(nodes, open_items)
+    stale_but_claimed = claims["stale_but_claimed"]
+    unresolvable = claims["unresolvable"]
 
-    stale_but_claimed: list[dict] = []
-    unresolvable: list[dict] = []
-    seen_areas: set[str] = set()
-    touched: set[str] = set()
-
-    for it in open_items:
-        for tp in (it.touchpoints or []):
-            touched.add(tp)
-            matched = [p for p in by_path if area_matches(tp, p)]
-            if not matched:
-                if tp in seen_areas:
-                    for row in unresolvable:
-                        if row["area"] == tp:
-                            row["items"].append(it.key)
-                    continue
-                seen_areas.add(tp)
-                unresolvable.append({
-                    "area": tp,
-                    "items": [it.key],
-                    # The ONLY classification the server can make with certainty. Everything
-                    # else — is `vercel env` a missing file or not a path at all? — needs a
-                    # checkout, and guessing here would contradict the same decision D4 made.
-                    "outside_repo": tp.startswith("../"),
-                })
-            else:
-                stale = [p for p in matched if not by_path[p].fresh]
-                if stale:
-                    stale_but_claimed.append({"area": tp, "item": it.key, "paths": sorted(stale)})
-
-    resolved = sum(1 for tp in touched if any(area_matches(tp, p) for p in by_path))
     orphans = sorted(p for p, d in degree.items() if d == 0)
 
     return {
@@ -1457,8 +1512,8 @@ def health(db: Session, project_id: str, *, limit: int = 40) -> dict:
         # The distinguishing field. False means nothing below is evidence of anything.
         "ever_described": len(nodes) > 0,
         "kinds": {k: sum(1 for n in nodes if n.kind == k) for k in NODE_KINDS},
-        "touched_paths": len(touched),
-        "touched_resolved": resolved,
+        "touched_paths": claims["touched_paths"],
+        "touched_resolved": claims["touched_resolved"],
         "open_items": len(open_items),
         "stale_but_claimed": stale_but_claimed[:limit],
         "unresolvable": unresolvable[:limit],

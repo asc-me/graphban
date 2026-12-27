@@ -372,7 +372,7 @@ def list_rule_proposals(project_id: str, status: str | None = None,
 def create_rule_proposal(project_id: str, body: RuleProposalWrite, db: Session = Depends(get_db),
                          principal=Depends(get_user_or_agent_key)):
     """A person or the import CLI proposes a rule change. Direction is computed by the server; a
-    person or an import run may propose a loosening (flagged `loosens`), an agent key may not."""
+    loosening is flagged `loosens` whoever files it, and an agent files one as a `change`."""
     data = body.model_dump(exclude={"import_run", "stage", "label", "text"})
     if isinstance(principal, User):
         authz.require_writable(db, principal.id, project_id)

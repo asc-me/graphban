@@ -142,7 +142,14 @@ export function RulesView() {
   const [quick, setQuick] = React.useState<QuickScreen | null>(null);
   const [changed, setChanged] = React.useState<ReadonlySet<string>>(new Set());
   const [prefill, setPrefill] = React.useState<{ rule: string; value: string } | null>(null);
-  const [sheet, setSheet] = React.useState<"unmapped" | "recommended" | "proposals" | null>(null);
+  // `?proposals=open` is the link an agent gives after it files a recommendation: it lands on the
+  // decision, not on the map. Read per navigation, so a second link while mounted opens it again.
+  const { key: navKey } = useLocation();
+  const proposalsParam = params.get("proposals") === "open";
+  const [sheet, setSheet] = React.useState<"unmapped" | "recommended" | "proposals" | null>(proposalsParam ? "proposals" : null);
+  React.useEffect(() => {
+    if (proposalsParam) setSheet("proposals");
+  }, [proposalsParam, navKey]);
   const unmappedBtn = React.useRef<HTMLButtonElement | null>(null);
   const recommendedBtn = React.useRef<HTMLButtonElement | null>(null);
   const proposalsBtn = React.useRef<HTMLButtonElement | null>(null);

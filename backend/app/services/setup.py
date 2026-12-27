@@ -2,7 +2,8 @@
 
 `setup_project` returns an ordered, RESUMABLE checklist that walks a fresh project from empty to
 useful — confirm the right project, build the code graph, load memories, propose work items
-(v1 steps 1–4). It's a GUIDE, not an executor: each step reports done/pending from the project's
+(v1 steps 1–4), recommend rules (step 6).
+It's a GUIDE, not an executor: each step reports done/pending from the project's
 current state and tells the agent how to do it with the existing tools, so re-running just
 reflects progress (idempotent). The heavy code-graph pass is local-first (AL-134) — no hosted
 call quota. `get_context` flags an empty project and points here.
@@ -15,12 +16,24 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import DEFAULT_JWT_SECRET, settings
-from app.models import ApiKey, CodeNode, Item, Membership, MemoryShard, Project, User, utcnow
+from app.models import (ApiKey, CodeNode, ImportRun, Item, Membership, MemoryShard, Project,
+                        RuleGuidance, RuleProposal, RuleToggle, User, utcnow)
 
 # Sources are EXTENSIBLE — editor conventions (.cursor/rules, Grok Build GROK.md, Codex
 # AGENTS.md) plug in later (AL-133 D2).
 _MEMORY_SOURCES = ["AGENTS.md", "CLAUDE.md", "docs/"]
 _ITEM_SOURCES = ["TODO/FIXME comments", "PLAN.md", "ROADMAP.md"]
+
+#: What the rules step reads. The repo half is files; the policy half is wherever the company
+#: keeps it, read through whatever connector the agent has.
+_RULE_SOURCES = ["dependency manifests and lockfiles", "CI workflows", "CONTRIBUTING.md",
+                 "company policies (Confluence, Notion, Google Drive, ...)"]
+_RULES_HOW = (
+    "Run the graphban-rules-recommend skill: read the project's dependencies and CI, and the "
+    "company's engineering policies through whatever connector you have (ask the user where they "
+    "live; do not skip them silently). File each recommendation with propose_rule, cited. Then "
+    "tell the user to review and approve them at review_at. You never adopt one."
+)
 
 # "Most" is more than half. A count above zero only shows that someone started the graph:
 # 211 described nodes out of ~1,750, none of them pinned to a revision, still read as done
@@ -148,7 +161,8 @@ def _code_graph_step(db: Session, project_id: str) -> dict:
 
 def checklist(db: Session, project_id: str, user_id: str | None = None) -> dict:
     """Steps ⓪–④. ✓ comes from server state (counts, stored human decisions), never from UI
-    progress. `steps` holds all five; `setup_project` projects ①–④ via `agent_view`."""
+    progress. `steps` holds all of them; `setup_project` projects ①–④ and ⑥ via
+    `agent_view`."""
     d = _decisions(db, project_id)
     server = d.get("server")
     steps = [
@@ -176,6 +190,7 @@ def checklist(db: Session, project_id: str, user_id: str | None = None) -> dict:
                     lambda: _n(db, Item, project_id), "item(s)", sources=_ITEM_SOURCES),
     ]
     steps.append(_connect_step(db, project_id, user_id))
+    steps.append(_rules_step(db, project_id))
     at = established_at(db, project_id)
     return {"project_id": project_id, "offline": bool(d.get("offline")), "steps": steps,
             "established_at": at.isoformat() if at else None}
@@ -228,9 +243,17 @@ def established_at(db: Session, project_id: str) -> datetime | None:
     return at if at.tzinfo else at.replace(tzinfo=timezone.utc)  # SQLite reads back naive
 
 
+def _open_recommendations(db: Session, project_id: str) -> int:
+    """Open rule proposals plus open guidance: what the Rules page's Proposals window counts."""
+    return sum(db.scalar(select(func.count()).select_from(m).where(
+        m.project_id == project_id, m.status == "open")) or 0
+        for m in (RuleProposal, RuleGuidance))
+
+
 def waiting_on_you(db: Session, project_id: str) -> dict:
     """The "Waiting on you" entries Home leads with once established (GRPH-2342) that the
-    counts read does not already carry: `review_unsigned` and `stalled_drains`.
+    counts read does not already carry: `review_unsigned`, `rule_proposals` (open rule
+    recommendations and guidance, the Rules page's Proposals count) and `stalled_drains`.
 
     Triage and memory come from `GET /projects/{id}/counts` (`triage_waiting`,
     `memory_to_review`), the integers those pages read. `review_unsigned` is the items in
@@ -247,9 +270,34 @@ def waiting_on_you(db: Session, project_id: str) -> dict:
     return {
         "project_id": project_id,
         "review_unsigned": review,
+        "rule_proposals": _open_recommendations(db, project_id),
         "stalled_drains": {"count": len(drains) if drains is not None else None,
                            "drains": drains, "watcher": watcher},
     }
+
+
+RULES_STEP = 6  # `setup_project` shows it after ④; ⑤ is the dialog's own
+
+
+def _rules_step(db: Session, project_id: str) -> dict:
+    """Step ⑥. Done once anything about this project's rules was recommended or set: a proposal,
+    guidance or import run in any state, or a rule a person set. Open ones are counted, because
+    filed is not decided. A review that found nothing to recommend leaves no record, so it
+    stays pending."""
+    from app.services import rule_proposals
+
+    base = {"step": RULES_STEP, "name": "Recommend rules", "how": _RULES_HOW,
+            "sources": _RULE_SOURCES}
+    try:
+        at = rule_proposals.review_at(db, project_id)
+        filed = _n(db, RuleProposal, project_id) + _n(db, RuleGuidance, project_id)
+        waiting = _open_recommendations(db, project_id)
+        settled = _n(db, ImportRun, project_id) + _n(db, RuleToggle, project_id)
+    except Exception as e:  # noqa: BLE001 — a failed check is not evidence of anything
+        return {**base, "status": "unknown", "detail": f"could not check: {type(e).__name__}",
+                "reason": str(e)[:200]}
+    return {**base, "status": "done" if filed or settled else "pending", "review_at": at,
+            "detail": f"{filed} recommended, {waiting} waiting for a person."}
 
 
 CONNECT_STEP = 5  # quick-start ③; numbered last so ①–④ keep the ids agents already read
@@ -316,16 +364,20 @@ def _n(db: Session, model, project_id: str) -> int:
 
 
 def agent_view(db: Session, project_id: str) -> dict:
-    """`setup_project`'s answer: a projection of `checklist` — steps ①–④ with the same id and
-    status, plus the `empty`/`complete` flags agents already read."""
+    """`setup_project`'s answer: a projection of `checklist` — steps ①–④ and ⑥ with the same
+    id and status, plus the `empty`/`complete` flags agents already read. Rules hold `complete`
+    back only until the project is established: an older project is not unfinished for want of
+    them."""
     full = checklist(db, project_id)
-    steps = [s for s in full["steps"] if 1 <= s["step"] <= 4]
-    counts_ = [s for s in steps if s["step"] >= 2]
+    steps = [s for s in full["steps"] if 1 <= s["step"] <= 4 or s["step"] == RULES_STEP]
+    counts_ = [s for s in steps if 2 <= s["step"] <= 4]
+    rules = next(s for s in steps if s["step"] == RULES_STEP)
     empty = all(s["status"] == "pending" for s in counts_)
     return {
         "project_id": project_id,
         "empty": empty,
-        "complete": all(s["status"] == "done" for s in counts_),
+        "complete": (all(s["status"] == "done" for s in counts_)
+                     and (rules["status"] == "done" or bool(full["established_at"]))),
         "steps": steps,
         "note": "Resumable + idempotent — re-run any time; done steps reflect current state.",
     }

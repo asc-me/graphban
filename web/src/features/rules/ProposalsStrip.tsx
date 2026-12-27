@@ -32,6 +32,7 @@ import { Citation } from "./StageProposals";
 
 const MONO = "font-mono";
 export const LOOSENS_WHY = "Loosens a rule, so it is adopted on its own with its own reason.";
+export const UNRANKED_WHY = "Graphban cannot tell whether this is stricter or looser, so it is adopted on its own with its own reason.";
 export const CHECKBOX_NOTE = "Tick tightenings to adopt them together under one reason. Loosenings are adopted one at a time.";
 export const DISMISS_NOTE = "Dismissing needs a reason. It is kept with the proposal; the proposer is not notified.";
 
@@ -51,12 +52,14 @@ export function proposalTitle(p: RuleProposal): string {
   return params ? `${p.rule_id} → ${params}` : p.rule_id;
 }
 
-export type Change = "turn_on" | "tighten" | "loosen" | "new_rule";
-const CHANGE_CHIP: Record<Change, string> = { turn_on: "Turn on", tighten: "Tighten", loosen: "Loosen", new_rule: "New rule" };
-const CHANGE_VERB: Record<Change, string> = { turn_on: "turn on", tighten: "tighten", loosen: "loosen", new_rule: "add" };
+export type Change = "turn_on" | "tighten" | "loosen" | "new_rule" | "unranked";
+const CHANGE_CHIP: Record<Change, string> = { turn_on: "Turn on", tighten: "Tighten", loosen: "Loosen", new_rule: "New rule", unranked: "Change" };
+const CHANGE_VERB: Record<Change, string> = { turn_on: "turn on", tighten: "tighten", loosen: "loosen", new_rule: "add", unranked: "change" };
 
-/** The four-way change a proposal makes. The server's `loosens` verdict always wins. */
+/** The change a proposal makes. The server's verdict always wins: `unranked` (it could not tell
+ * which way the change goes), then `loosens`. */
 export function proposalChange(p: RuleProposal): Change {
+  if (p.direction === "unranked") return "unranked";
   if (p.loosens) return "loosen";
   if (p.change) return p.change;
   return p.kind === "new_rule" ? "new_rule" : p.kind === "turn_on" ? "turn_on" : "tighten";
@@ -136,6 +139,7 @@ function Card({
   const stage = proposalStage(p);
   const change = proposalChange(p);
   const explainId = `loosens-why-${p.id}`;
+  const alone = change === "unranked" ? UNRANKED_WHY : LOOSENS_WHY;
   return (
     <li className="border-b border-line py-2" data-testid={`proposal-${p.id}`}>
       <div className="flex flex-wrap items-center gap-2">
@@ -146,7 +150,7 @@ function Card({
               aria-label={`Select proposal ${p.id}`}
               aria-disabled="true"
               aria-describedby={explainId}
-              title={LOOSENS_WHY}
+              title={alone}
               checked={false}
               disabled
               readOnly
@@ -164,7 +168,7 @@ function Card({
           className={cn(
             MONO,
             "rounded-[6px] border px-1 text-meta",
-            change === "loosen" ? "border-amber-500 text-amber-300" : "border-control text-fg-2",
+            p.loosens ? "border-amber-500 text-amber-300" : "border-control text-fg-2",
           )}
           data-testid="direction-chip"
           data-change={change}
@@ -186,7 +190,12 @@ function Card({
       )}
       {p.loosens && (
         <p id={explainId} className="mt-1 text-small text-muted">
-          {LOOSENS_WHY}
+          {alone}
+        </p>
+      )}
+      {p.why && (
+        <p className="mt-1 whitespace-pre-wrap text-small text-fg-2" data-testid="why">
+          <span className="text-muted-2">{p.proposer_kind === "agent" ? "The agent's reason:" : "Reason given:"}</span> {p.why}
         </p>
       )}
       <ul className="mt-1 list-none text-small text-fg-2" aria-label="Citations">

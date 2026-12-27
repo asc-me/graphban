@@ -224,6 +224,19 @@ describe("RulesView setup wizard", () => {
     expect(screen.queryByLabelText(/Adopt finding/)).toBeNull();
   });
 
+  it("?proposals=open lands on the decision: the link an agent gives after it recommends a rule", async () => {
+    vi.mocked(api.ruleProposals).mockImplementation(async (_p, status) => (status === "dismissed" ? [] : [proposal(1, true)]));
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={["/p/CORE/rules?proposals=open"]}>
+          <RulesView />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const sheet = await screen.findByTestId("proposals-sheet");
+    expect(await within(sheet).findByTestId("proposal-1")).toBeInTheDocument();
+  });
+
   it("opens to an empty state with Proposals · 0 when there are no proposals and no run", async () => {
     const user = userEvent.setup();
     render(

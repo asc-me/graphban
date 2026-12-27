@@ -1419,20 +1419,75 @@ def _uncovered_wait(repo: Path) -> str:
     return held or "this box cannot open one"
 
 
-def _unpushed_tip_past(repo: Path | None, branch: str, head: str) -> str:
-    """The branch tip when it descends strictly past `head`, else "" (GRPH-2777, GRPH-2920).
+#: The notes that record a head on the item: a build outcome or a merge before a resume
+#: (`gbfleet: head is`), and the builder's hand-off (`gbfleet: committed`).
+_RECORDED_HEAD = re.compile(r"gbfleet: (?:head is|committed) ([0-9a-f]{7,40})\b")
 
-    That tip is work the remote does not carry yet: a rework the builder committed and
-    handed back unpushed, or the supervisor's merge of the base before it proposes. A CI
-    verdict on `head` is the older head's, never the tip's.
+
+def _recorded_heads(row: dict) -> tuple[list[str], str]:
+    """`(heads, newest)`: the row's heads in the order they were first recorded, and the
+    head its newest head note names (GRPH-3199). Evidence rows carry no time; they are
+    append-only, so their order is the order. A CI attestation places the head it judged."""
+    heads: list[str] = []
+    newest = ""
+    for entry in row.get("evidence") or []:
+        if not isinstance(entry, dict):
+            continue
+        named = _RECORDED_HEAD.findall(str(entry.get("detail") or "").lower())
+        if named:
+            newest = named[-1]
+        if entry.get("kind") == "attestation":
+            named = [str(entry.get("commit") or "").strip().lower()]
+        for sha in named:
+            if sha and not any(_same_tip(sha, seen) for seen in heads):
+                heads.append(sha)
+    return heads, newest
+
+
+def _recorded_head_past(repo: Path, row: dict, head: str) -> str:
+    """The newest head recorded on the item when it came after `head`, else "" (GRPH-3199).
+
+    A drain in another clone cannot read a rework that is not pushed, and may never have
+    fetched the branch at all, so its own branch tip says nothing. The item still names the
+    rework. When this clone has both commits, ancestry decides. When it does not, the
+    record's order does: `head` was recorded first, and the newest head after it. A `head`
+    the item never recorded is a push from elsewhere, and its red is the item's.
+    """
+    heads, newest = _recorded_heads(row)
+    if not newest or _same_tip(newest, head):
+        return ""
+    if _tip(repo, f"{head}^{{commit}}") and _tip(repo, f"{newest}^{{commit}}"):
+        return newest if wt_mod.is_ancestor(repo, head, newest) else ""
+    at = [i for i, sha in enumerate(heads) if _same_tip(sha, head)]
+    new = [i for i, sha in enumerate(heads) if _same_tip(sha, newest)]
+    return newest if at and new and at[0] < new[0] else ""
+
+
+def _unpushed_tip_past(repo: Path | None, branch: str, head: str,
+                       row: dict | None = None) -> str:
+    """The head under review when it is past `head`, else "" (GRPH-2777, GRPH-2920).
+
+    That is this clone's branch tip when it descends strictly past `head`: a rework the
+    builder committed and handed back unpushed, or the supervisor's merge of the base
+    before it proposes. With `row`, it is else the newer head the item records, which is
+    all a drain in another clone can see (GRPH-3199). A CI verdict on `head` is the older
+    head's, never the newer one's.
     """
     head = (head or "").strip()
     if repo is None or not branch or not head:
         return ""
     tip = _tip(repo, branch)
-    if not tip or _same_tip(tip, head) or not wt_mod.is_ancestor(repo, head, tip):
-        return ""
-    return tip
+    if tip and not _same_tip(tip, head) and wt_mod.is_ancestor(repo, head, tip):
+        return tip
+    return _recorded_head_past(repo, row, head) if row else ""
+
+
+def _compared_heads(repo: Path | None, branch: str, row: dict) -> str:
+    """What a red head was compared with, for the note that charges it (GRPH-3199)."""
+    tip = _tip(repo, branch) if repo is not None else ""
+    newest = _recorded_heads(row)[1]
+    return (f"Compared with: branch tip {tip[:12] or 'not in this clone'}, "
+            f"newest head recorded on the item {newest[:12] or 'none'}.")
 
 
 def _wait_on_unpushed_tip(item: str, tip: str, red_head: str, job: str,
@@ -1443,7 +1498,7 @@ def _wait_on_unpushed_tip(item: str, tip: str, red_head: str, job: str,
         return
     logged.add(key)
     observe.emit("review_waits_on_ci", item=item, commit=tip, detail=(
-        f"{item}: branch tip {tip[:12]} is ahead of {red_head[:12]}, the head CI failed at "
+        f"{item}: the head under review, {tip[:12]}, is past {red_head[:12]}, the head CI failed at "
         f"({job or 'unknown check'}); that red is the old head's and is not charged to "
         "this item — no reopen and no reviewer until the tip is pushed and CI answers it"))
 
@@ -1491,7 +1546,7 @@ def _ledger_gate(row: dict, item: str, state: str, head: str, job: str,
         jobs = (m.group(1).strip() if m else "") or job or "suite_green"
         # GRPH-2920. The red is on the head GitHub names; a tip past it is a rework the
         # remote does not carry yet. Reopening now charges the old head's red to it.
-        past = _unpushed_tip_past(repo, branch, github_head)
+        past = _unpushed_tip_past(repo, branch, github_head, row)
         if past:
             _wait_on_unpushed_tip(item, past, github_head, jobs, logged)
             return "pending", past, jobs
@@ -1746,7 +1801,7 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
             _take_external_red(row, item, head, job, logged, planner, agent_id,
                                ready, waiting, blocked)
             continue
-        if state == "red" and (past := _unpushed_tip_past(repo, branch, head)):
+        if state == "red" and (past := _unpushed_tip_past(repo, branch, head, row)):
             # GRPH-2920. GitHub's red is on the remote head; the item reached review on a
             # newer local tip nobody has pushed yet. Wait for that tip by name: only a red
             # on the head under review sends the item back.
@@ -2601,16 +2656,20 @@ def name_red_tests(planner: Graphban, repo: Path, item_id: str, agent_id: str = 
 REVIEW_CI_RED = "gbfleet.review_ci_red"
 
 
-def ci_red_reopen_note(head: str, job: str, tests: str = "", *, standing: str = "") -> str:
+def ci_red_reopen_note(head: str, job: str, tests: str = "", *, standing: str = "",
+                       compared: str = "") -> str:
     """Evidence on a review row whose CI failed, sent back to its builder (GRPH-1471).
 
     `standing` is the item's bounce reason when this note is a hold and not a bounce
     (GRPH-2920). The note then names it (`warm.hold_mark`), before the test names so a cut
     note keeps it: the next spawn reads from that whether the hold or the bounce came last.
+    `compared` names the heads the red one was compared with (`_compared_heads`).
     """
     lead = (f"{REVIEW_CI_RED}: CI red at {head[:12]} — failing check: {job}. "
             "gbfleet held review until the branch is green; fix on the branch, then move "
             "back to review.")
+    if compared:
+        lead = f"{lead} {compared}"
     if standing:
         lead = f"{lead} {warm_mod.hold_mark(standing)}"
     if tests:
@@ -2618,9 +2677,9 @@ def ci_red_reopen_note(head: str, job: str, tests: str = "", *, standing: str = 
     return lead
 
 
-def ci_red_blocker(head: str, job: str, tests: str = "") -> str:
+def ci_red_blocker(head: str, job: str, tests: str = "", *, compared: str = "") -> str:
     """Legacy name for the prose in a red-CI reopen note (GRPH-1392, GRPH-1471)."""
-    return ci_red_reopen_note(head, job, tests)
+    return ci_red_reopen_note(head, job, tests, compared=compared)
 
 
 #: The prefix `bounce_reason` carries when `_return_or_block_ci_red` sent the row back.
@@ -2645,11 +2704,13 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
         except (ToolFailed, NotPermitted, ServerUnreachable):
             details = None
         reason = details.get("bounce_reason") if isinstance(details, dict) else ""
+    compared = _compared_heads(repo, branch, row)
     if str(reason or "").startswith(CI_RED_BOUNCE):
         return _block_ci_red(planner, item, head, job, agent_id, repo=repo, branch=branch,
-                             standing=str(reason))
+                             standing=str(reason), compared=compared)
     tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {ci_red_blocker(head, job, tests)}",
+    blocker = ci_red_blocker(head, job, tests, compared=compared)
+    args: dict = {"id": item, "reason": f"{CI_RED_BOUNCE} {blocker}",
                   "failure_class": "delivery"}
     if agent_id:
         args["agent_id"] = agent_id
@@ -2665,7 +2726,7 @@ def _return_or_block_ci_red(planner: Graphban, row: dict, head: str, job: str, a
 
 def _block_ci_red(planner: Graphban, item: str, head: str, job: str, agent_id: str,
                   *, repo: Path | None = None, branch: str = "",
-                  standing: str = "") -> bool:
+                  standing: str = "", compared: str = "") -> bool:
     """Reopen a review row to `next` when its CI is red. False when the write was refused.
 
     GRPH-1471: a free-text `blocked` blocker is not claimable — the builder must get the item
@@ -2675,7 +2736,7 @@ def _block_ci_red(planner: Graphban, item: str, head: str, job: str, agent_id: s
     (GRPH-2920); the note names it so the next spawn is told the hold, not that bounce.
     """
     tests = failed_test_summary(repo, branch) if repo is not None and branch else ""
-    note = ci_red_reopen_note(head, job, tests, standing=standing)
+    note = ci_red_reopen_note(head, job, tests, standing=standing, compared=compared)
     args: dict = {
         "id": item,
         "status": "next",
@@ -2813,7 +2874,8 @@ def _apply_builder_ci_blockers(
                            f"CI red at {head[:12]}: {job}",
                 )
             if first and _block_ci_red(planner, item_id, head, job, agent_id,
-                                       repo=repo, branch=branch):
+                                       repo=repo, branch=branch,
+                                       compared=_compared_heads(repo, branch, row)):
                 reopened = True
             else:
                 wait_line = f"{item_id}: CI red ({job})"
