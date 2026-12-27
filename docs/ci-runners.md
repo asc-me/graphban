@@ -183,6 +183,74 @@ run `sudo systemctl daemon-reload`. The new limit applies to the running service
 restart. That day all three runners were free within a minute. Check `MemAvailable` first, as
 the budget above says, and change the table and the drop-in here to match.
 
+## A slow test run
+
+A backend test step has a 15-minute limit. A run that is still going at 9 minutes is slow
+or wedged, and the limit itself says only that the step was stopped. So the stack-dump
+watchdog (`backend/scripts/stackdump_watchdog.sh`) prints what the host was doing
+(`backend/scripts/host_load.sh`) into the step's log:
+
+- when pytest starts: a folded group `host load at 0s on <host> (runner <name>)`;
+- at 9 and at 11.5 minutes: a `Slow test run` warning on the run's page, the same group
+  again, and then the stacks.
+
+The stacks tell slow from wedged. The host load says why a slow run was slow. Compare the
+reading at 9 minutes with the one at 0s:
+
+| Line | It names the cause when |
+| --- | --- |
+| `load average` and `cores` | the load is well above the core count |
+| `pressure`: `cpu` | tasks waited for a cpu for a large part of the last 60 seconds |
+| `pressure`: `memory`, and `memory`: `swap` | memory pressure is above 0, or swap is in use. See the memory budget above |
+| `pressure`: `io` | tasks waited for a disk. The Postgres shard's database is in RAM, so look at the checkout, the venv and the temp files |
+| `cpu frequency` | the cpus run far below their maximum while the load is high: a power-saving governor, or heat |
+| `workers for pytest -n auto` | it says `not set, so one per core` |
+| `cpu by cgroup` | another runner's unit, or a container, uses more cpu than this job's runner |
+
+A reading the script could not take says `could not be read`. It does not mean zero.
+`cpu by cgroup` is each process's cpu time over its own lifetime, as `ps` reports it, so a
+process that started seconds ago counts for little.
+
+Do not raise the limit. Rerun the job once, and record the host, the duration, the percent
+done and the host load on the open item for that host.
+
+A fleet seat has no `gh`, so it cannot read these logs. To list the pytest step's duration
+per runner for recent Postgres shards:
+
+```sh
+gh run list --workflow ci.yml --limit 40 --json databaseId -q '.[].databaseId' |
+while read -r run; do
+  gh api "repos/asc-me/graphban/actions/runs/$run/jobs?per_page=100" -q '
+    def seconds: sub("\\.[0-9]+"; "") | fromdate;
+    .jobs[] | select(.name | startswith("Backend tests (Postgres")) | . as $job
+    | .steps[]? | select(.name == "pytest (this shard)" and .completed_at != null)
+    | [$job.runner_name, $job.name, .conclusion,
+       ((.completed_at | seconds) - (.started_at | seconds))] | @tsv'
+done | sort
+```
+
+### rog-om-01: a shard stopped at 100% (GRPH-3198)
+
+`Backend tests (Postgres + pgvector) (2/3)` of run 52134373601, attempt 1, on
+`rog-om-01-ci-3` was stopped by the limit after 903.59 s. It had passed 4011 tests and
+skipped 4: 46% at 540 s, 64% at 690 s and 100% at the limit. It advanced the whole time,
+so the host was slow and nothing was wedged. The pull request was bounced as if its code
+had failed.
+
+The cause is not known. That log has no host reading, because the watchdog did not print
+one then. Not ruled out:
+
+- **Another job's workers.** The fleet, CLI and fleet-shadow jobs run `pytest -n auto` with
+  no worker bound of their own in `ci.yml`. On ms-s1-ubt every runner's `.env` bounds them
+  to 4. No such `.env` line is recorded here for rog-om-01, where one worker per core is 16
+  beside a shard's 4. `cpu by cgroup` shows this: a neighbouring runner with about 16
+  processes.
+- **Memory or swap**, as on ms-s1-ubt (GRPH-2961). `pressure`: `memory` and `swap` show it.
+- **The cpu itself**: frequency scaling or heat on this machine. `cpu frequency` shows it.
+
+The next slow shard on this host prints the readings that decide between these. Change
+one thing then, and compare the step's durations on this host before and after.
+
 ## A ledger box behind NAT
 
 This repository's own CI can post `suite_green` to `127.0.0.1` because the runner and the
