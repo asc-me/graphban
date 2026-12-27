@@ -2112,7 +2112,7 @@ export const api = {
       `/projects/${encodeURIComponent(id)}/links/${encodeURIComponent(linkId)}`,
       { method: "DELETE" },
     ),
-  setPublishToOrg: (id: string, body: { specs?: boolean; item_digests?: boolean }) =>
+  setPublishToOrg: (id: string, body: { specs?: boolean; item_digests?: boolean; stack_health?: boolean }) =>
     request<Project>(`/projects/${id}/publish-to-org`, { method: "PUT", body: JSON.stringify(body) }),
   /** GRPH-2406, GRPH-2726: the project's override for opting new approvals in to the standing watcher —
    * true, false, or null to inherit the org default. Owner or admin; changes no existing PRD. */

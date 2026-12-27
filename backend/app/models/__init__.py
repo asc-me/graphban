@@ -205,6 +205,11 @@ class Project(Base):
     publish_item_digests: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default=true(), nullable=False
     )
+    # Send this project's scan health (the stack report, GRPH-P155 S2) on each sync. On by
+    # default like the switches above. Off stops new reports; the console keeps the last one.
+    publish_stack_health: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=true(), nullable=False
+    )
     # When the project first met the established thresholds (GRPH-2342, P119): a reported
     # machine, more than 20 items, an independent sign-off. Set once and never cleared, so a
     # later lapse does not bring the onboarding Home back. NULL = never established.
@@ -230,7 +235,8 @@ class Project(Base):
 
     @property
     def publish_to_org(self) -> dict:
-        return {"specs": bool(self.publish_specs), "item_digests": bool(self.publish_item_digests)}
+        return {"specs": bool(self.publish_specs), "item_digests": bool(self.publish_item_digests),
+                "stack_health": bool(self.publish_stack_health)}
 
     def watcher_opt_in_view(self) -> tuple[bool, str]:
         """`(resolved, source)` for the standing-watcher opt-in at approval (GRPH-2726).

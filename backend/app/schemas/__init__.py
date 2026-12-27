@@ -638,7 +638,7 @@ class ProjectOut(ORMModel):
     repo_url: str | None = None
     # GRPH-2689: every repository the project owns, `repo_url` first. [] = never set.
     repos: list[str] = []
-    publish_to_org: dict = {"specs": True, "item_digests": True}
+    publish_to_org: dict = {"specs": True, "item_digests": True, "stack_health": True}
     # GRPH-2406, GRPH-2726: PRDs approved from now on start opted in to the standing watcher.
     # `watcher_opt_in_on_approval` is this project's own override: null inherits the org
     # default (on unless the org turned it off; a project with no org inherits on).
@@ -2437,6 +2437,7 @@ class PublishToOrgWrite(BaseModel):
     model_config = {"extra": "forbid"}
     specs: bool | None = None
     item_digests: bool | None = None
+    stack_health: bool | None = None
 
 
 class MemoryWriteModeWrite(BaseModel):

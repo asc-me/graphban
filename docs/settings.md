@@ -238,19 +238,28 @@ Saved via `PATCH /api/projects/{id}`.
 
 ### Publish to org
 
-Two switches for what a **linked** box publishes to your org's console for this project
-(GRPH-1674). Both are **on by default** — for new projects, and for existing projects on the
-upgrade that introduces them (migration 0204). An unlinked box publishes nothing, whatever
-they say.
+Switches for what a **linked** box publishes to your org's console for this project
+(GRPH-1674). All are **on by default** — for new projects, and for existing projects on the
+upgrade that introduces them (migrations 0204 and 0332). An unlinked box publishes nothing,
+whatever they say.
 
 - **Specs** — spec title, body and status.
 - **Item digests** — item title, kind, status and touchpoints. Item bodies are never sent.
+- **Scan health** (GRPH-P155) — the stack report: each component's id and folder, and per
+  scan category its state, finding counts by severity, scanned commit and time. Finding text,
+  a finding's path, rule ids, notes and reporter names are never sent. It is sent on every
+  sync, changed or not, so the console's time says when the box last reported — also for a
+  project whose code graph is kept local. A failed send never fails the rest of the sync; the
+  sync result names the project and the reason, and the next sync sends again. A console that
+  answers `404` does not serve the route (recorded as `not_served`, not an error); a report over
+  the console's 1 MiB limit is not sent and reads `too_large` — it is never cut to fit.
 
 Only a project **owner or admin** can change them (`PUT /api/projects/{id}/publish-to-org`
-with `{"specs": bool, "item_digests": bool}`, either or both; anyone else gets 403). Each
-change is an activity event, `publish_to_org`, naming who changed which flag. Turning one off
-removes what was published; turning it back on republishes on the next sync. To opt out after
-upgrading, untick it here.
+with `{"specs": bool, "item_digests": bool, "stack_health": bool}`, any of them; anyone else
+gets 403). Each change is an activity event, `publish_to_org`, naming who changed which flag.
+Turning specs or item digests off removes what was published; turning one back on republishes
+on the next sync. Turning scan health off stops new reports, and the console keeps the last
+report it received, with its time. To opt out after upgrading, untick it here.
 
 ### Auditor export
 
