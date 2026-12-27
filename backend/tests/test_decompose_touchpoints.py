@@ -1794,12 +1794,17 @@ def test_p155_corpus_dry_run(client, auth):
     migrations directory and the settings panel too. Drop the
     `_only_a_record_key` check in `_resolve_named_things` and S1 gets both wrong files.
     Drop the `propose_colocated_links` call in `decompose` and S2 depends on nothing.
+
+    The graph is P155's before it was built: S1's own file has since merged, so its node
+    and edges are taken out of the seed (GRPH-3184).
     """
     import re
     import time
 
+    from sqlalchemy import delete
+
     from app.db import SessionLocal
-    from app.models import CodeEdge, utcnow
+    from app.models import CodeEdge, CodeNode, utcnow
     from tests.test_decompose_corpus import (
         CORPUS, _dry_run, read_corpus, seed_owns_edges, seed_repo_graph)
 
@@ -1811,6 +1816,10 @@ def test_p155_corpus_dry_run(client, auth):
     seed_owns_edges(prd["project_id"])
     db = SessionLocal()
     try:
+        db.execute(delete(CodeNode).where(CodeNode.project_id == prd["project_id"],
+                                          CodeNode.path == _STACK_PUBLISH))
+        db.execute(delete(CodeEdge).where(CodeEdge.project_id == prd["project_id"],
+                                          CodeEdge.src == _STACK_PUBLISH))
         db.add(CodeEdge(project_id=prd["project_id"], src=_CLEAN_BRANCHES,
                         dst=f"{_CLEAN_BRANCHES}::PullRequest.head_sha", type="owns",
                         created_at=utcnow()))
