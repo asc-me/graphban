@@ -565,3 +565,22 @@ def test_the_linux_fallback_reads_the_start_time_from_proc(monkeypatch):
         pytest.skip("no /proc on this host")
     mine = watcher._start_token(os.getpid())
     assert mine and mine.startswith("proc:") and mine == watcher._start_token(os.getpid())
+
+
+def test_a_key_the_server_refuses_by_rule_is_recorded_and_stops_after_the_tries(tmp_path):
+    """GRPH-3214: a 403 on the arbiter key is recorded as a failed start with its reason, so the
+    person sees it on the question and the watcher stops minting a seat for it."""
+    from gbfleet.client import ObservationRefused
+
+    server = FakeServer(wanted=("GRPH-1",))
+    calls: list[str] = []
+
+    def start(wait, n, version=""):
+        calls.append(wait)
+        raise ObservationRefused("/api/fleet/keys: HTTP 403: a key never out-ranks the key "
+                                 "that minted it", status=403)
+    for _ in range(5):
+        watcher.cycle_rulings(server, directory=tmp_path, start=start, log=lambda _l: None)
+    assert calls == ["GRPH-1", "GRPH-1"]
+    assert [r["ended"] for r in server.recorded] == ["failed_to_start"] * 2
+    assert "out-ranks" in server.recorded[0]["detail"]

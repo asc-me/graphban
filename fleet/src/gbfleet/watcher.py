@@ -1691,6 +1691,17 @@ def cycle_rulings(view: ArbiterView, *, directory: Path,
         except (OSError, ToolFailed, ObservationRefused) as exc:
             # One bad start is logged and tried again next cycle, never a crash loop.
             log(f"watcher: {wait} could not start an arbiter: {exc}")
+            if getattr(exc, "status", None) == 403:
+                # GRPH-3214. The server refused the key by rule, and asking again changes
+                # nothing: record the try as failed to start, with the reason. That is what
+                # the person sees on the question, and it counts against the tries so the
+                # watcher stops minting a seat for it every cycle.
+                try:
+                    view.record(wait=wait, model="", ended="failed_to_start",
+                                detail=f"the arbiter could not start: {exc}"[:500],
+                                question_version=str(row.get("question_version") or ""))
+                except (OSError, ToolFailed, ObservationRefused) as why:
+                    log(f"watcher: {wait} refusal not recorded: {why}")
             continue
         _unsay(directory, "unknown-key")
         log(f"watcher: {wait} started arbiter try {n}")

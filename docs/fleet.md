@@ -516,7 +516,14 @@ once: it only recommends, and the person decides on the Triage page
   delays that alert.
 - Each child holds a key limited to its one question: it can register, read its question, the
   items, PRDs, published memory and related work in that project, and recommend on that
-  question. The watcher's own key is removed from the child's environment.
+  question. The watcher's own key is removed from the child's environment. That key has the
+  read and write scopes only, never `gate`, so a watcher whose own key has read and write can
+  mint it (GRPH-3214). A refused start is recorded on the question as a failed try with the
+  server's reason, and counts toward the two tries; the watcher does not mint a seat for it
+  every cycle.
+- The review-seat key of `--on review-ready --allow-outside-review` is a worker key: the
+  review child signs off, so it carries `gate`. That watcher needs a key with the `gate` scope;
+  a read and write key is refused by `keys.fleet_mint_within_asking_key`.
 - The child reads the project's preamble first, from `get_context` (GRPH-3156): what the app is
   for, as a limit and never as a source. When its recommendation goes against it, it says so
   with `purpose_conflict`; the server records the preamble version in force.
