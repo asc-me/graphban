@@ -702,7 +702,8 @@ def download_stack_inventory(scan_id: str, project_id: str = "core",
         doc = inventory_svc.download(db, project_id, scan_id, head_sha=head)
     except inventory_svc.NoLongerKept:
         raise HTTPException(410, inventory_svc.NO_LONGER_KEPT) from None
-    name = f"inventory-{project_id}-{doc['scanned_sha'][:12]}.json"
+    name = (f"inventory-{inventory_svc.safe_name_part(project_id)}-"
+            f"{inventory_svc.safe_name_part(doc['scanned_sha'], 12)}.json")
     return JSONResponse(doc, headers={
         "Content-Disposition": f'attachment; filename="{name}"',
         "Cache-Control": "no-store",
