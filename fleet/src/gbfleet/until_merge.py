@@ -3097,6 +3097,21 @@ def _apply_builder_ci_blockers(
             # named, not re-delegated in a loop.
             key = ("builder_ci_red", item_id, head)
             first = key not in logged
+            rerun = ""
+            if first:
+                # GRPH-3213: the review gate's one rerun of a head whose jobs were only killed
+                # (GRPH-3209) or died on a transport error (GRPH-1501) is owed here too, and
+                # is waited on like CI pending. A head that had it is reopened, saying so.
+                job_logs: dict = {}
+                rerun = _rerun_killed_jobs(planner, repo, branch, item_id, head, logged,
+                                           job_logs, agent_id)
+                if rerun == RERUN_WAITS or (not rerun and _rerun_transport_flake(
+                        repo, branch, item_id, head, logged, job_logs)):
+                    pending = True
+                    wait_line = f"{item_id}: CI rerun at {head[:12]}"
+                    if wait_line not in waits:
+                        waits.append(wait_line)
+                    continue
             if first:
                 logged.add(key)
                 observe.emit(
@@ -3106,7 +3121,8 @@ def _apply_builder_ci_blockers(
                 )
             if first and _block_ci_red(planner, item_id, head, job, agent_id,
                                        repo=repo, branch=branch,
-                                       compared=_compared_heads(repo, branch, row)):
+                                       compared=_compared_heads(repo, branch, row),
+                                       rerun=rerun):
                 reopened = True
             else:
                 wait_line = f"{item_id}: CI red ({job})"
