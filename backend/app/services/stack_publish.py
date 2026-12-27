@@ -326,6 +326,24 @@ def encode_report(doc: dict) -> bytes:
     return json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+#: The longest wait the console's `Retry-After` can ask for.
+MAX_RETRY_SECONDS = 3600
+
+
+def _retry_after(raw: object) -> float | None:
+    """The console's `Retry-After` in seconds, at most an hour; `None` when it is not a finite
+    number of seconds that is zero or more (`inf`, `nan`, a negative, text)."""
+    import math
+
+    try:
+        v = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or v < 0:
+        return None
+    return min(v, float(MAX_RETRY_SECONDS))
+
+
 def _wait(wait: list[float]) -> dict:
     return {"retry_after": wait[0]} if wait else {}
 
@@ -375,10 +393,9 @@ def send_report(db: Session, base: str, headers: dict, project_id: str,
         if resp.status_code == 404:
             return {**out, "status": "not_served"}
         if resp.status_code >= 400:
-            try:
-                wait.append(float(resp.headers.get("Retry-After", "")))
-            except (TypeError, ValueError):
-                pass
+            seconds = _retry_after(resp.headers.get("Retry-After"))
+            if seconds is not None:
+                wait.append(seconds)
         code_sync._classify(resp)
         return {**out, "status": "sent"}
     except code_sync.ConsoleRefused as e:
@@ -411,15 +428,40 @@ RESEND_SECONDS = 3600
 RETRY_SECONDS = 300
 
 
+#: Build a project's report at most this often, whatever changed (GRPH-3195).
+BUILD_SECONDS = 300
+
+
 class _Sent:
-    """What the running sync last did for each project: `{project_id: [digest, sent_at,
-    not_before]}`. In memory: a restart sends once, which is the safe side."""
+    """What the running sync last did for each project: `{project_id: {digest, sent_at,
+    not_before, marker, built_at}}`. In memory: a restart sends once, which is the safe side."""
 
     def __init__(self) -> None:
-        self.by_project: dict[str, list] = {}
+        self.by_project: dict[str, dict] = {}
 
 
 _PROCESS = _Sent()
+
+
+def _marker(db: Session, project_id: str) -> tuple:
+    """A small stand-in for the report's inputs: the newest scan record, the app topology
+    record and the code map's head. Three queries that load no code node or edge, so asking
+    whether a report may be due costs nothing next to building it."""
+    from sqlalchemy import func, select
+
+    from app.models import AppTopology, CodeNode, CodeScan
+
+    scan = db.execute(
+        select(CodeScan.id, CodeScan.scanned_at).where(CodeScan.project_id == project_id)
+        .order_by(CodeScan.scanned_at.desc(), CodeScan.id.desc()).limit(1)).first()
+    topo = db.execute(
+        select(AppTopology.mapped_sha, AppTopology.mapped_at)
+        .where(AppTopology.project_id == project_id)).first()
+    head = db.execute(
+        select(func.count(CodeNode.id), func.max(CodeNode.updated_at), func.max(CodeNode.revision))
+        .where(CodeNode.project_id == project_id)).first()
+    return (tuple(scan) if scan else None, tuple(topo) if topo else None,
+            tuple(head) if head else None)
 
 
 def _digest(doc: dict) -> str:
@@ -475,32 +517,62 @@ def _send_due(db: Session, now: datetime, state: _Sent, log) -> list[dict]:
         return []
     results = []
     for pid, cloud in rows:
+        last = state.by_project.get(pid)
         try:
             if not box_push.publish_enabled(db, pid, "stack_health"):
                 continue
-            last = state.by_project.get(pid)
-            if last and last[2] is not None and now < last[2]:
+            if last and last["not_before"] is not None and now < last["not_before"]:
                 continue
+            marker = _marker(db, pid)
+            if last and last["built_at"] is not None:
+                moved = marker != last["marker"]
+                if moved and now < last["built_at"] + timedelta(seconds=BUILD_SECONDS):
+                    continue  # sent when the five minutes end
+                since = last["sent_at"] or last["built_at"]
+                if not moved and now < since + timedelta(seconds=RESEND_SECONDS):
+                    continue
             doc = build_report(db, pid)
+            entry = {"digest": last["digest"] if last else None,
+                     "sent_at": last["sent_at"] if last else None,
+                     "not_before": None, "marker": marker, "built_at": now}
             if doc is None:
+                state.by_project[pid] = entry
                 continue
             digest = _digest(doc)
-            if (last and last[0] == digest and last[1] is not None
-                    and now < last[1] + timedelta(seconds=RESEND_SECONDS)):
+            if (last and last["digest"] == digest and last["sent_at"] is not None
+                    and now < last["sent_at"] + timedelta(seconds=RESEND_SECONDS)):
+                state.by_project[pid] = entry
                 continue
         except Exception:  # noqa: BLE001
             db.rollback()
             log.warning("stack report for %s: could not build it", pid, exc_info=True)
+            state.by_project[pid] = {
+                "digest": last["digest"] if last else None,
+                "sent_at": last["sent_at"] if last else None,
+                "not_before": None, "marker": last["marker"] if last else None,
+                "built_at": now}
             continue
         headers = {**auth, "X-Cloud-Project": cloud} if cloud else dict(auth)
         out = send_report(db, base, headers, pid, doc=doc)
         results.append(out)
         status = out.get("status")
-        if status in ("sent", "not_served"):
-            state.by_project[pid] = [digest, now, None]
-        elif status in ("refused", "unknown", "error"):
-            gap = max(RETRY_SECONDS, float(out.get("retry_after") or 0))
-            state.by_project[pid] = [last[0] if last else None, last[1] if last else None,
-                                     now + timedelta(seconds=gap)]
-            log.warning("stack report for %s not sent (%s): %s", pid, status, out.get("reason"))
+        try:
+            if status in ("sent", "not_served"):
+                state.by_project[pid] = {**entry, "digest": digest, "sent_at": now}
+            elif status == "too_large":
+                # Not built again until the marker moves or an hour passes.
+                state.by_project[pid] = {**entry, "digest": digest, "sent_at": now}
+                log.warning("stack report for %s is %s bytes, over the %s limit: not sent",
+                            pid, out.get("bytes"), out.get("limit"))
+            elif status in ("refused", "unknown", "error"):
+                gap = max(RETRY_SECONDS, min(float(out.get("retry_after") or 0),
+                                             float(MAX_RETRY_SECONDS)))
+                # The old marker stays, so the change is still pending when the wait ends.
+                state.by_project[pid] = {
+                    **entry, "marker": last["marker"] if last else None,
+                    "not_before": now + timedelta(seconds=gap)}
+                log.warning("stack report for %s not sent (%s): %s", pid, status,
+                            out.get("reason"))
+        except Exception:  # noqa: BLE001
+            log.warning("stack report for %s: could not record the send", pid, exc_info=True)
     return results
