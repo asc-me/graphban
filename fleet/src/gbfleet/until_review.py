@@ -17,6 +17,7 @@ from . import block as block_mod
 from . import drain_outcome as outcome_mod
 from . import observe
 from .client import Graphban, NotPermitted, ServerUnreachable, ToolFailed
+from .client import moved as listed_row_moved
 from . import watcher as watcher_mod
 from . import worktree as wt_mod
 from .state import repo_key, repo_root, state_root
@@ -420,6 +421,10 @@ def _release_empty_review(planner, row: dict, reason: str, agent_id: str) -> boo
     item = str(row.get("id") or "")
     if not item or planner is None:
         return False
+    if listed_row_moved(planner, row):
+        # GRPH-3202: listed in review by this pass, and no longer that row on the server
+        # (signed off or sent back elsewhere). Not bounced or blocked from the listing.
+        return False
     detail = reason if "no commits" in (reason or "").lower() else f"{item}: no commits. {reason}"
     if item not in detail:
         detail = f"{item}: {detail}"
@@ -813,6 +818,11 @@ def _return_unfinished_blocks(planner: Graphban, rows: list[dict], repo: Path,
             observe.emit("block_unread", item=item, branch=branch,
                          detail=f"{item}: its block's finished pieces were not read: {exc}")
         if not why:
+            kept.append(row)
+            continue
+        if listed_row_moved(planner, row):
+            # GRPH-3202: the item changed after this pass listed it. Not sent back from
+            # that row; it stays in for this pass and is listed again by the next.
             kept.append(row)
             continue
         args = {"id": item, "reason": why, "failure_class": "delivery"}

@@ -34,6 +34,7 @@ import re
 import ssl
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
@@ -300,6 +301,53 @@ class ToolFailed(RuntimeError):
         super().__init__(f"{tool}: {code}: {message}" + (f" ({hint})" if hint else ""))
 
 
+class Moved(ToolFailed):
+    """A decision was not sent: the item changed on the server after this pass listed it
+    (GRPH-3202). A `ToolFailed`, so every caller that already handles a refused write
+    handles this one: nothing was written, and the next pass decides on a fresh listing."""
+
+
+#: Writes that decide where an item goes: a release, a reopen, a bounce, a block, a hand-out.
+#: `update_item` is one only when it sets `status` or `blocker`; evidence, touchpoints and
+#: branch writes record what happened and are sent as they always were.
+DECISION_TOOLS: frozenset[str] = frozenset({"bounce", "release_item", "delegate"})
+_DECISION_FIELDS = ("status", "blocker")
+
+#: What a decision is taken on. A row from the pass's shared listing stands for the item only
+#: while these still read the same on the server. Not `version`: a child's heartbeat and this
+#: process's own evidence move that, and neither changes what a release or a bounce should do.
+MOVED_FIELDS = ("status", "blocker", "tags", "claimed_by", "review_claimed_by", "branch",
+                "bounce_reason")
+
+
+def _decides(tool: str, arguments: dict) -> bool:
+    return tool in DECISION_TOOLS or (
+        tool == "update_item" and any(k in arguments for k in _DECISION_FIELDS))
+
+
+def _own_fields(tool: str, arguments: dict) -> tuple[str, ...]:
+    """The `MOVED_FIELDS` a write that decides nothing sets itself: a branch or tags recorded
+    by `update_item`. Empty for every other call, and for a decision, which reads first."""
+    if tool != "update_item" or _decides(tool, arguments):
+        return ()
+    own = [key for key in MOVED_FIELDS if key in arguments]
+    if arguments.get("clear_branch") and "branch" not in own:
+        own.append("branch")
+    return tuple(own)
+
+
+def _as_listed(row: dict) -> tuple:
+    """`MOVED_FIELDS` of a row, comparable between a list row and an item read (both are the
+    server's one item rendering). An empty value and an absent one are the same answer."""
+    out = []
+    for key in MOVED_FIELDS:
+        value = row.get(key)
+        if key == "tags":
+            value = sorted(str(t) for t in value or [])
+        out.append(value or "")
+    return tuple(out)
+
+
 #: The reads one `until` tick reuses (GRPH-2791).
 ITEM_READ = "get_item_details"
 ROSTER_READ = "fleet_status"
@@ -350,6 +398,71 @@ class TickReads:
         self._stamp = 0
         self._items: dict[str, tuple[str, bool, dict]] = {}
         self._rosters: dict[str, dict] = {}
+        #: The pass's one listing of open items (GRPH-3202), per question:
+        #: question -> (item cache epoch when asked, when asked, rows or None when incomplete)
+        self._listings: dict[str, tuple[int, float, list[dict] | None]] = {}
+        #: item id -> `_as_listed` of the row the shared listing handed a caller this pass,
+        #: until the server is asked about that item again (GRPH-3202). A decision write on
+        #: one of these reads the item first.
+        self._handed: dict[str, tuple] = {}
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def hand(self, rows) -> None:
+        """These rows left the shared listing for a caller, who may decide on them."""
+        with self._lock:
+            if self._active:
+                for row in rows:
+                    if isinstance(row, dict) and row.get("id"):
+                        self._handed[str(row["id"])] = _as_listed(row)
+
+    def handed(self, item: str) -> tuple | None:
+        with self._lock:
+            return self._handed.get(str(item))
+
+    def settle(self, items=None) -> None:
+        """The server has answered for these items since (every item when None): a decision
+        on them is as fresh as it was before there was a shared listing."""
+        with self._lock:
+            if items is None:
+                self._handed.clear()
+            else:
+                for item in items:
+                    self._handed.pop(str(item), None)
+
+    def own_write(self, item: str, fields: tuple[str, ...], now: dict) -> None:
+        """This process set `fields` on `item` itself, and `now` is the server's reply to
+        that write. The row handed out before is still what a decision is checked against,
+        except in those fields: what this process wrote is not somebody else's change, and
+        its next decision on the item would otherwise refuse itself. Every other field
+        keeps the listing's word, so a change somebody else made still stops the write."""
+        with self._lock:
+            was = self._handed.get(str(item))
+            if was is None:
+                return
+            said = _as_listed(now)
+            self._handed[str(item)] = tuple(
+                said[i] if key in fields else was[i] for i, key in enumerate(MOVED_FIELDS))
+
+    def listing(self, question: str, epoch: int, now: float
+                ) -> tuple[bool, list[dict] | None]:
+        """(held, rows) for this pass's open listing. Not held when it was never asked, was
+        asked at another epoch of the item cache, or is older than `TRUST_S`. Held with
+        None rows: asked this pass and it was not the whole board, so do not ask again."""
+        with self._lock:
+            got = self._listings.get(question)
+            if not self._active or got is None or got[0] != epoch \
+                    or now - got[1] > item_cache_mod.TRUST_S:
+                return False, None
+            return True, got[2]
+
+    def put_listing(self, question: str, epoch: int, asked: float,
+                    rows: list[dict] | None) -> None:
+        with self._lock:
+            if self._active:
+                self._listings[question] = (epoch, asked, rows)
 
     def begin(self) -> None:
         self._reset(True)
@@ -363,6 +476,8 @@ class TickReads:
             self._stamp += 1
             self._items.clear()
             self._rosters.clear()
+            self._listings.clear()
+            self._handed.clear()
 
     @property
     def stamp(self) -> int:
@@ -440,6 +555,33 @@ def _question(arguments: dict) -> str:
                       sort_keys=True, default=str)
 
 
+class CallCount:
+    """Every MCP tool call that left this process, by tool (GRPH-3202). A pass logs what it
+    made: nothing reported how many calls a pass cost, so 60,000 an hour went unseen."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by_tool: dict[str, int] = {}
+
+    def add(self, tool: str) -> None:
+        with self._lock:
+            self._by_tool[tool] = self._by_tool.get(tool, 0) + 1
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._by_tool)
+
+    @staticmethod
+    def since(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
+        """The calls made between two snapshots, by tool, busiest first."""
+        moved = {t: n - before.get(t, 0) for t, n in after.items() if n > before.get(t, 0)}
+        return dict(sorted(moved.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+#: The process's count. One `until` runs per process; `gbfleet mcp` and the CLI add to it too.
+CALLS = CallCount()
+
+
 def share_reads(*clients: Any) -> TickReads:
     """One tick cache for every client of a run that is the same reader, and return it.
 
@@ -456,6 +598,59 @@ def share_reads(*clients: Any) -> TickReads:
                 for k in ("base_url", "api_key", "project_id")):
             other.reads = reads
     return reads
+
+
+def moved(client: Any, row: Any) -> bool:
+    """Whether `row` (a listed row, or an item id) no longer stands for its item, asked of
+    the server now (GRPH-3202). For a site that is about to release, reopen, bounce or block
+    from a listed row: on True it leaves the item alone this pass. `Graphban.call` refuses
+    such a write anyway (`Moved`); asking first lets a site skip before it logs or counts.
+
+    False for a stand-in client with no such check, and for a row the server answered
+    directly: both decide as they always did."""
+    check = getattr(client, "moved_since_listed", None)
+    item = row.get("id") if isinstance(row, dict) else row
+    if not callable(check) or not item:
+        return False
+    if not check(str(item)):
+        return False
+    observe.emit("listed_row_moved", item=str(item),
+                 detail=f"{item}: changed on the server after this pass listed it; "
+                        "nothing is decided from that row, the next pass lists it again")
+    return True
+
+
+def listed_row_now(client: Any, row: dict) -> dict | None:
+    """`Graphban.listed_row_now`, for a site whose test is its own and not `MOVED_FIELDS`:
+    it applies that test again to what comes back. A stand-in client gets `row` back."""
+    read = getattr(client, "listed_row_now", None)
+    return read(row) if callable(read) else row
+
+
+def item_now(client: Any, item: str) -> dict:
+    """`item` as the server holds it NOW, for a caller about to act on what it says: a merge,
+    or clearing a blocker (GRPH-3202). Not this pass's earlier read, not an answer a list
+    row vouches for, and not a done item's own standing (`item_cache.DONE_TRUST_S`): somebody
+    else can take an item out of `done`, and then no `status=done` listing returns a row
+    that says so. Raises what `call` raises. The answer is kept for whoever only reports.
+
+    A stand-in client holds nothing, so it is asked as it is."""
+    if isinstance(client, Graphban):
+        with client._now():
+            return client.call(ITEM_READ, id=item) or {}
+    return client.call(ITEM_READ, id=item) or {}
+
+
+def item_heard(client: Any, item: str) -> tuple[dict, bool]:
+    """`item`, and whether the server answered just now. False: the answer is one this
+    process held, from this pass or an earlier one. For a site that reads an item every pass
+    and acts on it rarely (GRPH-3202): it reads the held answer, and asks `item_now` before
+    it acts only when the answer in hand was not the server's own. Raises what `call` raises.
+
+    A stand-in client holds nothing, so its answer is always the server's."""
+    if isinstance(client, Graphban):
+        return client.item_heard(item)
+    return client.call(ITEM_READ, id=item) or {}, True
 
 
 def forget_roster(client: Any) -> None:
@@ -513,6 +708,10 @@ class Graphban:
     light_reads: bool = True
     #: What the current `until` tick has already read. Inactive outside `until`.
     reads: TickReads = field(default_factory=TickReads, repr=False, compare=False)
+    #: Set, on this thread only, while a read must reach the server whatever is held
+    #: (`_now`). Per thread: another thread's call must not take this one's fresh read.
+    _fresh: threading.local = field(default_factory=threading.local, init=False, repr=False,
+                                    compare=False)
     _ids: Iterator[int] = field(default_factory=lambda: itertools.count(1), repr=False)
     _http: httpx.Client | None = field(default=None, repr=False)
 
@@ -565,6 +764,21 @@ class Graphban:
                 "`gbagent.coord.WORKER_TOOLS` for the agent. Say why in the same commit."
             )
 
+        return self._ask(tool, arguments, fresh=bool(getattr(self._fresh, "on", False)))
+
+    @contextmanager
+    def _now(self) -> Iterator[None]:
+        """Inside, this thread's `call` asks the server whatever this pass or an earlier one
+        holds (GRPH-3202). Still `call`: the allowlist is checked as for any other."""
+        self._fresh.on = True
+        try:
+            yield
+        finally:
+            self._fresh.on = False
+
+    def _ask(self, tool: str, arguments: dict, *, fresh: bool = False) -> dict:
+        """`call`, after the allowlist. `fresh` asks the server whatever this pass or an
+        earlier one holds; the answer is still kept for whoever asks next."""
         if self.light_reads:
             if tool == ITEM_READ:
                 arguments.setdefault("include_brief", False)
@@ -572,19 +786,43 @@ class Graphban:
                 arguments.setdefault("view", "roster")
         if self.project_id and "project_id" not in arguments:
             arguments = {**arguments, "project_id": self.project_id}
-        known = self.reads.get(tool, arguments)
-        if known is not None:
-            return known
-        stamp = self.reads.stamp
-        # Across ticks (GRPH-2795): the answer held from an earlier one, while a list row
-        # read since says the item's version has not moved.
         cache = self.item_cache
-        if tool == item_cache_mod.DETAILS:
-            held = cache.answer(arguments)
-            if held is not None:
-                self.reads.put(tool, arguments, held, stamp)
-                return held
+        shared_listing = False
+        if not fresh:
+            known = self.reads.get(tool, arguments)
+            if known is not None:
+                return known
+            # Across ticks (GRPH-2795): the answer held from an earlier one, while a list
+            # row read since says the item's version has not moved.
+            if tool == item_cache_mod.DETAILS:
+                held = cache.answer(arguments)
+                if held is not None:
+                    self.reads.put(tool, arguments, held, self.reads.stamp)
+                    return held
+            elif tool == item_cache_mod.LIST and self.reads.active \
+                    and item_cache_mod.servable(arguments):
+                # GRPH-3202. A pass's status and tag listings are one listing of open items.
+                page = self._from_pass_listing(arguments)
+                if page is not None:
+                    return page
+            elif _decides(tool, arguments) and arguments.get("id") \
+                    and self.moved_since_listed(str(arguments["id"])):
+                # GRPH-3202. Decided from a row of the shared listing, and the item is not
+                # that row any more: somebody else wrote it in between. Nothing is sent.
+                raise Moved(
+                    tool, code="moved",
+                    message=(f"{arguments['id']} changed on the server after this pass "
+                             "listed it, so the decision taken from that listing was not "
+                             "sent"),
+                    hint="the next pass lists it again and decides on what it says then")
+        if tool == item_cache_mod.LIST:
+            shared_listing = _question(arguments) == _question(
+                item_cache_mod.listing_arguments(arguments))
+        stamp = self.reads.stamp
 
+        CALLS.add(tool)
+        # Per thread, for `item_heard`: whether this thread's last read reached the server.
+        self._fresh.sent = getattr(self._fresh, "sent", 0) + 1
         started = time.perf_counter()
         try:
             began = cache.begin()
@@ -608,10 +846,19 @@ class Graphban:
             structured = result.get("structuredContent")
             if isinstance(structured, dict):
                 self.reads.put(tool, arguments, structured, stamp)
+                own = _own_fields(tool, arguments)
+                if own and str(structured.get("id") or "") == str(arguments.get("id")):
+                    self.reads.own_write(str(arguments["id"]), own, structured)
                 if tool == item_cache_mod.DETAILS:
                     cache.store(arguments, structured)
                 elif tool == item_cache_mod.LIST:
                     cache.listed(structured, began)
+                    if not shared_listing:
+                        # The caller holds the server's own rows for these, as it did
+                        # before there was a shared listing.
+                        self.reads.settle(
+                            r["id"] for r in structured.get("results") or []
+                            if isinstance(r, dict) and r.get("id"))
                 elif structured.get("requeued"):
                     # A roster read whose sweep freed claims: a read that wrote (GRPH-2675).
                     cache.distrust()
@@ -621,6 +868,77 @@ class Graphban:
             # Dropped on a failure too: a write that timed out may still have landed.
             self.reads.wrote(tool, arguments)
             self.server_s += time.perf_counter() - started
+
+    def _from_pass_listing(self, arguments: dict) -> dict | None:
+        """The answer to a status/tag `search_items` from this pass's one open listing, or
+        None to ask the server the question itself (the listing failed, or was not whole)."""
+        cache = self.item_cache
+        asked = item_cache_mod.listing_arguments(arguments)
+        question = _question(asked)
+        epoch, now = cache.epoch, cache.now()
+        held, rows = self.reads.listing(question, epoch, now)
+        if not held:
+            try:
+                reply = self.call(item_cache_mod.LIST, **asked)
+            except (ToolFailed, ProtocolError):
+                # Not the caller's question: theirs is asked as it always was.
+                return None
+            rows = item_cache_mod.complete(reply)
+            self.reads.put_listing(question, epoch, now, rows)
+        if rows is None:
+            return None
+        page = item_cache_mod.from_listing(rows, arguments)
+        named = {r.get("id") for r in page["results"]}
+        self.reads.hand(r for r in rows if r.get("id") in named)
+        return page
+
+    def listed_row_now(self, row: dict) -> dict | None:
+        """`row` as a site may re-decide on it. The row itself when the server answered it
+        directly. When the shared listing handed it out: the item as the server holds it
+        NOW (an item read carries every field a full list row does), or None when that
+        read failed and nothing is known."""
+        item = str(row.get("id") or "")
+        listed = self.reads.handed(item) if item else None
+        if listed is None:
+            return row
+        try:
+            with self._now():
+                now = self.call(ITEM_READ, id=item)
+        except (ToolFailed, ServerUnreachable, ProtocolError, NotPermitted):
+            return None
+        if _as_listed(now) == listed:
+            self.reads.settle([item])
+        else:
+            self.item_cache.distrust(item)
+        return now
+
+    def item_heard(self, item: str) -> tuple[dict, bool]:
+        """`get_item_details`, and whether the server was asked for it in this call."""
+        sent = getattr(self._fresh, "sent", 0)
+        got = self.call(ITEM_READ, id=item) or {}
+        return got, getattr(self._fresh, "sent", 0) != sent
+
+    def moved_since_listed(self, item: str) -> bool:
+        """Whether a decision on `item` must not be taken from the row this pass was handed.
+
+        False when no row of the shared listing was handed out for it (the caller's row is
+        the server's own answer, as before GRPH-3202), or when an item read made NOW says
+        `MOVED_FIELDS` still stand. True when they do not, or when that read failed: what
+        the item is now is not known, so nothing is decided from the listing. The shared
+        listing is then dropped, and whoever asks next lists again."""
+        listed = self.reads.handed(item)
+        if listed is None:
+            return False
+        try:
+            with self._now():
+                now = self.call(ITEM_READ, id=item)
+        except (ToolFailed, ServerUnreachable, ProtocolError, NotPermitted):
+            return True
+        if _as_listed(now) == listed:
+            self.reads.settle([item])
+            return False
+        self.item_cache.distrust(item)
+        return True
 
     def post_attempt(self, **payload: Any) -> dict | None:
         """Telemetry, on the ONE REST path this client may reach (PRD-38 D3).

@@ -324,16 +324,23 @@ def low_fields(after) -> dict | None:
 @contextmanager
 def meter(repo: Path | str | None):
     """Log this cycle's GitHub spend when the cycle ends, including on an exception, and
-    the remaining budget when either allowance is below `LOW_SHARE` (GRPH-2828)."""
+    the remaining budget when either allowance is below `LOW_SHARE` (GRPH-2828).
+
+    The same line carries the Graphban calls the cycle made, by tool (GRPH-3202):
+    `api_calls` and their sum `api_calls_total`."""
     from . import observe
+    from .client import CALLS
 
     begin_cycle()
     before = snapshot(repo)
+    made = CALLS.snapshot()
     try:
         yield
     finally:
         after = snapshot(repo)
-        observe.emit("cycle", **cost_fields(before, after, dict(_calls)))
+        api = CALLS.since(made, CALLS.snapshot())
+        observe.emit("cycle", **cost_fields(before, after, dict(_calls)),
+                     api_calls=api, api_calls_total=sum(api.values()))
         low = low_fields(after)
         if low is not None:
             observe.emit("github_budget_low", **low)
