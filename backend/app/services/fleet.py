@@ -6304,11 +6304,23 @@ def review_hold_ceiling_seconds(lease_seconds: int = DEFAULT_LEASE_SECONDS) -> i
 REVIEW_HOLD_CEILING_LEASES = 6
 
 
-def review_holder_agents(db: Session, items) -> dict[str, Agent | None]:
+def review_holder_agents(db: Session, items, *, now: datetime | None = None,
+                         lease_seconds: int = DEFAULT_LEASE_SECONDS) -> dict[str, Agent | None]:
     """`{review_claimed_by: its Agent row, or None when it has none}` for `items`, in one
     statement (GRPH-3206). Hand it to `review_hold_read` when reading many holds: without it
-    each held review reads its holder's row twice, once for the lapse and once for the limit."""
-    ids = {h for it in items if (h := getattr(it, "review_claimed_by", None))}
+    each held review reads its holder's row twice, once for the lapse and once for the limit.
+
+    Only the holders `review_claim_lapse` would consult are read: a hold with no claim time,
+    or one past the ceiling, is settled by the clock before any row is asked for, so its
+    holder is left out — an agent hours gone is not built to be told its hold has lapsed
+    (GRPH-2319). A holder left out is simply absent from the answer, and
+    `_review_holder_agent` reads an absent one itself."""
+    now = now or datetime.now(timezone.utc)
+    ceiling = timedelta(seconds=review_hold_ceiling_seconds(lease_seconds))
+    ids = {h for it in items
+           if (h := getattr(it, "review_claimed_by", None))
+           and it.review_claimed_at is not None
+           and now - _aware(it.review_claimed_at) <= ceiling}
     if not ids:
         return {}
     found = {a.id: a for a in db.scalars(select(Agent).where(Agent.id.in_(ids)))}

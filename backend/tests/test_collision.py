@@ -794,6 +794,63 @@ def test_clusters_answer_is_unchanged_by_the_single_light_load(db, monkeypatch):
     assert any(len(c["items"]) for c in new[1]) and any(len(c["items"]) for c in new[2])
 
 
+def test_clusters_read_only_the_reviewers_a_hold_read_consults(db, monkeypatch):
+    """GRPH-3206. The reviewers are read once, and only the ones `review_claim_lapse` asks
+    for: a hold with no claim time, or one past the ceiling, is settled by the clock, and the
+    one read must not build that agent — a roster of long-gone reviewers is what
+    `propose_allocation` is bounded against (GRPH-2319, test_fleet_roster_bound).
+
+    Sabotage: drop the claim-time filter in `fleet.review_holder_agents` (every holder is
+    built)."""
+    from datetime import timedelta
+
+    from sqlalchemy import event
+
+    from app.models import Agent, Item
+    from app.services import fleet as fleet_svc
+
+    _no_code_hits(monkeypatch)
+    _, _, made = _mixed_project(db, 40, "held")
+    held = [it.id for it in made[1::10]]
+    assert len(held) == 4
+    untimed, aged, live = held[0], held[1], set(held[2:])
+    db.get(Item, untimed).review_claimed_at = None
+    db.get(Item, aged).review_claimed_at = items_svc.utcnow() - timedelta(
+        seconds=fleet_svc.review_hold_ceiling_seconds() + 60)
+    db.commit()
+    holder_of = {i: db.get(Item, i).review_claimed_by for i in held}
+    at = items_svc.utcnow()
+    real_read = fleet_svc.review_hold_read
+    monkeypatch.setattr(fleet_svc, "review_hold_read",
+                        lambda item, **k: real_read(item, **{"now": at, **k}))
+
+    def run():
+        db.expunge_all()
+        built: set[str] = set()
+
+        def _load(target, context):
+            built.add(target.id)
+
+        event.listen(Agent, "load", _load)
+        try:
+            with _statements(db) as seen:
+                out = collision.clusters_for_project(db, "core")
+        finally:
+            event.remove(Agent, "load", _load)
+        return built, [s for s in seen if "FROM agents" in s], out
+
+    built, reads, new = run()
+    reviewers = set(holder_of.values())  # the fixture's reservation holder is another read
+    assert built & reviewers == {holder_of[i] for i in live}, "only the holders consulted"
+    # Two agent statements whatever the number of holds: the reviewers, and the holder of
+    # the fixture's reservation.
+    assert len(reads) == 2, reads
+    # The same answer as one agent read per hold, lapsed holds included.
+    monkeypatch.setattr(fleet_svc, "review_holder_agents", lambda db_, items: None)
+    _, _, old = run()
+    assert new == old
+
+
 # ---- GRPH-3206: the same bounds at the `collision_clusters` CALL, not only at the service ----
 
 _REPO = "github.com/acme/app"
