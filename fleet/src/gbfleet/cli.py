@@ -1386,7 +1386,10 @@ def _watch(args, api_key: str) -> int:
 
     if args.on == watcher_mod.REVIEW_READY:
         return _watch_reviews(args, api_key, directory, gate, paused, announce)
-    client = Graphban(base_url=args.server, api_key=api_key, allowed=watcher_mod.WATCHER_TOOLS,
+    # The arbiter's watcher also retires the seat of a refused arbiter key (GRPH-3214).
+    tools = watcher_mod.WATCHER_TOOLS | (watcher_mod.ARBITER_TOOLS
+                                         if args.on == watcher_mod.RULING_WANTED else frozenset())
+    client = Graphban(base_url=args.server, api_key=api_key, allowed=tools,
                       project_id=args.project)
     argv = list(args._argv)
     raw = (os.environ.get(service_mod.SERVICE_EVERY_ENV) or "").strip()
@@ -1475,18 +1478,8 @@ def _watch(args, api_key: str) -> int:
             # The seat and the key limited to this one question are minted with the watcher's
             # own key, here; the child gets only the question's key (GRPH-3109's refusals keep
             # `gbfleet up` and its start-up reads off that key, so the child is a bare run).
-            code, seat_id = aminter.arbiter_seat(wait)
-            try:
-                key = client.mint_arbiter_key(seat=seat_id, question=wait,
-                                              wave=f"{tag}{wait}", project_id=args.project)
-            except watcher_mod.ObservationRefused:
-                # GRPH-3214. A refused key leaves its seat behind otherwise.
-                try:
-                    aminter.retire_arbiter_seat(wait)
-                except (OSError, watcher_mod.ToolFailed, watcher_mod.ObservationRefused) as why:
-                    print(f"gbfleet until --on {args.on}: {wait}: the seat of a refused "
-                          f"arbiter key was not retired: {why}", file=sys.stderr)
-                raise
+            # A refused key retires the seat minted for it (GRPH-3214).
+            code, seat_id, key = aminter.arbiter_credentials(wait, project=args.project)
             return watcher_mod.spawn_arbiter(
                 template, directory, wait, acommand, code=code, seat_id=seat_id, key=key,
                 server=args.server, watcher_key=api_key, adapter=lane, model=model, n=n,

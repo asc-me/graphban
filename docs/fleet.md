@@ -520,7 +520,9 @@ once: it only recommends, and the person decides on the Triage page
   read and write scopes only, never `gate`, so a watcher whose own key has read and write can
   mint it (GRPH-3214). When the server refuses that key, the watcher retires the seat it minted
   for it, records the start on the question as a failed try with the server's reason, and
-  mints no further seat for that question until the question changes.
+  mints no further seat for that question until the question changes. The Triage page shows
+  that reason beside the question ("The arbiter could not start: …"), and the server lists
+  no further arbiter as wanted for that version.
 - The review-seat key of `--on review-ready --allow-outside-review` is a worker key: the
   review child signs off, so it carries `gate`. That watcher needs a key with the `gate` scope;
   a read and write key is refused by `keys.fleet_mint_within_asking_key`.
