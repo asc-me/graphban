@@ -285,6 +285,47 @@ committed figure is the median of the three.
 - `tests/test_mcp_oauth_discovery.py`: 5.921/5.885/5.908s, scaled 2.978/3.003/2.972, median 2.98.
 - `tests/test_oauth_clients.py`: 10.174/9.494/10.202s, scaled 5.116/4.845/5.133, median 5.12.
 - `tests/test_outside_review_doc.py`: 0.696/0.612/0.718s, scaled 0.350/0.312/0.361, median 0.35.
+
+On 2026-12-27 the 24 files that still had no entry were put on that same scale, not
+appended raw (GRPH-3191). Main's count was 26 then: those 24 plus
+`tests/test_one_item_per_branch.py` and `tests/test_sync_credential.py`, entries at the
+median 2.9 since before the 2026-12-25 refresh. This session measured those two as well,
+so each now carries its own figure. One serial Postgres session held the 26 plus 34
+reference files in the 1.2-3.0 band nearest 1.88s (committed sum 63.18).
+`tests/test_get_prd.py` was collected first, so session setup landed on a reference.
+Three passes, 767 passed each, overlapping in their own containers on a 32-core host at
+load 3-6. The references ran at 1.2662x, 1.2662x and 1.2563x; each
+new file's setup+call was divided by that pass's ratio, and the committed figure is the
+median of the three. The entries make the table 781 long, so its median moves to 2.91 and
+the count is 2: `tests/test_tls_ca.py` and `tests/test_watcher_opt_in_on_approval.py`,
+measured in the 2026-12-11 refresh.
+
+- `tests/test_arbiter_key.py`: 14.707/15.248/14.181s, scaled 11.616/12.043/11.287, median 11.62.
+- `tests/test_attestation_recorded_at.py`: 1.283/1.517/1.050s, scaled 1.013/1.198/0.836, median 1.01.
+- `tests/test_audit_export.py`: 4.721/4.944/5.053s, scaled 3.728/3.904/4.022, median 3.90.
+- `tests/test_branch_protection_scan.py`: 3.450/3.165/3.696s, scaled 2.725/2.499/2.942, median 2.73.
+- `tests/test_ci_pull_refused_repos.py`: 17.829/17.778/17.607s, scaled 14.081/14.040/14.015, median 14.04.
+- `tests/test_compliance_scans.py`: 8.838/8.671/9.071s, scaled 6.980/6.848/7.220, median 6.98.
+- `tests/test_decompose_create_speed.py`: 3.053/3.550/3.223s, scaled 2.411/2.804/2.565, median 2.57.
+- `tests/test_decompose_tool_name_files.py`: 5.307/4.794/5.120s, scaled 4.191/3.787/4.075, median 4.08.
+- `tests/test_oauth_access.py`: 5.655/5.711/5.942s, scaled 4.466/4.511/4.729, median 4.51.
+- `tests/test_oauth_approval.py`: 3.240/3.208/3.319s, scaled 2.559/2.534/2.642, median 2.56.
+- `tests/test_oauth_connections.py`: 2.453/2.478/2.342s, scaled 1.937/1.957/1.864, median 1.94.
+- `tests/test_oauth_tokens.py`: 3.345/3.274/3.454s, scaled 2.642/2.586/2.750, median 2.64.
+- `tests/test_outside_review_drains.py`: 4.319/4.431/4.247s, scaled 3.411/3.500/3.380, median 3.41.
+- `tests/test_outside_review_no_ci.py`: 4.849/4.952/4.981s, scaled 3.830/3.911/3.965, median 3.91.
+- `tests/test_person_independence.py`: 2.523/2.519/2.255s, scaled 1.993/1.990/1.795, median 1.99.
+- `tests/test_pr_verdict.py`: 7.457/7.745/7.432s, scaled 5.890/6.117/5.915, median 5.92.
+- `tests/test_question_subjects.py`: 2.611/2.491/2.950s, scaled 2.062/1.968/2.348, median 2.06.
+- `tests/test_review_seat_key.py`: 9.752/9.847/9.535s, scaled 7.702/7.777/7.590, median 7.70.
+- `tests/test_rulings.py`: 13.407/13.025/13.339s, scaled 10.589/10.287/10.618, median 10.59.
+- `tests/test_rulings_summary.py`: 3.864/3.889/4.055s, scaled 3.052/3.071/3.228, median 3.07.
+- `tests/test_scan_inventory.py`: 5.790/6.070/5.742s, scaled 4.573/4.794/4.570, median 4.57.
+- `tests/test_seat_launch_record.py`: 2.725/2.244/2.102s, scaled 2.152/1.772/1.673, median 1.77.
+- `tests/test_sign_off_recorded_at.py`: 0.927/1.165/0.787s, scaled 0.732/0.920/0.626, median 0.73.
+- `tests/test_stack_publish.py`: 8.212/7.992/8.468s, scaled 6.486/6.312/6.740, median 6.49.
+- `tests/test_one_item_per_branch.py`: 3.376/3.322/3.627s, scaled 2.667/2.624/2.887, median 2.67.
+- `tests/test_sync_credential.py`: 0.948/0.915/0.991s, scaled 0.749/0.723/0.789, median 0.75.
 """
 from __future__ import annotations
 
