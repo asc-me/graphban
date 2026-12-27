@@ -4507,10 +4507,15 @@ class Prereview:
     conflicts: list[str] = field(default_factory=list)
     findings: list[str] = field(default_factory=list)
     not_run: list[str] = field(default_factory=list)
+    #: GRPH-3208: a declared check that exited non-zero, one line per failure it named.
+    failed: list[str] = field(default_factory=list)
+    #: Declared checks that ran and passed, and ones no changed path called for.
+    passed: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
 
     @property
     def blocked(self) -> bool:
-        return bool(self.conflicts or self.findings)
+        return bool(self.conflicts or self.findings or self.failed)
 
 
 def bandit_argv() -> list[str] | None:
@@ -4645,10 +4650,168 @@ def prereview(checkout: Path | str, base_ref: str = "", *,
             out.not_run.append(f"trunk conflict check: merge-tree against {ref} could not run")
         else:
             out.conflicts = files
+    checks, bad = declared_checks(root)
+    out.not_run.extend(bad)
     base = _git(root, "merge-base", "HEAD", ref, check=False).strip()
     if not base:
         out.not_run.append(f"bandit: no merge base between HEAD and {ref}")
+        out.not_run.extend(f"{c.name}: no merge base between HEAD and {ref}" for c in checks)
         return out
     out.findings, more = bandit_findings(root, base, bandit=bandit)
     out.not_run.extend(more)
+    if checks:
+        run_declared_checks(root, base, checks, out)
     return out
+
+
+# GRPH-3208: the quick checks CI fails on. Of 34 red-CI returns from 2026-12-25 to 27, 12
+# were a stale committed file or the refusal ratchet — each a check that runs in seconds,
+# found by a 10-minute CI run instead. gbfleet runs in other repositories too, so it knows no
+# check by name: the repository declares them in `.gbagent.toml`, and gbagent's own loader
+# (which reads only [tests] and [setup]) ignores the table — a drain on an older gbfleet
+# still starts children with it:
+#
+#     [[prereview.check]]
+#     name = "refusal ratchet"
+#     run = "python3 scripts/refusal_ratchet.py check"   # no shell: split like argv
+#     paths = ["backend/app/*"]    # fnmatch, `*` crosses `/`; omitted = every change
+#     cwd = "."                    # inside the checkout; default its root
+#     timeout = 120                # seconds; default 300
+#
+# A `{files}` argument becomes the changed files `paths` matched, relative to `cwd`. A check
+# whose program is missing, that times out, or cannot start is NOT RUN, never passed.
+
+PREREVIEW_TABLE = "prereview"
+_CHECK_TIMEOUT = 300
+#: A line of a check's output that names a file: `a.py:12`, `tests/t.py::test_x`, `x.ts(3,`.
+_NAMES_A_FILE = re.compile(r"[\w./-]+\.\w+(?::\d+|::|\(\d+)")
+
+
+@dataclass
+class DeclaredCheck:
+    name: str
+    argv: list[str]
+    cwd: str = "."
+    paths: list[str] = field(default_factory=list)
+    timeout: int = _CHECK_TIMEOUT
+
+
+def declared_checks(root: Path | str) -> tuple[list[DeclaredCheck], list[str]]:
+    """The `[[prereview.check]]` entries of `.gbagent.toml`: (checks, not_run).
+
+    No file, or no table, is ([], []) — prereview then runs as it did before GRPH-3208. A
+    table or entry it cannot read is named in not_run: a declared check that was not run.
+    """
+    import shlex
+    import tomllib
+
+    cfg = Path(root) / ".gbagent.toml"
+    if not cfg.is_file():
+        return [], []
+    try:
+        doc = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        return [], [f"declared checks: .gbagent.toml unreadable ({type(exc).__name__})"]
+    table = doc.get(PREREVIEW_TABLE)
+    if table is None:
+        return [], []
+    entries = table.get("check") if isinstance(table, dict) else None
+    if not isinstance(entries, list):
+        return [], [f"declared checks: [{PREREVIEW_TABLE}] has no [[{PREREVIEW_TABLE}.check]] list"]
+    checks: list[DeclaredCheck] = []
+    bad: list[str] = []
+    for i, entry in enumerate(entries):
+        label = entry.get("name") if isinstance(entry, dict) else None
+        label = label if isinstance(label, str) and label else f"check #{i + 1}"
+        run = entry.get("run") if isinstance(entry, dict) else None
+        paths = entry.get("paths", []) if isinstance(entry, dict) else None
+        cwd = entry.get("cwd", ".") if isinstance(entry, dict) else None
+        timeout = entry.get("timeout", _CHECK_TIMEOUT) if isinstance(entry, dict) else None
+        try:
+            argv = shlex.split(run) if isinstance(run, str) else []
+        except ValueError:
+            argv = []
+        if (not argv or not isinstance(cwd, str)
+                or not isinstance(paths, list) or not all(isinstance(g, str) for g in paths)
+                or not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0):
+            bad.append(f"{label}: malformed in .gbagent.toml (needs `run`; `paths` a list of "
+                       "globs, `cwd` a string, `timeout` positive seconds)")
+            continue
+        checks.append(DeclaredCheck(label, argv, cwd, list(paths), timeout))
+    return checks, bad
+
+
+def _program(argv0: str, cwd: Path) -> str | None:
+    """`argv0` as it will run from `cwd`, or None when there is no such program here."""
+    import shutil
+
+    if "/" in argv0 or "\\" in argv0:
+        path = (cwd / argv0)
+        return str(path) if path.is_file() else None
+    return shutil.which(argv0)
+
+
+def _failure_lines(name: str, output: str) -> list[str]:
+    """What a failed check names: each output line naming a file, else its last lines."""
+    lines = [ln.rstrip() for ln in output.splitlines() if ln.strip()]
+    named = [ln for ln in lines if _NAMES_A_FILE.search(ln) or ln.lstrip().startswith(
+        ("FAILED", "ERROR", "FAIL:", "error"))]
+    shown = named[:20] or lines[-5:] or ["(no output)"]
+    return [f"{name}: {ln.strip()}" for ln in shown]
+
+
+def run_declared_checks(root: Path, base: str, checks: list[DeclaredCheck],
+                        out: Prereview) -> None:
+    """Run each check the changed paths call for; record passed, failed, skipped, not run."""
+    from fnmatch import fnmatchcase
+
+    root = Path(root).resolve()
+    changed = changed_paths(root, base, "HEAD")
+    if changed is None:
+        out.not_run.extend(f"{c.name}: could not list the files changed since {base}"
+                           for c in checks)
+        return
+    for check in checks:
+        matched = [p for p in changed if any(fnmatchcase(p, g) for g in check.paths)] \
+            if check.paths else list(changed)
+        if not matched:
+            out.skipped.append(check.name)
+            continue
+        cwd = (root / check.cwd).resolve()
+        if not cwd.is_dir() or not cwd.is_relative_to(root):
+            out.not_run.append(f"{check.name}: cwd {check.cwd!r} is not a directory in the "
+                               "checkout")
+            continue
+        argv: list[str] = []
+        for arg in check.argv:
+            if arg != "{files}":
+                argv.append(arg)
+                continue
+            argv.extend(str((root / p).relative_to(cwd)) for p in matched
+                        if (root / p).is_file() and (root / p).resolve().is_relative_to(cwd))
+        if "{files}" in check.argv and len(argv) == len(check.argv) - 1:
+            out.skipped.append(check.name)
+            continue
+        program = _program(argv[0], cwd)
+        if program is None:
+            out.not_run.append(f"{check.name}: {argv[0]} is not here (not built, or not on "
+                               "PATH); NOT checked")
+            continue
+        try:
+            proc = subprocess.run([program, *argv[1:]], cwd=str(cwd), capture_output=True,
+                                  text=True, timeout=check.timeout)
+        except subprocess.TimeoutExpired:
+            out.not_run.append(f"{check.name}: still running after {check.timeout}s; killed, "
+                               "NOT checked")
+            continue
+        except OSError as exc:
+            out.not_run.append(f"{check.name}: could not start ({type(exc).__name__})")
+            continue
+        if proc.returncode in (126, 127):
+            out.not_run.append(f"{check.name}: exit {proc.returncode}, a program it calls is "
+                               "missing; NOT checked")
+        elif proc.returncode:
+            out.failed.extend(_failure_lines(check.name,
+                                             f"{proc.stdout}\n{proc.stderr}"))
+        else:
+            out.passed.append(check.name)
