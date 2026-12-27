@@ -1,0 +1,297 @@
+"""The `config` scanner (GRPH-3187, P152 S2): checkov over infrastructure and container files.
+
+checkov is faked by a runner that reads the checkout the way checkov reads Terraform for this
+fixture: every `*.tf` file is one resource, written as `key = value` lines. Three checks:
+
+- `CKV_T_1` "Ensure the resource is not public" (settings) runs on every resource.
+- `CKV_T_2` "Ensure storage is encrypted at rest" (encryption) runs on `kind = "storage"`.
+- `CKV_T_3` "Ensure access logging is enabled" (logging) runs on `kind = "service"`.
+
+A file holding `{{{` is a parsing error. So what a run finds is decided by the files at the
+scanned commit, not by the fake.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from gban import codemap, scan, scan_config
+from test_codemap import _git
+
+SECRET = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"  # a value no record or line may carry
+
+CHECKS = {
+    "CKV_T_1": ("Ensure the resource is not public", None, "public", "false", "HIGH"),
+    "CKV_T_2": ("Ensure storage is encrypted at rest", "storage", "encrypted", "true", "HIGH"),
+    "CKV_T_3": ("Ensure access logging is enabled", "service", "logging/[0]/enabled", "true",
+                None),
+}
+
+
+def _attrs(lines: list[str]) -> dict[str, str]:
+    out = {}
+    for line in lines:
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip().strip('"')
+    return out
+
+
+class FakeCheckov:
+    def __init__(self, version="3.2.255"):
+        self.version = version
+        self.calls: list[list[str]] = []
+        self.report_text: str | None = None
+        self.exit = 0
+
+    def __call__(self, argv, cwd, timeout):
+        self.calls.append(list(argv))
+        assert argv[0] == "checkov"
+        if argv[1] == "--version":
+            return 0, f"{self.version}\n", ""
+        assert argv[1:3] == ["-d", str(cwd)]
+        assert "secrets" not in argv and "--soft-fail" in argv
+        out = Path(argv[argv.index("--output-file-path") + 1]) / "results_json.json"
+        if self.exit:
+            return self.exit, "", f"crashed reading {SECRET}"
+        if self.report_text is not None:
+            out.write_text(self.report_text)
+            return 0, "", ""
+        passed, failed, errors = [], [], []
+        for f in sorted(Path(cwd).rglob("*.tf")):
+            rel = f.relative_to(cwd)
+            if ".git" in rel.parts or "node_modules" in rel.parts:
+                continue
+            text = f.read_text()
+            if "{{{" in text:
+                errors.append(str(f))
+                continue
+            lines = text.splitlines()
+            attrs = _attrs(lines)
+            block = [[i + 1, line + "\n"] for i, line in enumerate(lines)]
+            for cid, (name, kind, key, good, sev) in CHECKS.items():
+                if kind and attrs.get("kind") != kind:
+                    continue
+                leaf = key.split("/")[-1]
+                ok = attrs.get(leaf, "false" if key == "public" else "") == good
+                row = {"check_id": cid, "check_name": name, "file_path": f"/{rel.as_posix()}",
+                       "file_abs_path": str(f), "resource": f"aws_thing.{f.stem}",
+                       "file_line_range": [1, len(lines)], "severity": sev,
+                       "check_result": {"result": "PASSED" if ok else "FAILED",
+                                        "evaluated_keys": [key]},
+                       "code_block": block}
+                (passed if ok else failed).append(row)
+        if not passed and not failed and not errors:
+            data = {"passed": 0, "failed": 0, "skipped": 0, "parsing_errors": 0,
+                    "resource_count": 0, "checkov_version": self.version}
+        else:
+            data = [{"check_type": "terraform",
+                     "results": {"passed_checks": passed, "failed_checks": failed,
+                                 "skipped_checks": [], "parsing_errors": errors},
+                     "summary": {"passed": len(passed), "failed": len(failed), "skipped": 0,
+                                 "parsing_errors": len(errors),
+                                 "resource_count": len(passed) + len(failed)}}]
+        out.write_text(json.dumps(data))
+        return 0, "", ""
+
+
+class Box:
+    def __init__(self):
+        self.records: list[dict] = []
+
+    def __call__(self, tool, args, timeout=None):
+        assert tool == "record_scan"
+        self.records.append(json.loads(json.dumps(args)))
+        return {}
+
+
+def _commit(repo: Path, name: str, text: str, msg: str) -> str:
+    p = repo / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", msg)
+    return codemap.head(repo)
+
+
+STORAGE_OK = 'kind = "storage"\nencrypted = true\n'
+SERVICE_OK = 'kind = "service"\nlogging {\n  enabled = true\n}\n'
+
+
+@pytest.fixture()
+def repo(tmp_path):
+    _git(tmp_path, "init", "-b", "main")
+    _commit(tmp_path, "README.md", "hello\n", "c1")
+    return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def _checkov_installed(monkeypatch):
+    real = scan_config.shutil.which
+    monkeypatch.setattr(scan_config.shutil, "which",
+                        lambda b: "/bin/checkov" if b == "checkov" else real(b))
+
+
+def _run(repo, fake=None):
+    box = Box()
+    result = scan_config.scan(repo, fake or FakeCheckov(), 60)
+    scan_config.record(box, codemap.head(repo), result, 10)
+    return box.records[-1]
+
+
+def _by_sub(rec, sub):
+    return [f for f in rec["findings"] if f["sub_result"] == sub]
+
+
+def test_a_clean_fixture_records_clean_at_that_commit_with_the_files_it_read(repo):
+    _commit(repo, "infra/bucket.tf", STORAGE_OK, "bucket")
+    _commit(repo, "infra/api.tf", SERVICE_OK, "api")
+    rec = _run(repo)
+    assert rec["scanner_id"] == "checkov" and rec["category"] == "config" and rec["path"] == "."
+    assert rec["scanned_sha"] == codemap.head(repo) and rec["scanner_version"] == "3.2.255"
+    assert rec["result"] == "complete" and rec["findings"] == []
+    assert rec["sub_results"] == {"settings": "complete", "encryption": "complete",
+                                  "logging": "complete", "files_read": 2}
+    assert "2 file(s) read" in rec["note"]
+
+
+def test_a_known_problem_is_a_finding_in_its_own_sub_result(repo):
+    _commit(repo, "open.tf", 'public = true\n', "public")
+    rec = _run(repo)
+    assert rec["result"] == "complete"
+    [f] = _by_sub(rec, "settings")
+    assert f["severity"] == "high" and f["path"] == "open.tf"
+    assert f["summary"].startswith("CKV_T_1 Ensure the resource is not public")
+    # Nothing encryption or logging applies to was declared.
+    assert rec["sub_results"] == {"settings": "complete", "encryption": "not_applicable",
+                                  "logging": "not_applicable", "files_read": 1}
+
+
+def test_explicitly_off_encryption_is_at_the_tools_severity_and_undeclared_is_low(repo):
+    _commit(repo, "off.tf", 'kind = "storage"\nencrypted = false\n', "off")
+    _commit(repo, "missing.tf", 'kind = "storage"\n', "missing")
+    rec = _run(repo)
+    enc = {f["path"]: f for f in _by_sub(rec, "encryption")}
+    assert enc["off.tf"]["severity"] == "high" and "not declared" not in enc["off.tf"]["summary"]
+    assert enc["missing.tf"]["severity"] == "low"
+    assert "not declared" in enc["missing.tf"]["summary"]
+    assert rec["sub_results"]["encryption"] == "complete"
+    assert rec["sub_results"]["logging"] == "not_applicable"
+
+
+def test_logging_left_out_is_not_declared_and_one_with_no_tool_severity_is_medium(repo):
+    _commit(repo, "a.tf", 'kind = "service"\n', "no logging block")
+    _commit(repo, "b.tf", 'kind = "service"\nlogging {\n  enabled = false\n}\n', "off")
+    rec = _run(repo)
+    log = {f["path"]: f for f in _by_sub(rec, "logging")}
+    assert log["a.tf"]["severity"] == "low" and "not declared" in log["a.tf"]["summary"]
+    assert log["b.tf"]["severity"] == "medium" and "not declared" not in log["b.tf"]["summary"]
+
+
+def test_no_recognised_file_is_not_applicable_for_all_three_with_zero_files_read(repo):
+    rec = _run(repo)
+    assert rec["result"] == "not_applicable" and rec["findings"] == []
+    assert rec["sub_results"] == {"settings": "not_applicable", "encryption": "not_applicable",
+                                  "logging": "not_applicable", "files_read": 0}
+    assert "0 file(s) read" in rec["note"]
+
+
+def test_with_checkov_absent_the_record_is_tool_missing(repo, monkeypatch):
+    monkeypatch.setattr(scan_config.shutil, "which", lambda b: None)
+    fake = FakeCheckov()
+    rec = _run(repo, fake)
+    assert rec["result"] == "tool_missing" and fake.calls == []
+    assert "sub_results" not in rec and "findings" not in rec
+
+
+def test_output_that_cannot_be_parsed_is_incomplete_not_clean(repo):
+    _commit(repo, "x.tf", STORAGE_OK, "x")
+    for text in ("not json", json.dumps({"results": "nope"}), json.dumps([{"results": {
+            "failed_checks": [{"check_name": "no id"}]}}]), json.dumps({"unexpected": 1})):
+        fake = FakeCheckov()
+        fake.report_text = text
+        rec = _run(repo, fake)
+        assert rec["result"] == "incomplete", text
+        assert rec["sub_results"] == {s: "incomplete" for s in scan_config.SUB_RESULTS}
+        assert "files_read" not in rec["sub_results"]
+
+
+def test_a_crashed_run_is_incomplete_and_never_quotes_the_tool(repo):
+    _commit(repo, "x.tf", STORAGE_OK, "x")
+    fake = FakeCheckov()
+    fake.exit = 2
+    rec = _run(repo, fake)
+    assert rec["result"] == "incomplete" and "exited 2" in rec["note"]
+    assert SECRET not in json.dumps(rec)
+
+
+def test_a_file_that_cannot_be_read_makes_all_three_incomplete_and_keeps_the_rest(repo):
+    _commit(repo, "open.tf", 'public = true\n', "public")
+    _commit(repo, "broken.tf", "{{{\n", "broken")
+    rec = _run(repo)
+    assert rec["result"] == "incomplete"
+    assert rec["sub_results"] == {"settings": "incomplete", "encryption": "incomplete",
+                                  "logging": "incomplete", "files_read": 1}
+    assert [f["path"] for f in rec["findings"]] == ["open.tf"]
+    assert "broken.tf" in rec["note"] and str(repo) not in rec["note"]
+
+
+def test_no_secret_in_a_config_file_reaches_the_record(repo):
+    _commit(repo, "db.tf", f'kind = "storage"\npassword = "{SECRET}"\nencrypted = false\n', "db")
+    rec = _run(repo)
+    assert _by_sub(rec, "encryption")
+    assert SECRET not in json.dumps(rec)
+
+
+def test_installed_node_modules_are_not_read(repo):
+    _commit(repo, "web/node_modules/x/open.tf", 'public = true\n', "nm")
+    rec = _run(repo)
+    assert rec["result"] == "not_applicable"
+    fake = FakeCheckov()
+    _run(repo, fake)
+    argv = fake.calls[-1]
+    assert argv[argv.index("--skip-path") + 1] == "node_modules"
+
+
+def test_the_sub_result_follows_the_check_name():
+    assert scan_config.sub_result_of({"check_name": "Ensure RDS is encrypted with KMS"}) \
+        == "encryption"
+    assert scan_config.sub_result_of({"check_name": "Ensure ALB uses TLS 1.2"}) == "encryption"
+    assert scan_config.sub_result_of({"check_name": "Ensure CloudTrail is enabled"}) == "logging"
+    assert scan_config.sub_result_of({"check_name": "Ensure S3 access logs are on"}) == "logging"
+    assert scan_config.sub_result_of({"check_name": "Ensure login profile has MFA"}) \
+        == "settings"
+    assert scan_config.sub_result_of({"check_name": "Ensure a HEALTHCHECK is set"}) \
+        == "settings"
+
+
+class Srv(Box):
+    def __init__(self, category):
+        super().__init__()
+        self.category = category
+
+    def __call__(self, tool, args, timeout=None):
+        if tool == "get_context":
+            return {"project_id": "p", "repo_url": None}
+        if tool == "scans_due":
+            return {"due": [{"component": "repo", "path": ".", "category": self.category}]}
+        if tool == "scan_status":
+            return {"scans": []}
+        return super().__call__(tool, args, timeout)
+
+
+def test_gban_scan_runs_checkov_once_at_the_repo_cell_when_config_is_due(repo):
+    _commit(repo, "open.tf", 'public = true\n', "public")
+    srv = Srv("config")
+    counts = scan.run_scan(repo, codemap.head(repo), srv, run=FakeCheckov(), out=lambda _l: None)
+    assert [r["scanner_id"] for r in srv.records] == ["checkov"]
+    assert srv.records[0]["sub_results"]["files_read"] == 1
+    assert counts["recorded"] == 1
+
+
+def test_gban_scan_does_not_run_checkov_when_config_is_not_due(repo):
+    srv, fake = Srv("branch_protection"), FakeCheckov()
+    scan.run_scan(repo, codemap.head(repo), srv, run=fake)
+    assert srv.records == [] and fake.calls == []

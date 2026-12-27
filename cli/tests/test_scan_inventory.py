@@ -199,7 +199,7 @@ def test_gban_scan_does_not_run_syft_when_inventory_is_not_due(repo):
             if tool == "get_context":
                 return {"project_id": "p", "repo_url": None}
             if tool == "scans_due":
-                return {"due": [{"component": "repo", "path": ".", "category": "config"}]}
+                return {"due": [{"component": "repo", "path": ".", "category": "branch_protection"}]}
             return super().__call__(tool, args, timeout)
 
     srv, fake = Srv(), FakeSyft()
