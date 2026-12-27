@@ -1799,7 +1799,7 @@ def test_p155_corpus_dry_run(client, auth):
     import time
 
     from app.db import SessionLocal
-    from app.models import CodeEdge, utcnow
+    from app.models import CodeEdge, CodeNode, utcnow
     from tests.test_decompose_corpus import (
         CORPUS, _dry_run, read_corpus, seed_owns_edges, seed_repo_graph)
 
@@ -1811,6 +1811,13 @@ def test_p155_corpus_dry_run(client, auth):
     seed_owns_edges(prd["project_id"])
     db = SessionLocal()
     try:
+        # The dry run was made before S1 was built. The seed reads the live checkout, where
+        # the builder now exists, so it is taken out: S1 creates it in this case.
+        built = (_STACK_PUBLISH, "backend/tests/test_stack_publish.py")
+        db.query(CodeNode).filter(CodeNode.project_id == prd["project_id"],
+                                  CodeNode.path.in_(built)).delete()
+        db.query(CodeEdge).filter(CodeEdge.project_id == prd["project_id"],
+                                  CodeEdge.src.in_(built)).delete()
         db.add(CodeEdge(project_id=prd["project_id"], src=_CLEAN_BRANCHES,
                         dst=f"{_CLEAN_BRANCHES}::PullRequest.head_sha", type="owns",
                         created_at=utcnow()))
