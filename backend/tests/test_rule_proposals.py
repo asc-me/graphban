@@ -329,6 +329,28 @@ def test_change_folds_with_tighten_and_a_dismissed_one_stays_dismissed(client, e
     assert again["isError"] is True
 
 
+def test_a_folded_change_gives_its_reason_to_a_proposal_that_had_none(client, env):
+    _live(client, env)
+    args = {"rule_id": "custom.live", "params": {"paths": ["a", "b", "c"]}}
+
+    def why():
+        r = client.get(f"/api/projects/{env['pid']}/rules/proposals", headers=env["h"])
+        assert r.status_code == 200, r.text
+        rows = r.json()
+        rows = rows if isinstance(rows, list) else rows["proposals"]
+        return [p["draft"].get("why") for p in rows if p["rule_id"] == "custom.live"]
+
+    _call(client, env["key"], "propose_rule", {
+        "kind": "tighten", "draft": args, "citations": env["cites"]})
+    assert why() == [None]
+    for reason in ("the first reason", "a later reason"):
+        body = _change(env, args["rule_id"], args["params"])
+        body["draft"] = {**body["draft"], "why": reason}
+        out = _call(client, env["key"], "propose_rule", body)["structuredContent"]
+        assert out["folded"] is True
+        assert why() == ["the first reason"]
+
+
 def test_a_refused_tighten_names_the_way_to_recommend_it(client, env):
     _live(client, env)
     r = _call(client, env["key"], "propose_rule", {
