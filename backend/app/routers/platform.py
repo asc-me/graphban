@@ -675,6 +675,33 @@ def record_stack_scan(body: StackScanIn, db: Session = Depends(get_db),
         raise HTTPException(422, str(e))
 
 
+class BranchProtectionScanIn(BaseModel):
+    """Ask the box to read the remote's default-branch protection and record it (GRPH-3188)."""
+
+    project_id: str = "core"
+    scanned_sha: str
+
+
+@router.post("/stack/branch-protection")
+def scan_branch_protection(body: BranchProtectionScanIn, db: Session = Depends(get_db),
+                           key: ApiKey = Depends(get_agent_key)):
+    """Run the `branch_protection` scanner with the box's forge credential (P152 S2).
+
+    The CLI holds no forge credential, so the box reads and writes the record itself, at the
+    repository cell. Same write gate as `POST /stack/scans`. A forge that refuses, rate-limits
+    or is down is an `incomplete` record with its reason (200), never an HTTP error here.
+    """
+    from app.services import branch_protection as bp_svc
+
+    if not authz.can_write(db, key.user_id, body.project_id):
+        raise HTTPException(403, "write access on the project is required to record a scan")
+    try:
+        return bp_svc.scan(db, body.project_id, body.scanned_sha,
+                           reported_by=fleet_svc.caller_identity(None, key))
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+
+
 @router.get("/stack/inventory")
 def stack_inventory(project_id: str = "core", db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):

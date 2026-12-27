@@ -50,6 +50,8 @@ from gban.py_refs import PyRefs
 BATCH = 80
 MAX_BYTES = 1_000_000  # matches stackmap._MAX_BYTES
 PIN_TOOL = "code_map_pin"  # routed by `mcp_caller` to POST /api/agent/code/map/pin
+#: Routed by `mcp_caller` to POST /api/platform/stack/branch-protection (GRPH-3188).
+BRANCH_PROTECTION_TOOL = "scan_branch_protection"
 PIN_PATHS_MAX = 2000  # the server's cap on `paths` (code_graph.PIN_PATHS_MAX)
 SKIP_PREFIXES = ("dist-release/",)
 LOCKFILES = {
@@ -1166,6 +1168,17 @@ def mcp_caller(client, project: str):
         counter[0] += 1
         if project:
             args = {**args, "project_id": project}
+        if tool == BRANCH_PROTECTION_TOOL:
+            # The box reads the forge with its own credential and records (GRPH-3188).
+            from gban.client import Refused
+            from gban.scan_branch_protection import NotServed
+            try:
+                return client.call("POST", "/api/platform/stack/branch-protection", args,
+                                   timeout=timeout)
+            except Refused as exc:
+                if getattr(exc, "status", None) in (404, 405):
+                    raise NotServed(str(exc)) from exc
+                raise MapError(f"{tool}: {exc}") from exc
         if tool == PIN_TOOL:
             from gban.client import Refused
             try:

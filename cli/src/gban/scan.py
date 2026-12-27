@@ -23,7 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from gban import codemap, output, scan_config, scan_inventory, scan_secrets
+from gban import (codemap, output, scan_branch_protection, scan_config, scan_inventory,
+                  scan_secrets)
 from gban.client import TimedOut
 
 DEFAULT_TIMEOUT = 600
@@ -729,7 +730,8 @@ def uv_export_argv(out: Path) -> list[str]:
 #: The categories `gban scan` can record. Any other due category (tests, stub, coverage, work)
 #: has another producer, so it never makes a component due for `gban scan` (GRPH-2169).
 PRODUCED_CATEGORIES = frozenset(sc.category for sc in SCANNERS) | {
-    scan_secrets.CATEGORY, scan_inventory.CATEGORY, scan_config.CATEGORY}
+    scan_secrets.CATEGORY, scan_inventory.CATEGORY, scan_config.CATEGORY,
+    scan_branch_protection.CATEGORY}
 
 
 def due_categories(comp: dict) -> frozenset[str]:
@@ -897,8 +899,9 @@ EMPTY_REASON_WORDS = {
     "coverage_not_computable": "the only cells left are coverage the server cannot compute",
     "all_clean_or_not_applicable": "every component is clean or not applicable at this sha",
     NOTHING_PRODUCED_DUE: "the only due categories are ones `gban scan` does not record "
-                          "(tests, stub, coverage, work, branch_protection); every security, "
-                          "deadcode, refactor, secrets, inventory and config cell is current",
+                          "(tests, stub, coverage, work); every security, deadcode, "
+                          "refactor, secrets, inventory, config and branch_protection cell is "
+                          "current",
 }
 
 
@@ -1024,6 +1027,28 @@ def run_config(call, root: Path, sha: str, run: Runner, timeout: int, counts: di
     counts["recorded"] += 1
     if result.status in ("tool_missing", "incomplete"):
         counts[result.status] += 1
+
+
+def branch_protection_planned(components: list[dict]) -> bool:
+    """True when the repository cell (`.`) is due for `branch_protection` (GRPH-3188)."""
+    return any(c["path"] == scan_branch_protection.PATH
+               and scan_branch_protection.CATEGORY in due_categories(c) for c in components)
+
+
+def run_branch_protection(call, sha: str, counts: dict, out: Callable[[str], None]) -> None:
+    """Ask the box to read the remote's default-branch protection and record it (GRPH-3188)."""
+    try:
+        result = scan_branch_protection.scan(call, sha, RECORD_TIMEOUT)
+    except (codemap.MapError, TimedOut) as exc:
+        counts["failed"] += 1
+        out(f"{scan_branch_protection.PATH}\t{scan_branch_protection.SCANNER_ID}\t"
+            f"record failed: {exc}")
+        return
+    counts["recorded"] += 1
+    if result.status in ("tool_missing", "incomplete"):
+        counts[result.status] += 1
+        out(f"{scan_branch_protection.PATH}\t{scan_branch_protection.SCANNER_ID}\t"
+            f"{result.status}: {result.reason}")
 
 
 def retire_unplanned(call, sha: str, components: list[dict], rows: list[dict],
@@ -1156,6 +1181,7 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
         secrets_due = secrets_planned(components)
         inventory_due = inventory_planned(components)
         config_due = config_planned(components)
+        branch_protection_due = branch_protection_planned(components)
         # The retire pass keeps every scanner and gap that still applies, due or current:
         # a scanner skipped because its category is current is not retired (GRPH-2169).
         keep_rows = applicable(root, components)
@@ -1176,6 +1202,9 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
             if config_due:
                 state = "installed" if scan_config.installed() else "not installed"
                 out(f"{scan_config.PATH}\t{scan_config.SCANNER_ID}\t{state}")
+            if branch_protection_due:
+                out(f"{scan_branch_protection.PATH}\t{scan_branch_protection.SCANNER_ID}\t"
+                    "read by the box")
             return {**counts, "dry_run": True}
         for r in rows:
             status, outcome = execute(r["scanner"], root / r["path"], run, timeout)
@@ -1204,5 +1233,7 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
             run_inventory(call, root, target, run, timeout, counts, out)
         if config_due:
             run_config(call, root, target, run, timeout, counts, out)
+        if branch_protection_due:
+            run_branch_protection(call, target, counts, out)
         counts["retired"] = retire_unplanned(call, target, components, keep_rows, out, keep_gaps)
     return counts
