@@ -28,6 +28,10 @@ child to the same harness. So a read that asks for the brief always reaches the 
 caller has to remember to say so.
 
 Memory only, per process: a restart holds nothing, and an item never read is never here.
+
+It also holds the opposite answer: a key the server said names no item (GRPH-3205). No list row
+can vouch for that one, so it stands for `ABSENT_S` and is then asked again. Only the blocker
+sweep reads it. `Graphban.call` does not: a caller about to act on one item gets the server's word.
 """
 
 from __future__ import annotations
@@ -45,6 +49,11 @@ LIST = "search_items"
 #: one cycle to use the page it read at its top, short enough that a decision is never taken on
 #: a board older than the cycle that is taking it.
 TRUST_S = 30.0
+
+#: How long a `not_found` is believed (GRPH-3205). A blocker is free text, so it can name a key
+#: that never existed, and the sweep that reads it runs every pass. It can also name an item
+#: that is filed later, so this is bounded: that blocker clears at most this much late.
+ABSENT_S = 1800.0
 
 #: Calls that write nothing an item read reports. A name not here, or not matching a prefix
 #: below, is treated as a write: a new tool costs an extra read, never a stale one.
@@ -74,6 +83,8 @@ class ItemCache:
         self._answers: dict[tuple[str, str], tuple[str, dict]] = {}
         #: item id -> (version on the newest list row, when that page was asked for)
         self._listed: dict[str, tuple[str, float]] = {}
+        #: (project the read named, item id) -> when the server said it names no item
+        self._absent: dict[tuple[str, str], float] = {}
         #: Moves on every loss of trust. A page asked for before a write and answered after it
         #: may show the board from before, so it is not recorded.
         self._epoch = 0
@@ -136,6 +147,23 @@ class ItemCache:
                     self._listed.pop(item, None)
                 else:
                     self._listed[item] = (version, asked)
+
+    def note_absent(self, project: str, item: str) -> None:
+        """The server answered `not_found` for `item`. Never call this for a read that failed
+        any other way: a timeout says nothing about whether the item exists."""
+        with self._lock:
+            self._absent[(project, item)] = self._clock()
+
+    def absent(self, project: str, item: str) -> bool:
+        """Whether the server said, within `ABSENT_S`, that `item` names no item."""
+        with self._lock:
+            said = self._absent.get((project, item))
+            if said is None:
+                return False
+            if self._clock() - said > ABSENT_S:
+                del self._absent[(project, item)]
+                return False
+            return True
 
     def distrust(self, item: str | None = None) -> None:
         """No list row read so far vouches for `item` (every item when None). The answers stay:
