@@ -112,7 +112,8 @@ def test_a_second_red_head_reopens_claimable(monkeypatch):
     got = _ci_attested([row], Path("."), set(), planner=planner, agent_id="GRPH-P1")
     assert got == ([], [], [row])
     assert not any(tool == "bounce" for tool, _ in planner.calls)
-    (tool, args), = planner.calls
+    # One write; the read is the head's rerun record (GRPH-3209).
+    (tool, args), = [c for c in planner.calls if c[0] != "get_item_details"]
     assert tool == "update_item" and args["status"] == "next" and args["blocker"] == ""
     note = args["evidence"][0]["detail"]
     assert "fleet-tests" in note and HEAD[:12] in note

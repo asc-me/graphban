@@ -153,7 +153,9 @@ def _gate(repo: Path, monkeypatch, row: dict, verdict: tuple):
     monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: verdict)
     seen = _quiet(monkeypatch)
     planner = _Planner()
-    return _ci_attested([row], repo, set(), planner=planner), planner.calls, seen
+    got = _ci_attested([row], repo, set(), planner=planner)
+    # The writes. A red head also reads the item, for its rerun record (GRPH-3209).
+    return got, [c for c in planner.calls if c[0] != "get_item_details"], seen
 
 
 def test_other_clone_waits_for_the_rework_the_item_records(git_repo: Path, monkeypatch):
