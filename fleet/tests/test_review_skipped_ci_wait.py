@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from gbfleet import watcher
+import pytest
+
+from gbfleet import until_merge, watcher
 from gbfleet.supervisor import Limits
 from gbfleet.until import (needs_person_line, review_held_for_ci, review_needs_person, run)
 
@@ -212,6 +214,66 @@ def test_the_stuck_watcher_does_not_report_an_old_heads_hold_after_the_head_move
     assert row["reason"] == watcher.REASON_REVIEW  # the new head is reviewable work
     assert row["detail"] == "GRPH-2410"
     assert "person_act" not in row and OLD[:12] not in str(row)
+
+
+# -- CI's answer was a killed job: it waits on the drain's one rerun (GRPH-3211) ----------
+
+KILLED = "failing jobs: backend; timed out: backend timed out after 40m — not a test failure"
+
+
+def _red_on(detail: str, **extra) -> dict:
+    return _suite(False, **extra) | {"predicates": [
+        {"name": "suite_green", "passed": False, "detail": detail}]}
+
+
+def _killed_row(*reasons: str, detail: str = KILLED) -> dict:
+    row = _row(*reasons)
+    row["evidence"].append(_red_on(detail))
+    return row
+
+
+@pytest.mark.parametrize("asks", [(CI_WAIT, CI_WAIT), (CHANGE, CHANGE)])
+def test_a_killed_red_after_the_notes_waits_on_the_rerun(asks):
+    row = _killed_row(*asks)
+    assert watcher.review_hold(row)[0] == "rerun"
+    assert review_needs_person(row) == "" and not review_held_for_ci(row)
+    assert _judged(row)["reason"] == watcher.REASON_REVIEW  # with no drain on it, it is stuck
+    assert watcher.review_hold(dict(row, blocker="a person"))[0] == "person"
+
+
+@pytest.mark.parametrize("real", ["first failing tests: tests/x.py::t",
+                                  "no failing test named: web: exit code 1"])
+def test_a_killed_job_beside_a_real_failure_is_not_a_rerun(real):
+    row = _killed_row(CI_WAIT, CI_WAIT, detail=f"{KILLED}; {real}")
+    assert watcher.review_hold(row)[0] == "person"
+
+
+def test_the_newest_answer_decides_whether_it_waits_on_a_rerun():
+    row = _killed_row(CI_WAIT, CI_WAIT)
+    row["evidence"].append(_red_on("first failing tests: tests/x.py::t"))
+    assert watcher.review_hold(row)[0] == "person"
+
+
+@pytest.mark.parametrize("verdict", ["red", "external", "unknown", "green"])
+def test_the_drain_reads_a_killed_hold_and_starts_no_reviewer(
+    git_repo: Path, tmp_path: Path, scripts, state: Path, monkeypatch, verdict,
+):
+    """Sabotage: drop `review_held_for_rerun` from the filter in `until`: the gate never reads
+    the row. Drop the `held` split in `_ci_attested`: a reviewer is started for it."""
+    read: list[str] = []
+
+    def gate(*a):
+        read.append(verdict)
+        if len(read) > 3:
+            rows.clear()
+        return verdict, OLD, "backend"
+
+    monkeypatch.setattr(until_merge, "ci_verdict", gate)
+    monkeypatch.setattr(until_merge, "_return_or_block_ci_red", lambda *a, **k: False)
+    rows = [_killed_row(CHANGE, CHANGE)]
+    result, roles = _go(git_repo, tmp_path, scripts, state, rows)
+    assert read and roles == []
+    assert result.reason != "review-needs-person"
 
 
 # -- the drain ----------------------------------------------------------------------------

@@ -4902,6 +4902,18 @@ def _red_cause(why: list[str]) -> str:
     return f"{text}; CI's receipt names no failing test and does not say why"
 
 
+def _only_killed(why: list[str]) -> bool:
+    """True when the failed receipt names killed jobs and no failing test (GRPH-3211).
+
+    A job killed by its timeout has no test to fix; the drain reruns it once (GRPH-3209), so
+    the server leaves the held head for that rerun, and the drain bounces it if it is red again.
+    The fleet reads the same words (`watcher._killed_only`): change both. A receipt that also names a failing test,
+    or says a red job had none named, is a real failure."""
+    text = "; ".join(why)
+    return "timed out: " in text and not any(
+        mark in text for mark in ("first failing tests: ", "no failing test named: "))
+
+
 def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str | None,
                        lease_seconds: int = DEFAULT_LEASE_SECONDS) -> bool:
     """Bounce a row parked `not_yet_unchanged` when CI answers red on the held head (GRPH-2025).
@@ -4934,6 +4946,8 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
     if red is None:
         return False
     att, why = red
+    if _only_killed(why):
+        return False
     run = str(att.get("run_ref") or "") or "no run url recorded"
     jobs = _red_cause(why)
     hold = WITHHELD_REVIEW_WAIT if saved.get("head") == held_head else WITHHELD_NOT_YET
