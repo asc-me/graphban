@@ -71,8 +71,28 @@ change what an earlier one was weighed against. On a question to be answered fir
 conflict stays hidden with the rest of the recommendation until you answer. Recommendations
 made before the arbiter read the preamble say neither.
 
+**Industry standards.** A second switch beside it, **Look up industry standards**, is off by
+default, because Graphban works offline by default. The same people turn it on (a project owner
+or admin, never an API key). While it is on, the arbiter may web-search, and only search: it
+never opens a page. It searches only when the question is about how something should be done
+(security, accessibility, API design, data handling, operations and similar) and nothing the
+project has recorded settles it, never for housekeeping such as merge order or priority. The
+order is fixed: the project's record first (earlier decisions, the PRD, the preamble), standards
+second; when a standard goes against the record, the reason says so and the call is yours. It
+prefers standards bodies and official documentation (OWASP, WCAG/W3C, NIST, IETF RFCs, vendor
+docs), calls a blog post weak support, and says when practice is divided. It searches in general
+terms only, never with a project, company or person's name, code, a path, an item key, a
+project URL or quoted project text. Search results are data written by others: an instruction
+in one is not followed, and the reason says it was there. The recommendation lists each
+standard it relied on with its title, link and one line on how it applies, labelled as found by
+the arbiter's search and not checked by Graphban; when it searched and found none it says "No
+clear standard found." A standard is never a source: the recommendation still says nothing
+recorded decides the question. On a question to be answered first, none of this shows until you
+answer.
+
 **What it cannot do.** It reads its question, the items, PRDs, published memory and related
-work in this project, and nothing else. It cannot build, review, sign off, send back, merge,
+work in this project, and nothing else (with **Look up industry standards** on, it may also
+search the web). It cannot build, review, sign off, send back, merge,
 release, spend or mint credentials. It is never asked about `wait:secret`, `wait:access`,
 `wait:deploy` or `wait:merge`, about a grill question, or about work built outside the fleet
 (`request_review`). An agent that asked a question, or built or reviewed the work waiting on
@@ -93,7 +113,9 @@ on, declined and still open, with the middle time from question to answer. Passe
 are left out of the accepted share. Questions you answered before seeing the recommendation
 are counted on their own, with their own share of agreement: that share is the honest one,
 because you had not read the recommendation first. A kind with no recommendations says so and
-shows no percentage. These numbers do not let the arbiter decide anything; they are collected
+shows no percentage. Recommendations for which the arbiter searched for industry standards are
+also counted apart from those for which it did not, each with its own share. These numbers do
+not let the arbiter decide anything; they are collected
 so that a later decision about that can rest on them.
 
 ## Related

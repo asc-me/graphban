@@ -232,6 +232,13 @@ class Project(Base):
     arbiter_on: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
+    # GRPH-3200: may the default arbiter child search the web for industry standards on a
+    # question the project's own record does not settle? Off by default (Graphban works offline
+    # by default); same authority as `arbiter_on`. On, the watcher grants WebSearch (never
+    # WebFetch) and `recommend_ruling` takes `standards` / `standards_searched`.
+    arbiter_standards: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
 
     @property
     def publish_to_org(self) -> dict:
@@ -6274,6 +6281,12 @@ class Ruling(Base):
     # `purpose_conflict` is the arbiter's sentence on how the recommendation goes against it.
     preamble_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     purpose_conflict: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # GRPH-3200: industry standards the arbiter's web search found, `[{title, url, applies}]`
+    # (https only; the server never opens the URL), and whether it searched at all, so "looked
+    # and found none" differs from "did not look". Never a source: they decide nothing recorded.
+    standards: Mapped[list] = mapped_column(JSON, default=list)
+    standards_searched: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False)
 
     __table_args__ = (
         UniqueConstraint("item_id", "question_version", name="uq_ruling_item_version"),

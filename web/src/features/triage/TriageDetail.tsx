@@ -392,6 +392,28 @@ function RulingCard({ r }: { r: TriageRuling }) {
           {r.no_preamble || "The arbiter had no statement of what the app is for: this project has no preamble."}
         </p>
       )}
+      {!!r.standards?.length && (
+        <div data-testid="ruling-standards" className="mt-1 text-small">
+          <p className="text-muted">
+            Industry standards — {r.standards_note || "Found by the arbiter's web search; not checked by Graphban."}
+          </p>
+          <ul className="mt-0.5 space-y-0.5">
+            {r.standards.map((s) => (
+              <li key={s.url} data-testid="ruling-standard" className="text-muted">
+                <a href={s.url} target="_blank" rel="noopener noreferrer nofollow" className="text-purple underline">
+                  {s.title}
+                </a>
+                {` — ${s.applies}`}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {r.standards_searched && !r.standards?.length && (
+        <p data-testid="ruling-no-standard" className="mt-1 text-small text-muted">
+          {r.no_standard_found || "No clear standard found."}
+        </p>
+      )}
       {!!r.sources?.length && (
         <ul className="mt-1 space-y-0.5 text-small">
           {r.sources.map((s, i) => {

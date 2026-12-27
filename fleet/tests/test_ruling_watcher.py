@@ -46,8 +46,8 @@ class FakeServer:
     """The server's arbiter state as the backend computes it: a question is wanted while it has
     fewer than two tries and no recommendation, and the second empty try leaves it to the person."""
 
-    def __init__(self, *, on=True, wanted=("GRPH-9",), known=True):
-        self.on, self.known = on, known
+    def __init__(self, *, on=True, wanted=("GRPH-9",), known=True, standards=None):
+        self.on, self.known, self.standards = on, known, standards
         self.questions = {w: {"tries": [], "recommended": False, "left": ""} for w in wanted}
         self.recorded: list[dict] = []
 
@@ -56,7 +56,10 @@ class FakeServer:
             return None
         rows = [{"id": w, "tries": list(q["tries"])} for w, q in self.questions.items()
                 if not q["recommended"] and len(q["tries"]) < 2]
-        return {"on": self.on, "wanted": rows if self.on else []}
+        out = {"on": self.on, "wanted": rows if self.on else []}
+        if self.standards is not None:
+            out["standards"] = self.standards
+        return out
 
     def record(self, *, wait, model, ended, detail, question_version=""):
         q = self.questions[wait]
@@ -75,7 +78,7 @@ def _quick(directory, *, code="print('ok')"):
     """A `start(wait, n, version)` that runs a real short child through `spawn_arbiter`."""
     procs = []
 
-    def start(wait, n, version=""):
+    def start(wait, n, version="", **_):
         p = watcher.spawn_arbiter([sys.executable, "-c", code], directory, wait, code="SEAT-1",
                                   seat_id="", key=ARBITER_KEY, server="http://gb.invalid",
                                   watcher_key=WATCHER_KEY, model="opus", n=n)
@@ -112,7 +115,7 @@ def test_with_the_arbiter_off_the_watcher_starts_no_child(tmp_path):
     """Acceptance: With the arbiter off, the watcher starts no child."""
     server, lines, started = FakeServer(on=False), [], []
     out = watcher.cycle_rulings(server, directory=tmp_path, log=lines.append,
-                                start=lambda w, n, v: started.append(w))
+                                start=lambda w, n, v, **_: started.append(w))
     assert out == [] and started == []
     assert any("arbiter is off" in line for line in lines)
 
@@ -125,7 +128,7 @@ def test_only_the_questions_the_server_says_are_handed_get_a_child(tmp_path):
     started = []
     procs = []
 
-    def start(wait, n, version=""):
+    def start(wait, n, version="", **_):
         started.append((wait, n))
         p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                              start_new_session=True)
@@ -273,7 +276,7 @@ def test_a_box_that_does_not_know_the_setting_starts_nothing_and_says_so_once(tm
     server, lines, started = FakeServer(known=False), [], []
     for _ in range(3):
         watcher.cycle_rulings(server, directory=tmp_path, log=lines.append,
-                              start=lambda w, n, v: started.append(w))
+                              start=lambda w, n, v, **_: started.append(w))
     assert started == []
     assert sum("does not know the arbiter setting" in line for line in lines) == 1
 
@@ -283,7 +286,7 @@ def test_a_box_that_will_not_mint_a_question_key_starts_nothing_and_says_so_once
     lines: list[str] = []
     calls: list[str] = []
 
-    def start(wait, n, version=""):
+    def start(wait, n, version="", **_):
         calls.append(wait)
         raise ArbiterKeyUnsupported("not bound")
     for _ in range(2):
@@ -436,7 +439,7 @@ def test_a_bystander_on_a_reused_pid_is_never_signalled(tmp_path):
             watcher._arbiter_files(tmp_path, "GRPH-9")[0].write_text(json.dumps(
                 {"pid": bystander.pid, "token": token, "started": 0, "n": 1,
                  "model": "opus"}))
-            watcher.cycle_rulings(server, directory=tmp_path, start=lambda w, n, v: None,
+            watcher.cycle_rulings(server, directory=tmp_path, start=lambda w, n, v, **_: None,
                                   log=lambda s: None,
                                   kill=lambda pid, tok: (killed.append(pid),
                                                          watcher.stop_arbiter(pid, tok)))
@@ -521,7 +524,7 @@ def test_a_try_is_recorded_on_the_version_the_child_was_started_for(tmp_path):
     seen: list[str] = []
     procs: list = []
 
-    def start(wait, n, version):
+    def start(wait, n, version, **_):
         seen.append(version)
         p = watcher.spawn_arbiter([sys.executable, "-c", "pass"], tmp_path, wait, code="S",
                                   seat_id="", key=ARBITER_KEY, server="http://x",
@@ -565,3 +568,91 @@ def test_the_linux_fallback_reads_the_start_time_from_proc(monkeypatch):
         pytest.skip("no /proc on this host")
     mine = watcher._start_token(os.getpid())
     assert mine and mine.startswith("proc:") and mine == watcher._start_token(os.getpid())
+
+
+# ---- "Look up industry standards" (GRPH-3200) ------------------------------------------------
+
+
+def _grant(argv):
+    allowed = argv[argv.index("--allowedTools") + 1].split(",")
+    denied = argv[argv.index("--disallowedTools") + 1].split(",")
+    return allowed, denied
+
+
+def test_with_the_switch_off_the_arbiter_gets_no_web_and_no_word_of_searching(tmp_path):
+    """With the switch off, which is the default, the arbiter child's command line grants no web tool and denies both WebSearch and WebFetch, and its prompt does not mention searching."""
+    seat = str(tmp_path / "GRPH-9.arbiter-seat")
+    for argv in (watcher.arbiter_argv([], "GRPH-9", ["claude"], seat_file=seat, mcp_config="/c"),
+                 watcher.arbiter_argv([], "GRPH-9", ["claude"], seat_file=seat, mcp_config="/c",
+                                      search=False)):
+        allowed, denied = _grant(argv)
+        assert not [a for a in allowed if a.startswith("Web")]
+        assert {"WebSearch", "WebFetch"} <= set(denied)
+        assert "search" not in argv[-1].lower().replace("search_", "")
+        assert "standard" not in argv[-1].lower()
+
+
+def test_with_the_switch_on_the_arbiter_may_search_and_nothing_more(tmp_path):
+    """With the switch on, the arbiter child's command line grants WebSearch and still denies WebFetch, Bash, Write, Edit and NotebookEdit."""
+    seat = str(tmp_path / "GRPH-9.arbiter-seat")
+    argv = watcher.arbiter_argv([], "GRPH-9", ["claude"], seat_file=seat, mcp_config="/c",
+                                search=True)
+    allowed, denied = _grant(argv)
+    off_allowed, _ = _grant(watcher.arbiter_argv([], "GRPH-9", ["claude"], seat_file=seat,
+                                                 mcp_config="/c"))
+    assert allowed == [*off_allowed, "WebSearch"]
+    assert set(denied) == {"WebFetch", "Bash", "Write", "Edit", "NotebookEdit"}
+    prompt = argv[-1]
+    assert prompt.startswith(watcher.ARBITER_PROMPT.format(wait="GRPH-9", seat_file=seat))
+    for words in ("WebSearch", "never WebFetch", "project comes first", "general terms",
+                  "data written by others", "standards_searched=true", "OWASP"):
+        assert words in prompt, words
+
+
+def test_the_answer_child_never_gets_the_web_whatever_the_switch_says():
+    """The answer child's grant and denials are the same with the switch on or off."""
+    before = watcher.answer_grant("/s")
+    assert watcher.ARBITER_DENIED_TOOLS == ("Bash", "Write", "Edit", "NotebookEdit", "WebFetch",
+                                            "WebSearch")
+    watcher.arbiter_grant("/s", search=True)  # building the arbiter's grant changes nothing
+    assert watcher.answer_grant("/s") == before
+    _, denied = _grant(before)
+    assert {"WebSearch", "WebFetch"} <= set(denied)
+    assert "WebSearch" not in before[before.index("--allowedTools") + 1]
+
+
+@pytest.mark.parametrize("standards,expected", [(None, False), (False, False), (True, True),
+                                                ("yes", False), (1, False)])
+def test_the_watcher_passes_the_switch_as_it_read_it_this_cycle(tmp_path, standards, expected):
+    """A watcher talking to a server that does not return the setting grants no web tool."""
+    server, seen = FakeServer(standards=standards), []
+    watcher.cycle_rulings(server, directory=tmp_path, log=lambda s: None,
+                          start=lambda w, n, v, search=None: seen.append(search))
+    assert seen == [expected]
+
+
+def test_a_server_reply_without_the_setting_starts_a_child_with_no_web(tmp_path):
+    """A watcher talking to a server that does not return the setting grants no web tool."""
+    dump = tmp_path / "argv.json"
+    view = watcher.ArbiterServerView(_Client(reply={"on": True, "wanted": [{"id": "GRPH-9"}]}))
+    procs = []
+
+    def start(wait, n, version="", *, search=False):
+        argv = watcher.arbiter_argv([], wait, ["claude"], seat_file="/s", mcp_config="/c",
+                                    search=search)
+        dump.write_text(json.dumps(argv))
+        return None
+    watcher.cycle_rulings(view, directory=tmp_path, log=lambda s: None, start=start)
+    allowed, denied = _grant(json.loads(dump.read_text()))
+    assert "WebSearch" not in allowed and {"WebSearch", "WebFetch"} <= set(denied)
+    assert procs == []
+
+
+def test_spawn_arbiter_carries_the_switch_into_the_childs_command_line(tmp_path):
+    dump = tmp_path / "seen.json"
+    code = f"import json, sys; json.dump(sys.argv, open({str(dump)!r}, 'w'))"
+    proc = watcher.spawn_arbiter([sys.executable, "-c", code, "{prompt}"], tmp_path, "GRPH-9",
+                                 code="S", seat_id="", key=ARBITER_KEY, server="http://x",
+                                 watcher_key=WATCHER_KEY, search=True)
+    proc.wait(timeout=20)
+    assert "WebSearch" in json.loads(dump.read_text())[-1]

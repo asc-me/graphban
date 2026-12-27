@@ -63,7 +63,8 @@ def test_alembic_head_is_the_proposal_migration():
     cfg.set_main_option("script_location", str(backend / "alembic"))
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0335"]
+    assert script.get_heads() == ["0336"]
+    assert script.get_revision("0336").down_revision == "0335"  # GRPH-3200, arbiter_standards
     assert script.get_revision("0335").down_revision == "0334"  # GRPH-3186, scan_inventory
     assert script.get_revision("0334").down_revision == "0333"  # GRPH-2727, item reach acknowledgement
     assert script.get_revision("0333").down_revision == "0332"  # GRPH-3185, secrets_scan_state

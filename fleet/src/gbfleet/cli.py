@@ -1468,7 +1468,7 @@ def _watch(args, api_key: str) -> int:
         aminter = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({lane})",
                                      worktree=str(args.repo))
 
-        def start(wait: str, n: int, version: str = ""):
+        def start(wait: str, n: int, version: str = "", *, search: bool = False):
             # The seat and the key limited to this one question are minted with the watcher's
             # own key, here; the child gets only the question's key (GRPH-3109's refusals keep
             # `gbfleet up` and its start-up reads off that key, so the child is a bare run).
@@ -1478,7 +1478,7 @@ def _watch(args, api_key: str) -> int:
             return watcher_mod.spawn_arbiter(
                 template, directory, wait, acommand, code=code, seat_id=seat_id, key=key,
                 server=args.server, watcher_key=api_key, adapter=lane, model=model, n=n,
-                question_version=version)
+                question_version=version, search=search)
         view = watcher_mod.ArbiterServerView(client, project=args.project)
     else:
         # GRPH-2729. One drain record the watcher owns, and one `until --drain` child for every

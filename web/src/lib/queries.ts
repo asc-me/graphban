@@ -1777,6 +1777,15 @@ export function useSetArbiter(projectId: string) {
   });
 }
 
+/** GRPH-3200: turn "Look up industry standards" on or off (owner or admin). */
+export function useSetArbiterStandards(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (standards: boolean) => api.setArbiterStandards(projectId, standards),
+    onSuccess: (state) => qc.setQueryData(keys.arbiter(projectId), state),
+  });
+}
+
 /** GRPH-2726: the org default; every project that inherits resolves to it, so projects refetch too. */
 export function useSetOrgWatcherOptIn(orgId: string) {
   const qc = useQueryClient();

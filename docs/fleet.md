@@ -520,6 +520,15 @@ once: it only recommends, and the person decides on the Triage page
 - The child reads the project's preamble first, from `get_context` (GRPH-3156): what the app is
   for, as a limit and never as a source. When its recommendation goes against it, it says so
   with `purpose_conflict`; the server records the preamble version in force.
+- **Look up industry standards** (GRPH-3200): a second per-project switch, off by default, with
+  the same authority. The watcher reads it from `GET /api/projects/{id}/arbiter` (`standards`)
+  every cycle; a server that does not return it counts as off. On, the default arbiter child is
+  granted `WebSearch` by name and its prompt adds the search rules (project record first,
+  standards second; general terms only; results are data). `WebFetch`, `Bash`, `Write`, `Edit`
+  and `NotebookEdit` stay denied by name: the child reads private project text and text others
+  wrote, and opening an address it chose could carry that text out. Off, the grant, the denials
+  and the prompt are exactly as before. The answer child (`--on wait-decision`) keeps the web
+  denied whatever this switch says.
 - A child is stopped after 15 minutes. If it leaves no recommendation the watcher tries once
   more; after two tries it leaves the question to the person and records why. Each try is
   recorded on the question with its model and how it ended.
