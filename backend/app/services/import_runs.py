@@ -281,8 +281,9 @@ def attach(db: Session, project_id: str, run_id: object, *, proposer: str, kind:
            sources_read: object = None) -> dict:
     """An agent's finding on a run the CLI opened, filed through the pipeline as the agent.
 
-    The proposer stays `agent`, so everything an agent may not do (loosen, propose an
-    invariant, file uncited) is refused exactly as without a run. The run gains a finding
+    The proposer stays `agent`, so everything an agent may not do (loosen through a
+    `tighten`, propose an invariant, file uncited) is refused exactly as without a run. A
+    loosening is filed as a `change`, flagged for a person to decide. The run gains a finding
     either way: a refused one carries the refusal, and the refusal is raised to the agent.
     `sources_read` clears the run's prose sources the agent read; with no `kind` that is all
     the call does.
