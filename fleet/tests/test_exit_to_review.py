@@ -83,13 +83,14 @@ def test_brief_says_ci_is_the_full_suite_receipt():
 #: Every seat that builds, with the longest its rendered text may be. GRPH-2906: there was no
 #: length test before this one. The bounds are the sizes measured when the output paragraph
 #: (about 370 characters) was added, rounded up, so that later growth is a decision.
-#: GRPH-2903 raised each by 300 for the PREREVIEW paragraph.
+#: GRPH-2903 raised each by 300 for the PREREVIEW paragraph. GRPH-3208 raised each by 100
+#: (batch, which carries the paragraph twice, by 200) for naming the declared checks it runs.
 _BUILDER_SEATS = {
-    "unbound": ({}, 4200),
-    "bound": ({"item": "GRPH-1"}, 4600),
-    "bound_only": ({"item": "GRPH-1", "bound_only": True}, 4500),
+    "unbound": ({}, 4300),
+    "bound": ({"item": "GRPH-1"}, 4700),
+    "bound_only": ({"item": "GRPH-1", "bound_only": True}, 4600),
     "batch": ({"item": "GRPH-1",
-               "batch": (("GRPH-1", "WORKER-AAAAAA"), ("GRPH-2", "WORKER-BBBBBB"))}, 6600),
+               "batch": (("GRPH-1", "WORKER-AAAAAA"), ("GRPH-2", "WORKER-BBBBBB"))}, 6800),
 }
 
 

@@ -13,6 +13,9 @@ check in `killed_red_jobs` and the unread-log test fails.
 
 GRPH-3212: drop `skip=` in `transport_flake_jobs` and the suite-beside-the-gate tests fail; list a
 skipped job instead of leaving it out and the gate-alone test fails.
+
+GRPH-3213: the builder-blocked path takes the same rerun. Sabotage: drop the rerun calls in
+`_apply_builder_ci_blockers` and `test_a_builder_blocked_killed_or_flaked_head_...` fails.
 """
 from __future__ import annotations
 
@@ -393,3 +396,58 @@ def test_the_transport_rerun_of_a_head_is_its_one_rerun(monkeypatch):
     assert read() == BOUNCED
     assert box.reruns == ["tests"]
     assert "already rerun once" in box.bounces[0]
+
+
+# GRPH-3213: an item its builder blocked on missing local CI takes the same one rerun.
+BLOCKED_ROW = {"id": "GRPH-1", "branch": "gb/x", "built_by": "GRPH-A1",
+               "blocker": "needs CI on Postgres"}
+
+
+def _builder_drain(box):
+    logged: set = set()
+
+    def read():
+        waits, pending, reopened = until_merge._apply_builder_ci_blockers(
+            box, [BLOCKED_ROW], Path("."), ["GRPH-1"], logged, agent_id="P")
+        return pending, reopened
+    return read
+
+
+def _reopens(box):
+    return [e for e in box.evidence if "killed CI job rerun" not in e["detail"]]
+
+
+@pytest.mark.parametrize("logs", [{"tests": STEP_STOPPED, "CI": GATE},
+                                  {"tests": CANCELED, "CI": GATE}, {"tests": FLAKE},
+                                  {"tests": FLAKE, "CI": GATE}])
+def test_a_builder_blocked_killed_or_flaked_head_is_rerun_not_reopened(monkeypatch, logs):
+    box = _Box(monkeypatch, **logs)
+    assert _builder_drain(box)() == (True, False)
+    assert box.reruns == ["tests"]
+    assert not _reopens(box)
+
+
+@pytest.mark.parametrize("logs", [{"tests": STEP_STOPPED, "CI": GATE}, {"tests": FLAKE},
+                                  {"tests": FLAKE, "CI": GATE}])
+def test_a_builder_blocked_head_red_again_after_its_rerun_is_reopened(monkeypatch, logs):
+    box = _Box(monkeypatch, **logs)
+    read = _builder_drain(box)
+    read()
+    assert read() == (False, True)
+    assert box.reruns == ["tests"]
+    assert len(_reopens(box)) == 1
+
+
+def test_a_builder_blocked_head_red_again_after_a_restart_is_reopened(monkeypatch):
+    box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    _builder_drain(box)()
+    assert _builder_drain(box)() == (False, True)
+    assert box.reruns == ["tests"]
+    assert "already rerun once" in _reopens(box)[0]["detail"]
+
+
+def test_a_builder_blocked_head_naming_a_test_is_reopened_at_once(monkeypatch):
+    box = _Box(monkeypatch, tests=REAL, CI=GATE)
+    assert _builder_drain(box)() == (False, True)
+    assert not box.reruns
+    assert len(_reopens(box)) == 1

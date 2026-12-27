@@ -697,6 +697,20 @@ def test_a_refusal_does_not_open_the_bench_while_another_item_is_ready(
     assert any(w.endswith("ready work") for w in waiting), waiting
 
 
+def test_a_ready_item_that_cannot_start_yet_still_keeps_the_bench_closed(
+        git_repo, tmp_path, scripts, state, monkeypatch):
+    """GRPH-3207. GRPH-7 is ready and held while a live session finishes, so this pass starts
+    nothing and hands its seat to a review. The bench does not take that seat: the item
+    clears by itself, and the line's work goes first.
+
+    Sabotage: read `need` instead of `wanted` for the bench. The bench request is taken."""
+    monkeypatch.setattr(until_delegate, "_session_holder", lambda *_a: object())
+    result, ticks, delegations, _w = _refusing_line(
+        git_repo, tmp_path, scripts, state, monkeypatch, items=["GRPH-7"], refuse=set())
+    assert delegations == [] and result.spawned == 0, result.as_json()
+    assert ticks == []
+
+
 def test_need_past_refusals_drops_only_clusters_wholly_refused():
     class P:
         def __init__(self, clusters):
