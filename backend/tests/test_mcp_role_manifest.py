@@ -219,6 +219,5 @@ def test_the_saving_is_real_and_measured(client, auth, proj):
     # for that one tool and no further.
     # GRPH-2727: `update_item.ack_reach` is fleet-only (the core manifest has no headroom)
     # and planner-only in use. A planner key carrying every tier pays for the argument.
-    # Measured on this tree after shortening its description: planner 5.86%.
-    # The floor moves 6% -> 5.5% for that argument and no further.
+    # Measured on this tree: planner 5.69%, worker 13.57%. The floor stays at 5.5%.
     assert len(planner) < len(full) * 0.945, "a planner key should still save >5.5%"
