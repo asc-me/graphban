@@ -858,18 +858,35 @@ def test_the_ruling_watcher_command_retires_the_seat_and_records_why(tmp_path, m
                                + " (rule keys.fleet_mint_within_asking_key)")
 
 
-def _watch_rulings(tmp_path, server):
+def _watch_rulings(tmp_path, server, *, still_wanted=False):
     """Drive `watcher.watch` (not `cycle_rulings`) for one wanted question; return the calls
-    its `start` got (GRPH-3218)."""
-    quick, procs = _quick(tmp_path)
-    calls = []
+    its `start` got (GRPH-3218).
 
-    def start(*args, **kw):
-        calls.append((args, kw))
-        return quick(*args, **kw)
+    How fast the child exits decides nothing (GRPH-3220). The first child lives until the
+    watcher sleeps, and the sleep returns only once it has exited, so a second turn always runs
+    and always finds the try ended. The question gets its recommendation as soon as it is
+    started, so that turn does not want it, unless `still_wanted`."""
+    release = tmp_path / "release"
+    quick, procs = _quick(tmp_path, code=(
+        "import os, time\n"
+        "end = time.time() + 15\n"
+        f"while not os.path.exists({str(release)!r}) and time.time() < end: time.sleep(0.01)"))
+    calls, sleeps = [], []
+
+    def start(wait, *args, **kw):
+        calls.append(((wait, *args), kw))
+        proc = quick(wait, *args, **kw)
+        server.questions[wait]["recommended"] = not still_wanted
+        return proc
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        release.touch()
+        _drain(procs)
     watcher.watch(server, directory=tmp_path, start=start, every=0, event=watcher.RULING_WANTED,
-                  log=lambda s: None, sleep=lambda s: None)
+                  log=lambda s: None, sleep=sleep)
     _drain(procs)
+    assert sleeps, "the watcher never took a second turn"
     return calls
 
 
@@ -877,6 +894,18 @@ def test_watch_hands_a_wanted_question_to_start_without_raising(tmp_path):
     calls = _watch_rulings(tmp_path, FakeServer(wanted=("GRPH-9",)))
     assert len(calls) == 1
     assert calls[0][0] == ("GRPH-9", 1, calls[0][0][2])
+
+
+@pytest.mark.parametrize("still_wanted,tries", [(False, [1]), (True, [1, 2])])
+def test_watch_starts_again_only_for_a_question_still_wanted_after_its_child_exited(
+        tmp_path, still_wanted, tries):
+    """GRPH-3220. The child has always exited before the next turn. The `still_wanted` case
+    shows that turn really looks: the same timing starts try 2 when the question asks for it."""
+    server = FakeServer(wanted=("GRPH-9",))
+    calls = _watch_rulings(tmp_path, server, still_wanted=still_wanted)
+    assert [args[1] for args, _ in calls] == tries
+    assert server.recorded[0]["ended"] == (
+        "no_recommendation" if still_wanted else "recommended")
 
 
 @pytest.mark.parametrize("standards,expected", [(True, True), (False, False), (None, False)])
