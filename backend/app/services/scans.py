@@ -112,6 +112,9 @@ CONFIG_SUB_RESULTS = ("settings", "encryption", "logging")
 # A sub-result the record did not name and has no finding in. Never clean.
 NOT_READ = "not_read"
 _SUB_PRODUCER_RESULTS = frozenset({"complete", "not_applicable", "incomplete", "tool_missing"})
+# How many files a config run read (GRPH-3187, P152 S2). Sent inside `sub_results`, stored
+# with them, and shown on the cell; None when the record does not say (never read as zero).
+FILES_READ = "files_read"
 
 # What a complete `secrets` run read (GRPH-3185, P152 S2): the next run reads only the commits
 # added since `last_commit` when the tool, its version and its rules hash are unchanged.
@@ -346,20 +349,31 @@ def _test_counts(raw: object) -> dict[str, int]:
 
 def _config_sub_results(
     raw: object, rows: list[dict], result: str | None,
-) -> tuple[dict[str, str], str]:
-    """`(sub_results, outcome)` for a `config` record (GRPH-3159, P152 S1).
+) -> tuple[dict[str, str], str, int | None]:
+    """`(sub_results, outcome, files_read)` for a `config` record (GRPH-3159, P152 S1).
 
     Each of settings / encryption / logging carries its own producer result. One the caller
     did not name is `complete` when it has a finding (it was read) and `not_read` otherwise —
     never clean. With no `sub_results` at all, `result='tool_missing'|'not_applicable'`
     applies to all three (no tool; no recognised file). The record's own result is derived
     from the three, and a `result` that disagrees with them is refused.
+    `sub_results.files_read` (GRPH-3187) is how many files the run read: a non-negative
+    integer, or absent when the record does not say.
     """
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
         raise ValueError(
             f"sub_results must be an object naming {list(CONFIG_SUB_RESULTS)}; nothing was stored"
+        )
+    raw = dict(raw)
+    files_read = raw.pop(FILES_READ, None)
+    if files_read is not None and (
+        isinstance(files_read, bool) or not isinstance(files_read, int) or files_read < 0
+    ):
+        raise ValueError(
+            f"sub_results.{FILES_READ} must be a non-negative integer (got {files_read!r}); "
+            "nothing was stored"
         )
     unknown = sorted(set(raw) - set(CONFIG_SUB_RESULTS))
     if unknown:
@@ -406,7 +420,7 @@ def _config_sub_results(
             f"{derived!r} — a sub-result that was not read is never clean. Name each of "
             f"{list(CONFIG_SUB_RESULTS)} in sub_results; nothing was stored"
         )
-    return subs, derived
+    return subs, derived, files_read
 
 
 def record_scan(
@@ -516,8 +530,9 @@ def record_scan(
         raise ValueError(f"tests counts are only for the tests category, not {cat}")
 
     subs: dict[str, str] | None = None
+    files_read: int | None = None
     if cat == CONFIG:
-        subs, outcome = _config_sub_results(sub_results, rows, result)
+        subs, outcome, files_read = _config_sub_results(sub_results, rows, result)
     elif sub_results is not None:
         raise ValueError(f"sub_results are only for the config category, not {cat}")
     else:
@@ -565,7 +580,10 @@ def record_scan(
         reported_by=(reported_by or "").strip(),
         note=(note or "").strip(),
         result=outcome,
-        sub_results=json.dumps(subs, sort_keys=True) if subs is not None else "",
+        sub_results=json.dumps(
+            {**subs, **({FILES_READ: files_read} if files_read is not None else {})},
+            sort_keys=True,
+        ) if subs is not None else "",
         scan_state=state_json,
         inventory_components=inv_doc["totals"]["components"] if inv_doc else None,
         inventory_no_licence=inv_doc["totals"]["no_licence"] if inv_doc else None,
@@ -602,7 +620,7 @@ def record_scan(
         **({"sub_results": _sub_states(scan, [
             {"severity": _norm_sev(str(r.get("severity") or default_sev)),
              "sub_result": str(r.get("sub_result") or "").strip()} for r in rows
-        ], sha)} if subs is not None else {}),
+        ], sha), FILES_READ: files_read} if subs is not None else {}),
     }
 
 
@@ -779,6 +797,16 @@ def _stored_sub_results(scan: CodeScan) -> dict[str, str]:
     return out
 
 
+def _stored_files_read(scan: CodeScan) -> int | None:
+    """How many files a config row read, or None when it did not say (GRPH-3187)."""
+    try:
+        raw = json.loads(getattr(scan, "sub_results", "") or "{}")
+    except (TypeError, ValueError):
+        return None
+    v = raw.get(FILES_READ) if isinstance(raw, dict) else None
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
 def _sub_states(scan: CodeScan, findings: list[dict], head_sha: str) -> dict[str, dict]:
     """Each config sub-result's own state and counts by severity (GRPH-3159).
 
@@ -834,6 +862,7 @@ def _state_for_scan(scan: CodeScan | None, findings: list[dict], head_sha: str) 
     out = _scan_state(scan, findings, head_sha)
     if scan is not None and scan.category == CONFIG:
         out["sub_results"] = _sub_states(scan, findings, head_sha)
+        out[FILES_READ] = _stored_files_read(scan)
     if scan is not None and scan.category == SECRETS:
         out["scan_state"] = _stored_scan_state(scan)
     if scan is not None and scan.category == inventory_svc.CATEGORY:
@@ -1385,6 +1414,8 @@ def _merge_category_scans(
     if category == CONFIG and mine:
         cell["sub_results"] = _merge_sub_states(
             [_sub_states(s, found.get(s.id, []), head_sha) for s in mine])
+        said = [n for n in map(_stored_files_read, mine) if n is not None]
+        cell[FILES_READ] = sum(said) if said else None
     return cell
 
 

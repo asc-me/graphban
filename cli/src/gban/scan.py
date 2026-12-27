@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from gban import codemap, output, scan_inventory, scan_secrets
+from gban import codemap, output, scan_config, scan_inventory, scan_secrets
 from gban.client import TimedOut
 
 DEFAULT_TIMEOUT = 600
@@ -729,7 +729,7 @@ def uv_export_argv(out: Path) -> list[str]:
 #: The categories `gban scan` can record. Any other due category (tests, stub, coverage, work)
 #: has another producer, so it never makes a component due for `gban scan` (GRPH-2169).
 PRODUCED_CATEGORIES = frozenset(sc.category for sc in SCANNERS) | {
-    scan_secrets.CATEGORY, scan_inventory.CATEGORY}
+    scan_secrets.CATEGORY, scan_inventory.CATEGORY, scan_config.CATEGORY}
 
 
 def due_categories(comp: dict) -> frozenset[str]:
@@ -897,8 +897,8 @@ EMPTY_REASON_WORDS = {
     "coverage_not_computable": "the only cells left are coverage the server cannot compute",
     "all_clean_or_not_applicable": "every component is clean or not applicable at this sha",
     NOTHING_PRODUCED_DUE: "the only due categories are ones `gban scan` does not record "
-                          "(tests, stub, coverage, work, config, branch_protection); every "
-                          "security, deadcode, refactor, secrets and inventory cell is current",
+                          "(tests, stub, coverage, work, branch_protection); every security, "
+                          "deadcode, refactor, secrets, inventory and config cell is current",
 }
 
 
@@ -999,6 +999,27 @@ def run_inventory(call, root: Path, sha: str, run: Runner, timeout: int, counts:
     except (codemap.MapError, TimedOut) as exc:
         counts["failed"] += 1
         out(f"{scan_inventory.PATH}\t{scan_inventory.SCANNER_ID}\trecord failed: {exc}")
+        return
+    counts["recorded"] += 1
+    if result.status in ("tool_missing", "incomplete"):
+        counts[result.status] += 1
+
+
+def config_planned(components: list[dict]) -> bool:
+    """True when the repository cell (`.`) is due for `config` (GRPH-3187)."""
+    return any(c["path"] == scan_config.PATH and scan_config.CATEGORY in due_categories(c)
+               for c in components)
+
+
+def run_config(call, root: Path, sha: str, run: Runner, timeout: int, counts: dict,
+               out: Callable[[str], None]) -> None:
+    """One checkov record at `.` with its three sub-results (GRPH-3187)."""
+    result = scan_config.scan(root, run, timeout)
+    try:
+        scan_config.record(call, sha, result, RECORD_TIMEOUT)
+    except (codemap.MapError, TimedOut) as exc:
+        counts["failed"] += 1
+        out(f"{scan_config.PATH}\t{scan_config.SCANNER_ID}\trecord failed: {exc}")
         return
     counts["recorded"] += 1
     if result.status in ("tool_missing", "incomplete"):
@@ -1134,6 +1155,7 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
         gaps = plan_gaps(root, components)
         secrets_due = secrets_planned(components)
         inventory_due = inventory_planned(components)
+        config_due = config_planned(components)
         # The retire pass keeps every scanner and gap that still applies, due or current:
         # a scanner skipped because its category is current is not retired (GRPH-2169).
         keep_rows = applicable(root, components)
@@ -1151,6 +1173,9 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
             if inventory_due:
                 state = "installed" if scan_inventory.installed() else "not installed"
                 out(f"{scan_inventory.PATH}\t{scan_inventory.SCANNER_ID}\t{state}")
+            if config_due:
+                state = "installed" if scan_config.installed() else "not installed"
+                out(f"{scan_config.PATH}\t{scan_config.SCANNER_ID}\t{state}")
             return {**counts, "dry_run": True}
         for r in rows:
             status, outcome = execute(r["scanner"], root / r["path"], run, timeout)
@@ -1177,5 +1202,7 @@ def run_scan(repo: Path, sha: str | None, call, *, dry_run: bool = False, run: R
             run_secrets(call, root, target, run, timeout, counts, out)
         if inventory_due:
             run_inventory(call, root, target, run, timeout, counts, out)
+        if config_due:
+            run_config(call, root, target, run, timeout, counts, out)
         counts["retired"] = retire_unplanned(call, target, components, keep_rows, out, keep_gaps)
     return counts

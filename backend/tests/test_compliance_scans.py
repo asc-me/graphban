@@ -274,3 +274,57 @@ def test_a_scan_state_that_does_not_describe_a_complete_secrets_run_is_refused(d
     with pytest.raises(ValueError, match=words):
         scans_svc.record_scan(db, project_id="core", path=".", scanned_sha="h1", **kwargs)
     assert scans_svc.scan_status(db, "core", path=".", head_sha="h1")["scans"] == []
+
+
+# ── GRPH-3187 (P152 S2): the config scanner's record says how many files it read ──────────
+
+def test_the_config_scanners_record_for_no_recognised_file_stores_zero_files_read(client, auth):
+    key = client.post("/api/api-keys", json={"name": "cfg0"}, headers=auth).json()["plaintext"]
+    headers = {"X-API-Key": key}
+    # The payload `gban scan` sends when checkov recognised no file (cli/src/gban/scan_config.py).
+    out = _mcp(client, headers, "record_scan", {
+        "scanner_id": "checkov", "path": ".", "scanned_sha": "h1", "category": "config",
+        "result": "not_applicable", "findings": [], "note": "0 file(s) read",
+        "sub_results": {"settings": "not_applicable", "encryption": "not_applicable",
+                        "logging": "not_applicable", "files_read": 0},
+    })
+    assert "error" not in out, out
+    st = _mcp(client, headers, "scan_status", {"path": ".", "scanner_id": "checkov",
+                                               "head_sha": "h1"}, call_id=2)
+    row = st["result"]["structuredContent"]["scans"][0]
+    assert row["files_read"] == 0 and row["result"] == "not_applicable"
+    assert {k: v["state"] for k, v in row["sub_results"].items()} == {
+        "settings": "not_applicable", "encryption": "not_applicable",
+        "logging": "not_applicable"}
+
+
+def test_a_config_record_with_findings_keeps_its_files_read_on_the_cell(db):
+    out = scans_svc.record_scan(
+        db, project_id="core", scanner_id="checkov", path=".", scanned_sha="h1",
+        findings=[{"severity": "low", "summary": "CKV_T_2 not declared: storage encryption",
+                   "sub_result": "encryption", "path": "infra/bucket.tf"}],
+        sub_results={"settings": "complete", "encryption": "complete",
+                     "logging": "not_applicable", "files_read": 3},
+    )
+    assert out["files_read"] == 3 and out["result"] == "complete"
+    cell = _repo_cell(db)["categories"]["config"]
+    assert cell["files_read"] == 3
+    assert set(cell["sub_results"]) == {"settings", "encryption", "logging"}
+    assert cell["sub_results"]["encryption"]["state"] == "has_findings"
+    assert cell["sub_results"]["logging"]["state"] == "not_applicable"
+
+
+def test_a_config_record_that_does_not_say_reads_files_read_none_not_zero(db):
+    scans_svc.record_scan(db, project_id="core", scanner_id="checkov", path=".",
+                          scanned_sha="h1", sub_results=ALL_CLEAN)
+    row = scans_svc.scan_status(db, "core", path=".", head_sha="h1")["scans"][0]
+    assert row["files_read"] is None
+    assert _repo_cell(db)["categories"]["config"]["files_read"] is None
+
+
+@pytest.mark.parametrize("bad", [-1, True, "3", 1.5])
+def test_a_files_read_that_is_not_a_count_is_refused_and_nothing_is_stored(db, bad):
+    with pytest.raises(ValueError, match="files_read"):
+        scans_svc.record_scan(db, project_id="core", scanner_id="checkov", path=".",
+                              scanned_sha="h1", sub_results={**ALL_CLEAN, "files_read": bad})
+    assert scans_svc.scan_status(db, "core", path=".", head_sha="h1")["scans"] == []
