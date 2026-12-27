@@ -694,3 +694,129 @@ def test_the_pushed_body_for_categories_with_findings_has_counts_and_no_finding_
 
     walk(body["health"]["repository"])
     assert _console_validate(body) is None
+
+
+# ---- the running sync sends it (GRPH-3193) -------------------------------------------------
+
+def _due(db, minutes=0, state=None):
+    from datetime import datetime, timedelta, timezone
+
+    t0 = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+    return pub.send_due(db, t0 + timedelta(minutes=minutes), state)
+
+
+def test_the_running_sync_sends_one_report_with_the_projects_header(mapped, console):
+    from app.models import Project
+
+    mapped.get(Project, "side").publish_stack_health = False
+    mapped.commit()
+    out = _due(mapped, state=pub._Sent())
+    assert [c for c, _, _ in console.sent] == ["c1"]
+    assert [r["status"] for r in out] == ["sent"]
+    assert console.other == []  # no code graph, spec or digest
+
+
+def test_the_box_loop_pass_sends_it_without_a_command(mapped, console, monkeypatch):
+    from app import main
+
+    monkeypatch.setattr(pub, "_PROCESS", pub._Sent())
+    monkeypatch.setattr(main, "_loop_session", lambda name: mapped)
+    monkeypatch.setattr(mapped, "close", lambda: None)
+    main._project_sync_flush_pass()
+    assert sorted(c for c, _, _ in console.sent) == ["c1", "c2"]
+    assert console.other == []
+
+
+def test_unchanged_sends_nothing_until_an_hour_has_passed(mapped, console):
+    st = pub._Sent()
+    _due(mapped, 0, st)
+    n = len(console.sent)
+    _due(mapped, 1, st)
+    assert len(console.sent) == n
+    _due(mapped, 61, st)
+    assert len(console.sent) == 2 * n
+
+
+def test_a_changed_scan_record_sends_on_the_next_pass(mapped, console):
+    st = pub._Sent()
+    _due(mapped, 0, st)
+    n = len(console.sent)
+    _record(mapped, scanner_id="pip-audit", category="security", path="backend/pyproject.toml",
+            result="complete", findings=[{"severity": "high", "summary": "x",
+                                          "path": "backend/pyproject.toml"}])
+    _due(mapped, 1, st)
+    assert len(console.sent) > n
+
+
+def test_a_switch_off_or_an_unlinked_box_sends_nothing(db, mapped, console):
+    from app.models import Project, SyncLink
+
+    for pid in ("core", "side"):
+        mapped.get(Project, pid).publish_stack_health = False
+    mapped.commit()
+    assert _due(mapped, state=pub._Sent()) == [] and console.sent == []
+    mapped.get(Project, "core").publish_stack_health = True
+    mapped.delete(mapped.get(SyncLink, "instance"))
+    mapped.commit()
+    assert _due(mapped, state=pub._Sent()) == [] and console.sent == []
+
+
+def test_a_failed_send_is_not_retried_within_five_minutes_or_retry_after(mapped, console, caplog,
+                                                                          monkeypatch):
+    import httpx
+
+    st = pub._Sent()
+    console.stack = lambda cloud: (503, {}) if cloud == "c1" else (200, {})
+    with caplog.at_level("WARNING"):
+        out = _due(mapped, 0, st)
+    assert {r["project_id"]: r["status"] for r in out} == {"core": "unknown", "side": "sent"}
+    assert any("core" in m and "not sent" in m for m in caplog.messages)
+    n = len(console.sent)
+    _due(mapped, 4, st)
+    assert len(console.sent) == n
+    _due(mapped, 6, st)
+    assert [c for c, _, _ in console.sent].count("c1") == 2
+
+    # A Retry-After longer than five minutes is the floor.
+    orig = console.post
+
+    def post(url, **kw):
+        r = orig(url, **kw)
+        if r.status_code == 429:
+            r.headers["Retry-After"] = "900"
+        return r
+
+    monkeypatch.setattr(httpx, "post", post)
+    console.stack = lambda cloud: (429, {})
+    st2 = pub._Sent()
+    _due(mapped, 0, st2)
+    n = len(console.sent)
+    _due(mapped, 10, st2)
+    assert len(console.sent) == n
+    _due(mapped, 16, st2)
+    assert len(console.sent) > n
+
+
+def test_the_running_sync_holds_no_transaction_while_it_posts(mapped, console, monkeypatch):
+    """GRPH-2797: the loop's session is never `idle in transaction` during the request, and
+    the body sent is the report the digest was taken from (one build per send)."""
+    import httpx
+
+    seen, builds = [], []
+    orig_post, orig_build = console.post, pub.build_report
+
+    def post(url, **kw):
+        seen.append(mapped.in_transaction())
+        return orig_post(url, **kw)
+
+    def build(db, pid):
+        builds.append(pid)
+        return orig_build(db, pid)
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(pub, "build_report", build)
+    st = pub._Sent()
+    _due(mapped, 0, st)
+    assert seen == [False, False]
+    assert sorted(builds) == ["core", "side"]
+    assert "gb_release_before_request" not in mapped.info  # the flag is put back

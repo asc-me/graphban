@@ -513,10 +513,15 @@ def _project_sync_flush_pass() -> int:
     from datetime import datetime, timezone
 
     from app.services import project_sync_flush as flush
+    from app.services import stack_publish
 
     db = _loop_session("project_sync_flush")
     try:
-        return flush.flush_once(db, now=datetime.now(timezone.utc))
+        sent = flush.flush_once(db, now=datetime.now(timezone.utc))
+        # The stack report rides the running sync too (GRPH-3193): only the report, never
+        # the code graph, specs or digests. It never raises.
+        stack_publish.send_due(db)
+        return sent
     finally:
         db.close()
 
