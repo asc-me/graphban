@@ -105,7 +105,7 @@ export interface Project {
   /** Every repository the project owns, normalized, `repo_url` first (GRPH-2689); [] = never set. */
   repos?: string[];
   /** What a linked box publishes to the org for this project (GRPH-1674); both default on. */
-  publish_to_org?: { specs: boolean; item_digests: boolean };
+  publish_to_org?: { specs: boolean; item_digests: boolean; stack_health?: boolean };
   /** GRPH-2406, GRPH-2726: this project's own override of the org default for opting PRDs in to the
    * standing watcher at approval. Null inherits the org default (on unless the org turned it off). */
   watcher_opt_in_on_approval?: boolean | null;

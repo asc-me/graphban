@@ -781,7 +781,11 @@ def release_ref_view(db: Session, project_id: str | None) -> dict:
     return {"ref": None, "source": "unmeasured"}
 
 
-PUBLISH_FLAGS = {"specs": "publish_specs", "item_digests": "publish_item_digests"}
+#: Each switch a project has for what a linked box sends the console. `stack_health` (the scan
+#: health report, GRPH-P155 S2) is NOT in the box push's `publishing` object
+#: (`box_push._publishing`): the console refuses a whole box push carrying a key it does not know.
+PUBLISH_FLAGS = {"specs": "publish_specs", "item_digests": "publish_item_digests",
+                 "stack_health": "publish_stack_health"}
 
 
 def set_publish_to_org(db: Session, project: Project, flags: dict[str, bool], *, actor) -> dict[str, bool]:

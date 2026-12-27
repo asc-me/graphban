@@ -48,3 +48,23 @@ it("shows both flags on by default with what each sends, and toggles one flag", 
   await userEvent.setup().click(specs);
   expect(setPublishToOrg).toHaveBeenCalledWith("core", { specs: false });
 });
+
+it("shows the scan health switch on when never touched, says it sends no finding text, and toggles only it", async () => {
+  setPublishToOrg.mockClear();
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <ProjectProvider>
+          <PublishToOrgPanel />
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  const health = await screen.findByLabelText("Publish scan health to org");
+  expect(health).toBeChecked();
+  expect(screen.getByText(/never finding text or paths/)).toBeInTheDocument();
+  expect(screen.getByText(/console keeps the last one it/)).toBeInTheDocument();
+  await userEvent.setup().click(health);
+  expect(setPublishToOrg).toHaveBeenCalledWith("core", { stack_health: false });
+});

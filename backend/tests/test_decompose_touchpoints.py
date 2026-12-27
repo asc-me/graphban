@@ -1774,3 +1774,139 @@ def test_p152_has_no_rule_5_exception_for_the_categories_section():
 
     listed = json.loads((CORPUS / "GRPH-P152.exceptions.json").read_text())["exceptions"]
     assert listed == [], listed
+
+
+# GRPH-3183. Cases from a dry run of GRPH-P155 on the box. The corpus copy is
+# `fixtures/prds/GRPH-P155.md`. The box's graph carries class members, so `head_sha` in S1
+# reached `PullRequest.head_sha` in the CLI's branch cleaner.
+_CLEAN_BRANCHES = "cli/src/gban/clean_branches.py"
+_CANVAS_EDGES = "web/src/features/code/canvas/edges.ts"
+_STACK_PUBLISH = "backend/app/services/stack_publish.py"
+_P155_S1 = "S1. Build the report"
+_P155_S2 = "S2. Send it on the normal sync"
+
+
+def test_p155_corpus_dry_run(client, auth):
+    """GRPH-P155's approved body against the repository's graph and the box's edges.
+
+    Sabotage: drop the `_is_the_reader` check in `_mention_role` and S2 loses
+    `box_push.py`. Drop it and `_PATH_SENTENCE_BREAK` both, and S2 loses the model, the
+    migrations directory and the settings panel too. Drop the
+    `_only_a_record_key` check in `_resolve_named_things` and S1 gets both wrong files.
+    Drop the `propose_colocated_links` call in `decompose` and S2 depends on nothing.
+    """
+    import re
+    import time
+
+    from app.db import SessionLocal
+    from app.models import CodeEdge, CodeNode, utcnow
+    from tests.test_decompose_corpus import (
+        CORPUS, _dry_run, read_corpus, seed_owns_edges, seed_repo_graph)
+
+    prd_id, version, body = read_corpus(CORPUS / "GRPH-P155.md")
+    assert (prd_id, version) == ("GRPH-P155", "v1.0")
+    prd = client.post("/api/prds", json={"title": prd_id, "body": body},
+                      headers=auth).json()
+    seed_repo_graph(prd["project_id"])
+    seed_owns_edges(prd["project_id"])
+    db = SessionLocal()
+    try:
+        # The dry run was made before S1 was built. The seed reads the live checkout, where
+        # the builder now exists, so it is taken out: S1 creates it in this case.
+        built = (_STACK_PUBLISH, "backend/tests/test_stack_publish.py")
+        db.query(CodeNode).filter(CodeNode.project_id == prd["project_id"],
+                                  CodeNode.path.in_(built)).delete()
+        db.query(CodeEdge).filter(CodeEdge.project_id == prd["project_id"],
+                                  CodeEdge.src.in_(built)).delete()
+        db.add(CodeEdge(project_id=prd["project_id"], src=_CLEAN_BRANCHES,
+                        dst=f"{_CLEAN_BRANCHES}::PullRequest.head_sha", type="owns",
+                        created_at=utcnow()))
+        db.commit()
+    finally:
+        db.close()
+    dry = _dry_run(client, auth, prd["id"], prd_id, time.perf_counter() + 300, ("", 0.0))
+    by = _by_section(dry)
+    s1, s2 = by[_P155_S1], by[_P155_S2]
+
+    named = [p for p in re.findall(r"`([^`\s]+)`", prd_svc.section_bodies(body)[_P155_S2])
+             if "/" in p and not p.startswith("/")]
+    assert len(named) == 7 and "backend/alembic/versions/" in named, named
+    files = {t.split("::", 1)[0] for t in s2["touchpoints"]}
+    assert not set(named) - files, (sorted(set(named) - files), s2["touchpoint_evidence"])
+
+    assert _CLEAN_BRANCHES not in s1["touchpoints"], s1["touchpoint_evidence"]
+    assert _CANVAS_EDGES not in s1["touchpoints"], s1["touchpoint_evidence"]
+
+    links = {d["section"]: d for d in s2["depends_on"]}
+    assert set(links) == {_P155_S1} and s1["depends_on"] == [], (s1, s2)
+    assert links[_P155_S1]["reference"] == "same_file", links
+    # The section that makes the builder creates the file; the other one waits for it.
+    creates = {name: {e["path"]: e["create"] for e in p["touchpoint_evidence"]}
+               for name, p in (("s1", s1), ("s2", s2))}
+    assert creates["s1"][_STACK_PUBLISH] is True, creates
+    assert creates["s2"][_STACK_PUBLISH] is False, creates
+
+
+def test_a_read_verb_covers_only_its_own_sentence():
+    """A path written out in full takes its role from its own sentence.
+
+    Sabotage: drop `_PATH_SENTENCE_BREAK` from the breaks in `_mention_role`.
+    """
+    def read(text: str, path: str = "a/b.py") -> bool:
+        return prd_svc._is_read_only_path(text, path, outright=True)
+
+    for text in (
+        "The job reads the config. It is a new column in `a/b.py`.",
+        "The job reads the config. `a/b.py` shows the switch.",
+        "- The job reads the config.\n- The switch shows in `a/b.py`.",
+        "The switch is read through `enabled` in `a/b.py`.",
+    ):
+        assert not read(text), text
+    for text in (
+        "The job reads `x/y.py` and `a/b.py`.",
+        "The job reads the rows, e.g. `a/b.py`.",
+        "The job reads these files.\n- `x/y.py`\n- `a/b.py`",
+        "Rules are read by the loader from `a/b.py`.",
+        "Two files are read by the loader: `x/y.py`, `a/b.py`.",
+        "It is read through `a/b.py`, unchanged.",
+        # GRPH-P143: an example of the kind of file, not a file the section changes.
+        "Generated files (for example `a/b.py`, docs indexes) stay held.",
+    ):
+        assert read(text), text
+
+
+def test_a_record_key_is_told_from_a_name_the_section_changes():
+    """Every mention has to be a key; one mention elsewhere keeps the name."""
+    key = prd_svc._only_a_record_key
+    listed = "Each has `id`, `path` (the component's directory), `head_sha` and `categories`."
+    assert key(listed, "head_sha") and key(listed, "categories")
+    assert key("`hosts`, `edges` and `empties` are empty arrays.", "edges")
+    assert not key(f"{listed} Change `head_sha` in the cleaner.", "head_sha")
+    assert not key("Change `alerts`, `waits` and `links` in the services.", "alerts")
+    assert not key("Rename `head_sha`.", "head_sha")
+    assert not key("", "head_sha")
+
+
+def test_a_section_beside_what_another_makes_depends_on_it():
+    order = ["S1. Build the report", "S2. Send it", "S3. Build the page"]
+    text = "The sender lives beside the {} in a new `a/pub.py`."
+
+    def links(noun: str, sections=order[:2], **kw):
+        evidence = {s: [] for s in sections}
+        evidence["S2. Send it"].append(
+            {"path": "a/pub.py", "evidence": "named; the section creates it", "create": True})
+        edges = prd_svc.propose_colocated_links(
+            sections, {"S2. Send it": text.format(noun)}, evidence, set(sections), [], **kw)
+        return [(e["section"], e["depends_on"]) for e in edges], evidence
+
+    edges, evidence = links("builder")
+    assert edges == [("S2. Send it", "S1. Build the report")]
+    assert [e["path"] for e in evidence["S1. Build the report"]] == ["a/pub.py"]
+    assert evidence["S2. Send it"][0]["created_by"] == "S1. Build the report"
+    # Nobody makes a reader, two sections make a builder, and its own noun is itself.
+    assert links("reader")[0] == links("sender")[0] == links("builder", order)[0] == []
+    # A section with no acceptance never signs off, so nothing waits on it.
+    assert links("builder", no_acceptance={"S1. Build the report"})[0] == []
+    # "The builder" with no place is as likely a person.
+    said = {"S2. Send it": "Tell the builder in the reply. See `a/pub.py`."}
+    assert prd_svc.propose_colocated_links(order[:2], said, {}, set(order), []) == []
