@@ -2506,12 +2506,38 @@ class CodeScan(Base):
     # {tool, version, rules_hash, last_commit}: what the next run compares to decide whether
     # it may read only the commits added since. Empty for every other row (= no state).
     scan_state: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # A complete `inventory` row's two totals (GRPH-3186, P152 S2): unique components (package
+    # type, name, version) and those with no licence recorded. Kept on the record after its
+    # inventory file is replaced, so an older record still shows its counts. None elsewhere.
+    inventory_components: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    inventory_no_licence: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     __table_args__ = (
         # Every report is a row; the newest per scanner+path is the cell (GRPH-1128).
         Index("ix_code_scans_project_scanner_path", "project_id", "scanner_id", "path"),
         Index("ix_code_scans_project_category_path", "project_id", "category", "path"),
     )
+
+
+class ScanInventory(Base):
+    """The latest complete dependency inventory of a project (GRPH-3186, P152 S2).
+
+    One row per project. A complete `inventory` record replaces it, and the replaced
+    document is gone: an older record keeps its counts and reads "inventory no longer kept".
+    A record that did not complete never touches it. Downloaded only through the
+    authenticated route, by a caller who can read the project's scan results.
+    """
+
+    __tablename__ = "scan_inventories"
+
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), primary_key=True)
+    scan_id: Mapped[str] = mapped_column(String)  # the complete code_scans row it came from
+    scanned_sha: Mapped[str] = mapped_column(String)
+    scanned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    components: Mapped[int] = mapped_column(Integer, default=0)
+    no_licence: Mapped[int] = mapped_column(Integer, default=0)
+    # JSON: {tool, tool_version, components: [{type, name, version, licences}]}.
+    document: Mapped[str] = mapped_column(Text, default="", server_default="")
 
 
 class ScanFinding(Base):

@@ -844,12 +844,21 @@ def _report_every_topology_cell(db, *, findings, head_sha="h1"):
                 result="complete", **kw,
             )
     # The compliance categories' repo cell (GRPH-3159) at ".".
-    for sid in ("gitleaks", "syft", "branch-protection"):
+    for sid in ("gitleaks", "branch-protection"):
         scans_svc.record_scan(
             db, project_id="core", scanner_id=sid, path=".", scanned_sha=head_sha,
             findings=[{"severity": "crit", "summary": "bad", "path": "."}] if findings else [],
             result="complete",
         )
+    # A complete inventory record derives its findings from its inventory (GRPH-3186): one
+    # component with no licence is one finding.
+    scans_svc.record_scan(
+        db, project_id="core", scanner_id="syft", path=".", scanned_sha=head_sha,
+        inventory={"components": [
+            {"type": "pypi", "name": "bad", "version": "1",
+             "licences": [] if findings else ["MIT"]},
+        ]},
+    )
     scans_svc.record_scan(
         db, project_id="core", scanner_id="checkov", path=".", scanned_sha=head_sha,
         findings=(

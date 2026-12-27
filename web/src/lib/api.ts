@@ -81,6 +81,7 @@ import type {
   Member,
   PlatformConfig,
   StackHealth,
+  StackInventory,
   RecommendedRules,
   RuleSuggestion,
   RefusalCoverage,
@@ -1931,6 +1932,12 @@ export const api = {
   /** Per-deployable code-health overlay (GRPH-1035). */
   stackHealth: (projectId: string) =>
     request<StackHealth>(`/platform/stack/health${projectQuery(projectId)}`),
+  /** The kept dependency inventory: commit, time, totals, stale mark (GRPH-3186). */
+  stackInventory: (projectId: string) =>
+    request<StackInventory>(`/platform/stack/inventory${projectQuery(projectId)}`),
+  /** The inventory document itself, authenticated; a replaced one is a 410 (GRPH-3186). */
+  downloadStackInventory: (projectId: string, scanId: string) =>
+    requestText(`/platform/stack/inventory/${encodeURIComponent(scanId)}${projectQuery(projectId)}`),
   updatePlatform: (projectId: string, body: Partial<PlatformConfig>) =>
     request<PlatformConfig>(`/platform${projectQuery(projectId)}`, { method: "PATCH", body: JSON.stringify(body) }),
   // PRD-43 D1: mint or rotate the ingest token. Returns the plaintext ONCE.

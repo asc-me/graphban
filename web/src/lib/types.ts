@@ -2238,6 +2238,22 @@ export interface StackComponentHealth {
   categories: Record<string, StackScanCategory>;
 }
 
+/** GRPH-3186: the project's kept dependency inventory (GET /platform/stack/inventory). */
+export interface StackInventory {
+  project_id: string;
+  kept: boolean;
+  head_sha: string | null;
+  note?: string;
+  scan_id?: string;
+  scanned_sha?: string;
+  scanned_at?: string | null;
+  components?: number;
+  no_licence?: number;
+  stale?: boolean;
+  stale_reasons?: string[];
+  download_url?: string;
+}
+
 export interface StackHealth {
   project_id: string;
   head_sha: string | null;

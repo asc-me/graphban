@@ -6498,6 +6498,7 @@ def tool_record_scan(call: ToolCall) -> Any:
         result=args.get("result"),
         sub_results=args.get("sub_results"),
         scan_state=args.get("scan_state"),
+        inventory=args.get("inventory"),
     )
 
 

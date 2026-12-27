@@ -1412,6 +1412,15 @@ export function useStackHealth(projectId: string, enabled = true) {
   });
 }
 
+/** The kept dependency inventory and its stale mark (GRPH-3186). */
+export function useStackInventory(projectId: string, enabled = true) {
+  return useQuery({
+    queryKey: ["stack-inventory", projectId],
+    queryFn: () => api.stackInventory(projectId),
+    enabled: !!projectId && enabled,
+  });
+}
+
 // GRPH-1044: file work from the Stack overlay (a finding's Defrag, a stale/never-run CTA).
 // The item carries the offer's `stack-filed:` tag; refetching health is what turns the
 // button into "filed GRPH-n", so a reload never offers the same work twice.
