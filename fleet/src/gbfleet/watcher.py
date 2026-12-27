@@ -485,9 +485,10 @@ def _judge(drain: str, prd: str, items: list[dict], build: list[dict],
     if acts:
         candidates.append((REASON_PERSON, acts))
     # GRPH-2423. A hold that waits on CI is not an unclaimed review; an old head's hold is
-    # not this head's, so that row is one.
+    # not this head's, so that row is one. A killed red waits on a drain to rerun it, and the
+    # server no longer bounces it: with no drain on it, it is stuck like an unclaimed review.
     reviews = [r for r in build if r.get("status") == "review" and not _held(r)
-               and review_hold(r)[0] in ("", "stale")]
+               and review_hold(r)[0] in ("", "stale", "rerun")]
     if reviews:
         candidates.append((REASON_REVIEW, reviews))
     orphans = [r for r in build if r.get("status") == "in_progress"
@@ -634,6 +635,20 @@ def _suite_verdict(e: dict) -> bool | None:
     return flag
 
 
+def _killed_only(e: dict) -> bool:
+    """True when this failed `suite_green` names killed jobs and no job that failed (GRPH-3211).
+
+    The server's `fleet._only_killed`, which leaves such a head in `review` for the drain's one
+    rerun. The two must agree: a red the server leaves and this does not read as killed is a
+    row nobody moves. The words are `scripts/attest_ci.py`'s.
+    """
+    text = "; ".join(str(p.get("detail") or "") for p in e.get("predicates") or []
+                     if isinstance(p, dict) and p.get("name") == "suite_green"
+                     and p.get("passed") is False)
+    return "timed out: " in text and not any(
+        mark in text for mark in ("first failing tests: ", "no failing test named: "))
+
+
 def _same_commit(a: object, b: object) -> bool:
     """Two revisions naming one commit, allowing abbreviation (the server's `same_commit`):
     a prefix either way, with a 7-character floor below which only equality counts."""
@@ -705,6 +720,10 @@ def review_hold(row: dict) -> tuple[str, str]:
     - "ci" — the NOT YETs on that head, all but at most one, only waited on CI, and CI has
       not answered on that head. It waits on CI, not a person: once `suite_green` lands on
       the head the server releases it and it gets a reviewer again;
+    - "rerun" — CI's newest answer on that head, recorded after the NOT YETs, is red and
+      names only killed jobs (GRPH-3211). The drain reruns them once and sends the item back
+      if the head is red again, whatever the NOT YETs asked for. The server still withholds
+      the row from `claim_review`, so it starts no reviewer;
     - "stale" — the hold names a head the row has moved past. It is not reported as the
       new head's hold.
 
@@ -715,7 +734,7 @@ def review_hold(row: dict) -> tuple[str, str]:
     covering the head is recorded after the NOT YETs (GRPH-1959), so a hold that stands on a
     head with a passing one means the reviewers saw green and still said NOT YET: whatever
     their notes mention, nothing CI does next clears it. A failing one recorded after the
-    notes is CI's answer too, and it was no. Both are a person's; "ci" would name a wait
+    notes is CI's answer too, and it was no, unless its jobs were only killed. Both are a person's; "ci" would name a wait
     that never ends.
     """
     why = str(row.get("review_needs_person") or "").strip()
@@ -739,22 +758,24 @@ def review_hold(row: dict) -> tuple[str, str]:
         return "stale", why
     head = now or held
     latest: dict[str, str] = {}
-    green = red_since = False
+    green = red_since = killed = False
     for e in row.get("evidence") or []:
         if not isinstance(e, dict):
             continue
         verdict = _suite_verdict(e) if _covers(e, head) else None
         if verdict is True:
-            green, red_since = True, False
+            green, red_since, killed = True, False, False
         elif verdict is False:
-            red_since = True
+            red_since, killed = True, _killed_only(e)
         note = _NOT_YET_NOTE.match(str(e.get("detail") or ""))
         if note and note.group(3).strip().lower().startswith(held):
             latest.pop(note.group(1), None)
             latest[note.group(1)] = note.group(2)
-            red_since = False  # this reviewer wrote knowing of that red run
+            red_since = killed = False  # this reviewer wrote knowing of that red run
     if not latest:
         return "person", why
+    if killed:
+        return "rerun", why
     asking = [r for r, text in latest.items() if not ci_wait_only(text)]
     if len(asking) >= NOT_YET_LIMIT:
         return "person", why
@@ -2646,6 +2667,7 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
             # a seat; only a person's hold is logged as waiting on one.
             waiting = {"ci": ("review pass held" if row.get("review_wait")
                               else "waiting on CI (its NOT YETs only waited on suite_green)"),
+                       "rerun": "its CI jobs were only killed; waiting on the drain's one rerun",
                        "stale": "its hold names an old head; waiting on the server to release it",
                        }.get(kind, "waiting on a person")
             log(f"watcher: {iid} skipped: {waiting}: {why[:200]}")

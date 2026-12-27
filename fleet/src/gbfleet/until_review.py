@@ -643,7 +643,16 @@ def head_seen_by_ci(row: dict, head: str) -> bool:
 def review_hold_withheld(row: dict) -> bool:
     """Whether the server's `review_needs_person` withholds this row from `claim_review`
     right now, whoever it waits on (GRPH-1830). An old head's hold is not counted."""
-    return watcher_mod.review_hold(row)[0] in ("person", "ci")
+    return watcher_mod.review_hold(row)[0] in ("person", "ci", "rerun")
+
+
+def review_held_for_rerun(row: dict) -> bool:
+    """Whether this withheld row's newest CI answer is red on killed jobs only (GRPH-3211).
+
+    `claim_review` hands it to nobody, but `_ci_attested` has to see it: that is where the
+    killed job gets its one rerun, and where a head red again goes back to its author.
+    """
+    return watcher_mod.review_hold(row)[0] == "rerun"
 
 
 def needs_person_line(row: dict) -> str:

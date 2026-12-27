@@ -1842,7 +1842,10 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                 and EXTERNAL_HOLD_MARK in str(row.get("blocker") or "")):
             _lift_external_hold(planner, item, agent_id)
         ready.append(row)
-    return ready, waiting, blocked
+    # GRPH-3211. The server still withholds a killed-only hold from `claim_review`, so a
+    # reviewer started for it could only exit. It waits, and is read again on the next poll.
+    held = [r for r in ready if watcher_mod.review_hold(r)[0] == "rerun"]
+    return [r for r in ready if r not in held], waiting + held, blocked
 
 
 _TRANSPORT_ERROR = re.compile(

@@ -4906,7 +4906,8 @@ def _only_killed(why: list[str]) -> bool:
     """True when the failed receipt names killed jobs and no failing test (GRPH-3211).
 
     A job killed by its timeout has no test to fix; the drain reruns it once (GRPH-3209), so
-    the server leaves the held head for that rerun. A receipt that also names a failing test,
+    the server leaves the held head for that rerun, and the drain bounces it if it is red again.
+    The fleet reads the same words (`watcher._killed_only`): change both. A receipt that also names a failing test,
     or says a red job had none named, is a real failure."""
     text = "; ".join(why)
     return "timed out: " in text and not any(

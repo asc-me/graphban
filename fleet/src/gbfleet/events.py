@@ -266,7 +266,14 @@ class LedgerSource:
             # person, or on CI until `suite_green` lands on its head, GRPH-2423) keeps the
             # status `review` when it is released. The release is the change the drain
             # waits on, so the hold is part of what is compared.
-            return f"{status}, held" if got.get("review_needs_person") else status
+            # GRPH-3211. A red on killed jobs only leaves the row in review, still held by its
+            # NOT YETs or no longer held by a saved pass. The drain has to wake to rerun them,
+            # so both changes are part of what is compared.
+            from .watcher import review_hold
+            kind = review_hold(got)[0]
+            if not kind:
+                return status
+            return f"{status}, held for a rerun" if kind == "rerun" else f"{status}, held"
         return cls(status_of)
 
     def read(self, interest: Interest) -> list[Event]:
