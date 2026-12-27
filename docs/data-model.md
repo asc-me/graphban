@@ -140,6 +140,7 @@ Alembic; SQLite (tests / zero-infra dev) uses `create_all`.
 | `area_reservations` | `id` | A touch-area an agent holds while work is in flight, on top of the collision partition |
 | `events` | `id` | Append-only audit ledger: one row per accepted mutation, with the actor captured at the boundary. Distinct from `agent_calls`, which is telemetry and is swept |
 | `code_nodes` | `id` | A described unit of the codebase (module, file, or symbol) with a summary embedded for search over structure. Path-keyed |
+| `touch_predictions` | `item_id` | The code paths inferred from the text of an item with no touchpoints (GRPH-3219, migration `0337`), shared by every API worker: `project_id`, `paths`, and `basis`, a digest of the item's text, the embedding model and the project's code graph. A row with another basis is ignored and replaced. Derived, never authored; no foreign keys, because it is written while the caller's transaction may hold the item's row |
 | `code_edges` | `id` | A directed typed relation between two code paths (imports, calls, owns, tested_by, references). Stored by path, so the target may not have been described yet |
 | `code_refs` | `id` | A directed link from a tracker item or request to a code path. Distinct from an item's free-text touchpoints |
 | `project_edges` | `id` | An evidenced dependency between two projects in one org. Every edge names the file that proves it; an empty evidence list is refused |

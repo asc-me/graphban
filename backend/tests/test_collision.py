@@ -902,16 +902,23 @@ def test_the_tool_call_query_count_does_not_grow_with_open_items(client, auth, d
 
     Sabotage: render the keys with `db.get(Item, i).key` again in `tool_collision_clusters`
     (every case fails), or call `builds_in` without the repos read once (`repo` case fails)."""
+    from app.models import TouchPrediction
+
     _no_code_hits(monkeypatch)
     key = _tool_key(client, auth)
     _, _, made = _mixed_project(db, 10, "tsmall")
     _other_repo(db, made)
     db.close()
     _tool(client, key, args)  # the key's first call writes its first use
+    # GRPH-3219: both measured calls store every prediction, so the store is counted too.
+    db.query(TouchPrediction).delete()
+    db.commit()
     with _statements(db) as small:
         few = _tool(client, key, args)
     _, _, made = _mixed_project(db, 50, "tlarge")
     _other_repo(db, made)
+    db.query(TouchPrediction).delete()
+    db.commit()
     db.close()
     with _statements(db) as large:
         many = _tool(client, key, args)

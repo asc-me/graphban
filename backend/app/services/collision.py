@@ -16,11 +16,14 @@ glob/dir-aware match as code-locality clustering (`clustering.shared_touchpoints
 from __future__ import annotations
 
 import bisect
+import hashlib
 import logging
 
+from sqlalchemy import delete, select, text as sql_text
 from sqlalchemy.orm import Session
 
-from app.models import Item
+from app.config import settings
+from app.models import Item, TouchPrediction
 from app.services import clustering
 from app.services import code_graph
 from app.services import items as items_svc
@@ -31,33 +34,126 @@ _PREDICT_TOP_K = 5
 _PREDICT_MIN_SIM = 0.15  # ignore weak semantic matches when inferring touch-areas
 
 
+def _inference_text(item: Item) -> str:
+    return f"{item.title} {item.description or ''}".strip()
+
+
+def _infer_paths(db: Session, item: Item, project_id: str | None,
+                 top_k: int = _PREDICT_TOP_K) -> list[str] | None:
+    """The code paths nearest to the item's text, or None when the provider could not be asked.
+
+    None is not an empty answer: "nothing is near" may be remembered, a failure may not."""
+    text = _inference_text(item)
+    if not text or not project_id:  # no project, no code graph to search
+        return []
+    # A provider failure here degrades to the learned signal; it does not raise.
+    # `propose_allocation` and `collision_clusters` predict for every ready item without
+    # touchpoints, so one item the embedder refused took the whole planner down: every
+    # fleet tick a 500, no spawn possible, for as long as that item stayed open
+    # (2026-09-23). Inference is one of two signals and its absence is stated in the log,
+    # not hidden — but a planner that cannot cluster is worse than a cluster missing one
+    # predicted path.
+    try:
+        hits = code_graph.search_code(db, text, project_id, top_k=top_k)
+    except Exception as exc:  # noqa: BLE001 — any provider failure; the planner must answer
+        logger.warning("touch-area inference unavailable for %s (%s: %s); predicting from "
+                       "linked items only", item.id, type(exc).__name__, exc)
+        return None
+    return sorted({node.path for node, sim in hits if sim >= _PREDICT_MIN_SIM and node.path})
+
+
+def _inferred(db: Session, items: list[Item], project_id: str | None) -> dict[str, list[str]]:
+    """`_infer_paths` for each item, asking the embedder only for what changed (GRPH-3219).
+
+    An answer is remembered in `touch_predictions`, so every API worker reuses it, under a digest
+    of the item's text and `code_graph.search_basis`. The basis is read BEFORE the searches: a
+    graph published while they run leaves rows the next call does not accept. A failed inference
+    is empty for this call and is not remembered."""
+    if not items:
+        return {}
+    if not project_id:
+        return {it.id: [] for it in items}
+    try:
+        basis = code_graph.search_basis(db, project_id)
+    except Exception as exc:  # noqa: BLE001 — an embedder that cannot be built; see _infer_paths
+        logger.warning("touch-area inference unavailable (%s: %s); predicting from linked "
+                       "items only", type(exc).__name__, exc)
+        return {it.id: [] for it in items}
+    known = {row.item_id: row for row in db.execute(
+        select(TouchPrediction.item_id, TouchPrediction.basis, TouchPrediction.paths)
+        .where(TouchPrediction.project_id == project_id))}
+    out: dict[str, list[str]] = {}
+    learned: list[dict] = []
+    for it in items:
+        key = hashlib.sha256(repr((basis, _PREDICT_TOP_K, _PREDICT_MIN_SIM,
+                                   _inference_text(it))).encode()).hexdigest()
+        row = known.get(it.id)
+        if row is not None and row.basis == key:
+            out[it.id] = list(row.paths)
+            continue
+        paths = _infer_paths(db, it, project_id)
+        out[it.id] = paths or []
+        if paths is not None:
+            learned.append({"item_id": it.id, "project_id": project_id, "basis": key,
+                            "paths": paths})
+    if learned:
+        _remember(project_id, learned)
+    return out
+
+
+def _remember(project_id: str, rows: list[dict]) -> None:
+    """Store predictions on a session of their own, and drop those of finished items.
+
+    Its own session because clustering is a read: committing the caller's would publish whatever
+    it has half done and expire every item it loaded. Never raises and never waits long for a
+    lock: a prediction that was not stored is only computed again."""
+    from app.db import SessionLocal
+
+    if settings.is_sqlite:
+        from sqlalchemy.dialects.sqlite import insert
+    else:
+        from sqlalchemy.dialects.postgresql import insert
+    try:
+        own = SessionLocal()
+        try:
+            # The same bound as `llm_meter`: on SQLite the caller may itself hold the write lock.
+            own.execute(sql_text("PRAGMA busy_timeout=250" if settings.is_sqlite
+                                 else "SET LOCAL lock_timeout = '250ms'"))
+            # Sorted, so two workers storing the same items take the row locks in one order.
+            stmt = insert(TouchPrediction).values(sorted(rows, key=lambda r: r["item_id"]))
+            own.execute(stmt.on_conflict_do_update(
+                index_elements=[TouchPrediction.item_id],
+                set_={c: stmt.excluded[c] for c in ("project_id", "basis", "paths")}))
+            own.execute(delete(TouchPrediction).where(
+                TouchPrediction.project_id == project_id,
+                TouchPrediction.item_id.in_(select(Item.id).where(
+                    Item.project_id == project_id, Item.status == "done"))
+            ).execution_options(synchronize_session=False))
+            own.commit()
+        finally:
+            own.rollback()
+            if settings.is_sqlite:
+                # Back to the driver's default before the pool hands the connection on.
+                own.execute(sql_text("PRAGMA busy_timeout=5000"))
+            own.close()
+    except Exception as exc:  # noqa: BLE001 — a cache write never breaks the planner
+        logger.warning("touch-area predictions not stored for %s (%s: %s)", project_id,
+                       type(exc).__name__, exc)
+
+
 def predict_touch_areas(db: Session, item: Item, project_id: str | None,
                         top_k: int = _PREDICT_TOP_K,
-                        pool: list[Item] | None = None) -> list[str]:
+                        pool: list[Item] | None = None,
+                        inferred: list[str] | None = None) -> list[str]:
     """Predict likely-touched paths for an item that has no touchpoints yet, from two
     signals: code-map semantic inference (nearest code nodes to the item's text) and
-    learned patterns (touchpoints of items linked to this one). Deduped, sorted."""
-    areas: set[str] = set()
+    learned patterns (touchpoints of items linked to this one). Deduped, sorted.
 
-    # inference: the nearest code nodes to the item's title + description
-    text = f"{item.title} {item.description or ''}".strip()
-    if text:
-        # A provider failure here degrades to the learned signal below; it does not raise.
-        # `propose_allocation` and `collision_clusters` predict for every ready item without
-        # touchpoints, so one item the embedder refused took the whole planner down: every
-        # fleet tick a 500, no spawn possible, for as long as that item stayed open
-        # (2026-09-23). Inference is one of two signals and its absence is stated in the log,
-        # not hidden — but a planner that cannot cluster is worse than a cluster missing one
-        # predicted path.
-        try:
-            hits = code_graph.search_code(db, text, project_id, top_k=top_k)
-        except Exception as exc:  # noqa: BLE001 — any provider failure; the planner must answer
-            logger.warning("touch-area inference unavailable for %s (%s: %s); predicting from "
-                           "linked items only", item.id, type(exc).__name__, exc)
-            hits = []
-        for node, sim in hits:
-            if sim >= _PREDICT_MIN_SIM and node.path:
-                areas.add(node.path)
+    `inferred` is the first signal when the caller already has it (`_inferred`). The second is
+    always read, so a new link shows on the next call."""
+    if inferred is None:
+        inferred = _infer_paths(db, item, project_id, top_k) or []
+    areas: set[str] = set(inferred)
 
     # learned: touchpoints of items already linked to this one (dependency/code/semantic)
     for rel in clustering.related_items(db, item, project_id, pool):
@@ -84,7 +180,8 @@ def _symbol_index(db: Session, project_id: str | None, items: list[Item]) -> dic
 
 def touch_areas(db: Session, item: Item, project_id: str | None,
                 pool: list[Item] | None = None,
-                index: dict | None = None) -> tuple[list[str], str]:
+                index: dict | None = None,
+                inferred: list[str] | None = None) -> tuple[list[str], str]:
     """(areas, source): the item's own touchpoints when set (`actual`), else `predicted`.
 
     A `path::name` the code map cannot place is rewritten to `path` here, once, so every
@@ -96,7 +193,8 @@ def touch_areas(db: Session, item: Item, project_id: str | None,
     if item.touchpoints:
         areas, source = list(item.touchpoints), "actual"
     else:
-        areas, source = predict_touch_areas(db, item, project_id, pool=pool), "predicted"
+        areas, source = predict_touch_areas(db, item, project_id, pool=pool,
+                                            inferred=inferred), "predicted"
     if any("::" in (a or "") for a in areas):
         if index is None and project_id:
             index = code_graph.symbol_index(db, project_id)
@@ -150,8 +248,7 @@ def serialisation_preview(db: Session, project_id: str | None, prefixes: list[st
     hards = fleet_svc._hard_paths(prefixes)
     pool = items_svc.list_items(db, project_id=project_id, open_only=True)
     by_id = {it.id: it for it in pool}
-    index = _symbol_index(db, project_id, pool)
-    areas = {it.id: touch_areas(db, it, project_id, pool, index=index)[0] for it in pool}
+    areas, _ = _areas_for(db, pool, project_id)
     hit: dict[str, set[str]] = {}
     # GRPH-1742: pairwise over the pool, not only inside colliding clusters — two different
     # files under one candidate prefix never share a cluster by `areas_collide` alone.
@@ -183,8 +280,9 @@ def _areas_for(db: Session, items: list[Item],
     items_svc.load_whole(db, bare_items)
     pool = clustering.load_pool(db, project_id, linked_to=bare) if bare else None
     index = _symbol_index(db, project_id, items)
+    inferred = _inferred(db, bare_items, project_id)
     for it in items:
-        a, src = touch_areas(db, it, project_id, pool, index=index)
+        a, src = touch_areas(db, it, project_id, pool, index=index, inferred=inferred.get(it.id))
         areas[it.id] = a
         predicted[it.id] = src == "predicted"
     return areas, predicted
