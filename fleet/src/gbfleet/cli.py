@@ -744,13 +744,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     pre = sub.add_parser(
         "prereview",
-        help="before moving an item to review: trunk conflicts and the bandit scan CI runs",
+        help="before moving an item to review: trunk conflicts, the bandit scan CI runs, and "
+             "the quick checks the repo declares",
         description=(
             "Fetches the trunk and runs `git merge-tree --write-tree` of HEAD against it, then\n"
             "runs bandit (at each component's [tool.bandit] config) on the python files this\n"
-            "checkout changed (GRPH-2903). Exit 1 names the conflicted files or each finding\n"
-            "as file:line rule; fix them before update_item status=review. Exit 2 when a check\n"
-            "could not run: that is not clean, say so in the item's evidence. 0 when clean."
+            "checkout changed (GRPH-2903), then each `[[prereview.check]]` in .gbagent.toml\n"
+            "whose `paths` a changed file matches (GRPH-3208). Exit 1 names the conflicted\n"
+            "files, each finding as file:line rule, or each failing check with the lines it\n"
+            "printed; fix them before update_item status=review. Exit 2 when a check could\n"
+            "not run: that is not clean, say so in the item's evidence. 0 when clean."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -2868,10 +2871,23 @@ def prereview_report(got) -> str:
         lines.append(f"prereview: bandit has {len(got.findings)} finding(s) CI's scans_clean "
                      "would fail; fix each or add `# nosec <rule>` with its reason:")
         lines.extend(f"  {f}" for f in got.findings)
+    failed = getattr(got, "failed", [])
+    if failed:
+        names = list(dict.fromkeys(f.split(": ", 1)[0] for f in failed))
+        lines.append(f"prereview: declared check(s) CI would fail: {', '.join(names)}; fix each "
+                     "and commit:")
+        lines.extend(f"  {f}" for f in failed)
     for why in got.not_run:
         lines.append(f"prereview: NOT RUN — {why}")
     if not lines:
         lines.append(f"prereview: merges clean into {got.ref}; no bandit findings")
+    # GRPH-3208: which declared checks passed and which no change called for. A repo that
+    # declares none prints exactly what it printed before.
+    if getattr(got, "passed", []):
+        lines.append(f"prereview: declared checks passed: {', '.join(got.passed)}")
+    if getattr(got, "skipped", []):
+        lines.append(f"prereview: declared checks skipped, no changed path calls for them: "
+                     f"{', '.join(got.skipped)}")
     return "\n".join(lines)
 
 
