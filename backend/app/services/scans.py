@@ -112,6 +112,11 @@ CONFIG_SUB_RESULTS = ("settings", "encryption", "logging")
 NOT_READ = "not_read"
 _SUB_PRODUCER_RESULTS = frozenset({"complete", "not_applicable", "incomplete", "tool_missing"})
 
+# What a complete `secrets` run read (GRPH-3185, P152 S2): the next run reads only the commits
+# added since `last_commit` when the tool, its version and its rules hash are unchanged.
+SECRETS = "secrets"
+SCAN_STATE_KEYS = ("tool", "version", "rules_hash", "last_commit")
+
 # scanner_id → category when `category` is omitted. There is no fallback: an unknown
 # scanner with no category is refused, because any default category lets one empty row
 # paint that cell clean at head (GRPH-1108).
@@ -418,6 +423,7 @@ def record_scan(
     tests: dict | None = None,
     result: str | None = None,
     sub_results: dict | None = None,
+    scan_state: dict | None = None,
 ) -> dict:
     """Record a scanner's report for `path` at `scanned_sha`.
 
@@ -428,6 +434,7 @@ def record_scan(
     A tests-category scan also needs `tests` counts (see the module docstring).
     A `config` scan carries `sub_results` and each finding names its `sub_result`
     (see `_config_sub_results`).
+    A complete `secrets` scan may carry `scan_state` (see `_secrets_scan_state`).
     """
     sid = (scanner_id or "").strip()
     if not sid:
@@ -529,6 +536,8 @@ def record_scan(
             f"result '{outcome}' cannot be stored with findings; nothing was stored"
         )
 
+    state_json = _secrets_scan_state(scan_state, cat, outcome, sha)
+
     if outcome == RETIRED and sid not in GBAN_SCAN_IDS:
         raise ValueError(
             f"scanner {sid!r} is not one of gban scan's scanners; only gban scan's own "
@@ -548,6 +557,7 @@ def record_scan(
         note=(note or "").strip(),
         result=outcome,
         sub_results=json.dumps(subs, sort_keys=True) if subs is not None else "",
+        scan_state=state_json,
     )
     db.add(scan)
     stored = 0
@@ -580,6 +590,49 @@ def record_scan(
              "sub_result": str(r.get("sub_result") or "").strip()} for r in rows
         ], sha)} if subs is not None else {}),
     }
+
+
+def _secrets_scan_state(state, cat: str, outcome: str, sha: str) -> str:
+    """The stored JSON for a `secrets` record's `scan_state`, or "" when none was given.
+
+    Only a complete `secrets` run read what the state says it read, so only it may carry one;
+    `last_commit` must be the commit this record scanned. A refused state stores nothing.
+    """
+    if state is None:
+        return ""
+    if cat != SECRETS:
+        raise ValueError(f"scan_state is only for the secrets category, not {cat}; nothing was stored")
+    if outcome != "complete":
+        raise ValueError(
+            f"scan_state is only for a complete secrets run, not {outcome!r}: an unfinished "
+            "run did not read what it would claim; nothing was stored"
+        )
+    if not isinstance(state, dict) or set(state) != set(SCAN_STATE_KEYS):
+        raise ValueError(
+            f"scan_state must be an object naming exactly {list(SCAN_STATE_KEYS)}; nothing was stored"
+        )
+    clean = {k: str(state[k] or "").strip() for k in SCAN_STATE_KEYS}
+    missing = [k for k in SCAN_STATE_KEYS if not clean[k]]
+    if missing:
+        raise ValueError(f"scan_state.{missing[0]} is empty; nothing was stored")
+    if clean["last_commit"] != sha:
+        raise ValueError(
+            "scan_state.last_commit must be the scanned_sha: the last commit fully scanned is "
+            "the one this run read; nothing was stored"
+        )
+    return json.dumps(clean, sort_keys=True)
+
+
+def _stored_scan_state(scan: CodeScan) -> dict | None:
+    """A row's scan state, or None when it has none or it cannot be read (= a full run)."""
+    try:
+        raw = json.loads(getattr(scan, "scan_state", "") or "null")
+    except ValueError:
+        return None
+    if not isinstance(raw, dict) or not all(isinstance(raw.get(k), str) and raw.get(k)
+                                            for k in SCAN_STATE_KEYS):
+        return None
+    return {k: raw[k] for k in SCAN_STATE_KEYS}
 
 
 def _findings_by_scan(db: Session, scan_ids) -> dict[str, list[dict]]:
@@ -726,10 +779,13 @@ def _merge_sub_states(per_row: list[dict[str, dict]]) -> dict[str, dict]:
 
 
 def _state_for_scan(scan: CodeScan | None, findings: list[dict], head_sha: str) -> dict:
-    """Overlay cell state. Never defaults to clean. A config row also names its sub-results."""
+    """Overlay cell state. Never defaults to clean. A config row also names its sub-results;
+    a secrets row names its scan state (None when it has none)."""
     out = _scan_state(scan, findings, head_sha)
     if scan is not None and scan.category == CONFIG:
         out["sub_results"] = _sub_states(scan, findings, head_sha)
+    if scan is not None and scan.category == SECRETS:
+        out["scan_state"] = _stored_scan_state(scan)
     return out
 
 

@@ -636,6 +636,8 @@ class StackScanIn(BaseModel):
     result: str | None = None
     # A config record's settings/encryption/logging results (GRPH-3159).
     sub_results: dict | None = None
+    # A complete secrets record's {tool, version, rules_hash, last_commit} (GRPH-3185).
+    scan_state: dict | None = None
 
 
 @router.post("/stack/scans")
@@ -664,7 +666,7 @@ def record_stack_scan(body: StackScanIn, db: Session = Depends(get_db),
             path=body.path, scanned_sha=body.scanned_sha,
             findings=list(body.findings or []), scanner_version=body.scanner_version,
             category=body.category, note=body.note, tests=body.tests,
-            result=body.result, sub_results=body.sub_results,
+            result=body.result, sub_results=body.sub_results, scan_state=body.scan_state,
             reported_by=fleet_svc.caller_identity(None, key),
         )
     except ValueError as e:
