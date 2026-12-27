@@ -795,3 +795,28 @@ def test_a_failed_send_is_not_retried_within_five_minutes_or_retry_after(mapped,
     assert len(console.sent) == n
     _due(mapped, 16, st2)
     assert len(console.sent) > n
+
+
+def test_the_running_sync_holds_no_transaction_while_it_posts(mapped, console, monkeypatch):
+    """GRPH-2797: the loop's session is never `idle in transaction` during the request, and
+    the body sent is the report the digest was taken from (one build per send)."""
+    import httpx
+
+    seen, builds = [], []
+    orig_post, orig_build = console.post, pub.build_report
+
+    def post(url, **kw):
+        seen.append(mapped.in_transaction())
+        return orig_post(url, **kw)
+
+    def build(db, pid):
+        builds.append(pid)
+        return orig_build(db, pid)
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(pub, "build_report", build)
+    st = pub._Sent()
+    _due(mapped, 0, st)
+    assert seen == [False, False]
+    assert sorted(builds) == ["core", "side"]
+    assert "gb_release_before_request" not in mapped.info  # the flag is put back

@@ -330,29 +330,41 @@ def _wait(wait: list[float]) -> dict:
     return {"retry_after": wait[0]} if wait else {}
 
 
-def send_report(db: Session, base: str, headers: dict, project_id: str) -> dict:
+def send_report(db: Session, base: str, headers: dict, project_id: str,
+                doc: dict | None = None) -> dict:
     """Send one project's report and say what happened. Never raises.
 
     `sent` · `off` (the project's switch is off, or the box is not linked) · `nothing`
     (no report to build) · `too_large` (over 1 MiB: not sent, never cut) · `not_served`
     (the console answered `404`: it does not serve the route — not an error) · `refused` /
     `unknown` with the console's reason, sent again on the next sync.
+
+    `doc` is a report already built (and its switch already read) by the caller, so the body
+    sent is the one it measured. When the session carries `RELEASE_BEFORE_REQUEST` (the
+    running sync's pass sets it), the read transaction is ended before the request, so the
+    connection is never `idle in transaction` while it waits on the console (GRPH-2797).
     """
     import httpx
 
     from app.services import box_push, code_sync
+    from app.services.project_sync_client import RELEASE_BEFORE_REQUEST
 
     out: dict[str, Any] = {"project_id": project_id}
     wait: list[float] = []  # the console's Retry-After, when it sent one
     try:
-        if not box_push.publish_enabled(db, project_id, "stack_health"):
-            return {**out, "status": "off"}
-        doc = build_report(db, project_id)
         if doc is None:
-            return {**out, "status": "nothing"}
+            if not box_push.publish_enabled(db, project_id, "stack_health"):
+                return {**out, "status": "off"}
+            doc = build_report(db, project_id)
+            if doc is None:
+                return {**out, "status": "nothing"}
         body = encode_report(doc)
         if len(body) > MAX_BYTES:
             return {**out, "status": "too_large", "bytes": len(body), "limit": MAX_BYTES}
+        if db.info.get(RELEASE_BEFORE_REQUEST):
+            # Every read above ran on this session; left open, that transaction would sit
+            # `idle in transaction` for the whole request, up to _TIMEOUT (GRPH-2797).
+            db.commit()
         try:
             resp = httpx.post(f"{base.rstrip('/')}{STACK_PATH}", content=body,
                               headers={**headers, "Content-Type": "application/json"},
@@ -428,16 +440,33 @@ def send_due(db: Session, now: datetime | None = None, state: _Sent | None = Non
     hour. After a refused or failed send, wait five minutes or the console's `Retry-After`.
     Sends nothing else (no code graph, specs or digests). Never raises."""
     import logging
-    from datetime import timedelta
 
-    from app.services import box_push, code_sync, link_device
+    from app.services.project_sync_client import RELEASE_BEFORE_REQUEST
 
     log = logging.getLogger(__name__)
     state = _PROCESS if state is None else state
     now = now or _utcnow()
+    had = db.info.get(RELEASE_BEFORE_REQUEST)
+    db.info[RELEASE_BEFORE_REQUEST] = True
+    try:
+        return _send_due(db, now, state, log)
+    finally:
+        if had is None:
+            db.info.pop(RELEASE_BEFORE_REQUEST, None)
+        else:
+            db.info[RELEASE_BEFORE_REQUEST] = had
+
+
+def _send_due(db: Session, now: datetime, state: _Sent, log) -> list[dict]:
+    from datetime import timedelta
+
+    from app.services import box_push, code_sync, link_device
+
     try:
         base, auth = code_sync._console_auth(db)
-        rows = sorted(link_device.mappings(db).values(), key=lambda m: m.local_project_id)
+        # Plain ids, read before the first request: the commit ahead of it expires the rows.
+        rows = sorted((m.local_project_id, m.cloud_project_id)
+                      for m in link_device.mappings(db).values())
     except code_sync.NotLinked:
         return []
     except Exception:  # noqa: BLE001 — never fails the rest of the sync
@@ -445,8 +474,7 @@ def send_due(db: Session, now: datetime | None = None, state: _Sent | None = Non
         log.warning("stack report: could not read the link", exc_info=True)
         return []
     results = []
-    for row in rows:
-        pid = row.local_project_id
+    for pid, cloud in rows:
         try:
             if not box_push.publish_enabled(db, pid, "stack_health"):
                 continue
@@ -464,9 +492,8 @@ def send_due(db: Session, now: datetime | None = None, state: _Sent | None = Non
             db.rollback()
             log.warning("stack report for %s: could not build it", pid, exc_info=True)
             continue
-        headers = ({**auth, "X-Cloud-Project": row.cloud_project_id}
-                   if row.cloud_project_id else dict(auth))
-        out = send_report(db, base, headers, pid)
+        headers = {**auth, "X-Cloud-Project": cloud} if cloud else dict(auth)
+        out = send_report(db, base, headers, pid, doc=doc)
         results.append(out)
         status = out.get("status")
         if status in ("sent", "not_served"):
