@@ -303,3 +303,91 @@ def test_a_running_drains_stale_refusal_does_not_bring_the_notice_back(
     _notice(client, key, prd, "reach_refused", stale)
     assert _ok(_mcp(client, key, "get_prd", {"prd_id": prd}))["drain_outcome"] is None
     assert _live(db) == []
+
+
+def _outcome(client, key, prd):
+    return _ok(_mcp(client, key, "get_prd", {"prd_id": prd}))["drain_outcome"]
+
+
+def _refused_prd(client, auth, key, proj) -> tuple[str, str]:
+    """A PRD whose one item is reach-refused, with the notice its drain posted on exit."""
+    prd = _prd(client, auth, proj)
+    item = _item(client, key, "quote a platform command", SIGNAL, prd_id=prd)
+    _notice(client, key, prd, "reach_refused", [(item, "bound_seat_refused (reach)")])
+    return prd, item
+
+
+def _set_done(db, ref):
+    """Straight to `done` on the row: how the item got there is not what is under test."""
+    from app.models import Item
+    from app.services import keys
+
+    row = db.get(Item, keys.resolve_item(db, ref) or ref)
+    row.status = "done"
+    db.commit()
+
+
+def _file_into(client, key, db, planner, prd, refused):
+    _item(client, key, "ordinary work", ORDINARY, prd_id=prd)
+
+
+def _move_into(client, key, db, planner, prd, refused):
+    loose = _item(client, key, "ordinary work", ORDINARY)
+    _ok(_mcp(client, key, "update_item", {"id": loose, "prd_id": prd, "agent_id": planner}))
+
+
+def _reopen(client, key, db, planner, prd, refused):
+    # The PRD's other item was done when the drain exited, so the notice was true then.
+    done = _item(client, key, "ordinary work", ORDINARY, prd_id=prd)
+    _set_done(db, done)
+    assert _outcome(client, key, prd) == "reach_refused"
+    _ok(_mcp(client, key, "update_item", {"id": done, "status": "next", "agent_id": planner}))
+
+
+@pytest.mark.parametrize("gain", [_file_into, _move_into, _reopen],
+                         ids=["filed", "moved_in", "reopened"])
+def test_buildable_work_joining_the_prd_ends_the_reach_refused_outcome(
+        client, auth, key, db, proj, planner, gain):
+    """The notice is posted once, by a drain that then exits, and the watcher starts no
+    drain for a PRD that reads `reach_refused`. Work that joins the PRD afterwards would
+    never be built, and "only reach-refused items remain" would be false. The outcome is
+    read against the items as they stand, so no write path has to clear the notice.
+
+    Sabotage: make `_only_reach_refused_work_remains` return True. All three stay
+    `reach_refused`.
+    """
+    prd, refused = _refused_prd(client, auth, key, proj)
+    assert _outcome(client, key, prd) == "reach_refused"
+
+    gain(client, key, db, planner, prd, refused)
+    assert _outcome(client, key, prd) is None
+
+
+@pytest.mark.parametrize("sibling", [
+    {"description": SIGNAL_AGAIN},
+    {"description": ORDINARY, "tags": ["walk"]},
+    {"description": ORDINARY, "tags": ["planner-only"]},
+    {"description": ORDINARY, "tags": ["wait:decision"]},
+], ids=["refused_too", "walk", "planner_only", "parked_on_a_person"])
+def test_work_no_drain_would_build_leaves_the_reach_refused_outcome(
+        client, auth, key, db, proj, planner, sibling):
+    """The other side of the rule above. A second refused item, a walk, a planner-only
+    item and an item parked on a person's wait are not work a drain would take, so the
+    PRD still waits on the acknowledgement and the watcher keeps skipping it.
+
+    Sabotage: drop the tag filter in `_only_reach_refused_work_remains`. The walk,
+    planner-only and parked cases read None.
+    """
+    prd, refused = _refused_prd(client, auth, key, proj)
+    _item(client, key, "a sibling", **sibling, prd_id=prd)
+    assert _outcome(client, key, prd) == "reach_refused"
+
+
+def test_a_reach_notice_with_no_open_build_item_is_not_the_outcome(
+        client, auth, key, db, proj, planner):
+    """Empty is not this state. A PRD whose refused item is gone is not waiting on an
+    acknowledgement, whatever alert row still stands."""
+    prd, refused = _refused_prd(client, auth, key, proj)
+    _set_done(db, refused)
+    assert _live(db) != []
+    assert _outcome(client, key, prd) is None

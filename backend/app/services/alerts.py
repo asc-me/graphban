@@ -197,17 +197,52 @@ def clear_reach_refused_notice(db: Session, prd_id: str) -> int:
     return n
 
 
+def _only_reach_refused_work_remains(db: Session, prd_id: str) -> bool:
+    """Whether the PRD's open build work is, as it stands now, only reach-refused items.
+
+    The fleet's `drain_outcome.only_reach_refused`, asked of the server's rows: a build item
+    is not done and not a walk or planner-only item, and one parked on a person's typed wait
+    is not part of the remainder. Empty is not this state: a PRD with nothing left is not
+    waiting on an acknowledgement.
+    """
+    from app.services import delegation as delegation_svc
+    from app.services import waits as waits_svc
+
+    parked = {f"wait:{kind}" for kind in waits_svc.WAIT_KINDS if kind != "merge"}
+    remaining = False
+    for item in db.scalars(select(Item).where(Item.prd_id == prd_id, Item.status != "done")):
+        tags = {str(t) for t in item.tags or ()}
+        if tags & NOT_BUILD_TAGS or tags & parked:
+            continue
+        if not delegation_svc.reach_refused_now(item):
+            return False
+        remaining = True
+    return remaining
+
+
 def prd_drain_outcome(db: Session, prd_id: str) -> str | None:
     """The outcome of the PRD's live drain notice, or None when none stands (GRPH-2727).
 
     The watcher reads this on `get_prd` to tell a PRD whose only remaining work is
     reach-refused (finished for the watcher) from one a drain should still start for.
     None is a real answer — the server looked and no live notice stands — not "unknown".
+
+    `reach_refused` is reported only while it is still true. The notice is posted once, by
+    a drain that then exits, and the watcher starts no drain while it reads this outcome —
+    so an item filed into the PRD, moved into it, reopened, or decomposed into it afterwards
+    would never be built. The outcome is therefore read against the PRD's items as they
+    stand, which covers every write path without each one having to clear the notice. The
+    alert row itself stays until the drain this starts posts its own notice.
     """
     row = db.scalars(select(Alert).where(
         Alert.prd_id == prd_id, Alert.kind.in_(tuple(DRAIN_KINDS.values())),
         Alert.cleared_at.is_(None)).order_by(Alert.created_at.desc(), Alert.id.desc())).first()
-    return DRAIN_OUTCOME_BY_KIND.get(row.kind) if row is not None else None
+    if row is None:
+        return None
+    outcome = DRAIN_OUTCOME_BY_KIND.get(row.kind)
+    if outcome == "reach_refused" and not _only_reach_refused_work_remains(db, prd_id):
+        return None
+    return outcome
 
 
 #: A stuck drain's Response Needed (GRPH-2286, P115 D1). `item_id` carries the drain and
