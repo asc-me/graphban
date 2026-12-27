@@ -127,6 +127,7 @@ function waitingOnYou(over: { review_unsigned?: number; drains?: unknown[] | nul
   return {
     project_id: "prj_core",
     review_unsigned: over.review_unsigned ?? 3,
+    rule_proposals: 2,
     stalled_drains: {
       count: drains === null ? null : drains.length,
       drains,
@@ -578,6 +579,8 @@ describe("Project home", () => {
       expect(within(entry("review")).getByRole("link")).toHaveAttribute("href", "/p/CORE/tracker");
       expect(within(entry("stalled")).getByRole("link")).toHaveAttribute("href", "/p/CORE/runs");
       expect(within(entry("memory")).getByRole("link")).toHaveAttribute("href", "/p/CORE/memory");
+      expect(screen.getByTestId("waiting-rules-value")).toHaveTextContent("2");
+      expect(within(entry("rules")).getByRole("link")).toHaveAttribute("href", "/p/CORE/rules?proposals=open");
     });
 
     it("the stalled-drains count and the list it expands to are the same read", async () => {

@@ -351,7 +351,7 @@ declares a `stage` (one of the seven) and an `on_direction`: whether switching t
 `tighten`s or `loosen`s what agents may do (`generated_files`, `shared_files` and `outside_review` loosen;
 the rest tighten). A param
 may declare a `comparator` (`greater_tightens`, `greater_loosens`, `superset_tightens`,
-`superset_loosens`); a param with none is not proposable as a change. `rule_pack.direction()`
+`superset_loosens`); a param with none can only be proposed as an `unranked` `change`. `rule_pack.direction()`
 computes `tighten` | `loosen` | `not_proposable` from the contract alone. `rule_pack.validate_draft()`
 is the one validator for pack templates and custom rules: it refuses an unknown primitive, a
 primitive-API major mismatch, a missing required param, a claim stronger than the primitive, and a
@@ -390,21 +390,33 @@ A proposal suggests a rule change; it never makes one. `propose_rule` (MCP, any 
 project) and `POST /api/projects/{id}/rules/proposals` (a person or an import run) file one;
 adopting or dismissing is a person's act (`rules.person_adopts`) and no MCP tool does either.
 
-- **Kinds:** `new_rule` (a draft), `turn_on` (a rule that is off), `tighten` (a param change).
-  Turning a rule off or removing it is refused for every proposer.
+- **Kinds:** `new_rule` (a draft), `turn_on` (a rule that is off), `tighten` (a param change that
+  must be stricter), `change` (a param change in any direction; needs a `why`). Turning a rule off
+  or removing it is refused for every proposer.
+- **`why`:** the proposer's reason, at most 600 characters, shown on the card as theirs.
 - **Cited:** at least one citation, each resolving: an `item`, `observation` or `lesson` of this
   project, a `file` (`path`, `lines`, `commit`) that exists at that commit on the project's repo,
   or a `url`. A forge that cannot be read is "could not verify", which is a refusal, never a pass.
 - **Direction is computed**, by `rule_pack.direction` against the rule's current resolved value,
-  never from the proposer's claim. An agent may only tighten: a loosening (removing a path from
-  `exclusive_areas`, proposing `generated_files`) is refused naming the rule. A person or an
-  import run may propose one; it is stored with `loosens: true`. A param with no comparator is
-  not proposable.
+  never from the proposer's claim. Anyone may recommend a loosening (removing a path from
+  `exclusive_areas`, proposing `generated_files`). It is stored with `loosens: true`, left out of
+  batches, and adopted alone with its own reason. An agent files a looser value as a `change`: its
+  `tighten` that would loosen is refused, because the claim and the verdict disagree. (P91 D3 first
+  refused an agent's loosening outright. That left the agent telling the user which fields to
+  retype by hand, so the owner reversed it on 2026-12-27. `rules.person_adopts` is unchanged.)
+- **`unranked`:** a param with no comparator (`build.test_scope` `mode`) has no computable
+  direction. As a `change` it is filed with direction `unranked` and `loosens: true`, because it
+  may be one, and the card says Graphban cannot tell. A `change` tighter than today's value is
+  stored as a `tighten`. A value adoption would refuse (an unknown mode or param) is refused at
+  filing.
+- **An observing rule** keeps observing when a change to it is adopted. The card says so.
+- **`review_at`:** the MCP reply carries the address of the open proposals,
+  `/p/<tag>/rules?proposals=open`, as a full url when `APP_BASE_URL` is set.
 - **Never an invariant** of `docs/rule-candidates.md` "The line".
 - **Folded:** the same primitive and params as an open proposal appends the citations to it and
   returns its id.
 - **Refusals name their rule:** an uncited, unresolvable, invalid or direction-less proposal is
-  refused under `rules.proposal_cited`; a loosening from an agent, turning a rule off and an
+  refused under `rules.proposal_cited`; an agent's `tighten` that loosens, turning a rule off and an
   invariant under `rules.person_adopts`.
 
 ### Adopting a proposal (GRPH-1776)

@@ -8,7 +8,7 @@ import { api } from "@/lib/api";
 import type { Event, RuleProposal } from "@/lib/types";
 
 import { adoptedLine } from "./RuleHistory";
-import { CHECKBOX_NOTE, LOOSENS_WHY, ProposalsStrip } from "./ProposalsStrip";
+import { CHECKBOX_NOTE, LOOSENS_WHY, ProposalsStrip, UNRANKED_WHY } from "./ProposalsStrip";
 
 vi.mock("@/lib/api", () => ({
   api: {
@@ -98,6 +98,20 @@ describe("ProposalsStrip", () => {
     await userEvent.type(screen.getByLabelText("Reason for proposal 3"), "because");
     await userEvent.click(adopt);
     await waitFor(() => expect(api.adoptRuleProposals).toHaveBeenCalledWith("core", [3], "because"));
+  });
+
+  it("an unranked change says so, shows the agent's reason, and is adopted alone", async () => {
+    vi.mocked(api.ruleProposals).mockResolvedValue([
+      prop({ id: 5, kind: "change", direction: "unranked", change: "unranked", loosens: true, why: "No hosted CI here." }),
+    ]);
+    view();
+    const card = await screen.findByTestId("proposal-5");
+    expect(card).toHaveTextContent(UNRANKED_WHY);
+    expect(card).not.toHaveTextContent(LOOSENS_WHY);
+    expect(card).not.toHaveTextContent("Loosen");
+    expect(within(card).getByTestId("why")).toHaveTextContent("The agent's reason: No hosted CI here.");
+    expect(screen.getByLabelText("Select proposal 5")).toBeDisabled();
+    expect(within(card).getByRole("button", { name: "Adopt" })).toBeDisabled();
   });
 
   it("batch adopt sends one request with one reason", async () => {

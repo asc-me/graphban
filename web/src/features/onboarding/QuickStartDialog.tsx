@@ -1648,7 +1648,7 @@ function ModelStep({
 // ── ④ First job ────────────────────────────────────────────────────────────────────────
 
 const JOB_TAIL =
-  "describe the code, load the durable facts from AGENTS.md/CLAUDE.md/docs as memory candidates, and propose a first handful of items.";
+  "describe the code, load the durable facts from AGENTS.md/CLAUDE.md/docs as memory candidates, propose a first handful of items, and recommend rules from the project's dependencies and our engineering policies for me to approve on the Rules page.";
 
 /** The agent counts as "working" only if it made a call within this many ms (the step ③ key's last_call). */
 export const AGENT_ACTIVE_WINDOW_MS = 5 * 60 * 1000;

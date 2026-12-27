@@ -726,7 +726,8 @@ def _require_person(db: Session, actor: object) -> User:
            else type(actor).__name__)
     raise Refused(403, f"only a person sets a rule toggle; this request came from {who}",
                   rule_id=PERSON_RULE,
-                  hint="recommendations and agents suggest; a person adopts from the Rules page")
+                  hint="an agent recommends it with `propose_rule` (kind `change`); a person adopts it "
+                  "from the Rules page")
 
 
 def _reason(reason: str | None) -> str:

@@ -95,9 +95,9 @@ def test_another_origin_or_project_never_ticks_it(client, auth):
     assert _connect(client, auth, pid)["status"] == "pending"
 
 
-def test_agent_view_keeps_four_steps(client, auth):
+def test_agent_view_leaves_the_connect_step_to_the_dialog(client, auth):
     pid = _proj(client, auth, "ConnG")
     key = _mint(client, auth, pid)
     r = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "setup_project", "arguments": {}}}, headers={"X-API-Key": key["plaintext"]})
-    assert len(r.json()["result"]["structuredContent"]["steps"]) == 4
+    assert [s["step"] for s in r.json()["result"]["structuredContent"]["steps"]] == [1, 2, 3, 4, 6]
