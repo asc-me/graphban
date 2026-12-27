@@ -2444,6 +2444,28 @@ class CodeNode(Base):
     __table_args__ = (UniqueConstraint("project_id", "path", name="uq_code_node_path"),)
 
 
+class TouchPrediction(Base):
+    """The code paths inferred from the text of an item that has no touchpoints (GRPH-3219).
+
+    In the database, not process memory, because the API runs several workers and each would
+    pay the embedding requests again. `basis` digests everything the inference read: the item's
+    text, the embedding model and the project's code graph. A row whose basis is not the current
+    one is not used, and the next prediction replaces it.
+
+    No foreign keys, on purpose. The row is written on a session of its own while the caller's
+    transaction may hold the item or project row locked, and a key check would then wait on its
+    own caller. `collision._remember` drops the rows of finished items, and deleting a project
+    takes its rows (`projects._UNLINKED_PROJECT_REFS`).
+    """
+
+    __tablename__ = "touch_predictions"
+
+    item_id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(String, index=True)
+    basis: Mapped[str] = mapped_column(String)
+    paths: Mapped[list] = mapped_column(JSON, default=list)
+
+
 class CodeEdge(Base):
     """A directed, typed relation between two code paths — imports / calls / owns /
     tested_by / references. Stored by *path* (not node id) so an edge may point at a node

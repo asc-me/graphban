@@ -1015,6 +1015,28 @@ def search_code(
     return scored[:top_k]
 
 
+def search_basis(db: Session, project_id: str) -> str:
+    """What a `search_code` answer depends on besides the query (GRPH-3219): the embedding model
+    and the project's nodes. Equal strings mean the same query gives the same answer.
+
+    One aggregate statement. Every write that can move an answer moves it: a new, removed,
+    re-described or re-embedded node. The sum of the write times is there with the latest one
+    because `updated_at` is stamped before the commit: a slow writer can commit a time older
+    than a maximum already read, and the maximum alone would not show it.
+    """
+    embedder = get_embedder()
+    kind = type(embedder)
+    seconds = (func.extract("epoch", CodeNode.updated_at) if not settings.is_sqlite
+               else func.julianday(CodeNode.updated_at) * 86400.0)
+    nodes = db.execute(
+        select(func.count(), func.count(CodeNode.embedding), func.max(CodeNode.updated_at),
+               func.sum(seconds)).where(CodeNode.project_id == project_id)
+    ).one()
+    return repr((kind.__module__, kind.__qualname__, getattr(embedder, "base_url", ""),
+                 getattr(embedder, "model", ""), getattr(embedder, "dim", 0),
+                 *(str(v) for v in nodes)))
+
+
 def export_graph(db: Session, project_id: str) -> dict:
     """Portable dump of the project's code graph (for backup / migration parity)."""
     return get_code_map(db, project_id)

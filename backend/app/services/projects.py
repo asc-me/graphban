@@ -891,6 +891,7 @@ _UNLINKED_PROJECT_REFS = (
     ("sync_outbox", "project_id"),
     ("sync_project", "local_project_id"),
     ("sync_proposal", "project_id"),
+    ("touch_predictions", "project_id"),
     ("watcher_reports", "project_id"),
 )
 # grill_turns, grill_dimensions, prd_versions, verdicts and prd_request_links also hold a
