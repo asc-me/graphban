@@ -617,3 +617,378 @@ def test_a_symbol_touchpoint_warns_as_its_file():
 
     assert _warning_areas(["pkg/a.py::foo", "pkg/b.py", "web/src/*", "pkg/a.py::foo::bar"]) == [
         "pkg/a.py", "pkg/b.py", "web/src/*", "pkg/a.py::foo::bar"]
+
+
+# ---- GRPH-3206: one load of the open items, without their bodies ------------------------------
+
+def _statements(db):
+    """`with _statements(db) as seen:` collects every statement the engine runs in the block."""
+    from contextlib import contextmanager
+
+    from sqlalchemy import event
+
+    @contextmanager
+    def _collect():
+        seen: list[str] = []
+
+        def hit(conn, cursor, statement, *a, **k):
+            seen.append(" ".join(statement.split()))
+
+        event.listen(db.get_bind(), "before_cursor_execute", hit)
+        try:
+            yield seen
+        finally:
+            event.remove(db.get_bind(), "before_cursor_execute", hit)
+    return _collect()
+
+
+def _open_item_loads(seen: list[str]) -> list[str]:
+    """Statements that list the project's open items: `FROM items` filtered `status != done`."""
+    import re
+
+    return [s for s in seen if re.search(r"\bFROM items\b", s)
+            and re.search(r"items\.status != ", s) and "items.id IN" not in s]
+
+
+_AGENT_NUMBERS = __import__("itertools").count()
+
+
+def _mixed_project(db, n: int, tag: str):
+    """`n` ready items of every shape `clusters_for_project` treats apart: PRD items, a line
+    fix, an item in review, a held reservation, a blocked dependent, a done blocker."""
+    from datetime import timedelta
+
+    from app.models import Agent, Item
+    from app.services import fleet as fleet_svc
+    from app.services import lines as lines_svc
+    from app.services import prds as prds_svc
+
+    prd = prds_svc.create_prd(db, title=f"P {tag}", project_id="core")
+    try:
+        line_id = lines_svc.create_line(db, "core").id
+    except Exception:  # noqa: BLE001 — the project's one line already exists
+        from app.models import Line
+        line_id = db.query(Line).filter(Line.project_id == "core").first().id
+    made = []
+    for i in range(n):
+        tp = [f"backend/app/m{tag}_{i % 7}.py"] if i % 5 else []
+        made.append(_item(db, f"{tag} item {i}", touchpoints=tp, desc="body " * 400))
+    for i, it in enumerate(made):
+        row = db.get(Item, it.id)
+        row.evidence = [{"kind": "note", "detail": "x" * 2000}]
+        if i % 3 == 0:
+            row.prd_id = prd.id
+        elif i % 3 == 1 and i % 2:
+            row.kind, row.line_id = "fix", line_id
+    db.commit()
+    reviews = made[1::10]  # one in ten is in review, so held reviews grow with the project
+    for it in reviews:
+        items_svc.update_item(db, it.id, status="review")
+    links_svc.create_link(db, a=made[2].id, b=made[3].id, type_="dependency", project_id="core")
+    done = _item(db, f"{tag} done blocker", touchpoints=["backend/app/done.py"])
+    db.get(Item, done.id).status = "done"  # the row, not the attested path to done
+    db.commit()
+    links_svc.create_link(db, a=made[4].id, b=done.id, type_="dependency", project_id="core")
+    # One number per tag: (project, number) is unique, and Postgres enforces it.
+    agent = Agent(id=f"CORE-A{tag}", project_id="core", number=32060 + next(_AGENT_NUMBERS),
+                  label=tag, active_role="worker")
+    db.add(agent)
+    db.commit()
+    # Each review is held by its own live reviewer: a hold read asks for the holder's row.
+    for it in reviews:
+        reviewer = Agent(id=f"CORE-R{tag}{it.number}", project_id="core",
+                         number=32060 + next(_AGENT_NUMBERS), label="reviewer",
+                         active_role="worker", last_seen_at=items_svc.utcnow())
+        db.add(reviewer)
+        row = db.get(Item, it.id)
+        row.review_claimed_by, row.review_claimed_at = reviewer.id, items_svc.utcnow()
+    db.commit()
+    fleet_svc.reserve_areas(db, agent_id=agent.id, item_id=made[6].id,
+                            areas=list(made[6].touchpoints or ["backend/app/held.py"]),
+                            expires_at=items_svc.utcnow() + timedelta(seconds=600),
+                            predicted=False)
+    db.commit()
+    return prd.id, line_id, made
+
+
+def test_clusters_load_the_open_items_once_and_without_their_bodies(db, monkeypatch):
+    """GRPH-3206. `collision_clusters` listed the open items, then `prio.context` listed them
+    again, both with every description and evidence: 20% of a box's API time.
+
+    Sabotage: pass no `items=` to `prio.context` in `clusters_for_project` (two loads), or
+    drop `light=True` there (the bodies come back)."""
+    _no_code_hits(monkeypatch)
+    _mixed_project(db, 12, "once")
+    db.expunge_all()
+    with _statements(db) as seen:
+        collision.clusters_for_project(db, "core")
+    loads = _open_item_loads(seen)
+    assert len(loads) == 1, loads
+    assert "items.evidence" not in loads[0] and "items.description" not in loads[0]
+
+
+@pytest.mark.parametrize("kw", [{}, {"repo": "github.com/acme/app"}, {"status": ""}])
+def test_clusters_query_count_does_not_grow_with_open_items(db, monkeypatch, kw):
+    """GRPH-3206. Deferring the bodies must not turn one slow select into one per row: the
+    touch-area prediction reads a description, and so does nothing else. Nor does a held
+    review read its reviewer's row, or `repo=` the project's row, once per item.
+
+    Sabotage: delete the `load_whole` call in `_areas_for`; the count grows with the items
+    that have no touchpoints. Drop `holders=` at `_occupy_review_globs`; it grows with the
+    held reviews. Call `builds_in` without the repos; the `repo` case grows with the items.
+
+    A blank status lists every item, done ones too, in a second light load: it is bounded
+    here as well, and `many > few > 0` fails if it answers an empty board."""
+    _no_code_hits(monkeypatch)
+    _, _, made = _mixed_project(db, 10, "small")
+    _other_repo(db, made)
+    db.expunge_all()
+    with _statements(db) as small:
+        few = collision.clusters_for_project(db, "core", **kw)
+    _, _, made = _mixed_project(db, 40, "large")
+    _other_repo(db, made)
+    db.expunge_all()
+    with _statements(db) as large:
+        many = collision.clusters_for_project(db, "core", **kw)
+    assert sum(len(c["items"]) for c in many) > sum(len(c["items"]) for c in few) > 0
+    assert len(large) == len(small), (len(small), len(large))
+
+
+def test_clusters_answer_is_unchanged_by_the_single_light_load(db, monkeypatch):
+    """GRPH-3206. Same answer as the two whole loads it replaces, for every scope a drain asks.
+
+    Sabotage: filter the pool with `status == "next"` instead of keeping every open item; the
+    review member and the backlog items drop out of the new answer."""
+    from app.services import prioritization as prio
+
+    _no_code_hits(monkeypatch)
+    from app.services import fleet as fleet_svc
+
+    prd_id, line_id, made = _mixed_project(db, 18, "same")
+    _other_repo(db, made)
+    # One clock for both runs: a live review hold answers `lapses_in` in whole seconds.
+    at = items_svc.utcnow()
+    real_read = fleet_svc.review_hold_read
+    monkeypatch.setattr(fleet_svc, "review_hold_read",
+                        lambda item, **k: real_read(item, **{"now": at, **k}))
+
+    def answers():
+        out = []
+        for kw in ({}, {"prd_id": prd_id}, {"line_id": line_id}, {"status": "backlog"},
+                   {"repo": _REPO}, {"repo": "github.com/acme/elsewhere"}):
+            db.expunge_all()
+            out.append(collision.clusters_for_project(db, "core", **kw))
+        return out
+
+    new = answers()
+    real_list, real_ctx = items_svc.list_items, prio.context
+    monkeypatch.setattr(items_svc, "list_items",
+                        lambda *a, light=False, **k: real_list(*a, **k))
+    monkeypatch.setattr(prio, "context",
+                        lambda db_, pid, *, open_only=False, items=None:
+                        real_ctx(db_, pid, open_only=open_only))
+    # The base's readers: one project row per item for `repo=`, one agent row per hold read.
+    monkeypatch.setattr(items_svc, "project_repos", lambda db_, items: None)
+    monkeypatch.setattr(fleet_svc, "review_holder_agents", lambda db_, items: None)
+    old = answers()
+    assert new == old
+    assert new[4] != new[0] and new[5] != new[4], "`repo=` filters the fixture"
+    assert any(c.get("held_by") for c in new[0]), "the fixture holds a reservation"
+    assert any(len(c["items"]) for c in new[1]) and any(len(c["items"]) for c in new[2])
+
+
+def test_clusters_read_only_the_reviewers_a_hold_read_consults(db, monkeypatch):
+    """GRPH-3206. The reviewers are read once, and only the ones `review_claim_lapse` asks
+    for: a hold with no claim time, or one past the ceiling, is settled by the clock, and the
+    one read must not build that agent — a roster of long-gone reviewers is what
+    `propose_allocation` is bounded against (GRPH-2319, test_fleet_roster_bound).
+
+    Sabotage: drop the claim-time filter in `fleet.review_holder_agents` (every holder is
+    built)."""
+    from datetime import timedelta
+
+    from sqlalchemy import event
+
+    from app.models import Agent, Item
+    from app.services import fleet as fleet_svc
+
+    _no_code_hits(monkeypatch)
+    _, _, made = _mixed_project(db, 40, "held")
+    held = [it.id for it in made[1::10]]
+    assert len(held) == 4
+    untimed, aged, live = held[0], held[1], set(held[2:])
+    db.get(Item, untimed).review_claimed_at = None
+    db.get(Item, aged).review_claimed_at = items_svc.utcnow() - timedelta(
+        seconds=fleet_svc.review_hold_ceiling_seconds() + 60)
+    db.commit()
+    holder_of = {i: db.get(Item, i).review_claimed_by for i in held}
+    at = items_svc.utcnow()
+    real_read = fleet_svc.review_hold_read
+    monkeypatch.setattr(fleet_svc, "review_hold_read",
+                        lambda item, **k: real_read(item, **{"now": at, **k}))
+
+    def run():
+        db.expunge_all()
+        built: set[str] = set()
+
+        def _load(target, context):
+            built.add(target.id)
+
+        event.listen(Agent, "load", _load)
+        try:
+            with _statements(db) as seen:
+                out = collision.clusters_for_project(db, "core")
+        finally:
+            event.remove(Agent, "load", _load)
+        return built, [s for s in seen if "FROM agents" in s], out
+
+    built, reads, new = run()
+    reviewers = set(holder_of.values())  # the fixture's reservation holder is another read
+    assert built & reviewers == {holder_of[i] for i in live}, "only the holders consulted"
+    # Two agent statements whatever the number of holds: the reviewers, and the holder of
+    # the fixture's reservation.
+    assert len(reads) == 2, reads
+    # The same answer as one agent read per hold, lapsed holds included.
+    monkeypatch.setattr(fleet_svc, "review_holder_agents", lambda db_, items: None)
+    _, _, old = run()
+    assert new == old
+
+
+# ---- GRPH-3206: the same bounds at the `collision_clusters` CALL, not only at the service ----
+
+_REPO = "github.com/acme/app"
+
+
+def _tool_key(client, auth) -> str:
+    return client.post("/api/api-keys", json={"name": "clusters", "project_id": "core",
+                                              "scopes": ["read", "write"]},
+                       headers=auth).json()["plaintext"]
+
+
+def _tool(client, key, args=None):
+    r = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": "collision_clusters",
+                                                 "arguments": args or {}}},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    res = r.json()["result"]
+    assert not res.get("isError"), res
+    return res["structuredContent"]
+
+
+def _other_repo(db, made):
+    """Every fourth item names a repository other than the project's, so `repo=` filters."""
+    from app.models import Item, Project
+
+    db.get(Project, "core").repo_url = _REPO
+    for it in made[::4]:
+        db.get(Item, it.id).repo = "github.com/acme/elsewhere"
+    db.commit()
+
+
+def _body_reads(seen: list[str]) -> list[str]:
+    """Statements that read an item's description or evidence and are not the one batched
+    fill for the named consumers (`load_whole`: `WHERE items.id IN (...)`)."""
+    return [s for s in seen if ("items.evidence" in s or "items.description" in s)
+            and s.startswith("SELECT") and "items.id IN" not in s]
+
+
+@pytest.mark.parametrize("args", [{}, {"repo": _REPO}, {"holds": True}])
+def test_the_tool_call_query_count_does_not_grow_with_open_items(client, auth, db, monkeypatch,
+                                                                 args):
+    """GRPH-3206, at the MCP call. The service was bounded and the tool was not: it rendered
+    each member's key with `db.get(Item, i).key`, a whole-row select per item with its
+    description and evidence, and `repo=` read the project row once per item.
+
+    Sabotage: render the keys with `db.get(Item, i).key` again in `tool_collision_clusters`
+    (every case fails), or call `builds_in` without the repos read once (`repo` case fails)."""
+    _no_code_hits(monkeypatch)
+    key = _tool_key(client, auth)
+    _, _, made = _mixed_project(db, 10, "tsmall")
+    _other_repo(db, made)
+    db.close()
+    _tool(client, key, args)  # the key's first call writes its first use
+    with _statements(db) as small:
+        few = _tool(client, key, args)
+    _, _, made = _mixed_project(db, 50, "tlarge")
+    _other_repo(db, made)
+    db.close()
+    with _statements(db) as large:
+        many = _tool(client, key, args)
+    n_few = sum(len(c["items"]) for c in few["clusters"])
+    assert sum(len(c["items"]) for c in many["clusters"]) > n_few > 0
+    assert len(large) == len(small), (len(small), len(large))
+    assert _body_reads(small) == [] and _body_reads(large) == []
+    assert not [s for s in large if "FROM items" in s and "WHERE items.id = " in s]
+
+
+def test_the_tool_call_renders_the_same_keys(client, auth, db, monkeypatch):
+    """GRPH-3206. The batched key read answers what `db.get(Item, i).key` answered: every
+    member's key, in the service's order, for every scope.
+
+    Sabotage: return the stored id instead of the rendered key in `rendered_keys`."""
+    from app.models import Item
+
+    _no_code_hits(monkeypatch)
+    key = _tool_key(client, auth)
+    prd_id, line_id, made = _mixed_project(db, 18, "tkeys")
+    _other_repo(db, made)
+    for args, kw in (({}, {}), ({"repo": _REPO}, {"repo": _REPO}),
+                     ({"status": "backlog"}, {"status": "backlog"})):
+        db.expunge_all()
+        want = collision.clusters_for_project(db, "core", **kw)
+        want = [[db.get(Item, i).key for i in c["items"]] for c in want]
+        got = [c["items"] for c in _tool(client, key, args)["clusters"]]
+        assert got == want and any(got), args
+        assert all(k.split("-")[-1].isdigit() for ks in got for k in ks)
+
+
+@pytest.mark.parametrize("status", ["backlog", "next", "review", "in_progress", "done", ""])
+def test_a_status_scope_keeps_that_status_and_a_blank_one_keeps_every_item(
+        client, auth, db, monkeypatch, status):
+    """GRPH-3206. The status filter moved from the query into Python with the single load, and
+    no test read a member's status: the same-answer test above runs the same filter on both
+    of its sides. So the members are checked here against the rows themselves, at the service,
+    at the MCP tool and at the REST route. A blank status is no filter, as it is to
+    `list_items`: every item, done ones included. Compared to each row it answered nothing.
+
+    Sabotage: `pool = list(open_items)` for a named status (every open item comes back), or
+    drop `status and` from that branch (a blank status answers an empty board)."""
+    from app.models import Item
+
+    _no_code_hits(monkeypatch)
+    key = _tool_key(client, auth)
+    _, _, made = _mixed_project(db, 20, "status")
+    for it in made[5:9]:
+        db.get(Item, it.id).status = "next"
+    db.get(Item, made[9].id).status = "in_progress"
+    db.commit()
+    rows = db.query(Item).filter(Item.project_id == "core").all()
+    assert {"backlog", "next", "review", "in_progress", "done"} <= {r.status for r in rows}
+    at, keys = {r.id: r.status for r in rows}, {r.id: r.key for r in rows}
+    # The fixture's own rows are all startable but made[2], which waits on made[3]. The
+    # seeded rows beside them carry blockers of their own, so they are held to their status.
+    mine = {it.id for it in made} | {r.id for r in rows if r.title == "status done blocker"}
+    want = {i for i in mine if (not status or at[i] == status) and i != made[2].id}
+    assert want and (status or len(want) == len(mine) - 1)
+
+    def check(members, name=lambda i: i):
+        assert len(members) == len(set(members)), (status, members)
+        assert {m for m in members if m in {name(i) for i in mine}} == {name(i) for i in want}
+        said = {name(i): at[i] for i in at}
+        if status:
+            assert {said[m] for m in members} == {status}, "a member of another status"
+        else:
+            assert {said[m] for m in members} >= {"backlog", "next", "review", "in_progress",
+                                                  "done"}, "a blank status is no filter"
+
+    db.expunge_all()
+    check([i for c in collision.clusters_for_project(db, "core", status=status)
+           for i in c["items"]])
+    db.close()
+    check([k for c in _tool(client, key, {"status": status})["clusters"] for k in c["items"]],
+          name=keys.get)
+    r = client.get(f"/api/items/collision-clusters?project_id=core&status={status}",
+                   headers=auth)
+    assert r.status_code == 200, r.text
+    check([i for c in r.json()["clusters"] for i in c["items"]])

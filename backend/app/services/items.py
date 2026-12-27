@@ -705,10 +705,17 @@ def _prd_held_by_another_project(db: Session, ref: str, project_id: str) -> str 
 
 
 def list_items(db: Session, project_id: str | None = None, status: str | None = None,
-               *, open_only: bool = False) -> list[Item]:
+               *, open_only: bool = False, light: bool = False) -> list[Item]:
     """`open_only` leaves done items out in the query. A caller that keeps only open work paid
-    for every finished item's body and evidence first (GRPH-2970)."""
+    for every finished item's body and evidence first (GRPH-2970).
+
+    `light` leaves the bodies (evidence, description, bounce reason) unloaded (GRPH-3206), for
+    a caller that reads none of them. One that reads a body on some rows after all should
+    `load_whole` those rows first: reading it row by row is one select per row."""
     stmt = select(Item)
+    if light:
+        stmt = stmt.options(
+            defer(Item.evidence), defer(Item.description), defer(Item.bounce_reason))
     if project_id:
         stmt = stmt.where(Item.project_id == project_id)
     if status:
@@ -864,21 +871,39 @@ def normalize_item_repo(raw: str | None) -> str | None:
     return normalize_repo_url(raw)
 
 
-def item_repo(db: Session, item: Item) -> str | None:
+def project_repos(db: Session, items: list[Item]) -> dict[str, str | None]:
+    """`{project id: repo_url}` for the projects `items` belong to, in one statement
+    (GRPH-3206). Hand it to `builds_in` when asking for many items: without it each item
+    with no `repo` of its own reads its project row."""
+    from app.models import Project
+
+    ids = {it.project_id for it in items}
+    if not ids:
+        return {}
+    return {pid: url for pid, url in db.execute(
+        select(Project.id, Project.repo_url).where(Project.id.in_(ids)))}
+
+
+def item_repo(db: Session, item: Item,
+              project_repos: dict[str, str | None] | None = None) -> str | None:
     """The repository `item` builds in: its own, else its project's first (GRPH-2690).
 
     None when neither says: the item names none and the project never set `repo_url`.
     That is "unknown", not "no repository" — `builds_in` lets every drain take it.
+    `project_repos` is `project_repos(...)`'s answer when the caller has read it.
     """
     if item.repo:
         return item.repo
+    if project_repos is not None:
+        return project_repos.get(item.project_id) or None
     from app.models import Project
 
     project = db.get(Project, item.project_id)
     return (project.repo_url or None) if project is not None else None
 
 
-def builds_in(db: Session, item: Item, repo: str | None) -> bool:
+def builds_in(db: Session, item: Item, repo: str | None,
+              project_repos: dict[str, str | None] | None = None) -> bool:
     """Is `item` for the repository `repo`? The rule a drain pinned to `repo` claims by.
 
     No `repo` (an unpinned drain) takes every item, as before GRPH-2690. An item whose
@@ -888,8 +913,28 @@ def builds_in(db: Session, item: Item, repo: str | None) -> bool:
     if not repo:
         return True
     want = normalize_item_repo(repo)
-    have = item_repo(db, item)
+    have = item_repo(db, item, project_repos)
     return have is None or have == want
+
+
+def rendered_keys(db: Session, ids: list[str]) -> dict[str, str]:
+    """`{stored id: rendered key}` for items, one narrow statement per chunk (GRPH-3206).
+
+    A key renders from its project's CURRENT tag (PRD-13), so the tag is joined in. An id
+    that is no item is absent. For a boundary that renders many keys: `db.get(Item, id).key`
+    per id is a whole-row select each, body and evidence included, and a project read."""
+    from app import tagging
+    from app.models import Project
+
+    out: dict[str, str] = {}
+    wanted = list(dict.fromkeys(ids))
+    for start in range(0, len(wanted), _VERSION_CHUNK):
+        for stored, number, tag in db.execute(
+                select(Item.id, Item.number, Project.tag)
+                .join(Project, Project.id == Item.project_id)
+                .where(Item.id.in_(wanted[start:start + _VERSION_CHUNK]))):
+            out[stored] = tagging.render(tag, "item", number)
+    return out
 
 
 def create_item(
@@ -5251,8 +5296,10 @@ def _is_claimable(it: Item, cutoff) -> bool:
     # GRPH-2637. A live claim waiting on CI for its own push is not handed to a second
     # child. The hold ends with the lease: a holder quiet past `cutoff` is gone, and
     # keeping the item unclaimable then is how a head CI never reports stays stuck.
-    if (awaiting_own_ci(it) and it.claimed_by and it.claimed_at is not None
-            and _aware(it.claimed_at) >= cutoff):
+    # The live claim is asked first (GRPH-3206): `awaiting_own_ci` reads the evidence, and a
+    # caller that listed the items without it then paid one select per unclaimed row.
+    if (it.claimed_by and it.claimed_at is not None
+            and _aware(it.claimed_at) >= cutoff and awaiting_own_ci(it)):
         return False
     stale = it.claimed_by is not None and it.claimed_at is not None and _aware(it.claimed_at) < cutoff
     if stale:
@@ -5270,6 +5317,9 @@ def _is_claimable(it: Item, cutoff) -> bool:
 def claimable(item: Item, *, lease_seconds: int = DEFAULT_LEASE_SECONDS, now=None) -> bool:
     """Could some agent take this item right now? (GRPH-397)
 
+    Bodies read (GRPH-3206): the evidence of an item with a live claim, and the description
+    of an unclaimed line item. `claimable_bodies` names those rows for a light-listed pool.
+
     Public because the answer must be the SAME everywhere it is asked, and it was not: this
     predicate governed `claim_next`, while `clusters_for_project` decided the divvy's pool with
     its own rule — `status in ("backlog", "next")`. An item whose holder died stays
@@ -5282,6 +5332,11 @@ def claimable(item: Item, *, lease_seconds: int = DEFAULT_LEASE_SECONDS, now=Non
     """
     cutoff = (now or utcnow()) - timedelta(seconds=lease_seconds)
     return _is_claimable(item, cutoff)
+
+
+def claimable_bodies(item: Item) -> bool:
+    """Whether `claimable` may read this item's evidence or description (GRPH-3206)."""
+    return bool(item.claimed_by or item.line_id)
 
 
 def _ready_candidates(db: Session, project_id: str | None, lease_seconds: int) -> list[Item]:

@@ -176,7 +176,11 @@ def _areas_for(db: Session, items: list[Item],
     `related_items` does not list the project per item."""
     areas: dict[str, list[str]] = {}
     predicted: dict[str, bool] = {}
-    bare = [it.id for it in items if not it.touchpoints]
+    bare_items = [it for it in items if not it.touchpoints]
+    bare = [it.id for it in bare_items]
+    # A prediction reads the item's description (GRPH-3206): fill the bodies of the items that
+    # need one in one statement per chunk, not one lazy select per row.
+    items_svc.load_whole(db, bare_items)
     pool = clustering.load_pool(db, project_id, linked_to=bare) if bare else None
     index = _symbol_index(db, project_id, items)
     for it in items:
@@ -419,8 +423,24 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     from app.services import prioritization as prio
 
     # GRPH-2970: neither rule below ever keeps a done item, so the query leaves them out.
-    pool = items_svc.list_items(db, project_id=project_id, status=status,
-                                open_only=status is None)
+    # GRPH-3206: the open items are loaded ONCE, without their bodies, and the same list is
+    # the readiness context's below. It was loaded twice, bodies and all: 20% of a box's
+    # API time.
+    open_items = items_svc.list_items(db, project_id=project_id, open_only=True, light=True)
+    if status is None:
+        pool = list(open_items)
+    elif status and status != "done":
+        pool = [it for it in open_items if it.status == status]
+    else:
+        # The two answers the open items cannot give. `done` is not among them. A blank
+        # status is no filter to `list_items`, so it answers every item, done ones included;
+        # compared to each item's status here it answered an empty board.
+        pool = items_svc.list_items(db, project_id=project_id, status=status, light=True)
+    # The two named readers of a body, filled in one statement per chunk rather than one lazy
+    # select per row: `claimable` (a live claim's evidence, a line item's description) and a
+    # touch-area prediction (the description of an item with no touchpoints).
+    items_svc.load_whole(db, [it for it in pool
+                              if not it.touchpoints or items_svc.claimable_bodies(it)])
     if status is None:
         # GRPH-886: include items in `review`. Reservations are released on the way to review,
         # so what an item there still holds is `_occupy_review_globs`' answer: the paths git
@@ -446,12 +466,14 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
         # GRPH-2690 (P127 "Several repositories per project"). A drain runs in ONE checkout,
         # so it takes only the items that build in that repository (`items.builds_in`). On the
         # pool, before the partition, for the reason the PRD filter above gives.
-        pool = [it for it in pool if items_svc.builds_in(db, it, repo)]
+        # GRPH-3206: the projects' repo_url is read once, not once per item.
+        repos = items_svc.project_repos(db, pool)
+        pool = [it for it in pool if items_svc.builds_in(db, it, repo, repos)]
     # GRPH-885: filter out items with unmet dependencies. A cluster that includes a blocked
     # item is a promise the divvy cannot keep — the seed may be pinned or refused, and the
     # rest of the glob becomes the seed, skip-ahead the DAG. Withholding blocked items from
     # the pool means the partition only contains work that can actually be delegated.
-    ctx = prio.context(db, project_id, open_only=True)
+    ctx = prio.context(db, project_id, open_only=True, items=open_items)
     pool = [it for it in pool if it.status in ("in_progress", "review") or prio.ready(ctx, it)]
     areas, predicted = _areas_for(db, pool, project_id)
     from app.services import fleet as fleet_svc
@@ -462,7 +484,9 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     # reservation check run on the unsplit cluster would hold the freed siblings anyway.
     from app.services import rule_toggles
     clusters = _occupy_review_globs(clusters, pool, areas, predicted, hards, shared,
-                                    rule_toggles.review_hold_patterns(db, project_id))
+                                    rule_toggles.review_hold_patterns(db, project_id),
+                                    holders=fleet_svc.review_holder_agents(
+                                        db, [it for it in pool if it.status == "review"]))
     clusters = _with_reservations(db, clusters, project_id, lease_seconds=lease_seconds)
     by_id = {it.id: it for it in pool}
     clusters = _with_drain_order(clusters, by_id, ctx)
@@ -554,7 +578,8 @@ def _occupy_review_globs(clusters: list[dict], pool: list[Item],
                          predicted: dict[str, bool] | None = None,
                          hards: tuple[str, ...] | list[str] | None = None,
                          shared: tuple[str, ...] | list[str] = (),
-                         patterns: tuple[str, ...] | list[str] = ()) -> list[dict]:
+                         patterns: tuple[str, ...] | list[str] = (),
+                         holders: dict | None = None) -> list[dict]:
     """Take review members out of the work, and hold from their siblings only what git cannot
     merge (GRPH-886, GRPH-951, GRPH-2818, GRPH-2841).
 
@@ -580,7 +605,8 @@ def _occupy_review_globs(clusters: list[dict], pool: list[Item],
     reviews = [it.id for it in pool if it.status == "review"]
     if not reviews:
         return clusters
-    reads = {r: fleet_svc.review_hold_read(by_id[r]) for r in reviews}
+    # `holders` (GRPH-3206): the reviewers' agent rows, read once by the caller.
+    reads = {r: fleet_svc.review_hold_read(by_id[r], holders=holders) for r in reviews}
     kept = {r: [a for a in areas.get(r, []) if _held_in_review(a, hards, patterns)]
             for r in reviews}
     kept_by: dict[str, set[str]] = {}
@@ -793,8 +819,9 @@ def _unexpired(db: Session, project_id: str | None, *, now):
     if project_id:
         from app.models import Item as _Item
 
-        item_ids = {i.id for i in db.scalars(
-            _select(_Item).where(_Item.project_id == project_id)).all()}
+        # The ids only (GRPH-3206): this listed every item of the project whole, done ones
+        # and their evidence included, to keep the ids.
+        item_ids = set(db.scalars(_select(_Item.id).where(_Item.project_id == project_id)))
         out = [r for r in out if r.item_id in item_ids]
     return out
 
@@ -841,7 +868,9 @@ def holds(db: Session, project_id: str | None) -> list[dict]:
     """
     from datetime import timezone
 
-    from app.models import Agent, Item
+    from sqlalchemy import select
+
+    from app.models import Agent
     from app.services import fleet as fleet_svc
 
     now = items_svc.utcnow()
@@ -854,10 +883,15 @@ def holds(db: Session, project_id: str | None) -> list[dict]:
     # reservation on this path" from a puzzle into a sentence.
     rows = _unexpired(db, project_id, now=now)
     _blocking_rows = fleet_svc.active_reservations(db, project_id, now=now)
+    # GRPH-3206: the holders and the item keys in one read each, not one per reservation
+    # (and the item read was the whole row, description and evidence included).
+    agent_ids = {r.agent_id for r in rows if r.agent_id}
+    agents = ({a.id: a for a in db.scalars(select(Agent).where(Agent.id.in_(agent_ids)))}
+              if agent_ids else {})
+    keys = items_svc.rendered_keys(db, [r.item_id for r in rows if r.item_id])
     out: list[dict] = []
     for row in sorted(rows, key=lambda r: (r.agent_id or "", r.area or "")):
-        agent = db.get(Agent, row.agent_id) if row.agent_id else None
-        item = db.get(Item, row.item_id) if row.item_id else None
+        agent = agents.get(row.agent_id) if row.agent_id else None
         expires = row.expires_at
         if expires is not None and expires.tzinfo is None:
             expires = expires.replace(tzinfo=timezone.utc)
@@ -872,7 +906,7 @@ def holds(db: Session, project_id: str | None) -> list[dict]:
             # offline agent still EXISTS — it is simply ignored — and an operator who can see
             # the row but not that fact goes looking for a collision that is not happening.
             "blocking": any(r.id == row.id for r in _blocking_rows),
-            "item": item.key if item is not None else row.item_id,
+            "item": keys.get(row.item_id, row.item_id),
             # Declared or inferred. A predicted area is a guess about files nobody listed, and
             # an operator deciding whether a hold is legitimate needs to know which it is.
             "predicted": bool(row.predicted),
