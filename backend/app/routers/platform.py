@@ -642,6 +642,12 @@ class StackScanIn(BaseModel):
     inventory: dict | None = None
 
 
+def _require_scan_write(db: Session, key: ApiKey, project_id: str) -> None:
+    """The one write gate for recording a scan, shared by every scan-producer route."""
+    if not authz.can_write(db, key.user_id, project_id):
+        raise HTTPException(403, "write access on the project is required to record a scan")
+
+
 @router.post("/stack/scans")
 def record_stack_scan(body: StackScanIn, db: Session = Depends(get_db),
                       key: ApiKey = Depends(get_agent_key)):
@@ -660,8 +666,7 @@ def record_stack_scan(body: StackScanIn, db: Session = Depends(get_db),
     the auth + the HTTP shape. `record_scan` raises `ValueError` for a missing field or a
     summary-less finding, which is a 422 here (and nothing is stored).
     """
-    if not authz.can_write(db, key.user_id, body.project_id):
-        raise HTTPException(403, "write access on the project is required to record a scan")
+    _require_scan_write(db, key, body.project_id)
     try:
         return scans_svc.record_scan(
             db, project_id=body.project_id, scanner_id=body.scanner_id,
@@ -693,8 +698,7 @@ def scan_branch_protection(body: BranchProtectionScanIn, db: Session = Depends(g
     """
     from app.services import branch_protection as bp_svc
 
-    if not authz.can_write(db, key.user_id, body.project_id):
-        raise HTTPException(403, "write access on the project is required to record a scan")
+    _require_scan_write(db, key, body.project_id)
     try:
         return bp_svc.scan(db, body.project_id, body.scanned_sha,
                            reported_by=fleet_svc.caller_identity(None, key))
