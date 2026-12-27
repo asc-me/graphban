@@ -7,10 +7,17 @@ bounced the item for a head nobody was waiting on.
 """
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
 from app.services import fleet as fleet_svc
 from app.services import items as items_svc
 from app.services.items import COMMITTED_MARKER
-from tests.test_claim_review_not_yet import _park, _ready
+from tests.test_claim_review_not_yet import _park, _ready, _reviewer, _suite
 from tests.test_delegation import (  # noqa: F401 — fixtures
     _mcp, _ok, _stored, db, key, proj)
 from tests.test_review_needs_person_red_ci import JOBS, RUN
@@ -100,3 +107,150 @@ def test_a_red_run_on_the_older_push_does_not_bounce_even_with_the_column_moved_
     row = _stored(db, item)
     assert row.status == "review", (row.status, row.bounce_reason)
     assert not row.bounce_reason
+
+
+def _red_with(client, key, item, commit: str, detail: str) -> None:
+    _ok(_mcp(client, key, "update_item", {"id": item, "head_commit": commit}))
+    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [{
+        "kind": "attestation", "adapter": "github-actions", "commit": commit,
+        "run_ref": RUN, "branch": "gb/p95",
+        "predicates": [{"name": items_svc.CI_PREDICATE, "passed": False, "detail": detail}]}]}))
+
+
+KILLED = ("CI failed on gb/p95 at dddddddddddd — failing jobs: backend; timed out: backend "
+          "timed out after 40m — killed by its 40-minute timeout-minutes, not a test failure")
+
+
+class _Box:
+    """The drain's CI gate on the real server's rows. Only GitHub is faked: one job, stopped by
+    its timeout, red on every read (GRPH-3211)."""
+
+    LOG = ("2026-12-27T00:00:00.0Z ##[error]The job has exceeded the maximum execution time of "
+           "40 minutes\n2026-12-27T00:00:00.0Z ##[error]The operation was canceled.\n")
+
+    def __init__(self, client, key, monkeypatch, repo):
+        src = Path(__file__).resolve().parents[2] / "fleet" / "src"
+        if str(src) not in sys.path:
+            sys.path.insert(0, str(src))
+        from gbfleet import propose, until_merge, until_review
+        self.review, self.merge = until_review, until_merge
+        self.client, self.key, self.repo = client, key, repo
+        self.reruns: list = []
+        monkeypatch.setattr(propose, "_gh", self._gh)
+        monkeypatch.setattr(propose, "_pr_view", lambda *a, **k: self._done(json.dumps({
+            "statusCheckRollup": [{
+                "name": "backend", "workflowName": "CI", "conclusion": "CANCELLED",
+                "detailsUrl": "https://github.com/o/r/actions/runs/9/job/7"}]})))
+        monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", NEW, "backend"))
+
+    @staticmethod
+    def _done(out: str) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess([], 0, out, "")
+
+    def _gh(self, repo, *args, **kw):
+        if args[0] == "run":
+            self.reruns.append(args)
+        return self._done(self.LOG)
+
+    def call(self, tool, /, **args):
+        return _ok(_mcp(self.client, self.key, tool, args))
+
+    def row(self, item) -> dict:
+        row, = [r for r in self.call("search_items", status="review", fields="full")["results"]
+                if r["id"] == item]
+        return row
+
+    def drain(self, item, agent_id) -> tuple[list, list, list]:
+        """One pass of a drain that has just started: it remembers nothing of the last one."""
+        return tuple([r["id"] for r in part] for part in self.merge._ci_attested(
+            [self.row(item)], self.repo, set(), planner=self, agent_id=agent_id))
+
+
+def test_a_held_head_whose_jobs_were_only_killed_gets_its_one_rerun_then_goes_back(
+        client, key, proj, db, monkeypatch, tmp_path):
+    """GRPH-3211. Sabotage: drop `_only_killed` in `bounce_on_red_hold` and the row bounces on
+    the first red. Drop `killed` in the fleet's `review_hold` and the row reads as a person's."""
+    planner, item = _pushed_a_then_b(client, key, db)
+    r3 = _park(client, key, proj, db, planner, item)
+    box = _Box(client, key, monkeypatch, tmp_path)
+    assert box.review.review_hold_withheld(box.row(item))
+    assert not box.review.review_held_for_rerun(box.row(item))
+
+    _red_with(client, key, item, NEW, KILLED)
+
+    # Left for the drain, which can see it is not a person's; no reviewer is handed it.
+    row = box.row(item)
+    assert box.review.review_held_for_rerun(row), row.get("review_needs_person")
+    assert not box.review.review_needs_person(row)
+    assert not _ok(_mcp(client, key, "claim_review", {"agent_id": r3}))["claimed"]
+
+    assert box.drain(item, planner) == ([], [item], [])
+    assert len(box.reruns) == 1
+    assert _stored(db, item).status == "review"
+    assert box.review.review_held_for_rerun(box.row(item))  # the rerun's note does not lose it
+    assert not _ok(_mcp(client, key, "claim_review", {"agent_id": r3}))["claimed"]
+
+    # Red again at the same head: back to its author, and not rerun a second time.
+    _red_with(client, key, item, NEW, KILLED)
+    assert box.drain(item, planner) == ([], [], [item])
+    assert len(box.reruns) == 1
+    stored = _stored(db, item)
+    assert stored.status == "next"
+    assert "already rerun once at this head" in stored.bounce_reason, stored.bounce_reason
+
+
+def test_a_green_rerun_of_a_killed_head_releases_the_hold(
+        client, key, proj, db, monkeypatch, tmp_path):
+    planner, item = _pushed_a_then_b(client, key, db)
+    r3 = _park(client, key, proj, db, planner, item)
+    box = _Box(client, key, monkeypatch, tmp_path)
+    _red_with(client, key, item, NEW, KILLED)
+    assert box.drain(item, planner) == ([], [item], [])
+
+    _ok(_mcp(client, key, "update_item", {"id": item, "evidence": [_suite(NEW)]}))
+
+    assert not box.review.review_hold_withheld(box.row(item))
+    assert _ok(_mcp(client, key, "claim_review", {"agent_id": r3}))["claimed"]
+
+
+def test_a_saved_pass_whose_ci_was_only_killed_gets_its_one_rerun_then_goes_back(
+        client, key, proj, db, monkeypatch, tmp_path):
+    """The other hold: a reviewer passed the head and waits on its CI (`review_wait`)."""
+    from app.config import settings
+    planner, item = _pushed_a_then_b(client, key, db)
+    row = _stored(db, item)
+    row.evidence = items_svc.append_evidence(row.evidence, [
+        {"kind": "note", "detail": f"{items_svc.CUT_FROM_MARKER}{'e' * 40}"}])
+    db.commit()
+    monkeypatch.setattr(settings, "pr_cooldown_seconds", 600)
+    who = _reviewer(client, key, proj, db, planner, "passes")
+    assert _ok(_mcp(client, key, "claim_review", {"agent_id": who}))["claimed"]
+    _mcp(client, key, "sign_off", {"id": item, "agent_id": who, "commit": NEW, "evidence": [
+        {"kind": "test", "detail": "test_real: a live check after the release"}]})
+    assert fleet_svc.review_wait(_stored(db, item))["state"] == "waiting"
+    box = _Box(client, key, monkeypatch, tmp_path)
+    assert box.review.review_hold_withheld(box.row(item))
+
+    _red_with(client, key, item, NEW, KILLED)
+
+    assert not box.review.review_hold_withheld(box.row(item))
+    assert box.drain(item, planner) == ([], [item], [])
+    assert len(box.reruns) == 1
+
+    _red_with(client, key, item, NEW, KILLED)
+    assert box.drain(item, planner) == ([], [], [item])
+    assert len(box.reruns) == 1
+    assert _stored(db, item).status == "next"
+
+
+@pytest.mark.parametrize("real", [
+    "first failing tests: tests/test_x.py::t",
+    "no failing test named: frontend: Process completed with exit code 1."])
+def test_a_killed_job_beside_a_real_failure_still_bounces(client, key, proj, db, real):
+    """Sabotage: drop either mark in `_only_killed`. That case stays in review."""
+    planner, item = _pushed_a_then_b(client, key, db)
+    _park(client, key, proj, db, planner, item)
+
+    _red_with(client, key, item, NEW, f"{KILLED}; {real}")
+
+    assert _stored(db, item).status == "next"

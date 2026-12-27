@@ -787,3 +787,23 @@ def test_only_a_run_that_waits_between_cycles_reports_wakes(
         clock=clock, sleep=clock.sleep, source=None, cycle_wait=300.0)
     assert len(started) == 1
     assert held.as_json()["stages"]["wakes"] == []
+
+
+def test_the_ledger_source_wakes_a_drain_for_a_killed_red_on_a_held_row():
+    """GRPH-3211. The server leaves that row in review and held; a drain has to rerun the job."""
+    from tests.test_review_skipped_ci_wait import CI_WAIT, OLD, _killed_row, _row
+
+    waiting = {"id": "GRPH-7", "status": "review", "evidence": [], "head_commit": OLD}
+    for before, after in ((_row(CI_WAIT, CI_WAIT), _killed_row(CI_WAIT, CI_WAIT)),
+                          ({**waiting, "review_wait": {"state": "waiting"}}, waiting)):
+        now = [before]
+
+        class Client:
+            def call(self, tool, **kw):
+                return dict(now[0])
+
+        source = ev.LedgerSource.for_client(Client())
+        interest = ev.Interest(items={"GRPH-7"})
+        assert source.read(interest) == [] and source.read(interest) == []
+        now[0] = after
+        assert len(source.read(interest)) == 1
