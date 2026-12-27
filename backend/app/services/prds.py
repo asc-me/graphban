@@ -162,6 +162,15 @@ class DecomposeRequiresApproval(ValueError):
     """
 
 
+class DecomposeKeysUnmatched(ValueError):
+    """`create=True` with a `touchpoints` or `splits` key that matches nothing (GRPH-3189).
+
+    Filing anyway drops the caller's list without a word: the items go out with whatever
+    the graph guessed, and a child given that list cannot open a pull request for the
+    files it needs. Nothing is filed; the message names every unmatched key.
+    """
+
+
 class PrdClosed(ValueError):
     """A closed PRD was edited, reopened, or rebaselined. Terminal is terminal (GRPH-244);
     post-close work becomes a successor PRD carrying a lineage link back."""
@@ -12399,6 +12408,161 @@ def _given_evidence(paths: list[str], why: str) -> list[dict]:
     return [{"path": t, "evidence": why} for t in paths]
 
 
+#: The key forms `decompose(touchpoints=...)` accepts, named wherever a key is refused.
+TOUCHPOINT_KEY_FORMS = (
+    '"<section>" for a whole section; "<section> — <piece heading>" for one offered '
+    'piece; or "<piece heading>" alone when exactly one offered piece has that heading')
+
+
+def resolve_touchpoint_keys(overrides: dict | None, sections: list[str],
+                            pieces: dict[str, list[str]],
+                            covered: list[str] | tuple = ()) -> tuple[dict, list[dict]]:
+    """`(normalized, ignored)` for a caller's `touchpoints` map (GRPH-3189).
+
+    Each key is read as a proposed section, then as `"<section> — <piece heading>"`,
+    then as a piece heading alone when exactly one section offers a piece with that
+    heading. A matched key is rewritten to the exact section name or the full piece
+    key, so the lookups downstream see one spelling. A key that matches none of them,
+    or a bare heading two sections share, is returned in `ignored` with the reason and
+    the accepted forms — never dropped without a word. Each carries `refuses`: true
+    stops a create. A key naming a section of this PRD that is already covered, so
+    nothing is proposed for it, is named with `refuses: false` — a caller resending the
+    map it filed with is not wrong, it just has nothing left to place.
+    """
+    normalized: dict[str, list] = {}
+    ignored: list[dict] = []
+    by_section = {_section_key(s): s for s in sections}
+    known = {_section_key(s): s for s in covered}
+    by_piece: dict[str, tuple[str, str]] = {}
+    by_heading: dict[str, list[tuple[str, str]]] = {}
+    for section in sections:
+        for heading in pieces.get(section) or []:
+            by_piece.setdefault(_section_key(f"{section} — {heading}"), (section, heading))
+            by_heading.setdefault(_section_key(heading), []).append((section, heading))
+    for key, value in (overrides or {}).items():
+        want = _section_key(str(key))
+        target = None
+        if want in by_section:
+            target = by_section[want]
+        elif want in by_piece:
+            section, heading = by_piece[want]
+            target = f"{section} — {heading}"
+        elif want in by_heading:
+            owners = by_heading[want]
+            if len({s for s, _h in owners}) == 1 and len(owners) == 1:
+                section, heading = owners[0]
+                target = f"{section} — {heading}"
+            else:
+                ignored.append({
+                    "key": key,
+                    "reason": ("a piece heading offered by more than one section ("
+                               + ", ".join(dict.fromkeys(s for s, _h in owners))
+                               + "): key it as \"<section> — <piece heading>\""),
+                    "accepted": TOUCHPOINT_KEY_FORMS, "refuses": True})
+                continue
+        if target is None and want in known:
+            ignored.append({"key": key,
+                            "reason": (f"{known[want]!r} is already covered, so nothing is "
+                                       "proposed for it"),
+                            "accepted": TOUCHPOINT_KEY_FORMS, "refuses": False})
+            continue
+        if target is None:
+            ignored.append({"key": key,
+                            "reason": "names no proposed section and no offered piece",
+                            "accepted": TOUCHPOINT_KEY_FORMS, "refuses": True})
+            continue
+        if target in normalized and isinstance(normalized[target], list) and isinstance(value, list):
+            normalized[target] = list(dict.fromkeys([*normalized[target], *value]))
+        else:
+            normalized[target] = value
+    return normalized, ignored
+
+
+def _offered_headings(proposal: dict) -> list[str]:
+    """The pieces a proposal offered, remainder excluded."""
+    return [s["heading"] for s in proposal.get("sub_items") or [] if not s.get("remainder")]
+
+
+def unoffered_piece_keys(overrides: dict, proposals: list[dict]) -> list[dict]:
+    """Piece keys of `overrides` whose section offered no such piece (GRPH-3189).
+
+    A heading the section's text has is resolved before the proposals are built, but a
+    section that was not split offers no pieces, so a list keyed to one of its headings
+    would reach no item.
+    """
+    out: list[dict] = []
+    for pr in proposals:
+        offered = {_section_key(f"{pr['section']} — {h}") for h in _offered_headings(pr)}
+        prefix = f"{pr['section']} — "
+        for key in overrides:
+            if str(key).startswith(prefix) and _section_key(str(key)) not in offered:
+                out.append({"key": key,
+                            "reason": (f"{pr['section']!r} was not split, so it offers no "
+                                       "piece; key the section instead"),
+                            "accepted": TOUCHPOINT_KEY_FORMS, "refuses": True})
+    return out
+
+
+def unmatched_split_keys(splits: dict | None, proposals: list[dict],
+                         covered: list[str] | tuple = ()) -> list[dict]:
+    """Every `splits` section or heading that matches nothing offered (GRPH-3189).
+
+    A section key must name a proposed section, and each heading one of the pieces that
+    section offered (a remainder included). `_accepted_headings` alone drops either
+    without a word. `refuses` as in `resolve_touchpoint_keys`: a section of this PRD
+    that is already covered is named and does not stop a create.
+    """
+    if not isinstance(splits, dict):
+        return []
+    out: list[dict] = []
+    by_section = {_section_key(pr["section"]): pr for pr in proposals}
+    known = {_section_key(s) for s in covered}
+    for key, value in splits.items():
+        pr = by_section.get(_section_key(str(key)))
+        if pr is None:
+            if _section_key(str(key)) in known:
+                out.append({"section": key, "refuses": False,
+                            "reason": "already covered, so nothing is proposed for it"})
+            else:
+                out.append({"section": key, "reason": "names no proposed section",
+                            "refuses": True})
+            continue
+        offered = [s["heading"] for s in pr.get("sub_items") or []]
+        if not offered:
+            out.append({"section": key, "refuses": True,
+                        "reason": "this section was not split, so it offers no pieces"})
+            continue
+        if not isinstance(value, list):
+            out.append({"section": key, "reason": "the value is not a list of piece headings",
+                        "offered": offered, "refuses": True})
+            continue
+        keys = {_section_key(h) for h in offered}
+        for heading in value:
+            if not isinstance(heading, str) or _section_key(heading) not in keys:
+                out.append({"section": key, "heading": heading,
+                            "reason": "names no piece this section offered",
+                            "offered": offered, "refuses": True})
+    return out
+
+
+def _unmatched_keys_message(tp_ignored: list[dict], split_ignored: list[dict]) -> str:
+    tp_ignored = [e for e in tp_ignored if e.get("refuses")]
+    split_ignored = [e for e in split_ignored if e.get("refuses")]
+    parts = []
+    if tp_ignored:
+        parts.append("touchpoints keys that match nothing: "
+                     + "; ".join(f"{e['key']!r} ({e['reason']})" for e in tp_ignored)
+                     + f". Accepted key forms: {TOUCHPOINT_KEY_FORMS}")
+    if split_ignored:
+        parts.append("splits entries that match nothing: " + "; ".join(
+            (f"{e['section']!r} — {e['heading']!r}" if "heading" in e else repr(e["section"]))
+            + f" ({e['reason']})" for e in split_ignored))
+    return ("create=true filed nothing: " + ". ".join(parts)
+            + ". Fix the keys (a dry run names them under `touchpoints_ignored` and "
+              "`splits_ignored`) and send it again.")
+
+
+
 def _inherited_evidence(paths: list[str], section_evidence: list[dict]) -> list[dict]:
     """The section's own evidence for the paths a piece borrowed from it.
 
@@ -15123,7 +15287,12 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # Touchpoints first, so an edge can follow what a section CREATES (GRPH-1957). A
     # section the caller typed paths for is not read as a creator: its list says nothing
     # about what it makes.
-    overrides = touchpoints or {}
+    # GRPH-3189. Every key is matched to a proposed section or an offered piece, or named
+    # in `touchpoints_ignored`; a bare piece heading one piece has is that piece's key.
+    overrides, touchpoints_ignored = resolve_touchpoint_keys(
+        touchpoints if isinstance(touchpoints, dict) else None, wanted,
+        {s: [h for h, _b in section_pieces(own_acceptance_split(filed_text[s][1])[1])[1]]
+         for s in wanted}, list(by_name))
     section_evidence: dict[str, list[dict]] = {
         s: propose_touchpoints(db, prd, s, bodies.get(s, "").strip()) for s in wanted}
     clock = _lap("touchpoints", clock)
@@ -15958,12 +16127,17 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # The scan after the section loop for UI nothing was filed for. Its own phase: booked
     # to `design` it read as the per-section design lookups being slow.
     clock = _lap("ui_scan", clock)
+    touchpoints_ignored = [*touchpoints_ignored, *unoffered_piece_keys(overrides, proposals)]
+    splits_ignored = unmatched_split_keys(splits, proposals, list(by_name))
     if create:
         if prd.status != "approved":
             raise DecomposeRequiresApproval(
                 f"create=true files tasks; that needs approved, which the grill earns — "
                 f"this PRD is {prd.status}. Dry-run (create=false) still proposes."
             )
+        if any(e.get("refuses") for e in (*touchpoints_ignored, *splits_ignored)):
+            raise DecomposeKeysUnmatched(
+                _unmatched_keys_message(touchpoints_ignored, splits_ignored))
         with _filing(db) as after_commit:
             behaviour_ids: dict[str, list[str]] = {}
             unfiled_pieces = []
@@ -16219,7 +16393,10 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
             "ui_skipped": ui_skipped, "ui_without_design": ui_without_design,
             "split_remainders": split_remainders, "unfiled_pieces": unfiled_pieces,
             "links": links, "link_cycles": link_cycles, "links_skipped": links_skipped,
-            "walk_clauses": walks, "walk_item": walk_item, "superseded": superseded}
+            "walk_clauses": walks, "walk_item": walk_item, "superseded": superseded,
+            # GRPH-3189. Caller keys that matched nothing. Empty means every key landed;
+            # an entry with `refuses: true` is one a create refuses for.
+            "touchpoints_ignored": touchpoints_ignored, "splits_ignored": splits_ignored}
 
 
 # Diagram citations (GRPH-P2 Citations, GRPH-2705).
