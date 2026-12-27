@@ -1319,6 +1319,15 @@ a clean replay (`clean-rebase` in the merge's `checked`). It merges on `suite_gr
 new head with no new review. A conflict, a resolution a child wrote, or an edit pushed with
 the rebase gives a different tree, and that head needs review again.
 
+After a merge, the drain replays each open sibling branch that shares a file with it. A
+replay drops merge commits, so a conflict a child resolved by merging the trunk would come
+back after every later merge. When the replay conflicts, or would drop a change held only in
+a merge commit, the drain merges the trunk into the recorded head instead and pushes that if
+it is clean (GRPH-3216). The merged head follows the rule above: `suite_green` on it, and no
+new review when the sign-off attests the head before it. Only a branch that conflicts under
+the merge too goes to a child. The note it gets carries both items' acceptance as read in
+full; an item that could not be read is said to be not read, not to have no acceptance.
+
 A rebase that conflicted goes to a child (a sibling rebase, GRPH-2842) or back to the
 builder (the Merger's bounce of a signed-off PR). When the item is in review again, the
 drain writes one `recheck` evidence entry for its head: the hunks of that head that differ

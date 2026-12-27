@@ -11,7 +11,10 @@ check -> the live-child test fails; put the remote in front of the base again
 rebase as acted on, or drop its note -> the failed-rebase test fails; forget the head this
 run pushed -> the second-merge test fails; settle a rebase whose item write was refused
 (GRPH-2899) -> the refused-handoff and refused-note tests fail; drop the loop's own
-`settle_owed` call -> the refused-write loop test fails.
+`settle_owed` call -> the refused-write loop test fails. GRPH-3216: hand off on the replay's
+conflict without trying the merge -> the merge-commit tests fail; hand the listing row to the
+note instead of the item read in full -> the acceptance tests fail; drop the
+`_merges_hold_changes` check -> the merge-commit edit test fails.
 """
 from __future__ import annotations
 
@@ -92,6 +95,13 @@ def _row(item="SIB-1", branch="gb/sib", status="review", evidence=None, desc="")
             "evidence": evidence or [], "description": desc}
 
 
+def _listed(**kw) -> dict:
+    """The row as the board lists it: no description (GRPH-3216)."""
+    row = _row(**kw)
+    del row["description"]
+    return row
+
+
 def _merged(commit: str, item="MRG-1"):
     return {item: SimpleNamespace(ok=True, commit=commit)}
 
@@ -145,11 +155,11 @@ def test_a_conflict_pushes_nothing_and_goes_to_a_child_with_the_hunks(tmp_path):
     _, repo = _setup(tmp_path)
     old = _sibling(repo, "gb/sib", "shared.txt", _edit({5: "sibling side\n"}))
     sha = _merge_to_main(repo, "shared.txt", _edit({5: "merged side\n"}))
-    planner = _Planner({"MRG-1": {"id": "MRG-1",
-                                  "description": "x\n## Acceptance\n- merged keeps A\n"}})
-    row = _row(desc="y\n## Acceptance\n- sibling keeps B\n\n---\ncontext")
+    planner = _Planner({
+        "MRG-1": {"id": "MRG-1", "description": "x\n## Acceptance\n- merged keeps A\n"},
+        "SIB-1": _row(desc="y\n## Acceptance\n- sibling keeps B\n\n---\ncontext")})
 
-    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[row])
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_listed()])
 
     assert [g.outcome for g in got] == [ur.REBASE_CONFLICT]
     assert got[0].files == ("shared.txt",)
@@ -766,3 +776,183 @@ def test_a_write_refused_the_same_way_every_pass_is_logged_once(tmp_path, monkey
     assert events.count("sibling_rebase_unrecorded") == 1 and state.owed
     _passes(planner, repo, sha, state, 1)
     assert planner.details["SIB-1"]["status"] == "next" and state.owed == {}
+
+
+# ---- a conflict the branch already resolved in a merge commit (GRPH-3216) -------------------
+
+RESOLVED = {5: "both sides\n"}
+
+
+def _resolved_by_merge(tmp_path, resolution=None) -> tuple[Path, Path, str]:
+    """A sibling that conflicted with a first merge and whose child merged the trunk."""
+    remote, repo = _setup(tmp_path)
+    _sibling(repo, "gb/sib", "shared.txt", _edit({5: "sibling side\n"}))
+    _merge_to_main(repo, "shared.txt", _edit({5: "merged side\n"}))
+    git(repo, "checkout", "-q", "-b", "gb/sib", "origin/gb/sib")
+    assert subprocess.run(["git", *_CFG, "merge", "-q", "origin/main"], cwd=repo,
+                          capture_output=True).returncode != 0
+    (repo / "shared.txt").write_text(_edit(resolution or RESOLVED))
+    git(repo, "commit", "-q", "-am", "merge the trunk")
+    head = git(repo, "rev-parse", "HEAD")
+    git(repo, "push", "-q", "origin", "gb/sib")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "branch", "-q", "-D", "gb/sib")
+    return remote, repo, head
+
+
+def _is_ancestor(repo: Path, old: str, new: str) -> bool:
+    return subprocess.run(["git", "merge-base", "--is-ancestor", old, new],
+                          cwd=repo).returncode == 0
+
+
+def test_a_conflict_resolved_in_a_merge_commit_is_not_handed_to_a_child_again(tmp_path):
+    from gbfleet import propose
+
+    _, repo, old = _resolved_by_merge(tmp_path)
+    sha = _merge_to_main(repo, "shared.txt", _edit({5: "merged side\n", 15: "later\n"}))
+    # The premise: a plain replay of that head conflicts on what the merge commit resolved.
+    git(repo, "checkout", "-q", "--detach", old)
+    assert subprocess.run(["git", *_CFG, "rebase", "origin/main"], cwd=repo,
+                          capture_output=True).returncode != 0
+    git(repo, "rebase", "--abort")
+    git(repo, "checkout", "-q", "main")
+    planner = _Planner()
+
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_listed()])
+
+    assert [g.outcome for g in got] == [ur.REBASE_CLEAN]
+    tip = _remote_tip(repo, "gb/sib")
+    assert tip == got[0].head != old
+    # A fast-forward of the branch that carries the merge and keeps the resolution.
+    assert _is_ancestor(repo, old, tip) and _is_ancestor(repo, sha, tip)
+    assert git(repo, "show", f"{tip}:shared.txt") + "\n" == _edit({**RESOLVED, 15: "later\n"})
+    # As after a clean replay: a new head to run CI on, no status change, no conflict note.
+    (update,) = planner.updates()
+    note = update["evidence"][0]["detail"]
+    assert "status" not in update and ur.REBASE_CONFLICT_MARK not in note
+    assert f"gbfleet: head is {tip}" in note and "CI runs on the new head" in note
+    assert "merged origin/main into gb/sib" in note and "every commit replayed" not in note
+    # A sign-off of the head before it carries over by the rule for a clean replay, and one
+    # of an earlier head (before the child's resolution) does not.
+    assert propose.replays_clean(repo, old, tip, "origin/main")
+    assert not propose.replays_clean(repo, f"{old}^1", tip, "origin/main")
+
+
+def test_a_branch_that_conflicts_under_a_replay_and_a_merge_goes_to_a_child(tmp_path):
+    """The branch resolved line 5; the new merge changes line 12 against it."""
+    _, repo, old = _resolved_by_merge(tmp_path, {**RESOLVED, 12: "sibling twelve\n"})
+    sha = _merge_to_main(repo, "shared.txt", _edit({5: "merged side\n", 12: "merged twelve\n"}))
+    planner = _Planner()
+
+    got = ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_listed()])
+
+    assert [g.outcome for g in got] == [ur.REBASE_CONFLICT]
+    assert got[0].files == ("shared.txt",) and _remote_tip(repo, "gb/sib") == old
+    # The hunk still open is quoted, and the one the branch resolved is not a conflict.
+    assert "sibling twelve" in got[0].hunks and "merged twelve" in got[0].hunks
+    assert "sibling side" not in got[0].hunks
+    (update,) = planner.updates()
+    assert update["status"] == "next"
+    note = update["evidence"][0]["detail"]
+    assert got[0].hunks in note and "Conflicting files: shared.txt" in note
+    assert ur.conflicted_from({"evidence": update["evidence"]}) == (old, 0)
+
+
+def test_an_edit_made_only_in_a_merge_commit_is_not_dropped_by_a_clean_replay(tmp_path):
+    """The replay reports no conflict and loses the edit, so the merge is what is pushed."""
+    _, repo = _setup(tmp_path)
+    _sibling(repo, "gb/sib", "shared.txt", _edit({18: "sibling change\n"}))
+    _merge_to_main(repo, "shared.txt", _edit({2: "first merge\n"}))
+    git(repo, "checkout", "-q", "-b", "gb/sib", "origin/gb/sib")
+    git(repo, "merge", "-q", "--no-commit", "origin/main")
+    (repo / "other.txt").write_text("fixed in the merge\n")
+    git(repo, "commit", "-q", "-am", "merge the trunk and fix what it broke")
+    git(repo, "push", "-q", "origin", "gb/sib")
+    git(repo, "checkout", "-q", "main")
+    sha = _merge_to_main(repo, "shared.txt", _edit({2: "first merge\n", 9: "second\n"}))
+
+    got = ur.rebase_siblings(_Planner(), repo, BASE, _merged(sha), rows=[_listed()])
+
+    assert [g.outcome for g in got] == [ur.REBASE_CLEAN]
+    assert "drops changes" in got[0].reason
+    assert git(repo, "show", f"{_remote_tip(repo, 'gb/sib')}:other.txt") == "fixed in the merge"
+
+
+def test_a_merged_head_is_not_pushed_over_a_branch_someone_else_moved(tmp_path):
+    """The remote moves between the read and the push. The merge is refused by the lease,
+    also when the branch was moved back, where a plain push would be a fast-forward."""
+    for n, back in enumerate((False, True)):
+        (tmp_path / str(n)).mkdir()
+        _, repo, old = _resolved_by_merge(tmp_path / str(n))
+        _merge_to_main(repo, "shared.txt", _edit({5: "merged side\n", 15: "later\n"}))
+        if back:
+            moved = git(repo, "rev-parse", f"{old}^1")
+        else:
+            git(repo, "checkout", "-q", "--detach", old)
+            moved = _write(repo, "other.txt", "elsewhere\n", "else")
+            git(repo, "checkout", "-q", "main")
+        git(repo, "push", "-q", "-f", "origin", f"{moved}:refs/heads/gb/sib")
+
+        outcome, _, _, _, why = ur.rebase_branch(repo, "gb/sib", "origin/main", old)
+
+        assert outcome == ur.REBASE_MOVED and "moved by someone else" in why
+        assert _remote_tip(repo, "gb/sib") == moved
+
+
+# ---- the acceptance the handoff prints (GRPH-3216) ------------------------------------------
+
+def _handoff_note(tmp_path, planner) -> str:
+    repo, _, sha = _conflicted(tmp_path)
+    ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_listed()])
+    (update,) = planner.updates()
+    return update["evidence"][0]["detail"]
+
+
+def test_the_handoff_says_none_written_only_for_an_item_read_in_full(tmp_path):
+    note = _handoff_note(tmp_path, _Planner({
+        "SIB-1": _row(desc="Do the thing."), "MRG-1": _row("MRG-1", desc="")}))
+
+    assert f"SIB-1's acceptance:\n{ur.ACCEPTANCE_NONE}" in note
+    assert f"MRG-1's acceptance:\n{ur.ACCEPTANCE_NONE}" in note
+    assert ur.ACCEPTANCE_UNREAD not in note
+
+
+def test_an_item_that_could_not_be_read_is_not_said_to_have_no_acceptance(tmp_path):
+    from gbfleet.client import ServerUnreachable
+
+    class _Unread(_Planner):
+        def call(self, name, **kw):
+            if name == "get_item_details":
+                raise ServerUnreachable("no reply", tool=name)
+            return super().call(name, **kw)
+
+    note = _handoff_note(tmp_path, _Unread())
+
+    assert f"SIB-1's acceptance:\n{ur.ACCEPTANCE_UNREAD}" in note
+    assert f"MRG-1's acceptance:\n{ur.ACCEPTANCE_UNREAD}" in note
+    assert ur.ACCEPTANCE_NONE not in note
+
+
+def test_an_owed_handoff_carries_the_acceptance_read_when_it_is_written(tmp_path):
+    repo, _, sha = _conflicted(tmp_path)
+    planner = _Board(_row(desc="## Acceptance\n- sibling keeps B\n"))
+    state = ur.RebaseState()
+
+    for _ in range(2):
+        ur.rebase_siblings(planner, repo, BASE, _merged(sha), rows=[_listed()], state=state)
+
+    (note,) = _details(planner)
+    assert "SIB-1's acceptance:\n- sibling keeps B" in note
+    assert f"MRG-1's acceptance:\n{ur.ACCEPTANCE_UNREAD}" in note
+
+
+def test_acceptance_is_found_in_each_shape_the_server_reads():
+    for opening in ("## Acceptance", "### Acceptance criteria", "## Acceptance (D3)",
+                    "**Acceptance:**", "**Acceptance**", "__Acceptance.__", "Acceptance:",
+                    "**Acceptance (D3):**", "## Tests"):
+        text = f"Intro on acceptance in general.\n\n{opening}\n- one\n- two\n\n## Notes\nx"
+        assert ur.acceptance_of({"description": text}) == "- one\n- two", opening
+    assert ur.acceptance_of({"description": "The acceptance is not written yet."}) == ""
+    assert ur.acceptance_of({"description": "## Tests that broke\n- one"}) == ""
+    both = "Acceptance: see below.\n\n## Tests\n- t\n\n## Acceptance\n- real\n"
+    assert ur.acceptance_of({"description": both}) == "- real"

@@ -420,6 +420,34 @@ def test_a_clean_rebase_of_a_signed_off_item_merges_on_green_at_the_new_head(tmp
     assert "pr merge" in forge.verbs()
 
 
+def test_a_trunk_merge_of_a_signed_off_head_needs_green_and_no_new_review(tmp_path, gh):
+    """GRPH-3216: the drain merged the trunk into the branch, because a replay drops the
+    resolution its merge commit holds. The head needs `suite_green`, and the sign-off covers
+    it when it attests the head before it, not one from before the child's resolution."""
+    from tests.test_propose import MERGE_OID, _Forge, _only_gh
+    from tests.test_sibling_rebase import _resolved_by_merge
+
+    _, repo, reviewed = _resolved_by_merge(tmp_path)
+    _merge_to_main(repo, "shared.txt", _edit({5: "merged side\n", 15: "later\n"}))
+    outcome, head, *_ = ur.rebase_branch(repo, "gb/sib", BASE, reviewed)
+    assert outcome == ur.REBASE_CLEAN and head != reviewed
+    forge = _Forge(draft=False, head=head)
+    gh(_only_gh(forge))
+
+    def merge(signed, green):
+        return propose_mod.merge(repo, "SA-417", "gb/sib", reviewed=signed, green=green,
+                                 paths=["shared.txt"])
+
+    assert not merge(reviewed, {reviewed}).ok
+    earlier = merge(git(repo, "rev-parse", f"{reviewed}^1"), {head})
+    assert not earlier.ok and earlier.rereview
+    assert "pr merge" not in forge.verbs()
+
+    got = merge(reviewed, {head})
+    assert got.ok and got.commit == MERGE_OID and not got.rereview
+    assert propose_mod.CLEAN_REBASE in got.checked and "ci=suite_green" in got.checked
+
+
 def test_a_rebase_that_was_resolved_by_hand_still_needs_review(tmp_path, gh):
     """The control: the sign-off does not attest a head a child wrote part of."""
     from tests.test_propose import _Forge, _only_gh
