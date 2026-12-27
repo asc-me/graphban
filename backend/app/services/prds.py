@@ -6793,6 +6793,28 @@ def _mention_cues_of(text: str) -> tuple[tuple[int, str], ...]:
 
 #: A blank line: the end of a paragraph, list block or heading block.
 _PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
+#: The end of a sentence inside a paragraph: a stop, then a capital or a backtick. A
+#: bullet after a stop starts a sentence only with a capital: "Reads these files." over
+#: a list of backticked paths is one statement.
+_PATH_SENTENCE_BREAK = re.compile(
+    r"(?<!\be\.g)(?<!\bi\.e)[.!?](?:\s+(?=[A-Z`])|[ \t]*\n[ \t]*(?:[-*+]|\d+[.)])[ \t]+(?=[A-Z]))")
+#: "(for example `backend/tests/shard_weights.json`, docs indexes)": P143 says what kind
+#: of file it means. The aside is an illustration, not a file the section changes.
+_EXAMPLE_ASIDE = re.compile(r"\(\s*(?:for example|for instance|e\.g\.|such as)", re.IGNORECASE)
+#: "read through `publish_enabled` in `box_push.py`": the file does the reading.
+_READ_THROUGH = re.compile(r"read\s+(?:through|via|by)\b", re.IGNORECASE)
+
+
+def _is_the_reader(between: str, sentence: str) -> bool:
+    """Whether a path is what something is read THROUGH, not what is read (GRPH-3183).
+
+    `between` runs from the read verb to the path. "Read by the loader from `x.yaml`" and
+    "read by the scanner: `a/x.py`" still name what is read, and a sentence that says
+    nothing changes keeps the path a read.
+    """
+    return (_READ_THROUGH.match(between) is not None
+            and ":" not in between and not re.search(r"\bfrom\b", between, re.IGNORECASE)
+            and not _NO_NEW_STORAGE.search(sentence))
 
 
 def _mention_role(text: str, needle: str, paragraph: bool = False) -> str:
@@ -6809,8 +6831,13 @@ def _mention_role(text: str, needle: str, paragraph: bool = False) -> str:
     `CLAUDE.md`, `.cursorrules` and `CONTRIBUTING.md` all defaulted to write and came
     back as the section's only touchpoints — the symptom this item was filed for.
 
-    `paragraph=True` stops the reach at a blank line: only a verb in the mention's own
-    paragraph sets its role (GRPH-2183). That is the scope for a repository path the
+    `paragraph=True` stops the reach at a blank line or at the end of a sentence: only a
+    verb in the mention's own sentence sets its role (GRPH-2183, GRPH-3183). P155's S2 says
+    a switch is "read through `publish_enabled` in `box_push.py`. It is a new column … in
+    `backend/app/models/__init__.py`", and that "read" made the model, the migrations
+    directory and the settings panel reads. A path something is read through is not one
+    either (`_is_the_reader`). A path given only as an example, "(for example `x`)", is
+    not work, so it counts as a read (`_EXAMPLE_ASIDE`). That is the scope for a repository path the
     section writes out in full. P111's D1 says "the non-empty-read check" in a bullet
     of its preamble and D2 says "Files are read, never built" — both about the files
     the tool reads in a user's repo — and every piece's "Fixture: `cli/tests/fixtures/go/`"
@@ -6826,7 +6853,8 @@ def _mention_role(text: str, needle: str, paragraph: bool = False) -> str:
     if needle_l not in low:
         return ""
     cues = _mention_cues_of(raw)
-    breaks = [m.end() for m in _PARAGRAPH_BREAK.finditer(raw)] if paragraph else []
+    breaks = sorted(m.end() for pattern in (_PARAGRAPH_BREAK, _PATH_SENTENCE_BREAK)
+                    for m in pattern.finditer(raw)) if paragraph else []
     # GRPH-2024. A verb inside a parenthetical is the aside's, not the sentence's: P105's
     # S1 says "(…, calibration it was read under) is shared by every job, with its model
     # in `backend/app/models/__init__.py`", and that "read" made every path after it a read.
@@ -6841,12 +6869,21 @@ def _mention_role(text: str, needle: str, paragraph: bool = False) -> str:
         before_ok = i == 0 or not low[i - 1].isalnum()
         after_ok = after >= len(low) or not low[after].isalnum()
         if before_ok and after_ok:
+            if paragraph and any(a < i < b and _EXAMPLE_ASIDE.match(raw, a)
+                                 for a, b in asides):
+                roles.append("read")
+                start = after
+                continue
             role = "write"
             floor = max((b for b in breaks if b <= i), default=0)
             for pos, kind in cues:
                 if pos >= i:
                     break
                 if pos < floor or any(a <= pos < b <= i for a, b in asides):
+                    continue
+                if paragraph and kind == "read" and _is_the_reader(
+                        raw[pos:i], raw[floor:min((b for b in breaks if b > i),
+                                                  default=len(raw))]):
                     continue
                 role = kind
             roles.append(role)
@@ -6860,7 +6897,7 @@ def _is_read_only_path(text: str, path: str, outright: bool = False) -> bool:
     """True when the section names `path` (or its file name) only as something it reads.
 
     `outright`: the section writes `path` out in full, so only a read verb in the same
-    paragraph as each mention makes it a read (GRPH-2183).
+    sentence as each mention makes it a read (GRPH-2183, GRPH-3183).
     """
     role = _mention_role(text, path, paragraph=outright)
     if outright:
@@ -7850,6 +7887,38 @@ _BACKTICKED_VALUE = re.compile(
     re.IGNORECASE)
 
 
+#: Two or more backticked bare names written as one list, each with an optional aside:
+#: "`id`, `path` (the component's directory), `head_sha` and `categories`".
+_NAME_LIST = re.compile(
+    r"`\w+`(?:\s*\([^()\n]*\))?"
+    r"(?:(?:\s*,\s*(?:and\s+|or\s+)?|\s+(?:and|or)\s+)`\w+`(?:\s*\([^()\n]*\))?)+")
+#: Keys every record has. A name listed beside one is a key of the same record.
+_RECORD_KEYS = frozenset({"id", "path", "name", "label", "title", "kind", "type", "state",
+                          "status"})
+#: What follows a list of keys when the sentence says what their values are.
+_EMPTY_VALUES = re.compile(
+    r"\s+(?:is|are|stays?|remains?)\s+(?:always\s+)?(?:an?\s+)?"
+    r"(?:empty|null)\b", re.IGNORECASE)
+
+
+def _only_a_record_key(text: str, token: str) -> bool:
+    """Whether every backticked mention of `token` lists it as a key of a record (GRPH-3183).
+
+    P155's S1 gives each component "`id`, `path` (the component's directory), `head_sha`
+    and `categories`", and says "`hosts`, `edges` and `empties` are empty arrays". Those
+    are keys of the document it builds. They are not `PullRequest.head_sha`, a field of an
+    unrelated class, and not `web/src/features/code/canvas/edges.ts`.
+    """
+    prose = _FENCED_BLOCK.sub(" ", text or "")
+    spans = [m.start() for m in re.finditer(rf"`{re.escape(token)}`", prose)]
+    keyed: list[tuple[int, int]] = []
+    for m in _NAME_LIST.finditer(prose):
+        names = {n.lower() for n in re.findall(r"`(\w+)`", _PAREN_ASIDE.sub(" ", m.group(0)))}
+        if (names - {token.lower()}) & _RECORD_KEYS or _EMPTY_VALUES.match(prose, m.end()):
+            keyed.append((m.start(), m.end()))
+    return bool(spans) and all(any(a <= at < b for a, b in keyed) for at in spans)
+
+
 def _names_home_of(text: str, path: str, word: str) -> bool:
     """Whether `text` names a directory `path` sits in, other than a generic root (GRPH-2028).
 
@@ -8506,8 +8575,13 @@ def _resolve_named_things(nodes, text: str, edges=None,
                                     f"for `{migration}` names `{table}.{low}`, a column of "
                                     "the model this file defines")
                         continue
-            tier, hits = 0, symbols.get(low, []) or defined_in(low, plain) or [
-                p for p in member_files(token) if not plain]
+            tier, hits = 0, symbols.get(low, []) or defined_in(low, plain)
+            if not hits and _only_a_record_key(text, token):
+                # GRPH-3183. A key of a document the section describes is not another
+                # class's field, and not the file of that name.
+                continue
+            if not hits:
+                hits = [p for p in member_files(token) if not plain]
             if not hits:
                 tier, hits = 1, sorted(set(stems.get(low, [])))
                 if plain and len({_dir_of(p) for p in hits if not _definition_rank(p)}) > 1:
@@ -14036,6 +14110,79 @@ def _state_in(text: str, token: str) -> re.Match | None:
     return re.search(rf"(?<![A-Za-z0-9]){inner}(?![A-Za-z0-9])", text or "", re.IGNORECASE)
 
 
+#: "The sender lives beside the builder in a new `services/stack_publish.py`."
+_BESIDE_THE_MAKER = re.compile(
+    r"\b(?:beside|alongside|next\s+to|together\s+with)\s+the\s+([a-z]+(?:er|or))\s+in\s+"
+    r"(?:(?:an?|the)\s+)?(?:(?:same|new)\s+)*(?:(?:file|module)\s+)?`([^`\s]+/[^`\s]+)`",
+    re.IGNORECASE)
+
+
+#: What may number a heading: "3. ", "S1. ", "D4: ".
+_SECTION_LABEL = re.compile(r"^\s*(?:[A-Z]{1,2}\d+|\d+(?:\.\d+)*)[.):]\s+")
+
+
+def _maker_nouns(heading: str) -> set[str]:
+    """What a heading's opening verb makes its section: "Build the report" → `builder`."""
+    words = re.findall(r"[a-z]+", _SECTION_LABEL.sub("", heading or "").lower())
+    if len(words) < 2 or len(words[0]) < 3:
+        return set()
+    verb = words[0]
+    stem = verb[:-1] if verb[-1] in "ey" else verb
+    if verb.endswith("y"):
+        return {f"{verb}er", f"{stem}ier"}
+    return {f"{stem}er", f"{stem}or", f"{stem}{stem[-1]}er"}
+
+
+def propose_colocated_links(
+    order: list[str], texts: dict[str, str], evidence: dict[str, list[dict]],
+    proposed: set[str], existing: list[dict], no_acceptance=frozenset(),
+) -> list[dict]:
+    """A section that puts its code in the file of what another section makes (GRPH-3183).
+
+    P155's S2 says "The sender lives beside the builder in a new `…/stack_publish.py`", and
+    S1 is "Build the report". The builder is what S1 makes, so S1 creates the file and S2
+    depends on it. Only a sentence that says where the thing lives counts: "the builder"
+    alone is as likely a person. A noun two headings could mean says nothing.
+
+    `evidence` is changed in place: the file moves to the section that makes it, and the
+    dependent keeps it with `create: false` and `created_by`.
+    """
+    makers = {s: _maker_nouns(s) for s in order}
+    seen = {(e["section"], e["depends_on"]) for e in existing}
+    edges: list[dict] = []
+    for dep in order:
+        if dep not in proposed:
+            continue
+        for match in _BESIDE_THE_MAKER.finditer(texts.get(dep, "")):
+            noun, path = match.group(1).lower(), match.group(2)
+            targets = [s for s in order if noun in makers[s]]
+            if len(targets) != 1 or targets[0] == dep or targets[0] in no_acceptance:
+                continue
+            target = targets[0]
+            mine = next((e for e in evidence.get(dep, []) if e["path"] == path), None)
+            if mine is not None and target in evidence:
+                if not any(e["path"] == path for e in evidence[target]):
+                    evidence[target].append({
+                        "path": path, "create": mine["create"],
+                        "evidence": (f'"{dep}" says its code lives beside the {noun} in '
+                                     f"`{path}`, and this section makes the {noun}")})
+                if mine["create"]:
+                    mine["create"] = False
+                    mine["created_by"] = target
+                    said = mine["evidence"].removesuffix("; the section creates it")
+                    mine["evidence"] = f'{said}; "{target}" creates it'
+            if (dep, target) in seen:
+                continue
+            seen.add((dep, target))
+            edge = {"section": dep, "depends_on": target,
+                    "why": f'lives beside the {noun}, which "{target}" makes, in `{path}`',
+                    "matched": match.group(0), "reference": "same_file", "inferred": True}
+            if target not in proposed:
+                edge["existing"] = True
+            edges.append(edge)
+    return edges
+
+
 def propose_vocabulary_links(
     order: list[str], bodies: dict[str, str], proposed: set[str],
     existing: list[dict], no_acceptance=frozenset(),
@@ -14984,11 +15131,13 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     unowned_creates: list[dict] = []
     creation_texts = {
         s: "\n".join([bodies.get(s, ""), *combined.get(s, [])]) for s in wanted}
+    untyped = {
+        s: ev for s, ev in section_evidence.items()
+        if not [t for t in (overrides.get(s) or []) if isinstance(t, str) and t.strip()]}
     edges = [*edges, *propose_creation_links(
-        universe,
-        {s: ev for s, ev in section_evidence.items()
-         if not [t for t in (overrides.get(s) or []) if isinstance(t, str) and t.strip()]},
-        creation_texts, edges, clauseless, unowned_creates)]
+        universe, untyped, creation_texts, edges, clauseless, unowned_creates)]
+    edges = [*edges, *propose_colocated_links(
+        universe, bodies, untyped, set(wanted), edges, clauseless)]
     # GRPH-2681. A first section that introduces a named thing every later section acts on
     # ("A Mermaid diagram is a fenced block") is what those sections depend on, even when
     # none names its heading or a record it defines.
