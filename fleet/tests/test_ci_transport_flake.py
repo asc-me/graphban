@@ -11,6 +11,9 @@ drop `rerun=killed_rerun` from the bounce and `test_red_again_after_the_rerun_..
 `_killed_rerun_record` skip the item's notes and the restart test fails; drop the `returncode`
 check in `killed_red_jobs` and the unread-log test fails.
 
+GRPH-3212: drop `skip=` in `transport_flake_jobs` and the suite-beside-the-gate tests fail; list a
+skipped job instead of leaving it out and the gate-alone test fails.
+
 GRPH-3213: the builder-blocked path takes the same rerun. Sabotage: drop the rerun calls in
 `_apply_builder_ci_blockers` and `test_a_builder_blocked_killed_or_flaked_head_...` fails.
 """
@@ -111,14 +114,93 @@ def test_a_signed_off_item_does_not_take_the_base_merge(monkeypatch, tmp_path):
     assert "signed off at 219565d5aaaa"[:20] in wave.behind_clean["gb/x"]
 
 
+# GRPH-3212. The aggregate `CI` gate job is red whenever a suite job is. Its log is the step's
+# script, echoed by the runner, then the line that script printed.
+GATE = ("2026-12-27T10:00:00.0000000Z ##[group]Run results='failure success'\n"
+        "2026-12-27T10:00:00.0000000Z     *) echo \"a required job reported '$r'\"; exit 1 ;;\n"
+        "2026-12-27T10:00:00.0000000Z ##[endgroup]\n"
+        "2026-12-27T10:00:01.0000000Z job results: failure success\n"
+        "2026-12-27T10:00:01.0000000Z a required job reported 'failure'\n"
+        "2026-12-27T10:00:01.0000000Z ##[error]Process completed with exit code 1.\n")
+
+
+def _forge_jobs(monkeypatch, *jobs):
+    """Red jobs as (name, log); job ids count from 1 in the order given."""
+    calls = _forge(monkeypatch, "")
+    rollup = {"statusCheckRollup": [
+        {"name": name, "workflowName": "ci", "conclusion": "FAILURE",
+         "detailsUrl": f"https://g/runs/9/job/{n}"} for n, (name, _) in enumerate(jobs, 1)]}
+
+    def fake(repo, *args, **kw):
+        calls.append(args)
+        if args[0] == "pr":
+            return _cp(json.dumps(rollup))
+        if args[0] == "api":
+            return _cp(jobs[int(args[1].split("/")[-2]) - 1][1])
+        return _cp()
+
+    monkeypatch.setattr(propose, "_gh", fake)
+    return calls
+
+
+def _reruns(calls):
+    return [c[-1] for c in calls if c[:2] == ("run", "rerun")]
+
+
+@pytest.mark.parametrize("gate_first", [False, True])
+def test_a_suite_transport_error_beside_the_red_gate_is_rerun_once(monkeypatch, gate_first):
+    jobs = [("backend-sqlite", FLAKE), ("CI", GATE)]
+    calls = _forge_jobs(monkeypatch, *(jobs[::-1] if gate_first else jobs))
+    planner, logged = _Planner(), set()
+    got = _ci_attested([ROW], Path("."), logged, planner=planner, agent_id="P")
+    assert got == ([], [ROW], [])
+    assert not [c for c in planner.calls if c[0] == "bounce"]
+    # The suite job only: GitHub reruns the gate with the job it needs.
+    suite = "2" if gate_first else "1"
+    assert _reruns(calls) == [suite]
+    # Red again at the same head: no second rerun, and it goes back.
+    got = _ci_attested([ROW], Path("."), logged, planner=planner, agent_id="P")
+    assert got == ([], [], [ROW])
+    assert _reruns(calls) == [suite]
+    assert [c for c in planner.calls if c[0] == "bounce"]
+
+
+@pytest.mark.parametrize("jobs", [
+    [("CI", GATE)],
+    [("CI", GATE), ("backend-sqlite", REAL)],
+    [("CI", GATE), ("frontend", "error TS2322: not assignable\n")],
+    [("CI", GATE), ("backend-sqlite", FLAKE), ("frontend", "error TS2322: not assignable\n")],
+    [("CI", GATE), ("backend-sqlite", FLAKE), ("fleet", REAL)],
+    # The gate's words in a red job's log do not hide the test it names.
+    [("CI", GATE), ("backend-sqlite", FLAKE), ("fleet", GATE + REAL)],
+    # The script echoed without its output is not the gate's report.
+    [("CI", GATE.replace("a required job reported 'failure'", "")), ("backend-sqlite", FLAKE)],
+], ids=["alone", "failed-test", "no-test-named", "flake-and-no-test-named",
+        "flake-and-failed-test", "gate-words-and-failed-test", "script-echo-only"])
+def test_the_red_gate_is_bounced_alone_or_beside_a_real_failure(monkeypatch, jobs):
+    calls = _forge_jobs(monkeypatch, *jobs)
+    planner = _Planner()
+    got = _ci_attested([ROW], Path("."), set(), planner=planner, agent_id="P")
+    assert got == ([], [], [ROW])
+    assert [c for c in planner.calls if c[0] == "bounce"]
+    assert _reruns(calls) == []
+
+
+def test_the_gate_line_is_the_one_ci_prints():
+    """The words live in ci.yml; a reworded gate step would silently stop being recognised."""
+    ci = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+    [line] = [ln for ln in ci.read_text(encoding="utf-8").splitlines()
+              if "a required job reported" in ln]
+    said = line.split('echo "')[1].split('"')[0]
+    assert not until_merge._GATE_LINE.search(line)
+    for verdict in ("failure", "cancelled"):
+        assert until_merge._GATE_LINE.search(said.replace("$r", verdict))
+
+
 STAMP = "2026-12-26T09:14:02.1234567Z "
 STEP_STOPPED = (f"{STAMP}....... [ 71%]\n{STAMP}##[error]The action 'Backend tests' has timed out "
                 "after 15 minutes.\n")
 CANCELED = f"{STAMP}....... [ 99%]\n{STAMP}##[error]The operation was canceled.\n"
-#: The `ci` gate job is red whenever a job it needs is (ci.yml, `gate_result`).
-GATE = (f"{STAMP}job results: success skipped failure\n"
-        f"{STAMP}a required job reported 'failure'\n"
-        f"{STAMP}##[error]Process completed with exit code 1.\n")
 LINT = f"{STAMP}bandit: 2 issues\n{STAMP}##[error]Process completed with exit code 1.\n"
 
 
@@ -192,7 +274,7 @@ def test_red_again_after_the_rerun_is_bounced_and_says_so(monkeypatch):
 
 @pytest.mark.parametrize("second", [FLAKE, REAL, LINT])
 def test_any_red_after_the_rerun_is_bounced_and_says_so(monkeypatch, second):
-    box = _Box(monkeypatch, tests=STEP_STOPPED)
+    box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
     read = box.drain()
     read()
     box.jobs["tests"][1] = second
@@ -307,7 +389,7 @@ def test_no_rerun_when_the_record_cannot_be_read_or_written(monkeypatch):
 
 
 def test_the_transport_rerun_of_a_head_is_its_one_rerun(monkeypatch):
-    box = _Box(monkeypatch, tests=FLAKE)
+    box = _Box(monkeypatch, tests=FLAKE, CI=GATE)
     read = box.drain()
     read()
     box.jobs["tests"][1] = STEP_STOPPED
@@ -336,7 +418,8 @@ def _reopens(box):
 
 
 @pytest.mark.parametrize("logs", [{"tests": STEP_STOPPED, "CI": GATE},
-                                  {"tests": CANCELED, "CI": GATE}, {"tests": FLAKE}])
+                                  {"tests": CANCELED, "CI": GATE}, {"tests": FLAKE},
+                                  {"tests": FLAKE, "CI": GATE}])
 def test_a_builder_blocked_killed_or_flaked_head_is_rerun_not_reopened(monkeypatch, logs):
     box = _Box(monkeypatch, **logs)
     assert _builder_drain(box)() == (True, False)
@@ -344,7 +427,8 @@ def test_a_builder_blocked_killed_or_flaked_head_is_rerun_not_reopened(monkeypat
     assert not _reopens(box)
 
 
-@pytest.mark.parametrize("logs", [{"tests": STEP_STOPPED, "CI": GATE}, {"tests": FLAKE}])
+@pytest.mark.parametrize("logs", [{"tests": STEP_STOPPED, "CI": GATE}, {"tests": FLAKE},
+                                  {"tests": FLAKE, "CI": GATE}])
 def test_a_builder_blocked_head_red_again_after_its_rerun_is_reopened(monkeypatch, logs):
     box = _Box(monkeypatch, **logs)
     read = _builder_drain(box)
