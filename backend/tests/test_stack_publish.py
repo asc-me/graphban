@@ -557,7 +557,8 @@ def test_each_advertised_category_is_sent_as_it_is_and_one_with_no_record_is_omi
     # No secrets record: omitted, never null.
     assert set(cats) == {"inventory", "config", "branch_protection"}
     assert cats["inventory"]["state"] == "tool_missing"
-    assert cats["inventory"]["counts"] == _ZERO
+    # Inventory counts are its two totals, never counts by severity (GRPH-3186).
+    assert cats["inventory"]["counts"] == {"components": 0, "no_licence": 0}
     assert cats["branch_protection"]["state"] == "not_applicable"
     cfg = cats["config"]
     assert set(cfg) == {"scanned_sha", "scanned_at", "sub_results"}
@@ -638,8 +639,12 @@ def test_the_pushed_body_for_categories_with_findings_has_counts_and_no_finding_
     common = {"path": ".", "note": m["note"], "reported_by": m["reported_by"]}
     _record(mapped, scanner_id="gitleaks", category="secrets", result="complete",
             findings=[_finding("crit"), _finding("crit"), _finding("high")], **common)
-    _record(mapped, scanner_id="syft", category="inventory", result="complete",
-            findings=[_finding("low")], **common)
+    # A complete inventory record brings its components; the box derives the findings
+    # (GRPH-3186). The marker rides in the component's name and licence-less finding.
+    _record(mapped, scanner_id="syft", category="inventory", inventory={"components": [
+        {"type": "npm", "name": f"{m['summary']}-{m['secret']}", "version": "1",
+         "licences": []},
+        {"type": "pypi", "name": "ok", "version": "1", "licences": ["MIT"]}]}, **common)
     _record(mapped, scanner_id="checkov", category="config", sub_results=_ALL_CLEAN,
             findings=[_finding("high", sub_result="encryption"),
                       _finding("med", sub_result="logging")], **common)
@@ -661,7 +666,8 @@ def test_the_pushed_body_for_categories_with_findings_has_counts_and_no_finding_
     assert cats["secrets"] == {"state": "has_findings", "scanned_sha": "h1",
                                "scanned_at": cats["secrets"]["scanned_at"],
                                "counts": {**_ZERO, "crit": 2, "high": 1}}
-    assert cats["inventory"]["counts"] == {**_ZERO, "low": 1}
+    # Inventory carries its two totals only, never counts by severity (P152 decision 11).
+    assert cats["inventory"]["counts"] == {"components": 2, "no_licence": 1}
     assert cats["branch_protection"]["counts"] == {**_ZERO, "med": 1}
     for cat in ("secrets", "inventory", "branch_protection"):
         assert set(cats[cat]) == set(pub.CATEGORY_FIELDS)

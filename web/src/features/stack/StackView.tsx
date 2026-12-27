@@ -12,6 +12,7 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import { cn } from "@/lib/cn";
 import { projectPath, tagFromPath } from "@/lib/routes";
 import { useFileFromStack, useStack, useStackHealth } from "@/lib/queries";
+import { InventoryLink } from "@/features/stack/InventoryLink";
 import {
   BUILT_WITH_GRAPHBAN,
   buildStackLayout,
@@ -1662,6 +1663,8 @@ function StackReport({
           hasn&apos;t run at head never counts as clean, and never-scanned or stale cells
           are shown as such, not hidden.
         </p>
+
+        {health?.project_id && <InventoryLink projectId={health.project_id} />}
 
         {/* Coverage matrix — honest per component × category. */}
         <div

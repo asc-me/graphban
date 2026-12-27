@@ -258,6 +258,7 @@ vi.mock("@/lib/api", () => ({
   api: {
     stack: vi.fn(async () => topology),
     stackHealth: vi.fn(async () => health),
+    stackInventory: vi.fn(async () => ({ project_id: "core", kept: false, head_sha: null })),
     createItem: vi.fn(async (_pid: string, body: { title?: string }) => ({
       id: "GRPH-77",
       title: body.title,

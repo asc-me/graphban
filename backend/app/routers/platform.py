@@ -638,6 +638,8 @@ class StackScanIn(BaseModel):
     sub_results: dict | None = None
     # A complete secrets record's {tool, version, rules_hash, last_commit} (GRPH-3185).
     scan_state: dict | None = None
+    # A complete inventory record's components (GRPH-3186): {tool, tool_version, components}.
+    inventory: dict | None = None
 
 
 @router.post("/stack/scans")
@@ -667,10 +669,44 @@ def record_stack_scan(body: StackScanIn, db: Session = Depends(get_db),
             findings=list(body.findings or []), scanner_version=body.scanner_version,
             category=body.category, note=body.note, tests=body.tests,
             result=body.result, sub_results=body.sub_results, scan_state=body.scan_state,
-            reported_by=fleet_svc.caller_identity(None, key),
+            inventory=body.inventory, reported_by=fleet_svc.caller_identity(None, key),
         )
     except ValueError as e:
         raise HTTPException(422, str(e))
+
+
+@router.get("/stack/inventory")
+def stack_inventory(project_id: str = "core", db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user)):
+    """The project's kept dependency inventory: commit, time, totals, link, stale mark
+    (GRPH-3186, P152 S2). Readable by anyone who can read the project's scan results."""
+    from app.services import scan_inventory as inventory_svc
+
+    authz.require_readable(db, user.id, project_id)
+    head = stack_svc.project_head_sha(db, project_id) or ""
+    return inventory_svc.status(db, project_id, head_sha=head)
+
+
+@router.get("/stack/inventory/{scan_id}")
+def download_stack_inventory(scan_id: str, project_id: str = "core",
+                             db: Session = Depends(get_db),
+                             user: User = Depends(get_current_user)):
+    """Download the kept dependency inventory (GRPH-3186). The link names the record it came
+    from: once a later complete run replaced it, the link answers 410 "inventory no longer
+    kept", never another commit's file. A stale inventory still downloads, marked stale."""
+    from app.services import scan_inventory as inventory_svc
+
+    authz.require_readable(db, user.id, project_id)
+    head = stack_svc.project_head_sha(db, project_id) or ""
+    try:
+        doc = inventory_svc.download(db, project_id, scan_id, head_sha=head)
+    except inventory_svc.NoLongerKept:
+        raise HTTPException(410, inventory_svc.NO_LONGER_KEPT) from None
+    name = f"inventory-{project_id}-{doc['scanned_sha'][:12]}.json"
+    return JSONResponse(doc, headers={
+        "Content-Disposition": f'attachment; filename="{name}"',
+        "Cache-Control": "no-store",
+    })
 
 
 class StackAppIn(BaseModel):

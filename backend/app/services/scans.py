@@ -40,6 +40,7 @@ from sqlalchemy.orm import Session
 
 from app.models import CodeRef, CodeScan, Item, ScanFinding
 from app.services import code_graph as code_svc
+from app.services import scan_inventory as inventory_svc
 from app.services import scan_topology as topo_svc
 from app.services.clustering import _match
 
@@ -424,6 +425,7 @@ def record_scan(
     result: str | None = None,
     sub_results: dict | None = None,
     scan_state: dict | None = None,
+    inventory: dict | None = None,
 ) -> dict:
     """Record a scanner's report for `path` at `scanned_sha`.
 
@@ -435,6 +437,9 @@ def record_scan(
     A `config` scan carries `sub_results` and each finding names its `sub_result`
     (see `_config_sub_results`).
     A complete `secrets` scan may carry `scan_state` (see `_secrets_scan_state`).
+    A complete `inventory` scan at `.` carries its `inventory` and no findings: the findings
+    (one per component with no licence) and the two totals are derived from it, and it
+    replaces the project's kept inventory (see `scan_inventory`).
     """
     sid = (scanner_id or "").strip()
     if not sid:
@@ -448,6 +453,10 @@ def record_scan(
         )
     cat = _infer_category(sid, category)
     rows = list(findings or [])
+    inv_doc = _inventory_doc(cat, inventory, rows, result, path_n)
+    if inv_doc is not None:
+        rows = inventory_svc.findings(inv_doc)
+        result = "complete"
 
     # Validate every finding before any write. Silently skipping a summary-less
     # (or non-dict) entry and then counting the scan clean turns a mis-keyed
@@ -558,8 +567,12 @@ def record_scan(
         result=outcome,
         sub_results=json.dumps(subs, sort_keys=True) if subs is not None else "",
         scan_state=state_json,
+        inventory_components=inv_doc["totals"]["components"] if inv_doc else None,
+        inventory_no_licence=inv_doc["totals"]["no_licence"] if inv_doc else None,
     )
     db.add(scan)
+    if inv_doc is not None:
+        inventory_svc.keep(db, project_id, scan, inv_doc)
     stored = 0
     for raw in rows:
         db.add(_finding_row(
@@ -585,11 +598,48 @@ def record_scan(
         "tests": counts,
         "reported_by": scan.reported_by,
         "scanned_at": scan.scanned_at.isoformat(),
+        **({"inventory": inv_doc["totals"]} if inv_doc is not None else {}),
         **({"sub_results": _sub_states(scan, [
             {"severity": _norm_sev(str(r.get("severity") or default_sev)),
              "sub_result": str(r.get("sub_result") or "").strip()} for r in rows
         ], sha)} if subs is not None else {}),
     }
+
+
+def _inventory_doc(cat: str, inventory, rows: list, result: str | None,
+                   path_n: str) -> dict | None:
+    """The checked inventory a complete `inventory` record brings, or None for any other.
+
+    A complete inventory record must bring its inventory, at `.`, and no findings of its
+    own; a record that did not complete brings none and leaves the kept one in place."""
+    if cat != inventory_svc.CATEGORY:
+        if inventory is not None:
+            raise ValueError(f"inventory is only for the inventory category, not {cat}")
+        return None
+    outcome = (result or "").strip() or ("complete" if inventory is not None else "")
+    if outcome != "complete":
+        if inventory is not None:
+            raise ValueError(
+                f"inventory is only for a complete run, not {outcome!r}: an unfinished run "
+                "leaves the kept inventory in place; nothing was stored"
+            )
+        return None
+    if inventory is None:
+        raise ValueError(
+            "a complete inventory record carries its inventory (the components it read); "
+            "nothing was stored"
+        )
+    if path_n != inventory_svc.PATH:
+        raise ValueError(
+            f"an inventory record is for the repository ({inventory_svc.PATH!r}), not "
+            f"{path_n!r}; nothing was stored"
+        )
+    if rows:
+        raise ValueError(
+            "a complete inventory record takes no findings: they are derived from its "
+            "inventory; nothing was stored"
+        )
+    return inventory_svc.normalize(inventory)
 
 
 def _secrets_scan_state(state, cat: str, outcome: str, sha: str) -> str:
@@ -786,6 +836,10 @@ def _state_for_scan(scan: CodeScan | None, findings: list[dict], head_sha: str) 
         out["sub_results"] = _sub_states(scan, findings, head_sha)
     if scan is not None and scan.category == SECRETS:
         out["scan_state"] = _stored_scan_state(scan)
+    if scan is not None and scan.category == inventory_svc.CATEGORY:
+        # The record's own two totals (None when it did not complete). Whether its document
+        # is still kept is `scan_status`'s to say (GRPH-3186).
+        out["inventory"] = inventory_svc.record_totals(scan)
     return out
 
 
@@ -1207,6 +1261,8 @@ def scan_status(
             {s.id for s in _current_scans(db, project_id, path=path_n, scanner_id=sid or None)}
             if scans else set()
         )
+        kept = (inventory_svc.kept_scan_id(db, project_id)
+                if any(s.category == inventory_svc.CATEGORY for s in scans) else None)
         out = []
         for s in scans:
             prev = prev_of[s.id]
@@ -1221,6 +1277,8 @@ def scan_status(
                 "scan_id": s.id,
                 "current": s.id in current,
                 "history": history,
+                **({"inventory": inventory_svc.record_view(s, kept, project_id)}
+                   if s.category == inventory_svc.CATEGORY else {}),
             })
         if scanner_id and not out:
             return {

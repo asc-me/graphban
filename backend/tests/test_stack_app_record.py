@@ -488,7 +488,8 @@ def test_alembic_stays_single_head_with_0140_in_the_chain():
     # on 0146 (GRPH-1137, decision waits) on 0145 (GRPH-1134, item done_at)
     # on 0144 (GRPH-1133, per-user UI preferences) on 0143
     # (GRPH-1127, scan finding grain); linear through 0140.
-    assert script.get_heads() == ["0334"]
+    assert script.get_heads() == ["0335"]
+    assert script.get_revision("0335").down_revision == "0334"  # GRPH-3186, scan_inventory
     assert script.get_revision("0334").down_revision == "0333"  # GRPH-2727, item reach acknowledgement
     assert script.get_revision("0333").down_revision == "0332"  # GRPH-3185, secrets_scan_state
     assert script.get_revision("0332").down_revision == "0331"  # GRPH-3182, publish_stack_health

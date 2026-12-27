@@ -50,7 +50,13 @@ def _repo_cell(db, head_sha="h1"):
 
 
 def _clean_kwargs(cat: str) -> dict:
-    return {"sub_results": ALL_CLEAN} if cat == "config" else {"result": "complete"}
+    if cat == "config":
+        return {"sub_results": ALL_CLEAN}
+    if cat == "inventory":
+        # A complete inventory record brings its inventory (GRPH-3186); all licensed is clean.
+        return {"inventory": {"components": [
+            {"type": "pypi", "name": "x", "version": "1", "licences": ["MIT"]}]}}
+    return {"result": "complete"}
 
 
 # ── A record for each new category is accepted (explicit category, and inferred) ──────────
@@ -254,7 +260,7 @@ def test_the_rest_ingest_stores_a_secrets_scan_state(client, auth, db):
 
 
 @pytest.mark.parametrize("kwargs, words", [
-    ({"scanner_id": "syft", "result": "complete"}, "only for the secrets category"),
+    ({"scanner_id": "branch-protection", "result": "complete"}, "only for the secrets category"),
     ({"scanner_id": "gitleaks", "result": "tool_missing"}, "only for a complete secrets run"),
     ({"scanner_id": "gitleaks", "result": "complete",
       "scan_state": {**STATE, "last_commit": "older"}}, "must be the scanned_sha"),
