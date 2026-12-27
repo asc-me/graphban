@@ -113,6 +113,7 @@ from .until_review import (
     _offer_merged_for_review, _exited_build_items, _track_exits, _hand_exited_to_review,
     _renew_review_hold, _release_empty_review, _release_empty_branches, review_held,
     review_needs_person, review_held_for_ci, CI_HELD_MARK, ci_held_line, review_hold_withheld,
+    review_held_for_rerun,
     MISSING_PR_MARK, missing_pr_line,
     needs_person_line, REVIEW_REFUSED_DEPENDENCY, review_refusal, withheld_line, _refusals_said,
     _review_refused_rows, review_retry_backoff, _review_rows, _staff_every_row,
@@ -2523,7 +2524,9 @@ def _loop(
             ci_held = kept_held
             progress["ci_held"] = [{"item": str(r.get("id") or ""),
                                     "branch": str(r.get("branch") or "")} for r in ci_held]
-            rows = [r for r in rows if not review_hold_withheld(r)]
+            # GRPH-3211. A head whose CI jobs were only killed stays: `_ci_attested` below
+            # reruns them once, and never returns the row as one to start a reviewer for.
+            rows = [r for r in rows if not review_hold_withheld(r) or review_held_for_rerun(r)]
             # A person's hold names a head; a line left from an earlier head, or from a hold
             # since released, is not reported as this one's.
             held_now = {needs_person_line(r) for r in needs_person}

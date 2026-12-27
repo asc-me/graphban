@@ -240,7 +240,11 @@ FLEET_READERS = {
     "fleet/src/gbfleet/until.py": ("runs", "runs_lifecycle"),
     # `outside_review`: the watcher's seat and seat-key mint against the real server (GRPH-3053).
     # `rulings`: the ruling-wanted watcher's whole start against the real server (GRPH-3110).
-    "fleet/src/gbfleet/watcher.py": ("deploy_docs", "outside_review", "rulings"),
+    # `red_hold_bounce`: the real server's held row through the drain's CI gate (GRPH-3211).
+    "fleet/src/gbfleet/watcher.py": ("deploy_docs", "outside_review", "rulings",
+                                     "red_hold_bounce"),
+    "fleet/src/gbfleet/until_merge.py": ("red_hold_bounce",),
+    "fleet/src/gbfleet/until_review.py": ("red_hold_bounce",),
     "fleet/src/gbagent/coord.py": ("agent_calls",),
     # A review-seat key's start-up through the real supervisor, client and seat (GRPH-3087).
     "fleet/src/gbfleet/supervisor.py": ("review_seat_key",),
