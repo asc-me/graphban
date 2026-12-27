@@ -474,3 +474,217 @@ def test_the_switch_is_not_in_the_box_push_publishing_object(mapped):
     from app.services import box_push
 
     assert set(box_push._publishing(mapped.get(Project, "core"))) == {"specs", "item_digests"}
+
+
+# ---- GRPH-P152 S3 (GRPH-3163): the repository-wide categories ----------------------------
+
+_ALL_CLEAN = {"settings": "complete", "encryption": "complete", "logging": "complete"}
+_ZERO = {"crit": 0, "high": 0, "med": 0, "low": 0, "info": 0}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_receipt():
+    from app.services import box_push
+
+    box_push.reset_refusal()
+    yield
+    box_push.reset_refusal()
+
+
+def _receipt(caps):
+    """Feed the box a box-push receipt listing `caps`, as `push_box_view` does."""
+    from app.services import box_push
+
+    class R:
+        def json(self):
+            return {"record": "box_push", "capabilities": list(caps)}
+
+    box_push._read_receipt(R())
+
+
+def _record_repo_categories(db):
+    """One record for each new category on the repository root cell, with finding text."""
+    _record(db, scanner_id="gitleaks", category="secrets", path=".", result="complete",
+            findings=[{"severity": "crit", "summary": "MARKER-SECRET-aws-key",
+                       "path": "deploy/MARKER-SECRET-PATH.env", "advisory_id": "MARKER-RULE"}])
+    _record(db, scanner_id="syft", category="inventory", path=".", result="tool_missing")
+    _record(db, scanner_id="checkov", category="config", path=".", sub_results=_ALL_CLEAN,
+            findings=[{"severity": "high", "summary": "MARKER-CONFIG-tls-off",
+                       "sub_result": "encryption"}])
+    _record(db, scanner_id="branch-protection", category="branch_protection", path=".",
+            result="not_applicable")
+
+
+def _repo(doc):
+    return doc["health"].get("repository")
+
+
+def test_a_box_sends_only_the_category_whose_capability_it_has_seen(db):
+    _record_repo_categories(db)
+    _receipt(["scan_secrets"])
+    doc = pub.build_report(db, "core", head_sha="h1")
+    repo = _repo(doc)
+    assert set(repo) == {"head_sha", "categories"}
+    assert set(repo["categories"]) == {"secrets"}
+    sec = repo["categories"]["secrets"]
+    assert sec == {"state": "has_findings", "scanned_sha": "h1",
+                   "scanned_at": sec["scanned_at"], "counts": {**_ZERO, "crit": 1}}
+    assert sec["scanned_at"]
+    assert "MARKER" not in json.dumps(doc)
+
+
+def test_a_box_that_has_seen_no_capability_sends_no_repository_and_is_accepted(
+        mapped, console):
+    _record_repo_categories(mapped)
+    _receipt(["box_build"])  # a receipt, just not one naming any scan category
+    out = _sync(mapped)
+    assert out["core"]["stack"]["status"] == "sent"
+    body = next(b for c, b, _ in console.sent if c == "c1")
+    assert "repository" not in body["health"]
+    assert _console_validate(body) is None
+
+
+def test_each_advertised_category_is_sent_as_it_is_and_one_with_no_record_is_omitted(db):
+    _record(db, scanner_id="syft", category="inventory", path=".", result="tool_missing")
+    _record(db, scanner_id="checkov", category="config", path=".", sub_results=_ALL_CLEAN,
+            findings=[{"severity": "high", "summary": "MARKER-CONFIG-tls-off",
+                       "sub_result": "encryption"}])
+    _record(db, scanner_id="branch-protection", category="branch_protection", path=".",
+            result="not_applicable")
+    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"])
+    repo = _repo(pub.build_report(db, "core", head_sha="h1"))
+    cats = repo["categories"]
+    # No secrets record: omitted, never null.
+    assert set(cats) == {"inventory", "config", "branch_protection"}
+    assert cats["inventory"]["state"] == "tool_missing"
+    assert cats["inventory"]["counts"] == _ZERO
+    assert cats["branch_protection"]["state"] == "not_applicable"
+    cfg = cats["config"]
+    assert set(cfg) == {"scanned_sha", "scanned_at", "sub_results"}
+    assert cfg["scanned_sha"] == "h1" and cfg["scanned_at"]
+    assert cfg["sub_results"] == {
+        "settings": {"state": "clean_at_sha", "counts": _ZERO},
+        "encryption": {"state": "has_findings", "counts": {**_ZERO, "high": 1}},
+        "logging": {"state": "clean_at_sha", "counts": _ZERO},
+    }
+    assert repo["head_sha"] == "h1"
+
+
+def test_an_unread_config_sub_result_is_sent_as_not_read_never_clean(db):
+    _record(db, scanner_id="checkov", category="config", path=".",
+            sub_results={"settings": "complete"})
+    _receipt(["scan_config"])
+    subs = _repo(pub.build_report(db, "core", head_sha="h1"))["categories"]["config"]["sub_results"]
+    assert subs["settings"]["state"] == "clean_at_sha"
+    assert subs["encryption"]["state"] == "not_read"
+    assert subs["logging"]["state"] == "not_read"
+
+
+def test_nothing_recorded_for_an_advertised_category_sends_no_repository(db):
+    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"])
+    doc = pub.build_report(db, "core", head_sha="h1")
+    assert doc is not None and "repository" not in doc["health"]
+
+
+def test_the_new_categories_appear_only_in_health_repository(db):
+    _record(db, scanner_id="pip-audit", category="security", path="backend/pyproject.toml",
+            result="complete", findings=[{"severity": "high", "summary": "s"}])
+    _record_repo_categories(db)
+    without = pub.build_report(db, "core", head_sha="h1")
+    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"])
+    with_ = pub.build_report(db, "core", head_sha="h1")
+    assert set(_repo(with_)["categories"]) == set(pub.REPOSITORY_CATEGORIES)
+    assert with_["health"]["components"] == without["health"]["components"]
+    strip = lambda t: {k: v for k, v in t.items() if k != "generated_at"}  # noqa: E731
+    assert strip(with_["topology"]) == strip(without["topology"])
+    for comp in with_["health"]["components"]:
+        assert not set(comp["categories"]) & set(pub.REPOSITORY_CATEGORIES)
+    assert "repo" not in {n["id"] for n in with_["topology"]["nodes"]}
+    assert _console_validate(with_) is None
+
+
+def test_a_later_receipt_without_the_capability_stops_sending_it(db):
+    _record_repo_categories(db)
+    _receipt(["scan_secrets"])
+    assert "secrets" in _repo(pub.build_report(db, "core", head_sha="h1"))["categories"]
+    _receipt([])
+    assert "repository" not in pub.build_report(db, "core", head_sha="h1")["health"]
+
+
+# ---- GRPH-P152 S3 (GRPH-3164): the pushed body carries counts, never finding text --------
+
+_LEAK_MARKERS = {
+    "summary": "MARKER-LEAK-SUMMARY-3b1d",
+    "path": "deploy/MARKER-LEAK-PATH-77aa.env",
+    "advisory_id": "MARKER-LEAK-RULE-aws-access-key",
+    "link_ref": "MARKER-LEAK-LINK-0f0f",
+    "fixed_version": "MARKER-LEAK-FIXED-9c9c",
+    "secret": "AKIAMARKERLEAKSECRET42",
+    "note": "MARKER-LEAK-NOTE-1e1e",
+    "reported_by": "MARKER-LEAK-REPORTER-d4d4",
+}
+
+
+def _finding(severity, **extra):
+    m = _LEAK_MARKERS
+    return {"severity": severity, "summary": f"{m['summary']} {m['secret']}", "path": m["path"],
+            "advisory_id": m["advisory_id"], "link_kind": "url", "link_ref": m["link_ref"],
+            "fixed_version": m["fixed_version"], "match": m["secret"], **extra}
+
+
+def test_the_pushed_body_for_categories_with_findings_has_counts_and_no_finding_text(
+        mapped, console):
+    m = _LEAK_MARKERS
+    common = {"path": ".", "note": m["note"], "reported_by": m["reported_by"]}
+    _record(mapped, scanner_id="gitleaks", category="secrets", result="complete",
+            findings=[_finding("crit"), _finding("crit"), _finding("high")], **common)
+    _record(mapped, scanner_id="syft", category="inventory", result="complete",
+            findings=[_finding("low")], **common)
+    _record(mapped, scanner_id="checkov", category="config", sub_results=_ALL_CLEAN,
+            findings=[_finding("high", sub_result="encryption"),
+                      _finding("med", sub_result="logging")], **common)
+    _record(mapped, scanner_id="branch-protection", category="branch_protection",
+            result="complete", findings=[_finding("med")], **common)
+    mapped.commit()
+    _receipt(["scan_secrets", "scan_inventory", "scan_config", "scan_branch_protection"])
+
+    out = _sync(mapped)
+    assert out["core"]["stack"]["status"] == "sent"
+    body = next(b for c, b, _ in console.sent if c == "c1")
+    raw = json.dumps(body)
+    for field, marker in m.items():
+        assert marker not in raw, f"{field} leaked into the pushed stack report"
+    assert "MARKER" not in raw
+
+    cats = body["health"]["repository"]["categories"]
+    assert set(cats) == set(pub.REPOSITORY_CATEGORIES)
+    assert cats["secrets"] == {"state": "has_findings", "scanned_sha": "h1",
+                               "scanned_at": cats["secrets"]["scanned_at"],
+                               "counts": {**_ZERO, "crit": 2, "high": 1}}
+    assert cats["inventory"]["counts"] == {**_ZERO, "low": 1}
+    assert cats["branch_protection"]["counts"] == {**_ZERO, "med": 1}
+    for cat in ("secrets", "inventory", "branch_protection"):
+        assert set(cats[cat]) == set(pub.CATEGORY_FIELDS)
+        assert cats[cat]["state"] == "has_findings" and cats[cat]["scanned_at"]
+    cfg = cats["config"]
+    assert set(cfg) == {"scanned_sha", "scanned_at", "sub_results"}
+    subs = cfg["sub_results"]
+    # The sync reads the live head, so a clean sub-result recorded at `h1` may read stale.
+    assert subs["settings"]["state"] in ("clean_at_sha", "stale")
+    assert subs["settings"]["counts"] == _ZERO
+    assert subs["encryption"] == {"state": "has_findings", "counts": {**_ZERO, "high": 1}}
+    assert subs["logging"] == {"state": "has_findings", "counts": {**_ZERO, "med": 1}}
+    # Nothing but states, shas, times and integer counts: no string a finding could ride in.
+    allowed_strings = set(pub.REPOSITORY_STATES) | {"h1", None}
+
+    def walk(node, key=""):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                walk(v, k)
+        elif isinstance(node, str) and key != "scanned_at":
+            assert node in allowed_strings, f"{key}={node!r} is not a state or a sha"
+        else:
+            assert node is None or isinstance(node, (int, str)), (key, node)
+
+    walk(body["health"]["repository"])
+    assert _console_validate(body) is None

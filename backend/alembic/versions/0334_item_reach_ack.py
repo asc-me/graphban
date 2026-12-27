@@ -10,8 +10,8 @@ from typing import Sequence, Union
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0333"
-down_revision: Union[str, None] = "0332"
+revision: str = "0334"
+down_revision: Union[str, None] = "0333"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

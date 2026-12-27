@@ -2510,6 +2510,10 @@ class CodeScan(Base):
     # {settings|encryption|logging: complete|not_applicable|incomplete|tool_missing|not_read}.
     # Empty for every other category. `not_read` is never clean.
     sub_results: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # A complete `secrets` row's scan state (GRPH-3185, P152 S2), JSON
+    # {tool, version, rules_hash, last_commit}: what the next run compares to decide whether
+    # it may read only the commits added since. Empty for every other row (= no state).
+    scan_state: Mapped[str] = mapped_column(Text, default="", server_default="")
 
     __table_args__ = (
         # Every report is a row; the newest per scanner+path is the cell (GRPH-1128).

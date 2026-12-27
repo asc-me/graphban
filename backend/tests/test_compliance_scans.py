@@ -204,3 +204,67 @@ def test_scans_due_does_not_name_a_not_applicable_new_category(db, cat):
         path=".", scanned_sha="h1", findings=[], result="not_applicable",
     )
     assert _due_repo(db, cat, head_sha="h1") == []
+
+
+# ── A complete secrets record carries its scan state (GRPH-3185, P152 S2) ─────────────────
+
+STATE = {"tool": "gitleaks", "version": "8.21.2", "rules_hash": "r1", "last_commit": "h1"}
+
+
+def _mcp(client, headers, name, arguments, call_id=1):
+    r = client.post("/api/mcp", json={
+        "jsonrpc": "2.0", "id": call_id, "method": "tools/call",
+        "params": {"name": name, "arguments": {**arguments, "project_id": "core"}},
+    }, headers=headers)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_a_secrets_scan_state_round_trips_through_record_scan_and_scan_status(client, auth):
+    key = client.post("/api/api-keys", json={"name": "sec"}, headers=auth).json()["plaintext"]
+    headers = {"X-API-Key": key}
+    out = _mcp(client, headers, "record_scan", {
+        "scanner_id": "gitleaks", "path": ".", "scanned_sha": "h1", "result": "complete",
+        "findings": [], "scan_state": STATE,
+    })
+    assert "error" not in out, out
+    st = _mcp(client, headers, "scan_status", {"path": ".", "scanner_id": "gitleaks",
+                                               "head_sha": "h1"}, call_id=2)
+    row = st["result"]["structuredContent"]["scans"][0]
+    assert row["scan_state"] == STATE
+    assert row["state"] == "clean_at_sha"
+
+
+def test_a_secrets_row_with_no_state_reads_none(db):
+    scans_svc.record_scan(db, project_id="core", scanner_id="gitleaks", path=".",
+                          scanned_sha="h1", result="complete")
+    row = scans_svc.scan_status(db, "core", path=".", head_sha="h1")["scans"][0]
+    assert row["scan_state"] is None
+
+
+def test_the_rest_ingest_stores_a_secrets_scan_state(client, auth, db):
+    key = client.post("/api/api-keys", json={"name": "sec2"}, headers=auth).json()["plaintext"]
+    r = client.post("/api/platform/stack/scans", json={
+        "project_id": "core", "scanner_id": "gitleaks", "path": ".", "scanned_sha": "h1",
+        "result": "complete", "scan_state": STATE,
+    }, headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    row = scans_svc.scan_status(db, "core", path=".", head_sha="h1")["scans"][0]
+    assert row["scan_state"] == STATE
+
+
+@pytest.mark.parametrize("kwargs, words", [
+    ({"scanner_id": "syft", "result": "complete"}, "only for the secrets category"),
+    ({"scanner_id": "gitleaks", "result": "tool_missing"}, "only for a complete secrets run"),
+    ({"scanner_id": "gitleaks", "result": "complete",
+      "scan_state": {**STATE, "last_commit": "older"}}, "must be the scanned_sha"),
+    ({"scanner_id": "gitleaks", "result": "complete",
+      "scan_state": {**STATE, "rules_hash": ""}}, "rules_hash is empty"),
+    ({"scanner_id": "gitleaks", "result": "complete",
+      "scan_state": {"tool": "gitleaks"}}, "naming exactly"),
+])
+def test_a_scan_state_that_does_not_describe_a_complete_secrets_run_is_refused(db, kwargs, words):
+    kwargs = {"scan_state": STATE, **kwargs}
+    with pytest.raises(ValueError, match=words):
+        scans_svc.record_scan(db, project_id="core", path=".", scanned_sha="h1", **kwargs)
+    assert scans_svc.scan_status(db, "core", path=".", head_sha="h1")["scans"] == []
