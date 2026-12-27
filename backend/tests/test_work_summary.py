@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.models import AttemptTelemetry, Item, Project
-from app.services import work_summary
+from app.services import observations, work_summary
 from app.services.harness import week_of
 
 # Two Mondays a week apart, both well inside their ISO week.
@@ -772,6 +772,59 @@ def test_an_identical_sign_off_refused_and_then_let_through_is_friction(
         (refused,), (passed,) = (_work_marks(db, item, k) for k in ("refusal", "rule_held"))
     assert _counts(row) == (1, 0, 1)
     assert refused == passed and set(refused) == {"commit", "evidence", "digest"}
+
+
+@pytest.fixture()
+def gate_scoped_key(client, auth, gate_proj):
+    """A key that may send an attestation: only a `gate`-scoped key can (GRPH-3179)."""
+    return client.post("/api/api-keys", json={"name": "gate-scoped", "project_id": gate_proj,
+                                              "scopes": ["read", "write", "gate"]},
+                       headers=auth).json()["plaintext"]
+
+
+PROBE = {"kind": "attestation", "adapter": "tests.probe", "commit": "0" * 40,
+         "predicates": [{"name": "probe", "passed": True, "detail": "probe"}]}
+
+
+def test_an_identical_sign_off_with_an_attestation_refused_and_let_through_is_friction(
+        client, gate_scoped_key, gate_proj, sabotage_rule_on, monkeypatch):
+    """GRPH-3179: the server stamps each new attestation with `recorded_at` (GRPH-3142). A
+    refused call stores nothing, so the identical call sent again is stamped at a new time.
+    The stamp is not the work: the two marks are equal and the gate row reads friction.
+    Sabotage: drop the `_without_recorded_at` pass in `work_mark` and this reads (1, 1, 0)."""
+    import time
+    from app.db import SessionLocal
+    from app.services import fleet
+
+    gkey = gate_scoped_key
+    item, reviewer = _ready_for_review(client, gkey, effort=0)
+    call = {"id": item, "agent_id": reviewer["agent_id"], "evidence": [PROBE]}
+    err = _rpc(client, gkey, "sign_off", call)
+    assert SAB in err["structuredContent"]["error"]["message"]
+    time.sleep(0.01)  # a later stamp, so a digest that read it would differ
+    monkeypatch.setattr(fleet, "require_reviewer_sabotage", lambda *a, **k: None)
+    _ok(client, gkey, "sign_off", call)
+    with SessionLocal() as db:
+        row = _live_gates(db, gate_proj)[("rule", SAB, "enforce", "high")]
+        (refused,), (passed,) = (_work_marks(db, item, k) for k in ("refusal", "rule_held"))
+    assert _counts(row) == (1, 0, 1)
+    assert refused == passed
+
+
+def test_work_mark_ignores_only_an_attestations_recorded_at():
+    """The stamp is left off; anything else about the attestation still changes the digest."""
+    from types import SimpleNamespace
+
+    item = SimpleNamespace(evidence=[], head_commit="")
+    mark = lambda rows: observations.work_mark(item, evidence=rows)["digest"]  # noqa: E731
+    base = mark([{**PROBE, "recorded_at": "2026-01-01T00:00:00"}])
+    assert base == mark([{**PROBE, "recorded_at": "2026-12-27T00:00:00"}]) == mark([PROBE])
+    other = {**PROBE, "predicates": [{"name": "probe", "passed": False, "detail": "probe"}]}
+    assert base != mark([{**other, "recorded_at": "2026-01-01T00:00:00"}])
+    assert base != mark([{**PROBE, "commit": "1" * 40}])
+    # a note's own `recorded_at`, were it to carry one, is not a server stamp
+    note = {**NOTE, "recorded_at": "x"}
+    assert mark([note]) != mark([NOTE])
 
 
 def test_a_refused_note_then_a_sabotage_alone_is_a_catch_on_the_same_count(

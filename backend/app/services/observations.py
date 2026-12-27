@@ -294,8 +294,14 @@ def work_mark(item: Item, *, evidence: list | None = None, commit: str | None = 
 
     The digest is there because a refused call's receipts are never stored: `[a note]`
     refused and `[a sabotage]` passed are the same COUNT and different evidence. An id, a
-    count and a hash, never text."""
+    count and a hash, never text.
+
+    An attestation's `recorded_at` is the server's stamp of WHEN it was stored (GRPH-3142),
+    not the work: a refused call stores nothing, so the identical call sent again is stamped
+    afresh. It is left off before digesting (GRPH-3179), as `items._without_recorded_at`
+    does for retry comparison, so the stamp alone never reads as changed work."""
     rows = list(getattr(item, "evidence", None) or []) if evidence is None else list(evidence)
+    rows = [items_svc._without_recorded_at(r) for r in rows]
     head = commit if (commit or "").strip() else getattr(item, "head_commit", "")
     digest = hashlib.sha256(
         json.dumps(rows, sort_keys=True, default=str).encode()).hexdigest()[:16]
