@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from .client import (
+    ArbiterKeyUnsupported,
     Graphban,
     ObservationRefused,
     ProtocolError,
@@ -74,7 +75,10 @@ OPT_IN_SOURCE_PERSON = "person"
 WAIT_DECISION = "wait-decision"
 STUCK = "stuck"
 REVIEW_READY = "review-ready"
-EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY)
+#: GRPH-3110 (P153 "Starting the arbiter"): one arbiter child per question already handed to a
+#: person, while the project's arbiter switch is on.
+RULING_WANTED = "ruling-wanted"
+EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY, RULING_WANTED)
 
 #: Stuck reasons. `stuck` is `gbfleet service status` reporting `stuck:` and counts at once;
 #: the others must hold for two cycles in a row (`IDLE_CYCLES`). Two cycles of the service's
@@ -109,12 +113,95 @@ UNSTICK_PROMPT = ("Run the graphban-unstick skill on the stuck drain {drain} (re
                   "adopt, set reach or acknowledge reach: those are Response Needed for the "
                   "person.")
 
+#: Added to the unstick prompt for the default command (GRPH-3145). Its grant has no command
+#: that starts an agent, and the prompt above names "start a reviewer": on a host whose own
+#: settings allow one the child may still use it, and on a host with none it is told what to
+#: do with the refusal instead of trying again.
+UNSTICK_GRANTED = (" Your tools are granted by name and nobody can approve another: when a "
+                   "call is refused, do not try it again. Starting a reviewer needs a command "
+                   "that is not granted by default, so when a review is unclaimed and you "
+                   "cannot start one, name the item in your finish notice.")
+
 ANSWER_PROMPT = ("Run the graphban-answer skill on the open wait:decision item {wait}. Answer it only "
                  "from the sources the skill names. If they do not decide, leave the wait open.")
 #: Added to the answer prompt when the child has a seat (GRPH-2309): the seat is how its
 #: attempt, and so its spend, reaches the watcher's cap.
 ANSWER_SEAT = (" Register with register_agent using the enrolment code in the file {seat_file}: "
                "it is a seat minted for this wait, so read it and never print it.")
+
+#: What one arbiter child is told (GRPH-3110). It holds a key limited to `{wait}` (GRPH-3109):
+#: register, read, recommend_ruling on that question, and nothing else.
+#: It names the `graphban-arbiter` skill first (GRPH-3113); the sentences after it stand alone, so
+#: a host without the skill still works. It reads the app's purpose first (GRPH-3156).
+ARBITER_PROMPT = ("Run the graphban-arbiter skill on the open wait:decision item {wait}. "
+                  "You are the arbiter for the open wait:decision item {wait}. It has already been "
+                  "handed to a person, and no recorded source decided it. Register with "
+                  "register_agent using the enrolment code in the file {seat_file}: it is a seat "
+                  "minted for this question, so read it and never print it. First read what "
+                  "the app is for: the `preamble` get_context returns, the project's own "
+                  "statement (null when it has none). Use it as a limit, never as proof: it is "
+                  "not a source and settles nothing the PRD leaves open. Read the question, "
+                  "the work waiting on it, its PRD and published memory, then call "
+                  "recommend_ruling on {wait} once: an option or an answer, your reason, what "
+                  "would change it and your sources (nothing_recorded=true when nothing recorded "
+                  "decides it), plus purpose_conflict, one sentence, when your recommendation "
+                  "goes against the app's purpose; or a decline when the question is a person's "
+                  "alone. You only recommend; never answer the wait. Then exit.")
+#: How long one arbiter child may run before it is stopped (owner decision, 2026-12-25).
+ARBITER_LIMIT = 15 * 60
+#: The variable the arbiter's key reaches the child under. The watcher's own
+#: (`GBFLEET_API_KEY`) is removed from the child's environment, as is any variable holding it.
+ARBITER_KEY_ENV = "GRAPHBAN_API_KEY"  # nosec B105 - a variable name, not its value
+WATCHER_KEY_ENV = "GBFLEET_API_KEY"  # nosec B105 - a variable name, not its value
+#: The Graphban tools an arbiter's key may call (backend `authz.ARBITER_KEY_TOOLS`, GRPH-3109;
+#: pinned equal in backend tests/test_rulings.py). The default child is granted exactly these.
+ARBITER_GRAPHBAN_TOOLS = ("register_agent", "get_context", "get_item_details", "related_work",
+                          "search_items", "search_memory", "get_prd", "recommend_ruling",
+                          "heartbeat", "report_entitlement_event")
+#: The one skill the default child may load (GRPH-3113): the prompt names it.
+ARBITER_SKILL_GRANT = "Skill(graphban-arbiter)"
+#: Never granted to the default child: it reads text others wrote, on a host that holds the
+#: watcher's key, so it gets no shell, no writes and no web.
+ARBITER_DENIED_TOOLS = ("Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch")
+#: Vendors whose default watcher child can be granted its tools by name (`--allowedTools`).
+#: A headless child cannot ask anyone to approve a tool call, so a call that is not granted is
+#: refused (GRPH-3145: measured on claude 2.1 with no user settings). Any other vendor needs a
+#: command after `--`; skipping permissions is never the default for a child that reads text
+#: others wrote.
+GRANT_VENDORS: frozenset[str] = frozenset({"claude"})
+#: Vendors whose default arbiter command can be limited to that grant. Any other needs a
+#: command after `--` for `--on ruling-wanted` (a headless child cannot ask for approval, and
+#: skipping permissions is never an option).
+ARBITER_GRANT_VENDORS: frozenset[str] = GRANT_VENDORS
+
+#: The Graphban tools the `graphban-answer` skill calls on one wait (GRPH-3145), plus what a
+#: seated child calls to register and stay present. The default answer child is granted
+#: exactly these, Read of its seat file and the skill; shell, writes and web are denied by
+#: name (`ARBITER_DENIED_TOOLS`), since it reads text others wrote.
+ANSWER_GRAPHBAN_TOOLS = ("register_agent", "get_context", "search_items", "get_item_details",
+                         "get_prd", "search_memory", "related_work", "answer_wait",
+                         "link_items", "add_memory", "heartbeat", "report_entitlement_event")
+ANSWER_SKILL_GRANT = "Skill(graphban-answer)"
+
+#: The Graphban tools the `graphban-unstick` skill and the `graphban-red-ci` skill it hands
+#: red CI to call (GRPH-3145): read the drain and its items, release a stale hold, send a
+#: regression back, file a ticket and record evidence.
+UNSTICK_GRAPHBAN_TOOLS = ("register_agent", "get_context", "fleet_status", "get_item_details",
+                          "search_items", "related_work", "get_prd", "search_memory",
+                          "collision_clusters", "release_item", "bounce", "create_item",
+                          "link_items", "update_item", "heartbeat",
+                          "report_entitlement_event")
+UNSTICK_SKILL_GRANTS = ("Skill(graphban-unstick)", "Skill(graphban-red-ci)")
+#: The shell commands those two skills name, each granted by its own prefix and no other:
+#: the drain service's status, and reading or rerunning a CI run. `gbfleet up` is not here:
+#: it starts another agent under the watcher's environment, so an operator who wants the
+#: unstick child to start a reviewer passes a command after `--` (`UNSTICK_GRANTED` tells
+#: the default child so).
+UNSTICK_SHELL_GRANTS = ("Bash(gban fleet service status:*)", "Bash(gh run view:*)",
+                        "Bash(gh run list:*)", "Bash(gh run rerun:*)",
+                        "Bash(gh pr view:*)", "Bash(gh pr checks:*)")
+#: Never granted to the default unstick child: it diagnoses, it does not write files or browse.
+UNSTICK_DENIED_TOOLS = ("Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch")
 
 #: The tools a watcher calls, and nothing else. The prd-approved watcher also writes its one
 #: drain record (GRPH-2729): `add_to_drain` / `remove_from_drain` are planner-gated, so it
@@ -1004,6 +1091,13 @@ def answer_command(adapter: str, binary: str | None = None,
             f"(it knows {', '.join(sorted(PROMPT_ADAPTERS))}). Pass the command after `--`, "
             "with {prompt} where the prompt goes and {wait} (wait-decision) or {drain}, "
             "{reason}, {prd} and {seat_file} (stuck) for the rest.")
+    if vendor not in GRANT_VENDORS:
+        raise AdapterError(
+            f"--on {event}: adapter {vendor!r} cannot be granted its child's tools by name (it "
+            f"knows {', '.join(sorted(GRANT_VENDORS)) or 'none'}), and a headless child cannot "
+            "ask for approval, so every tool call would be refused. Pass the command after "
+            "`--`, with {prompt} where the prompt goes and {wait} (wait-decision) or {drain}, "
+            "{reason}, {prd} and {seat_file} (stuck) for the rest.")
     found = resolve(vendor, binary=binary, model=model)
     # GRPH-2309: the result record is where the child's tokens are read from at reap. Plain
     # text carries none: an attempt with no tokens is spend unknown — warned about by default,
@@ -1011,15 +1105,41 @@ def answer_command(adapter: str, binary: str | None = None,
     return [str(found.binary), *found.adapter.model_argv(model), "--output-format", "json"]
 
 
+def tool_grant(tools: tuple[str, ...], *, seat_file: str = "", also: tuple[str, ...] = (),
+               denied: tuple[str, ...] = ()) -> list[str]:
+    """A default child's tool grant (claude): the Graphban tools in `tools`, Read of its own
+    seat file, and the rules in `also` (a skill, a shell command prefix), each by name and
+    nothing else; `denied` is refused by name whatever the host's own settings allow.
+
+    A headless run cannot ask anyone to approve a tool, so without this every call is refused
+    on a host with no permission rules; and it is never `--dangerously-skip-permissions`."""
+    allowed = [f"mcp__graphban__{t}" for t in tools]
+    if seat_file:
+        allowed.append(f"Read(//{Path(seat_file).resolve().as_posix().lstrip('/')})")
+    allowed += also
+    out = ["--allowedTools", ",".join(allowed)]
+    if denied:
+        out += ["--disallowedTools", ",".join(denied)]
+    return out
+
+
+def answer_grant(seat_file: str = "") -> list[str]:
+    """The default answer child's grant (GRPH-3145): the Graphban tools the `graphban-answer`
+    skill calls, Read of its seat file and that skill; no shell, no writes and no web."""
+    return tool_grant(ANSWER_GRAPHBAN_TOOLS, seat_file=seat_file, also=(ANSWER_SKILL_GRANT,),
+                      denied=ARBITER_DENIED_TOOLS)
+
+
 def answer_argv(template: list[str], wait: str, command: list[str] | None = None,
                 seat_file: str = "") -> list[str]:
     """The answer child's command: the operator's template with `{wait}`, `{seat_file}` and
-    `{prompt}` filled in, or `COMMAND -p PROMPT` (from `answer_command`) when none was given."""
+    `{prompt}` filled in, or `COMMAND <answer_grant> -p PROMPT` (from `answer_command`) when
+    none was given. A template is the operator's: nothing is granted for it."""
     prompt = ANSWER_PROMPT.format(wait=wait)
     if seat_file:
         prompt += ANSWER_SEAT.format(seat_file=seat_file)
     if not template:
-        return [*(command or ["claude"]), "-p", prompt]
+        return [*(command or ["claude"]), *answer_grant(seat_file), "-p", prompt]
     return [a.replace("{wait}", wait).replace("{seat_file}", seat_file)
             .replace("{prompt}", prompt) for a in template]
 
@@ -1042,15 +1162,17 @@ def _child_stdout(directory: Path, key: str):
 
 
 def _start_child(argv: list[str], directory: Path, key: str, *, seat_id: str = "",
-                 adapter: str = "", subject: str = "") -> subprocess.Popen:
+                 adapter: str = "", subject: str = "",
+                 env: dict[str, str] | None = None) -> subprocess.Popen:
     """Start one watcher child with stdout captured, and record the attempt the watcher owes
-    the server for it (GRPH-2309). Without a seat there is nowhere to post, so no record."""
+    the server for it (GRPH-2309). Without a seat there is nowhere to post, so no record.
+    `env` replaces `child_environment()` (the arbiter's, GRPH-3110)."""
+    env = child_environment() if env is None else env
     if not seat_id:
-        return Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL,
-                     env=child_environment())
+        return Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, env=env)
     with _child_stdout(directory, key) as out:
         proc = Popen(argv, start_new_session=True, stdin=subprocess.DEVNULL, stdout=out,
-                     env=child_environment())
+                     env=env)
     (directory / f"{key}{ATTEMPT}").write_text(json.dumps({
         "seat_id": seat_id, "pid": proc.pid, "out": f"{key}.out",
         "adapter": adapter, "subject": subject or key}))
@@ -1082,6 +1204,51 @@ def spawn_answer(template: list[str], directory: Path, wait: str,
 # stdout. The record lives on disk until it lands, so a watcher that restarts still owes it.
 
 ATTEMPT = ".attempt"
+#: Beside a finished answer or unstick child's pidfile when its tool calls were refused
+#: (GRPH-3145): the tools, one per line. The next cycle reads it, so such a child is never
+#: logged as one that ran and found nothing.
+REFUSED = ".refused"
+
+
+#: How many refused tools one log line or notice names before it counts the rest.
+REFUSED_NAMED = 8
+
+
+def _named(tools: list[str]) -> str:
+    more = len(tools) - REFUSED_NAMED
+    return ", ".join(tools[:REFUSED_NAMED]) + (f" and {more} more" if more > 0 else "")
+
+
+def refused_note(directory: Path, key: str) -> str:
+    """The tools `key`'s finished child was refused, comma-joined, or "" when none are
+    recorded."""
+    try:
+        return _named([t for t in (directory / f"{key}{REFUSED}").read_text().splitlines() if t])
+    except OSError:
+        return ""
+
+
+def _note_refused(directory: Path, path: Path, rec: dict, subject: str, text: str,
+                  log: Callable[[str], None]) -> None:
+    """Log, once, the tool calls a finished child was refused, and leave them beside its
+    pidfile for the cycle that would otherwise call it a child that found nothing."""
+    from .adapters import refused_tools
+
+    if rec.get("refused_said"):
+        return
+    tools = refused_tools(str(rec.get("adapter") or "").partition(":")[0], text)
+    if not tools:
+        return
+    log(f"watcher: {subject}'s child was refused tool calls it was not granted "
+        f"({_named(tools)}): a headless run cannot ask for approval. It is recorded as "
+        "refused, not as a child that looked and found nothing. Allow them in this host's "
+        "settings for the child's vendor, or pass a command after `--` that grants them")
+    try:
+        if (directory / f"{path.stem}.pid").exists():  # an answer or unstick child: one try
+            (directory / f"{path.stem}{REFUSED}").write_text("\n".join(tools) + "\n")
+        path.write_text(json.dumps({**rec, "refused_said": True}))  # a retried post says it once
+    except OSError:
+        pass
 
 
 def _owed(directory: Path) -> list[tuple[Path, dict]]:
@@ -1127,6 +1294,7 @@ def report_attempts(directory: Path, post: Callable[..., object],
         except OSError:
             text = ""
         adapter = str(rec.get("adapter") or "")
+        _note_refused(directory, path, rec, subject, text, log)
         facts = result_facts(adapter.partition(":")[0], text)
         payload = {"enrolment_id": seat_id, "adapter": adapter or None,
                    **{k: facts[k] for k in ("tokens_in", "tokens_out", "turns_used")
@@ -1179,14 +1347,20 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
     for path in stale:
         path.unlink(missing_ok=True)
         path.with_suffix(".seat").unlink(missing_ok=True)
+        path.with_suffix(REFUSED).unlink(missing_ok=True)
     for wait in open_ids:
         if (directory / f"{wait}.pid").exists():
-            state = "is still running" if drain_running(directory, wait) else "ran and left it open"
+            refused = refused_note(directory, wait)
+            state = ("is still running" if drain_running(directory, wait)
+                     else f"was refused tool calls it was not granted ({refused}), so the "
+                          "sources were not read; this is not a question they did not decide"
+                     if refused else "ran and left it open")
             log(f"watcher: {wait} skipped: its answer child {state}")
             continue
         if (stop := gate()):
             log(f"watcher: {wait} waiting: {stop}")
             break
+        (directory / f"{wait}{REFUSED}").unlink(missing_ok=True)  # the new child's own record
         try:
             start(wait)
         except OSError as exc:
@@ -1194,6 +1368,325 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
             log(f"watcher: {wait} could not start an answer child: {exc}")
             continue
         log(f"watcher: {wait} started an answer child")
+        started.append(wait)
+    return started
+
+
+# ---- the arbiter (GRPH-3110, P153 "Starting the arbiter") ---------------------------------------
+#
+# The order is today's: the wait-decision child looks for a source first, and the server hands
+# what that leaves to a person (alert written, `needs_person_at` stamped) before this watcher
+# ever sees it. So a recommendation never delays the alert; it appears on the question when it
+# is ready. The watcher reads which questions want one, mints a seat and a key limited to the
+# question with its OWN key, and gives the child only that key. One child per question at a
+# time, stopped at `ARBITER_LIMIT`; each try is recorded on the question with its model and how
+# it ended, and after the server's `max_tries` without a recommendation it leaves the question
+# to the person and says why.
+
+#: A running arbiter child's record: `{pid, token, started, n, model, question_version,
+#: stopped}`. `token` is `hostos.process_start_token(pid)` at spawn: a live pid whose token is
+#: missing or different is not our child (a reboot, a reused pid) and is never signalled. It is
+#: null for a child that had already exited when it was read (GRPH-3146): the next cycle records
+#: that try as ended.
+ARBITER = ".arbiter"
+
+
+class ArbiterView(Protocol):
+    def arbiter(self) -> dict | None:
+        """`{on, wanted: [{id, tries}]}`, or None when the box does not know the setting."""
+
+    def record(self, *, wait: str, model: str, ended: str, detail: str,
+               question_version: str = "") -> dict:
+        """Record one try on the version it ran on; raises ObservationRefused when it did not
+        land."""
+
+
+class ArbiterServerView:
+    """The arbiter switch and the questions wanted, read with the watcher's own key."""
+
+    #: A box from before GRPH-3110 has no such route.
+    UNKNOWN = (404, 405)
+
+    def __init__(self, client: Graphban, *, project: str = "") -> None:
+        self.client, self.project = client, project
+
+    def arbiter(self) -> dict | None:
+        try:
+            got = self.client.get_arbiter(self.project)
+        except ObservationRefused as exc:
+            if exc.status in self.UNKNOWN:
+                return None
+            raise
+        return got if "on" in got and "wanted" in got else None
+
+    def record(self, *, wait: str, model: str, ended: str, detail: str,
+               question_version: str = "") -> dict:
+        got = self.client.post_arbiter_try(wait=wait, model=model, ended=ended, detail=detail,
+                                           question_version=question_version,
+                                           project_id=self.project, strict=True)
+        return got or {}
+
+
+def arbiter_environment(arbiter_key: str, watcher_key: str,
+                        base: dict[str, str] | None = None) -> dict[str, str]:
+    """The arbiter child's environment: `child_environment()` without the watcher's key —
+    neither its variable nor any variable whose value holds it — plus the arbiter's key."""
+    env = child_environment() if base is None else dict(base)
+    out = {k: v for k, v in env.items()
+           if k != WATCHER_KEY_ENV and not (watcher_key and watcher_key in v)}
+    out[ARBITER_KEY_ENV] = arbiter_key
+    return out
+
+
+def arbiter_grant(seat_file: str) -> list[str]:
+    """The default child's tool grant (claude): the Graphban tools its key may call, Read of
+    its own seat file and the `graphban-arbiter` skill, nothing else allowed and shell, writes and web denied by name. A headless
+    run cannot ask anyone to approve a tool, so without this every call is refused; and it is
+    never `--dangerously-skip-permissions`."""
+    return tool_grant(ARBITER_GRAPHBAN_TOOLS, seat_file=seat_file,
+                      also=(ARBITER_SKILL_GRANT,), denied=ARBITER_DENIED_TOOLS)
+
+
+def arbiter_argv(template: list[str], wait: str, command: list[str] | None, *,
+                 seat_file: str, mcp_config: str) -> list[str]:
+    """The arbiter child's command: the operator's template with `{wait}`, `{seat_file}`,
+    `{mcp_config}` and `{prompt}` filled in, or `COMMAND --strict-mcp-config --mcp-config FILE
+    <arbiter_grant> -p PROMPT` (`answer_command`), so the question's key is the only Graphban it
+    reaches and the grant is all it may do."""
+    prompt = ARBITER_PROMPT.format(wait=wait, seat_file=seat_file)
+    if not template:
+        return [*(command or ["claude"]), "--strict-mcp-config", "--mcp-config", mcp_config,
+                *arbiter_grant(seat_file), "-p", prompt]
+    return [a.replace("{wait}", wait).replace("{seat_file}", seat_file)
+            .replace("{mcp_config}", mcp_config).replace("{prompt}", prompt) for a in template]
+
+
+def _arbiter_files(directory: Path, wait: str) -> tuple[Path, Path, Path]:
+    return (directory / f"{wait}{ARBITER}", directory / f"{wait}.arbiter-seat",
+            directory / f"{wait}.mcp.json")
+
+
+def spawn_arbiter(template: list[str], directory: Path, wait: str,
+                  command: list[str] | None = None, *, code: str, seat_id: str, key: str,
+                  server: str, watcher_key: str, adapter: str = "", model: str = "", n: int = 1,
+                  question_version: str = "",
+                  now: Callable[[], float] = time.time) -> subprocess.Popen:
+    """Start one arbiter child on the key limited to `wait`. The seat code and an MCP config
+    naming only that key go in 0600 files; the watcher's key is in neither, nor in argv or the
+    environment (refused as an OSError if a template put it there)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    record, seat, config = _arbiter_files(directory, wait)
+    _write_secret(seat, code + "\n")
+    _write_secret(config, json.dumps({"mcpServers": {"graphban": {
+        "type": "http", "url": server.rstrip("/") + "/api/mcp",
+        "headers": {"X-API-Key": key}}}}))
+    argv = arbiter_argv(template, wait, command, seat_file=str(seat), mcp_config=str(config))
+    if watcher_key and any(watcher_key in a for a in argv):
+        seat.unlink(missing_ok=True)
+        config.unlink(missing_ok=True)
+        raise OSError("the arbiter's command line would carry the watcher's own key; not started")
+    proc = _start_child(argv, directory, f"arbiter-{wait}", seat_id=seat_id, adapter=adapter,
+                        subject=wait, env=arbiter_environment(key, watcher_key))
+    token = _start_token(proc.pid)
+    # No token has two causes. A child that has already exited is not listed any more (on Windows
+    # the read outlasts a short child): that was a try, so its record is kept, without a token,
+    # and the next cycle counts it (GRPH-3146). Only a child still running means the host cannot
+    # tell. `poll` asks our own handle, never the pid.
+    if not token and proc.poll() is None:
+        # Without it the child could never be told from a stranger on a reused pid, so it could
+        # neither be stopped at its time limit nor be known to be running. Ours for certain
+        # now (we hold its handle and have not reaped it): stop it and start none.
+        proc.kill()
+        proc.wait()
+        for f in (seat, config):
+            f.unlink(missing_ok=True)
+        raise OSError("this host cannot read a process start token (no `ps`, no /proc), so an "
+                      "arbiter child could not be stopped safely; not started")
+    record.write_text(json.dumps({"pid": proc.pid, "token": token,
+                                  "started": now(), "n": n, "model": model,
+                                  "question_version": question_version, "stopped": False}))
+    return proc
+
+
+def _start_token(pid: int) -> str | None:
+    """`hostos.process_start_token(pid)`, or on Linux the start time in `/proc/PID/stat` when
+    `ps` is refused or missing. None when this host cannot tell."""
+    from . import hostos
+
+    token = hostos.process_start_token(pid)
+    if token:
+        return token
+    try:
+        # Field 22 (starttime); fields after the `)` closing the command name start at 3.
+        return "proc:" + Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _ours(pid: int, token: str | None) -> bool:
+    """Is `pid` still the arbiter child we started? Only when it is alive AND its start token
+    equals the one recorded at spawn: a missing or different token is somebody else's process."""
+    return bool(token) and _alive(pid) and _start_token(pid) == token
+
+
+def stop_arbiter(pid: int, token: str | None) -> None:
+    """Stop an arbiter child and what it started: TERM to its session, KILL after 5 s. Each
+    signal is sent only while `pid` still carries the start token recorded at spawn."""
+    import signal
+
+    from . import hostos
+
+    if not _ours(pid, token):
+        return
+    if hostos.WINDOWS:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       check=False)
+        return
+    try:
+        hostos._signal_group_posix(pid, signal.SIGTERM)
+    except (OSError, hostos.WouldSignalOurselves):
+        return
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and _ours(pid, token):
+        time.sleep(0.1)
+    if _ours(pid, token):
+        try:
+            hostos._signal_group_posix(pid, signal.SIGKILL)
+        except (OSError, hostos.WouldSignalOurselves):
+            return
+
+
+def _log_once(directory: Path, name: str, text: str, log: Callable[[str], None]) -> None:
+    """Say `text` once, across the restarts a service makes, until it changes."""
+    mark = directory / f".said-{name}"
+    try:
+        if mark.read_text() == text:
+            return
+    except OSError:
+        pass
+    log(text)
+    try:
+        mark.write_text(text)
+    except OSError:
+        pass
+
+
+def _unsay(directory: Path, name: str) -> None:
+    (directory / f".said-{name}").unlink(missing_ok=True)
+
+
+def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float] = time.time,
+                  limit: int = ARBITER_LIMIT,
+                  kill: Callable[[int, str | None], None] = stop_arbiter,
+                  log: Callable[[str], None] = print) -> list[str]:
+    """Stop every arbiter child past `limit`, and record each one that has ended on its
+    question: `timed_out` when this watcher stopped it, else `exited` (the server reads whether
+    it recommended). A record that did not land is kept and posted next cycle; one the server
+    refused (4xx) is dropped with a log line. Returns the questions recorded.
+
+    A live pid whose start token is missing or not the recorded one is not our child: it is
+    never signalled, and the try is recorded as ended."""
+    done: list[str] = []
+    try:
+        paths = sorted(directory.glob(f"*{ARBITER}"))
+    except OSError:
+        return done
+    for path in paths:
+        wait = path.name[:-len(ARBITER)]
+        try:
+            rec = json.loads(path.read_text())
+            pid = int(rec.get("pid") or 0)
+        except (OSError, ValueError, AttributeError):
+            rec, pid = {}, 0
+        if not isinstance(rec, dict):
+            rec = {}
+        token = rec.get("token") or None
+        if _ours(pid, token):
+            if now() - float(rec.get("started") or 0) < limit:
+                continue
+            kill(pid, token)
+            rec["stopped"] = True
+            path.write_text(json.dumps(rec))
+            log(f"watcher: {wait}'s arbiter was stopped at its {limit // 60} min time limit")
+            if _ours(pid, token):
+                continue
+        stopped = bool(rec.get("stopped"))
+        detail = (f"stopped at its {limit // 60} min time limit" if stopped
+                  else "the child exited")
+        try:
+            got = view.record(wait=wait, model=str(rec.get("model") or ""),
+                              ended="timed_out" if stopped else "exited", detail=detail,
+                              question_version=str(rec.get("question_version") or ""))
+        except ObservationRefused as exc:
+            if exc.status is not None and 400 <= exc.status < 500:
+                log(f"watcher: {wait}'s arbiter try was refused by the server and dropped: {exc}")
+            else:
+                log(f"watcher: {wait}'s arbiter try could not be recorded; tried again next "
+                    f"cycle ({exc})")
+                continue
+        else:
+            tried = got.get("try") or {}
+            log(f"watcher: {wait}'s arbiter try {tried.get('n', rec.get('n', '?'))} ended: "
+                f"{tried.get('ended', 'timed_out' if stopped else 'exited')}")
+            left = got.get("left_to_person") or {}
+            if left.get("reason"):
+                log(f"watcher: {wait}: {left['reason']}")
+        for f in _arbiter_files(directory, wait):
+            f.unlink(missing_ok=True)
+        done.append(wait)
+    return done
+
+
+def cycle_rulings(view: ArbiterView, *, directory: Path,
+                  start: Callable[[str, int, str], object], log: Callable[[str], None] = print,
+                  gate: Callable[[], str] = lambda: "", now: Callable[[], float] = time.time,
+                  limit: int = ARBITER_LIMIT,
+                  kill: Callable[[int, str | None], None] = stop_arbiter) -> list[str]:
+    """One poll for `--on ruling-wanted`: reap and record finished arbiter children, then start
+    one for each question the server says wants one (handed to a person, no recommendation on
+    its current version, tries left), none while one runs for it. `start(wait, n, version)`
+    gets the version the server listed, so the try counts on the version the child ran on.
+
+    Off, the watcher starts no child. A box that does not know the setting, or that will not
+    mint a key limited to one question, starts none either, and says so once."""
+    directory.mkdir(parents=True, exist_ok=True)
+    reap_arbiters(view, directory, now=now, limit=limit, kill=kill, log=log)
+    state = view.arbiter()
+    if state is None:
+        _log_once(directory, "unknown-setting",
+                  "watcher: this box does not know the arbiter setting (GRPH-3110); starting "
+                  "no arbiter until it does", log)
+        return []
+    _unsay(directory, "unknown-setting")
+    if not state.get("on"):
+        log("watcher: the arbiter is off for this project; starting no child")
+        return []
+    started: list[str] = []
+    for row in state.get("wanted") or []:
+        wait = str((row or {}).get("id") or "")
+        if not wait:
+            continue
+        if _arbiter_files(directory, wait)[0].exists():
+            log(f"watcher: {wait} skipped: its arbiter is still running")
+            continue
+        if (stop := gate()):
+            log(f"watcher: {wait} waiting: {stop}")
+            break
+        n = len(row.get("tries") or []) + 1
+        try:
+            start(wait, n, str(row.get("question_version") or ""))
+        except ArbiterKeyUnsupported as exc:
+            _log_once(directory, "unknown-key",
+                      f"watcher: this box will not mint a key limited to one question ({exc}); "
+                      "the watcher's own key is never handed to a child, so no arbiter starts",
+                      log)
+            break
+        except (OSError, ToolFailed, ObservationRefused) as exc:
+            # One bad start is logged and tried again next cycle, never a crash loop.
+            log(f"watcher: {wait} could not start an arbiter: {exc}")
+            continue
+        _unsay(directory, "unknown-key")
+        log(f"watcher: {wait} started arbiter try {n}")
         started.append(wait)
     return started
 
@@ -1620,6 +2113,9 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
         elif event == WAIT_DECISION:
             cycle_waits(view, directory=directory, log=log, gate=gate,
                         start=lambda wait: begin(wait, start(wait)))
+        elif event == RULING_WANTED:
+            cycle_rulings(view, directory=directory, log=log, gate=gate,
+                          start=lambda wait, n, version: begin(wait, start(wait, n, version)))
         else:
             # GRPH-2729. One shared drain for every eligible PRD. The child re-reads each
             # PRD's merge choice; the watcher does not freeze it into the spawn.
@@ -1661,15 +2157,26 @@ def unstick_adapter(adapter: str, tiers: list[str] | None = None,
     return f"{vendor}:{model}" if model else adapter
 
 
+def unstick_grant(seat_file: str = "") -> list[str]:
+    """The default unstick child's grant (GRPH-3145): the Graphban tools the `graphban-unstick`
+    and `graphban-red-ci` skills call, those two skills, Read of its seat file and the shell
+    commands the skills name, each by its own prefix. No open shell, no writes and no web."""
+    return tool_grant(UNSTICK_GRAPHBAN_TOOLS, seat_file=seat_file,
+                      also=(*UNSTICK_SKILL_GRANTS, *UNSTICK_SHELL_GRANTS),
+                      denied=UNSTICK_DENIED_TOOLS)
+
+
 def unstick_argv(template: list[str], drain: str, reason: str, seat_file: str = "",
                  prd: str = "", command: list[str] | None = None) -> list[str]:
     """The unstick child's command: the template with `{drain}`, `{reason}`, `{prd}`,
-    `{seat_file}` and `{prompt}` filled in, or `COMMAND -p PROMPT` (`answer_command` of
-    `unstick_adapter`, so frontier by default)."""
+    `{seat_file}` and `{prompt}` filled in, or `COMMAND <unstick_grant> -p PROMPT`
+    (`answer_command` of `unstick_adapter`, so frontier by default). A template is the
+    operator's: nothing is granted for it."""
     prompt = UNSTICK_PROMPT.format(drain=drain, reason=reason, prd=prd or "none",
                                    seat_file=seat_file)
     if not template:
-        return [*(command or ["claude"]), "-p", prompt]
+        return [*(command or ["claude"]), *unstick_grant(seat_file), "-p",
+                prompt + UNSTICK_GRANTED]
     return [a.replace("{drain}", drain).replace("{reason}", reason).replace("{prd}", prd)
             .replace("{seat_file}", seat_file).replace("{prompt}", prompt) for a in template]
 
@@ -1706,7 +2213,7 @@ def _bump_idle(directory: Path, key: str) -> int:
     return n
 
 
-_STUCK_MARKERS = (".pid", ".idle", ".alert", ".seat")
+_STUCK_MARKERS = (".pid", ".idle", ".alert", ".seat", REFUSED)
 
 
 def _sweep_stuck(view: StuckView, directory: Path, keys: set[str],
@@ -1721,7 +2228,7 @@ def _sweep_stuck(view: StuckView, directory: Path, keys: set[str],
         key = path.stem
         if key in keys:
             continue
-        if path.suffix in (".pid", ".seat") and drain_running(directory, key):
+        if path.suffix in (".pid", ".seat", REFUSED) and drain_running(directory, key):
             continue
         if path.suffix == ".alert":
             drain, _, reason = key.rpartition("--")
@@ -1797,13 +2304,22 @@ def cycle_stuck(view: StuckView, *, directory: Path,
             log(f"{tag} skipped: its unstick child is still running")
             continue
         seat = row.get("seat")
+        # GRPH-3145: a child whose tool calls were refused did not find "nothing to fix".
+        refused = refused_note(directory, key)
         if seat == "consumed":
             # The child registered (the attempt counts) and the reason is still here on a
             # later cycle.
             _respond(view, directory, row,
-                     f"{drain} is still stuck ({reason}) after one unstick attempt", log, tag)
+                     f"{drain} is still stuck ({reason}) after one unstick attempt"
+                     + (f"; that attempt was refused tool calls it was not granted ({refused})"
+                        if refused else ""), log, tag)
             continue
         if seat == "unused":
+            if refused:
+                log(f"{tag} skipped: its unstick child was refused tool calls it was not "
+                    f"granted ({refused}) and never registered; the seat counts as no attempt "
+                    "if it expires unused")
+                continue
             log(f"{tag} skipped: an unstick seat is minted and its child has not registered; "
                 "it counts once it registers, and not at all if it expires unused")
             continue
@@ -1811,6 +2327,7 @@ def cycle_stuck(view: StuckView, *, directory: Path,
             log(f"{tag} waiting: {stop}")
             break
         (directory / f"{key}.pid").unlink(missing_ok=True)  # a child that never registered
+        (directory / f"{key}{REFUSED}").unlink(missing_ok=True)  # the new child's own record
         code = view.mint(drain, reason)
         if code is None:
             log(f"{tag} skipped: the server already records an unstick attempt")
@@ -2539,6 +3056,17 @@ class Minter:
         while len(self.seat_ids) > self.SEATS_REMEMBERED:  # a watcher runs for weeks
             self.seat_ids.pop(next(iter(self.seat_ids)))
         return str(code)
+
+    def arbiter_seat(self, wait: str) -> tuple[str, str]:
+        """`(code, seat_id)` of the review-only seat one arbiter child registers on (GRPH-3110),
+        on this watcher's tag so its attempt reaches the spend cap. The key bound to it is
+        minted next, on this same credential (`Graphban.mint_arbiter_key`)."""
+        got = self.client.call("mint_enrolment", agent_id=self.register(), role="worker",
+                               review_only=True, wave=f"{wave_tag(RULING_WANTED)}{wait}")
+        code = got.get("enrolment_code")
+        if not code or not got.get("seat_id"):
+            raise ToolFailed("mint_enrolment", "error", "no enrolment_code or seat_id returned")
+        return str(code), str(got["seat_id"])
 
     def answer_seat(self, wait: str) -> tuple[str, str]:
         """`(code, seat_id)` of the seat one answer child runs on (GRPH-2309).

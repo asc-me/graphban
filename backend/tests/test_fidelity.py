@@ -2,6 +2,8 @@
 to answer (the grill → prototype → grill handoff); tracked on items + surfaced in
 prd_coverage and decompose_prd."""
 
+from tests.decompose_call import decompose_mcp
+
 
 def _key(client, auth, **body):
     return client.post("/api/api-keys", json={"name": "f", **body}, headers=auth).json()["plaintext"]
@@ -50,7 +52,7 @@ def test_decompose_classifies_ui_section_as_high(client, auth):
     from tests.prd_approve import approve_id
     approve_id(prd["id"])
     key = _key(client, auth, project_id="core")
-    dec = _mcp(client, key, "decompose_prd", {"prd_id": prd["id"], "create": True})["structuredContent"]
+    dec = decompose_mcp(client, key, {"prd_id": prd["id"], "create": True})["structuredContent"]
     by_section = {p["section"]: p["fidelity"] for p in dec["proposals"]}
     assert by_section["API contract"] == "low"
     assert by_section["Visual design"] == "high"
@@ -67,7 +69,7 @@ def test_coverage_counts_open_high_fidelity(client, auth):
     from tests.prd_approve import approve_id
     approve_id(prd["id"])
     key = _key(client, auth, project_id="core")
-    _mcp(client, key, "decompose_prd", {"prd_id": prd["id"], "create": True})
+    decompose_mcp(client, key, {"prd_id": prd["id"], "create": True})
     cov = _mcp(client, key, "prd_coverage", {"prd_id": prd["id"]})["structuredContent"]
     assert cov["open_high_fidelity"] == 1  # the "Feel" section
     feel = next(s for s in cov["sections"] if s["section"] == "Feel")

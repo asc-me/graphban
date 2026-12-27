@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from app import errors, spec_store
 from app.config import settings
-from app.models import DocumentChunk, Organization, Project, SyncState, SyncStorageConfig, utcnow
+from app.models import DocumentChunk, Organization, Project, SyncStorageConfig, utcnow
 from app.services import drive_sync
 from app.services import prds as prd_svc
 
@@ -206,6 +206,27 @@ def path_fact(path: str, *, configured: bool) -> dict:
             "writable": ok and os.access(path, os.W_OK), "error": error}
 
 
+def blob_fact(row: SyncStorageConfig | None) -> dict:
+    """`path_fact` for the blob directory, plus `created_on_first_store` (GRPH-3155).
+
+    The first `put_blob` creates the directory, so the default one is missing on every healthy
+    box that has stored no file. That is `ok` only while the box can create it: a parent it
+    cannot write to is a failure, and so is a missing directory a person configured (a mount
+    that is not there looks exactly like that)."""
+    path = blob_dir(row)
+    configured = bool(row and row.blob_dir)
+    fact = {**path_fact(path, configured=configured), "created_on_first_store": False}
+    # lexists: a dangling link is in the way of the directory, so it stays a failure.
+    if configured or os.path.lexists(path):
+        return fact
+    parent = os.path.dirname(path)
+    if os.path.isdir(parent) and os.access(parent, os.W_OK | os.X_OK):
+        fact.update(ok=True, writable=True, error="", created_on_first_store=True)
+    else:
+        fact["error"] = f"does not exist on this box, and the box cannot create it in {parent}"
+    return fact
+
+
 def index_fact(db: Session, project_id: str) -> dict:
     """The document index: available, or unavailable with the reason."""
     from app.config import settings
@@ -226,12 +247,11 @@ def _scan(db: Session, project_id: str, root: str,
     """(rows, preview report) — what a run would do, computed read-only. A body is read only
     for an object whose hash differs from the one recorded at the last sync."""
     prds = prd_svc.list_prds(db, project_id=project_id)
-    states = {s.prd_id: s for s in db.scalars(
-        select(SyncState).where(SyncState.prd_id.in_([p.id for p in prds])))}
+    states = drive_sync.sync_states(db, project_id)
     store = store if store is not None else drive_sync.LocalFolderBackend(root)
     files = drive_sync.read_folder(store, drive_sync.PRDS_SUBDIR,
                                    known=drive_sync.known_hashes(states.values()))
-    by_id, _unmatched, unreadable = drive_sync.split_files(files, states)
+    by_id, _unmatched, unreadable = drive_sync.split_files(files, states, prds)
     report = _empty_report(root)
     report["read_failures"] = [
         {"file_name": n, "path": f"{drive_sync.PRDS_SUBDIR}/{n}", "error": f.get("error") or "",
@@ -310,7 +330,7 @@ def frozen_status(db: Session, project_id: str) -> dict:
     folder = path_fact(folder_path(row), configured=bool(row.folder_path))
     root = project_root(row, project_id)
     folder["project_path"] = root
-    blobs = path_fact(blob_dir(row), configured=bool(row.blob_dir))
+    blobs = blob_fact(row)
     remote = configured_store() is not None
     if folder["ok"] or remote:
         try:

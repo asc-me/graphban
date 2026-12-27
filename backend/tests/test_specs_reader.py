@@ -392,6 +392,38 @@ def test_specs_search_names_each_hit_kind_and_searches_contracts_only_when_named
     assert empty.status_code == 422
 
 
+def test_specs_search_default_kinds_leave_out_a_retired_baseline(client, auth, db, pid):
+    """GRPH-3148: with no `kinds`, a rebaselined PRD whose old and new baselines both match
+    returns the governing baseline only. A draft PRD is still found, and `status=superseded`
+    still reaches the retired text, so history stays searchable on request."""
+    def search(**params):
+        r = client.get("/api/specs/search", params={"project_id": pid, **params}, headers=auth)
+        assert r.status_code == 200, r.text
+        return r.json()["results"]
+
+    prd = _prd(db, pid, title="Visual system")
+    prd_svc.request_rebaseline(db, prd, reason_type="correction",
+                               reason="The accent is a deeper teal.", requested_by="agent")
+    prd_svc.update_prd(db, prd.id, outside_baseline=True,
+                       body=BODY.replace("Use the teal accent everywhere.",
+                                         "Use the deep teal accent everywhere."))
+    approve(db, prd)
+    assert len(prd_svc.baseline_chain(db, prd.id)) == 2
+    _prd(db, pid, baselined=False, title="Draft",
+         body="## Accent draft\nA teal accent, still a draft.\n")
+
+    hits = search(q="teal accent")
+    assert hits and not [h for h in hits if h["status"] == "superseded"]
+    tokens = [h for h in hits if h.get("prd_id") == prd.id]
+    assert [(h["status"], h["heading"]) for h in tokens] == [("baseline", "Tokens")]
+    assert "deep teal" in tokens[0]["text"]
+    assert ("draft", "Accent draft") in {(h["status"], h["heading"]) for h in hits}
+
+    old = search(q="teal accent", status="superseded")
+    assert old and all(h["status"] == "superseded" and h["prd_id"] == prd.id for h in old)
+    assert any(h["heading"] == "Tokens" and "deep teal" not in h["text"] for h in old)
+
+
 def specs_library(db, project_id):
     from app.services import specs as specs_svc
 

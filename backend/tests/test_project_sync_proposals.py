@@ -715,3 +715,24 @@ def test_the_box_push_receipt_turns_item_naming_on_and_off():
         assert box_push.proposal_item_seen() is False
     finally:
         box_push.reset_refusal()
+
+
+def test_a_console_answer_on_an_answer_first_question_is_kept_and_counts_as_passed_on(
+        db, fake, linked, monkeypatch):
+    """GRPH-3111: the console cannot show the recommendation or ask whether they say the same, so
+    a free-text answer it sends is recorded, not refused, and counts as neither."""
+    from app.models import Ruling
+    from app.services import rulings
+
+    mapping = _mapping(db, linked.cloud_project_id)
+    wait = _item(db, title="Decide", status="blocked", question="Ship it?", options=["yes", "no"])
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: True)
+    row = rulings.recommend(db, wait.id, agent="GRPH-A9", text="ship on Friday",
+                            reason="r", nothing_recorded=True)["ruling"]
+    _enqueue(fake, mapping.cloud_project_id, kind="answer", target=_target(wait),
+             payload={"text": "wait a week"})
+    outcome = proposals.pull_project(db, mapping, now=T0, transport=fake.transport())[-1]
+    assert outcome["status"] == "applied", outcome
+    db.expire_all()
+    assert db.get(Item, wait.id).decision["answer"]["text"] == "wait a week"
+    assert db.get(Ruling, row["id"]).outcome == "passed_on"

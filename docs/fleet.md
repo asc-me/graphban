@@ -357,7 +357,11 @@ The lease is granted only to a host whose latest declaration on that drain inclu
 pull requests. A host with no declaration, or one whose list lacks `gh`, is refused,
 and the reason names the capability (`merger lease refused: this host's declaration
 lacks gh`). The next declaration that lacks `gh` releases the lease; a host that
-declares `gh` takes it on its next ask. No item is reopened or rebuilt. A merge that
+declares `gh` takes it on its next ask. A spent GitHub allowance is not a missing `gh`
+(GRPH-3143): while the REST limit is held, a login confirmed earlier in the run stays
+declared, and the merge skip names the limit and its reset. A login never read in this
+run is not declared, and the skip says it could not be read.
+No item is reopened or rebuilt. A merge that
 fails because `gh` could not run, while the lease is still held, stays a merge
 failure: the item stays `done` and due, and the failure is not read as "no PR".
 
@@ -496,6 +500,35 @@ the same cluster of X are still decided by the per-cluster lease, first ask wins
 run that cannot read the record at start seats nothing and exits `server_unreachable`, or
 `config` when the record is gone. It does not tell you to uninstall the unit, because on a
 second host that is the unit you just installed.
+
+### The arbiter (`--on ruling-wanted`, GRPH-P153)
+
+`gbfleet until --on ruling-wanted --project <id>` starts one arbiter child for each question in
+the project that has already been handed to a person and carries no recommendation for its
+current version. The child follows the `graphban-arbiter` skill and calls `recommend_ruling`
+once: it only recommends, and the person decides on the Triage page
+([triage.md](triage.md)). `--project` is required.
+
+- Nothing starts while the project's arbiter switch is off. Off is the default; a signed-in
+  project owner or admin turns it on from the Triage page, and an API key cannot.
+- The answering child (`--on wait-decision`) still looks for a source first, and the person is
+  alerted when it hands the question over, with the arbiter on or off. A recommendation never
+  delays that alert.
+- Each child holds a key limited to its one question: it can register, read its question, the
+  items, PRDs, published memory and related work in that project, and recommend on that
+  question. The watcher's own key is removed from the child's environment.
+- The child reads the project's preamble first, from `get_context` (GRPH-3156): what the app is
+  for, as a limit and never as a source. When its recommendation goes against it, it says so
+  with `purpose_conflict`; the server records the preamble version in force.
+- A child is stopped after 15 minutes. If it leaves no recommendation the watcher tries once
+  more; after two tries it leaves the question to the person and records why. Each try is
+  recorded on the question with its model and how it ended.
+- The watcher takes the same model, tier and cap options as the other watchers. The default
+  command exists for the `claude` adapter, limited to the arbiter's tools with no shell, writes
+  or web; any other adapter needs its command after `--`, with `{prompt}`, `{mcp_config}` and
+  `{seat_file}`.
+- Stopping the watcher stops new recommendations and nothing else: questions still reach the
+  person as before.
 
 ## Harness config
 

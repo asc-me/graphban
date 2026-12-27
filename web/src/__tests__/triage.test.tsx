@@ -83,6 +83,7 @@ const m = vi.hoisted(() => ({
   undoBlocker: vi.fn(async () => ({})),
   answerBlocker: vi.fn(async () => ({})),
   answerBlockerText: vi.fn(async () => ({})),
+  acceptRuling: vi.fn(async () => ({})),
   decideCollision: vi.fn(async () => ({ id: 7 })),
   undoCollisionDecision: vi.fn(async () => ({})),
   acceptPrdLink: vi.fn(async () => ({ status: "accepted" })),
@@ -90,10 +91,18 @@ const m = vi.hoisted(() => ({
   requestComments: vi.fn(),
   createRequestComment: vi.fn(async () => ({ id: "rcom_new", body: "", visibility: "public", created_at: "" })),
   me: vi.fn(async () => ({ id: "u1", name: "Alex Smith", handle: "alex", email: "", avatar: "", initials: "AS" })),
+  arbiter: vi.fn(),
+  setArbiter: vi.fn(),
+  rulingsSummary: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
   api: { projects: vi.fn(async () => [core]), ...m },
+  // The real helper: it reads `rule_id` from a refused request's JSON body.
+  refusalRule: (e: unknown) => {
+    try { return (JSON.parse(e instanceof Error ? e.message : "") as { rule_id?: string }).rule_id ?? null; }
+    catch { return null; }
+  },
 }));
 
 function renderTriage(path = "/p/CORE/triage") {
@@ -116,6 +125,86 @@ beforeEach(() => {
   m.projectTriage.mockResolvedValue(feed([blocker, bug, dupBug, collisionBlocked]));
   m.requestComments.mockResolvedValue([]);
   m.line.mockResolvedValue({ id: "line1", title: "Maintenance" });
+  m.arbiter.mockResolvedValue(arbiterState({ can_change: false }));
+});
+
+const arbiterState = (over: Record<string, unknown> = {}) => ({
+  project_id: "prj_core", on: false, can_change: true, max_tries: 2, wanted: [], ...over,
+});
+
+describe("Arbiter switch (GRPH-3110)", () => {
+  it("is off by default and an owner or admin turns it on", async () => {
+    m.arbiter.mockResolvedValue(arbiterState());
+    m.setArbiter.mockResolvedValue(arbiterState({ on: true }));
+    renderTriage();
+    const sw = await screen.findByRole("switch", { name: /Arbiter recommends answers/ });
+    expect(sw).toHaveAttribute("aria-checked", "false");
+    expect(sw).toHaveTextContent("Arbiter: off");
+    await userEvent.click(sw);
+    await waitFor(() => expect(m.setArbiter).toHaveBeenCalledWith("prj_core", true));
+    await waitFor(() => expect(sw).toHaveAttribute("aria-checked", "true"));
+    expect(sw).toHaveTextContent("Arbiter: on");
+  });
+
+  it("is not shown to a member who cannot change it", async () => {
+    m.arbiter.mockResolvedValue(arbiterState({ can_change: false, on: true }));
+    renderTriage();
+    await screen.findByText("Decider falls back silently", { selector: "span" });
+    await waitFor(() => expect(m.arbiter).toHaveBeenCalled());
+    expect(screen.queryByTestId("arbiter-switch")).toBeNull();
+  });
+
+  it("says why when the server refuses the change", async () => {
+    m.arbiter.mockResolvedValue(arbiterState());
+    m.setArbiter.mockRejectedValue(new Error("turning the arbiter on or off requires the project owner or an admin"));
+    renderTriage();
+    await userEvent.click(await screen.findByRole("switch", { name: /Arbiter recommends answers/ }));
+    expect(await screen.findByText(/requires the project owner or an admin/)).toBeInTheDocument();
+  });
+});
+
+const outcomes = (over: Record<string, unknown> = {}) => ({
+  accepted: 0, answered_differently: 0, passed_on: 0, agreement: null, ...over,
+});
+const kindRow = (kind: string, over: Record<string, unknown> = {}) => ({
+  kind, recommendations: 0, declined: 0, open: 0, out_of_date: 0, not_recorded: 0, middle_seconds: null,
+  ...outcomes(), answer_first: outcomes(), ...over,
+});
+
+describe("Agreement numbers (GRPH-3112)", () => {
+  it("shows each kind's counts and shares, says a kind has none, and that the numbers decide nothing", async () => {
+    m.rulingsSummary.mockResolvedValue({
+      project_id: "prj_core",
+      decides_nothing: "These numbers do not let the arbiter decide anything: it only recommends.",
+      kinds: [
+        kindRow("release", {
+          recommendations: 6, accepted: 3, answered_differently: 1, passed_on: 1, declined: 2, open: 1,
+          out_of_date: 1, agreement: 0.75, middle_seconds: 720,
+          answer_first: outcomes({ accepted: 1, answered_differently: 1, agreement: 0.5 }),
+        }),
+        kindRow("scope", { recommendations: 1, passed_on: 1, middle_seconds: 30 }),
+        kindRow("priority"),
+      ],
+    });
+    renderTriage();
+    const toggle = await screen.findByRole("button", { name: /Agreement numbers/ });
+    expect(m.rulingsSummary).not.toHaveBeenCalled();
+    await userEvent.click(toggle);
+    expect(await screen.findByTestId("rulings-decides-nothing")).toHaveTextContent(/do not let the arbiter decide anything/);
+    expect(m.rulingsSummary).toHaveBeenCalledWith("prj_core");
+    const release = screen.getByTestId("rulings-kind-release");
+    expect(release).toHaveTextContent("75% of 4");
+    expect(release).toHaveTextContent("+1 out of date");
+    expect(release).toHaveTextContent("12 min");
+    expect(screen.getByTestId("rulings-answer-first-release")).toHaveTextContent("50% of 2");
+    // passed on alone: nothing to compare, no percentage
+    const scope = screen.getByTestId("rulings-kind-scope");
+    expect(scope).toHaveTextContent("No answers to compare");
+    expect(scope).not.toHaveTextContent("%");
+    const none = screen.getByTestId("rulings-kind-priority");
+    expect(none).toHaveTextContent("No recommendations yet");
+    expect(none).not.toHaveTextContent("%");
+  });
 });
 
 describe("Triage inbox", () => {
@@ -1002,5 +1091,197 @@ describe("Triage PRD-link request row (GRPH-2668)", () => {
     renderTriage("/triage");
     expect(await screen.findByRole("link", { name: "Decide in Link oversight" }))
       .toHaveAttribute("href", "/oversight");
+  });
+
+  // ---- the person's answer (GRPH-3111) ----------------------------------------------------------
+
+  const ruling = {
+    id: 7, kind: "recommend" as const, question_version: "v1", answer_first: false, hidden: false,
+    outcome: "" as const, option: "Postgres", reason: "one store to run",
+    would_change: "a cache-only workload", model: "opus",
+    sources: [{ kind: "memory", ref: "m_store", quote: "postgres everywhere" }],
+  };
+  const withRuling = (extra: Partial<NonNullable<Extract<TriageFeedRow, { kind: "blocker" }>["decision"]>> = {}) =>
+    ({ ...blocker, id: "GRPH-920", decision: {
+      question: "Which store?", options: ["Postgres", "SQLite"], question_version: "v1",
+      rulings: [ruling], arbiter_tries: [], arbiter_left_to_person: null, ...extra } }) as TriageFeedRow;
+
+  it("shows the recommendation, why, what would change it, each source, and that an agent made it", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(within(card).getByText("Postgres")).toBeInTheDocument();
+    expect(within(card).getByText("one store to run")).toBeInTheDocument();
+    expect(within(card).getByText(/What would change it: a cache-only workload/)).toBeInTheDocument();
+    expect(within(card).getByRole("link", { name: "m_store" })).toBeInTheDocument();
+    expect(within(card).getByText(/Made by an agent \(opus\)/)).toBeInTheDocument();
+  });
+
+  it("Accept sends the recommendation and the version the page showed", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    renderTriage();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    await waitFor(() => expect(m.acceptRuling).toHaveBeenCalledWith("GRPH-920", 7, "v1"));
+  });
+
+  const summary = { project_id: "prj_core", decides_nothing: "These numbers decide nothing.", kinds: [] };
+
+  it("with the agreement numbers open, Accept re-reads them (GRPH-3112)", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    m.rulingsSummary.mockResolvedValue(summary);
+    renderTriage();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Agreement numbers/ }));
+    await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(1));
+    await user.click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    await waitFor(() => expect(m.acceptRuling).toHaveBeenCalled());
+    await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(2));
+  });
+
+  it("with the agreement numbers closed, Accept fetches no numbers (GRPH-3112)", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    m.rulingsSummary.mockResolvedValue(summary);
+    renderTriage();
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    await waitFor(() => expect(m.acceptRuling).toHaveBeenCalled());
+    await waitFor(() => expect(m.projectTriage.mock.calls.length).toBeGreaterThan(1));
+    expect(m.rulingsSummary).not.toHaveBeenCalled();
+  });
+
+  it("with the agreement numbers open, undoing an answer re-reads them (GRPH-3112)", async () => {
+    m.rulingsSummary.mockResolvedValue(summary);
+    renderTriage();
+    await screen.findByText("Crash on empty project");
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: /Agreement numbers/ }));
+    await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(1));
+    await user.keyboard("u");
+    await waitFor(() => expect(screen.getAllByRole("option")).toHaveLength(3));
+    await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(2));
+    await user.keyboard("{Backspace}");
+    await waitFor(() => expect(m.undoBlocker).toHaveBeenCalledWith("GRPH-905"));
+    await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(3));
+  });
+
+  it("Accept is not the primary action: Enter does not answer for the person", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    renderTriage();
+    await screen.findByRole("button", { name: /Accept recommendation/ });
+    await userEvent.setup().keyboard("{Enter}");
+    expect(m.acceptRuling).not.toHaveBeenCalled();
+  });
+
+  it("a refused Accept because the question changed says so and re-reads the feed", async () => {
+    m.projectTriage.mockResolvedValue(feed([withRuling()]));
+    m.acceptRuling.mockRejectedValueOnce(new Error(JSON.stringify({
+      detail: "changed", rule_id: "ruling.accept_current_version" })));
+    renderTriage();
+    const calls = m.projectTriage.mock.calls.length;
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Accept recommendation/ }));
+    expect(await screen.findByText(/The question changed while you were reading/)).toBeInTheDocument();
+    await waitFor(() => expect(m.projectTriage.mock.calls.length).toBeGreaterThan(calls));
+  });
+
+  it("a question to be answered first says a recommendation exists and shows no text or Accept", async () => {
+    const hidden = { ...ruling, answer_first: true, hidden: true, option: undefined, reason: undefined,
+      would_change: undefined, sources: undefined, model: undefined };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [hidden] })]));
+    renderTriage();
+    expect(await screen.findByTestId("ruling-hidden")).toBeInTheDocument();
+    expect(screen.queryByText("one store to run")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Accept recommendation/ })).not.toBeInTheDocument();
+  });
+
+  // ---- the app's purpose (GRPH-3156) ----------------------------------------------------------
+
+  it("shows how the recommendation goes against the app's purpose in one sentence", async () => {
+    const r = { ...ruling, preamble_version: 3, purpose_conflict: "It widens scope past a tracker.", no_preamble: "" };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [r] })]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(within(card).getByTestId("ruling-purpose-conflict"))
+      .toHaveTextContent("Goes against what the app is for: It widens scope past a tracker.");
+    expect(within(card).queryByTestId("ruling-no-preamble")).not.toBeInTheDocument();
+  });
+
+  it("says the arbiter had no statement of what the app is for when the project had no preamble", async () => {
+    const r = { ...ruling, preamble_version: 0, purpose_conflict: "",
+      no_preamble: "The arbiter had no statement of what the app is for: this project has no preamble." };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [r] })]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(within(card).getByTestId("ruling-no-preamble")).toHaveTextContent(/no statement of what the app is for/);
+    expect(within(card).queryByTestId("ruling-purpose-conflict")).not.toBeInTheDocument();
+  });
+
+  it("a preamble and no conflict adds nothing, and a ruling made before the preamble was read shows neither", async () => {
+    for (const r of [{ ...ruling, preamble_version: 2, purpose_conflict: "", no_preamble: "" },
+      { ...ruling, preamble_version: null, purpose_conflict: "", no_preamble: "" }, ruling]) {
+      m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [r] })]));
+      const view = renderTriage();
+      const card = await screen.findByTestId("recommendation");
+      expect(within(card).queryByTestId("ruling-no-preamble")).not.toBeInTheDocument();
+      expect(within(card).queryByTestId("ruling-purpose-conflict")).not.toBeInTheDocument();
+      view.unmount?.();
+    }
+  });
+
+  it("a question to be answered first shows nothing of the conflict", async () => {
+    const hidden = { ...ruling, answer_first: true, hidden: true, option: undefined, reason: undefined,
+      would_change: undefined, sources: undefined, model: undefined };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ rulings: [hidden] })]));
+    renderTriage();
+    expect(await screen.findByTestId("ruling-hidden")).toBeInTheDocument();
+    expect(screen.queryByTestId("ruling-purpose-conflict")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("ruling-no-preamble")).not.toBeInTheDocument();
+  });
+
+  it("asks whether the answer says the same when the server needs to know, then sends it", async () => {
+    m.projectTriage.mockResolvedValue(feed([{ ...withRuling(), decision: {
+      question: "Which store?", options: [], question_version: "v1", rulings: [] } } as TriageFeedRow]));
+    m.answerBlockerText.mockRejectedValueOnce(new Error(JSON.stringify({
+      detail: "say whether", rule_id: "ruling.says_same_needed" })));
+    renderTriage();
+    const user = userEvent.setup();
+    await user.type(await screen.findByRole("textbox"), "use the boring one{Enter}");
+    const ask = await screen.findByTestId("says-same");
+    expect(m.answerBlockerText).toHaveBeenCalledTimes(1);
+    await user.click(within(ask).getByRole("button", { name: /Yes, the same/ }));
+    await waitFor(() => expect(m.answerBlockerText).toHaveBeenLastCalledWith("GRPH-920", "use the boring one", true));
+  });
+
+  it("says when the arbiter and the asker used the same model, and nothing when they did not", async () => {
+    const t = { n: 1, model: "opus", asker_model: "opus", same_model: true, ended: "recommended" };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ arbiter_tries: [t] })]));
+    const first = renderTriage();
+    expect(await screen.findByTestId("same-model")).toHaveTextContent(/same model \(opus\)/);
+    first.unmount?.();
+  });
+
+  it("says nothing about models when they differ or one is blank", async () => {
+    const t = { n: 1, model: "opus", asker_model: "", same_model: false, ended: "recommended" };
+    m.projectTriage.mockResolvedValue(feed([withRuling({ arbiter_tries: [t] })]));
+    renderTriage();
+    await screen.findByTestId("recommendation");
+    expect(screen.queryByTestId("same-model")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["accepted", "This recommendation was accepted."],
+    ["answered_differently", "The answer given was different."],
+    ["passed_on", "The answer was passed on from a session."],
+  ] as const)("an answered row says the %s outcome as one sentence with no 'you'", async (outcome, sentence) => {
+    const row: TriageAnsweredRow = {
+      id: "GRPH-907", kind: "answered", title: "which store?", age_seconds: 120, paths: [],
+      question: "Which store?", answer: "redis", by: { agent: null, user: "dana" }, source: null,
+      quote: null, answered_by: "answered by dana",
+      drain: { status: "not_live", prd: null, message: "" }, rulings: [{ ...ruling, outcome }],
+    };
+    m.projectTriage.mockResolvedValue(feed([row]));
+    renderTriage();
+    const card = await screen.findByTestId("recommendation");
+    expect(card).toHaveTextContent(sentence);
+    expect(card.textContent).not.toMatch(/\bYou (answered|passed|accepted)/);
   });
 });

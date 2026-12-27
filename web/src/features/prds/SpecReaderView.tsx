@@ -24,6 +24,7 @@ import {
   usePutLinkContract,
   useSpecDesignSet,
   useSpecDocument,
+  useMyMemberships,
   useSpecLibrary,
   useSpecPreamble,
 } from "@/lib/queries";
@@ -34,8 +35,9 @@ import { DiagramTextSlot } from "./DiagramTextEditor";
  * The Spec reader (GRPH-1319 / GRPH-P66). One reader, five documents: a PRD (the editor in
  * `PrdEditorView`, which keeps its grill / coverage / acceptance / assistant views), the
  * project preamble, the set constraints of one design set, a reference document and the
- * contract on a project link (GRPH-2998). The preamble and the constraints get preview and
- * history only, so nothing reachable from them can write either document. A reference
+ * contract on a project link (GRPH-2998). The preamble has an editor (and, on a project with
+ * none, a person who may write starts the first one there, GRPH-3157); the constraints get
+ * preview and history only. A reference
  * document is read-only here. A contract has one write control (GRPH-3014): the owning
  * project edits it, and the linking project proposes a change, which files a fix on the owner.
  *
@@ -166,7 +168,9 @@ function DocTabs({ tab, onTab }: { tab: DocTab; onTab: (t: DocTab) => void }) {
 export function PreambleReaderView() {
   const { activeId } = useProjectCtx();
   const qc = useQueryClient();
-  const { data: pre, error, isLoading } = useSpecPreamble(activeId);
+  // `isPending`, not `isLoading`: the read is disabled until the project resolves, and a
+  // disabled read is not an answer that the project has no preamble.
+  const { data: pre, error, isPending } = useSpecPreamble(activeId);
   const [tab, setTab] = React.useState<DocTab>("preview");
   const [editing, setEditing] = React.useState(false);
   const [draft, setDraft] = React.useState("");
@@ -175,17 +179,18 @@ export function PreambleReaderView() {
   const [err, setErr] = React.useState("");
   useOpenAtHeading(!!pre && tab === "preview" && !editing);
 
-  if (isLoading) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
+  if (isPending) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
   if (error && !isNotFound(error)) {
     return <NotFound kind="Preamble" what={`The preamble could not be read (${errText(error)}); it`} />;
   }
-  if (!pre) return <NotFound kind="Preamble" what="The project preamble" />;
+  // Only a 404 reaches here without a preamble: the project has none yet (GRPH-3157).
+  if (!pre) return <FirstPreamble />;
 
   function startEdit() {
     if (!pre) return;
     // An unreadable body starts from the sections the ledger holds, said as such below.
     setDraft(pre.body ?? pre.sections.map((s) => (s.heading ? `## ${s.heading}\n${s.text}` : s.text)).join("\n\n"));
-    setCites(pre.cites_prd_id);
+    setCites(pre.cites_prd_id ?? "");
     setErr("");
     setEditing(true);
   }
@@ -223,7 +228,11 @@ export function PreambleReaderView() {
         )}
       </ReaderHeader>
       <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-2 text-small text-muted">
-        <span>Cites {pre.cites_prd_id} at <HashChip label="baseline" hash={pre.prd_hash} /></span>
+        {pre.cites_prd_id ? (
+          <span>Cites {pre.cites_prd_id}{pre.prd_hash && <> at <HashChip label="baseline" hash={pre.prd_hash} /></>}</span>
+        ) : (
+          <span data-testid="preamble-cites-none">Cites no PRD</span>
+        )}
         <div className="ml-auto"><DocTabs tab={tab} onTab={setTab} /></div>
       </div>
       {err && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{err}</p>}
@@ -272,6 +281,97 @@ export function PreambleReaderView() {
               </div>
             ))}
           </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** What the preamble is for, said where a person is about to write the first one. */
+export const PREAMBLE_PURPOSE =
+  "The preamble says what this app is for and what it is not for. Design prompts and agents read it.";
+
+/** Whether the signed-in person may write `projectId`: true, false, or null while unknown.
+ *  Mirrors `authz.can_write` (a membership with access `write`). */
+export function useCanWriteProject(projectId: string): boolean | null {
+  const { data, isError } = useMyMemberships();
+  if (isError) return false;
+  if (!data) return null;
+  return data.some((m) => m.project_id === projectId && m.access === "write");
+}
+
+/** A project with no preamble (GRPH-3157). A person who may write gets an empty editor that
+ *  saves version 1; the cited PRD may stay empty. Anyone else is told there is none. */
+function FirstPreamble() {
+  const { activeId } = useProjectCtx();
+  const qc = useQueryClient();
+  const canWrite = useCanWriteProject(activeId);
+  const [editing, setEditing] = React.useState(false);
+  const [draft, setDraft] = React.useState("");
+  const [cites, setCites] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const [err, setErr] = React.useState("");
+
+  if (canWrite === null) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
+  if (!canWrite) {
+    return (
+      <div className="flex h-full min-h-0 flex-col">
+        <ReaderHeader kind="Preamble" />
+        <div className="flex flex-1 items-center justify-center text-[13px] text-muted" data-testid="spec-not-found">
+          No preamble in this project.
+        </div>
+      </div>
+    );
+  }
+
+  async function save() {
+    setBusy(true);
+    setErr("");
+    try {
+      const out = await api.putPreamble(activeId, draft, cites.trim());
+      qc.setQueryData(keys.specPreamble(activeId), out);
+      qc.invalidateQueries({ queryKey: keys.specLibrary(activeId) });
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="flex h-full min-h-0 flex-col" data-testid="preamble-first">
+      <ReaderHeader kind="Preamble">
+        <span className="min-w-0 flex-1 truncate text-[15px] font-semibold">No preamble yet</span>
+        {editing ? (
+          <>
+            <Button variant="outline" size="sm" onClick={() => setEditing(false)} disabled={busy}>Cancel</Button>
+            <Button size="sm" onClick={save} disabled={busy || !draft.trim()}>{busy ? "Saving…" : "Save"}</Button>
+          </>
+        ) : (
+          <Button size="sm" onClick={() => setEditing(true)} data-testid="preamble-write">Write the preamble</Button>
+        )}
+      </ReaderHeader>
+      <p className="flex-none border-b border-line px-5 py-2 text-small text-muted" data-testid="preamble-purpose">{PREAMBLE_PURPOSE}</p>
+      {err && <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="spec-error">{err}</p>}
+      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+        {editing ? (
+          <div className="space-y-2">
+            <label className="flex items-center gap-2 text-small text-muted">
+              Cites PRD (optional)
+              <input value={cites} onChange={(e) => setCites(e.target.value)} data-testid="preamble-cites" className="rounded border border-control bg-surface-2 px-2 py-0.5 font-mono text-small text-fg-2 outline-none" />
+            </label>
+            <DiagramTextSlot body={draft} onBody={setDraft} inset>
+              <textarea
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                spellCheck={false}
+                data-testid="preamble-editor"
+                className="h-[60vh] w-full resize-none rounded-lg border border-control bg-surface/40 p-3 font-mono text-body text-fg-2 outline-none"
+              />
+            </DiagramTextSlot>
+          </div>
+        ) : (
+          <p className="text-body text-muted" data-testid="no-preamble">No preamble in this project. Saving one makes it version 1.</p>
         )}
       </div>
     </div>

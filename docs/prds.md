@@ -164,6 +164,10 @@ Neither refuses the write.
   `prd_id` is the key of the PRD it is filed against, or null. The Specs page shows both kinds
   under their own headings with counts, a PRD row shows how many references it has, the PRD
   editor lists them, and the Spec reader opens each.
+- **First preamble.** On a project with no preamble, a person who may write the project gets
+  "Write the preamble" on the Specs page. It opens an empty editor that saves version 1
+  through `PUT /specs/preamble`; the cited PRD may be left empty. Anyone else is told there is
+  no preamble. A read that fails for another reason shows the error, never the editor.
 - **Search.** `GET /specs/search?project_id=&q=&kinds=&status=` is the REST form of
   `search_docs` and backs the Specs page search box. `kinds` defaults to PRD baselines and
   draft PRDs; `preamble`, `reference` and `contract` are searched only when named. Every hit
@@ -184,6 +188,17 @@ project's root the store holds `PRDs/<name>.md` (two-way), and export-only `prea
 `references/<title>.md`, `contracts/<link id>.md` and `manifest.json`. Document blobs live
 under `blobs/<sha256>`; changing the setting copies nothing by itself, and
 `python -m app.spec_store copy --from <adapter> --to <adapter>` copies blobs between stores.
+
+A PRD's file is named `<key> — <title>.md`, where the key is the one the app shows. The front
+matter and the PRD's `manifest.json` entry carry it as `key`, next to the stored id
+(`graphban_id` and `id`), which is what a sync matches on. When the key changes, or the file
+was written under an older id such as `AL-P14` or `PRD-2`, the next sync takes in any edit
+made in the old file, writes the file under the current key and deletes the old one. A PRD in
+conflict keeps its file as it is until the conflict is settled. If an old file and a current
+one both exist and the old one holds text the ledger does not, that is a conflict too, and
+neither is deleted. A file whose name a person chose keeps that name. A file that is not moved
+but lacks its current `key` line is rewritten at the next sync, as any stale front matter is.
+
 The Specs storage panel names the adapter and, for `s3`, the endpoint and bucket.
 
 ## How it works

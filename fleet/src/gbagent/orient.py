@@ -162,7 +162,11 @@ class Orientation:
         try:
             payload = self.client.call(call.name, **arguments)
         except Exception as exc:  # noqa: BLE001 — refusals, tool errors and outages all read back
-            return ToolResult(id=call.id, content=f"{call.name}: {exc}", is_error=True)
+            content = f"{call.name}: {exc}"
+            note = _report_note(call.name)
+            if note:
+                content = f"{content}\n\n{note}"
+            return ToolResult(id=call.id, content=content, is_error=True)
         if call.name in ("claim_next", "claim_cluster"):
             self._remember_claim(payload)
         if call.name in ("claim_next", "claim_cluster", "release_item"):
@@ -193,24 +197,46 @@ class Orientation:
         return (spec.input_schema.get("properties") or {}) if spec else {}
 
 
-def _write_claim_manifest(tool: str, payload: dict) -> None:
-    """Run the shared `.cursor/hooks/gb_claim_manifest.py` writer; never fails the call."""
+def _load_hook(name: str):
+    """The shared `.cursor/hooks/<name>.py` module and the checkout it sits in, or None."""
     import importlib.util
     from pathlib import Path
 
+    for base in (Path.cwd(), *Path(__file__).resolve().parents):
+        script = base / ".cursor" / "hooks" / f"{name}.py"
+        if script.exists():
+            break
+    else:
+        return None
+    spec = importlib.util.spec_from_file_location(name, script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod, base
+
+
+def _write_claim_manifest(tool: str, payload: dict) -> None:
+    """Run the shared `.cursor/hooks/gb_claim_manifest.py` writer; never fails the call."""
     try:
-        for base in (Path.cwd(), *Path(__file__).resolve().parents):
-            script = base / ".cursor" / "hooks" / "gb_claim_manifest.py"
-            if script.exists():
-                break
-        else:
+        loaded = _load_hook("gb_claim_manifest")
+        if loaded is None:
             return
-        spec = importlib.util.spec_from_file_location("gb_claim_manifest", script)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        mod, base = loaded
         mod.apply_tool_result(tool, payload, root=base)
     except Exception:  # noqa: BLE001 — a warning aid must not break a claim
         return
+
+
+def _report_note(tool: str) -> str:
+    """The stop hook's message for a failed Graphban call (GRPH-P87 Hook).
+
+    This harness has no stop event, so the failed result carries it: it names the
+    `graphban-report` skill and says nothing was filed. Only a Graphban tool reaches here.
+    """
+    try:
+        loaded = _load_hook("gb_stop")
+        return loaded[0].report_message(tool) if loaded else ""
+    except Exception:  # noqa: BLE001 — a hint must not change the error the model reads
+        return ""
 
 
 def _render(payload: dict) -> str:

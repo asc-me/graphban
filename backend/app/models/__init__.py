@@ -220,6 +220,13 @@ class Project(Base):
     # what it holds hashes differently. Empty = never reported, which the console reads as
     # unavailable, so the first protocol 2 sync always reports.
     spec_held_digest: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The arbiter (GRPH-P153 "Starting the arbiter", GRPH-3110): may a `ruling-wanted` watcher
+    # start an agent that recommends an answer to a question already handed to a person? Off
+    # until a signed-in project owner or admin turns it on; an API key cannot
+    # (`project.arbiter_person_only`). Off, the watcher starts no child and nothing else moves.
+    arbiter_on: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
 
     @property
     def publish_to_org(self) -> dict:
@@ -2485,6 +2492,10 @@ class CodeScan(Base):
     note: Mapped[str] = mapped_column(Text, default="", server_default="")
     # Producer outcome (GRPH-1125): complete | tool_missing | not_applicable | incomplete.
     result: Mapped[str] = mapped_column(String, default="complete", server_default="complete")
+    # A `config` record's three sub-results (GRPH-3159, P152 S1), JSON
+    # {settings|encryption|logging: complete|not_applicable|incomplete|tool_missing|not_read}.
+    # Empty for every other category. `not_read` is never clean.
+    sub_results: Mapped[str] = mapped_column(Text, default="", server_default="")
 
     __table_args__ = (
         # Every report is a row; the newest per scanner+path is the cell (GRPH-1128).
@@ -2513,6 +2524,8 @@ class ScanFinding(Base):
     fixed_version: Mapped[str] = mapped_column(String, default="", server_default="")
     kind: Mapped[str] = mapped_column(String, default="", server_default="")
     count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Which `config` sub-result the finding counts under (GRPH-3159); empty elsewhere.
+    sub_result: Mapped[str] = mapped_column(String, default="", server_default="")
 
     __table_args__ = (
         Index("ix_scan_findings_scan_id", "scan_id"),
@@ -2770,6 +2783,14 @@ class ApiKey(Base):
     #: not ForeignKeys, for the reason `prd_id` gives.
     review_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
     review_item_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: An ARBITER key (GRPH-3109, P153 "The arbiter's key"): the one review-only enrolment
+    #: this key may register on, and the one decision wait (question) it may recommend an
+    #: answer to. Both set or both NULL; NULL is every other key. Set, the key registers only
+    #: on that seat, reads only in the question's project, recommends only on that question,
+    #: reaches only the MCP endpoint, and authenticates no one once the seat is revoked or
+    #: the question is answered (`authz.require_arbiter_key_call`, `verify_api_key`).
+    arbiter_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    arbiter_question_id: Mapped[str | None] = mapped_column(String, nullable=True)
     last_used: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Where the deployment using this credential says it can be reached (PRD-21 D6).
     #
@@ -2828,10 +2849,12 @@ class ApiKey(Base):
 
 class SyncState(Base):
     """Per-PRD last-synced snapshot for the Drive/filesystem sync — powers conflict
-    detection (flag when both sides changed since last sync)."""
+    detection (flag when both sides changed since last sync). Keyed as a PRD is, by project
+    and id: two projects on one box may each hold `PRD-2` (GRPH-3149)."""
 
     __tablename__ = "sync_state"
 
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), primary_key=True)
     prd_id: Mapped[str] = mapped_column(String, primary_key=True)
     file_name: Mapped[str] = mapped_column(String, default="")
     last_hash: Mapped[str] = mapped_column(String, default="")
@@ -6190,6 +6213,16 @@ class Ruling(Base):
     agent_id: Mapped[str] = mapped_column(String, default="", server_default="")
     model: Mapped[str] = mapped_column(String, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # GRPH-3111: chosen at random when recorded; the text is read by nobody until the question
+    # is answered. `outcome` is accepted | answered_differently | passed_on once it is.
+    answer_first: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    outcome: Mapped[str] = mapped_column(String, default="", server_default="")
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # GRPH-3156: the project's governing preamble version in force when recorded, set by the
+    # server (0 = the project had none; NULL = recorded before this change, says neither).
+    # `purpose_conflict` is the arbiter's sentence on how the recommendation goes against it.
+    preamble_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    purpose_conflict: Mapped[str] = mapped_column(Text, default="", server_default="")
 
     __table_args__ = (
         UniqueConstraint("item_id", "question_version", name="uq_ruling_item_version"),

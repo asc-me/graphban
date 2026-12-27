@@ -376,11 +376,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "search_items",
-        "description": "Query the linear stream by free text (title, description, tags), tags, and/or status.",
+        "description": "Query the linear stream by free text, tags, and/or status.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Substring matched against title, description, and tags."},
+                "query": {"type": "string", "description": "Substring matched against title, description, tags, subject."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Only items carrying at least one of these tags."},
                 "status": {"type": "string", "enum": _STATUS_ENUM},
             },
@@ -1167,9 +1167,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "recommend_ruling",
         "description": (
-            "Recommend an answer to an open decision wait, or `kind=decline` when only a person "
-            "may decide. Needs `reason`; `sources` as answer_wait, or `nothing_recorded=true`. "
-            "Changes nothing else."
+            "Recommend an answer to a decision wait, or kind=decline if only a person "
+            "may decide. Needs `reason`, and `sources` as answer_wait or `nothing_recorded`."
         ),
         "inputSchema": {
             "type": "object",
@@ -1182,6 +1181,7 @@ TOOLS: list[dict[str, Any]] = [
                 "would_change": {"type": "string"},
                 "sources": {"type": "array", "items": {"type": "object"}},
                 "nothing_recorded": {"type": "boolean"},
+                "purpose_conflict": {"type": "string"},
                 "agent_id": {"type": "string"},
             },
             "required": ["wait", "reason"],
@@ -1388,10 +1388,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "record_scan",
         "description": (
-            "Report a code-health scanner result for a path at a commit (GRPH-1035). "
+            "Report a scan for a path at a commit. "
             "Empty findings = CLEAN at scanned_sha only with result=complete. Same "
             "scanner_id+path keeps history. Write key suffices; planners refused. "
-            "Unknown scanner_id needs category (refused)."
+            "Unknown scanner_id needs category. config: sub_results."
         ),
         "inputSchema": {
             "type": "object",
@@ -3657,6 +3657,12 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     if key.review_seat_id:
         authz.require_review_seat_key_call(db, key, name, args,
                                            _agent_for_call(db, key, args, session_id))
+    # A key limited to one question (GRPH-3109) is an allowlist: register, read its
+    # question's project, recommend on its own question. Every other tool is refused by name.
+    if key.arbiter_seat_id:
+        authz.require_arbiter_key_call(db, key, name, args,
+                                       _agent_for_call(db, key, args, session_id))
+        args = authz.arbiter_key_args(db, key, name, args)
     # Authority: a key's declared scopes ∩ its owner's memberships bound every call
     # (a key never out-ranks the user who minted it). `project_id` args can select
     # among in-scope projects but can no longer escape the scope.
@@ -3854,6 +3860,11 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     call = ToolCall(db=db, name=name, args=args, key=key, session_id=session_id,
                     defer=defer, scope_out=scope_out, readable=readable,
                     allowed=allowed, pid=pid)
+    if key.arbiter_seat_id:
+        # GRPH-3109. Its start-up read is narrowed as a review-seat key's is.
+        narrowed = _arbiter_answer(call, handler)
+        if narrowed is not None:
+            return narrowed
     if key.review_seat_id:
         # GRPH-3087. The start-up reads answer from this key's own seat only.
         narrowed = _review_seat_answer(call, handler)
@@ -3866,6 +3877,49 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
 #: Never the readable projects, pending cross-project links or the maintenance line.
 _REVIEW_SEAT_CONTEXT = ("project_id", "project_name", "repo_url", "key_project_id",
                         "eligible_roles", "scopes", "gitops", "release_channel")
+
+
+#: Keys whose string values are free text somebody wrote. An arbiter key reads each one as
+#: material (GRPH-3109). Ids, status, keys and the `options` list are not among them: a
+#: recommended option must match one exactly.
+_ARBITER_MATERIAL_KEYS = frozenset({
+    "title", "description", "question", "text", "detail", "blocker", "summary", "body",
+    "reason", "claim", "mutation", "note", "bounce_reason", "answer"})
+
+
+def _as_arbiter_material(value: Any, under: str | None = None) -> Any:
+    """`value` with every free-text string fenced by `outside_review.as_material`."""
+    from app.services import outside_review
+
+    if isinstance(value, dict):
+        return {k: (v if k == "options" else _as_arbiter_material(v, k))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_as_arbiter_material(v, under) for v in value]
+    if isinstance(value, str) and value and under in _ARBITER_MATERIAL_KEYS:
+        return outside_review.as_material(value, outside_review.NEUTRAL_MATERIAL)
+    return value
+
+
+def _arbiter_answer(call: ToolCall, handler) -> Any:
+    """An arbiter key's narrowed reads (GRPH-3109), or None for any other tool.
+
+    `get_context` keeps the fields a review-seat key gets — never the readable projects,
+    pending project links or the maintenance line. Every other read hands back the text of a
+    question, its evidence and what it reads beside them as material, marked as written by
+    somebody else.
+    """
+    if call.name == "get_context":
+        from app.services import rulings as rulings_svc
+
+        full = handler(call)
+        # GRPH-3156. What the app is for, as a limit: reply-only, like `repo_url`.
+        preamble = rulings_svc.preamble_for_arbiter(
+            call.db, authz.arbiter_project(call.db, call.key))
+        return {**{k: full.get(k) for k in _REVIEW_SEAT_CONTEXT}, "preamble": preamble}
+    if call.name in authz.ARBITER_KEY_READS:
+        return _as_arbiter_material(handler(call))
+    return None
 
 
 def _review_seat_answer(call: ToolCall, handler) -> dict | None:
@@ -5741,9 +5795,14 @@ def tool_recommend_ruling(call: ToolCall) -> Any:
             db, args["wait"], agent=agent, kind=args.get("kind") or "recommend",
             option=args.get("option"), text=args.get("text"), reason=args.get("reason"),
             would_change=args.get("would_change"), sources=args.get("sources"),
-            nothing_recorded=bool(args.get("nothing_recorded")))
+            nothing_recorded=bool(args.get("nothing_recorded")),
+            purpose_conflict=args.get("purpose_conflict"))
+    except rulings_svc.PurposeConflictRefused as e:
+        raise errors.Refused(422, str(e), rule_id="ruling.purpose_conflict_needs_preamble") from e
     except rulings_svc.AlreadyRecommended as e:
         raise errors.Refused(409, str(e), rule_id="ruling.one_per_version") from e
+    except rulings_svc.PartyRefused as e:
+        raise errors.Refused(403, str(e), rule_id="ruling.not_by_a_party") from e
     except rulings_svc.SourceRefused as e:
         raise errors.Refused(422, str(e), rule_id="ruling.sources_resolve") from e
     except ValueError as e:
@@ -6436,6 +6495,7 @@ def tool_record_scan(call: ToolCall) -> Any:
         reported_by=reported,
         tests=args.get("tests"),
         result=args.get("result"),
+        sub_results=args.get("sub_results"),
     )
 
 
@@ -6471,20 +6531,21 @@ def tool_report_graphban_issue(call: ToolCall) -> Any:
         code = e.response.status_code
         if code == 404:
             raise errors.Conflict(
-                "upstream accepted the connection but could not resolve its project "
-                f"(404). {up_svc.explain_upstream_404()}.",
+                f"{up_svc.not_sent_message(e)}: it could not resolve its project. "
+                f"{up_svc.explain_upstream_404()}.",
                 hint="configuration, not transient — retrying will not help",
             )
         raise errors.Conflict(
-            f"upstream rejected the report: HTTP {code}",
+            up_svc.not_sent_message(e),
             hint=("configuration, not transient — retrying will not help"
-                  if code < 500 else "upstream server error — retry later"),
+                  if code < 500 else "not queued or retried — file again later"),
         )
     except httpx.HTTPError as e:
-        raise errors.Conflict(f"upstream unreachable: {e}", hint="retry later")
+        raise errors.Conflict(up_svc.not_sent_message(e),
+                              hint="not queued or retried — file again later")
     req = result.get("request", {})
     return {
-        "ok": True, "request_id": req.get("id"),
+        "ok": True, "sent": True, "request_id": req.get("id"),
         "target": up_svc.target_host(), "duplicates": result.get("duplicates", []),
     }
 

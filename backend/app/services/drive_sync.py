@@ -10,15 +10,17 @@ both changed since the last sync, we flag a conflict rather than clobbering eith
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
 
 from sqlalchemy.orm import Session
 
+from app import tagging
 from app.models import SyncState, utcnow
 from app.services import prds as prd_svc
-from app.spec_store import LocalFolderStore, SpecStore, Unreadable, content_hash
+from app.spec_store import LocalFolderStore, SpecStore, StoreError, Unreadable, content_hash
 
 PRDS_SUBDIR = "PRDs"
 
@@ -102,34 +104,76 @@ def read_folder(store: SpecStore, subdir: str, known: dict[str, str] | None = No
     return out
 
 
+def sync_states(db: Session, project_id: str) -> dict[str, SyncState]:
+    """`{prd id: SyncState}` for this project. Never looked up by PRD id alone: another
+    project on the box can hold the same id (GRPH-3149)."""
+    return {s.prd_id: s for s in
+            db.query(SyncState).filter(SyncState.project_id == project_id).all()}
+
+
 def known_hashes(states) -> dict[str, str]:
     """`{path: object_hash}` from sync-state rows, for `read_folder(known=...)`."""
     return {f"{PRDS_SUBDIR}/{st.file_name}": st.object_hash
             for st in states if st.file_name and st.object_hash}
 
 
-def split_files(files: list[dict], states: dict) -> tuple[dict, list, dict]:
+def split_files(files: list[dict], states: dict, prds) -> tuple[dict, list, dict]:
     """(by PRD id, unmatched, unreadable by name) for a `read_folder` result.
 
     An `unchanged` file belongs to the PRD whose sync state names it; a read file to the PRD
-    its front matter names; a file with no id is unmatched.
+    its front matter names; a file with no id is unmatched. When a PRD has more than one file
+    and one of them is named by a retired key, `_pick_file` says which one is the PRD's.
     """
     by_name = {st.file_name: pid for pid, st in states.items() if st.file_name}
-    by_id: dict[str, dict] = {}
+    groups: dict[str, list[dict]] = {}
     unmatched: list[dict] = []
     unreadable: dict[str, dict] = {}
     for f in files:
         if f.get("unchanged"):
             pid = by_name.get(f["name"])
             if pid:
-                by_id[pid] = f
+                groups.setdefault(pid, []).append(f)
             continue
         if f.get("content") is None:
             unreadable[f["name"]] = f
             continue
         fid = parse_front_matter_id(f["content"])
-        (by_id.__setitem__(fid, f) if fid else unmatched.append(f))
+        (groups.setdefault(fid, []).append(f) if fid else unmatched.append(f))
+    by_id = {pid: group[-1] for pid, group in groups.items()}
+    for prd in prds:
+        group = groups.get(prd.id, ())
+        if len(group) > 1 and any(is_retired_name(prd, f["name"]) for f in group):
+            by_id[prd.id] = _pick_file(prd, states.get(prd.id), group)
     return by_id, unmatched, unreadable
+
+
+def _body_hash(f: dict, st) -> str:
+    """The hash of a file's body. An `unchanged` object is the one recorded at the last sync,
+    so its body hash is the recorded one too (GRPH-3017)."""
+    return st.last_hash if f.get("unchanged") else _hash(strip_front_matter(f["content"]))
+
+
+def _pick_file(prd, st, group: list[dict]) -> dict:
+    """The one file of `group` that is this PRD's, when a file under a retired key is among
+    them (GRPH-3153): a run that stopped between writing the new name and deleting the old one,
+    or a folder where the old file came back.
+
+    The file under the current key wins, then the one the last sync recorded. Every other file
+    under a retired key is a `leftover`, to delete, when its body is the ledger's or the last
+    synced one. A leftover that says anything else holds text nobody has taken in: it is
+    returned instead, marked `rival`, and `classify` makes it a conflict.
+    """
+    recorded = st.file_name if st else ""
+    main = max(group, key=lambda f: (_name_key(f["name"]) == prd.key, f["name"] == recorded))
+    known = {_hash(prd.body)} | ({st.last_hash} if st else set())
+    leftovers = []
+    for f in group:
+        if f is main or not is_retired_name(prd, f["name"]):
+            continue
+        if _body_hash(f, st) not in known:
+            return {**f, "rival": True}
+        leftovers.append(f)
+    return {**main, "leftovers": leftovers}
 
 
 def _read_error(e: Exception) -> str:
@@ -152,8 +196,17 @@ def parse_front_matter_id(content: str) -> str | None:
     if not m:
         return None
     fm = m.group(1)
-    idm = re.search(r"graphban_id:\s*(\S+)", fm)
-    return idm.group(1) if idm else None
+    # Quoted since GRPH-3152; a file written by the earlier format carries the id bare.
+    idm = re.search(r"""^graphban_id:[ \t]*(?:"([^"\n]*)"|'([^'\n]*)'|(\S+))""", fm, re.MULTILINE)
+    if not idm:
+        return None
+    return next(g for g in idm.groups() if g is not None) or None
+
+
+def _yaml_str(value) -> str:
+    """A value as a YAML double-quoted scalar. A JSON string is one (YAML 1.2 is a superset of
+    JSON), so a colon, quote, hash, leading dash or non-ASCII title reads back exactly."""
+    return json.dumps("" if value is None else str(value), ensure_ascii=False)
 
 
 def strip_front_matter(content: str) -> str:
@@ -168,21 +221,72 @@ def extract_title(body: str) -> str:
 
 
 def render(prd) -> str:
-    """PRD → file content with a Graphban front-matter block."""
+    """PRD → file content with a Graphban front-matter block. `graphban_id` is the stored id,
+    which a sync matches on; `key` is the key the app shows, and is never read back."""
     fm = (
         "---\n"
-        f"graphban_id: {prd.id}\n"
-        f"title: {prd.title}\n"
-        f"status: {prd.status}\n"
-        f"version: {prd.version}\n"
+        f"graphban_id: {_yaml_str(prd.id)}\n"
+        f"key: {_yaml_str(prd.key)}\n"
+        f"title: {_yaml_str(prd.title)}\n"
+        f"status: {_yaml_str(prd.status)}\n"
+        f"version: {_yaml_str(prd.version)}\n"
         "---\n"
     )
     return fm + prd.body
 
 
 def _safe_name(prd) -> str:
-    safe = re.sub(r"[^\w \-]", "", prd.title).strip()[:60] or prd.id
-    return f"{prd.id} — {safe}.md"
+    """The name a sync gives a PRD's file: the key the app shows, then the title (GRPH-3153)."""
+    safe = re.sub(r"[^\w \-]", "", prd.title).strip()[:60] or prd.key
+    return f"{prd.key} — {safe}.md"
+
+
+def _name_key(name: str) -> str:
+    """What stands before the ` — ` in a file name a sync wrote; "" for any other name."""
+    head, sep, _ = name.partition(" — ")
+    return head if sep else ""
+
+
+def is_retired_name(prd, name: str) -> bool:
+    """Whether `name`, a file of `prd`, was given by a sync under a key the PRD no longer
+    shows: its stored id, a key from before the project's tag changed, or a pre-tag `PRD-n`.
+    A name a person chose is not one."""
+    head = _name_key(name)
+    if not head or head == prd.key:
+        return False
+    m = tagging.KEY_RE.match(head)
+    return (head == prd.id or bool(m and m.group(2) == "P")
+            or bool(re.fullmatch(r"PRD-\d+", head)))
+
+
+def _unreadable_name(prd, st, unreadable_names) -> str | None:
+    """The name of this PRD's own file when it is among the unreadable ones. Nothing but the
+    name is known of such a file, so it is the recorded one, or one a sync gave this PRD."""
+    recorded = st.file_name if st else ""
+    if recorded and recorded in unreadable_names:
+        return recorded
+    for name in sorted(unreadable_names):
+        head = _name_key(name)
+        m = tagging.KEY_RE.match(head)
+        if head in (prd.id, prd.key) or (m and m.group(2) == "P"
+                                         and int(m.group(3)) == prd.number):
+            return name
+    return None
+
+
+def _names(prd, st, f: dict | None, present: set[str]) -> tuple[str, str]:
+    """(the name the PRD's file has, the name it is to have). They differ only when the first
+    is a retired one and nothing else in the folder holds the second."""
+    recorded = st.file_name if st else ""
+    if f is None:
+        here = recorded or _safe_name(prd)
+    elif recorded in present and not is_retired_name(prd, recorded):
+        here = recorded
+    else:
+        here = f["name"]  # also the file a person renamed since the last sync
+    if is_retired_name(prd, here) and _safe_name(prd) not in present:
+        return here, _safe_name(prd)
+    return here, here
 
 
 # ---- The sync engine ----
@@ -197,14 +301,12 @@ def classify(prd, st, f: dict | None, *, unreadable_names: set[str] = frozenset(
              ) -> tuple[str, str, str | None]:
     """(action, ledger_hash, file_hash) for one PRD. Pure: reads nothing, writes nothing."""
     db_hash = _hash(prd.body)
-    name = st.file_name if st and st.file_name else _safe_name(prd)
     if f is None:
-        return ("read_failed" if name in unreadable_names else "export_new"), db_hash, None
-    if f.get("unchanged"):
-        # The object is the one recorded at the last sync, so its body hash is too (GRPH-3017).
-        file_hash = st.last_hash
-    else:
-        file_hash = _hash(strip_front_matter(f["content"]))
+        failed = _unreadable_name(prd, st, unreadable_names)
+        return ("read_failed" if failed else "export_new"), db_hash, None
+    file_hash = _body_hash(f, st)
+    if f.get("rival"):
+        return "conflict", db_hash, file_hash  # a second file with its own text (GRPH-3153)
     last = st.last_hash if st else None
     if last is None:
         # First time we see this file for this PRD: adopt if identical, else flag.
@@ -221,8 +323,12 @@ def classify(prd, st, f: dict | None, *, unreadable_names: set[str] = frozenset(
         return "import_file", db_hash, file_hash
     if db_changed:
         return "export_ledger", db_hash, file_hash
+    if f.get("hash") and f["hash"] != content_hash(render(prd).encode("utf-8")):
+        # Neither body moved, but the file is not this PRD's rendering: its status, version or
+        # title is an old one (GRPH-3151). The object hash says so without reading the file. The
+        # front matter is the ledger's and is never imported, so the file is written again.
+        return "export_ledger", db_hash, file_hash
     return "in_sync", db_hash, file_hash
-
 
 
 MANIFEST = "manifest.json"
@@ -320,6 +426,24 @@ def _ours(db: Session, project_id: str, doc, text: str) -> bool:
     return False
 
 
+def _list_prefix(path: str) -> str:
+    """The prefix `document_plan` lists `path` under: its directory, or the path itself for a
+    file at the store's root."""
+    return path.rsplit("/", 1)[0] + "/" if "/" in path else path
+
+
+def _listed(store: SpecStore, paths: list[str]) -> dict[str, dict[str, dict]]:
+    """`{prefix: {path: object}}`, one listing per prefix the paths fall under. A prefix whose
+    listing failed is left out, so its bodies are read with `get`."""
+    out: dict[str, dict[str, dict]] = {}
+    for prefix in sorted({_list_prefix(p) for p in paths}):
+        try:
+            out[prefix] = {o["path"]: o for o in store.list(prefix)}
+        except (StoreError, OSError):
+            continue
+    return out
+
+
 def document_plan(db: Session, project_id: str, store: SpecStore) -> list[dict]:
     """One entry per export-only document: `{doc, path, data, state, file_hash, error}`.
 
@@ -328,12 +452,28 @@ def document_plan(db: Session, project_id: str, store: SpecStore) -> list[dict]:
     `changed` (the file no longer hashes to any ledger row: a person edited it in the store).
     A changed file is never imported, and is not overwritten unless a person exports it again.
     A file the store cannot read is `changed` too, with the reason: it is not written over.
+
+    A body is read only for an object whose listed hash is not this row's rendering
+    (GRPH-3154): an object listed with that hash is `in_sync` without a `get`. A path the
+    listing does not hold is still asked for with `get`, because a listing can leave out a
+    file that is there: one a person renamed to another case in a case-insensitive folder,
+    or one in a directory the store cannot read. That costs one `get` for each unlisted path,
+    normally a first export. When a listing fails, each body is read as well.
     """
     out = []
-    for doc, path in documents_to_store(db, project_id):
+    docs = documents_to_store(db, project_id)
+    listed = _listed(store, [path for _, path in docs])
+    for doc, path in docs:
         data = render_document(doc).encode("utf-8")
         entry = {"doc": doc, "path": path, "data": data, "state": "absent",
                  "file_hash": None, "error": ""}
+        prefix = _list_prefix(path)
+        if prefix in listed:
+            obj = listed[prefix].get(path)
+            if obj and not obj.get("error") and obj.get("hash") == content_hash(data):
+                entry.update(state="in_sync", file_hash=obj["hash"])
+                out.append(entry)
+                continue
         try:
             got = store.get(path)
         except Unreadable as e:
@@ -365,8 +505,8 @@ def store_changed_entry(e: dict) -> dict:
             "file_hash": e["file_hash"], "error": e["error"], "state": STORE_CHANGED}
 
 
-class _PutFailed(Exception):
-    pass
+class _StoreFailed(Exception):
+    """A `put` or `delete` the store refused. It ends the run."""
 
 
 def render_manifest(entries: list[dict]) -> bytes:
@@ -383,14 +523,21 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
     folder at `root_dir` when none is passed).
 
     A body is read only for an object whose hash differs from the one recorded at the last
-    sync. Writes come first and each object is written on its own: when a `put` fails the run
-    stops, keeps what it wrote, writes no manifest, changes no ledger row, and is reported
+    sync. A PRD file whose body matches but whose front matter is behind the ledger (status,
+    version, title) is written again, and is in `updated_file` (GRPH-3151).
+
+    Writes come first and each object is written on its own: when a `put` fails the run stops,
+    keeps what it wrote, writes no manifest, changes no ledger row, and is reported
     `export_status: failed` with `written` (GRPH-3017). The manifest is rendered from the
     ledger and written whole, last; an existing one is never read.
 
     Everything outside `PRDs/` is export-only (GRPH-3022). A file there that no longer hashes
     to a ledger row is reported in `store_changed` and left as it is: it is not imported, and
     it is written over only when its path is in `export` (a person chose to export again).
+
+    A file named by a key the PRD no longer shows is moved to the current one (GRPH-3153): its
+    edit is taken in first, the new file is written and recorded, then the old one is deleted.
+    A PRD in conflict keeps its file, name included, until the conflict is settled.
     """
     if backend is None:
         if root_dir is None:
@@ -401,10 +548,11 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
               "error": "", "store_changed": []}
 
     prds = prd_svc.list_prds(db, project_id=project_id)
-    states = {s.prd_id: s for s in db.query(SyncState).filter(SyncState.prd_id.in_([p.id for p in prds])).all()}
+    states = sync_states(db, project_id)
     files = read_folder(backend, PRDS_SUBDIR, known=known_hashes(states.values()))
     present = {f"{PRDS_SUBDIR}/{f['name']}" for f in files}
-    files_by_id, unmatched, unreadable = split_files(files, states)
+    names = {f["name"] for f in files}
+    files_by_id, unmatched, unreadable = split_files(files, states, prds)
     for f in unreadable.values():
         # Not a conflict and not an import: nothing is known about the file but its name.
         report["read_failures"].append({
@@ -412,7 +560,7 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
             "error": f.get("error") or "unreadable", "prd_id": None})
 
     def save_state(prd_id: str, name: str, h: str, object_hash: str | None) -> None:
-        st = states.get(prd_id) or SyncState(prd_id=prd_id)
+        st = states.get(prd_id) or SyncState(project_id=project_id, prd_id=prd_id)
         st.file_name, st.last_hash, st.updated_at = name, h, utcnow()
         st.object_hash = object_hash or ""
         db.add(st)
@@ -424,10 +572,25 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
         except Exception as e:  # noqa: BLE001 — any store failure stops the run
             report["export_status"] = "failed"
             report["error"] = f"put {path}: {type(e).__name__}: {e}"[:400]
-            raise _PutFailed() from e
+            raise _StoreFailed() from e
         report["written"] += 1
         present.add(path)
         return h
+
+    def remove(f: dict) -> None:
+        """Delete the file at a retired name, unless it changed since this run read it: then
+        it stays, and the next run reads what it says."""
+        path = f"{PRDS_SUBDIR}/{f['name']}"
+        try:
+            data = backend.get(path)
+            if data is not None and content_hash(data) != f["hash"]:
+                return
+            backend.delete(path)
+        except Exception as e:  # noqa: BLE001 — any store failure stops the run
+            report["export_status"] = "failed"
+            report["error"] = f"delete {path}: {type(e).__name__}: {e}"[:400]
+            raise _StoreFailed() from e
+        present.discard(path)
 
     def conflict(prd, f: dict, db_hash: str, file_hash: str) -> None:
         # `conflicts` stays the PRD id list the web reads; the detail carries hashes, name,
@@ -443,29 +606,30 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
     for prd in prds:
         st = states.get(prd.id)
         f = files_by_id.get(prd.id)
-        name = st.file_name if st and st.file_name else _safe_name(prd)
+        here, name = _names(prd, st, f, names)
         action, db_hash, file_hash = classify(prd, st, f, unreadable_names=set(unreadable))
-        plan.append((prd, f, name, action, db_hash, file_hash))
+        plan.append((prd, f, here, name, action, db_hash, file_hash))
 
     # 1. Writes: export each PRD whose file is missing or behind the ledger. A failed put
     #    stops the run before any ledger row changes.
     try:
-        for prd, f, name, action, db_hash, file_hash in plan:
+        for prd, f, here, name, action, db_hash, file_hash in plan:
             if action in ("export_new", "export_ledger"):
                 h = put(f"{PRDS_SUBDIR}/{name}", render(prd).encode("utf-8"))
                 save_state(prd.id, name, db_hash, h)
                 report["exported" if action == "export_new" else "updated_file"].append(prd.id)
-    except _PutFailed:
+    except _StoreFailed:
         db.rollback()
         return report
 
     # 2. Reconcile the rest: nothing here writes to the store.
-    for prd, f, name, action, db_hash, file_hash in plan:
+    for prd, f, here, name, action, db_hash, file_hash in plan:
         if action == "read_failed":
             # This PRD's own file is there but unreadable: do not export over it, and do not
             # read it as a blank body. The ledger row is untouched.
+            failed = _unreadable_name(prd, states.get(prd.id), unreadable)
             for rf in report["read_failures"]:
-                if rf["file_name"] == name:
+                if rf["file_name"] == failed:
                     rf["prd_id"] = prd.id
         elif action in ("adopt", "converged"):
             save_state(prd.id, f["name"], db_hash, f.get("hash"))
@@ -475,21 +639,43 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
         elif action == "import_file":
             # A person edited the Drive file: that mirrors a source held elsewhere, so on an
             # approved PRD it lands as measured drift, not as a refused edit (GRPH-2010).
-            prd_svc.update_prd(db, prd.id, body=strip_front_matter(f["content"]),
+            # `row`: the id alone names no PRD when another project holds it too (GRPH-3149).
+            prd_svc.update_prd(db, prd.id, row=prd, body=strip_front_matter(f["content"]),
                                outside_baseline=True)
-            prd_svc.create_version(db, prd.id, note="Body came from the Drive folder (file edit).")
+            prd_svc.create_version(db, prd.id, row=prd,
+                                   note="Body came from the Drive folder (file edit).")
             save_state(prd.id, f["name"], file_hash, f.get("hash"))
             report["updated_db"].append(prd.id)
         elif action == "in_sync":
             st = states[prd.id]
-            if f.get("hash") and st.object_hash != f["hash"]:
+            if f.get("hash") and (st.object_hash != f["hash"] or st.file_name != here):
                 # Read this run (no recorded hash yet): record it so the next run does not.
-                save_state(prd.id, st.file_name or f["name"], st.last_hash, f["hash"])
+                save_state(prd.id, here, st.last_hash, f["hash"])
             report["in_sync"] += 1
 
     entries = {prd.id: prd for prd in prds}
     try:
-        # 3. Unmatched files -> new PRDs (import). Write the id back into the same file.
+        # 3. Move each file off a retired name. The new file is written and its state is
+        #    committed before any old one is deleted, so a run that stops in between leaves
+        #    two files and `_pick_file` settles them on the next run.
+        old_files = []
+        for prd, f, here, name, action, _db_hash, _file_hash in plan:
+            if f is None:
+                continue
+            old_files.extend(f.get("leftovers", ()))
+            if name == here or action == "conflict":
+                continue
+            if action != "export_ledger":  # step 1 wrote that one under its new name
+                h = put(f"{PRDS_SUBDIR}/{name}", render(prd).encode("utf-8"))
+                save_state(prd.id, name, _hash(prd.body), h)
+                report["updated_file"].append(prd.id)
+            old_files.append(f)
+        if old_files:
+            db.commit()
+            for f in old_files:
+                remove(f)
+
+        # 4. Unmatched files -> new PRDs (import). Write the id back into the same file.
         for f in unmatched:
             body = strip_front_matter(f["content"])
             title = extract_title(body) or f["name"].rsplit(".", 1)[0]
@@ -499,7 +685,7 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
             h = put(f"{PRDS_SUBDIR}/{f['name']}", render(prd).encode("utf-8"))
             save_state(prd.id, f["name"], _hash(body), h)
 
-        # 4. The other document kinds, export-only (GRPH-3021): the governing preamble, the
+        # 5. The other document kinds, export-only (GRPH-3021): the governing preamble, the
         #    newest version of each reference document, and each contract this project owns.
         #    A file a person edited in the store is reported, not imported and not written
         #    over, until a person exports that path again (GRPH-3022).
@@ -508,26 +694,26 @@ def sync(db: Session, project_id: str, root_dir: str | os.PathLike | None = None
             doc, path = e["doc"], e["path"]
             if e["state"] == "changed" and path not in export:
                 report["store_changed"].append(store_changed_entry(e))
-            else:
+            elif e["state"] != "in_sync":  # an object that is already this rendering is not rewritten
                 put(path, e["data"])
             exported_docs.append({"id": doc.id, "kind": doc.kind, "title": doc.title,
                                   "version": doc.version, "content_hash": doc.content_hash,
                                   "path": path})
 
-        # 5. The manifest, last, so it never lists an object the store does not hold.
+        # 6. The manifest, last, so it never lists an object the store does not hold.
         listed = list(exported_docs)
         for pid, prd in entries.items():
             st = states.get(pid)
             path = f"{PRDS_SUBDIR}/{st.file_name}" if st and st.file_name else None
-            if path is None:
+            if path not in present:
                 f = files_by_id.get(pid)
                 path = f"{PRDS_SUBDIR}/{f['name']}" if f else None
             if path and path in present:
-                listed.append({"id": prd.id, "kind": "prd", "title": prd.title,
+                listed.append({"id": prd.id, "key": prd.key, "kind": "prd", "title": prd.title,
                                "version": prd.version, "content_hash": _hash(prd.body),
                                "path": path})
         put(MANIFEST, render_manifest(listed))
-    except _PutFailed:
+    except _StoreFailed:
         pass  # reported failed; what was written is kept and recorded
 
     db.commit()

@@ -2,6 +2,7 @@
   "version": "0.8.45rc9",
   "skills": [
     "graphban-answer",
+    "graphban-arbiter",
     "graphban-ci-audit",
     "graphban-ci-speed",
     "graphban-delegation",

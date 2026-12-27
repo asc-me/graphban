@@ -6106,6 +6106,9 @@ class Merger:
     drain: str = ""
     #: The last thing said about the lease, so a refused host logs a change, not every tick.
     lease_said: str = ""
+    #: GRPH-3143. Why this host's `gh` could not be read, from the drain's own measurement:
+    #: "" is read (or known absent), None is a merger nobody measured for.
+    gh_unread: str | None = None
     #: Item ids already discovered as candidates, so we do not re-scan them every tick.
     #: An id leaves it when a done listing no longer carries the item (GRPH-2833).
     _seen: set[str] = field(default_factory=set, repr=False)
@@ -6720,7 +6723,11 @@ class Merger:
         # not as "another host holds it" — nobody does, and the reason is the point.
         why = str(got.get("reason") or "")
         if "lacks gh" in why:
-            self._say_lease(f"merge waits: {why}")
+            # GRPH-3143. A login that could not be read is not a host with no gh, and the
+            # reason names the limit and its reset when that is what stopped the reading.
+            unread = (wt_mod.gh_hold(self.repo, limit="rest") if self.gh_unread is None
+                      else self.gh_unread)
+            self._say_lease(f"merge waits: {unread or why}")
             return False
         self._say_lease(f"merge waits: {named} is merged by "
                         f"{got.get('holder') or 'another host'} (lease until "

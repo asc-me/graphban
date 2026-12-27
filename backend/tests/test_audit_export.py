@@ -224,3 +224,207 @@ def test_the_endpoint_serves_json_and_csv_and_refuses_a_bad_range(client, auth, 
                      headers=auth)
     assert bad.status_code == 422
     assert client.get(f"/api/projects/{PROJ}/audit-export?{q}").status_code == 401
+
+
+def test_three_merges_one_self_reviewed_all_exported_and_the_self_reviewed_one_marked(db):
+    """The export for a range includes every change merged in it; the self-reviewed one is
+    marked (GRPH-3127)."""
+    a, b = _agent(db, _user(db, "erin"), "ke"), _agent(db, _user(db, "finn"), "kf")
+    one = _merged(db, 1, built_by=a, reviewed_by=b, merged_at=T0 + timedelta(hours=1))
+    two = _merged(db, 2, built_by=a, reviewed_by=a, merged_at=T0 + timedelta(hours=2))
+    three = _merged(db, 3, built_by=b, reviewed_by=a, merged_at=T0 + timedelta(hours=3))
+    out = ax.build(db, PROJ, T0, T0 + timedelta(days=1))
+    assert [r["item"] for r in out["changes"]] == [one.key, two.key, three.key]
+    assert [r["self_reviewed"] for r in out["changes"]] == [False, True, False]
+    rows = _csv_rows(ax.to_csv(out))
+    assert [r["self_reviewed"] for r in rows] == ["false", "true", "false"]
+    unreviewed = _merged(db, 4, built_by=a, merged_at=T0 + timedelta(hours=4))
+    row = ax.build(db, PROJ, T0, T0 + timedelta(days=1))["changes"][-1]
+    assert row["item"] == unreviewed.key
+    assert row["self_reviewed"][ax.DATA_MISSING] is True
+
+
+def test_a_scan_recorded_after_its_change_merged_is_exported_with_after_merge(db):
+    merged_at = T0 + timedelta(hours=2)
+    item = _merged(db, 1, merged_at=merged_at)
+    commit = ax.merge_commit(item)
+    _scan(db, commit, at=T0 + timedelta(hours=1))
+    db.add(CodeScan(id="cs_late", project_id=PROJ, category="security", scanner_id="semgrep",
+                    path="backend/", scanned_sha=commit, scanned_at=T0 + timedelta(days=3),
+                    result="complete"))
+    db.commit()
+    # The range holds the merge, not the late scan: the scan is still exported, with its
+    # own time outside the range.
+    (row,) = ax.build(db, PROJ, T0, T0 + timedelta(days=1))["changes"]
+    by_scanner = {s["scanner"]: s for s in row["security_scans"]}
+    assert by_scanner["bandit"]["after_merge"] is False
+    assert by_scanner["semgrep"]["after_merge"] is True
+    assert by_scanner["semgrep"]["recorded_at"] == "2026-12-04T00:00:00Z"
+
+
+def test_each_attestation_carries_its_recorded_time_or_says_it_has_none(db):
+    """Attestation receipts are stored from a closed key set with no time today, so each one
+    says its recorded time is `data_missing` and is never read as "before the merge"."""
+    item = _merged(db, 1, merged_at=T0 + timedelta(hours=2))
+    (row,) = ax.build(db, PROJ, T0, T0 + timedelta(days=1))["changes"]
+    assert row["attestations"]
+    for a in row["attestations"]:
+        assert a["recorded_at"] == ax.missing("the attestation carries no recorded time")
+        assert a["after_merge"] == ax.missing("the box recorded no time for this evidence")
+    assert item.key == row["item"]
+
+
+def test_a_stamped_receipt_is_ordered_against_the_merge():
+    merged = T0 + timedelta(hours=2)
+    assert ax.recorded_at({"recorded_at": "2026-12-06T00:00:00Z"}) == T0 + timedelta(days=5)
+    assert ax.recorded_at({"at": (T0 + timedelta(hours=1)).isoformat()}) == T0 + timedelta(hours=1)
+    assert ax.recorded_at({"at": "not a time"}) is None
+    assert ax.after_merge(T0 + timedelta(days=5), merged) is True
+    assert ax.after_merge(T0 + timedelta(hours=1), merged) is False
+    assert ax.after_merge(merged, merged) is False
+    assert ax.after_merge(None, merged)[ax.DATA_MISSING] is True
+    assert ax.after_merge(T0, None)[ax.DATA_MISSING] is True
+
+
+def test_evidence_of_an_untimed_merge_cannot_be_ordered_against_it(db):
+    item = _merged(db, 1)
+    _scan(db, ax.merge_commit(item))
+    (row,) = ax.build(db, PROJ, T0, T0 + timedelta(days=1))[ax.MERGE_TIME_UNKNOWN]
+    (scan,) = row["security_scans"]
+    assert scan["after_merge"] == ax.missing("the box recorded no merge time for this change")
+
+
+def test_the_export_states_it_is_evidence_and_carries_no_verdict_total_or_percentage(db):
+    _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    out = ax.build(db, PROJ, T0, T0 + timedelta(days=1))
+    assert "not an attestation of compliance" in out["notice"]
+    assert set(out) == {"project_id", "range", "notice", "changes", ax.MERGE_TIME_UNKNOWN}
+    text = ax.to_csv(out)
+    assert text.splitlines()[0] == f"# {ax.NOTICE}"
+    for word in ("verdict\"", "total\"", "percent", "compliant\"", "score"):
+        assert word not in str(out).replace("verdict, total or percentage", "")
+
+
+# ---- evidence that is gone (GRPH-3129) ----------------------------------------------------
+
+def _purge_attestations(db, item):
+    """What a future retention policy would do: the item keeps its merge record, loses its
+    attestations."""
+    item.evidence = [e for e in item.evidence if e.get("kind") != "attestation"]
+    db.commit()
+
+
+def test_evidence_removed_from_a_change_marks_it_data_missing_and_the_row_stays(db):
+    item = _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    _purge_attestations(db, item)
+
+    out = ax.build(db, PROJ, T0, T0 + timedelta(days=1))
+    (row,) = out["changes"]
+    assert row["item"] == item.key
+    assert row["attestations"][ax.DATA_MISSING] is True
+    assert "no attestation" in row["attestations"]["reason"]
+    assert row["reviewer_diversity"][ax.DATA_MISSING] is True
+    (line,) = _csv_rows(ax.to_csv(out))
+    assert line["item"] == item.key
+    assert line["attestations"].startswith(f"{ax.DATA_MISSING}: no attestation")
+
+
+def test_a_scan_purged_for_another_period_does_not_touch_a_change_in_range(db):
+    kept = _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    gone = _merged(db, 2, merged_at=T0 - timedelta(days=30))
+    _scan(db, ax.merge_commit(kept))
+    _scan(db, ax.merge_commit(gone), at=T0 - timedelta(days=30))
+    db.execute(delete(CodeScan).where(CodeScan.scanned_sha == ax.merge_commit(gone)))
+    db.commit()
+
+    (row,) = ax.build(db, PROJ, T0, T0 + timedelta(days=1))["changes"]
+    assert row["item"] == kept.key
+    (scan,) = row["security_scans"]
+    assert scan["scanned_sha"] == ax.merge_commit(kept)
+    (old,) = ax.build(db, PROJ, T0 - timedelta(days=31), T0)["changes"]
+    assert old["item"] == gone.key
+    assert old["security_scans"][ax.DATA_MISSING] is True
+
+
+def test_an_unreadable_record_marks_its_field_and_never_fails_the_export(db, monkeypatch):
+    bad = _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    good = _merged(db, 2, merged_at=T0 + timedelta(hours=2))
+    real = ax._attestations
+
+    def broken(item, merged_at):
+        if item.id == bad.id:
+            raise KeyError("predicates")
+        return real(item, merged_at)
+
+    monkeypatch.setattr(ax, "_attestations", broken)
+    out = ax.build(db, PROJ, T0, T0 + timedelta(days=1))
+    first, second = out["changes"]
+    assert first["item"] == bad.key
+    assert first["attestations"] == ax.missing(
+        "the attestation record could not be read (KeyError)")
+    assert second["item"] == good.key and isinstance(second["attestations"], list)
+    assert [r["item"] for r in _csv_rows(ax.to_csv(out))] == [bad.key, good.key]
+
+
+# ---- who may download it, and what it shows of people (GRPH-3131) ------------------------
+
+Q = "start=2026-12-01T00:00:00Z&end=2026-12-02T00:00:00Z"
+
+
+def _seat(client, db, uid, role):
+    """A user with a seat of `role` on PROJ, logged in."""
+    from app.models import Membership
+    from app.security.passwords import hash_password
+
+    db.add(User(id=uid, name=uid.title(), handle=uid, email=f"{uid}@example.com",
+                password_hash=hash_password("graphban")))
+    db.add(Membership(user_id=uid, project_id=PROJ, role=role, access="write"))
+    db.commit()
+    r = client.post("/api/auth/login", json={"email": f"{uid}@example.com", "password": "graphban"})
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def test_a_member_who_is_not_owner_or_admin_is_refused_by_the_route(client, db):
+    _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    member = _seat(client, db, "membera", "member")
+    for fmt in ("json", "csv"):
+        r = client.get(f"/api/projects/{PROJ}/audit-export?{Q}&format={fmt}", headers=member)
+        assert r.status_code == 403, r.text
+        assert "owner or an admin" in r.text
+        assert "change 1" not in r.text
+
+
+def test_an_admin_may_download_it(client, db):
+    item = _merged(db, 1, merged_at=T0 + timedelta(hours=1))
+    admin = _seat(client, db, "admina", "admin")
+    r = client.get(f"/api/projects/{PROJ}/audit-export?{Q}", headers=admin)
+    assert r.status_code == 200, r.text
+    assert [c["item"] for c in r.json()["changes"]] == [item.key]
+
+
+def test_no_email_address_appears_in_either_file(client, auth, db):
+    alex, dana = _user(db, "alexa"), _user(db, "danab")
+    # A name that IS an email address falls back to the handle.
+    db.get(User, dana).name = "danab@x.test"
+    db.commit()
+    builder, reviewer = _agent(db, alex, "kb"), _agent(db, dana, "kr")
+    item = _merged(db, 1, built_by=builder, reviewed_by=reviewer,
+                   merged_at=T0 + timedelta(hours=1))
+    item.title = "fix login for alexa@x.test"
+    db.commit()
+    _merged(db, 2, built_by=builder, reviewed_by=reviewer)  # merge time unknown section
+
+    js = client.get(f"/api/projects/{PROJ}/audit-export?{Q}", headers=auth)
+    csv_ = client.get(f"/api/projects/{PROJ}/audit-export?{Q}&format=csv", headers=auth)
+    assert js.status_code == csv_.status_code == 200
+    for text in (js.text, csv_.text):
+        assert "@x.test" not in text
+        assert "@" not in text.replace("[email withheld]", "")
+    row = js.json()["changes"][0]
+    assert row["builder"]["user"]["name"] == "Alexa"
+    assert row["reviewer"]["user"]["name"] == "danab"
+    assert row["title"] == "fix login for [email withheld]"
+    assert js.json()[ax.MERGE_TIME_UNKNOWN][0]["reviewer"]["user"]["name"] == "danab"
+    rows = _csv_rows(csv_.text)
+    assert rows[0]["builder_user"] == "Alexa" and rows[0]["reviewer_user"] == "danab"

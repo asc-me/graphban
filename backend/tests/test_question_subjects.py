@@ -100,6 +100,31 @@ def test_a_subject_answered_before_returns_the_earlier_question_and_its_answer(c
     assert earlier["answer"]["text"] == "after the freeze"
 
 
+
+def _found(client, key, query, **extra):
+    res = _mcp(client, key, "search_items", {"query": query, "project_id": "core", **extra})
+    assert not res.get("isError"), res
+    return [row["id"] for row in res["structuredContent"]["results"]]
+
+
+def test_search_items_finds_an_open_and_an_answered_question_by_its_subject(client, auth, db):
+    """GRPH-3113: graphban-answer looks for a question on the same subject with search_items.
+    The subject is matched, ignoring case, even when the title and question never say it.
+    An answered question that carried its own work drops `wait:decision` and goes to `next`,
+    so the skill searches by the subject alone, with no tag filter."""
+    key = _key(client, auth)
+    open_q = _ask(client, key, subject="Train-Seven")["structuredContent"]["id"]
+    assert open_q in _found(client, key, "train-seven")
+    assert open_q in _found(client, key, "TRAIN-SEVEN", status="blocked",
+                            tags=["wait:decision"])
+    waits.answer_wait(db, open_q, text="on friday")
+    db.commit()
+    assert open_q in _found(client, key, "train-seven")
+    read = _mcp(client, key, "get_item_details", {"id": open_q})["structuredContent"]
+    assert read["decision"]["subject"] == "Train-Seven"
+    assert read["decision"]["answer"]["text"] == "on friday"
+    assert _found(client, key, "no-such-subject") == []
+
 def test_no_kind_and_no_subject_behaves_as_today_and_reads_other(client, auth, db):
     key = _key(client, auth)
     res = _ask(client, key)

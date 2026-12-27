@@ -1,4 +1,4 @@
-import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState } from "@/lib/types";
+import type { HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -213,6 +213,52 @@ export function hasSession(): boolean {
 
 /** GET /me/push. `subscription_origins` (the origins this user has push subscriptions at) is read when present. */
 export type PushStatusWithOrigins = PushStatus & { subscription_origins?: string[] };
+/** GRPH-3110: one arbiter try on a question, as the ruling-wanted watcher recorded it. */
+export interface ArbiterTry {
+  n: number;
+  question_version: string;
+  model: string;
+  asker_model: string;
+  same_model: boolean;
+  ended: string;
+  recommended: boolean;
+  detail: string;
+  at: string;
+}
+/** GRPH-3110: the project's arbiter switch (off by default) and, while on, the questions it is started for. */
+export interface ArbiterState {
+  project_id: string;
+  on: boolean;
+  /** Only a signed-in project owner or admin may turn it on or off. */
+  can_change: boolean;
+  max_tries: number;
+  wanted: { id: string; question_version: string; tries: ArbiterTry[]; asker_model: string }[];
+}
+/** GRPH-3112: what was done with the arbiter's recommendations on one kind of question. Counts only.
+ * `agreement` is accepted / (accepted + answered_differently); passed_on is in neither; null with no such answers. */
+export interface RulingOutcomes {
+  accepted: number;
+  answered_differently: number;
+  passed_on: number;
+  agreement: number | null;
+}
+export interface RulingKindSummary extends RulingOutcomes {
+  kind: string;
+  recommendations: number;
+  declined: number;
+  open: number;
+  out_of_date: number;
+  not_recorded: number;
+  /** Median seconds from the question's creation to its answer; null with none answered. */
+  middle_seconds: number | null;
+  /** Those the person answered before seeing the recommendation (also in the totals). */
+  answer_first: RulingOutcomes;
+}
+export interface RulingsSummary {
+  project_id: string;
+  kinds: RulingKindSummary[];
+  decides_nothing: string;
+}
 export interface HttpsName { name: string; source: string; origin: string }
 export interface HttpsCustom {
   kind: "upload" | "letsencrypt"; state: "active" | "expiring-soon" | "expired" | "pending" | "failed";
@@ -343,6 +389,16 @@ export function errorDetail(status: number, body: string): string {
       : `the API returned an unreadable ${status} response`;
   }
   return t.split("\n")[0].slice(0, 200);
+}
+
+/** The registry rule a refused request names (`rule_id` in the JSON body), or null. */
+export function refusalRule(e: unknown): string | null {
+  try {
+    const body = JSON.parse(e instanceof Error ? e.message : "") as { rule_id?: unknown };
+    return typeof body.rule_id === "string" ? body.rule_id : null;
+  } catch {
+    return null;
+  }
 }
 
 async function refresh(): Promise<boolean> {
@@ -1022,6 +1078,13 @@ export const api = {
     request<UsageAggregate>(`/usage?range_days=${rangeDays}`),
   usageCsv: (rangeDays = 30) =>
     requestText(`/usage?range_days=${rangeDays}&format=csv`),
+  /** The auditor export (GRPH-P97 §4) for `[start, end)` by merge time, as the file's text.
+   *  Owner or admin only (GRPH-3131); anyone else gets a 403. */
+  auditExport: (projectId: string, start: string, end: string, format: AuditExportFormat) =>
+    requestText(
+      `/projects/${encodeURIComponent(projectId)}/audit-export?start=${encodeURIComponent(start)}` +
+        `&end=${encodeURIComponent(end)}&format=${format}`,
+    ),
   // Is this box paying to reload models between calls? The reading behind
   // OLLAMA_KEEP_ALIVE — see the panel for why the setting is not a field.
   modelLoads: (projectId: string) =>
@@ -1362,15 +1425,23 @@ export const api = {
       body: JSON.stringify({ action_id: actionId }),
     }),
   /** Blocker actions (GRPH-1137). `undoBlocker` reverses the newest one on the item. */
-  answerBlocker: (itemId: string, option: string) =>
+  /** `saysSame` answers "do you say the same as the recommendation?" on a question to be answered first. */
+  answerBlocker: (itemId: string, option: string, saysSame?: boolean) =>
     request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
       method: "POST",
-      body: JSON.stringify({ option }),
+      body: JSON.stringify({ option, ...(saysSame === undefined ? {} : { says_same: saysSame }) }),
     }),
-  answerBlockerText: (itemId: string, text: string) =>
+  answerBlockerText: (itemId: string, text: string, saysSame?: boolean) =>
     request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
       method: "POST",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, ...(saysSame === undefined ? {} : { says_same: saysSame }) }),
+    }),
+  /** Accept an arbiter's recommendation as the person's own answer (GRPH-3111). `questionVersion`
+   *  is the version this page showed; the server checks it when Accept is pressed. */
+  acceptRuling: (itemId: string, rulingId: number, questionVersion: string | undefined) =>
+    request<AnswerWaitResult>(`/items/${encodeURIComponent(itemId)}/answer`, {
+      method: "POST",
+      body: JSON.stringify({ accept_ruling: rulingId, question_version: questionVersion }),
     }),
   blockerAction: (itemId: string, action: "unblock" | "escalate" | "release-claim") =>
     request<unknown>(`/items/${encodeURIComponent(itemId)}/${action}`, { method: "POST" }),
@@ -2050,6 +2121,17 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ on }),
     }),
+  /** GRPH-3110: the arbiter switch and the questions it is started for. */
+  arbiter: (id: string) => request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`),
+  /** GRPH-3110: turn the arbiter on or off. Owner or admin, signed in; an API key is refused. */
+  setArbiter: (id: string, on: boolean) =>
+    request<ArbiterState>(`/projects/${encodeURIComponent(id)}/arbiter`, {
+      method: "PUT",
+      body: JSON.stringify({ on }),
+    }),
+  /** GRPH-3112: the agreement numbers, per question kind. */
+  rulingsSummary: (id: string) =>
+    request<RulingsSummary>(`/projects/${encodeURIComponent(id)}/rulings/summary`),
   members: (id: string) => request<Member[]>(`/projects/${id}/members`),
 
   chat: (message: string, projectId?: string) =>
@@ -2255,8 +2337,9 @@ export interface SpecPreamble {
   id: string;
   version: number;
   title: string;
-  cites_prd_id: string;
-  prd_hash: string;
+  /** Null when the preamble cites no PRD; `prd_hash` is then null too. */
+  cites_prd_id: string | null;
+  prd_hash: string | null;
   content_hash: string;
   created_by: string;
   sections: { heading: string; text: string }[];
@@ -2463,7 +2546,7 @@ export interface SyncReadFailure {
   prd_id: string | null;
 }
 
-/** One sync-storage path fact. `ok` false means the box cannot read it; `error` says why. */
+/** One sync-storage path fact. `ok` false means the box cannot use it; `error` says why. */
 export interface SyncPathFact {
   path: string;
   /** False: the default under SYNC_DIR is in effect. */
@@ -2473,6 +2556,9 @@ export interface SyncPathFact {
   error: string;
   /** Folder only: where this project's files go, `<folder>/<project>`. */
   project_path?: string;
+  /** Blob directory only: the default does not exist yet, and the first stored file creates it.
+   *  `ok` is true then. Absent from a box older than GRPH-3155. */
+  created_on_first_store?: boolean;
 }
 
 export type RowSyncState =

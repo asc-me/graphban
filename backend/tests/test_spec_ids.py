@@ -31,6 +31,7 @@ from app.models import (
     SyncLink,
     SyncOutbox,
     SyncProject,
+    SyncState,
     Verdict,
 )
 from app.security import secrets
@@ -40,6 +41,7 @@ from app.services import project_sync_client as psc
 from app.services import project_sync_outbox as outbox
 from app.services import spec_publish, spec_pull
 from tests.project_sync_fake import FakeConsole
+from tests.decompose_call import decompose_mcp
 
 URL = "https://console.example"
 TOKEN = "gb_sync_PINNED_KEY_2537"
@@ -313,6 +315,26 @@ def test_a_renumber_rewrites_every_reference_and_keeps_the_map(client, auth, db,
     assert [(n["old_id"], n["new_id"]) for n in still] == [("PRD-1", "PRD-9")]
 
 
+def test_a_renumber_moves_only_its_own_projects_sync_state(client, auth, db, monkeypatch):
+    """Both projects hold PRD-1 and both have synced (GRPH-3149)."""
+    _fake(monkeypatch)
+    _link(db)
+    home = _project(client, auth, "Sync Home")
+    other = _project(client, auth, "Sync Other")
+    for project in (home, other):
+        db.add(Prd(id="PRD-1", project_id=project["id"], number=1, title="Shared", body="b"))
+        db.add(SyncState(project_id=project["id"], prd_id="PRD-1", file_name="PRD-1.md",
+                         last_hash="h", object_hash="o"))
+    db.commit()
+    spec_ids.rewrite_prd_id(db, home["id"], "PRD-1", "PRD-9")
+    db.commit()
+    rows = {(s.project_id, s.prd_id): (s.file_name, s.last_hash, s.object_hash)
+            for s in db.scalars(select(SyncState))}
+    # The moved row forgets the object's hash: the file still names PRD-1 and is written again.
+    assert rows == {(home["id"], "PRD-9"): ("PRD-1.md", "h", ""),
+                    (other["id"], "PRD-1"): ("PRD-1.md", "h", "o")}
+
+
 def test_an_unlinked_box_never_rewrites_a_prd_id(client, auth, db):
     project = _project(client, auth, "Offline Mint")
     made = _create(client, auth, db, project["id"], "Local")
@@ -518,7 +540,7 @@ def test_a_console_allocated_prd_2_is_found_by_every_prd_tool(
             "prd_id": asked, "view": "completeness"}))
         assert acceptance["prd_id"] == display and acceptance["view"] == "completeness"
 
-        decomposed = _ok(_mcp(client, scoped, "decompose_prd", {
+        decomposed = _ok(decompose_mcp(client, scoped, {
             "prd_id": asked, "create": False}))
         assert decomposed.get("pending") is not True, decomposed
         assert decomposed["prd_id"] == display

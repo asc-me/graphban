@@ -1,5 +1,6 @@
 """GRPH-2836 (PRD GRPH-P141): decompose groups a section's work into blocks from the graph."""
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose, decompose_mcp
 
 _MODELS = "backend/app/models/__init__.py"
 _MIGRATION = "backend/alembic/versions/0297_drain_tokens.py"
@@ -42,7 +43,7 @@ def _decompose(client, auth, sections: dict[str, list[str]]) -> dict:
     prd = client.post("/api/prds", json={"title": "Drain tokens", "body": body},
                       headers=auth).json()
     _graph(client, auth, prd["id"])
-    return client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return decompose(client, auth, prd["id"])
 
 
 def _proposal(dry, section):
@@ -135,9 +136,9 @@ def _filed_block(client, auth, clauses: list[str]) -> tuple[dict, dict, dict]:
     prd = client.post("/api/prds", json={"title": "Drain tokens", "body": body},
                       headers=auth).json()
     _graph(client, auth, prd["id"])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     approve_id(prd["id"])
-    made = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth).json()
+    made = decompose(client, auth, prd["id"], create=True)
     from app.db import SessionLocal
     from app.models import Item
 
@@ -210,7 +211,7 @@ def _split_review(client, auth, tool: str, behaviour: str):
     prd = client.post("/api/prds", json={"title": "Review Spec", "body": body,
                                         "project_id": "core"}, headers=auth).json()
     _review_graph("core")
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     work = next(p for p in dry["proposals"] if p["section"] == "Asking for a review")
     return prd, {s["heading"]: s for s in work["sub_items"]}
 
@@ -246,12 +247,9 @@ def test_a_new_file_the_opening_paragraph_names_reaches_the_later_piece(client, 
     approve_id(prd["id"])
     key = client.post("/api/api-keys", json={"name": "split-new", "project_id": "core"},
                       headers=auth).json()["plaintext"]
-    made = client.post("/api/mcp", json={
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "decompose_prd", "arguments": {
-            "prd_id": prd["id"], "create": True,
-            "splits": {"Asking for a review": ["Tool", "Behaviour"]}}},
-    }, headers={"X-API-Key": key}).json()["result"]["structuredContent"]
+    made = decompose_mcp(client, key, {
+        "prd_id": prd["id"], "create": True,
+        "splits": {"Asking for a review": ["Tool", "Behaviour"]}})["structuredContent"]
     db = SessionLocal()
     try:
         rows = [db.get(Item, i) for i in made["created"]]
@@ -287,12 +285,9 @@ def test_a_creator_folded_into_the_remainder_is_still_built_first(client, auth):
     approve_id(prd["id"])
     key = client.post("/api/api-keys", json={"name": "split-rem", "project_id": "core"},
                       headers=auth).json()["plaintext"]
-    made = client.post("/api/mcp", json={
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "decompose_prd", "arguments": {
-            "prd_id": prd["id"], "create": True,
-            "splits": {"Asking for a review": ["Behaviour"]}}},
-    }, headers={"X-API-Key": key}).json()["result"]["structuredContent"]
+    made = decompose_mcp(client, key, {
+        "prd_id": prd["id"], "create": True,
+        "splits": {"Asking for a review": ["Behaviour"]}})["structuredContent"]
     db = SessionLocal()
     try:
         rows = [db.get(Item, i) for i in made["created"]]

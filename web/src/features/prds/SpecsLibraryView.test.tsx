@@ -95,6 +95,18 @@ beforeEach(() => {
   mocks.syncStorage.mockResolvedValue(undefined);
 });
 
+describe("Specs page in a short window (GRPH-3150)", () => {
+  it("scrolls as a whole (overflow-y-auto) and keeps a minimum list height, so the list and Sync panel stay reachable", async () => {
+    show();
+    await screen.findByTestId("spec-row-prd-GRPH-P9");
+    const root = screen.getByTestId("specs-library");
+    expect(root).toHaveClass("overflow-y-auto");
+    const list = screen.getByTestId("spec-row-prd-GRPH-P9").closest(".overflow-y-auto.flex-1");
+    expect(list).not.toBeNull();
+    expect(list).toHaveClass("min-h-[24rem]");
+  });
+});
+
 describe("Specs PRD list (GRPH-2156)", () => {
   it("marks the clicked row selected and highlighted, and only that row", async () => {
     show();

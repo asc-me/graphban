@@ -54,6 +54,7 @@ REQUIRED = (
     "GRPH-P134",
     "GRPH-P138",
     "GRPH-P151",
+    "GRPH-P152",
 )
 
 BUDGET_S = 120.0

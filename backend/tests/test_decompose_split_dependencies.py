@@ -16,6 +16,7 @@ from app.models import Agent, Item, Link
 from app.services import items as items_svc
 from app.services import prds as prd_svc
 from tests.prd_approve import approve_id
+from tests.decompose_call import decompose, decompose_mcp
 
 
 def _body(pieces: list[tuple[str, str]]) -> str:
@@ -32,7 +33,7 @@ def _body(pieces: list[tuple[str, str]]) -> str:
 def _dry(client, auth, body):
     prd = client.post("/api/prds", json={"title": "Split Spec", "body": body,
                                         "project_id": "core"}, headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return prd, next(p for p in dry["proposals"] if p["section"] == "Work")
 
 
@@ -40,12 +41,8 @@ def _file(client, auth, prd, headings):
     approve_id(prd["id"])
     key = client.post("/api/api-keys", json={"name": "split-deps", "project_id": "core"},
                       headers=auth).json()["plaintext"]
-    r = client.post("/api/mcp", json={
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "decompose_prd", "arguments": {
-            "prd_id": prd["id"], "create": True, "splits": {"Work": headings}}},
-    }, headers={"X-API-Key": key})
-    return r.json()["result"]["structuredContent"]
+    return decompose_mcp(client, key, {
+        "prd_id": prd["id"], "create": True, "splits": {"Work": headings}})["structuredContent"]
 
 
 def _pieces(db, created):

@@ -13,6 +13,7 @@ stales every node outside it, and files the graph never described.
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 _S1 = "7. S1 — Per-job decider resolution"
 _S1_BODY = """\
@@ -96,7 +97,7 @@ def _p105_s1(client, auth, monkeypatch):
         ])
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}[_S1]
 
 
@@ -189,7 +190,7 @@ def test_one_named_full_path_beats_a_live_file_of_the_same_name(client, auth, mo
                                  nodes=[_node("backend/app/routers/memory.py")])
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     touch = {p["section"]: p for p in dry["proposals"]}["Pointer"]["touchpoints"]
     assert touch[0] == "backend/app/services/memory.py"
     assert "backend/app/routers/memory.py" not in touch

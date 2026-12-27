@@ -537,6 +537,26 @@ def result_facts(adapter: str, stdout: str) -> dict:
         return {}
 
 
+def refused_tools(adapter: str, stdout: str) -> list[str]:
+    """The tool calls a vendor's own result record says were refused, named, in order.
+
+    GRPH-3145. A headless child cannot ask anyone to approve a tool call, so a call that was
+    not granted is refused and the run still exits 0 with a result. A watcher reads this at
+    reap so that such a child is logged as refused, never as one that looked and found
+    nothing. Like `result_facts`, a vendor is added only after its record was measured; one
+    with no reader, or a record that could not be read, is [] — not known, which is not
+    "nothing was refused".
+    """
+    impl = ADAPTERS.get(adapter)
+    reader = getattr(impl, "refused_tools", None) if impl is not None else None
+    if reader is None:
+        return []
+    try:
+        return list(reader(stdout) or [])
+    except Exception:  # noqa: BLE001 — a vendor's malformed record is not this process's crash
+        return []
+
+
 def session_facts(adapter: str, stdout: str) -> dict:
     """`{"session_id": ...}` when the adapter's CLI reported its own session, else {}.
 

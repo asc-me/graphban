@@ -105,7 +105,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc18` | **exactly `0.18.78rc18`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc19` | **exactly `0.18.78rc19`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -1181,6 +1181,73 @@ claim. Worth noting for anyone revisiting D-k: grok does offer `--sandbox <PROFI
 filesystem and network access. It is deliberately not used, because turning it on would
 change the security posture the PRD reasoned about, and that is a decision to make on
 purpose rather than a flag to add because it exists.
+
+### A watcher's own child is granted its tools by name (GRPH-3110, GRPH-3145)
+
+The flags above are for a build or review child, whose boundary is its worktree. The three
+children a standing watcher starts itself are different: the answer child (`until --on
+wait-decision`), the unstick child (`--on stuck`) and the arbiter (`--on ruling-wanted`) are
+bare vendor runs in the watcher's own directory, on a host that holds the watcher's key, and
+they read text other people wrote. They never get `--dangerously-skip-permissions`.
+
+Before GRPH-3145 the answer and unstick children were started as `claude --output-format json
+-p PROMPT` with nothing granted. On a host whose own Claude settings allow the Graphban tools
+that worked. On a host with no permission rules every tool call was refused, the child exited
+0, and the watcher logged it as a child that "ran and left it open": a refusal read as "the
+sources did not decide". Measured on claude 2.1.348 with no user settings: a `Read` outside
+the working folder was refused, and ran once `--allowedTools` named it; of two shell commands
+that write, the one whose prefix was granted ran and the other was refused.
+
+With no command after `--`, each child is now started with `--allowedTools` naming exactly
+what its skill calls (`watcher.tool_grant`, the one helper all three use):
+
+| Child | Graphban tools | Also granted | Denied by name |
+|---|---|---|---|
+| answer (`answer_grant`) | `register_agent`, `get_context`, `search_items`, `get_item_details`, `get_prd`, `search_memory`, `related_work`, `answer_wait`, `link_items`, `add_memory`, `heartbeat`, `report_entitlement_event` | `Read` of its seat file, `Skill(graphban-answer)` | `Bash`, `Write`, `Edit`, `NotebookEdit`, `WebFetch`, `WebSearch` |
+| unstick (`unstick_grant`) | `register_agent`, `get_context`, `fleet_status`, `get_item_details`, `search_items`, `related_work`, `get_prd`, `search_memory`, `collision_clusters`, `release_item`, `bounce`, `create_item`, `link_items`, `update_item`, `heartbeat`, `report_entitlement_event` | `Read` of its seat file, `Skill(graphban-unstick)`, `Skill(graphban-red-ci)`, and six shell prefixes: `gban fleet service status`, `gh run view`, `gh run list`, `gh run rerun`, `gh pr view`, `gh pr checks` | `Write`, `Edit`, `NotebookEdit`, `WebFetch`, `WebSearch` |
+| arbiter (`arbiter_grant`) | the ten its key may call (`ARBITER_GRAPHBAN_TOOLS`) | `Read` of its seat file, `Skill(graphban-arbiter)` | `Bash`, `Write`, `Edit`, `NotebookEdit`, `WebFetch`, `WebSearch` |
+
+The grant names the MCP server `graphban` (`mcp__graphban__<tool>`), which is the name the
+host's Claude configuration must use for it. The seat file is granted by its absolute path
+(`Read(//<path>)`): the child's working folder is the watcher's, and the seat file is in the
+watcher's state directory, outside it.
+
+The unstick child gets no open shell. Its prompt also lets it start a reviewer, and that is
+`gbfleet up`, which starts another agent under the watcher's environment; it is not in the
+default grant. The default child's prompt says so: a refused call is not tried again, and an
+unclaimed review it cannot start a reviewer for is named in its finish notice. A grant adds to
+the host's own Claude settings, so a host whose settings allow `gbfleet up` still lets the
+child use it. `until --on review-ready` is the watcher that starts reviewers. An operator who
+wants the unstick child to do more passes a command after `--`.
+
+**A command after `--` is the operator's.** Nothing is granted for it and nothing is denied:
+it carries its own flags.
+
+**A vendor that cannot be granted tools by name is refused at watcher start.** Only `claude`
+can (`watcher.GRANT_VENDORS`). For any other vendor, `until --on wait-decision` and `--on
+stuck` without a command after `--` exit 2 before a seat is minted, and the message says to
+pass the command after `--`. A default command for such a vendor would start a child whose
+every tool call is refused.
+
+**A child whose tool calls were refused is logged as refused.** claude's `--output-format
+json` result record lists each refused call in `permission_denials` (`{tool_name,
+tool_use_id, tool_input}`), and the run still exits 0 with `is_error: false`. The watcher
+reads that list when it reaps the child (`adapters.refused_tools`) and logs once:
+`watcher: GRPH-9's child was refused tool calls it was not granted (mcp__graphban__register_agent,
+Read): a headless run cannot ask for approval. …`. A refused shell command is named by its
+program only, as `Bash(gh)`: the arguments are text the model wrote. From then on:
+
+- `--on wait-decision` logs `GRPH-9 skipped: its answer child was refused tool calls it was
+  not granted (…), so the sources were not read; this is not a question they did not decide`
+  in place of `ran and left it open`. It is still one child per wait: fix the grant, then
+  remove the wait's `.pid` file in the watcher's state directory (`~/.config/gbfleet/watchers/wait-decision`) to try again.
+- `--on stuck` says the same of a child that never registered, and when the child registered
+  and the reason is still there, the Response Needed it posts ends `; that attempt was
+  refused tool calls it was not granted (…)`.
+
+A vendor is added to `refused_tools` only after its record was measured. For a vendor with no
+reader, or a child that printed no result record, the watcher does not know whether a call
+was refused and says nothing about it.
 
 ## A repository may not commit a seat path
 

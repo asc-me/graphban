@@ -8,6 +8,7 @@ import pytest
 from app.services import prds as prd_svc
 from tests.decompose_rules import check_sibling_tests
 from tests.test_decompose_example_symbols import _describe, _quiet_search
+from tests.decompose_call import decompose
 
 # GRPH-P141 (body_hash ce0cbf2a3a46e43d): the four sections the bug names, verbatim,
 # with their clauses.
@@ -135,7 +136,7 @@ def proposals(client, auth, monkeypatch):
     prd = client.post("/api/prds", json={"title": "Blocks", "body": _P141},
                       headers=auth).json()
     _describe(prd["id"], _NODES, _EDGES)
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}
 
 

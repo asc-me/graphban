@@ -354,7 +354,7 @@ def test_a_worker_credential_runs_on_core(client, auth):
 #: fail. This one disagrees the moment core moves, which forces whoever moved it to re-run
 #: the arithmetic — and moving core is the thing worth noticing, since core is what every
 #: key pays.
-CORE_TOKENS = 9839  # GRPH-3108: -6, create_item question_kind + subject paid by trimming setup_project and a touchpoints example; was 9845. GRPH-2372: +5, `fixes` in the link_items type enum; was 9840. GRPH-1996: +657, the five PRD-link tools (P104 S3) — core, because the link directive reaches every agent working a PRD and must be answerable; was 9183. GRPH-1955: +22, list_projects include_archived and an `archived` flag; was 9161. GRPH-1799: -17, get_backlog description trimmed to pay for line_id; was 9178. GRPH-1695: +26, distinct_from/found_during on create_item; was 9152. GRPH-1683: +41, fix-filing fields on create_item/update_item; was 9111. GRPH-1652: +20, claim_review `withheld`; was 9091. P75 S1: +answer_wait (+170); was 8921, GRPH-1358: GRPH-1358: +kind on the item writes, -6 net (see test_mcp_footprint)
+CORE_TOKENS = 9834  # GRPH-3113: -5, search_items also matches a question subject; its description trimmed; was 9839. GRPH-3108: -6, create_item question_kind + subject paid by trimming setup_project and a touchpoints example; was 9845. GRPH-2372: +5, `fixes` in the link_items type enum; was 9840. GRPH-1996: +657, the five PRD-link tools (P104 S3) — core, because the link directive reaches every agent working a PRD and must be answerable; was 9183. GRPH-1955: +22, list_projects include_archived and an `archived` flag; was 9161. GRPH-1799: -17, get_backlog description trimmed to pay for line_id; was 9178. GRPH-1695: +26, distinct_from/found_during on create_item; was 9152. GRPH-1683: +41, fix-filing fields on create_item/update_item; was 9111. GRPH-1652: +20, claim_review `withheld`; was 9091. P75 S1: +answer_wait (+170); was 8921, GRPH-1358: GRPH-1358: +kind on the item writes, -6 net (see test_mcp_footprint)
 # 8920 -> 8927 (GRPH-1271): update_item evidence carries the `test` run fields
 # build.engine_evidence reads, net of shorter update_item descriptions.
 # 8919 -> 8918 (GRPH-893): create_item/update_item `description` carries the ## Acceptance
@@ -420,6 +420,7 @@ CORE_TOKENS = 9839  # GRPH-3108: -6, create_item question_kind + subject paid by
 # codegraph 1795 -> 1808 (GRPH-1819): describe_code gains `stale` and the omitted-summary rule.
 # Same +13 as MEASURED_TOKENS 18141 -> 18154; CORE_TOKENS does not move.
 # codegraph 1808 -> 1811 (GRPH-1845): describe_code gains `producer`; its description is trimmed.
+# codegraph 1811 -> 1819 (GRPH-3159): record_scan category enum gains four compliance categories; its description is trimmed.
 # fleet 1733 -> 1877 (GRPH-1856, P98 S3): `bench`. The whole bill is this tier.
 # fleet 1877 -> 1881 (GRPH-1857, P98 S4): `bench` suite actions.
 # prd 3863 -> 3864 (GRPH-1895): `decompose_prd` names `split_refused`. The whole bill is
@@ -447,7 +448,9 @@ CORE_TOKENS = 9839  # GRPH-3108: -6, create_item question_kind + subject paid by
 # tier; CORE_TOKENS does not move. MEASURED_TOKENS 20635 -> 20821 with it.
 # misc 3317 -> 3327 (GRPH-3123): `report_graphban_issue` gains `component`. The whole bill
 # is this tier; CORE_TOKENS does not move. MEASURED_TOKENS 21163 -> 21173 with it.
-TIER_TOKENS = {"prd": 3890, "codegraph": 1811, "fleet": 2302, "misc": 3327}
+# misc 3327 -> 3329 (GRPH-3156): `recommend_ruling` gains `purpose_conflict`, partly paid by
+# trimming its own description. CORE_TOKENS does not move. MEASURED_TOKENS 21168 -> 21169.
+TIER_TOKENS = {"prd": 3890, "codegraph": 1819, "fleet": 2302, "misc": 3329}
 # misc 3113 -> 3317 (GRPH-3107): `recommend_ruling`, the arbiter's recommendation.
 # misc 2975 -> 3114 (GRPH-3048): `request_review`. 3114 -> 3113 (GRPH-3049): `summary`, a
 # shorter description.

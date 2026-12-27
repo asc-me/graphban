@@ -923,7 +923,7 @@ def _purge_unlinked(db: Session, project_id: str) -> None:
     """Remove what holds the project's id without a foreign key. Runs before the walk from
     `projects`, while the project's PRDs can still be listed."""
     from sqlalchemy import delete
-    from app.models import DecomposeJob, Machine, Prd, RecommendationMark, SyncState
+    from app.models import DecomposeJob, Machine, Prd, RecommendationMark
 
     tables = Project.__table__.metadata.tables
     for name, column in _UNLINKED_PROJECT_REFS:
@@ -931,10 +931,9 @@ def _purge_unlinked(db: Session, project_id: str) -> None:
     # A recommendation card a person marked on this project: the id sits in `scope_id`.
     db.execute(delete(RecommendationMark).where(RecommendationMark.scope == "project",
                                                 RecommendationMark.scope_id == project_id))
-    # Keyed by PRD id, with no foreign key to the PRD: the folder-sync snapshot and a
-    # decompose call that may still be running.
+    # Keyed by PRD id, with no foreign key to the PRD: a decompose call that may still be
+    # running.
     prd_ids = select(Prd.id).where(Prd.project_id == project_id)
-    db.execute(delete(SyncState).where(SyncState.prd_id.in_(prd_ids)))
     db.execute(delete(DecomposeJob).where(DecomposeJob.prd_id.in_(prd_ids)))
     # machines.projects (_SCRUBBED_PROJECT_REFS): the latest doctor report per project id.
     for machine in db.scalars(select(Machine)):

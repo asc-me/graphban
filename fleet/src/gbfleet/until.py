@@ -2620,6 +2620,7 @@ def _loop(
         if drain is not None:
             wave.capabilities = cap_cache.current(_offer_names(live))
         _declare_capabilities(live)
+        merger.gh_unread = cap_cache.gh_unread
         landed = merger.tick(wave)
         if rebased.owed and not landed:
             # GRPH-2899. A handoff or a head note the server refused is written again on

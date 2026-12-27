@@ -306,6 +306,11 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "its owner or an admin, not by any member.",
          "enforced", _src("app/routers/projects.py", "set_publish_to_org"), "code",
          risk="standard"),
+    Rule("audit_export.needs_admin", "build", "The auditor export needs a project admin",
+         "Downloading a project's auditor export (who built, reviewed and checked each merged "
+         "change) is done by its owner or an admin, not by any member.",
+         "enforced", _src("app/routers/projects.py", "get_audit_export"), "code",
+         risk="standard"),
     Rule("prd.watcher_opt_in_owner_or_admin", "build",
          "A PRD's watcher opt-in is set by its owner or a project admin",
          "Opting a PRD in to (or out of) standing watchers is done by a signed-in person who "
@@ -439,6 +444,29 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "it and an owner or admin of its project; ending it kills its access token, refresh "
          "token and any unused code at once (GRPH-3076).",
          "enforced", _src("app/routers/oauth.py", "end_connection"), "code", risk="standard"),
+    Rule("keys.arbiter_limited", "build",
+         "An arbiter key recommends only on its own question",
+         "A key minted with arbiter_seat and question (by the credential that minted that "
+         "review-only seat) registers only on that seat, reads items, PRDs, published memory "
+         "and related work in the question's project only, heartbeats, reports usage, and "
+         "calls recommend_ruling on its own question only. Every other tool — including one "
+         "added later — and every route but /api/mcp is refused by name, and the key "
+         "authenticates no one once its question is answered or its seat revoked (GRPH-3109).",
+         "enforced", _src("app/security/authz.py", "_arbiter_refused"), "code",
+         risk="standard"),
+    Rule("arbiter.outside_work_goes_to_person", "build",
+         "A question about work built outside the fleet is never given to the arbiter",
+         "An arbiter key cannot be minted for a decision wait about an item filed by "
+         "request_review (or that is one): that question goes to a person (GRPH-3109).",
+         "enforced", _src("app/services/fleet.py", "_arbiter_binding"), "code",
+         risk="standard"),
+    Rule("project.arbiter_person_only", "build",
+         "The arbiter is turned on by a signed-in project owner or admin",
+         "A project's arbiter switch is off until a signed-in owner or admin turns it on "
+         "(PUT /api/projects/{id}/arbiter). An API key is refused by name and so is any other "
+         "member; while it is off a ruling-wanted watcher starts no child (GRPH-3110).",
+         "enforced", _src("app/routers/projects.py", "_arbiter_person"), "code",
+         risk="standard"),
     Rule("fleet.in_progress_has_a_holder", "build", "An item an agent starts has a lease holder",
          "An agent's update_item(status=in_progress) on an item nobody holds claims it for that "
          "agent, through the same gates as claim_item, or is refused. It never leaves an "
@@ -505,6 +533,34 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "A decision wait carries one recommendation for each version of its question and "
          "options; a new one waits for the question to change.",
          "enforced", _src("app/services/rulings.py", "AlreadyRecommended"), "code",
+         risk="standard"),
+    Rule("ruling.not_by_a_party", "build", "No recommendation from a party to the question",
+         "An agent that asked a question, or built or reviewed the item that waits on it, "
+         "cannot recommend an answer to it (GRPH-3109).",
+         "enforced", _src("app/services/rulings.py", "PartyRefused"), "code", risk="standard"),
+    Rule("ruling.purpose_conflict_needs_preamble", "build",
+         "A purpose conflict needs a stated purpose",
+         "An arbiter's recommendation may say how it goes against the project's preamble; that "
+         "is refused on a decline and when the project has no preamble (GRPH-3156).",
+         "enforced", _src("app/services/rulings.py", "PurposeConflictRefused"), "code",
+         risk="standard"),
+    Rule("ruling.accept_by_person", "build", "Only a signed-in person accepts a recommendation",
+         "Accept on an arbiter's recommendation records it as the person's own answer; an agent "
+         "or an API key cannot accept one, and an answer an agent passes on is stored as "
+         "passed on (GRPH-3111).",
+         "enforced", _src("app/services/rulings.py", "AcceptNeedsPerson"), "code",
+         risk="standard"),
+    Rule("ruling.accept_current_version", "build", "Accept is checked against the question as it is now",
+         "When the question or its options changed after the page loaded, Accept is refused and "
+         "the page shows the new version; the check is made when Accept is pressed, in the "
+         "transaction that records the answer.",
+         "enforced", _src("app/services/rulings.py", "QuestionChanged"), "code",
+         risk="standard"),
+    Rule("ruling.says_same_needed", "build", "An answer-first answer says whether it matches",
+         "On a question chosen to be answered first, when the person's answer and the "
+         "recommendation are not both one of the options, nothing is recorded until the person "
+         "says whether they mean the same.",
+         "enforced", _src("app/services/rulings.py", "SaysSameNeeded"), "code",
          risk="standard"),
     Rule("review.adversarial_evidence", "review", "Sign-off needs adversarial evidence",
          "Work above the effort threshold is signed off only with a sabotage receipt.",

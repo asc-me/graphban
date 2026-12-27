@@ -101,7 +101,21 @@ def get_agent_key(
                           f"one item; it cannot call {path or 'this route'}",
                           rule_id=REVIEW_SEAT_KEY_RULE,
                           hint="this key reaches only " + ", ".join(sorted(REVIEW_SEAT_KEY_ROUTES)))
+    if key.arbiter_seat_id and _route_path(request) not in ARBITER_KEY_ROUTES:
+        # GRPH-3109. An arbiter key reaches the MCP endpoint only; there every tool it may
+        # call is narrowed to its question (`authz.require_arbiter_key_call`).
+        from app.errors import Refused
+        from app.security.authz import ARBITER_KEY_RULE
+
+        raise Refused(403, f"api key {key.name!r} is limited to one question; it cannot "
+                      f"call {_route_path(request) or 'this route'}",
+                      rule_id=ARBITER_KEY_RULE,
+                      hint="this key reaches only " + ", ".join(sorted(ARBITER_KEY_ROUTES)))
     return key
+
+
+#: The only route an arbiter key reaches (GRPH-3109).
+ARBITER_KEY_ROUTES = frozenset({"/api/mcp"})
 
 
 #: The only routes a review-seat key reaches (GRPH-3087): the MCP endpoint, and what

@@ -10,6 +10,7 @@ run changes no secret and keeps data" — neither is about a lost database volum
 import re
 
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 # GRPH-P110 v1.0 (body_hash c00e78b77fbf7d3d), verbatim.
 _P110_BODY = """\
@@ -111,7 +112,7 @@ def _dry(client, auth, monkeypatch):
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
     prd = client.post("/api/prds", json={"title": "P110", "body": _P110_BODY},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}
 
 
@@ -216,7 +217,7 @@ def _dry_body(client, auth, monkeypatch, body):
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
     prd = client.post("/api/prds", json={"title": "P118", "body": body},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}
 
 
@@ -401,7 +402,7 @@ def test_a_section_with_no_list_and_no_routed_clause_is_still_no_acceptance(
     monkeypatch.setattr("app.services.code_graph.search_code", lambda *a, **k: [])
     prd = client.post("/api/prds", json={"title": "P136", "body": body},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     assert "Webhooks" in dry["no_acceptance"]
     assert _GITLAB not in dry["no_acceptance"] and _ORIGIN not in dry["no_acceptance"]
 

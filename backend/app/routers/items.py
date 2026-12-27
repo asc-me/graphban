@@ -18,6 +18,7 @@ from app.services import collision as collision_svc
 from app.services import fleet as fleet_svc
 from app.services import items as items_svc
 from app.services import projects as projects_svc
+from app.services import rulings as rulings_svc
 from app.services import handles
 from app.services import touchpoint_check
 from app.services import waits as waits_svc
@@ -376,6 +377,13 @@ def _blocker_action(db: Session, user: User, item_id: str, run):
         return run(existing.id)
     except waits_svc.ActionRefused as e:
         raise HTTPException(409, str(e))
+    except rulings_svc.AcceptNeedsPerson as e:
+        raise errors.Refused(403, str(e), rule_id="ruling.accept_by_person")
+    except rulings_svc.QuestionChanged as e:
+        raise errors.Refused(409, str(e), rule_id="ruling.accept_current_version",
+                             meta={"question_version": e.version})
+    except rulings_svc.SaysSameNeeded as e:
+        raise errors.Refused(422, str(e), rule_id="ruling.says_same_needed")
     except ValueError as e:
         raise HTTPException(422, str(e))
 
@@ -385,7 +393,9 @@ def answer_wait(item_id: str, body: WaitAnswerIn, background: BackgroundTasks,
                 db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     """Answer a decision wait: stores the answer, marks it done, releases what waited on it."""
     return _blocker_action(db, user, item_id, lambda i: waits_svc.answer_wait(
-        db, i, choice=body.option, text=body.text, actor=user, defer=background.add_task))
+        db, i, choice=body.option, text=body.text, actor=user, defer=background.add_task,
+        accept_ruling=body.accept_ruling, shown_version=body.question_version,
+        says_same=body.says_same))
 
 
 @router.post("/{item_id}/unblock")

@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import time
 
+from . import github_budget
 from . import host_id as host_id_mod
 from . import observe
+from . import propose as propose_mod
 from . import worktree as wt_mod
 from .client import ObservationRefused
 
@@ -453,7 +455,9 @@ class CapabilityCache:
 
     Adapter names are joined on each read, so a change of adapter does not wait
     on the probe. A probe that raises replaces the cached extras: the last True
-    is not kept.
+    is not kept, with one exception (GRPH-3143). While the REST budget is held the
+    probe is not asked, so its None says nothing about the login: a `gh` confirmed
+    earlier in this run, and not refused since, stays declared until the reset.
     """
 
     def __init__(self, repo, *, interval: float = 50.0, clock=time.monotonic,
@@ -469,16 +473,39 @@ class CapabilityCache:
         self._known = False
         # Last `can_push` result. None is unread, which is not "cannot push".
         self.push: bool | None = None
+        # The last DECIDED `gh` reading, and the count of refused logins when it was taken.
+        self._gh: bool | None = None
+        self._losses = 0
+        #: Why `gh` could not be read at the last measurement; "" when it was read, or when
+        #: the last reading that was decided is "no". The merger says it in place of
+        #: "lacks gh", which is only true of a host that has none. None is not measured yet.
+        self.gh_unread: str | None = None
+
+    def _gh_now(self) -> bool:
+        """Whether this host declares `gh`, and why it could not be read when it was not."""
+        gh = _probe(self.gh_probe or wt_mod.gh_can_read_prs, self.repo)
+        self.gh_unread = ""
+        losses = github_budget.auth_losses()
+        if gh is not None:
+            self._gh, self._losses = gh, losses
+            return gh is True
+        if self._gh is True and self._losses != losses:
+            self._gh = False  # another `gh` call was refused the login since
+        if self._gh is False or not propose_mod.find():
+            return False
+        held = wt_mod.gh_hold(self.repo, limit="rest")
+        self.gh_unread = "this host's gh login could not be read" + (f": {held}" if held else "")
+        return self._gh is True and bool(held)
 
     def current(self, adapters=()) -> list[str]:
         self.probed = False
         moment = self.clock()
         if not self._known or moment - self._at >= self.interval:
-            gh = _probe(self.gh_probe or wt_mod.gh_can_read_prs, self.repo)
+            gh = self._gh_now()
             push = _probe(self.push_probe or wt_mod.can_push, self.repo)
             self.push = push
             extras: list[str] = []
-            if gh is True:
+            if gh:
                 extras.append("gh")
             if push is True:
                 extras.append("push")

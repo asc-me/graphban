@@ -271,6 +271,11 @@ def test_the_proxy_door_holds_no_credential_and_the_supervisor_never_serves_it()
 #: `_post` admits that path only for a body that names one review-only seat and one item
 #: (`_is_review_seat_key_mint`), so the client can ask for the key an outside reviewer's
 #: container holds and for no wider key; a reply not bound to that seat is dropped.
+#: `mint_arbiter_key` (GRPH-3110) POSTs to FLEET_KEYS_PATH like `mint_review_seat_key`, admitted
+#: only for a body naming one review-only seat and one question (`_is_arbiter_key_mint`); a reply
+#: not bound to that seat is dropped. `get_arbiter` GETs /api/projects/<project>/arbiter (the
+#: switch and the questions wanted) and `post_arbiter_try` POSTs its /tries through the checked
+#: `_post` (`_is_arbiter_try`): the ruling-wanted watcher's own reads and records. Claim nothing.
 #: `post_seat_launch` (GRPH-3117) POSTs the fixed SEAT_LAUNCHES_PATH through the checked `_post`:
 #: the vendor, model and tier about to run on a seat this key minted.
 NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "get_unreported_qwen_attempts", "list_tools", "server_info", "post_attempt", "post_seat_launch", "post_surface", "post_observation", "get_grid",
@@ -278,7 +283,8 @@ NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_
                  "list_bench_results", "bench_task_seat", "post_drain_notice", "post_model_inventory",
                  "post_unstick", "post_watcher_report", "post_merger_lease", "post_cluster_lease", "post_drain_host", "post_drain_cycle", "post_github_token", "post_gitlab_token", "claim_bench_request", "bench_request_heartbeat",
                  "bench_request_progress", "claim_bench_task", "bench_task_heartbeat",
-                 "bench_task_outcome", "read_bench_request", "mint_review_seat_key"}
+                 "bench_task_outcome", "read_bench_request", "mint_review_seat_key",
+                 "mint_arbiter_key", "get_arbiter", "post_arbiter_try"}
 
 
 def test_every_named_helper_goes_through_the_checked_call():
@@ -321,7 +327,8 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                               "claim_bench_request",
                               "bench_request_heartbeat", "bench_request_progress",
                               "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome",
-                              "read_bench_request", "mint_review_seat_key"}
+                              "read_bench_request", "mint_review_seat_key",
+                              "mint_arbiter_key", "get_arbiter", "post_arbiter_try"}
 
 
 def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():

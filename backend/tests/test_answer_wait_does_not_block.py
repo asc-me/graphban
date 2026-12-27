@@ -184,10 +184,6 @@ _NO_SCHEDULER = {
     ("services/ci_pull.py", "_write"): (1, "writes only `evidence`"),
     ("services/drains.py", "hold_lapsed"): (1, "writes `blocked`, never `done`"),
     ("services/evals.py", "_run_extract_lessons"): (1, "writes only `evidence`"),
-    ("services/prds.py", "_supersede_refused"): (
-        1, "writes `done`, but MCP and REST run decompose on a job thread that answers "
-           "`pending` within `decompose.INLINE_SECONDS`; an assistant approval runs the "
-           "whole decompose, its own model calls included, in the request"),
     ("services/project_sync_proposals.py", "_apply_edit"): (
         1, "`_never_reason` refuses `done`, and it runs in the background poll"),
     ("services/prototypes.py", "record_verdict"): (1, "writes only `evidence`"),

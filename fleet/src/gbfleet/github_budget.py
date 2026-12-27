@@ -35,6 +35,9 @@ _calls: Counter[str] = Counter()
 # replace git, which `until.run` needs while it is proving the cycle log.
 _RUN = subprocess.run
 
+#: Logins refused since this process started. It only grows; `reset` leaves it alone.
+_losses = 0
+
 
 def reset() -> None:
     """Drop the run's auth answers, listing cache, and call counts."""
@@ -95,8 +98,21 @@ def store_auth(host: str, value: bool | None) -> None:
         _auth[host] = value
 
 
+def auth_losses() -> int:
+    """How many times this process saw a login refused (GRPH-3143). A caller that keeps a
+    confirmed login across a spent budget compares it, so a login lost since is not kept."""
+    return _losses
+
+
+def has_auth() -> bool:
+    """Whether any host's login was confirmed this run. Reads memory, runs nothing."""
+    return bool(_auth)
+
+
 def invalidate_auth(host: str | None = None) -> None:
     """Forget a host, or every host. The next auth check probes again."""
+    global _losses
+    _losses += 1
     if host is None:
         _auth.clear()
         return

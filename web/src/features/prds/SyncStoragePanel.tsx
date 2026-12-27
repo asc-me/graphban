@@ -319,7 +319,9 @@ function PathFact({
           <span className="flex flex-wrap items-center gap-2">
             <span className="font-mono text-meta text-fg-2">{fact.path}</span>
             {!fact.configured && <span className="text-faint">(default)</span>}
-            {fact.ok ? (
+            {fact.ok && fact.created_on_first_store ? (
+              <span className="text-muted">not there yet; it is created when the first file is stored</span>
+            ) : fact.ok ? (
               <span className="text-muted">readable{fact.writable ? "" : ", not writable"}</span>
             ) : (
               <span className="text-danger" role="status">

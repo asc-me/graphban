@@ -12,6 +12,7 @@ from app.services import assistant_tools as at
 from app.services import items as items_svc
 from app.services import prds as prd_svc
 from tests.prd_approve import approve, approve_id
+from tests.decompose_call import decompose, decompose_mcp
 
 BODY = "# Spec\n\n## Ingest\nread the feed\n\n## Transform\nnormalize\n"
 
@@ -35,9 +36,7 @@ def _key(client, auth):
 def test_dry_run_on_a_draft_still_proposes(client, auth):
     prd = _prd(client, auth)
     assert prd["status"] == "draft"
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth)
-    assert dry.status_code == 200
-    body = dry.json()
+    body = decompose(client, auth, prd["id"])
     assert [p["section"] for p in body["proposals"]] == ["Ingest", "Transform"]
     assert body["created"] == []
 
@@ -73,9 +72,7 @@ def test_create_on_review_is_refused(client, auth):
 def test_create_on_approved_still_files(client, auth):
     prd = _prd(client, auth)
     approve_id(prd["id"])
-    r = client.post(f"/api/prds/{prd['id']}/decompose?create=true", headers=auth)
-    assert r.status_code == 200, r.text
-    assert len(r.json()["created"]) == 2
+    assert len(decompose(client, auth, prd["id"], create=True)["created"]) == 2
 
 
 def test_mcp_create_on_a_draft_is_conflict_not_validation(client, auth):
@@ -94,7 +91,7 @@ def test_mcp_create_on_approved_still_files(client, auth):
     prd = _prd(client, auth)
     approve_id(prd["id"])
     key = _key(client, auth)
-    result = _mcp(client, key, "decompose_prd", {"prd_id": prd["id"], "create": True})
+    result = decompose_mcp(client, key, {"prd_id": prd["id"], "create": True})
     assert result.get("isError") is not True
     assert len(result["structuredContent"]["created"]) == 2
 

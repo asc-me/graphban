@@ -153,6 +153,30 @@ describe("Sync storage panel on Specs (GRPH-1320)", () => {
     expect(within(panel()).getByRole("button", { name: "Open sync report" })).toBeDisabled();
   });
 
+  it("a default blob directory not created yet says when it is created, not that it cannot be read", async () => {
+    syncStorage.mockImplementation(async () =>
+      status({
+        blob_dir: { path: "/data/sync/blobs", configured: false, ok: true, writable: true, error: "", created_on_first_store: true },
+      }),
+    );
+    renderList();
+    const blobs = await screen.findByTestId("fact-blobs");
+    expect(blobs).toHaveTextContent("it is created when the first file is stored");
+    expect(blobs).not.toHaveTextContent(/cannot read|readable/);
+  });
+
+  it("a blob directory the box cannot use is still a failure with its reason", async () => {
+    syncStorage.mockImplementation(async () =>
+      status({
+        blob_dir: { path: "/mnt/blobs", configured: true, ok: false, writable: false, error: "does not exist on this box", created_on_first_store: false },
+      }),
+    );
+    renderList();
+    const blobs = await screen.findByTestId("fact-blobs");
+    expect(blobs).toHaveTextContent("cannot read: does not exist on this box");
+    expect(blobs).not.toHaveTextContent("first file is stored");
+  });
+
   it("an unavailable index says why and does not hide the ledger rows", async () => {
     syncStorage.mockImplementation(async () =>
       status({ index: { available: false, reason: "the index cannot be read: OperationalError", chunks: null, mode: null } }),

@@ -520,7 +520,9 @@ def test_the_backoff_lapses_and_a_clean_exit_clears_it(tmp_path):
 def _adapters_report_tokens(monkeypatch):
     """These tests are about what a watcher starts; the cap's adapter check has its own tests
     (test_watcher_spend_cap.py)."""
-    from gbfleet import adapters
+    # `cli` binds `reports_tokens` when it is imported. Import it before the patch, or it keeps the
+    # stand-in for the rest of the process.
+    from gbfleet import adapters, cli  # noqa: F401
     monkeypatch.setattr(adapters, "reports_tokens", lambda name: True)
 
 

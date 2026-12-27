@@ -331,6 +331,20 @@ def test_health_is_clean_and_never_prints_the_token_when_set(client, monkeypatch
     assert "tok_secret_value_9" not in r.text
 
 
+def test_health_says_nothing_is_missing_when_the_url_needs_no_token(client, monkeypatch):
+    """A URL that takes no token (the cloud console) is on with an empty token."""
+    _self_hosted_no_token(monkeypatch)
+    got = client.get("/health").json()["upstream_feedback"]
+    assert got == {"configured": True, "missing": None}
+
+
+def test_health_names_a_blank_url_as_why_reports_are_off(client, monkeypatch):
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_url", "   ")
+    got = client.get("/health").json()["upstream_feedback"]
+    assert got["configured"] is False
+    assert "UPSTREAM_FEEDBACK_URL" in got["missing"]
+
+
 def test_the_refusal_never_carries_a_token_value(monkeypatch):
     """The refusal names the setting. It is only raised with the token unset, but a
     declared-required self-hosted host must not leak anything else either."""
@@ -540,3 +554,82 @@ def test_the_report_carries_no_project_org_or_deployment_id(client, auth, monkey
         text = json_mod.dumps(sent["json"])
         for ident in [*projects, *orgs, dep]:
             assert ident not in text, f"{ident!r} left the box in {text}"
+
+
+# --- GRPH-3126: a blank URL does not call -------------------------------------------------
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+def test_a_blank_url_makes_no_network_call(monkeypatch, blank):
+    monkeypatch.setattr(up_svc.httpx, "post", _explode)
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_url", blank)
+    monkeypatch.setattr(up_svc.settings, "upstream_feedback_token", "tok")
+    assert up_svc.target_host() == ""
+    assert up_svc.warn_if_unconfigured() is None
+    with pytest.raises(up_svc.UpstreamUnconfigured):
+        up_svc.submit_upstream(component="grph", type_="bug", title="x")
+
+
+# ---- the filer is told straight away whether it was sent (GRPH-3128) --------------------
+class _Counting:
+    """Counts the POSTs, so a hidden retry shows: one report is one attempt."""
+
+    def __init__(self, inner):
+        self.inner, self.calls = inner, 0
+
+    def __call__(self, url, json=None, timeout=None):
+        self.calls += 1
+        return self.inner(url, json=json, timeout=timeout)
+
+
+def _silent(url, json=None, timeout=None):
+    raise httpx.ReadTimeout("timed out")
+
+
+@pytest.mark.parametrize("code", [404, 422, 429, 500, 503])
+def test_a_refusing_intake_is_reported_as_not_sent_with_its_status(client, auth, monkeypatch, code):
+    """Acceptance: an intake that answers 404, 422, 429 or 5xx is reported as not sent,
+    with the status — on the REST route and on the MCP tool — and is not retried."""
+    post = _Counting(_Status(code))
+    monkeypatch.setattr(up_svc.httpx, "post", post)
+
+    r = client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth)
+    assert r.status_code >= 500
+    assert "was not sent" in r.json()["detail"]
+    assert f"HTTP {code}" in r.json()["detail"]
+    assert "unreachable" not in r.json()["detail"]
+
+    key = client.post("/api/api-keys", json={"name": "reporter"}, headers=auth).json()["plaintext"]
+    err = _mcp_report_error(client, key)
+    assert "was not sent" in err["message"] and f"HTTP {code}" in err["message"]
+    assert post.calls == 2  # one per filing: nothing retried
+
+
+def _refused(url, json=None, timeout=None):
+    raise httpx.ConnectError("connection refused")
+
+
+@pytest.mark.parametrize("fail", [_silent, _refused])
+def test_an_intake_that_does_not_answer_is_reported_as_not_sent_unreachable(
+        client, auth, monkeypatch, fail):
+    """Acceptance: an intake that does not answer (timeout, refused connection) is reported
+    as not sent, with the word unreachable, and is neither queued nor retried."""
+    post = _Counting(fail)
+    monkeypatch.setattr(up_svc.httpx, "post", post)
+
+    r = client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth)
+    assert r.status_code == 502
+    assert "was not sent" in r.json()["detail"] and "unreachable" in r.json()["detail"]
+
+    key = client.post("/api/api-keys", json={"name": "reporter"}, headers=auth).json()["plaintext"]
+    err = _mcp_report_error(client, key)
+    assert "was not sent" in err["message"] and "unreachable" in err["message"]
+    assert "not queued or retried" in err.get("hint", "")
+    assert post.calls == 2
+
+
+def test_a_sent_report_says_it_was_sent(client, auth, monkeypatch):
+    monkeypatch.setattr(up_svc.httpx, "post", _fake_post)
+    r = client.post("/api/reports/upstream", json={"component": "grph", "title": "x"}, headers=auth)
+    assert r.json()["sent"] is True and r.json()["request_id"] == "R-42"
+    key = client.post("/api/api-keys", json={"name": "reporter"}, headers=auth).json()["plaintext"]
+    assert _mcp(client, key, "report_graphban_issue", {"component": "gbc", "title": "y"})["sent"] is True

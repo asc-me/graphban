@@ -1,11 +1,13 @@
 """Item (tracker) service — shared by REST routers and the MCP server."""
 from __future__ import annotations
 
+import contextvars
 import functools
 import hashlib
 import json
 import logging
 import re  # nosec B404 — argv lists only, never shell=True
+import time
 
 from contextlib import contextmanager
 from datetime import timedelta, timezone
@@ -24,6 +26,81 @@ from app.services import keys
 from app.services import routing as routing_svc
 
 logger = logging.getLogger(__name__)
+
+#: GRPH-3139. A caller timing `create_item` by part sets this to `(part, seconds)`; the
+#: parts are `insert`, `duplicate_check`, `citations`, `related_links` and `activity`.
+#: Unset, nothing is timed.
+_CREATE_TIMER: contextvars.ContextVar = contextvars.ContextVar("create_timer", default=None)
+#: GRPH-3139. Set by `defer_code_links`: `create_item` appends the item here instead of
+#: reading the whole project for its `code` links, and the caller links the batch once.
+_CODE_LINK_BATCH: contextvars.ContextVar = contextvars.ContextVar("code_link_batch", default=None)
+
+
+@contextmanager
+def _timed(part: str):
+    timer = _CREATE_TIMER.get()
+    if timer is None:
+        yield
+        return
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        timer(part, time.perf_counter() - started)
+
+
+@contextmanager
+def defer_code_links():
+    """Collect the items `create_item` files inside the block, instead of linking each.
+
+    Yields the list. The caller links it with `clustering.sync_code_links_many` before it
+    commits (GRPH-3139): one read of the project for the whole batch, not one per item.
+    """
+    batch: list[Item] = []
+    token = _CODE_LINK_BATCH.set(batch)
+    try:
+        yield batch
+    finally:
+        _CODE_LINK_BATCH.reset(token)
+
+
+class HeldCommitRollback(RuntimeError):
+    """`db.rollback()` was called while `hold_commits` held the session's commits.
+
+    Outside the hold, the services a caller reaches have each committed, so a rollback
+    undoes only the caller's own pending write. Inside it nothing has been committed, so
+    the same rollback drops every write of the block. A decompose lost the tasks it had
+    filed this way and still reported them as created (GRPH-3139). Raising fails the
+    block, which is the answer a caller can act on.
+    """
+
+
+@contextmanager
+def hold_commits(db: Session):
+    """Turn ``db.commit`` into ``flush`` for the block; the caller commits once after it.
+
+    For a caller that files several items through services that commit on their own, and
+    must not let another session see any of them before the last is linked (GRPH-3139).
+
+    ``db.rollback()`` inside the block raises `HeldCommitRollback`. A service that must
+    undo one write uses a savepoint (``db.begin_nested()``), which still works here. The
+    caller rolls back after the block, when a failure has left it.
+    """
+    real_commit, real_rollback = db.commit, db.rollback
+
+    def refuse_rollback() -> None:
+        raise HeldCommitRollback(
+            "db.rollback() while commits are held would drop every write the block has "
+            "made, not only the caller's own; guard one write with db.begin_nested(), "
+            "or let the block fail")
+
+    db.commit = db.flush  # type: ignore[method-assign]
+    db.rollback = refuse_rollback  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        db.commit = real_commit  # type: ignore[method-assign]
+        db.rollback = real_rollback  # type: ignore[method-assign]
 
 STATUSES = ["backlog", "next", "in_progress", "review", "done", "blocked"]
 FIDELITIES = ["low", "high"]  # low = specifiable now; high = needs a prototype (AL-68)
@@ -942,12 +1019,13 @@ def create_item(
             origin = resolve_found_during(db, found_during=found_during, held=held or [])
             refuse_overlap_with_held(db, touchpoints=touchpoints, held=held or [],
                                      project_id=project_id)
-            distinct = check_duplicates(
-                db, line_id=lines_svc_resolve(db, line_id, project_id) if line_id else None,
-                prd_id=_stored_prd_id(db, prd_id, project_id), touchpoints=touchpoints,
-                distinct_from=distinct_from,
-                exclude=[x.id for x in (blocked, origin) if x is not None],
-                describe=through_link is not None)
+            with _timed("duplicate_check"):
+                distinct = check_duplicates(
+                    db, line_id=lines_svc_resolve(db, line_id, project_id) if line_id else None,
+                    prd_id=_stored_prd_id(db, prd_id, project_id), touchpoints=touchpoints,
+                    distinct_from=distinct_from,
+                    exclude=[x.id for x in (blocked, origin) if x is not None],
+                    describe=through_link is not None)
     elif blocks:
         raise ValueError("blocks is only for a blocking fix (kind=fix with prd_id)")
     if line_id:
@@ -957,6 +1035,7 @@ def create_item(
     effort_val = int(effort or 0)
     if effort_val < 0:
         raise ValueError(f"negative effort: {effort_val}")
+    insert_started = time.perf_counter()
     max_order = db.scalar(select(func.max(Item.sort_order))) or 0
     # The id is frozen identity; `number` is what the key renders from (PRD-13).
     item_id, number = keys.mint(db, project_id, "item")
@@ -989,8 +1068,12 @@ def create_item(
     if _tags_carry_backport(item.tags):
         item.backport = marked_backport_column()
     if question or options or question_kind or subject:
+        from app.services.fleet import is_credential
         from app.services.waits import set_decision
-        set_decision(item, question, options, question_kind=question_kind, subject=subject)
+        # GRPH-3109. Who asked, when an agent did: a bare credential (`key:<name>`) is no agent.
+        asker = submitted_by if submitted_by and not is_credential(submitted_by) else None
+        set_decision(item, question, options, question_kind=question_kind, subject=subject,
+                     asked_by=asker)
     db.add(item)
     if blocked is not None or waiter is not None:
         from app.models import Link
@@ -1023,17 +1106,22 @@ def create_item(
     if idempotency_key:
         from app.services.idempotency import remember as remember_idem
         remember_idem(db, idempotency_key, "create_item", item.id, commit=False)
+    timer = _CREATE_TIMER.get()
+    if timer is not None:
+        timer("insert", time.perf_counter() - insert_started)
     if item.description:
         from app.services import citations as citations_svc
-        db.flush()
-        # GRPH-3007: in the same transaction; a failure here never refuses the item.
-        citations_svc.record(db, project_id=item.project_id, source_kind="item",
-                             source_id=item.id, body=item.description)
-    if commit:
-        db.commit()
-        db.refresh(item)
-    else:
-        db.flush()  # assigns the row without ending the caller's transaction
+        with _timed("citations"):
+            db.flush()
+            # GRPH-3007: in the same transaction; a failure here never refuses the item.
+            citations_svc.record(db, project_id=item.project_id, source_kind="item",
+                                 source_id=item.id, body=item.description)
+    with _timed("insert"):
+        if commit:
+            db.commit()
+            db.refresh(item)
+        else:
+            db.flush()  # assigns the row without ending the caller's transaction
     # GRPH-1696: the holder stops when they are the blocked item. A dependency written after
     # the fact does not retract a lease; filing the blocking fix does. A held item is one the
     # caller holds (`held` is built from the caller's own claims), so another agent's lease on
@@ -1049,13 +1137,21 @@ def create_item(
             else:
                 db.flush()
     if item.touchpoints:
-        from app.services.clustering import sync_code_links
-        sync_code_links(db, item)
+        batch = _CODE_LINK_BATCH.get()
+        if batch is not None:
+            batch.append(item)
+        else:
+            from app.services.clustering import sync_code_links
+            with _timed("related_links"):
+                # GRPH-3139. `commit=False` keeps the caller's one transaction: these
+                # links used to commit it, one link at a time.
+                sync_code_links(db, item, commit=commit)
     if any(isinstance(t, str) and t.strip().lower() == "bug" for t in (item.tags or [])):
         from app.services import harness as harness_svc
-        harness_svc.on_bug_filed(db, item)
-        if commit:
-            db.commit()
+        with _timed("activity"):
+            harness_svc.on_bug_filed(db, item)
+            if commit:
+                db.commit()
     if answered_before is not None:
         # Reply-only, like line_defaulted (GRPH-3108): the earlier question and its answer.
         from app.services.waits import earlier_answer
@@ -4410,8 +4506,15 @@ def search_items(
         # Less acute since `--prd` (GRPH-797) made parking stop being the only lever, and
         # still wrong: a field the product writes prose into and cannot search is a field
         # whose contents exist only for whoever typed them.
+        #
+        # A question's `decision.subject` is searched too (GRPH-3113): graphban-answer looks
+        # for an open or answered question on the same subject before it asks a person, and a
+        # subject the title does not repeat was otherwise unfindable.
+        decision = it.decision if isinstance(it.decision, dict) else {}
+        subject = str(decision.get("subject") or "").lower()
         if q and not any(q in hay for hay in (
             it.title.lower(), (it.description or "").lower(), (it.blocker or "").lower(),
+            subject,
         )) and not any(q in t for t in item_tags):
             return False
         return True
@@ -5732,12 +5835,34 @@ def _described_on_base(db: Session, projects: set[str], touchpoint: str) -> bool
     ).limit(1)) is not None
 
 
+def _defect_on_base(db: Session, dependent: Item, blocker: Item) -> bool:
+    """Whether a fix found during `dependent` can be built from the base (GRPH-3176).
+
+    `found_during` says where a defect was SEEN. A trunk test that turns the finder's CI red
+    is found during it and needs nothing from its branch. True only when that is shown: the
+    fix declares touchpoints, the code map describes each one, and the finder declares none
+    of them. A glob proves nothing, since it can match a file the finder's branch adds."""
+    from app.services.clustering import why_match
+    from app.services.fleet import areas_collide
+
+    paths = [p for p in (blocker.touchpoints or []) if isinstance(p, str) and p.strip()]
+    if not paths or any(_GLOB_CHARS & set(p) for p in paths):
+        return False
+    theirs = [p for p in (dependent.touchpoints or []) if isinstance(p, str)]
+    # `why_match` as well: `areas_collide` lets a tests-folder glob and a test file it covers
+    # share a drain (GRPH-1399), but the glob still declares that file.
+    if areas_collide(paths, theirs) or any(why_match(p, t) for p in paths for t in theirs):
+        return False
+    projects = {dependent.project_id, blocker.project_id}
+    return all(_described_on_base(db, projects, p) for p in paths)
+
+
 def _cannot_start_reasons(db: Session, dependent: Item, blocker: Item) -> tuple[list[str], list[str]]:
     """Why `blocker` cannot start before `dependent` lands, and what could not be checked."""
     reasons: list[str] = []
     unverified: list[str] = []
     origin = db.scalar(select(Link.b).where(Link.a == blocker.id, Link.type == "found_during"))
-    if origin == dependent.id:
+    if origin == dependent.id and not _defect_on_base(db, dependent, blocker):
         reasons.append(f"{blocker.key} was filed found_during {dependent.key}, so its work "
                        f"builds on {dependent.key}'s unlanded branch")
     paths, verifiable = _branch_only_paths(db, dependent, blocker)
@@ -5811,8 +5936,8 @@ def dependency_deadlocks(db: Session, *, project_id: str | None = None,
     """Items in `review` held by a dependency that cannot clear (GRPH-2427), naming both.
 
     A pair is a deadlock when the blocker is not done and either sits `backlog`/`blocked`
-    with nobody holding it, or cannot start before the reviewed item lands (found during it,
-    or touching files only its branch creates). Scoped to a project, a PRD (either end on
+    with nobody holding it, or cannot start before the reviewed item lands (found during it
+    and not shown to be on the base, or touching files only its branch creates). Scoped to a project, a PRD (either end on
     it) or one item (either end). Always a list: empty means it looked and found none.
 
     `loaded`, with `prd_id`, is the PRD's project's items as the caller already read them:
@@ -6148,6 +6273,14 @@ def claim_next(
     # Caller-supplied rather than remembered server-side: a decline is a fact about this
     # agent's turn, not about the item, and storing it would mean deciding when it expires.
     declined = {s for s in (skip or [])}
+    # GRPH-3109. Defense in depth behind the MCP dispatcher: an arbiter key is limited to one
+    # question and takes no work, whatever route reached this service.
+    from app.models import ApiKey
+    _agent = db.get(Agent, agent_id)
+    _key = db.get(ApiKey, _agent.api_key_id) if _agent is not None and _agent.api_key_id else None
+    if _key is not None and _key.arbiter_seat_id:
+        raise Refused(403, "an arbiter key is limited to one question and cannot claim work",
+                      rule_id="keys.arbiter_limited")
     # GRPH-1955. An archived project takes no claims. Refused, not filtered to None, for the
     # reason GRPH-988 gives below: "nothing was ready" would be the reassuring wrong answer.
     from app.services import projects as projects_svc

@@ -8,6 +8,7 @@ stale (`fresh=False`) is the graph saying the file is gone, and decompose must r
 from types import SimpleNamespace
 
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 _GONE = "web/src/features/provider/ProviderView.tsx"
 _NAMED = "web/src/features/settings/CredentialsPanel.tsx"
@@ -44,7 +45,7 @@ def test_a_stale_node_is_never_proposed_and_a_named_live_path_is(client, auth, m
                              stale=[_GONE, f"{_GONE}::ProviderView"])
     db.close()
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     s1 = {p["section"]: p for p in dry["proposals"]}["7. S1 — Per-job decider resolution"]
     assert _NAMED in s1["touchpoints"]
     assert _GONE not in s1["touchpoints"]
@@ -108,7 +109,7 @@ def test_a_command_named_in_passing_is_no_touchpoint_and_no_create(client, auth,
         for n in _p109_graph_nodes()])
     db.close()
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     reg = {p["section"]: p for p in dry["proposals"]}["Registration"]
     evidence = reg["touchpoint_evidence"]
     assert not any(t.startswith(".cursor/") for t in reg["touchpoints"]), reg["touchpoints"]
@@ -225,7 +226,7 @@ def test_no_dependency_comes_from_a_create_beside_an_existing_package(client, au
         for n in _bench_graph_nodes()])
     db.close()
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     proposals = dry["proposals"]
     for p in proposals:
         assert "fleet/src/gbfleet/bench.py" not in p["touchpoints"], p["touchpoints"]
@@ -293,7 +294,7 @@ def test_a_root_file_in_the_touches_line_is_proposed(client, auth, monkeypatch):
         for n in _p123_graph_nodes()])
     db.close()
 
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     trial = {p["section"]: p for p in dry["proposals"]}["Trial path in the docs"]
     assert "README.md" in trial["touchpoints"], trial["touchpoints"]
     assert "web/README.md" not in trial["touchpoints"], trial["touchpoints"]
@@ -350,7 +351,7 @@ def test_decompose_does_not_propose_an_attribute_or_a_version(client, auth, monk
             "## Acceptance\n- a signed-off item reads done\n")
     prd = client.post("/api/prds", json={"title": "Sign-off", "body": body},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     status = {p["section"]: p for p in dry["proposals"]}["Sign-off status"]
     assert "item.status" not in status["touchpoints"], status["touchpoints"]
     assert "v1.2" not in status["touchpoints"], status["touchpoints"]
@@ -396,7 +397,7 @@ def test_decompose_does_not_propose_a_root_doc_no_change_verb_names(client, auth
             "## Acceptance\n- the trial prints its next step\n")
     prd = client.post("/api/prds", json={"title": "Trial", "body": body},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     why = {p["section"]: p for p in dry["proposals"]}["Why the trial"]
     assert "cli/src/graphban/trial.py" in why["touchpoints"], why["touchpoints"]
     assert "README.md" not in why["touchpoints"], why["touchpoints"]
@@ -423,7 +424,7 @@ _P123_SHAPED = (
 def _proposed_sections(client, auth, body):
     prd = client.post("/api/prds", json={"title": "Adopt", "body": body},
                       headers=auth).json()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return dry, {p["section"]: p for p in dry["proposals"]}
 
 
@@ -468,7 +469,7 @@ def _p129(client, auth, monkeypatch, text):
         ])
     finally:
         db.close()
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     return {p["section"]: p for p in dry["proposals"]}[_P129_SECTION]
 
 
@@ -722,7 +723,7 @@ def test_sections_that_describe_web_components_get_web_touchpoints(
     prd = client.post("/api/prds", json={"title": "Web components", "body": body},
                       headers=auth).json()
     _describe_prd(prd["id"], _p2_graph())
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = _by_section(dry)
     assert set(by) == {"Editing as text", "Chat editing"}, list(by)
     assert dry["no_touchpoints"] == []
@@ -754,7 +755,7 @@ def test_an_unchanged_read_path_is_not_proposed(client, auth, monkeypatch):
     prd = client.post("/api/prds", json={"title": "Unchanged read", "body": body},
                       headers=auth).json()
     _describe_prd(prd["id"], _p2_graph())
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     diagram = _by_section(dry)["Diagram blocks"]
     _assert_web(diagram)
     assert _MD in diagram["touchpoints"], diagram["touchpoint_evidence"]
@@ -770,7 +771,7 @@ def test_an_unchanged_read_path_is_not_proposed(client, auth, monkeypatch):
     prd = client.post("/api/prds", json={"title": "Change the read", "body": changed},
                       headers=auth).json()
     _describe_prd(prd["id"], _p2_graph())
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     reader = _by_section(dry)["The reader"]
     assert f"{_GET_PRD_FILE}::get_prd" in reader["touchpoints"], reader["touchpoint_evidence"]
 
@@ -892,7 +893,7 @@ def test_grph_p2_body_proposes_a_web_touchpoint_for_every_section(
     prd = client.post("/api/prds", json={"title": "P2 real", "body": _P2_BODY},
                       headers=auth).json()
     _describe_prd(prd["id"], _p2_graph())
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = _by_section(dry)
     expect = {
         "Diagram blocks", "Citations", "Rendering and failure states",
@@ -937,7 +938,7 @@ def _decompose_body(client, auth, monkeypatch, body, title, extra_nodes=None):
     prd = client.post("/api/prds", json={"title": title, "body": body},
                       headers=auth).json()
     _describe_prd(prd["id"], _p2_graph() + list(extra_nodes or []))
-    return client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    return decompose(client, auth, prd["id"])
 
 
 def test_a_web_section_that_adds_a_library_gets_the_manifest_and_lockfile(
@@ -1178,7 +1179,7 @@ def test_a_fleet_section_that_reads_a_backend_config_field_gets_the_behavior_fil
     prd = client.post("/api/prds", json={"title": "Watcher limits", "body": body},
                       headers=auth).json()
     _describe_prd(prd["id"], _p139_limits_graph())
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     limits = _by_section(dry)["Limits a watcher reads"]
     assert _SPEND in limits["touchpoints"], limits["touchpoint_evidence"]
     assert any("reads or compares" in (e.get("evidence") or "")
@@ -1197,7 +1198,7 @@ def test_changing_the_config_field_still_places_its_file(client, auth, monkeypat
     prd = client.post("/api/prds", json={"title": "Change the cap", "body": body},
                       headers=auth).json()
     _describe_prd(prd["id"], _p139_limits_graph())
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     setting = _by_section(dry)["The setting"]
     paths = {t.split("::", 1)[0] for t in setting["touchpoints"]}
     assert _CONFIG in paths, setting["touchpoint_evidence"]
@@ -1224,7 +1225,7 @@ def test_sections_that_share_a_file_are_ordered(client, auth, monkeypatch):
     _describe_prd(prd["id"], [
         {"path": _WORK, "kind": "file", "name": "work.py", "summary": "the work flag"},
     ])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = _by_section(dry)
     assert _WORK in by["First change"]["touchpoints"], by["First change"]
     assert _WORK in by["Second change"]["touchpoints"], by["Second change"]
@@ -1253,7 +1254,7 @@ def test_sections_that_share_no_file_stay_unordered(client, auth, monkeypatch):
         {"path": _WORK, "kind": "file", "name": "work.py", "summary": "the work flag"},
         {"path": _OTHER, "kind": "file", "name": "other.py", "summary": "the result"},
     ])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     by = _by_section(dry)
     assert by["Second change"]["depends_on"] == [], by["Second change"]["depends_on"]
     assert by["First change"]["depends_on"] == []
@@ -1393,7 +1394,7 @@ def test_a_named_route_reaches_the_proposal(client, auth, monkeypatch):
     nodes, _edges = _route_graph()
     _describe_prd(prd["id"], [{"path": n.path, "kind": "file", "name": n.name,
                                "summary": "module"} for n in nodes])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     tps = _by_section(dry)["One library"]["touchpoints"]
     assert "backend/app/routers/specs.py" in tps, tps
     assert "backend/app/services/specs.py" in tps, tps
@@ -1451,3 +1452,325 @@ def test_p142_corpus_dry_run(client, auth):
                 assert not all(m.strip().endswith("/") for m in matched.split(",")), dep
     contracts = [d["section"] for d in by["Contracts for people"]["depends_on"]]
     assert "Citations in every body" not in contracts, by["Contracts for people"]
+
+
+# GRPH-3167. Cases from a dry run of GRPH-P152 on the box. The corpus copy is
+# `fixtures/prds/GRPH-P152.md`. The box's graph carries `owns` edges the file-only corpus
+# seed does not: `.cursor/hooks/gb_after_file_edit.py` defines `matches`, and
+# `scan_topology.py` holds the field `ScanCell.categories`.
+_EDIT_HOOK = ".cursor/hooks/gb_after_file_edit.py"
+_SCANS = "backend/app/services/scans.py"
+_TOPOLOGY = "backend/app/services/scan_topology.py"
+_P152_DEFERRED = ("This PRD does not settle how a wrapped tool finds, parses or matches "
+                  "files beyond what is written here.")
+_CLI_SETUP = "cli/src/gban/setup.py"
+#: The same phrase with the verb in its base form. `cli/src/gban/setup.py` defines `match`.
+_BASE_FORM_VERBS = (
+    "This does not settle how to find, parse or match files beyond this.",
+    "A tool must find, parse or match files.",
+    "Match files by glob.",
+    "- Match files by glob.",
+    "A scanner may parse or filter files.",
+    "The script can normalize or merge records.",
+    "It must check or build files.",
+    "Then matching files are read, and merged records are kept.",
+    # GRPH-P142: an adjective before a plural noun that is also in the verb list.
+    "- A write whose body has no diagram returns both fields as empty lists.",
+    "If neither holds, the caller already holds between files.",
+)
+
+
+def test_a_common_word_in_prose_is_not_the_function_of_that_name():
+    """"finds, parses or matches files" is three verbs, not a function `matches` that files.
+
+    The base form is the same verb: "find, parse or match files", "Match files by glob."
+
+    Sabotage: drop the `_inflected_verb_and_object` check in `_prose_subsystem_names` and
+    `matches` comes back, placing the hook. Drop the `_plain_english_verb` check and
+    `match` comes back from every base-form sentence, placing `cli/src/gban/setup.py`.
+    Drop the `_PLAIN_MODIFIERS` check and `empty` places the web file.
+    """
+    edges = [SimpleNamespace(src=_EDIT_HOOK, dst=f"{_EDIT_HOOK}::matches", type="owns"),
+             SimpleNamespace(src=_CLI_SETUP, dst=f"{_CLI_SETUP}::match", type="owns"),
+             SimpleNamespace(src="a/filters.py", dst="a/filters.py::filter", type="owns"),
+             SimpleNamespace(src="a/merging.py", dst="a/merging.py::merge", type="owns"),
+             SimpleNamespace(src="a/builder.py", dst="a/builder.py::build", type="owns"),
+             SimpleNamespace(src="a/matcher.py", dst="a/matcher.py::matching", type="owns"),
+             SimpleNamespace(src="a/merged.py", dst="a/merged.py::merged", type="owns"),
+             SimpleNamespace(src="web/src/a/View.tsx", dst="web/src/a/View.tsx::empty",
+                             type="owns"),
+             SimpleNamespace(src="a/ranges.py", dst="a/ranges.py::between", type="owns")]
+    assert prd_svc._prose_subsystem_names(_P152_DEFERRED) == []
+    assert prd_svc._prose_subsystem_files(_P152_DEFERRED, edges) == []
+    for text in _BASE_FORM_VERBS:
+        assert prd_svc._prose_subsystem_names(text) == [], text
+        assert prd_svc._prose_subsystem_files(text, edges) == [], text
+    # The subject-verb reading GRPH-2756 relies on still holds, before a verb that is
+    # also a plural noun ("lists") as well as before one that is not ("says").
+    decompose = "backend/app/services/prds.py"
+    edges.append(SimpleNamespace(src=decompose, dst=f"{decompose}::decompose", type="owns"))
+    for text in ("When a symbol is missing, decompose says so.",
+                 "decompose lists the symbols.", "- Decompose lists them."):
+        assert [n.lower() for n in prd_svc._prose_subsystem_names(text)] == ["decompose"]
+        assert [p for p, _why in prd_svc._prose_subsystem_files(text, edges)] == [decompose]
+    # A name that is not an English word is still read where it opens its clause.
+    assert prd_svc._prose_subsystem_names("run_drain files the item.") == ["run_drain"]
+
+
+def test_a_plain_verb_is_recognised_in_its_regular_forms():
+    verb = prd_svc._plain_english_verb
+    for word in ("match", "Match", "matches", "matched", "matching", "merge", "merged",
+                 "merging", "filter", "filters", "filtered", "build", "builds", "parse",
+                 "parsing", "copies", "copied", "dropped", "skipping", "sort", "scan"):
+        assert verb(word), word
+    for word in ("decompose", "decomposes", "heartbeat", "sign_off", "run_drain", "status",
+                 "process_all", "gitlab", "bless", "red"):
+        assert not verb(word), word
+
+
+_SWAMP = "cli/src/gban/swamp.py"
+
+
+def _setup_edges():
+    return [SimpleNamespace(src=_SWAMP, dst=f"{_SWAMP}::setup", type="owns"),
+            SimpleNamespace(src=_CLI_SETUP, dst=f"{_CLI_SETUP}::match", type="owns")]
+
+
+def test_a_prose_word_is_the_file_the_prd_writes_out_for_it():
+    """GRPH-P114: "Setup writes no ..." is `gban setup`, whose file the PRD writes out.
+
+    Sabotage: stop passing the PRD body to `_prose_subsystem_files` from
+    `propose_touchpoints` (or drop the `written` lookup) and `swamp.py` comes back.
+    """
+    files = prd_svc._prose_subsystem_files
+    text = "- D4. No secret-handling grant. Setup writes no `autoMode.allow` prose."
+    body = f"## Scope\n\nIn: gban setup ({_CLI_SETUP}) for the grant.\n\n## D4\n\n{text}\n"
+    # With no PRD to say otherwise, the one file with a function `setup` is placed.
+    assert [p for p, _why in files(text, _setup_edges())] == [_SWAMP]
+    placed = files(text, _setup_edges(), body)
+    assert [p for p, _why in placed] == [_CLI_SETUP], placed
+    assert "the PRD writes out" in placed[0][1] and _CLI_SETUP in placed[0][1], placed
+    # Two files of that name, or a test of it, do not say which: nothing is placed.
+    two = body + "The server side is backend/app/services/setup.py.\n"
+    assert files(text, _setup_edges(), two) == []
+    only_test = f"## Scope\n\nFiles: cli/tests/test_setup.py.\n\n{text}\n"
+    assert [p for p, _why in files(text, _setup_edges(), only_test)] == [_SWAMP]
+    # A file of that name the graph does not hold is not placed, and neither is `swamp.py`.
+    absent = f"## Scope\n\nIn: gban setup (tools/setup.py).\n\n{text}\n"
+    assert files(text, _setup_edges(), absent) == []
+    # The PRD writes out the file that defines the function: nothing changes.
+    same = f"## Scope\n\nThe wizard is {_SWAMP}; see docs/setup.md.\n\n{text}\n"
+    assert [p for p, _why in files(text, _setup_edges(), same)] == [_SWAMP]
+
+
+def test_the_prd_written_file_reaches_a_dry_run(client, auth):
+    """End to end: the section about `gban setup` gets `setup.py`, not `swamp.py`."""
+    body = ("## Problem\n\ngban setup grants nothing today.\n\n"
+            "## Grant\n\n- Setup writes no `autoMode.allow` prose.\n"
+            "- Setup records the grant it made.\n\n"
+            f"## Scope\n\nIn: gban setup ({_CLI_SETUP}) for the grant.\n")
+    prd = client.post("/api/prds", json={"title": "Setup grant", "body": body},
+                      headers=auth).json()
+    from app.db import SessionLocal
+    from app.services import code_graph
+
+    db = SessionLocal()
+    try:
+        code_graph.describe_code(
+            db, project_id=prd["project_id"],
+            nodes=[{"path": p, "kind": "file", "summary": ""} for p in (_SWAMP, _CLI_SETUP)],
+            edges=[{"src": _SWAMP, "dst": f"{_SWAMP}::setup", "type": "owns"},
+                   {"src": _CLI_SETUP, "dst": f"{_CLI_SETUP}::match", "type": "owns"}])
+    finally:
+        db.close()
+    dry = decompose(client, auth, prd["id"])
+    by = {p["section"]: p for p in dry["proposals"]}
+    assert _CLI_SETUP in by["Grant"]["touchpoints"], by["Grant"]
+    assert _SWAMP not in by["Grant"]["touchpoints"], by["Grant"]["touchpoint_evidence"]
+
+
+def test_the_same_word_written_as_code_is_matched():
+    """The text marks it as code: a call places the one file that defines it."""
+    nodes = [SimpleNamespace(path=_EDIT_HOOK, kind="file", name="gb_after_file_edit.py",
+                             summary="")]
+    edges = [SimpleNamespace(src=_EDIT_HOOK, dst=f"{_EDIT_HOOK}::matches", type="owns")]
+    placed = [p for _o, p, _w, _c in prd_svc._resolve_named_things(
+        nodes, "Edit hook\nThe hook's `matches()` treats a glob as a prefix.", edges)]
+    assert placed == [_EDIT_HOOK], placed
+
+
+def _categories_graph():
+    nodes = [SimpleNamespace(path=p, kind="file", name=p.rsplit("/", 1)[-1],
+                             summary="Categories this box carries (subset of "
+                                     "scans.CATEGORIES)." if p == _TOPOLOGY else "")
+             for p in (_SCANS, _TOPOLOGY)]
+    edges = [SimpleNamespace(src=_TOPOLOGY, dst=f"{_TOPOLOGY}::ScanCell.categories",
+                             type="owns"),
+             SimpleNamespace(src=_SCANS, dst=f"{_SCANS}::scans_due", type="owns")]
+    return nodes, edges
+
+
+def test_a_lowercase_field_is_not_the_constant_the_section_names():
+    """`ScanCell.categories` is a field whose comment mentions `scans.CATEGORIES`.
+
+    Sabotage: return `members.get(low, [])` unfiltered from `member_files` and
+    `scan_topology.py` is credited with `CATEGORIES` again.
+    """
+    nodes, edges = _categories_graph()
+    placed = [p for _o, p, _w, _c in prd_svc._resolve_named_things(
+        nodes, "S1\nAdd the four categories to `CATEGORIES`.", edges)]
+    assert _TOPOLOGY not in placed, placed
+    # A field written the way the graph spells it still places its file.
+    placed = [p for _o, p, _w, _c in prd_svc._resolve_named_things(
+        nodes, "S1\nAdd `ScanCell.categories` to the cell.", edges)]
+    assert placed == [_TOPOLOGY], placed
+
+
+def test_the_file_the_prd_names_beside_a_name_holds_it():
+    """P152's Problem writes "(`backend/app/services/scans.py`, `CATEGORIES`)".
+
+    Sabotage: drop the `_PATH_NAME_PAIR` loop in `module_qualifiers` and S1's
+    `CATEGORIES` places nothing.
+    """
+    prd_body = ("## Problem\nThe categories are fixed (`backend/app/services/scans.py`, "
+                "`CATEGORIES`).\n")
+    qualifiers = prd_svc.module_qualifiers(prd_body)
+    assert qualifiers["categories"] == _SCANS, qualifiers
+    nodes, edges = _categories_graph()
+    out = prd_svc._resolve_named_things(
+        nodes, "S1\nAdd the four categories to `CATEGORIES`.", edges, qualifiers=qualifiers)
+    assert [(p, w) for _o, p, w, _c in out] == [
+        (_SCANS, f"the section names `CATEGORIES`, and the PRD names this file for it "
+                 f"(`{_SCANS}`, `CATEGORIES`)")], out
+    # A plain word is not paired: "(`cli.py`, `run`)" says nothing about every `run`.
+    assert "run" not in prd_svc.module_qualifiers("(`backend/app/cli.py`, `run`)")
+
+
+def _seed_p152_box_edges(project_id: str) -> None:
+    from app.db import SessionLocal
+    from app.models import CodeEdge, utcnow
+    from tests.test_decompose_corpus import seed_owns_edges
+
+    seed_owns_edges(project_id)
+    now = utcnow()
+    db = SessionLocal()
+    try:
+        for src, dst in ((_EDIT_HOOK, f"{_EDIT_HOOK}::matches"),
+                         (_TOPOLOGY, f"{_TOPOLOGY}::ScanCell.categories")):
+            db.add(CodeEdge(project_id=project_id, src=src, dst=dst, type="owns",
+                            created_at=now))
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_p152_corpus_dry_run(client, auth):
+    """GRPH-P152's approved body against the repository's graph and the box's edges.
+
+    No section gets the `.cursor` edit hook; S1 gets `scans.py` because the Problem names
+    it for `CATEGORIES`, and not `scan_topology.py`.
+    """
+    import time
+    from pathlib import Path
+
+    from tests.test_decompose_corpus import _dry_run, read_corpus, seed_repo_graph
+
+    path = Path(__file__).resolve().parent / "fixtures" / "prds" / "GRPH-P152.md"
+    prd_id, version, body = read_corpus(path)
+    assert (prd_id, version) == ("GRPH-P152", "v1.0")
+    prd = client.post("/api/prds", json={"title": prd_id, "body": body},
+                      headers=auth).json()
+    seed_repo_graph(prd["project_id"])
+    _seed_p152_box_edges(prd["project_id"])
+    dry = _dry_run(client, auth, prd["id"], prd_id, time.perf_counter() + 300, ("", 0.0))
+    by = _by_section(dry)
+
+    for proposal in dry["proposals"]:
+        for piece in [proposal, *(proposal.get("sub_items") or [])]:
+            assert _EDIT_HOOK not in (piece.get("touchpoints") or []), proposal["section"]
+    s1 = by["S1. Categories and the scan record"]
+    assert _SCANS in s1["touchpoints"], s1["touchpoint_evidence"]
+    assert _TOPOLOGY not in s1["touchpoints"], s1["touchpoint_evidence"]
+    why = {e["path"]: e["evidence"] for e in s1["touchpoint_evidence"]}
+    assert "the PRD names this file for it" in why[_SCANS], why
+    assert "`CATEGORIES`" in why[_SCANS], why
+
+
+# GRPH-3169. P152's "Categories and the controls they evidence" backticks the scan
+# categories `secrets` and, in its closing note, `security`. `security` is a segment of
+# `backend/app/security/secrets.py`, and it was read as the section naming that file's home.
+_SECRETS = "backend/app/security/secrets.py"
+_P152_CATEGORIES = "Categories and the controls they evidence"
+
+
+def _secrets_placed(text: str) -> list[str]:
+    nodes = [SimpleNamespace(path=_SECRETS, kind="file", name="secrets.py", summary="")]
+    return [p for _o, p, _w, _c in prd_svc._resolve_named_things(nodes, text)]
+
+
+def test_a_home_directory_is_a_place_the_section_names_not_another_backticked_value():
+    """Both readings of `security` beside the plain word `secrets`.
+
+    Sabotage: match the home against the section's text as written, backticked values
+    included, and every "value" line below places `security/secrets.py`.
+    """
+    for value in (
+        "Each `secrets` record carries counts. Partly covered by `security` already.",
+        "`category` = `secrets` or `security`.",
+        "| `secrets` | CC6.1 |\n| `security` | CC7.1 |\n\nA `secrets` result is per commit.",
+        "Findings in `security` and `secrets` stay on the box.",
+    ):
+        assert _secrets_placed(value) == [], value
+    for place in (
+        "Change `secrets` in the security package.",
+        "Change `secrets` under `backend/app/security/`.",
+        "Change `secrets` in `app/security`.",
+        "Change `secrets` in the `security` package.",
+        "The `security` directory holds `secrets`.",
+        "Change `secrets` under `security`.",
+        "Change `secrets` inside the `security` tree.",
+    ):
+        assert _secrets_placed(place) == [_SECRETS], place
+
+
+def test_p152_categories_section_is_not_given_the_credential_module(client, auth):
+    """GRPH-P152's approved body: the category `secrets` is not `security/secrets.py`.
+
+    The table alone is GRPH-3160's rule (a word only table rows list). A sentence about
+    the category takes the word out of the table, and `security` in the section's closing
+    note is still another category, not the file's home.
+    """
+    from app.db import SessionLocal
+    from tests.test_decompose_corpus import CORPUS, read_corpus, seed_repo_graph
+
+    _id, _version, body = read_corpus(CORPUS / "GRPH-P152.md")
+    section = prd_svc.section_bodies(body)[_P152_CATEGORIES]
+    assert "`secrets`" in section and "`security`" in section
+    prd = client.post("/api/prds", json={"title": "Scanners", "body": body},
+                      headers=auth).json()
+    seed_repo_graph(prd["project_id"])
+    db = SessionLocal()
+    try:
+        row = prd_svc.get_prd(db, prd["id"])
+        as_written = prd_svc.propose_touchpoints(db, row, _P152_CATEGORIES, section)
+        in_prose = prd_svc.propose_touchpoints(
+            db, row, _P152_CATEGORIES,
+            f"{section}\n\nA `secrets` record carries the counts of what it found.")
+        placed = prd_svc.propose_touchpoints(
+            db, row, _P152_CATEGORIES,
+            f"{section}\n\nChange `secrets` in the security package to read the token.")
+    finally:
+        db.close()
+    assert _SECRETS not in [e["path"] for e in as_written], as_written
+    assert _SECRETS not in [e["path"] for e in in_prose], in_prose
+    assert _SECRETS in [e["path"] for e in placed], placed
+
+
+def test_p152_has_no_rule_5_exception_for_the_categories_section():
+    """The corpus rules hold for P152 with no exception listed (GRPH-3169)."""
+    import json
+
+    from tests.test_decompose_corpus import CORPUS
+
+    listed = json.loads((CORPUS / "GRPH-P152.exceptions.json").read_text())["exceptions"]
+    assert listed == [], listed

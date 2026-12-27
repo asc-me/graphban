@@ -77,13 +77,19 @@ def token_required() -> bool:
     return target_host() in HOSTED_INTAKE_HOSTS
 
 
+def _feedback_url() -> str:
+    """The configured URL, with surrounding whitespace dropped: a URL of only spaces is
+    blank, so it opts out like an empty one and never reaches the network."""
+    return (settings.upstream_feedback_url or "").strip()
+
+
 def unconfigured_reason() -> str | None:
     """Why a report cannot reach upstream from this server, or None when it can.
 
     Names the missing SETTING, never a value — this is read by `/health`, which is
     unauthenticated, and by the startup log.
     """
-    if not settings.upstream_feedback_url:
+    if not _feedback_url():
         return "UPSTREAM_FEEDBACK_URL is blank (upstream reporting is disabled)"
     if token_required() and not settings.upstream_feedback_token:
         return (f"UPSTREAM_FEEDBACK_TOKEN is unset, and the hosted intake at {target_host()} "
@@ -96,7 +102,7 @@ def warn_if_unconfigured() -> str | None:
     the first lost report. A blank URL is a deliberate opt-out and stays quiet. Names the
     setting only — never a token value."""
     why = unconfigured_reason()
-    if why and settings.upstream_feedback_url:
+    if why and _feedback_url():
         logger.warning("upstream issue reporting is off: %s", why)
         return why
     return None
@@ -108,7 +114,8 @@ def report_enabled() -> bool:
 
 def target_host() -> str:
     """The host reports are sent to — surfaced to the user for transparency/consent."""
-    return urlparse(settings.upstream_feedback_url).netloc if settings.upstream_feedback_url else ""
+    url = _feedback_url()
+    return urlparse(url).netloc if url else ""
 
 
 def explain_upstream_404() -> str:
@@ -139,6 +146,27 @@ def reporter_kind(source: str) -> str:
     return "in-app" if source == "in-app" else "agent"
 
 
+def not_sent_status(exc: Exception) -> str:
+    """What the intake did with a report that did not land: `HTTP <code>` when it answered
+    and refused, or the word `unreachable` when it did not answer at all (connection
+    refused, DNS, timeout). GRPH-P87 Maintainer intake: the filer is told at once."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return "unreachable"
+
+
+def not_sent_message(exc: Exception) -> str:
+    """The one sentence a filer reads when the intake refused or could not be reached.
+
+    Always says the report was NOT sent and names the status, because nothing here queues
+    or retries it: the filer, told straight away, decides whether to file again.
+    """
+    status = not_sent_status(exc)
+    if status == "unreachable":
+        return f"the report was not sent — the intake is unreachable ({exc})"
+    return f"the report was not sent — the intake answered {status}"
+
+
 def submit_upstream(*, component: object, type_: str, title: str, detail: str = "",
                     source: str = "in-app") -> dict:
     """POST the report to the configured upstream intake. Returns the upstream's response
@@ -148,8 +176,8 @@ def submit_upstream(*, component: object, type_: str, title: str, detail: str = 
     `component` is required and checked first: a missing or unknown one is refused with
     the three values named, whatever the configuration, and nothing is sent."""
     component = check_component(component)
-    url = settings.upstream_feedback_url
-    reason = unconfigured_reason()
+    reason = unconfigured_reason()  # a blank URL is refused here, before any network call
+    url = _feedback_url()
     if reason:
         # Refuse before the POST: sending it would only collect the intake's 404, and the
         # caller must learn the report was not sent rather than that it "failed upstream".
@@ -184,6 +212,8 @@ def submit_upstream(*, component: object, type_: str, title: str, detail: str = 
     }
     if settings.upstream_feedback_token:
         payload["token"] = settings.upstream_feedback_token
+    # One attempt, no queue and no retry: a refusal or a silence goes straight back to the
+    # filer as "not sent" (see not_sent_message), never into a backlog that may drop it.
     resp = httpx.post(url, json=payload, timeout=10.0)
     resp.raise_for_status()
     return resp.json()

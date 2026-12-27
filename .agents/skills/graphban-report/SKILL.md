@@ -9,14 +9,17 @@ user-invocable: true
 
 # Report upstream
 
-Use `report_graphban_issue` for a defect or a missing feature in the product, not in the project you are building. A bug in the project you are building stays on that project's board.
+When you hit a defect in Graphban itself, Graphban Control, or the rules pack, or the user asks for a change to one of those, call `report_graphban_issue`.
+
+A bug in the project being built is not a Graphban bug. Do not file that here; it stays on that project's board.
 
 1. Name the `component`. It is one of three; a missing or unknown one is refused before anything is sent:
    - `grph`: Graphban.
    - `gbc`: Graphban Control.
    - `gbr`: the rules pack.
-2. Send a `title`, and a `detail` that says what happened or is wanted. For a bug, give the repro. Set `type` for a bug or a feature request; it defaults to `feedback`.
-3. Read the reply's `duplicates` before filing again. The intake dedupes on arrival.
+2. Set `type` to `bug` for a defect or `feature` for a change you want. Always set it; left out, it defaults to `feedback`.
+3. Send a `title`, and a `detail` that says what happened or is wanted. For a bug, give the repro.
+4. Read the reply's `duplicates` before filing again. The intake dedupes on arrival.
 
 Filing is a choice you make. A failed tool, a crash, or a hook firing does not file a report.
 

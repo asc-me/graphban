@@ -104,6 +104,11 @@ class FleetKeyIn(BaseModel):
     # registers only on that seat and makes only a reviewer's calls on that item.
     review_seat: str = ""
     item: str = ""
+    # GRPH-3109. An ARBITER key: the id of one review-only seat the asking credential
+    # minted, and the one decision wait (question) it recommends on. Both or neither;
+    # role must be `worker`. Not with `review_seat`.
+    arbiter_seat: str = ""
+    question: str = ""
 
 
 @router.get("/presence")
@@ -176,7 +181,8 @@ def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get
             db, user_id=user_id, project_id=body.project_id, role=body.role,
             wave=body.wave, label=body.label, also=body.also,
             session_id=session_id, asking_key=asking_key,
-            review_seat=body.review_seat, review_item=body.item)
+            review_seat=body.review_seat, review_item=body.item,
+            arbiter_seat=body.arbiter_seat, question=body.question)
     except ValueError as e:
         raise HTTPException(422, str(e))
     except fleet_svc.FleetMintRefused as e:
@@ -189,10 +195,12 @@ def mint_fleet_key(body: FleetKeyIn, request: Request, db: Session = Depends(get
     record(db, caller, action="mint_fleet_key", target_type="apikey",
            target_id=row.id, project_id=body.project_id,
            meta={"role": body.role, "wave": body.wave,
-                 **({"review_seat": row.review_seat_id} if row.review_seat_id else {})})
+                 **({"review_seat": row.review_seat_id} if row.review_seat_id else {}),
+                 **({"arbiter_seat": row.arbiter_seat_id} if row.arbiter_seat_id else {})})
     return {"id": row.id, "plaintext": plaintext, "role": body.role, "roles": row.roles or [],
             "wave": body.wave,
             "review_seat": row.review_seat_id, "item": body.item.strip() or None,
+            "arbiter_seat": row.arbiter_seat_id, "question": row.arbiter_question_id,
             "expires_at": row.expires_at, "prefix": row.prefix,
             "tool_tiers": row.tool_tiers or []}
 

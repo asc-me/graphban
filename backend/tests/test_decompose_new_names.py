@@ -9,6 +9,7 @@ Sabotage: in `decompose`, skip `separate_introduced` and leave every unplaced na
 the proposal. The GitHub-budget test goes red.
 """
 from app.services import prds as prd_svc
+from tests.decompose_call import decompose
 
 _SECTION = "Seeing the GitHub budget"
 
@@ -82,7 +83,7 @@ def test_a_name_the_section_introduces_is_not_a_blocker_and_a_cited_view_is_not_
                                          "body": _budget_body(hosts["id"])},
                       headers=auth).json()
     _graph(client, prd["id"])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     section = _section(dry)
     assert "placed none of" not in (section["blocker"] or ""), section["blocker"]
     assert "github_rate_limited" in section["introduced_names"], section["introduced_names"]
@@ -113,7 +114,7 @@ def test_a_call_to_an_unknown_existing_function_still_blocks(client, auth, monke
         "## Acceptance\n### Drain hook\n- the drain calls the hook it already has\n")
     prd = client.post("/api/prds", json={"title": "Hook", "body": body}, headers=auth).json()
     _graph(client, prd["id"])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     section = {p["section"]: p for p in dry["proposals"]}["Drain hook"]
     assert "missing_hook" in section["unresolved_nouns"], section["unresolved_nouns"]
     assert "missing_hook" not in section["introduced_names"], section["introduced_names"]
@@ -140,7 +141,7 @@ def test_a_done_item_cited_for_a_view_does_not_take_the_surface(client, auth, mo
                                          "body": _budget_body(hosts["id"])},
                       headers=auth).json()
     _graph(client, prd["id"])
-    dry = client.post(f"/api/prds/{prd['id']}/decompose", headers=auth).json()
+    dry = decompose(client, auth, prd["id"])
     section = _section(dry)
     assert section["depends_on_items"] == [], section["depends_on_items"]
     created = [e for e in section["touchpoint_evidence"]
