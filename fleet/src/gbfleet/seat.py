@@ -304,10 +304,14 @@ DECLARE = (
 #: that conflicted with the trunk, and a bandit finding CI's `scans_clean` failed. Each cost a
 #: review cycle and an attempt. The check runs here, while the child is alive, so it fixes them
 #: in the same pass; a gate after the child exits can only send the item back to `next`.
+#: GRPH-3208: it also runs the quick checks the repository declares in `.gbagent.toml`
+#: (stale committed files and the refusal ratchet were 12 of 34 red-CI returns). The brief
+#: names what it covers, so a child does not read a pass as the whole suite.
 PREREVIEW = (
     "Then run `gbfleet prereview` in your worktree: it checks your branch merges into the "
-    "fresh trunk and runs CI's bandit scan on the files you changed. Exit 1 names conflicted "
-    "files or findings: fix them, commit and rerun — do NOT move to review until it passes. "
+    "fresh trunk, then runs CI's bandit scan and each `[[prereview.check]]` in `.gbagent.toml` "
+    "for the files you changed — quick checks, not the full suites. Exit 1 names conflicts, "
+    "findings or a failing check: fix, commit, rerun — do NOT move to review until it passes. "
     "Exit 2 means a check could not run: say which in the item's evidence.\n"
 )
 

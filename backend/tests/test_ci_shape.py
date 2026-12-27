@@ -877,6 +877,23 @@ def test_the_gate_job_runs_where_the_ledger_is():
     )
 
 
+@pytest.mark.parametrize("path", [
+    "AGENTS.md", "CLAUDE.md", ".claude/skills/**", ".grok/skills/**", ".agents/skills/**",
+])
+def test_gbagent_instruction_changes_run_the_budget_test(path):
+    """GRPH-3201: gbagent reads these into its prompt and one fleet test holds the budget.
+    Without the filter entry the text outgrows it unseen and the next fleet PR goes red."""
+    jobs = _workflow()["jobs"]
+    step = next(s for s in jobs["changes"]["steps"] if s.get("id") == "filter")
+    assert path in yaml.safe_load(step["with"]["filters"])["instructions"]
+    assert jobs["changes"]["outputs"]["instructions"] == "${{ steps.filter.outputs.instructions }}"
+    job = jobs["fleet-instructions"]
+    assert "needs.changes.outputs.instructions == 'true'" in job["if"]
+    test_file = "tests/test_gbagent_project_instructions.py"
+    assert (REPO / "fleet" / test_file).is_file()
+    assert any(f"pytest -q {test_file}" in s.get("run", "") for s in job["steps"])
+
+
 def test_the_filter_job_is_gated_too():
     """Named separately because it is the one entry someone would call redundant.
 
