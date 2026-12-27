@@ -727,7 +727,7 @@ def test_clusters_load_the_open_items_once_and_without_their_bodies(db, monkeypa
     assert "items.evidence" not in loads[0] and "items.description" not in loads[0]
 
 
-@pytest.mark.parametrize("kw", [{}, {"repo": "github.com/acme/app"}])
+@pytest.mark.parametrize("kw", [{}, {"repo": "github.com/acme/app"}, {"status": ""}])
 def test_clusters_query_count_does_not_grow_with_open_items(db, monkeypatch, kw):
     """GRPH-3206. Deferring the bodies must not turn one slow select into one per row: the
     touch-area prediction reads a description, and so does nothing else. Nor does a held
@@ -735,7 +735,10 @@ def test_clusters_query_count_does_not_grow_with_open_items(db, monkeypatch, kw)
 
     Sabotage: delete the `load_whole` call in `_areas_for`; the count grows with the items
     that have no touchpoints. Drop `holders=` at `_occupy_review_globs`; it grows with the
-    held reviews. Call `builds_in` without the repos; the `repo` case grows with the items."""
+    held reviews. Call `builds_in` without the repos; the `repo` case grows with the items.
+
+    A blank status lists every item, done ones too, in a second light load: it is bounded
+    here as well, and `many > few > 0` fails if it answers an empty board."""
     _no_code_hits(monkeypatch)
     _, _, made = _mixed_project(db, 10, "small")
     _other_repo(db, made)
@@ -938,3 +941,54 @@ def test_the_tool_call_renders_the_same_keys(client, auth, db, monkeypatch):
         got = [c["items"] for c in _tool(client, key, args)["clusters"]]
         assert got == want and any(got), args
         assert all(k.split("-")[-1].isdigit() for ks in got for k in ks)
+
+
+@pytest.mark.parametrize("status", ["backlog", "next", "review", "in_progress", "done", ""])
+def test_a_status_scope_keeps_that_status_and_a_blank_one_keeps_every_item(
+        client, auth, db, monkeypatch, status):
+    """GRPH-3206. The status filter moved from the query into Python with the single load, and
+    no test read a member's status: the same-answer test above runs the same filter on both
+    of its sides. So the members are checked here against the rows themselves, at the service,
+    at the MCP tool and at the REST route. A blank status is no filter, as it is to
+    `list_items`: every item, done ones included. Compared to each row it answered nothing.
+
+    Sabotage: `pool = list(open_items)` for a named status (every open item comes back), or
+    drop `status and` from that branch (a blank status answers an empty board)."""
+    from app.models import Item
+
+    _no_code_hits(monkeypatch)
+    key = _tool_key(client, auth)
+    _, _, made = _mixed_project(db, 20, "status")
+    for it in made[5:9]:
+        db.get(Item, it.id).status = "next"
+    db.get(Item, made[9].id).status = "in_progress"
+    db.commit()
+    rows = db.query(Item).filter(Item.project_id == "core").all()
+    assert {"backlog", "next", "review", "in_progress", "done"} <= {r.status for r in rows}
+    at, keys = {r.id: r.status for r in rows}, {r.id: r.key for r in rows}
+    # The fixture's own rows are all startable but made[2], which waits on made[3]. The
+    # seeded rows beside them carry blockers of their own, so they are held to their status.
+    mine = {it.id for it in made} | {r.id for r in rows if r.title == "status done blocker"}
+    want = {i for i in mine if (not status or at[i] == status) and i != made[2].id}
+    assert want and (status or len(want) == len(mine) - 1)
+
+    def check(members, name=lambda i: i):
+        assert len(members) == len(set(members)), (status, members)
+        assert {m for m in members if m in {name(i) for i in mine}} == {name(i) for i in want}
+        said = {name(i): at[i] for i in at}
+        if status:
+            assert {said[m] for m in members} == {status}, "a member of another status"
+        else:
+            assert {said[m] for m in members} >= {"backlog", "next", "review", "in_progress",
+                                                  "done"}, "a blank status is no filter"
+
+    db.expunge_all()
+    check([i for c in collision.clusters_for_project(db, "core", status=status)
+           for i in c["items"]])
+    db.close()
+    check([k for c in _tool(client, key, {"status": status})["clusters"] for k in c["items"]],
+          name=keys.get)
+    r = client.get(f"/api/items/collision-clusters?project_id=core&status={status}",
+                   headers=auth)
+    assert r.status_code == 200, r.text
+    check([i for c in r.json()["clusters"] for i in c["items"]])

@@ -429,9 +429,12 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
     open_items = items_svc.list_items(db, project_id=project_id, open_only=True, light=True)
     if status is None:
         pool = list(open_items)
-    elif status != "done":
+    elif status and status != "done":
         pool = [it for it in open_items if it.status == status]
     else:
+        # The two answers the open items cannot give. `done` is not among them. A blank
+        # status is no filter to `list_items`, so it answers every item, done ones included;
+        # compared to each item's status here it answered an empty board.
         pool = items_svc.list_items(db, project_id=project_id, status=status, light=True)
     # The two named readers of a body, filled in one statement per chunk rather than one lazy
     # select per row: `claimable` (a live claim's evidence, a line item's description) and a
