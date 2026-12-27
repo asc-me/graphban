@@ -120,6 +120,108 @@ def test_a_local_branch_behind_the_red_head_is_charged(git_repo: Path, monkeypat
     assert _ci_attested([row], git_repo, set(), planner=planner) == ([], [], [row])
 
 
+# --- a drain in another clone (GRPH-3199) ------------------------------------------------
+#
+# The incident (GRPH-3196): two hosts drained the same line. CI failed at 7b9974090, gbfleet
+# on one host merged origin/main (5ecad469e) and the builder moved the item to review before
+# that merge was pushed. A drain whose clone has no such commit has no newer tip to read, so
+# the guard above found nothing and 7b9974090's red was charged to 5ecad469e. The item's
+# evidence already named 5ecad469e.
+#
+# Sabotage: make `_recorded_head_past` return "" and the three `other_clone` wait tests fail.
+
+RED = "7b997409047e523d7838432f644e819944056f0f"
+REWORK = "5ecad469e39d22b51b20c8bb2afe48efe1e659a3"
+
+
+def _note(text: str) -> dict:
+    return {"kind": "note", "detail": text}
+
+
+def _red_att(commit: str) -> dict:
+    return _att([{"name": "suite_green", "passed": False,
+                  "detail": "failing jobs: backend-postgres; run 1"}], commit=commit)
+
+
+BUILT = _note(f"gbfleet: committed {RED} on `gb/x` by GRPH-A1")
+MERGED = _note("gbfleet: `gb/x`: merged origin/main@a8dd208f6369 into gb/x before resuming; "
+               f"gbfleet: head is {REWORK}")
+HANDED = _note(f"gbfleet: committed {REWORK} on `gb/x` by GRPH-A2")
+
+
+def _gate(repo: Path, monkeypatch, row: dict, verdict: tuple):
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: verdict)
+    seen = _quiet(monkeypatch)
+    planner = _Planner()
+    return _ci_attested([row], repo, set(), planner=planner), planner.calls, seen
+
+
+def test_other_clone_waits_for_the_rework_the_item_records(git_repo: Path, monkeypatch):
+    for evidence in ((BUILT, _red_att(RED), MERGED, HANDED), (_red_att(RED), MERGED),
+                     (BUILT, HANDED)):
+        row = {**_row(RED, *evidence), "bounce_reason": OLD_BOUNCE}
+        split, calls, seen = _gate(git_repo, monkeypatch, row, ("red", RED, "CI"))
+        assert split == ([], [row], []) and calls == []
+        assert seen[0][0] == "review_waits_on_ci" and seen[0][1]["commit"] == REWORK
+
+
+def test_other_clone_with_a_ledger_red_waits_for_the_recorded_rework(
+        git_repo: Path, monkeypatch):
+    row = _row(RED, BUILT, _red_att(RED), MERGED, HANDED)
+    split, calls, _seen = _gate(git_repo, monkeypatch, row, ("green", RED, ""))
+    assert split == ([], [row], []) and calls == []
+
+
+def test_other_clone_left_at_the_red_head_waits_for_the_recorded_rework(
+        git_repo: Path, monkeypatch):
+    """The clone fetched the branch before the rework: its tip IS the red head."""
+    _git(git_repo, "checkout", "-qb", "gb/x")
+    red = _commit(git_repo, "first.py", "the head CI failed at")
+    row = _row(red, _note(f"gbfleet: committed {red} on `gb/x` by GRPH-A1"), MERGED)
+    split, calls, _seen = _gate(git_repo, monkeypatch, row, ("red", red, "CI"))
+    assert split == ([], [row], []) and calls == []
+
+
+def test_a_red_on_the_newest_recorded_head_is_charged_with_both_heads_named(
+        git_repo: Path, monkeypatch):
+    row = {**_row(REWORK, BUILT, _red_att(RED), MERGED, HANDED), "bounce_reason": OLD_BOUNCE}
+    split, calls, _seen = _gate(git_repo, monkeypatch, row, ("red", REWORK, "CI"))
+    assert split == ([], [], [row])
+    (_tool, args), = calls
+    note = args["evidence"][0]["detail"]
+    assert f"CI red at {REWORK[:12]}" in note
+    assert ("branch tip not in this clone, "
+            f"newest head recorded on the item {REWORK[:12]}") in note
+
+
+def test_the_hold_note_names_the_tip_it_was_compared_with(git_repo: Path, monkeypatch):
+    _old, new = _branch(git_repo)
+    row = {**_row(new), "bounce_reason": OLD_BOUNCE}
+    _split, calls, _seen = _gate(git_repo, monkeypatch, row, ("red", new, "CI"))
+    note = calls[0][1]["evidence"][0]["detail"]
+    assert f"CI red at {new[:12]}" in note and f"branch tip {new[:12]}" in note
+
+
+def test_a_red_head_pushed_after_the_newest_recorded_one_is_charged(
+        git_repo: Path, monkeypatch):
+    """A head nothing recorded, or one CI judged after the last note, is a newer push. A
+    later note that repeats the older head does not make it newer."""
+    pushed = "c" * 40
+    for evidence in ((BUILT,), (BUILT, _red_att(pushed)), (BUILT, _red_att(pushed), BUILT)):
+        row = _row(pushed, *evidence)
+        split, calls, _seen = _gate(git_repo, monkeypatch, row, ("red", pushed, "CI"))
+        assert split == ([], [], [row]) and calls[-1][0] == "bounce"
+
+
+def test_ancestry_decides_over_the_record_when_this_clone_has_both(
+        git_repo: Path, monkeypatch):
+    """The item recorded the parent last, but the red head descends from it."""
+    old, new = _branch(git_repo)
+    row = _row(new, _red_att(new), _note(f"gbfleet: head is {old}"))
+    split, _calls, _seen = _gate(git_repo, monkeypatch, row, ("red", new, "CI"))
+    assert split == ([], [], [row])
+
+
 # --- the respawn after a hold is not presented as the old bounce ------------------------
 #
 # A bounce is not evidence and evidence rows carry no time, so the hold note itself says

@@ -368,6 +368,10 @@ def propose(db: Session, *, project_id: str, proposer_kind: str, proposer: str, 
         if open_p.params == new_params:
             have = list(open_p.citations or [])
             open_p.citations = have + [c for c in cites if c not in have]
+            # The first reason stays; a proposal filed without one takes the later one, since
+            # the person deciding reads it on the card.
+            if kind != "new_rule" and why and not (open_p.draft or {}).get("why"):
+                open_p.draft = {**(open_p.draft or {}), "why": why}
             db.commit()
             return open_p, True
     row = RuleProposal(project_id=project_id, kind=kind, rule_id=rule_id, primitive=primitive,
