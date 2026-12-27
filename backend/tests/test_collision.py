@@ -650,6 +650,9 @@ def _open_item_loads(seen: list[str]) -> list[str]:
             and re.search(r"items\.status != ", s) and "items.id IN" not in s]
 
 
+_AGENT_NUMBERS = __import__("itertools").count()
+
+
 def _mixed_project(db, n: int, tag: str):
     """`n` ready items of every shape `clusters_for_project` treats apart: PRD items, a line
     fix, an item in review, a held reservation, a blocked dependent, a done blocker."""
@@ -684,7 +687,8 @@ def _mixed_project(db, n: int, tag: str):
     db.get(Item, done.id).status = "done"  # the row, not the attested path to done
     db.commit()
     links_svc.create_link(db, a=made[4].id, b=done.id, type_="dependency", project_id="core")
-    agent = Agent(id=f"CORE-A{tag}", project_id="core", number=3206 + len(tag),
+    # One number per tag: (project, number) is unique, and Postgres enforces it.
+    agent = Agent(id=f"CORE-A{tag}", project_id="core", number=32060 + next(_AGENT_NUMBERS),
                   label=tag, active_role="worker")
     db.add(agent)
     db.commit()
