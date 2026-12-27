@@ -376,11 +376,14 @@ gban scan --dry-run
 gban scan [--sha <sha>] [--repo DIR]
 ```
 
-Runs the installed deterministic scanners at a commit and records each result with `record_scan`, so the Stack page's security, dead-code and refactor cells stop reading `never_scanned`. Stdlib only; a project-write API key, like `gban code map`.
+Runs the installed deterministic scanners at a commit and records each result with `record_scan`, so the Stack page's security, dead-code, refactor, secrets, inventory, config and branch-protection cells stop reading `never_scanned`. gban bundles no scanner: install the ones you need. Stdlib only; a project-write API key, like `gban code map`.
 
 - Target: `--sha`, default origin's default branch after a fetch. Scans run in a temporary `git worktree add --detach`, removed afterwards (also on failure). No clone and no install.
 - Components: the paths the server keys its cells on (read from `scans_due`).
 - Per component, installed scanners only: `pip-audit` and `bandit` (security) and `vulture` (dead code) and `radon cc` (refactor) for Python; `pnpm audit` (security, recorded as `npm-audit` like CI, reads the lockfile) for a pnpm component. `pip-audit` audits the component, never gban's own environment: with a `uv.lock` it audits `uv export --frozen` output (`--disable-pip --no-deps`, so `uv` must be installed or the row is `tool_missing`), otherwise the project in local-project mode (`pip-audit .`); `knip` (dead code) for TS/JS from `node_modules/.bin`, so it is `tool_missing` without node_modules. knip unused exports and types are one rollup finding each, with `kind` and `count`.
+- Also per component: `npm audit` for a `package-lock.json` component; `osv-scanner` (dependency audit) and `semgrep` (static security) for yarn, JVM, Rust, PHP, Ruby, Go and .NET components; `staticcheck` (dead code) for Go; `lizard` (refactor, recorded as `complexity`) for JS/TS, JVM, Go, Rust, PHP, Ruby and .NET.
+- Once for the whole repository (the `.` cell): `gitleaks` (secrets, 8.19 or later), `syft` (inventory, 1.0 or later) and `checkov` (config, 3 or later).
+- Branch protection, also once for the repository, is read by the box with its own GitHub credential and needs no local tool. A box too old to serve the reader gets a `tool_missing` row.
 - A tool that is not installed is recorded `tool_missing`. A crash, unreadable output or a timeout (`--timeout`, default 600s per scanner) is `incomplete`. Only a scanner that finished is `complete`, and only a finished one with no findings is clean.
 - Each row is independent: no rollback when a later scanner fails.
 - `--dry-run` prints component, scanner and whether it is installed, and records nothing.

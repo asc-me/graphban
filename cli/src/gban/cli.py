@@ -359,10 +359,16 @@ def _parser() -> argparse.ArgumentParser:
 
     scan_cmd = sub.add_parser(
         "scan", help="run the installed code-health scanners at a sha and record them",
-        description=("Runs pip-audit, bandit, pnpm audit, vulture, knip and radon in a temporary "
-                     "worktree at --sha (default: origin's default branch after a fetch), per Stack "
-                     "component, and records each result. A missing tool is recorded tool_missing, a "
-                     "crash or timeout incomplete; neither is ever clean."))
+        description=("Runs the installed scanners in a temporary worktree at --sha (default: "
+                     "origin's default branch after a fetch) and records each result. Install the "
+                     "tools you need; gban bundles none. Per Stack component, by what the component "
+                     "holds: pip-audit (with uv for a uv.lock), bandit, pnpm audit, npm audit, "
+                     "osv-scanner, semgrep, vulture, knip (from the component's node_modules), "
+                     "staticcheck, radon and lizard. Once for the whole repository: gitleaks "
+                     "(secrets), syft (inventory) and checkov (config). Branch protection is also "
+                     "once for the repository, but it is read by the box with its own GitHub "
+                     "credential and needs no local tool. A missing tool is recorded tool_missing, "
+                     "a crash or timeout incomplete; neither is ever clean."))
     scan_cmd.add_argument("--sha", default=None, help="commit to scan (default: origin's default branch)")
     scan_cmd.add_argument("--repo", default=None,
                           help="repository to scan (default: the git checkout of the current directory)")

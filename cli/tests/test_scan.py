@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -1784,3 +1785,23 @@ def test_gradle_without_lockfile_runs_semgrep_and_lizard_and_its_dependency_row_
     assert dep["result"] not in ("complete", "tool_missing")
     assert dep["findings"] and "gradle.lockfile" in dep["note"]
     assert _merged(srv.records)["security"] == "not_clean"
+
+
+def test_scan_help_names_every_scanner_the_command_runs(monkeypatch, capsys):
+    """GRPH-3192: the help is a fixed string, so compare it with what `run_scan` can run."""
+    monkeypatch.setenv("COLUMNS", "10000")  # no wrapping, so no name is split across lines
+    with pytest.raises(SystemExit) as exc:
+        main(["scan", "--help"])
+    assert exc.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    # Per-component tools come from the table; a package manager's row is its `audit` subcommand.
+    names = {f"{sc.binary} audit" if sc.binary in ("pnpm", "npm") else sc.binary
+             for sc in scan.SCANNERS}
+    # Whole-repository scanners are the `scan_*` modules scan.py imports, so a new one is covered.
+    names |= {mod.SCANNER_ID.replace("_", " ") for attr, mod in vars(scan).items()
+              if attr.startswith("scan_") and hasattr(mod, "SCANNER_ID")}
+    assert {"gitleaks", "syft", "checkov", "branch protection"} <= names
+    missing = sorted(n for n in names
+                     if not re.search(rf"(?<![\w-]){re.escape(n)}(?![\w-])", text, re.IGNORECASE))
+    assert not missing, f"gban scan --help does not name: {', '.join(missing)}"
+    assert "read by the box" in text
