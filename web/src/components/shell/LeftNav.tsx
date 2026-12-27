@@ -25,10 +25,10 @@ import { formatCount } from "@/lib/format";
  * `review_unsigned` from `GET /projects/{id}/waiting-on-you` (GRPH-2342) — the items in review
  * that a sign-off moves on, which `/counts` does not carry.
  */
-type BadgeCounts = Partial<ShellCounts> & { review_unsigned?: number };
+type BadgeCounts = Partial<ShellCounts> & { review_unsigned?: number; rule_proposals?: number };
 /** The field each page's badge restates. */
 type CountKey = Extract<keyof BadgeCounts,
-  "triage_waiting" | "agents_online" | "live_agents" | "memory_to_review" | "review" | "review_unsigned">;
+  "triage_waiting" | "agents_online" | "live_agents" | "memory_to_review" | "review" | "review_unsigned" | "rule_proposals">;
 type Page = {
   view: string;
   icon: React.ReactNode;
@@ -65,8 +65,10 @@ type Page = {
  *
  * Review-unsigned sits on Tracker, whose Review column those items are in — the same place
  * Home's "Waiting on you" entry links to. It is the only number Tracker carries.
+ *
+ * Rules counts open recommendations: an agent files them, and only a person decides them.
  */
-export const NUMERIC_BADGE_PAGES: readonly string[] = ["triage", "tracker", "memory"];
+export const NUMERIC_BADGE_PAGES: readonly string[] = ["triage", "tracker", "rules", "memory"];
 /** What the sidebar's counts read asks for beyond the plain read: Triage's number. */
 const SHELL_COUNTS: readonly CountsInclude[] = ["triage_waiting"];
 type Section = "plan" | "build" | "observe";
@@ -94,7 +96,7 @@ export const SECTIONS: SectionDef[] = [
       { view: "links", icon: <LinkIcon size={15} />, label: "Links", desc: "Typed relations between items and requests" },
       { view: "code", icon: <Workflow size={15} />, label: "Code graph", desc: "Modules, files and symbols agents changed" },
       { view: "stack", icon: <Layers size={15} />, label: "Stack", desc: "Languages, frameworks and services" },
-      { view: "rules", icon: <GitBranch size={15} />, label: "Rules", desc: "What may move work, and what holds each rule" },
+      { view: "rules", icon: <GitBranch size={15} />, label: "Rules", desc: "What may move work, and what holds each rule", count: "rule_proposals", measure: "rule recommendations to decide", measureOne: "rule recommendation to decide" },
       { view: "mcp-tools", icon: <Plug size={15} />, label: "MCP Tools", desc: "How agents connect and call tools", hostedOnly: true },
       { view: "fleet", icon: <Users size={15} />, label: "Fleet", desc: "Who works here and what they spawn as" },
       { view: "outposts", icon: <Server size={15} />, label: "Outposts", desc: "Machines your agents run on" },
@@ -183,6 +185,12 @@ export function withReviewUnsigned(counts: BadgeCounts | undefined, reviewUnsign
   return { ...(counts ?? {}), review_unsigned: reviewUnsigned };
 }
 
+/** The same read's `rule_proposals`. An older server does not send it: no number, never a 0. */
+export function withRuleProposals(counts: BadgeCounts | undefined, open: number | undefined): BadgeCounts | undefined {
+  if (typeof open !== "number") return counts;
+  return { ...(counts ?? {}), rule_proposals: open };
+}
+
 /**
  * The sidebar's counts, with `agents_online` restated from the page on screen when that page
  * shows its own online number (GRPH-2209). Live polls its own read on its own clock, and
@@ -228,7 +236,10 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
   // so the two cannot show different numbers. A failed read shows no number, never a 0.
   const waitQ = useWaitingOnYou(activeId);
   const reviewUnsigned = waitQ.isError ? undefined : waitQ.data?.review_unsigned;
-  const counts = withReviewUnsigned(withPageOnline(shellCounts, pageOnline), reviewUnsigned);
+  const counts = withRuleProposals(
+    withReviewUnsigned(withPageOnline(shellCounts, pageOnline), reviewUnsigned),
+    waitQ.isError ? undefined : waitQ.data?.rule_proposals,
+  );
   const { data: orgs = [] } = useOrgs(hosted);
   const org = hosted ? (orgs[0] ?? null) : null;
   const canAdminister = org?.role === "owner" || org?.role === "admin";

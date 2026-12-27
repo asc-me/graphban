@@ -197,16 +197,32 @@ describe("GRPH-1151 badge counts", { timeout: 20_000 }, () => {
 });
 
 describe("GRPH-2326 badges ask for action", { timeout: 20_000 }, () => {
-  it("allow-lists only Triage, Memory and review-unsigned for numbers; every other entry has none", async () => {
+  it("allow-lists only Triage, Memory, review-unsigned and Rules for numbers; every other entry has none", async () => {
     const { SECTIONS, NUMERIC_BADGE_PAGES } = await import("@/components/shell/LeftNav");
     const pages = SECTIONS.flatMap((s) => s.pages).filter((p) => p.count);
     const numeric = pages.map((p) => p.view).sort();
     expect(numeric).toEqual([...NUMERIC_BADGE_PAGES].sort());
-    expect(numeric).toEqual(["memory", "tracker", "triage"]);
-    // The three measures, one each: Tracker's number is review-unsigned and nothing else.
+    expect(numeric).toEqual(["memory", "rules", "tracker", "triage"]);
+    // The four measures, one each: Tracker's number is review-unsigned and nothing else.
     expect(Object.fromEntries(pages.map((p) => [p.view, p.count]))).toEqual({
-      triage: "triage_waiting", tracker: "review_unsigned", memory: "memory_to_review",
+      triage: "triage_waiting", tracker: "review_unsigned", memory: "memory_to_review", rules: "rule_proposals",
     });
+  });
+
+  it("counts open rule recommendations on Rules, and shows no number when the server sends none", async () => {
+    const user = userEvent.setup();
+    counts.mockResolvedValue(COUNTS);
+    waitingOnYou.mockResolvedValue({ ...waiting(), rule_proposals: 2 });
+    const first = wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    await shownBadge("Tracker");
+    const badge = within(await fold(user, "Build")).getByRole("link", { name: /Rules/ }).querySelector("[data-badge]")!;
+    expect(badge).toHaveTextContent(/^2$/);
+    expect(badge.getAttribute("title")).toBe("2 rule recommendations to decide");
+    first.unmount();
+    waitingOnYou.mockResolvedValue(waiting());
+    wrap(<LeftNav hosted />, "/p/CORE/tracker");
+    await shownBadge("Tracker");
+    expect(within(await fold(user, "Build")).getByRole("link", { name: /Rules/ }).querySelector("[data-badge]")).toBeNull();
   });
 
   it("shows no review-unsigned number when that read fails, while the other badges still show", async () => {

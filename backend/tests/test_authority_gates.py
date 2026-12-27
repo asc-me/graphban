@@ -164,7 +164,7 @@ def test_the_mcp_tool_surface_is_an_explicit_allowlist(client):
         # keeps that a person's REST request, so no agent can switch off a rule reviewing it.
         "get_rule_toggles",
         # P91 S3 (GRPH-1775). QUALITY: files a cited suggestion; nothing adopts it
-        # (rules.person_adopts), and the server refuses an agent's loosening.
+        # (rules.person_adopts), and a loosening is flagged and adopted alone.
         "propose_rule",
         # GRPH-1856. QUALITY: a planner opens a scratch-project bench run and posts a baseline
         # record; neither touches the source project or a grid rate.

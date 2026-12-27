@@ -5390,7 +5390,8 @@ class CustomRule(Base):
 class RuleProposal(Base):
     """A suggested rule change, cited and direction-checked (GRPH-1775 / P91 D2).
 
-    `kind` is `new_rule` | `turn_on` | `tighten`; turning a rule off is never a proposal. `rule_id`
+    `kind` is `new_rule` | `turn_on` | `tighten` | `change` (a param change that loosens, or whose
+    direction is `unranked`); turning a rule off is never a proposal. `rule_id`
     is the rule it targets (`custom.<slug>` for a new one). `direction` and `loosens` are computed
     by `rule_pack.direction` against the rule's resolved value, never taken from the proposer.
     `proposer_kind` is `agent` | `person` | `import`. `status` is `open` | `adopted` |

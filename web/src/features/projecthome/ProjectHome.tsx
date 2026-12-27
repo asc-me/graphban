@@ -333,6 +333,7 @@ function WaitingOnYouRow({
   const [open, setOpen] = useState(false);
   const data = waitingOn.data;
   const review = num(data !== undefined, data?.review_unsigned);
+  const rules = num(data?.rule_proposals !== undefined, data?.rule_proposals);
   const stalled = data?.stalled_drains;
   const silent = stalled !== undefined && stalled.count === null;
   const drains = stalled?.drains ?? [];
@@ -340,6 +341,7 @@ function WaitingOnYouRow({
   const entries: { id: string; label: string; value: number | null; href: string; text?: string }[] = [
     { id: "triage", label: "Waiting in Triage", value: triage, href: to("triage") },
     { id: "review", label: "Review unsigned", value: review, href: to("tracker") },
+    { id: "rules", label: "Rules to decide", value: rules, href: to("rules?proposals=open") },
     { id: "stalled", label: "Stalled drains", value: stalledCount, href: to("runs"),
       text: silent ? WATCHER_SILENT : undefined },
     { id: "memory", label: "Memory to decide", value: memory, href: to("memory") },
@@ -347,9 +349,9 @@ function WaitingOnYouRow({
   return (
     <section data-testid="waiting-on-you" aria-labelledby="waiting-on-you-h" className="mt-4">
       <h2 id="waiting-on-you-h" className="mb-2 text-[13.5px] font-semibold tracking-[-0.2px]">Waiting on you</h2>
-      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[13px] border border-line bg-line lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[13px] border border-line bg-line lg:grid-cols-5">
         {entries.map((e) => (
-          <div key={e.id} data-testid={`waiting-${e.id}`} className="bg-surface px-3.5 py-3">
+          <div key={e.id} data-testid={`waiting-${e.id}`} className="bg-surface px-3.5 py-3 last:col-span-2 lg:last:col-span-1">
             <Link to={e.href} className="block font-mono text-[10px] uppercase tracking-[0.07em] text-faint-2 transition-colors hover:text-fg">
               {e.label} →
             </Link>

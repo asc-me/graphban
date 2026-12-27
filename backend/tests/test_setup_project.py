@@ -16,10 +16,11 @@ def _sc(client, key, tool, args=None):
         headers={"X-API-Key": key}).json()["result"]["structuredContent"]
 
 
-def test_setup_project_lists_the_four_v1_steps(client, auth):
+def test_setup_project_lists_its_steps_in_order(client, auth):
     r = _sc(client, _key(client, auth, "core"), "setup_project")
     assert [s["name"] for s in r["steps"]] == [
-        "Confirm the project", "Build the code graph", "Load memories", "Propose work items"]
+        "Confirm the project", "Build the code graph", "Load memories", "Propose work items",
+        "Recommend rules"]
     assert r["project_id"] == "core"
     # sources are surfaced + extensible per D2
     assert "AGENTS.md" in r["steps"][2]["sources"]
@@ -73,7 +74,7 @@ def _api_steps(client, auth, pid):
 def test_checklist_has_steps_zero_to_four_with_server_state_statuses(client, auth):
     proj = client.post("/api/projects", json={"name": "Fresh2"}, headers=auth).json()
     body = _api_steps(client, auth, proj["id"])
-    assert [s["step"] for s in body["steps"]] == [0, 1, 2, 3, 4, 5]
+    assert [s["step"] for s in body["steps"]] == [0, 1, 2, 3, 4, 5, 6]
     assert {s["status"] for s in body["steps"]} == {"pending"}
 
 
@@ -94,7 +95,7 @@ def _assert_shared_steps_agree(client, auth, key, pid):
     dialog = {s["step"]: (s["name"], s["status"]) for s in _api_steps(client, auth, pid)["steps"]}
     agent = {s["step"]: (s["name"], s["status"]) for s in _sc(client, key, "setup_project")["steps"]}
     shared = set(dialog) & set(agent)
-    assert shared == {1, 2, 3, 4}, f"shared steps changed: {sorted(shared)}"
+    assert shared == {1, 2, 3, 4, 6}, f"shared steps changed: {sorted(shared)}"
     diff = {k: (dialog[k], agent[k]) for k in shared if dialog[k] != agent[k]}
     assert not diff, f"dialog and setup_project disagree: {diff}"
     return dialog
@@ -314,3 +315,41 @@ def test_most_nodes_at_the_latest_revision_is_done(client, auth, db):
     agent, dialog = _graph_step(client, auth, pid)
     assert agent["status"] == "done" and dialog["status"] == "done"
     assert agent["detail"] == "4 nodes, 3 at revision bbb222."
+
+
+# ---- step ⑥: recommend rules --------------------------------------------------------------
+
+def _rules_step(client, key):
+    out = _sc(client, key, "setup_project")
+    return next(s for s in out["steps"] if s["step"] == 6), out
+
+
+def test_the_rules_step_is_pending_until_something_is_recommended(client, auth):
+    pid = client.post("/api/projects", json={"name": "Policies"}, headers=auth).json()["id"]
+    key = _key(client, auth, pid)
+    step, _ = _rules_step(client, key)
+    assert step["status"] == "pending" and "graphban-rules-recommend" in step["how"]
+    assert any("Confluence" in s for s in step["sources"]) and any("lockfiles" in s for s in step["sources"])
+    # a policy page is a citable source
+    filed = _sc(client, key, "propose_rule", {
+        "kind": "guidance",
+        "draft": {"stage": "Build", "label": "secrets", "text": "No secrets in the repo."},
+        "citations": [{"kind": "url", "ref": "https://acme.atlassian.net/wiki/x/1"}]})
+    assert filed["review_at"].endswith("/rules?proposals=open")
+    step, _ = _rules_step(client, key)
+    assert step["status"] == "done" and step["detail"] == "1 recommended, 1 waiting for a person."
+    assert step["review_at"] == filed["review_at"]
+    waiting = client.get(f"/api/projects/{pid}/waiting-on-you", headers=auth).json()
+    assert waiting["rule_proposals"] == 1
+    client.post(f"/api/projects/{pid}/rules/guidance/{filed['id']}/adopt", headers=auth)
+    waiting = client.get(f"/api/projects/{pid}/waiting-on-you", headers=auth).json()
+    assert waiting["rule_proposals"] == 0
+
+
+@pytest.mark.parametrize("established,complete", [(None, False), ("2026-01-01T00:00:00+00:00", True)])
+def test_missing_rules_hold_back_a_new_project_only(db, monkeypatch, established, complete):
+    from app.services import setup as svc
+    steps = [{"step": n, "status": "done"} for n in range(6)] + [{"step": 6, "status": "pending"}]
+    monkeypatch.setattr(svc, "checklist", lambda *a, **k: {
+        "steps": steps, "established_at": established})
+    assert svc.agent_view(db, "core")["complete"] is complete

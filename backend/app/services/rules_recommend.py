@@ -420,7 +420,7 @@ def _held_values(db: Session, findings: list[ImportFinding]) -> tuple[dict, list
                               "title": (p.draft or {}).get("title") or p.rule_id,
                               "params": p.params or {}, "level_value": None,
                               "citations": [_cite_of(f)]})
-        elif p.rule_id and p.kind in ("turn_on", "tighten"):
+        elif p.rule_id and p.kind in ("turn_on", "tighten", "change"):
             by_rule.setdefault(p.rule_id, []).append((f, p))
     held: dict[str, dict] = {}
     conflicts: list[dict] = []

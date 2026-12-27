@@ -2340,6 +2340,7 @@ class RuleProposalOut(BaseModel):
     proposed: dict | None = None
     change: str | None = None
     effect: str | None = None
+    why: str | None = None
     created_at: datetime
     decided_by: str | None = None
     decided_reason: str | None = None
