@@ -567,20 +567,66 @@ def test_the_linux_fallback_reads_the_start_time_from_proc(monkeypatch):
     assert mine and mine.startswith("proc:") and mine == watcher._start_token(os.getpid())
 
 
-def test_a_key_the_server_refuses_by_rule_is_recorded_and_stops_after_the_tries(tmp_path):
-    """GRPH-3214: a 403 on the arbiter key is recorded as a failed start with its reason, so the
-    person sees it on the question and the watcher stops minting a seat for it."""
+def test_a_key_the_server_refuses_by_rule_mints_no_further_seat_for_that_version(tmp_path):
+    """GRPH-3214: a 403 on the arbiter key is recorded once as a failed start with its reason,
+    so the person sees it on the question, and no later cycle mints another seat for that
+    question version. A new version of the question is tried again."""
+    from gbfleet.client import ObservationRefused
+
+    server = FakeServer(wanted=("GRPH-1",))
+    calls: list[tuple[str, str]] = []
+    version = {"v": "v1"}
+    real = server.arbiter
+
+    def arbiter():
+        got = real()
+        for row in got["wanted"]:
+            row["question_version"] = version["v"]
+        return got
+    server.arbiter = arbiter
+
+    def start(wait, n, v=""):
+        calls.append((wait, v))
+        raise ObservationRefused("/api/fleet/keys: HTTP 403: a key never out-ranks the key "
+                                 "that minted it", status=403)
+    for _ in range(5):
+        watcher.cycle_rulings(server, directory=tmp_path, start=start, log=lambda _l: None)
+    assert calls == [("GRPH-1", "v1")]
+    assert [r["ended"] for r in server.recorded] == ["failed_to_start"]
+    assert "out-ranks" in server.recorded[0]["detail"]
+    # The question changed: one more start on the new version, and only one.
+    version["v"] = "v2"
+    for _ in range(3):
+        watcher.cycle_rulings(server, directory=tmp_path, start=start, log=lambda _l: None)
+    assert calls == [("GRPH-1", "v1"), ("GRPH-1", "v2")]
+
+
+def test_a_failure_that_is_not_a_rule_refusal_is_tried_again(tmp_path):
     from gbfleet.client import ObservationRefused
 
     server = FakeServer(wanted=("GRPH-1",))
     calls: list[str] = []
 
-    def start(wait, n, version=""):
+    def start(wait, n, v=""):
         calls.append(wait)
-        raise ObservationRefused("/api/fleet/keys: HTTP 403: a key never out-ranks the key "
-                                 "that minted it", status=403)
-    for _ in range(5):
+        raise ObservationRefused("/api/fleet/keys: HTTP 503", status=503)
+    for _ in range(3):
         watcher.cycle_rulings(server, directory=tmp_path, start=start, log=lambda _l: None)
-    assert calls == ["GRPH-1", "GRPH-1"]
-    assert [r["ended"] for r in server.recorded] == ["failed_to_start"] * 2
-    assert "out-ranks" in server.recorded[0]["detail"]
+    assert calls == ["GRPH-1"] * 3 and server.recorded == []
+
+
+def test_the_seat_of_a_refused_key_is_retired():
+    """GRPH-3214: `retire_arbiter_seat` revokes the one question's seat wave."""
+    calls: list[tuple[str, dict]] = []
+
+    class _C:
+        def call(self, tool, **kw):
+            calls.append((tool, kw))
+            if tool == "register_agent":
+                return {"agent_id": "GRPH-A1", "tools_off_limits": []}
+            return {"enrolment_code": "SEAT-1", "seat_id": "s1"}
+    m = watcher.Minter(_C(), label="t")
+    m.arbiter_seat("GRPH-9")
+    m.retire_arbiter_seat("GRPH-9")
+    minted, retired = calls[1][1]["wave"], calls[2]
+    assert retired == ("retire_wave", {"agent_id": "GRPH-A1", "wave": minted})

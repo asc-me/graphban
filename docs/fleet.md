@@ -518,9 +518,9 @@ once: it only recommends, and the person decides on the Triage page
   items, PRDs, published memory and related work in that project, and recommend on that
   question. The watcher's own key is removed from the child's environment. That key has the
   read and write scopes only, never `gate`, so a watcher whose own key has read and write can
-  mint it (GRPH-3214). A refused start is recorded on the question as a failed try with the
-  server's reason, and counts toward the two tries; the watcher does not mint a seat for it
-  every cycle.
+  mint it (GRPH-3214). When the server refuses that key, the watcher retires the seat it minted
+  for it, records the start on the question as a failed try with the server's reason, and
+  mints no further seat for that question until the question changes.
 - The review-seat key of `--on review-ready --allow-outside-review` is a worker key: the
   review child signs off, so it carries `gate`. That watcher needs a key with the `gate` scope;
   a read and write key is refused by `keys.fleet_mint_within_asking_key`.

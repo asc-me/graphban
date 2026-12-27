@@ -1582,6 +1582,29 @@ def _unsay(directory: Path, name: str) -> None:
     (directory / f".said-{name}").unlink(missing_ok=True)
 
 
+def _refused_path(directory: Path, wait: str) -> Path:
+    return directory / f".refused-{wait}"
+
+
+def _refused_on(directory: Path, wait: str) -> str | None:
+    """The question version whose arbiter key the server refused by rule, or None."""
+    try:
+        return _refused_path(directory, wait).read_text()
+    except OSError:
+        return None
+
+
+def _mark_refused(directory: Path, wait: str, version: str) -> None:
+    try:
+        _refused_path(directory, wait).write_text(version)
+    except OSError:
+        pass
+
+
+def _unmark_refused(directory: Path, wait: str) -> None:
+    _refused_path(directory, wait).unlink(missing_ok=True)
+
+
 def reap_arbiters(view: ArbiterView, directory: Path, *, now: Callable[[], float] = time.time,
                   limit: int = ARBITER_LIMIT,
                   kill: Callable[[int, str | None], None] = stop_arbiter,
@@ -1676,12 +1699,17 @@ def cycle_rulings(view: ArbiterView, *, directory: Path,
         if _arbiter_files(directory, wait)[0].exists():
             log(f"watcher: {wait} skipped: its arbiter is still running")
             continue
+        version = str(row.get("question_version") or "")
+        if _refused_on(directory, wait) == version:
+            # GRPH-3214. The server refused this question's key by rule on this version;
+            # asking again mints another seat and is refused again. Wait for a new version.
+            continue
         if (stop := gate()):
             log(f"watcher: {wait} waiting: {stop}")
             break
         n = len(row.get("tries") or []) + 1
         try:
-            start(wait, n, str(row.get("question_version") or ""))
+            start(wait, n, version)
         except ArbiterKeyUnsupported as exc:
             _log_once(directory, "unknown-key",
                       f"watcher: this box will not mint a key limited to one question ({exc}); "
@@ -1693,16 +1721,18 @@ def cycle_rulings(view: ArbiterView, *, directory: Path,
             log(f"watcher: {wait} could not start an arbiter: {exc}")
             if getattr(exc, "status", None) == 403:
                 # GRPH-3214. The server refused the key by rule, and asking again changes
-                # nothing: record the try as failed to start, with the reason. That is what
-                # the person sees on the question, and it counts against the tries so the
-                # watcher stops minting a seat for it every cycle.
+                # nothing. Mark the question's version refused, so no later cycle mints a
+                # seat for it until the version moves, and record the try as failed to start
+                # with the reason: that is what the person sees on the question.
+                _mark_refused(directory, wait, version)
                 try:
                     view.record(wait=wait, model="", ended="failed_to_start",
                                 detail=f"the arbiter could not start: {exc}"[:500],
-                                question_version=str(row.get("question_version") or ""))
+                                question_version=version)
                 except (OSError, ToolFailed, ObservationRefused) as why:
                     log(f"watcher: {wait} refusal not recorded: {why}")
             continue
+        _unmark_refused(directory, wait)
         _unsay(directory, "unknown-key")
         log(f"watcher: {wait} started arbiter try {n}")
         started.append(wait)
@@ -3094,6 +3124,13 @@ class Minter:
         if not code or not got.get("seat_id"):
             raise ToolFailed("mint_enrolment", "error", "no enrolment_code or seat_id returned")
         return str(code), str(got["seat_id"])
+
+    def retire_arbiter_seat(self, wait: str) -> None:
+        """Revoke the seat `arbiter_seat(wait)` minted when its key was refused (GRPH-3214), so
+        a refused start leaves no live seat behind. Its wave names this one question, and no
+        arbiter runs for it while a start is tried, so nothing else is on that wave."""
+        self.client.call("retire_wave", agent_id=self.register(),
+                         wave=f"{wave_tag(RULING_WANTED)}{wait}")
 
     def answer_seat(self, wait: str) -> tuple[str, str]:
         """`(code, seat_id)` of the seat one answer child runs on (GRPH-2309).
