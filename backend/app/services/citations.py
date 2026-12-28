@@ -130,7 +130,7 @@ def write_feedback(db: Session, project_id: str | None, body: str | None) -> dic
 STATE_ID = "box"
 BUILT = "built"
 NOT_BUILT = "not_built"
-SOURCE_KINDS = ("prd", "item", "preamble", "reference", "contract")
+SOURCE_KINDS = ("prd", "item", "preamble", "reference", "contract", "system_spec")
 
 log = logging.getLogger(__name__)
 
@@ -215,8 +215,8 @@ def record(db: Session, *, project_id: str, source_kind: str, source_id: str,
 
 
 def record_document(db: Session, doc) -> int | None:
-    """The citations of a preamble, reference or contract row, replacing its older versions'.
-    Other document kinds carry no citable body and are skipped."""
+    """The citations of a preamble, reference, contract or system-spec row, replacing its
+    older versions'. Other document kinds carry no citable body and are skipped."""
     from sqlalchemy import select
 
     from app.models import Document
@@ -233,11 +233,11 @@ def record_document(db: Session, doc) -> int | None:
                   body=body_text(doc), also_clear=older)
 
 
-_DOC_KINDS = ("preamble", "reference", "contract")
+_DOC_KINDS = ("preamble", "reference", "contract", "system_spec")
 
 
 def _document_identities(db: Session) -> list[tuple]:
-    """Every preamble, reference and contract identity: (project, kind, set, screen)."""
+    """Every preamble, reference, contract and system-spec identity: (project, kind, set, screen)."""
     from sqlalchemy import select
 
     from app.models import Document

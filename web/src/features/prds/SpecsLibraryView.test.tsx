@@ -160,6 +160,25 @@ describe("Specs PRD list (GRPH-2156)", () => {
   });
 });
 
+describe("Specs lists ideas under their own heading (GRPH-3257)", () => {
+  it("lists ideas apart from PRDs, with the word Idea on the row", async () => {
+    mocks.specLibrary.mockResolvedValue({
+      ...library(),
+      ideas: [{
+        kind: "system_spec", id: "DOC-idea", slug: "auth-flow", title: "Auth flow",
+        version: 1, content_hash: H("9"), status: "idea",
+      }],
+    });
+    show();
+    const ideas = await screen.findByRole("region", { name: /Ideas/ });
+    expect(within(ideas).getByTestId("specs-group-ideas-count")).toHaveTextContent("1");
+    const row = within(ideas).getByTestId("spec-row-idea-auth-flow");
+    expect(row).toHaveTextContent("Idea");
+    expect(row).toHaveTextContent("Auth flow");
+    expect(within(ideas).queryByText("Newest")).toBeNull();
+  });
+});
+
 describe("Specs lists reference documents and contracts (GRPH-2999)", () => {
   function withOthers(): SpecLibrary {
     return {

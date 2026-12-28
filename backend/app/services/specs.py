@@ -1,9 +1,10 @@
 """What Specs shows (GRPH-P66).
 
 `library` is the one list the Specs page reads (GRPH-1318): PRD rows, the preamble,
-design-set documents, and (GRPH-2997) reference documents and link contracts, with each PRD's sync fact and no document bodies. `prd_facts`,
+design-set documents, (GRPH-2997) reference documents and link contracts, and (GRPH-3257)
+ideas, with each PRD's sync fact and no document bodies. `prd_facts`,
 `preamble_view`, and `design_set_view` are the Spec reader (GRPH-1319), and `reference_view`
-is its read of one reference document (GRPH-2998). Every write goes
+is its read of one reference document or idea (GRPH-2998). Every write goes
 through the owning service (`prds`, `design_sets`, `documents`); nothing here writes.
 `sync_storage.status` may create an empty config row on its first read. That is the only
 side effect, and this module never runs a sync.
@@ -136,11 +137,14 @@ def reference_view(db: Session, project_id: str, doc_id: str) -> dict:
     search reads, and each row's `id` opens that version here.
     """
     doc = db.get(Document, doc_id)
-    if doc is None or doc.project_id != project_id or doc.kind != documents_svc.REFERENCE:
+    readable = (documents_svc.REFERENCE, documents_svc.SYSTEM_SPEC)
+    if doc is None or doc.project_id != project_id or doc.kind not in readable:
         raise errors.NotFound(f"reference document not found in this project: {doc_id}")
+    ident = Document.slug == doc.slug if doc.kind == documents_svc.SYSTEM_SPEC else (
+        Document.screen == doc.screen)
     rows = list(db.scalars(select(Document).where(
-        Document.project_id == project_id, Document.kind == documents_svc.REFERENCE,
-        Document.set_id == doc.set_id, Document.screen == doc.screen,
+        Document.project_id == project_id, Document.kind == doc.kind,
+        Document.set_id == doc.set_id, ident,
     ).order_by(Document.version)))
     newest = rows[-1].id if rows else doc.id
     return {
@@ -284,6 +288,7 @@ def library(db: Session, project_id: str) -> dict:
         "conflict_ids": [p["id"] for p in prd_rows if p["sync_state"] == "conflict"],
         "remote_prds": spec_pull.list_remote(db, project_id),
         "documents_other": _other_documents(db, project_id, prd_keys),
+        "ideas": _ideas(db, project_id),
     }
 
 
@@ -334,6 +339,28 @@ def _other_documents(db: Session, project_id: str, prd_keys: dict[str, str]) -> 
             "owner": doc.project_id == project_id,
         })
     return rows
+
+
+def _ideas(db: Session, project_id: str) -> list[dict]:
+    """Newest version of each system-spec idea (GRPH-3257). No bodies.
+
+    An idea has no PRD. Empty is `[]`: the project has none, not that nobody looked.
+    """
+    latest: dict[str, Document] = {}
+    for doc in db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == documents_svc.SYSTEM_SPEC,
+        Document.status == documents_svc.IDEA, Document.prd_id.is_(None),
+    ).order_by(Document.version)):
+        latest[doc.slug] = doc
+    return [{
+        "kind": "system_spec",
+        "id": doc.id,
+        "slug": doc.slug,
+        "title": doc.title,
+        "version": doc.version,
+        "content_hash": doc.content_hash,
+        "status": doc.status,
+    } for doc in sorted(latest.values(), key=lambda d: d.slug)]
 
 
 def search(db: Session, project_id: str, q: str, kinds: str | None = None,

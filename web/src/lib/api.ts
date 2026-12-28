@@ -2401,7 +2401,8 @@ export interface SpecLibraryPreamble {
  *  of this title, oldest first; `current` marks the newest and `id` opens that version. */
 export interface SpecReferenceDocument {
   id: string;
-  kind: "reference";
+  kind: "reference" | "system_spec";
+  slug?: string;
   title: string;
   version: number;
   content_hash: string;
@@ -2479,6 +2480,19 @@ export interface SpecLibrary {
   remote_prds?: SpecLibraryRemotePrd[];
   /** Reference documents and link contracts (GRPH-2997). Absent on an older box. */
   documents_other?: SpecLibraryOtherDocument[];
+  /** System-spec ideas: no PRD (GRPH-3257). Absent on an older box. Empty is none, not unread. */
+  ideas?: SpecLibraryIdea[];
+}
+
+/** One idea on the Specs list. No body. */
+export interface SpecLibraryIdea {
+  kind: "system_spec";
+  id: string;
+  slug: string;
+  title: string;
+  version: number;
+  content_hash: string;
+  status: string;
 }
 
 /** What `GET /specs/search` can be asked to search (GRPH-3000). `prd` is PRD baselines and

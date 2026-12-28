@@ -452,7 +452,9 @@ CORE_TOKENS = 9834  # GRPH-3113: -5, search_items also matches a question subjec
 # trimming its own description. CORE_TOKENS does not move. MEASURED_TOKENS 21168 -> 21169.
 # prd 3890 -> 3889 (GRPH-3189): `decompose_prd` states the piece `touchpoints` key form,
 # paid for by trimming the rest of its description. MEASURED_TOKENS does not grow.
-TIER_TOKENS = {"prd": 3889, "codegraph": 1819, "fleet": 2302, "misc": 3328}
+# prd 3889 -> 3883 (GRPH-3257): `put_document` gains `system_spec` and `slug`, paid by
+# trimming its description. CORE_TOKENS does not move.
+TIER_TOKENS = {"prd": 3883, "codegraph": 1819, "fleet": 2302, "misc": 3328}
 # misc 3329 -> 3328: `propose_rule` says a `change` may loosen, paid inside its description.
 # misc 3113 -> 3317 (GRPH-3107): `recommend_ruling`, the arbiter's recommendation.
 # misc 2975 -> 3114 (GRPH-3048): `request_review`. 3114 -> 3113 (GRPH-3049): `summary`, a

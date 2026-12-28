@@ -1657,17 +1657,18 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "put_document",
         "description": (
-            "Write the PREAMBLE (person only) or a non-governing REFERENCE doc (review, "
-            "analysis; agents may; same title = new version). Other kinds: design-set ops."
+            "PREAMBLE (person), REFERENCE, or SYSTEM_SPEC idea (slug). "
+            "Other kinds: design-set ops."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["preamble", "reference"]},
+                "kind": {"type": "string", "enum": ["preamble", "reference", "system_spec"]},
                 "prd_id": {"type": "string"},
                 "item_id": {"type": "string"},
                 "body": {"type": "string"},
                 "title": {"type": "string"},
+                "slug": {"type": "string"},
             },
             "required": ["kind", "body"],
         },
@@ -6454,16 +6455,18 @@ def tool_put_document(call: ToolCall) -> Any:
     # else the session's single live agent — so a seat that leaves out `agent_id` is still
     # a seat, and any `agent_id` at all is a seat's claim, never a person's.
     seat = _agent_for_call(db, key, args, session_id) or str(args.get("agent_id") or "").strip()
-    is_reference = str(args["kind"]) == documents_svc.REFERENCE
-    if seat and not is_reference:
+    kind = str(args["kind"])
+    agent_writable = kind in (documents_svc.REFERENCE, documents_svc.SYSTEM_SPEC)
+    if seat and not agent_writable:
         raise errors.Validation(
             "preamble rows are written by a person, not an agent seat",
             hint="call put_document with a human credential, outside a registered session")
     return documents_svc.put_document(
-        db, project_id=pid, kind=str(args["kind"]), body=str(args["body"]),
+        db, project_id=pid, kind=kind, body=str(args["body"]),
         prd_id=str(args.get("prd_id") or "") or None, title=str(args.get("title") or ""),
         item_id=str(args.get("item_id") or "") or None,
-        created_by=fleet_svc.caller_identity(seat if is_reference else "", key),
+        slug=str(args.get("slug") or ""),
+        created_by=fleet_svc.caller_identity(seat if agent_writable else "", key),
     )
 
 

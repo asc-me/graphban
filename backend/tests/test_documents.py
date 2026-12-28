@@ -621,3 +621,67 @@ def test_prose_and_two_diagrams_resolve_in_one_request(client, auth, db, pid, mo
     assert [r["status"] for r in rows] == ["resolved"] * 6 + ["unresolved"], rows
     assert rows[-1]["reason"] == "not in the code graph"
     assert looked_up == [item.id]  # an item cited in both diagrams is looked up once
+
+
+# ---- GRPH-3257: a system-spec idea has no PRD ----
+
+PERSON = "user:owner"
+
+
+def _idea(db, pid, body, *, slug="auth-flow", title="Auth flow", by=PERSON, **kw):
+    return docs.put_document(db, project_id=pid, kind="system_spec", body=body, title=title,
+                             slug=slug, prd_id=kw.pop("prd_id", None), created_by=by, **kw)
+
+
+def test_an_idea_is_created_and_edited_with_no_prd_by_a_person_and_by_an_agent_key(
+        client, auth, db, pid):
+    """Acceptance: an idea can be created and edited with no PRD, by a person and by an
+    agent key with write."""
+    created = client.put("/api/specs/ideas", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "title": "Auth flow",
+        "body": "## Flow\nperson first",
+    })
+    assert created.status_code == 200, created.text
+    person = created.json()
+    assert person["kind"] == "system_spec" and person["status"] == "idea"
+    assert person["prd_id"] is None and person["governing"] is False
+    assert person["slug"] == "auth-flow" and person["version"] == 1
+
+    edited = client.put("/api/specs/ideas", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "title": "Auth flow",
+        "body": "## Flow\nperson edit",
+    })
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["version"] == 2 and edited.json()["id"] != person["id"]
+    assert edited.json()["prd_id"] is None
+
+    key = client.post("/api/api-keys", json={"name": "idea-writer"},
+                      headers=auth).json()["plaintext"]
+    h = {"X-API-Key": key}
+
+    def call(name, args, i=1):
+        return client.post("/api/mcp", json={"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                           "params": {"name": name, "arguments": {**args, "project_id": pid}}},
+                           headers=h).json()
+
+    put = call("put_document", {"kind": "system_spec", "slug": "billing-flow",
+                                "title": "Billing", "body": "## Flow\nagent first"})
+    assert "error" not in put, put
+    agent = put["result"]["structuredContent"]
+    assert agent["status"] == "idea" and agent["prd_id"] is None and agent["governing"] is False
+    again = call("put_document", {"kind": "system_spec", "slug": "billing-flow",
+                                  "title": "Billing", "body": "## Flow\nagent edit"}, 2)
+    edited_agent = again["result"]["structuredContent"]
+    assert edited_agent["version"] == 2 and edited_agent["id"] != agent["id"]
+    got = call("get_document", {"id": edited_agent["id"]}, 3)["result"]["structuredContent"]
+    assert "agent edit" in got["chunks"][0]["text"]
+
+    listed = client.get("/api/specs/library", params={"project_id": pid}, headers=auth).json()
+    slugs = {row["slug"] for row in listed["ideas"]}
+    assert slugs == {"auth-flow", "billing-flow"}
+    assert all(row["status"] == "idea" for row in listed["ideas"])
+
+
+def test_an_idea_refuses_a_prd_id(db, pid):
+    with pytest.raises(errors.Validation, match="not linked"):
+        _idea(db, pid, "x", prd_id="PRD-1")
