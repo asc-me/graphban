@@ -683,8 +683,9 @@ def test_an_idea_is_created_and_edited_with_no_prd_by_a_person_and_by_an_agent_k
 
 
 def test_an_idea_refuses_a_prd_id(db, pid):
-    with pytest.raises(errors.Validation, match="not linked"):
-        _idea(db, pid, "x", prd_id="PRD-1")
+    """A write with a PRD is a draft link (GRPH-3258), not an idea. A missing spec is 404."""
+    with pytest.raises(errors.NotFound, match="not found"):
+        _idea(db, pid, "x", prd_id="PRD-missing")
 
 
 def test_a_prd_can_cite_an_idea_and_the_citation_is_labeled(client, auth, db, pid):
@@ -708,6 +709,87 @@ def test_a_prd_can_cite_an_idea_and_the_citation_is_labeled(client, auth, db, pi
     stored = docs.get_document(db, pid, idea["id"])
     assert stored["governing"] is False and stored["status"] == "idea"
     assert prd.id
+
+
+# ---- GRPH-3258: linking an idea makes a draft; withdraw returns it to an idea ----
+
+
+def _history(db, pid, slug):
+    return list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.kind == "system_spec",
+        Document.slug == slug).order_by(Document.version)))
+
+
+def test_linking_an_idea_keeps_text_number_and_history_and_approval_locks_at_1_0(db, pid):
+    """Acceptance: linking an idea at 0.3 keeps text, number and history; approving
+    that PRD locks it at 1.0."""
+    from tests.prd_approve import approve
+
+    first = _idea(db, pid, "## Flow\nv1")
+    _idea(db, pid, "## Flow\nv2")
+    idea = _idea(db, pid, "## Flow\nv3")
+    assert idea["version"] == 3 and idea["spec_version"] == "0.3"
+    before = [(r.id, r.version, r.content_hash) for r in _history(db, pid, "auth-flow")]
+    assert len(before) == 3
+
+    prd = prd_svc.create_prd(db, title="Auth draft", project_id=pid, body=BODY)
+    linked = docs.put_document(
+        db, project_id=pid, kind="system_spec", body="## Flow\nv3", title="Auth flow",
+        slug="auth-flow", prd_id=prd.id, created_by=PERSON)
+    assert linked["id"] == idea["id"]
+    assert linked["status"] == "draft" and linked["prd_id"] == prd.id
+    assert linked["spec_version"] == "0.3" and linked["version"] == 3
+    assert linked["content_hash"] == idea["content_hash"]
+    stored = docs.get_document(db, pid, idea["id"])
+    assert "v3" in stored["chunks"][0]["text"]
+    after_link = [(r.id, r.version, r.content_hash) for r in _history(db, pid, "auth-flow")]
+    assert after_link == before
+    assert all(r.status == "draft" and r.prd_id == prd.id for r in _history(db, pid, "auth-flow"))
+
+    approve(db, prd)
+    locked = docs.get_document(db, pid, _history(db, pid, "auth-flow")[-1].id)
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    assert locked["status"] == "approved" and locked["spec_version"] == "1.0"
+    assert locked["governing"] is True
+    assert "v3" in locked["chunks"][0]["text"]
+    hist = _history(db, pid, "auth-flow")
+    assert [r.version for r in hist] == [1, 2, 3, 4]
+    assert hist[2].content_hash == idea["content_hash"]
+
+
+def test_withdrawing_a_prd_returns_the_draft_to_an_idea_and_does_not_reuse_the_number(db, pid):
+    """Acceptance: withdrawing a PRD turns its draft back into an idea with text and
+    history unchanged, and the number is not given to a later save."""
+    first = _idea(db, pid, "## Flow\nv1")
+    _idea(db, pid, "## Flow\nv2")
+    idea = _idea(db, pid, "## Flow\nv3")
+    hashes = [r.content_hash for r in _history(db, pid, "auth-flow")]
+    prd = prd_svc.create_prd(db, title="Auth withdraw", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id, created_by=PERSON)
+    prd.filed_from_project_id = "other"
+    prd_svc.withdraw_filed_prd(db, prd, closed_by=PERSON)
+
+    rows = _history(db, pid, "auth-flow")
+    current = rows[-1]
+    assert current.status == "idea" and current.prd_id is None
+    assert current.version == 3 and current.spec_minor == 3
+    assert current.content_hash == idea["content_hash"]
+    assert [r.content_hash for r in rows] == hashes
+    assert docs.get_document(db, pid, first["id"])["chunks"][0]["text"]
+
+    again = _idea(db, pid, "## Flow\nv4")
+    assert again["version"] == 4 and again["spec_version"] == "0.4"
+    assert again["version"] != 3
+
+
+def test_unlinking_a_draft_returns_it_to_an_idea(db, pid):
+    idea = _idea(db, pid, "## Flow\nkeep me")
+    prd = prd_svc.create_prd(db, title="Auth unlink", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    back = docs.unlink_spec(db, project_id=pid, slug="auth-flow")
+    assert back["status"] == "idea" and back["prd_id"] is None
+    assert back["id"] == idea["id"] and back["content_hash"] == idea["content_hash"]
+    assert back["spec_version"] == "0.1"
 
 
 # ---- GRPH-3280: the Stack map is a generated spec with reserved slug stack ----

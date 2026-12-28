@@ -5640,8 +5640,15 @@ class Document(Base):
     # Unique in the project for a `system_spec` (`auth-flow`). Empty for every other kind.
     # Also stored in `screen` so the existing identity unique constraint versions by slug.
     slug: Mapped[str] = mapped_column(String, default="", server_default="")
+    # `major.minor` for a `system_spec` (GRPH-3258). Ideas and drafts are 0.n; a lock
+    # writes the next major as n.0. Other kinds leave both at 0.
+    spec_major: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    spec_minor: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # The approved `major.minor` this draft started from. Empty: started from an idea,
+    # which is not the same as having looked and found a base.
+    spec_base: Mapped[str] = mapped_column(String, default="", server_default="")
     # The PRD that owns the design set (or, for a preamble, the visual system).
-    # Null on a `system_spec` idea: it is not linked to a PRD.
+    # Null on a `system_spec` idea: it is not linked to a PRD. Set while it is a draft.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # A `reference` document may also link to an item (GRPH-1495); empty for every other kind.
     item_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)

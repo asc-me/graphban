@@ -3534,6 +3534,9 @@ def close_prd(
         "dispositions": recorded,
     }
     prd.status = "closed"
+    from app.services import documents as documents_svc
+
+    documents_svc.release_prd_drafts(db, prd.id, commit=False)
     db.commit()
     from app.services import design_sets as design_svc
 
@@ -3596,6 +3599,9 @@ def withdraw_filed_prd(db: Session, prd: Prd, *, closed_by: str) -> Prd:
         "dispositions": [],
     }
     prd.status = "closed"
+    from app.services import documents as documents_svc
+
+    documents_svc.release_prd_drafts(db, prd.id, commit=False)
     db.commit()
     from app.services import design_sets as design_svc
     from app.services import oversight as oversight_svc
@@ -4421,6 +4427,12 @@ def sync_status(db: Session, prd: Prd) -> Prd:
             logger.warning("rebaseline for %s adds sections %s; refusing approval", prd.id, added)
             target = "review"
     if target != prd.status:
+        if target == "approved":
+            # Lock owned drafts in this transaction so approval cannot land without 1.0
+            # (GRPH-3258). A lock failure leaves the PRD unapproved.
+            from app.services import documents as documents_svc
+
+            documents_svc.lock_prd_drafts(db, prd, commit=False)
         prd.status = target
         opted_in = apply_watcher_opt_in_on_approval(db, prd) if target == "approved" else None
         db.commit()
