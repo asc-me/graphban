@@ -15,7 +15,7 @@ import {
 } from "@/lib/canvas";
 import { useGraphFind } from "@/lib/graph/useGraphFind";
 import { NODE_TAB_INDEX, useGraphKeyboard } from "@/lib/graph/useGraphKeyboard";
-import { useGraphViewport, zoomAbout, type Viewport } from "@/lib/graph/useGraphViewport";
+import { panToShow, useGraphViewport, zoomAbout, type Viewport } from "@/lib/graph/useGraphViewport";
 import {
   citationHref,
   splitLabel,
@@ -23,6 +23,9 @@ import {
 } from "@/lib/markdown";
 
 const ZOOM_STEP = 1.25;
+/** The keys that move focus from box to box. With Shift the arrows slide the view instead. */
+const ARROWS = new Set(["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"]);
+const ENDS = new Set(["Home", "End"]);
 const FIND_ROWS = 8;
 
 function findIds(diagram: CanvasDiagram | null): string[] {
@@ -239,6 +242,17 @@ export function DiagramCanvas({
     setRevealId(null);
   }, [revealId, layout, view.fitTo]);
 
+  // A key that moves focus to a box outside the zoomed view slides the view to that box,
+  // so the reader can see where focus went. Counted per key press: a click on a box
+  // moves focus too, and must not move the view.
+  const [moves, setMoves] = React.useState(0);
+  React.useEffect(() => {
+    const box = kb.focusId ? layout?.boxes[kb.focusId] : null;
+    if (!moves || !box) return;
+    view.setViewport((current) => panToShow(current, box, width, height));
+    // Only a key press runs this. The box and the layout are read as that press left them.
+  }, [moves]);
+
   // Closing or opening a group from the keyboard remounts that group's node. Put focus back
   // on it so the next Enter still reaches the same group. Nothing else moves focus here:
   // a group toggled with the mouse leaves focus where the reader put it.
@@ -447,6 +461,9 @@ export function DiagramCanvas({
           const opens = event.key === "Enter" || event.key === " ";
           if (opens && event.target === event.currentTarget) return;
           kb.onKeyDown(event);
+          if (ENDS.has(event.key) || (ARROWS.has(event.key) && !event.shiftKey)) {
+            setMoves((n) => n + 1);
+          }
         }}
       >
         <g transform={view.transform}>

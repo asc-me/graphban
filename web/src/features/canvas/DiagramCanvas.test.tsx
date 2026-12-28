@@ -445,6 +445,66 @@ describe("GRPH-3241 access", () => {
     expect(canvas.querySelector("[data-selected]")).toBeNull();
   });
 
+  /** Where a drawn node sits in the view, after the canvas's own pan and zoom. */
+  function placed(node: Element) {
+    const svg = screen.getByLabelText("Diagram canvas");
+    const [, , width, height] = svg.getAttribute("viewBox")!.split(" ").map(Number);
+    const [x, y, k] = svg.querySelector("g")!.getAttribute("transform")!.match(/-?[\d.]+(e-?\d+)?/g)!.map(Number);
+    const rect = node.querySelector("rect")!;
+    const at = (name: string) => Number(rect.getAttribute(name));
+    const left = at("x") * k + x;
+    const top = at("y") * k + y;
+    return { left, top, right: left + at("width") * k, bottom: top + at("height") * k, width, height };
+  }
+
+  it("an arrow press slides the zoomed view to the box that takes focus", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    const svg = screen.getByLabelText("Diagram canvas");
+    for (let i = 0; i < 4; i++) fireEvent.click(screen.getByLabelText("Zoom in"));
+    const outside = [...canvas.querySelectorAll("[data-canvas-box]")].filter((node) => {
+      const at = placed(node);
+      return at.left < 0 || at.top < 0 || at.right > at.width || at.bottom > at.height;
+    });
+    expect(outside.length).toBeGreaterThan(0);
+
+    act(() => svg.focus());
+    const count = canvas.querySelectorAll("[data-canvas-id]").length;
+    for (let i = 0; i < count; i++) {
+      press("ArrowRight");
+      const node = document.activeElement!;
+      const at = placed(node);
+      // The corner a reader starts from is always shown. A box, which is small, is shown whole.
+      expect(at.left).toBeGreaterThanOrEqual(0);
+      expect(at.top).toBeGreaterThanOrEqual(0);
+      expect(at.left).toBeLessThan(at.width);
+      expect(at.top).toBeLessThan(at.height);
+      if (node.hasAttribute("data-canvas-box")) {
+        expect(at.right).toBeLessThanOrEqual(at.width);
+        expect(at.bottom).toBeLessThanOrEqual(at.height);
+      }
+    }
+  });
+
+  it("an arrow press leaves the view alone when the box is already in it, and so does a click", async () => {
+    const user = userEvent.setup();
+    render(<DiagramCanvas source={NESTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    const svg = screen.getByLabelText("Diagram canvas");
+    const transform = () => svg.querySelector("g")!.getAttribute("transform");
+    const fit = transform();
+    act(() => svg.focus());
+    const count = canvas.querySelectorAll("[data-canvas-id]").length;
+    for (let i = 0; i < count; i++) press("ArrowRight");
+    expect(transform()).toBe(fit);
+
+    for (let i = 0; i < 4; i++) fireEvent.click(screen.getByLabelText("Zoom in"));
+    const zoomed = transform();
+    await user.click(canvas.querySelector('[data-canvas-box="n"]')!);
+    expect(focusedId()).toBe("n");
+    expect(transform()).toBe(zoomed);
+  });
+
   it("does not move focus when a group is closed with the mouse", () => {
     render(<DiagramCanvas source={NESTED} />);
     const canvas = screen.getByTestId("diagram-canvas");
