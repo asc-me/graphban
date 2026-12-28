@@ -41,6 +41,7 @@ from urllib.parse import urlparse
 
 PRODUCER_ID = "gban"
 _POST_PATH = "/api/platform/stack/app"
+_EXPORT_PATH = "/api/platform/stack/export"
 
 _SKIP_DIRS = frozenset({
     ".git", "node_modules", ".venv", "venv", "dist", "build", "target",
@@ -2894,3 +2895,41 @@ def post_record(url: str, api_key: str, record: dict) -> dict:
     if isinstance(receipt, dict):
         receipt = {**receipt, "coverage_posted": False}
     return receipt
+
+
+def fetch_export(url: str, api_key: str, project_id: str, fmt: str) -> str:
+    """GET the current Stack map export. Markdown is text; JSON is the body as text.
+
+    The login session is not sent. `fmt` is `markdown` or `json`.
+    """
+    import urllib.error
+    import urllib.request
+    from urllib.parse import urlencode
+
+    from gban.client import Refused, Unreachable
+
+    if fmt not in ("markdown", "json"):
+        raise ValueError("format must be markdown or json")
+    if not url.startswith(("http://", "https://")):
+        raise Unreachable(f"could not reach {url}: not an http(s) URL")
+    query = urlencode({"project_id": project_id, "format": fmt})
+    request = urllib.request.Request(
+        url.rstrip("/") + _EXPORT_PATH + "?" + query,
+        method="GET",
+        headers={"X-API-Key": api_key, "Accept": "text/markdown, application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # nosec B310
+            return response.read().decode()
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode() or ""
+        detail = raw[:400]
+        try:
+            payload = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            payload = {}
+        if isinstance(payload, dict) and payload.get("detail"):
+            detail = payload["detail"] if isinstance(payload["detail"], str) else json.dumps(payload["detail"])
+        raise Refused(exc.code, str(detail), "") from None
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        raise Unreachable(f"could not reach {url}: {exc}") from exc

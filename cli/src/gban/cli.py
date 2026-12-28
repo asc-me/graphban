@@ -237,10 +237,11 @@ def _parser() -> argparse.ArgumentParser:
                              help="refuse rather than run `swamp repo init` here")
 
     stack_cmd = sub.add_parser(
-        "stack", help="map this checkout and post the app topology",
+        "stack", help="map this checkout, post the app topology, or export the current map",
         description=("Reads compose files, Dockerfiles, dependency manifests and "
                      ".env.example, and posts one app-topology record. Env values "
-                     "are not stored. --dry-run prints the record and posts nothing."))
+                     "are not stored. --dry-run prints the record and posts nothing. "
+                     "`export` downloads the current map as Markdown or JSON."))
     stack_do = stack_cmd.add_subparsers(dest="act")
     stack_map = stack_do.add_parser(
         "map", help="build the record from this repo",
@@ -253,6 +254,15 @@ def _parser() -> argparse.ArgumentParser:
                            help="print the record and do not post it")
     stack_map.add_argument("--repo", default=None,
                            help="repository to map (default: the git checkout of the current directory)")
+    stack_export = stack_do.add_parser(
+        "export", help="download the current Stack map",
+        description=("Prints the project's current map from "
+                     f"GET {stackmap._EXPORT_PATH}. Markdown includes a Mermaid "
+                     "diagram; JSON carries every box and connection with provenance. "
+                     "Uses a project-read API key, never the login session."))
+    stack_export.add_argument("--format", dest="export_format", default="markdown",
+                              choices=("markdown", "json"),
+                              help="markdown (default) or json")
 
     code_cmd = sub.add_parser(
         "code", help="build or refresh the code graph from this repo",
@@ -2588,9 +2598,12 @@ def cmd_scan(args) -> int:
 
 
 def cmd_stack(args) -> int:
-    """Build the app-topology record and, unless --dry-run, post it (GRPH-P55 §3)."""
+    """Build the app-topology record and, unless --dry-run, post it (GRPH-P55 §3).
+    `export` downloads the current map (GRPH-3277)."""
+    if args.act == "export":
+        return cmd_stack_export(args)
     if args.act != "map":
-        return _refuse(args, f"`{PROG} stack` has one act, map.",
+        return _refuse(args, f"`{PROG} stack` has two acts, map and export.",
                        _step(f"{PROG} stack map", "post this checkout's app map"))
     start = Path(args.repo).expanduser() if args.repo else Path.cwd()
     url = config.resolve(args.server, config.URL_ENV, "url")
@@ -2662,6 +2675,38 @@ def cmd_stack(args) -> int:
                         "not posted, so the Stack view cannot tell this map is partial"))
     out_mod.say(f"{PROG}: posted {receipt.get('project_id') or project} app map at {sha} to {url}"
                 + (f" ({', '.join(said)})" if said else ""), details=details, stream=sys.stderr)
+    return 0
+
+
+def cmd_stack_export(args) -> int:
+    """Download the current Stack map and print it (GRPH-3277)."""
+    start = Path.cwd()
+    url = config.resolve(args.server, config.URL_ENV, "url")
+    if not url:
+        return _no_server(args)
+    try:
+        project, how = _writing_project(args, start, url)
+        _project_line(args, project, how)
+    except setup_mod.Unresolved as exc:
+        return _refuse(args, f"`{PROG} stack export` needs a project: {exc}.",
+                       "pass --project or set $" + config.PROJECT_ENV)
+    except (Unreachable, Refused, NoSession) as exc:
+        return _refuse(args, str(exc), "fix what it names, then run the same command again")
+    key = (os.environ.get(doctor_mod.SUPERVISOR_KEY_ENV) or "").strip()
+    if not key:
+        key = doctor_mod.resolve_supervisor_key(project, start)
+    if not key:
+        return _no_key(args, note=" The login session is not a key and is not sent.")
+    fmt = getattr(args, "export_format", None) or "markdown"
+    try:
+        text = stackmap.fetch_export(url, key, project, fmt)
+    except Refused as exc:
+        return _refuse(args, str(exc.detail),
+                       "fix what the server names, then run the same command again",
+                       result=f"{PROG}: the server refused the stack export (HTTP {exc.status}).")
+    except Unreachable as exc:
+        return _refuse(args, str(exc), "start the server, then run the same command again")
+    out_mod.machine(text, end="" if text.endswith("\n") else "\n")
     return 0
 
 

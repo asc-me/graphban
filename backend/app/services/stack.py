@@ -1875,3 +1875,215 @@ def replace_app_topology(db: Session, project_id: str, body: dict, *, posted_by:
     row = db.get(AppTopology, project_id)
     db.refresh(row)
     return _record_public(row)
+
+
+# ── Stack map export (GRPH-3277 / GRPH-P156) ─────────────────────────────────
+#
+# The current topology, as Markdown with a Mermaid diagram or as JSON. One commit
+# for the whole map. Gaps (unmapped, stale, freshness unknown) are named at the
+# top. Env values and credentials never leave in the export.
+
+EXPORT_FORMATS = frozenset({"markdown", "json"})
+_REDACTED = "[redacted]"
+
+
+def export_map(db: Session, project_id: str) -> dict[str, Any]:
+    """The current Stack map as a downloadable document.
+
+    `commit` is the one sha the map was generated from (`mapping.mapped_sha`),
+    never a per-box copy. An unmapped project has `commit: null` and says so
+    in `gaps`. Counts of `boxes` and `connections` match `topology()`.
+    """
+    return _scrub_export(_export_from_topology(topology(db, project_id)))
+
+
+def export_markdown(doc: dict[str, Any]) -> str:
+    """Markdown with a Mermaid node per box and an edge per connection."""
+    lines: list[str] = ["# Stack map", ""]
+    gaps = doc.get("gaps") or []
+    if gaps:
+        for gap in gaps:
+            lines.append(str(gap))
+        lines.append("")
+    else:
+        lines.append("This map is current.")
+        lines.append("")
+    commit = doc.get("commit")
+    if commit:
+        lines.append(f"Commit: {commit}")
+    else:
+        lines.append("Commit: none — the map was not generated from a commit.")
+    lines.append(f"Freshness: {doc.get('freshness') or 'unmapped'}")
+    lines.append("")
+    lines.append("```mermaid")
+    lines.append("flowchart LR")
+    for box in doc.get("boxes") or []:
+        nid = _mermaid_id(str(box.get("id") or ""))
+        label = _mermaid_label(str(box.get("label") or box.get("id") or nid))
+        lines.append(f'    {nid}["{label}"]')
+    for edge in doc.get("connections") or []:
+        src = _mermaid_id(str(edge.get("from") or ""))
+        dst = _mermaid_id(str(edge.get("to") or ""))
+        label = _mermaid_label(str(edge.get("label") or edge.get("protocol") or ""))
+        if label:
+            lines.append(f'    {src} -->|"{label}"| {dst}')
+        else:
+            lines.append(f"    {src} --> {dst}")
+    lines.append("```")
+    lines.append("")
+    lines.append("## Boxes")
+    lines.append("")
+    for box in doc.get("boxes") or []:
+        prov = _prov_text(box.get("provenance"))
+        lines.append(f"- `{box.get('id')}` {box.get('label') or ''} ({box.get('kind') or 'box'})"
+                     + (f" — {prov}" if prov else " — provenance not reported"))
+    lines.append("")
+    lines.append("## Connections")
+    lines.append("")
+    connections = doc.get("connections") or []
+    if not connections:
+        lines.append("No connections reported.")
+    for edge in connections:
+        prov = _prov_text(edge.get("provenance"))
+        lines.append(
+            f"- `{edge.get('from')}` → `{edge.get('to')}`"
+            f" {edge.get('label') or edge.get('protocol') or ''}".rstrip()
+            + (f" — {prov}" if prov else " — provenance not reported")
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _export_from_topology(topo: dict[str, Any]) -> dict[str, Any]:
+    mapping = topo.get("mapping") if isinstance(topo.get("mapping"), dict) else {}
+    state = str(mapping.get("state") or "unmapped")
+    mapped = mapping.get("mapped_sha")
+    commit = mapped.strip() if isinstance(mapped, str) and mapped.strip() else None
+    boxes = [_export_box(n) for n in (topo.get("nodes") or []) if isinstance(n, dict)]
+    connections = [_export_edge(e) for e in (topo.get("edges") or []) if isinstance(e, dict)]
+    return {
+        "project_id": topo.get("project_id"),
+        "commit": commit,
+        "freshness": state,
+        "generated_at": topo.get("generated_at"),
+        "mapping": {
+            "state": state,
+            "mapped_sha": mapping.get("mapped_sha"),
+            "head_sha": mapping.get("head_sha"),
+            "mapped_at": mapping.get("mapped_at"),
+            "producer_id": mapping.get("producer_id"),
+        },
+        "gaps": _export_gaps(mapping),
+        "boxes": boxes,
+        "connections": connections,
+    }
+
+
+def _export_gaps(mapping: dict[str, Any]) -> list[str]:
+    state = str(mapping.get("state") or "unmapped")
+    mapped = mapping.get("mapped_sha") or ""
+    head = mapping.get("head_sha") or ""
+    if state == "unmapped":
+        return ["This map is unmapped. Nobody has posted an app topology. "
+                "The picture below is incomplete."]
+    if state == "stale":
+        return [f"This map is stale: generated from {mapped or 'an unknown commit'}, "
+                f"and the head is {head or 'unknown'}. The picture below is not current."]
+    if state == "freshness_unknown":
+        return ["This map's freshness is unknown. A missing head is not a match, "
+                "so this is not a complete current picture."]
+    return []
+
+
+def _export_box(node: dict[str, Any]) -> dict[str, Any]:
+    facts = []
+    for fact in node.get("facts") or []:
+        if not isinstance(fact, dict):
+            continue
+        facts.append({
+            "key": fact.get("key"),
+            "value": fact.get("value"),
+            "provenance": fact.get("provenance"),
+        })
+    provenance = node.get("provenance") if isinstance(node.get("provenance"), dict) else None
+    if not provenance:
+        provenance = {"sources": [f.get("provenance") for f in facts if f.get("provenance")]}
+    return {
+        "id": node.get("id"),
+        "label": node.get("label"),
+        "title": node.get("title"),
+        "kind": node.get("kind"),
+        "host": node.get("host"),
+        "liveness": node.get("liveness"),
+        "provenance": provenance,
+        "facts": facts,
+    }
+
+
+def _export_edge(edge: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "from": edge.get("from"),
+        "to": edge.get("to"),
+        "protocol": edge.get("protocol"),
+        "label": edge.get("label"),
+        "provenance": edge.get("provenance") if isinstance(edge.get("provenance"), dict)
+        else {"rule": "derived topology"},
+    }
+    extra = edge.get("provenances")
+    if isinstance(extra, list) and extra:
+        out["provenances"] = [p for p in extra if isinstance(p, dict)]
+    if edge.get("state"):
+        out["state"] = edge.get("state")
+    return out
+
+
+def _mermaid_id(node_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_]", "_", node_id.replace(":", "__"))
+    if not safe:
+        safe = "box"
+    if safe[0].isdigit():
+        safe = "n_" + safe
+    return "n_" + safe
+
+
+def _mermaid_label(text: str) -> str:
+    return text.replace('"', "'").replace("\n", " ").replace("|", "/")
+
+
+def _prov_text(raw: Any) -> str:
+    if not isinstance(raw, dict):
+        return ""
+    file = str(raw.get("file") or "").strip()
+    rule = str(raw.get("rule") or "").strip()
+    line = raw.get("line")
+    parts = [p for p in (file, rule) if p]
+    if isinstance(line, int) and not isinstance(line, bool) and line >= 1:
+        parts.append(f"line {line}")
+    sources = raw.get("sources")
+    if not parts and isinstance(sources, list) and sources:
+        return ", ".join(str(s) for s in sources if s)
+    return " ".join(parts)
+
+
+_EXPORT_DROP_KEYS = frozenset({
+    "env_value", "secret", "password", "token", "api_key", "credential",
+})
+
+
+def _scrub_export(value: Any) -> Any:
+    """Drop credential-shaped strings and credential keys. A redaction is named.
+
+    Fact `value` stays: topology facts use that key for non-secret readings.
+    """
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if str(key).lower() in _EXPORT_DROP_KEYS:
+                continue
+            out[key] = _scrub_export(item)
+        return out
+    if isinstance(value, list):
+        return [_scrub_export(item) for item in value]
+    if isinstance(value, str) and _looks_like_secret(value):
+        return _REDACTED
+    return value

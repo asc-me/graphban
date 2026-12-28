@@ -1,4 +1,4 @@
-import { ListChecks, Printer } from "lucide-react";
+import { Download, ListChecks, Printer } from "lucide-react";
 import * as React from "react";
 import { Link, useLocation } from "react-router-dom";
 
@@ -9,6 +9,7 @@ import {
   CardGridSkeleton,
 } from "@/components/planner/PlannerStates";
 import { useProjectCtx } from "@/features/ProjectContext";
+import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { projectPath, tagFromPath } from "@/lib/routes";
 import { useFileFromStack, useStack, useStackHealth } from "@/lib/queries";
@@ -341,6 +342,7 @@ export function StackView() {
               <Printer size={14} />
               Print / PDF
             </button>
+            <StackExportButtons projectId={activeId} />
           </div>
         }
       />
@@ -416,6 +418,64 @@ export function webIdentity(bundleSha: string | null | undefined, version: strin
   const sha = bundleSha && bundleSha !== "unknown" ? bundleSha : null;
   if (version && sha) return `${version} · ${sha}`;
   return version || sha || "unknown";
+}
+
+function saveExport(text: string, name: string, type: string) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+/** Download the current map as Markdown or JSON (GRPH-3277). */
+function StackExportButtons({ projectId }: { projectId: string }) {
+  const [busy, setBusy] = React.useState<"markdown" | "json" | null>(null);
+  const [error, setError] = React.useState<string | null>(null);
+  const onDownload = async (format: "markdown" | "json") => {
+    setBusy(format);
+    setError(null);
+    try {
+      const text = await api.downloadStackExport(projectId, format);
+      const ext = format === "json" ? "json" : "md";
+      const mime = format === "json" ? "application/json" : "text/markdown";
+      saveExport(text, `stack-${projectId}.${ext}`, mime);
+    } catch (e) {
+      setError(`export failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <>
+      <button
+        type="button"
+        data-testid="stack-export-markdown"
+        disabled={busy !== null}
+        onClick={() => void onDownload("markdown")}
+        className="inline-flex items-center gap-1.5 rounded-[8px] border border-control bg-surface-2 px-2.5 py-1.5 text-[12px] text-fg-2 transition-colors hover:border-control-hover"
+      >
+        <Download size={14} />
+        {busy === "markdown" ? "Exporting…" : "Export Markdown"}
+      </button>
+      <button
+        type="button"
+        data-testid="stack-export-json"
+        disabled={busy !== null}
+        onClick={() => void onDownload("json")}
+        className="inline-flex items-center gap-1.5 rounded-[8px] border border-control bg-surface-2 px-2.5 py-1.5 text-[12px] text-fg-2 transition-colors hover:border-control-hover"
+      >
+        <Download size={14} />
+        {busy === "json" ? "Exporting…" : "Export JSON"}
+      </button>
+      {error && (
+        <span className="text-[12px] text-amber-200" data-testid="stack-export-error">
+          {error}
+        </span>
+      )}
+    </>
+  );
 }
 
 function IdentityStrip({ data }: { data: StackTopology }) {

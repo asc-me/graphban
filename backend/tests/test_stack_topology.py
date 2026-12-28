@@ -350,3 +350,134 @@ def test_each_box_names_its_plane_and_the_map_says_who_writes_graphban(db, monke
     _clear_code_map(db)
     # No code map at all: nobody looked. Not "owned", and not a confident "not_owned".
     assert stack_svc.topology(db, "core")["graphban_source"] == stack_svc.OWNERSHIP_UNKNOWN
+
+
+# ── Export (GRPH-3277) ───────────────────────────────────────────────────────
+
+_EXPORT_SHA = "c" * 40
+_EXPORT_PROV = {"file": "compose.yml", "rule": "services.api", "line": 12}
+
+
+def _export_key(client, auth):
+    return client.post("/api/api-keys", json={"name": "stack-export"}, headers=auth).json()["plaintext"]
+
+
+def _post_export_map(client, key, sha=_EXPORT_SHA):
+    body = {
+        "project_id": "core",
+        "producer_id": "gban",
+        "producer_version": "0.4.0",
+        "mapped_sha": sha,
+        "components": [{
+            "id": "api", "dir": "backend", "label": "API",
+            "provenance": dict(_EXPORT_PROV),
+        }],
+        "infrastructure": [{
+            "id": "db", "label": "Postgres", "kind": "database",
+            "provenance": {"file": "compose.yml", "rule": "services.db", "line": 30},
+        }],
+        "external": [{
+            "id": "stripe", "label": "Stripe",
+            "provenance": {"file": "backend/app/config.py", "rule": "stripe_client", "line": 4},
+        }],
+        "edges": [
+            {
+                "from": "api", "to": "db", "protocol": "psycopg", "label": "SQL",
+                "provenance": {"file": "compose.yml", "rule": "services.api.depends_on", "line": 18},
+            },
+            {
+                "from": "api", "to": "stripe", "protocol": "HTTPS", "label": "charges",
+                "provenance": {"file": "backend/app/config.py", "rule": "stripe_client", "line": 9},
+            },
+        ],
+    }
+    r = client.post("/api/platform/stack/app", json=body, headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    return body
+
+
+def test_export_counts_match_the_topology(client, auth, monkeypatch):
+    from app.services import stack as stack_svc
+
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda db, project_id: _EXPORT_SHA)
+    key = _export_key(client, auth)
+    _post_export_map(client, key)
+    topo = client.get("/api/platform/stack?project_id=core", headers=auth).json()
+    md = client.get("/api/platform/stack/export?project_id=core&format=markdown", headers=auth)
+    assert md.status_code == 200, md.text
+    text = md.text
+    assert "```mermaid" in text
+    node_lines = [ln for ln in text.splitlines() if ln.strip().startswith("n_") and '["' in ln]
+    edge_lines = [ln for ln in text.splitlines() if "-->" in ln]
+    assert len(node_lines) == len(topo["nodes"])
+    assert len(edge_lines) == len(topo["edges"])
+
+    js = client.get("/api/platform/stack/export?project_id=core&format=json", headers=auth)
+    assert js.status_code == 200, js.text
+    doc = js.json()
+    assert len(doc["boxes"]) == len(topo["nodes"])
+    assert len(doc["connections"]) == len(topo["edges"])
+    assert all("provenance" in box for box in doc["boxes"])
+    assert all("provenance" in edge for edge in doc["connections"])
+    posted = next(b for b in doc["boxes"] if b["id"] == "app:backend")
+    assert posted["provenance"]["file"] == "compose.yml"
+
+
+def test_export_names_one_commit(client, auth, monkeypatch):
+    from app.services import stack as stack_svc
+
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda db, project_id: _EXPORT_SHA)
+    key = _export_key(client, auth)
+    _post_export_map(client, key)
+    doc = client.get("/api/platform/stack/export?project_id=core&format=json", headers=auth).json()
+    assert doc["commit"] == _EXPORT_SHA
+    assert all("commit" not in box for box in doc["boxes"])
+    text = client.get("/api/platform/stack/export?project_id=core&format=markdown", headers=auth).text
+    assert text.count(f"Commit: {_EXPORT_SHA}") == 1
+    assert f"Commit: {_EXPORT_SHA}" in text.split("```mermaid")[0]
+
+
+def test_unmapped_export_says_so_in_its_first_lines(client, auth):
+    text = client.get("/api/platform/stack/export?project_id=core&format=markdown", headers=auth).text
+    first = "\n".join(text.splitlines()[:6]).lower()
+    assert "unmapped" in first
+    doc = client.get("/api/platform/stack/export?project_id=core&format=json", headers=auth).json()
+    assert doc["commit"] is None
+    assert doc["freshness"] == "unmapped"
+    assert any("unmapped" in g.lower() for g in doc["gaps"])
+
+
+def test_export_strips_a_secret_like_value(db, monkeypatch):
+    from app.services import stack as stack_svc
+
+    real = stack_svc.topology
+
+    def leaky(session, project_id):
+        body = real(session, project_id)
+        body["nodes"][0]["facts"].append({
+            "key": "note",
+            "value": "sk-live-abcdefghijklmnopqrstuvwxyz",
+            "provenance": "test",
+        })
+        return body
+
+    monkeypatch.setattr(stack_svc, "topology", leaky)
+    doc = stack_svc.export_map(db, "core")
+    dumped = str(doc)
+    assert "sk-live-abcdefghijklmnopqrstuvwxyz" not in dumped
+    assert stack_svc._REDACTED in dumped
+    md = stack_svc.export_markdown(doc)
+    assert "sk-live-abcdefghijklmnopqrstuvwxyz" not in md
+
+
+def test_export_accepts_a_project_read_key(client, auth):
+    key = _export_key(client, auth)
+    r = client.get("/api/platform/stack/export?project_id=core&format=json",
+                   headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    assert "boxes" in r.json()
+
+
+def test_export_refuses_an_unknown_format(client, auth):
+    r = client.get("/api/platform/stack/export?project_id=core&format=pdf", headers=auth)
+    assert r.status_code == 422

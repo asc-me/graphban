@@ -259,6 +259,8 @@ vi.mock("@/lib/api", () => ({
     stack: vi.fn(async () => topology),
     stackHealth: vi.fn(async () => health),
     stackInventory: vi.fn(async () => ({ project_id: "core", kept: false, head_sha: null })),
+    downloadStackExport: vi.fn(async (_pid: string, format: string) =>
+      format === "json" ? '{"boxes":[]}' : "# Stack map\n"),
     createItem: vi.fn(async (_pid: string, body: { title?: string }) => ({
       id: "GRPH-77",
       title: body.title,
@@ -298,6 +300,15 @@ describe("StackView", () => {
     wrap(<StackView />);
     expect(await screen.findByRole("heading", { level: 1 })).toHaveTextContent(/^Stack$/);
     expect(screen.getByTestId("place-header-tag")).toHaveTextContent("CORE");
+  });
+
+  it("downloads the current map as Markdown and as JSON", async () => {
+    wrap(<StackView />);
+    expect(await screen.findByTestId("stack-export-markdown")).toBeInTheDocument();
+    await userEvent.click(screen.getByTestId("stack-export-markdown"));
+    await waitFor(() => expect(api.downloadStackExport).toHaveBeenCalledWith("core", "markdown"));
+    await userEvent.click(screen.getByTestId("stack-export-json"));
+    await waitFor(() => expect(api.downloadStackExport).toHaveBeenCalledWith("core", "json"));
   });
 
   // GRPH-2154: the bundle knows its own release; "web unknown" beside a known api was false.
