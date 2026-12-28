@@ -3431,10 +3431,15 @@ def _live_keep_pids(wave: Wave, children: list[Child]) -> tuple[int, ...]:
     `wave.spawned` even when this call was not given them. `children` is unioned
     in because a caller can be reaping from a list that is not the wave's yet.
     Descendants of these pids are kept by the sweep; this is only the roots.
+
+    A wave stand-in that never recorded spawns (the piece-report call test)
+    has no `spawned`. That is "this object does not carry the list", and the
+    children argument is then the whole set — not a crash before the reap.
     """
     seen: set[int] = set()
     ordered: list[int] = []
-    for child in (*children, *wave.spawned):
+    spawned = getattr(wave, "spawned", ()) or ()
+    for child in (*children, *spawned):
         if not child.running:
             continue
         pid = child.pid
