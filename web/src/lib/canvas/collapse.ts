@@ -45,15 +45,10 @@ export function representative(
   id: string,
   closed: ReadonlySet<string>,
 ): string {
+  // The outermost closed group around `id` is the one box a reader sees for it.
   let drawn = id;
   for (const group of ancestors(diagram, id)) {
     if (closed.has(group)) drawn = group;
-  }
-  if (diagram.groups[id] && closed.has(id)) {
-    for (const group of ancestors(diagram, id)) {
-      if (closed.has(group)) return group;
-    }
-    return id;
   }
   return drawn;
 }

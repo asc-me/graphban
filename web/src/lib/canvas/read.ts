@@ -146,16 +146,63 @@ function directionOf(header: string): CanvasDiagram["direction"] {
   return "TD";
 }
 
+/** True when `inner` is `outer`, or sits somewhere inside it. */
+function isWithin(diagram: CanvasDiagram, inner: string, outer: string): boolean {
+  const seen = new Set<string>();
+  let at: string | null = inner;
+  while (at !== null && !seen.has(at)) {
+    if (at === outer) return true;
+    seen.add(at);
+    at = diagram.groups[at]?.parent ?? null;
+  }
+  return false;
+}
+
+/** The group a box or a group sits in, or null at the top of the diagram. */
+function containerOf(diagram: CanvasDiagram, id: string): string | null {
+  return diagram.boxes[id]?.group ?? diagram.groups[id]?.parent ?? null;
+}
+
+/** Move a box or a group into `group`, out of wherever it was. */
+function moveInto(diagram: CanvasDiagram, id: string, group: string): void {
+  const from = containerOf(diagram, id);
+  if (from === group) return;
+  if (from !== null && diagram.groups[from]) {
+    diagram.groups[from].members = diagram.groups[from].members.filter((member) => member !== id);
+  }
+  if (diagram.boxes[id]) diagram.boxes[id].group = group;
+  else diagram.groups[id].parent = group;
+  if (!diagram.groups[group].members.includes(id)) diagram.groups[group].members.push(id);
+}
+
+/**
+ * A subgraph names a box or a group that exists already. As in Mermaid, it joins the
+ * subgraph when it was at the top of the diagram, or in a subgraph that is still open
+ * around this one. One that an earlier, closed subgraph holds stays there. A group never
+ * moves into itself or into a group inside it.
+ */
+function mentionInside(diagram: CanvasDiagram, id: string, here: string | null): void {
+  if (here === null || !diagram.groups[here]) return;
+  if (diagram.groups[id] && isWithin(diagram, here, id)) return;
+  const from = containerOf(diagram, id);
+  if (from === here) return;
+  if (from === null || isWithin(diagram, here, from)) moveInto(diagram, id, here);
+}
+
 function addBox(diagram: CanvasDiagram, id: string, label: string, group: string | null): void {
+  // A name that is a group stays a group: a connection to it ends at the group.
+  if (diagram.groups[id]) {
+    mentionInside(diagram, id, group);
+    return;
+  }
   const existing = diagram.boxes[id];
   if (!existing) {
-    diagram.boxes[id] = { id, label, group };
-    if (group && diagram.groups[group] && !diagram.groups[group].members.includes(id)) {
-      diagram.groups[group].members.push(id);
-    }
+    diagram.boxes[id] = { id, label, group: null };
+    if (group !== null && diagram.groups[group]) moveInto(diagram, id, group);
     return;
   }
   if (existing.label === existing.id && label !== id) existing.label = label;
+  mentionInside(diagram, id, group);
 }
 
 /** Parse a flowchart body. Returns null when the first line is not a flowchart. */
@@ -195,7 +242,7 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
       const group: CanvasGroup = {
         id,
         label: grouped[2] || id,
-        parent: parent(),
+        parent: null,
         members: [],
       };
       diagram.groups[id] = group;
@@ -214,12 +261,21 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
       }
       const id = match[1] || match[3];
       const label = match[2] || match[3] || id;
+      const outer = parent();
       if (!diagram.groups[id]) {
-        diagram.groups[id] = { id, label, parent: parent(), members: [] };
-        const outer = parent();
-        if (outer && !diagram.groups[outer].members.includes(id)) {
-          diagram.groups[outer].members.push(id);
+        // A connection above can name the group before this line opens it.
+        const early = diagram.boxes[id];
+        if (early) {
+          if (early.group !== null && diagram.groups[early.group]) {
+            const held = diagram.groups[early.group];
+            held.members = held.members.filter((member) => member !== id);
+          }
+          delete diagram.boxes[id];
         }
+        diagram.groups[id] = { id, label, parent: null, members: [] };
+        if (outer !== null && diagram.groups[outer]) moveInto(diagram, id, outer);
+      } else {
+        mentionInside(diagram, id, outer);
       }
       stack.push(id);
       continue;
@@ -231,13 +287,18 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
     for (const edge of scan.edges) diagram.connections.push(edge);
   }
 
+  // A `%% group` line takes what no subgraph holds. A member is in one group only, so it
+  // is drawn once, and a group never ends up inside itself.
   for (const { group, members } of pendingGroups) {
     for (const member of members) {
-      if (!group.members.includes(member)) group.members.push(member);
-      if (diagram.groups[member] && diagram.groups[member].parent === null && member !== group.id) {
-        diagram.groups[member].parent = group.id;
+      if (member === group.id) continue;
+      const inner = diagram.groups[member];
+      if (inner) {
+        if (inner.parent === null && !isWithin(diagram, group.id, member)) {
+          moveInto(diagram, member, group.id);
+        }
       } else if (diagram.boxes[member] && diagram.boxes[member].group === null) {
-        diagram.boxes[member].group = group.id;
+        moveInto(diagram, member, group.id);
       }
     }
   }

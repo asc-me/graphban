@@ -447,6 +447,39 @@ describe("GRPH-2706 mermaid failure and security", () => {
     delete (window as unknown as { callback?: unknown }).callback;
   });
 
+  it("draws a flowchart on the canvas with no HTML label, click callback or script tag", async () => {
+    // GRPH-3238: a flowchart is drawn on the canvas, not by Mermaid, so the canvas holds the same line.
+    const callback = vi.fn();
+    (window as unknown as { callback: () => void }).callback = callback;
+    const source = [
+      "```mermaid",
+      "flowchart LR",
+      '  A["<b>Hi</b><script>alert(1)</script>"]',
+      "  click A callback",
+      "```",
+    ].join("\n");
+    const { container } = render(<Markdown source={source} />);
+    const diagram = await screen.findByTestId("diagram-canvas", {}, { timeout: 15000 });
+    expect(diagram.querySelector("svg")).not.toBeNull();
+    expect(screen.queryByTestId("mermaid-diagram")).toBeNull();
+    const box = diagram.querySelector('[data-canvas-box="A"]');
+    expect(box).not.toBeNull();
+    // The label is drawn as text: the markup in it is never an element.
+    expect(box!.textContent).toBe("<b>Hi</b><script>alert(1)</script>");
+    expect(diagram.querySelector("script")).toBeNull();
+    expect(diagram.querySelector("b")).toBeNull();
+    expect(diagram.innerHTML).not.toContain("<script");
+    expect(diagram.innerHTML).not.toContain("<b>");
+    expect(diagram.innerHTML.toLowerCase()).not.toContain("onclick");
+    expect(diagram.innerHTML.toLowerCase()).not.toContain("javascript:");
+    fireEvent.click(box!);
+    fireEvent.click(box!.querySelector("text")!);
+    expect(callback).not.toHaveBeenCalled();
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("b")).toBeNull();
+    delete (window as unknown as { callback?: unknown }).callback;
+  });
+
   it("keeps the mermaid renderer out of the main bundle", () => {
     // The public entry (mermaid/dist/index.js) statically imports @mermaid-js/mermaid-base,
     // the module that defines render and initialize. registry.js there throws this text
