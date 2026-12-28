@@ -1082,15 +1082,12 @@ def _dep_item(client, key, db, title, *, dep_done_before=False):
 
 
 def _blocked_attempt(client, key, db, planner, item, *, tier, n, wrote_commit=False,
-                     commit_sha=None):
+                     commit_sha=None, blocker="blocked: needs a person to decide the approach"):
     """Delegate at `tier`, claim with a declared child, and end the attempt `blocked`.
 
-    The cut receipt is on the item BEFORE the block, which is when the fleet records it
-    and when `on_outcome` classifies the attempt. `wrote_commit` makes that cut note say
-    the branch already holds commits. `commit_sha` keeps the branch and the evidence
-    already there and appends `gbfleet: committed <sha> on `<branch>`` before the block —
-    a later attempt that committed on the branch an earlier one left empty. Returns the
-    finished delegation row."""
+    The fleet records the cut before the block. `wrote_commit` makes that cut note say
+    the branch already holds commits. `commit_sha` reports a later attempt's commit on
+    the same branch in the blocking update itself. Returns the finished delegation row."""
     from app.services import fleet as fleet_svc
 
     prior = _stored(db, item)
@@ -1101,15 +1098,17 @@ def _blocked_attempt(client, key, db, planner, item, *, tier, n, wrote_commit=Fa
                    instance=f"{item}-{n}", model="opus", tier=tier)
     assert items_svc.claim_item(db, item, child) is not None
     stored = _stored(db, item)
+    evidence = []
     if commit_sha:
         # The claim stamps the new child's own branch. Put the item back on the branch
         # the earlier attempt left, and record this attempt's commit on it.
         branch = prior_branch or f"gb/dep-{stored.id[:8]}"
         stored.branch = branch
-        stored.evidence = prior_evidence + [{
+        stored.evidence = prior_evidence
+        evidence.append({
             "kind": "note",
             "detail": f"gbfleet: committed {commit_sha} on `{branch}` by {child}",
-        }]
+        })
     else:
         branch = f"gb/dep-{stored.id[:8]}"
         stored.branch = branch
@@ -1119,7 +1118,7 @@ def _blocked_attempt(client, key, db, planner, item, *, tier, n, wrote_commit=Fa
     db.commit()
     _ok(_mcp(client, key, "update_item", {
         "id": item, "agent_id": child, "status": "blocked",
-        "blocker": "blocked: needs a person to decide the approach before this can build"}))
+        "blocker": blocker, "evidence": evidence}))
     return [r for r in _rows(db) if r.item_id == _stored(db, item).id][-1]
 
 
@@ -1140,6 +1139,19 @@ def test_a_dependency_only_block_keeps_the_tier(client, key, db, tier):
     stored = _stored(db, item)
     assert dsvc.tier_for(row, db=db, item=stored) == {"value": tier, "basis": "previous"}
     assert _details(client, key, item)["brief"]["tier"] == {"value": tier, "basis": "previous"}
+
+
+def test_a_dependency_named_in_the_blocker_keeps_the_tier(client, key, db):
+    """The blocking update creates the only dependency link. Closing the attempt before
+    recording that link would escalate the tier despite the empty cut."""
+    planner = _agent(client, key, "planner")
+    dep = _item(client, key, "unmerged prerequisite")
+    item = _item(client, key, "needs the prerequisite")
+    row = _blocked_attempt(client, key, db, planner, item, tier="cheap", n=1,
+                           blocker=f"needs {dep} to merge")
+    assert items_svc.unfinished_dependency_ids(db, _stored(db, item)) == [_stored(db, dep).id]
+    assert row.failure_class == dsvc.FAILURE_DEPENDENCY
+    assert _details(client, key, item)["brief"]["tier"] == {"value": "cheap", "basis": "previous"}
 
 
 def test_a_dependency_only_block_keeps_the_tier_when_the_dependency_merges_later(client, key, db):

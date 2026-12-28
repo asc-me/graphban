@@ -215,7 +215,9 @@ block stores `dependency` on that same field.
 A dependency-only block keeps the tier too (GRPH-3288), beside the stale-base block: an
 attempt that ended `blocked`, wrote no commit (the branch was cut from the base and nothing
 yet said it got a commit), while the item had a `dependency` link to an item that was not
-done when the attempt ended. The child found the work unbuildable because another item had
+done when the attempt ended. The blocking update itself can supply a commit receipt or
+name a dependency in the blocker text. Both count when the server classifies the attempt.
+The child found the work unbuildable because another item had
 not merged, recorded the dependency and blocked without changing code — nothing about that
 says the tier was too low. A dependency that merges minutes later still counts: the
 exemption was stored while it was open. A block on the work itself still escalates,
