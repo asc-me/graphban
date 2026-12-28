@@ -239,16 +239,17 @@ def _was_cancelled(wf_run: dict, checks: list[dict]) -> bool:
       same as a cancel here; the newer run of the workflow then decides, as a re-run does.
     """
     from . import propose
-    if (str(wf_run.get("status") or "").lower() == "completed"
-            and str(wf_run.get("conclusion") or "").lower() == "cancelled"):
-        return True
+    run_cancelled = (str(wf_run.get("status") or "").lower() == "completed"
+                     and str(wf_run.get("conclusion") or "").lower() == "cancelled")
     cancelled = [c for c in checks if c["conclusion"] == "CANCELLED"]
-    if any("${{" in c["name"] for c in cancelled):
-        return True
-    if not cancelled:
-        return False
     settled = propose._PASSING | propose._RUNNING | {"CANCELLED"}
     failed = [c for c in checks if propose._check_verdict(c) not in settled]
+    if any("${{" in c["name"] for c in cancelled):
+        return True
+    # GRPH-3230: a run concluded `cancelled` is read by its jobs too; a job that failed
+    # before the cancel is a real failure the cancel does not take back.
+    if not cancelled:
+        return run_cancelled and not failed
     if not failed:
         return True
     ended = [_when(c.get("completedAt")) for c in cancelled]
@@ -256,6 +257,19 @@ def _was_cancelled(wf_run: dict, checks: list[dict]) -> bool:
     if None in ended or None in began:
         return False
     return min(began) >= max(ended)
+
+
+def _newer_ran(last: dict, own: list[dict]) -> bool:
+    """False when the newer run is over and ran nothing: it cannot stand in for an older run.
+
+    GRPH-3230: a run whose jobs were all skipped says nothing about the head. A run still
+    going stands in (the head is pending).
+    """
+    if str(last.get("status") or "").lower() != "completed":
+        return True
+    if str(last.get("conclusion") or "").lower() == "skipped":
+        return False
+    return any(str(c.get("conclusion") or "").upper() != "SKIPPED" for c in own)
 
 
 def _without_replaced_runs(checks: list[dict], wf_runs: list[dict]) -> list[dict]:
@@ -281,7 +295,8 @@ def _without_replaced_runs(checks: list[dict], wf_runs: list[dict]) -> list[dict
     for r in wf_runs:
         last = newest[r.get("workflow_id")]
         if (r["id"] != last["id"] and r["id"] in by_run
-                and _was_cancelled(r, by_run[r["id"]])):
+                and _was_cancelled(r, by_run[r["id"]])
+                and _newer_ran(last, by_run.get(last["id"], []))):
             replaced.add(r["id"])
             deciding[last["id"]] = last
     out = [c for c in checks if _run_id(c) not in replaced]

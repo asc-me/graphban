@@ -1380,7 +1380,7 @@ def _fetch(owner: str, repo: str, sha: str, token: str) -> _Fetched:
 # same workflow is what decides; a cancelled run with none newer is still a failure.
 
 
-def _was_cancelled(jobs: list) -> bool:
+def _was_cancelled(jobs: list, run_cancelled: bool = False) -> bool:
     """Whether a run GitHub concluded `failure` was in fact cancelled, by its jobs.
 
     A gate job with `if: always()` still runs after a cancel and fails on what it finds, and
@@ -1388,15 +1388,19 @@ def _was_cancelled(jobs: list) -> bool:
     cancelled job whose matrix name was never expanded, which only a cancelled run leaves; or
     cancelled jobs with every failure after them. A failure that came first is a real one,
     whose siblings fail-fast cancelled, and so is one whose time cannot be compared.
+
+    A run GitHub itself concluded `cancelled` (`run_cancelled`) is read the same way (GRPH-3230):
+    a job that failed before the cancel is a real failure, and a cancel after it does not
+    take that back.
     """
     jobs = [job for job in jobs if isinstance(job, dict)]
     stopped = [job for job in jobs if _conclusion(job) == "cancelled"]
-    if not stopped:
-        return False
-    if any("${{" in _name(job) for job in stopped):
-        return True
     failed = [job for job in jobs
               if _conclusion(job) in FAIL_CONCLUSIONS and _conclusion(job) != "cancelled"]
+    if not stopped:
+        return run_cancelled and not failed
+    if any("${{" in _name(job) for job in stopped):
+        return True
     if not failed:
         return True
     ended = [_parse_time(job.get("completed_at")) for job in stopped]
@@ -1424,12 +1428,13 @@ def _replaced_runs(owner: str, repo: str, workflows: list, token: str,
         if held is None or order(run) > order(held):
             newest[run["workflow_id"]] = run
     replaced: list[tuple[dict, dict]] = []
+    newer_ran: dict = {}
     for run in runs:
         newer = newest[run["workflow_id"]]
         if order(newer) <= order(run) or not _settled(run):
             continue
-        cancelled = _conclusion(run) == "cancelled"
-        if _conclusion(run) == "failure" and run.get("id") is not None:
+        cancelled = False
+        if _conclusion(run) in ("failure", "cancelled") and run.get("id") is not None:
             jobs, fault = _fetch_jobs(owner, repo, run["id"], token)
             if fault is not None:
                 if _cannot_read(fault):
@@ -1437,7 +1442,22 @@ def _replaced_runs(owner: str, repo: str, workflows: list, token: str,
                 return [], fault
             if jobs_read is not None:
                 jobs_read[run["id"]] = jobs
-            cancelled = _was_cancelled(jobs or [])
+            cancelled = _was_cancelled(jobs or [], _conclusion(run) == "cancelled")
+        if cancelled and _settled(newer):
+            # A newer run that ran nothing (every job skipped) decides nothing (GRPH-3230).
+            stood = newer_ran.get(newer.get("id"))
+            if stood is None:
+                stood = False
+                if _conclusion(newer) != "skipped" and newer.get("id") is not None:
+                    njobs, fault = _fetch_jobs(owner, repo, newer["id"], token)
+                    if fault is not None:
+                        if not _cannot_read(fault):
+                            return [], fault
+                    else:
+                        stood = any(isinstance(j, dict) and _conclusion(j) != "skipped"
+                                    for j in njobs or [])
+                newer_ran[newer.get("id")] = stood
+            cancelled = stood
         if cancelled:
             replaced.append((run, newer))
     return replaced, None
