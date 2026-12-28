@@ -44,15 +44,20 @@ const SHAPE_OPENERS: readonly [string, string][] = [
   [">", "]"],
 ];
 
+/** A label is drawn as text, so a Mermaid line break in it reads as a space. */
+function plainLabel(label: string): string {
+  return label.replace(/\s*<br\s*\/?>\s*/gi, " ");
+}
+
 function stripQuotes(label: string): string {
   const text = label.trim();
   if (
     (text.startsWith('"') && text.endsWith('"')) ||
     (text.startsWith("'") && text.endsWith("'"))
   ) {
-    return text.slice(1, -1);
+    return plainLabel(text.slice(1, -1));
   }
-  return text;
+  return plainLabel(text);
 }
 
 function readId(line: string, i: number): { id: string; end: number } | null {
@@ -95,7 +100,7 @@ function scanFlowLine(
       if (line[i] === "|") {
         const end = line.indexOf("|", i + 1);
         if (end < 0) return null;
-        pendingLabel = line.slice(i + 1, end);
+        pendingLabel = plainLabel(line.slice(i + 1, end).trim());
         i = end + 1;
         while (line[i] === " ") i++;
       }
@@ -260,7 +265,7 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
         continue;
       }
       const id = match[1] || match[3];
-      const label = match[2] || match[3] || id;
+      const label = plainLabel(match[2] || match[3] || id);
       const outer = parent();
       if (!diagram.groups[id]) {
         // A connection above can name the group before this line opens it.

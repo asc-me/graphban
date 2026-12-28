@@ -263,4 +263,17 @@ describe("GRPH-3238 groups", () => {
     ]);
     expect(representative(diagram, "inner", new Set(["inner"]))).toBe("inner");
   });
+
+  it("reads a Mermaid line break in a label as a space", () => {
+    const diagram = read(
+      "flowchart LR",
+      '  subgraph g["Group<br/>one"]',
+      '    a["First<br>second"]',
+      "  end",
+      "  a -->|goes<br />on| n",
+    );
+    expect(diagram.groups.g.label).toBe("Group one");
+    expect(diagram.boxes.a.label).toBe("First second");
+    expect(diagram.connections).toEqual([{ from: "a", to: "n", label: "goes on" }]);
+  });
 });
