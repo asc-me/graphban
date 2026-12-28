@@ -40,6 +40,7 @@ from app.services import quotas
 from app.services import rule_pack
 from app.services import rule_toggles
 from app.services import rules_recommend
+from app.services import single_row
 
 #: The floor of D6's `ORG_MIN_PROJECTS`: two is the smallest signal a defect is not local.
 MIN_PROJECTS_FLOOR = 2
@@ -835,11 +836,10 @@ def dismiss(db: Session, user, org_id: str, suggestion_id: str) -> None:
     current = next((s for s in _current(db, org_id) if s["id"] == suggestion_id), None)
     if current is None:
         raise NotFound("No such suggestion")
-    row = db.get(OrgRuleSuggestionDismissal, (org_id, suggestion_id))
-    if row is None:
-        db.add(OrgRuleSuggestionDismissal(org_id=org_id, suggestion_id=suggestion_id,
-                                          fingerprint=current["fingerprint"]))
-    else:
+    row, created = single_row.get_or_insert(
+        db, OrgRuleSuggestionDismissal, {"org_id": org_id, "suggestion_id": suggestion_id},
+        fingerprint=current["fingerprint"])
+    if not created:
         row.fingerprint = current["fingerprint"]
         row.dismissed_at = datetime.now(timezone.utc)
     db.commit()
@@ -895,10 +895,9 @@ def note_published(db: Session, org_id: str) -> OrgRuleVersion:
     moved. Called after every org decision write, and on every read as a backstop, so a
     dropped toggle or an applied profile moves it just as a set does."""
     version = _version(_decisions(db, org_id))
-    row = db.get(OrgRuleVersion, org_id)
-    if row is None:
-        row = OrgRuleVersion(org_id=org_id, version=version, changed_at=utcnow())
-        db.add(row)
+    row, created = single_row.get_or_insert(
+        db, OrgRuleVersion, {"org_id": org_id}, version=version, changed_at=utcnow())
+    if created:
         db.commit()
     elif row.version != version:
         row.version, row.changed_at = version, utcnow()
@@ -917,11 +916,8 @@ def published_decisions(db: Session, org_id: str) -> dict:
 
 def record_box_applied(db: Session, key: ApiKey, org_id: str, version: str) -> BoxRuleSync:
     """CLOUD: a box reports the version it applied. Per sync key, latest report wins."""
-    row = db.get(BoxRuleSync, key.id)
+    row, _ = single_row.get_or_insert(db, BoxRuleSync, {"key_id": key.id}, org_id=org_id)
     now = utcnow()
-    if row is None:
-        row = BoxRuleSync(key_id=key.id, org_id=org_id)
-        db.add(row)
     if row.applied_version != version:
         row.applied_at = now
     row.org_id, row.applied_version, row.reported_at = org_id, version, now
@@ -982,9 +978,13 @@ def apply_decisions(db: Session, record: dict) -> RuleDecisionPull:
     org_id, version = record.get("org_id"), record.get("version")
     if not org_id or not version or not isinstance(record.get("toggles"), list):
         raise Validation("a rule-decision record needs org_id, version and toggles")
-    if db.get(Organization, org_id) is None:
-        db.add(Organization(id=org_id, name=record.get("org_name") or org_id))
-        db.flush()
+    # Two first pulls at once both find no mirror org and no pull row (GRPH-3235).
+    single_row.get_or_insert(db, Organization, {"id": org_id},
+                             name=record.get("org_name") or org_id)
+    pull, _ = single_row.get_or_insert(db, RuleDecisionPull, {"id": "instance"})
+    # One apply at a time. The toggles are read and then added, and a rule has one row per org,
+    # so a second pull waits here and then finds what the first wrote.
+    db.refresh(pull, with_for_update=True)
     wanted = {t["rule_id"]: t for t in record["toggles"]}
     for row in db.scalars(select(RuleToggle).where(RuleToggle.org_id == org_id)):
         if row.rule_id not in wanted:
@@ -995,11 +995,9 @@ def apply_decisions(db: Session, record: dict) -> RuleDecisionPull:
         row = existing.get(rid) or RuleToggle(rule_id=rid, org_id=org_id)
         row.on, row.params, row.locked = t.get("on"), t.get("params"), bool(t.get("locked"))
         db.add(row)
-    pull = db.get(RuleDecisionPull, "instance") or RuleDecisionPull(id="instance")
     prof = record.get("profile") or {}
     pull.org_id, pull.applied_version, pull.applied_at = org_id, version, utcnow()
     pull.profile, pull.profile_version, pull.reported = prof.get("id"), prof.get("version"), False
-    db.add(pull)
     db.commit()
     return pull
 

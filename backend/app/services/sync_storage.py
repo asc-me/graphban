@@ -29,6 +29,7 @@ from app.config import settings
 from app.models import DocumentChunk, Organization, Project, SyncStorageConfig, utcnow
 from app.services import drive_sync
 from app.services import prds as prd_svc
+from app.services import single_row
 
 SINGLETON_ID = "deployment"
 MAX_PATH = 1024
@@ -53,10 +54,8 @@ def _row(db: Session) -> SyncStorageConfig | None:
 
 
 def get_config(db: Session) -> SyncStorageConfig:
-    row = _row(db)
-    if row is None:
-        row = SyncStorageConfig(id=SINGLETON_ID)
-        db.add(row)
+    row, created = single_row.get_or_insert(db, SyncStorageConfig, {"id": SINGLETON_ID})
+    if created:
         db.commit()
         db.refresh(row)
     return row

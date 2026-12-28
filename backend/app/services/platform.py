@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings as app_settings
 from app import providers
-from app.services import failover
+from app.services import failover, single_row
 from app.services.credential_retry import DECIDE_FAIL_PREFIX as _DECIDE_FAIL_PREFIX
 from app.providers import probe
 from app.providers import registry as provider_registry
@@ -36,10 +36,8 @@ logger = logging.getLogger("graphban.platform")
 
 
 def get_config(db: Session, project_id: str = "core") -> PlatformConfig:
-    cfg = db.get(PlatformConfig, project_id)
-    if cfg is None:
-        cfg = PlatformConfig(project_id=project_id)
-        db.add(cfg)
+    cfg, created = single_row.get_or_insert(db, PlatformConfig, {"project_id": project_id})
+    if created:
         db.commit()
         db.refresh(cfg)
     return cfg
@@ -847,10 +845,7 @@ def set_project_decider_roles(db: Session, project_id: str, roles: dict) -> Proj
 def set_scope_decider_roles(db: Session, scope: str, roles: dict) -> DeploymentConfig:
     """Replace a scope's (org or platform) per-job decider pointers."""
     cleaned = _clean_decider_roles(db, scope or "", roles)
-    row = db.get(DeploymentConfig, scope or "")
-    if row is None:
-        row = DeploymentConfig(scope=scope or "")
-        db.add(row)
+    row, _ = single_row.get_or_insert(db, DeploymentConfig, {"scope": scope or ""})
     row.decider_roles = cleaned
     db.commit()
     db.refresh(row)
@@ -1583,10 +1578,7 @@ def set_scope_defaults(db: Session, scope: str, *, default_credential_id: str | 
     the UI because an unusable credential that can still be chosen is the same defect one layer
     along — the UI merely stops being the place it is noticed.
     """
-    row = db.get(DeploymentConfig, scope or "")
-    if row is None:
-        row = DeploymentConfig(scope=scope or "")
-        db.add(row)
+    row, _ = single_row.get_or_insert(db, DeploymentConfig, {"scope": scope or ""})
 
     for field, value, what in (
         ("default_credential_id", default_credential_id, "default"),

@@ -40,6 +40,7 @@ RACED = {
     "services/items.py": "test_sign_off_and_receipt_delivery_lock_the_same_review",
     "services/rulings.py": "test_recording_an_arbiter_try_locks_the_wait_it_writes",
     "services/registration.py": "test_two_first_registration_ids_agree_on_the_locked_row",
+    "services/rules_org.py": "test_two_rule_pulls_that_add_the_same_rule_queue_on_the_pull_row",
 }
 
 postgres_only = pytest.mark.skipif(
@@ -539,3 +540,64 @@ def test_two_first_registration_ids_agree_on_the_locked_row(org):
     assert out == [minted]
     with SessionLocal() as s:
         assert s.get(SyncLink, "instance").instance_id == minted
+
+
+@postgres_only
+def test_two_rule_pulls_that_add_the_same_rule_queue_on_the_pull_row(_clean_database, monkeypatch):
+    """GRPH-3235: the org and the pull row exist, and the new version adds a rule.
+
+    Without the lock both pulls find the rule missing and both add it, and a rule has one row
+    per org, so the second fails on its insert. With it the second waits before it reads the
+    toggles, then updates the row the first wrote. Each pull stops just before its commit until
+    the other is there too or is waiting on a lock, so the order is forced either way.
+    """
+    import threading
+    import time
+
+    from app.models import RuleToggle
+    from app.services import rules_org
+
+    record = {"org_id": "lk_rules", "org_name": "Rules", "version": "v1",
+              "toggles": [{"rule_id": "lk-rule", "on": True, "locked": True}]}
+    with SessionLocal() as s:
+        rules_org.apply_decisions(s, record)
+    record = {**record, "version": "v2",
+              "toggles": record["toggles"] + [{"rule_id": "lk-rule-added", "on": True}]}
+    pids: dict = {}
+    at_the_write: list = []
+    started = threading.Barrier(2)
+    real = rules_org.utcnow
+
+    def meet():
+        me = threading.get_ident()
+        at_the_write.append(me)
+        other = next(p for t, p in pids.items() if t != me)
+        deadline = time.monotonic() + 15
+        while len(at_the_write) < 2 and time.monotonic() < deadline:
+            with SessionLocal() as s:
+                if s.scalar(text("SELECT cardinality(pg_blocking_pids(:p)) > 0"), {"p": other}):
+                    break
+            time.sleep(0.02)
+        return real()
+
+    monkeypatch.setattr(rules_org, "utcnow", meet)   # called once, after the toggles are added
+    out: list = []
+
+    def pull():
+        try:
+            with SessionLocal() as s:
+                pids[threading.get_ident()] = s.scalar(text("SELECT pg_backend_pid()"))
+                started.wait(timeout=20)
+                out.append(rules_org.apply_decisions(s, record).applied_version)
+        except Exception as e:  # noqa: BLE001 — the failure is what the test reports
+            out.append(e)
+
+    threads = [threading.Thread(target=pull) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(40)
+    assert out == ["v2", "v2"]
+    with SessionLocal() as s:
+        assert sorted(s.scalars(select(RuleToggle.rule_id).where(
+            RuleToggle.org_id == "lk_rules"))) == ["lk-rule", "lk-rule-added"]

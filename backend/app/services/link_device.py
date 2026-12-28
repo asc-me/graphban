@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.models import SyncLink, SyncProject, utcnow
 from app.security import apikey, secrets
+from app.services import single_row
 
 _LINK_ID = "instance"
 _TIMEOUT = 10.0
@@ -148,8 +149,9 @@ def start(db: Session, *, label: str = "", requested_console: str = "") -> dict:
     except _Unknown as e:
         return {"status": "unknown", "reason": str(e)}
     if link is None:
-        link = SyncLink(id=_LINK_ID)
-        db.add(link)
+        # Created only now, after the console answered: another sign-in, a registration or a
+        # share toggle may have made the row meanwhile (GRPH-3235).
+        link, _ = single_row.get_or_insert(db, SyncLink, {"id": _LINK_ID})
     shown = {"console_url": base, "user_code": data["user_code"],
              "verification_url": data.get("verification_url") or f"{base}/link",
              "expires_at": data.get("expires_at"), "interval": data.get("interval")}
