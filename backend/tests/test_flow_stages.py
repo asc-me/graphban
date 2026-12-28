@@ -243,6 +243,7 @@ STATUS_WRITERS = {
     "app/services/ci_pull.py": "flush",
     "app/services/delegation.py": "flush",
     "app/services/design_sets.py": "flush",
+    "app/services/documents.py": "writes Document.status for a system-spec idea, draft or lock; does not write Item.status",
     "app/services/fleet.py": "flush",
     "app/services/gitops.py": "flush",
     "app/services/harness.py": "flush",

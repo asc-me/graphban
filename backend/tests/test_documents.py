@@ -683,8 +683,9 @@ def test_an_idea_is_created_and_edited_with_no_prd_by_a_person_and_by_an_agent_k
 
 
 def test_an_idea_refuses_a_prd_id(db, pid):
-    with pytest.raises(errors.Validation, match="not linked"):
-        _idea(db, pid, "x", prd_id="PRD-1")
+    """A write with a PRD is a draft link (GRPH-3258), not an idea. A missing spec is 404."""
+    with pytest.raises(errors.NotFound, match="not found"):
+        _idea(db, pid, "x", prd_id="PRD-missing")
 
 
 def test_a_prd_can_cite_an_idea_and_the_citation_is_labeled(client, auth, db, pid):
@@ -708,6 +709,316 @@ def test_a_prd_can_cite_an_idea_and_the_citation_is_labeled(client, auth, db, pi
     stored = docs.get_document(db, pid, idea["id"])
     assert stored["governing"] is False and stored["status"] == "idea"
     assert prd.id
+
+
+# ---- GRPH-3258: linking an idea makes a draft; withdraw returns it to an idea ----
+
+
+def _history(db, pid, slug):
+    return list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.kind == "system_spec",
+        Document.slug == slug).order_by(Document.version)))
+
+
+def test_linking_an_idea_keeps_text_number_and_history_and_approval_locks_at_1_0(db, pid):
+    """Acceptance: linking an idea at 0.3 keeps text, number and history; approving
+    that PRD locks it at 1.0."""
+    from tests.prd_approve import approve
+
+    first = _idea(db, pid, "## Flow\nv1")
+    _idea(db, pid, "## Flow\nv2")
+    idea = _idea(db, pid, "## Flow\nv3")
+    assert idea["version"] == 3 and idea["spec_version"] == "0.3"
+    before = [(r.id, r.version, r.content_hash) for r in _history(db, pid, "auth-flow")]
+    assert len(before) == 3
+
+    prd = prd_svc.create_prd(db, title="Auth draft", project_id=pid, body=BODY)
+    linked = docs.put_document(
+        db, project_id=pid, kind="system_spec", body="## Flow\nv3", title="Auth flow",
+        slug="auth-flow", prd_id=prd.id, created_by=PERSON)
+    assert linked["id"] == idea["id"]
+    assert linked["status"] == "draft" and linked["prd_id"] == prd.id
+    assert linked["spec_version"] == "0.3" and linked["version"] == 3
+    assert linked["content_hash"] == idea["content_hash"]
+    stored = docs.get_document(db, pid, idea["id"])
+    assert "v3" in stored["chunks"][0]["text"]
+    after_link = [(r.id, r.version, r.content_hash) for r in _history(db, pid, "auth-flow")]
+    assert after_link == before
+    assert all(r.status == "draft" and r.prd_id == prd.id for r in _history(db, pid, "auth-flow"))
+
+    approve(db, prd)
+    locked = docs.get_document(db, pid, _history(db, pid, "auth-flow")[-1].id)
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    assert locked["status"] == "approved" and locked["spec_version"] == "1.0"
+    assert locked["governing"] is True
+    assert "v3" in locked["chunks"][0]["text"]
+    hist = _history(db, pid, "auth-flow")
+    assert [r.version for r in hist] == [1, 2, 3, 4]
+    assert hist[2].content_hash == idea["content_hash"]
+
+
+def test_withdrawing_a_prd_returns_the_draft_to_an_idea_and_does_not_reuse_the_number(db, pid):
+    """Acceptance: withdrawing a PRD turns its draft back into an idea with text and
+    history unchanged, and the number is not given to a later save."""
+    first = _idea(db, pid, "## Flow\nv1")
+    _idea(db, pid, "## Flow\nv2")
+    idea = _idea(db, pid, "## Flow\nv3")
+    hashes = [r.content_hash for r in _history(db, pid, "auth-flow")]
+    prd = prd_svc.create_prd(db, title="Auth withdraw", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id, created_by=PERSON)
+    prd.filed_from_project_id = "other"
+    prd_svc.withdraw_filed_prd(db, prd, closed_by=PERSON)
+
+    rows = _history(db, pid, "auth-flow")
+    current = rows[-1]
+    assert current.status == "idea" and current.prd_id is None
+    assert current.version == 3 and current.spec_minor == 3
+    assert current.content_hash == idea["content_hash"]
+    assert [r.content_hash for r in rows] == hashes
+    assert docs.get_document(db, pid, first["id"])["chunks"][0]["text"]
+
+    again = _idea(db, pid, "## Flow\nv4")
+    assert again["version"] == 4 and again["spec_version"] == "0.4"
+    assert again["version"] != 3
+
+
+def test_unlinking_a_draft_returns_it_to_an_idea(db, pid):
+    idea = _idea(db, pid, "## Flow\nkeep me")
+    prd = prd_svc.create_prd(db, title="Auth unlink", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    back = docs.unlink_spec(db, project_id=pid, slug="auth-flow")
+    assert back["status"] == "idea" and back["prd_id"] is None
+    assert back["id"] == idea["id"] and back["content_hash"] == idea["content_hash"]
+    assert back["spec_version"] == "0.1"
+
+
+def _draft(db, pid, body, prd_ref, *, slug="auth-flow", title="Auth flow"):
+    return docs.put_document(db, project_id=pid, kind="system_spec", body=body, title=title,
+                             slug=slug, prd_id=prd_ref, created_by=PERSON)
+
+
+def _other_refs(db, pid, prd):
+    """The PRD's number and its id in lower case: two references `get_prd` also takes."""
+    import re
+
+    number, lower = re.search(r"(\d+)$", prd.id).group(1), prd.id.lower()
+    assert number != prd.id and lower != prd.id
+    for ref in (number, lower):
+        assert prd_svc.get_prd(db, ref, project_ids=[pid]).id == prd.id
+    return number, lower
+
+
+def test_a_draft_saved_under_a_number_and_a_lower_case_id_locks_at_1_0(db, pid):
+    """The stored owner is the PRD's id whatever reference the save used, so approval
+    finds the draft. Stored as given, the second save was passed over: PRD approved,
+    spec left a draft at 0.2."""
+    prd = prd_svc.create_prd(db, title="Auth by reference", project_id=pid, body=BODY)
+    number, lower = _other_refs(db, pid, prd)
+    first = _draft(db, pid, "## Flow\nv1", number)
+    second = _draft(db, pid, "## Flow\nv2", lower)
+    assert first["prd_id"] == prd.id and second["prd_id"] == prd.id
+    assert second["status"] == "draft" and second["spec_version"] == "0.2"
+    assert {r.prd_id for r in _history(db, pid, "auth-flow")} == {prd.id}
+
+    approve(db, prd)
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    newest = _history(db, pid, "auth-flow")[-1]
+    assert newest.status == "approved" and (newest.spec_major, newest.spec_minor) == (1, 0)
+    assert "v2" in docs.get_document(db, pid, newest.id)["chunks"][0]["text"]
+
+
+def test_an_idea_linked_by_number_then_saved_by_lower_case_id_locks_at_1_0(db, pid):
+    _idea(db, pid, "## Flow\nv1")
+    prd = prd_svc.create_prd(db, title="Auth linked by number", project_id=pid, body=BODY)
+    number, lower = _other_refs(db, pid, prd)
+    linked = docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=number)
+    assert linked["prd_id"] == prd.id
+    saved = _draft(db, pid, "## Flow\nv2", lower)
+    assert saved["prd_id"] == prd.id and saved["spec_version"] == "0.2"
+    approve(db, prd)
+    newest = _history(db, pid, "auth-flow")[-1]
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    assert newest.status == "approved" and (newest.spec_major, newest.spec_minor) == (1, 0)
+
+
+def test_a_draft_the_prd_owns_and_cannot_lock_holds_approval_and_is_named(db, pid):
+    """A newest version that is not this PRD's own draft is never passed over: the grill
+    stays open and names the spec, and the lock itself refuses."""
+    prd = prd_svc.create_prd(db, title="Auth unlockable", project_id=pid, body=BODY)
+    _draft(db, pid, "## Flow\nv1", prd.id)
+    _draft(db, pid, "## Flow\nv2", prd.id)
+    newest = _history(db, pid, "auth-flow")[-1]
+    newest.prd_id = prd.id.lower()  # a row stored under another reference to the PRD
+    db.commit()
+
+    with pytest.raises(errors.Validation, match="auth-flow"):
+        docs.lock_prd_drafts(db, prd, commit=False)
+    db.rollback()
+    approve(db, prd)
+    assert prd_svc.get_prd(db, prd.id).status != "approved"
+    held = prd_svc.completion(db, prd.id, project_id=pid)
+    assert held["complete"] is False
+    assert any("auth-flow" in q and "cannot be locked" in q
+               for q in held["outstanding_questions"])
+    rows = _history(db, pid, "auth-flow")
+    assert [r.status for r in rows] == ["draft", "draft"]
+
+    # Unlinked and linked again, the same PRD approves and the spec locks.
+    docs.unlink_spec(db, project_id=pid, slug="auth-flow")
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    assert prd_svc.completion(db, prd.id, project_id=pid)["complete"] is True
+    prd_svc.sync_status(db, prd)
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    assert _history(db, pid, "auth-flow")[-1].status == "approved"
+
+
+@pytest.mark.parametrize("slug", ["", "Bad Slug!", "../../etc/x"])
+def test_a_spec_started_from_a_prd_refuses_a_slug_that_is_not_a_spec_slug(db, pid, slug):
+    """The same check as an idea's: a slug becomes a file path."""
+    prd = prd_svc.create_prd(db, title="Auth slug", project_id=pid, body=BODY)
+    with pytest.raises(errors.Validation, match="not a spec slug"):
+        _draft(db, pid, "## Flow\nv1", prd.id, slug=slug)
+    with pytest.raises(errors.Validation, match="not a spec slug"):
+        docs.link_spec(db, project_id=pid, slug=slug, prd_id=prd.id)
+    with pytest.raises(errors.Validation, match="not a spec slug"):
+        _idea(db, pid, "## Flow\nv1", slug=slug)
+    assert db.scalars(select(Document).where(
+        Document.project_id == pid, Document.kind == "system_spec")).all() == []
+
+
+def test_an_approved_prd_takes_no_draft(db, pid):
+    """Its approval has passed, so a draft linked now would never lock."""
+    idea = _idea(db, pid, "## Flow\nv1")
+    prd = prd_svc.create_prd(db, title="Auth approved", project_id=pid, body=BODY)
+    approve(db, prd)
+    assert prd.status == "approved"
+    with pytest.raises(errors.Validation, match="already approved"):
+        docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    with pytest.raises(errors.Validation, match="already approved"):
+        _draft(db, pid, "## Flow\nv2", prd.id)
+    with pytest.raises(errors.Validation, match="already approved"):
+        _draft(db, pid, "## Flow\nnew", prd.id, slug="billing-flow", title="Billing")
+    rows = _history(db, pid, "auth-flow")
+    assert [(r.id, r.status, r.prd_id) for r in rows] == [(idea["id"], "idea", None)]
+    assert _history(db, pid, "billing-flow") == []
+
+
+def test_a_closed_prd_takes_no_draft(db, pid):
+    idea = _idea(db, pid, "## Flow\nv1")
+    prd = prd_svc.create_prd(db, title="Auth closed", project_id=pid, body=BODY)
+    prd.filed_from_project_id = "other"
+    prd_svc.withdraw_filed_prd(db, prd, closed_by=PERSON)
+    assert prd.status == "closed"
+    with pytest.raises(errors.Validation, match="is closed"):
+        docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    with pytest.raises(errors.Validation, match="is closed"):
+        _draft(db, pid, "## Flow\nv2", prd.id)
+    with pytest.raises(errors.Validation, match="is closed"):
+        _draft(db, pid, "## Flow\nnew", prd.id, slug="billing-flow", title="Billing")
+    rows = _history(db, pid, "auth-flow")
+    assert [(r.id, r.status, r.prd_id) for r in rows] == [(idea["id"], "idea", None)]
+
+
+def test_an_approved_prd_with_an_open_rebaseline_takes_a_draft_and_locks_it(db, pid):
+    """A rebaseline re-opens the grill, so its approval is still to come."""
+    _idea(db, pid, "## Flow\nv1")
+    prd = prd_svc.create_prd(db, title="Auth rebaseline", project_id=pid, body=BODY)
+    approve(db, prd)
+    prd_svc.request_rebaseline(db, prd, reason_type="learning",
+                               reason="the flow changed", requested_by=PERSON)
+    linked = docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    assert linked["status"] == "draft" and linked["prd_id"] == prd.id
+    saved = _draft(db, pid, "## Flow\nv2", prd.id)
+    assert saved["spec_version"] == "0.2"
+    approve(db, prd)
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    newest = _history(db, pid, "auth-flow")[-1]
+    assert newest.status == "approved" and (newest.spec_major, newest.spec_minor) == (1, 0)
+
+
+def test_release_and_unlink_without_commit_leave_the_transaction_open(db, pid):
+    """`commit=False` holds all the way down: close and withdraw release drafts inside
+    their own transaction, so a rollback there takes the release back with it."""
+    _idea(db, pid, "## Flow\nv1")
+    prd = prd_svc.create_prd(db, title="Auth one transaction", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+
+    assert docs.release_prd_drafts(db, prd, commit=False) == 1
+    assert _history(db, pid, "auth-flow")[-1].status == "idea"
+    db.rollback()
+    row = _history(db, pid, "auth-flow")[-1]
+    assert row.status == "draft" and row.prd_id == prd.id
+
+    docs.unlink_spec(db, project_id=pid, slug="auth-flow", commit=False)
+    db.rollback()
+    assert _history(db, pid, "auth-flow")[-1].status == "draft"
+
+    assert docs.release_prd_drafts(db, prd) == 1
+    db.rollback()
+    row = _history(db, pid, "auth-flow")[-1]
+    assert row.status == "idea" and row.prd_id is None
+
+
+@pytest.mark.parametrize("how", ["withdraw", "close"])
+def test_closing_a_prd_commits_nothing_while_it_releases_its_drafts(db, pid, monkeypatch, how):
+    """Close and withdraw release drafts with `commit=False`, and no commit happens
+    inside the release: the close and the release land in the caller's one commit."""
+    _idea(db, pid, "## Flow\nv1")
+    prd = prd_svc.create_prd(db, title=f"Auth {how}", project_id=pid, body=BODY)
+    if how == "close":
+        # Close needs a baseline, so the draft is one linked during a rebaseline.
+        approve(db, prd)
+        prd_svc.request_rebaseline(db, prd, reason_type="learning",
+                                   reason="the flow changed", requested_by=PERSON)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    commits, during = [], []
+    real_commit, real_release = db.commit, docs.release_prd_drafts
+
+    def commit():
+        commits.append(1)
+        real_commit()
+
+    def release(db_, prd_, **kw):
+        before = len(commits)
+        n = real_release(db_, prd_, **kw)
+        during.append((n, len(commits) - before, kw))
+        return n
+
+    monkeypatch.setattr(db, "commit", commit)
+    monkeypatch.setattr(docs, "release_prd_drafts", release)
+    if how == "withdraw":
+        prd.filed_from_project_id = "other"
+        prd_svc.withdraw_filed_prd(db, prd, closed_by=PERSON)
+    else:
+        dropped = [{"section": t, "disposition": "deferred", "reason": "not built"}
+                   for t in prd_svc.dropped_intent(db, prd)]
+        prd_svc.close_prd(db, prd, dispositions=dropped, closed_by=PERSON)
+    assert during == [(1, 0, {"commit": False})]
+    assert commits
+    row = _history(db, pid, "auth-flow")[-1]
+    assert prd.status == "closed" and row.status == "idea" and row.prd_id is None
+
+
+def test_a_draft_of_a_prd_in_another_project_is_not_released(db, pid):
+    """Two projects can share a stored PRD id; release reads its own project's drafts."""
+    from app.models import Project
+
+    other = Project(id="other-proj", name="Other", tag="OTH",
+                    org_id=db.get(Project, pid).org_id)
+    db.add(other)
+    db.commit()
+    prd = prd_svc.create_prd(db, title="Auth here", project_id=pid, body=BODY)
+    _idea(db, pid, "## Flow\nv1")
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    stray = Document(id=docs.new_id(), project_id=other.id, kind="system_spec",
+                     title="Elsewhere", slug="auth-flow", screen="auth-flow", prd_id=prd.id,
+                     version=1, spec_minor=1, status="draft", content_hash="x",
+                     governing=False, created_by=PERSON)
+    db.add(stray)
+    db.commit()
+    assert docs.release_prd_drafts(db, prd) == 1
+    db.refresh(stray)
+    assert stray.status == "draft" and stray.prd_id == prd.id
 
 
 # ---- GRPH-3280: the Stack map is a generated spec with reserved slug stack ----

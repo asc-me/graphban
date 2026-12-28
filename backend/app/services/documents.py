@@ -19,6 +19,11 @@ the same title is a new version; older versions stay readable through `get_docum
 
 A `system_spec` with no PRD is an idea (GRPH-3257, P156). Anyone who can write to the project,
 person or agent, can create and change one. It governs nothing. Identity is the slug.
+Linking an idea to a PRD makes a draft (GRPH-3258): text, number and history stay, and it
+belongs to that one PRD. Unlinking or withdrawing the PRD turns it back into an idea.
+Approving the PRD locks the draft at the next major version. A draft is stored under the
+PRD's id, whatever reference the write used. A closed PRD, or an approved one with no open
+rebaseline, takes no draft. A draft the PRD owns and cannot lock holds its approval.
 
 The Stack map is a generated spec with the reserved slug `stack` (GRPH-3280, P156). Nobody
 edits it: `put_document` refuses that slug. `get_document` with slug `stack` returns the
@@ -62,6 +67,8 @@ REFERENCE = "reference"
 # A system spec (P156). With no PRD it is an idea: never governing, never handed to a builder.
 SYSTEM_SPEC = "system_spec"
 IDEA = "idea"
+DRAFT = "draft"
+LOCKED = "approved"
 # The generated Stack map. Reserved: never stored as an idea, never written by put_document.
 STACK_SLUG = "stack"
 # `auth-flow`: lowercase letters, digits, hyphens; no leading, trailing or doubled hyphen.
@@ -309,13 +316,8 @@ def put_idea(
             hint="omit prd_id; linking an idea to a PRD is a later write")
     if not created_by:
         raise errors.Validation("an idea needs a writer")
-    slug = (slug or "").strip()
+    slug = _spec_slug(slug)
     title = (title or "").strip()
-    _refuse_stack_slug(slug)
-    if not slug or not _SLUG.match(slug):
-        raise errors.Validation(
-            f"slug is not a spec slug: {slug!r}",
-            hint="lowercase letters, digits and hyphens, e.g. auth-flow")
     if not title:
         raise errors.Validation("title is empty", hint="an idea is listed by title")
     if not (body or "").strip():
@@ -329,12 +331,18 @@ def put_idea(
         raise errors.Validation(
             f"{slug} is linked to a PRD",
             hint="an idea has no PRD; unlink it before editing it as an idea")
+    if current is not None and current.status == LOCKED:
+        raise errors.Validation(
+            f"{slug} is locked at {_spec_label(current)}",
+            hint="a locked version does not change; a later PRD opens a new draft")
     if current is not None and current.content_hash == digest and current.title == title:
         return to_dict(current)
+    nxt = (current.version + 1) if current else 1
     doc = Document(
         id=new_id(), project_id=project_id, kind=SYSTEM_SPEC, title=title, slug=slug,
-        screen=slug, prd_id=None, version=(current.version + 1) if current else 1,
-        status=IDEA, content_hash=digest, governing=False, created_by=created_by)
+        screen=slug, prd_id=None, version=nxt, spec_major=0, spec_minor=nxt,
+        spec_base="", status=IDEA, content_hash=digest, governing=False,
+        created_by=created_by)
     _chunk(doc, body)
     for c in doc.chunks:
         c.governing = False
@@ -342,6 +350,269 @@ def put_idea(
     citations_svc.record_document(db, doc)
     db.commit()
     return to_dict(doc)
+
+
+def _spec_label(doc: Document) -> str:
+    return f"{doc.spec_major}.{doc.spec_minor}"
+
+
+def _spec_slug(slug: str | None) -> str:
+    """The slug of a system spec, checked. Every write that stores one calls this.
+
+    A slug becomes a file path (`specs/<slug>/<version>.md`), so nothing but the
+    `auth-flow` shape is ever stored.
+    """
+    slug = (slug or "").strip()
+    _refuse_stack_slug(slug)
+    if not slug or not _SLUG.match(slug):
+        raise errors.Validation(
+            f"slug is not a spec slug: {slug!r}",
+            hint="lowercase letters, digits and hyphens, e.g. auth-flow")
+    return slug
+
+
+def _spec_rows(db: Session, project_id: str, slug: str) -> list[Document]:
+    return list(db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == SYSTEM_SPEC,
+        Document.slug == slug).order_by(Document.version)))
+
+
+def _approved_base(db: Session, project_id: str, slug: str) -> str:
+    """Newest locked `major.minor` of this slug, or empty when none is locked."""
+    locked = [r for r in _spec_rows(db, project_id, slug) if r.status == LOCKED]
+    return _spec_label(locked[-1]) if locked else ""
+
+
+def _draft_prd(db: Session, project_id: str, prd_id: str) -> Prd:
+    """The PRD a draft is linked to, resolved once and able to lock it.
+
+    `get_prd` takes a number or another casing. A caller stores `.id` of the row this
+    returns, never the reference it was given: the lock matches on the stored id.
+    A draft locks when its PRD is approved, so a PRD whose approval has passed, or that
+    is closed, takes none. A rebaseline re-opens the grill (the PRD reads `review`), and
+    its approval locks what was linked meanwhile.
+    """
+    prd = prd_svc.get_prd(db, prd_id, project_ids=[project_id])
+    if prd is None or prd.project_id != project_id:
+        raise errors.NotFound(f"prd not found in this project: {prd_id}")
+    if prd.status == "closed" or prd.close_record is not None:
+        raise errors.Validation(
+            f"{prd.id} is closed",
+            hint="a closed PRD takes no draft; link the spec to the PRD that changes it")
+    if prd.status == "approved" and not prd.pending_rebaseline:
+        raise errors.Validation(
+            f"{prd.id} is already approved",
+            hint="a draft locks when its PRD is approved, and that has passed; "
+                 "request a rebaseline of the PRD first, or link a PRD still in its grill")
+    return prd
+
+
+def _link_rows(db: Session, project_id: str, slug: str, prd: Prd) -> Document:
+    """Mark every unlocked version of `slug` as this PRD's draft. Does not commit."""
+    rows = _spec_rows(db, project_id, slug)
+    if not rows:
+        raise errors.NotFound(f"system spec not found: {slug}")
+    current = rows[-1]
+    if current.status == LOCKED:
+        raise errors.Validation(
+            f"{slug} is locked at {_spec_label(current)}",
+            hint="a later PRD opens a new draft from the locked version")
+    if current.status not in (IDEA, DRAFT):
+        raise errors.Validation(f"{slug} is {current.status}, not an idea or a draft")
+    if current.prd_id and current.prd_id != prd.id:
+        raise errors.Validation(
+            f"{slug} belongs to {current.prd_id}",
+            hint="a draft belongs to one PRD at a time")
+    base = current.spec_base or _approved_base(db, project_id, slug)
+    for row in rows:
+        if row.status == LOCKED:
+            continue
+        row.prd_id = prd.id
+        row.status = DRAFT
+        row.spec_base = base
+        if row.spec_minor == 0 and row.version:
+            row.spec_major, row.spec_minor = 0, row.version
+    return current
+
+
+def _settle(db: Session, commit: bool) -> None:
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+
+
+def link_spec(
+    db: Session, *, project_id: str, slug: str, prd_id: str, created_by: str = "",
+    commit: bool = True,
+) -> dict:
+    """Link an idea to a PRD: it becomes a draft and keeps text, number and history."""
+    slug = _spec_slug(slug)
+    prd = _draft_prd(db, project_id, prd_id)
+    current = _link_rows(db, project_id, slug, prd)
+    _settle(db, commit)
+    return to_dict(current)
+
+
+def unlink_spec(db: Session, *, project_id: str, slug: str, commit: bool = True) -> dict:
+    """Unlink a draft: it is an idea again, with text, number and history unchanged.
+
+    `commit=False` flushes and leaves the transaction to the caller.
+    """
+    slug = (slug or "").strip()
+    rows = _spec_rows(db, project_id, slug)
+    if not rows:
+        raise errors.NotFound(f"system spec not found: {slug}")
+    current = rows[-1]
+    if current.status == LOCKED:
+        raise errors.Validation(
+            f"{slug} is locked at {_spec_label(current)}",
+            hint="a locked version stays; unlinking is for a draft")
+    for row in rows:
+        if row.status == LOCKED:
+            continue
+        row.prd_id = None
+        row.status = IDEA
+        row.spec_base = ""
+    _settle(db, commit)
+    return to_dict(current)
+
+
+def put_draft(
+    db: Session, *, project_id: str, body: str, title: str, slug: str,
+    prd_id: str, created_by: str = "",
+) -> dict:
+    """Link an idea to a PRD, or save a new draft version of a spec that PRD already owns.
+
+    One transaction: the link and the new version land together or not at all.
+    """
+    if not created_by:
+        raise errors.Validation("a draft needs a writer")
+    slug = _spec_slug(slug)
+    title = (title or "").strip()
+    started = not _spec_rows(db, project_id, slug)
+    if started:
+        # A spec started from a PRD, with no prior idea: first draft is 0.1.
+        if not title:
+            raise errors.Validation("title is empty", hint="a draft is listed by title")
+        if not (body or "").strip():
+            raise errors.Validation("body is empty", hint="a draft needs text")
+    prd = _draft_prd(db, project_id, prd_id)
+    current = None if started else _link_rows(db, project_id, slug, prd)
+    if current is not None:
+        if not (body or "").strip():
+            db.commit()
+            return to_dict(current)
+        if current.content_hash == content_hash(body) and (
+                not title or current.title == title):
+            db.commit()
+            return to_dict(current)
+    doc = Document(
+        id=new_id(), project_id=project_id, kind=SYSTEM_SPEC,
+        title=title or current.title, slug=slug, screen=slug, prd_id=prd.id,
+        version=(current.version + 1) if current else 1,
+        spec_major=current.spec_major if current else 0,
+        spec_minor=(current.spec_minor + 1) if current else 1,
+        spec_base=current.spec_base if current else "", status=DRAFT,
+        content_hash=content_hash(body), governing=False, created_by=created_by)
+    _chunk(doc, body)
+    for c in doc.chunks:
+        c.governing = False
+    db.add(doc)
+    citations_svc.record_document(db, doc)
+    db.commit()
+    return to_dict(doc)
+
+
+def _owned_draft_slugs(db: Session, prd: Prd) -> list[str]:
+    return sorted({r.slug for r in db.scalars(select(Document).where(
+        Document.project_id == prd.project_id, Document.kind == SYSTEM_SPEC,
+        Document.prd_id == prd.id, Document.status == DRAFT))})
+
+
+def unlockable_drafts(db: Session, prd: Prd | None) -> list[str]:
+    """One sentence per spec this PRD owns a draft of and cannot lock. Empty: all lock.
+
+    A spec whose newest version is already locked is not listed: its drafts are history.
+    Anything else that is not this PRD's own draft is, so approval holds on it and names
+    it. Passing over it would approve the PRD and leave its spec an unlocked draft.
+    """
+    if prd is None:
+        return []
+    out = []
+    for slug in _owned_draft_slugs(db, prd):
+        current = _spec_rows(db, prd.project_id, slug)[-1]
+        if current.status == LOCKED:
+            continue
+        if current.status == DRAFT and current.prd_id == prd.id:
+            continue
+        owner = f"owned by {current.prd_id}" if current.prd_id else "owned by no PRD"
+        out.append(
+            f"spec {slug} has drafts owned by {prd.id}, but its newest version "
+            f"{_spec_label(current)} is {current.status}, {owner}")
+    return out
+
+
+def unlockable_drafts_hold(db: Session, prd: Prd | None) -> str:
+    """What holds this PRD's approval because a draft it owns cannot lock, else ""."""
+    bad = unlockable_drafts(db, prd)
+    if not bad:
+        return ""
+    return ("A system spec this PRD owns cannot be locked: " + "; ".join(bad)
+            + ". Unlink the spec, then link it to this PRD again.")
+
+
+def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]:
+    """Lock each draft this PRD owns at the next major version (GRPH-3258).
+
+    Called when the PRD is approved, in the approval's transaction. A draft it owns and
+    cannot lock refuses the whole call, so approval does not land without it.
+    """
+    bad = unlockable_drafts(db, prd)
+    if bad:
+        raise errors.Validation(
+            "; ".join(bad), hint="unlink the spec, then link it to this PRD again")
+    locked = []
+    for slug in _owned_draft_slugs(db, prd):
+        rows = _spec_rows(db, prd.project_id, slug)
+        current = rows[-1]
+        if current.status == LOCKED:
+            continue
+        nxt_major = current.spec_major + 1
+        for row in rows:
+            row.governing = False
+            for c in row.chunks:
+                c.governing = False
+        body = body_text(current)
+        doc = Document(
+            id=new_id(), project_id=prd.project_id, kind=SYSTEM_SPEC,
+            title=current.title, slug=slug, screen=slug, prd_id=prd.id,
+            version=current.version + 1, spec_major=nxt_major, spec_minor=0,
+            spec_base=current.spec_base, status=LOCKED, content_hash=current.content_hash,
+            governing=True, created_by=current.created_by)
+        _chunk(doc, body)
+        doc.content_hash = current.content_hash
+        db.add(doc)
+        citations_svc.record_document(db, doc)
+        locked.append(doc)
+    _settle(db, commit)
+    return [to_dict(d) for d in locked]
+
+
+def release_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> int:
+    """Turn every draft this PRD owns back into an idea. Locked versions stay locked.
+
+    `commit=False` flushes only: close and withdraw call it inside their own transaction.
+    """
+    n = 0
+    for slug in _owned_draft_slugs(db, prd):
+        current = _spec_rows(db, prd.project_id, slug)[-1]
+        if current.status != DRAFT:
+            continue
+        unlink_spec(db, project_id=prd.project_id, slug=slug, commit=False)
+        n += 1
+    _settle(db, commit)
+    return n
 
 
 def references_for(db: Session, *, prd_id: str | None = None, item_id: str | None = None) -> list[dict]:
@@ -381,6 +652,9 @@ def _put_document_row(
         return put_reference(db, project_id=project_id, body=body, title=title, prd_id=prd_id,
                              item_id=item_id, created_by=created_by)
     if kind == SYSTEM_SPEC:
+        if prd_id:
+            return put_draft(db, project_id=project_id, body=body, title=title, slug=slug,
+                             prd_id=prd_id, created_by=created_by)
         return put_idea(db, project_id=project_id, body=body, title=title, slug=slug,
                         prd_id=prd_id, created_by=created_by)
     if kind not in PUT_KINDS:
@@ -494,6 +768,8 @@ def to_dict(doc: Document) -> dict:
         "id": doc.id, "project_id": doc.project_id, "kind": doc.kind, "title": doc.title,
         "slug": doc.slug, "prd_id": doc.prd_id, "item_id": doc.item_id, "prd_hash": doc.prd_hash,
         "set_id": doc.set_id, "screen": doc.screen, "version": doc.version, "status": doc.status,
+        "spec_version": _spec_label(doc) if doc.kind == SYSTEM_SPEC else "",
+        "spec_base": doc.spec_base if doc.kind == SYSTEM_SPEC else "",
         "content_hash": doc.content_hash, "governing": doc.governing,
         "accepted": doc.accepted, "blob_status": doc.blob_status,
         "chunks": [{"heading": c.heading, "text": c.text, "content_hash": c.content_hash,
