@@ -1647,6 +1647,14 @@ def completion(db: Session, prd_id: str, *, graded: bool = True, ungraded_reason
         # Structural the same way (GRPH-2616): only the section stating its per-run scope
         # and call cost retires it, not an answer in the transcript.
         open_questions = open_questions + [drain_cost]
+    from app.services import documents as documents_svc
+
+    spec_hold = documents_svc.unlockable_drafts_hold(db, prd)
+    if spec_hold:
+        # Structural too (GRPH-3258): approval locks every spec draft the PRD owns. One it
+        # cannot lock holds the grill and is named here. Approving past it would leave the
+        # PRD approved and its spec an unlocked draft.
+        open_questions = open_questions + [spec_hold]
     complete = bool(answered) and not outstanding and not open_questions
     # Said, not inferred (GRPH-2245): a grill the folded-answers exit completed says so,
     # with the follow-ups the grader still had, so the exit is visible to whoever reads it.
@@ -3536,7 +3544,7 @@ def close_prd(
     prd.status = "closed"
     from app.services import documents as documents_svc
 
-    documents_svc.release_prd_drafts(db, prd.id, commit=False)
+    documents_svc.release_prd_drafts(db, prd, commit=False)
     db.commit()
     from app.services import design_sets as design_svc
 
@@ -3601,7 +3609,7 @@ def withdraw_filed_prd(db: Session, prd: Prd, *, closed_by: str) -> Prd:
     prd.status = "closed"
     from app.services import documents as documents_svc
 
-    documents_svc.release_prd_drafts(db, prd.id, commit=False)
+    documents_svc.release_prd_drafts(db, prd, commit=False)
     db.commit()
     from app.services import design_sets as design_svc
     from app.services import oversight as oversight_svc
@@ -4429,7 +4437,8 @@ def sync_status(db: Session, prd: Prd) -> Prd:
     if target != prd.status:
         if target == "approved":
             # Lock owned drafts in this transaction so approval cannot land without 1.0
-            # (GRPH-3258). A lock failure leaves the PRD unapproved.
+            # (GRPH-3258). `completion` already holds on a draft that cannot lock; if one
+            # still gets here the lock raises and the PRD stays unapproved.
             from app.services import documents as documents_svc
 
             documents_svc.lock_prd_drafts(db, prd, commit=False)
