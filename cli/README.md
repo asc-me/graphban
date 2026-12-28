@@ -376,7 +376,7 @@ gban --project <id> stack export
 gban --project <id> stack export --format json
 ```
 
-Downloads the project's current Stack map from `GET /api/platform/stack/export`. Markdown (the default) includes a Mermaid diagram with a node for each box and an edge for each connection. JSON carries the same boxes and connections with provenance, how fresh the map is, and the one commit the map was generated from. Needs a project-read API key. An unmapped or stale map says so at the top. Env values and credentials are not in the file.
+Downloads the project's current Stack map from `GET /api/platform/stack/export`. Markdown (the default) includes a Mermaid diagram with a node for each box and an edge for each connection. JSON carries the same boxes and connections with provenance, how fresh the map is, and the one commit the map was generated from. Needs a project-read API key. An unmapped or stale map says so at the top. Env values and credentials are not in the file: a fact read from server settings or the platform configuration is listed by key and source, marked `withheld`, without its value.
 
 ## `gban scan`
 

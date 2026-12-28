@@ -1886,13 +1886,56 @@ def replace_app_topology(db: Session, project_id: str, body: dict, *, posted_by:
 EXPORT_FORMATS = frozenset({"markdown", "json"})
 _REDACTED = "[redacted]"
 
+# A box's own commit facts. The export names one commit, at the top (`commit`),
+# so a box carries none: not the map's sha copied onto it, and not the sha of
+# the api or web build that happens to serve the map.
+_EXPORT_COMMIT_FACTS = frozenset({"mapped_sha", "git_sha", "bundle_sha"})
+
+# The fact sources whose values an export may carry: constants, the code map,
+# the posted record (refused on write if it holds a secret or an env value),
+# probes and counts. Every other source is withheld, which today means server
+# settings (`settings.*`, read from the environment) and the platform
+# configuration (`GET /api/platform`, `GET /api/platform/credentials`), both of
+# which only a signed-in person can read while the export also answers a
+# project-read key. A list of what is open, so a new fact is withheld until
+# somebody decides it is not an environment value.
+_EXPORT_OPEN_SOURCES = frozenset({
+    "app topology record",
+    "code map (code_nodes)",
+    "code map (code_nodes) vs Graphban source markers",
+    "Dockerfile in the code map",
+    "manifest in the code map",
+    "model",
+    "model rule",
+    "constant",
+    "instance_update.running",
+    "mcp_server.LIVE_TOOL_COUNT",
+    "SELECT 1 (aggregator)",
+    "alembic_version.version_num",
+    "pg_extension",
+    "pg_extension (query failed)",
+    "sqlalchemy dialect",
+    "GET /api/fleet",
+    "GET /api/fleet (capabilities.vendor == gbagent)",
+    "GET /api/fleet (capabilities.vendor != gbagent)",
+    "fleet agents grouped by capabilities.host",
+    "GET /api/linear/status",
+    "GET /api/platform/model-loads",
+    "platform.decider_health + memory.judge_status",
+    "PlatformConfigOut.effective_chat_provider",
+    "PlatformConfigOut.effective_chat_provider (project-scoped)",
+})
+
 
 def export_map(db: Session, project_id: str) -> dict[str, Any]:
     """The current Stack map as a downloadable document.
 
-    `commit` is the one sha the map was generated from (`mapping.mapped_sha`),
-    never a per-box copy. An unmapped project has `commit: null` and says so
-    in `gaps`. Counts of `boxes` and `connections` match `topology()`.
+    `commit` is the one sha the map was generated from, and no box or
+    connection names a commit of its own. `mapping.head_sha` is present only
+    on a stale map, where it is the commit the map is behind. An unmapped
+    project has `commit: null` and says so in `gaps`. A fact from a source
+    outside `_EXPORT_OPEN_SOURCES` keeps its key and source and loses its
+    value. Counts of `boxes` and `connections` match `topology()`.
     """
     return _scrub_export(_export_from_topology(topology(db, project_id)))
 
@@ -1968,8 +2011,9 @@ def _export_from_topology(topo: dict[str, Any]) -> dict[str, Any]:
         "generated_at": topo.get("generated_at"),
         "mapping": {
             "state": state,
-            "mapped_sha": mapping.get("mapped_sha"),
-            "head_sha": mapping.get("head_sha"),
+            # The commit the map is behind. A current map's head is `commit`,
+            # and a second copy of it would be a second commit to read.
+            "head_sha": mapping.get("head_sha") if state == "stale" else None,
             "mapped_at": mapping.get("mapped_at"),
             "producer_id": mapping.get("producer_id"),
         },
@@ -1998,13 +2042,22 @@ def _export_gaps(mapping: dict[str, Any]) -> list[str]:
 def _export_box(node: dict[str, Any]) -> dict[str, Any]:
     facts = []
     for fact in node.get("facts") or []:
-        if not isinstance(fact, dict):
+        if not isinstance(fact, dict) or fact.get("key") in _EXPORT_COMMIT_FACTS:
             continue
-        facts.append({
-            "key": fact.get("key"),
-            "value": fact.get("value"),
-            "provenance": fact.get("provenance"),
-        })
+        if fact.get("provenance") in _EXPORT_OPEN_SOURCES:
+            facts.append({
+                "key": fact.get("key"),
+                "value": fact.get("value"),
+                "provenance": fact.get("provenance"),
+            })
+        else:
+            # Named, not dropped: a reader sees the box has this fact and where
+            # it is read from, and that the export does not carry its value.
+            facts.append({
+                "key": fact.get("key"),
+                "provenance": fact.get("provenance"),
+                "withheld": True,
+            })
     provenance = node.get("provenance") if isinstance(node.get("provenance"), dict) else None
     if not provenance:
         provenance = {"sources": [f.get("provenance") for f in facts if f.get("provenance")]}
