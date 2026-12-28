@@ -78,14 +78,17 @@ function overlap(a1: number, a2: number, b1: number, b2: number): number {
   return Math.max(0, right - left);
 }
 
-/** Length two axis-aligned segments share on one track. A crossing at a point is 0. */
-export function sharedTrackLength(a: Segment, b: Segment): number {
+/**
+ * Length two axis-aligned segments share on one track. A crossing at a point is 0.
+ * With `within`, two segments side by side nearer than that count as on one track.
+ */
+export function sharedTrackLength(a: Segment, b: Segment, within = EPS): number {
   const aH = Math.abs(a.y1 - a.y2) < EPS;
   const bH = Math.abs(b.y1 - b.y2) < EPS;
   const aV = Math.abs(a.x1 - a.x2) < EPS;
   const bV = Math.abs(b.x1 - b.x2) < EPS;
-  if (aH && bH && Math.abs(a.y1 - b.y1) < EPS) return overlap(a.x1, a.x2, b.x1, b.x2);
-  if (aV && bV && Math.abs(a.x1 - b.x1) < EPS) return overlap(a.y1, a.y2, b.y1, b.y2);
+  if (aH && bH && Math.abs(a.y1 - b.y1) < within) return overlap(a.x1, a.x2, b.x1, b.x2);
+  if (aV && bV && Math.abs(a.x1 - b.x1) < within) return overlap(a.y1, a.y2, b.y1, b.y2);
   return 0;
 }
 
@@ -151,37 +154,58 @@ interface TrackIndex {
   all: Segment[];
 }
 
-function trackKey(n: number): number {
-  return Math.round(n * 2) / 2;
+/**
+ * Two lines nearer than this, side by side, read as one line: the router treats
+ * them as sharing a track.
+ */
+const CLOSE = TRACK / 2;
+
+function bucketOf(n: number): number {
+  return Math.floor(n / CLOSE);
 }
 
 function addUsed(index: TrackIndex, points: Point[]): void {
   for (const seg of segmentsOf(points)) {
     index.all.push(seg);
-    if (Math.abs(seg.y1 - seg.y2) < EPS) {
-      const key = trackKey(seg.y1);
-      const list = index.horiz.get(key) ?? [];
-      list.push(seg);
-      index.horiz.set(key, list);
-    } else {
-      const key = trackKey(seg.x1);
-      const list = index.vert.get(key) ?? [];
-      list.push(seg);
-      index.vert.set(key, list);
-    }
+    const flat = Math.abs(seg.y1 - seg.y2) < EPS;
+    const tracks = flat ? index.horiz : index.vert;
+    const key = bucketOf(flat ? seg.y1 : seg.x1);
+    const list = tracks.get(key) ?? [];
+    list.push(seg);
+    tracks.set(key, list);
   }
 }
 
-function sharedWith(points: Point[], used: TrackIndex): number {
-  let total = 0;
-  for (const seg of segmentsOf(points)) {
-    const bucket =
-      Math.abs(seg.y1 - seg.y2) < EPS
-        ? used.horiz.get(trackKey(seg.y1)) ?? []
-        : used.vert.get(trackKey(seg.x1)) ?? [];
-    for (const other of bucket) total += sharedTrackLength(seg, other);
+/**
+ * True when a line already drawn runs along the track at `at`, or nearer to it
+ * than `within`, and `test` holds for the stretch it covers.
+ */
+function someBeside(
+  tracks: Map<number, Segment[]>,
+  flat: boolean,
+  at: number,
+  within: number,
+  test: (lo: number, hi: number) => boolean,
+): boolean {
+  for (let key = bucketOf(at - within); key <= bucketOf(at + within); key++) {
+    for (const seg of tracks.get(key) ?? []) {
+      if (Math.abs((flat ? seg.y1 : seg.x1) - at) >= within) continue;
+      if (flat ? test(Math.min(seg.x1, seg.x2), Math.max(seg.x1, seg.x2)) : test(Math.min(seg.y1, seg.y2), Math.max(seg.y1, seg.y2))) {
+        return true;
+      }
+    }
   }
-  return total;
+  return false;
+}
+
+/** True when a line would run closer than `gap` beside a line already drawn. */
+function crowds(points: Point[], used: TrackIndex, gap: number): boolean {
+  return segmentsOf(points).some((seg) => {
+    const flat = Math.abs(seg.y1 - seg.y2) < EPS;
+    const a = flat ? seg.x1 : seg.y1;
+    const b = flat ? seg.x2 : seg.y2;
+    return someBeside(flat ? used.horiz : used.vert, flat, flat ? seg.y1 : seg.x1, gap, (lo, hi) => overlap(a, b, lo, hi) > EPS);
+  });
 }
 
 function simplify(points: Point[]): Point[] {
@@ -258,13 +282,20 @@ function interiorHit(seg: Segment, box: LaidBox): boolean {
   return segmentHitsBox(seg, shrunk);
 }
 
+/**
+ * True when a line runs inside a box. A line that only touches the border, as a
+ * connection does where it starts and ends, does not.
+ */
+export function lineEntersBox(points: Point[], box: LaidBox): boolean {
+  return segmentsOf(points).some((seg) => interiorHit(seg, box));
+}
+
+/**
+ * A connection leaves its two boxes at their borders and never runs through them.
+ * A group around the other end is the one box it runs inside.
+ */
 function runsThroughOwnBox(points: Point[], from: LaidBox, to: LaidBox): boolean {
-  const segs = segmentsOf(points);
-  return segs.some((seg, i) => {
-    if (interiorHit(seg, from) && i !== 0) return true;
-    if (interiorHit(seg, to) && i !== segs.length - 1) return true;
-    return false;
-  });
+  return (!contains(from, to) && lineEntersBox(points, from)) || (!contains(to, from) && lineEntersBox(points, to));
 }
 
 /** The stretch of a line its label is drawn on: the longest one. */
@@ -386,33 +417,8 @@ function clearPath(points: Point[], obstacles: LaidBox[], from: LaidBox, to: Lai
 
 function usable(points: Point[], obstacles: LaidBox[], used: TrackIndex, from: LaidBox, to: LaidBox): boolean {
   if (!clearPath(points, obstacles, from, to)) return false;
-  if (SHARED_TRACK_COST > 0 && sharedWith(points, used) > EPS) return false;
+  if (SHARED_TRACK_COST > 0 && crowds(points, used, CLOSE)) return false;
   return true;
-}
-
-function elbow(start: Point, startStub: Point, endStub: Point, end: Point, viaX: boolean): Point[] {
-  if (viaX) {
-    return simplify([start, startStub, { x: endStub.x, y: startStub.y }, endStub, end]);
-  }
-  return simplify([start, startStub, { x: startStub.x, y: endStub.y }, endStub, end]);
-}
-
-/** True when a line would run closer than `gap` beside a line already drawn. */
-function crowds(points: Point[], used: TrackIndex, gap: number): boolean {
-  for (const seg of segmentsOf(points)) {
-    const flat = Math.abs(seg.y1 - seg.y2) < EPS;
-    const tracks = flat ? used.horiz : used.vert;
-    const at = flat ? seg.y1 : seg.x1;
-    for (let off = 0.5 - gap; off < gap; off += 0.5) {
-      for (const other of tracks.get(trackKey(at + off)) ?? []) {
-        const beside = flat
-          ? overlap(seg.x1, seg.x2, other.x1, other.x2)
-          : overlap(seg.y1, seg.y2, other.y1, other.y2);
-        if (beside > EPS) return true;
-      }
-    }
-  }
-  return false;
 }
 
 /**
@@ -448,162 +454,232 @@ function nearby(origin: number, prefer: number, steps: number): number[] {
   return out;
 }
 
-function gutterYs(obstacles: LaidBox[], stub: Point, bounds: { minY: number; maxY: number }): number[] {
-  const ys = [stub.y, bounds.minY - 24, bounds.maxY + 24];
-  for (const box of obstacles) {
-    ys.push(box.y - 8, box.y + box.h + 8);
-  }
-  for (let k = 1; k <= 48; k++) ys.push(stub.y + k * TRACK, stub.y - k * TRACK);
-  return [...new Set(ys.map((y) => Math.round(y * 2) / 2))].sort(
-    (a, b) => Math.abs(a - stub.y) - Math.abs(b - stub.y),
-  );
+/**
+ * The space one connection is routed in. `u` runs the way the line leaves its
+ * box and `v` across it: for a line that leaves through a left or right side `u`
+ * is x, and for one that leaves through the top or bottom `u` is y.
+ */
+interface Space {
+  upright: boolean;
+  /** Where the line may not run: around foreign boxes, and inside its own two. */
+  blocks: { u1: number; u2: number; v1: number; v2: number }[];
+  used: TrackIndex;
 }
 
-function gutterXs(obstacles: LaidBox[], stub: Point, bounds: { minX: number; maxX: number }): number[] {
-  const xs = [stub.x, bounds.minX - 24, bounds.maxX + 24];
-  for (const box of obstacles) {
-    xs.push(box.x - 8, box.x + box.w + 8);
-  }
-  for (let k = 1; k <= 48; k++) xs.push(stub.x + k * TRACK, stub.x - k * TRACK);
-  return [...new Set(xs.map((x) => Math.round(x * 2) / 2))].sort(
-    (a, b) => Math.abs(a - stub.x) - Math.abs(b - stub.x),
-  );
-}
-
-/** Path from stub to a horizontal rail, on tracks no other line uses. */
-function reachY(
-  stub: Point,
-  rail: number,
-  prefer: number,
-  obstacles: LaidBox[],
-  used: TrackIndex,
-  from: LaidBox,
-  to: LaidBox,
-  bounds: { minX: number; minY: number; maxX: number; maxY: number },
-  lane: number,
-): Point[] | null {
-  const xs = [
-    ...nearby(stub.x, prefer, 360),
-    bounds.minX - 48 - lane * TRACK,
-    bounds.maxX + 48 + lane * TRACK,
-    bounds.minX - 48 - (lane + 300) * TRACK,
-    bounds.maxX + 48 + (lane + 300) * TRACK,
-  ];
-  const tryAt = (origin: Point, x: number): Point[] | null => {
-    const path = simplify([origin, { x, y: origin.y }, { x, y: rail }]);
-    return usable(path, obstacles, used, from, to) ? path : null;
+function spaceOf(upright: boolean, obstacles: LaidBox[], from: LaidBox, to: LaidBox, used: TrackIndex): Space {
+  const block = (box: LaidBox, pad: number) => {
+    const x1 = box.x - pad;
+    const x2 = box.x + box.w + pad;
+    const y1 = box.y - pad;
+    const y2 = box.y + box.h + pad;
+    return upright ? { u1: y1, u2: y2, v1: x1, v2: x2 } : { u1: x1, u2: x2, v1: y1, v2: y2 };
   };
-  for (const x of xs) {
-    const found = tryAt(stub, x);
-    if (found) return found;
+  // A line keeps as far from a foreign box as from another line.
+  return { upright, blocks: [...obstacles.map((box) => block(box, CLOSE)), block(from, 0), block(to, 0)], used };
+}
+
+/** True when another line already uses the track at `at` somewhere from `a` to `b`. */
+function takenOn(space: Space, alongU: boolean, at: number, a: number, b: number): boolean {
+  if (SHARED_TRACK_COST <= 0) return false;
+  const flat = alongU !== space.upright;
+  return someBeside(flat ? space.used.horiz : space.used.vert, flat, at, CLOSE, (lo, hi) => overlap(a, b, lo, hi) > EPS);
+}
+
+/** True when the track at `at` is free from `a` to `b`: no box in the way, no other line on it. */
+function freeOn(space: Space, alongU: boolean, at: number, a: number, b: number): boolean {
+  for (const block of space.blocks) {
+    const inside = alongU ? at > block.v1 && at < block.v2 : at > block.u1 && at < block.u2;
+    if (inside && (alongU ? overlap(a, b, block.u1, block.u2) : overlap(a, b, block.v1, block.v2)) > EPS) return false;
   }
-  const origins: Point[] = [stub];
-  for (const x of nearby(stub.x, prefer, 40)) {
-    if (Math.abs(x - stub.x) < EPS) continue;
-    if (usable([stub, { x, y: stub.y }], obstacles, used, from, to)) origins.push({ x, y: stub.y });
-    if (origins.length >= 12) break;
+  return !takenOn(space, alongU, at, a, b);
+}
+
+/** How far a line can run straight out of its box at `(u, v)`, the way `dir` points. */
+function reachOut(space: Space, u: number, v: number, dir: number): number {
+  let limit = dir > 0 ? Infinity : -Infinity;
+  const stop = (lo: number, hi: number) => {
+    if (dir > 0 && hi > u + EPS) limit = Math.min(limit, Math.max(lo, u));
+    if (dir < 0 && lo < u - EPS) limit = Math.max(limit, Math.min(hi, u));
+  };
+  for (const block of space.blocks) if (v > block.v1 && v < block.v2) stop(block.u1, block.u2);
+  if (SHARED_TRACK_COST > 0) {
+    const flat = !space.upright;
+    someBeside(flat ? space.used.horiz : space.used.vert, flat, v, CLOSE, (lo, hi) => {
+      stop(lo, hi);
+      return false;
+    });
   }
-  const climbXs = [...nearby(stub.x, prefer, 80), ...xs.slice(-4)];
-  for (const origin of origins) {
-    for (const y of gutterYs(obstacles, origin, bounds)) {
-      if (Math.abs(y - origin.y) < EPS) continue;
-      if (!usable([origin, { x: origin.x, y }], obstacles, used, from, to)) continue;
-      for (const x of climbXs) {
-        const rest = tryAt({ x: origin.x, y }, x);
-        if (rest) return simplify([stub, origin, ...rest]);
+  return limit;
+}
+
+/** The next track at or past `n`, the way `dir` points. Every bend sits on one grid. */
+function nextTrack(n: number, dir: number): number {
+  return (dir > 0 ? Math.ceil(n / TRACK - 1e-9) : Math.floor(n / TRACK + 1e-9)) * TRACK;
+}
+
+/** Tracks from `center` outward, nearest first, between `lo` and `hi`. */
+function tracksAround(center: number, lo: number, hi: number): number[] {
+  const first = nextTrack(Math.min(Math.max(center, lo), hi), 1);
+  const out: number[] = [];
+  for (let step = 0; ; step++) {
+    const up = first + step * TRACK;
+    const down = first - (step + 1) * TRACK;
+    if (up > hi && down < lo) return out;
+    if (up <= hi && up >= lo) out.push(up);
+    if (down >= lo && down <= hi) out.push(down);
+  }
+}
+
+/** Sorted stretches joined where they touch or overlap. */
+function joined(stretches: [number, number][]): [number, number][] {
+  const out: [number, number][] = [];
+  for (const [lo, hi] of stretches.sort((p, q) => p[0] - q[0])) {
+    const last = out[out.length - 1];
+    if (last && lo <= last[1]) last[1] = Math.max(last[1], hi);
+    else out.push([lo, hi]);
+  }
+  return out;
+}
+
+/** Where a route may put its rail and the leg beside each box. */
+interface Room {
+  railLo: number;
+  railHi: number;
+  legLo: number;
+  legHi: number;
+}
+
+/**
+ * A route on the nearest free tracks, from a port that leaves its box the way
+ * `ds` points to a port that leaves its box the way `de` points.
+ *
+ * One jog: out of the box, across on the nearest free track between the two
+ * boxes, into the other box. Else a rail: out to a free track beside each box,
+ * and along the free rail nearest the two ends, between the boxes if one is
+ * free there and around them if not.
+ */
+function nearestFree(space: Space, start: Point, end: Point, ds: number, de: number, room: Room): Point[] | null {
+  const at = (u: number, v: number): Point => (space.upright ? { x: v, y: u } : { x: u, y: v });
+  const su = space.upright ? start.y : start.x;
+  const sv = space.upright ? start.x : start.y;
+  const eu = space.upright ? end.y : end.x;
+  const ev = space.upright ? end.x : end.y;
+  const sFar = reachOut(space, su, sv, ds);
+  const eFar = reachOut(space, eu, ev, de);
+
+  if (Math.abs(sv - ev) >= TRACK) {
+    let lo = -Infinity;
+    let hi = Infinity;
+    for (const [dir, near, far] of [
+      [ds, su + ds * STUB, sFar],
+      [de, eu + de * STUB, eFar],
+    ]) {
+      lo = Math.max(lo, dir > 0 ? near : far);
+      hi = Math.min(hi, dir > 0 ? far : near);
+    }
+    if (Number.isFinite(lo) && Number.isFinite(hi)) {
+      const inWay = space.blocks.filter((block) => overlap(sv, ev, block.v1, block.v2) > EPS);
+      for (const jog of tracksAround((lo + hi) / 2, lo, hi)) {
+        if (inWay.some((block) => jog > block.u1 && jog < block.u2)) continue;
+        if (takenOn(space, false, jog, sv, ev)) continue;
+        return [start, at(jog, sv), at(jog, ev), end];
+      }
+    }
+  }
+
+  // The leg beside each box stands where the line can still run straight out of
+  // the box: a few tracks out when there is room, so the tracks next to the box
+  // stay free for lines that have nowhere else to go.
+  const stand = (u0: number, dir: number, far: number) => {
+    const near = u0 + dir * STUB;
+    const cap = dir > 0 ? Math.min(far, room.legHi) : Math.max(far, room.legLo);
+    if (dir * (cap - near) < 0) return null;
+    const lo = Math.min(near, cap);
+    const hi = Math.max(near, cap);
+    const places = tracksAround(near + dir * Math.min(Math.abs(cap - near) / 2, 4 * TRACK), lo, hi);
+    if (places.length === 0) return null;
+    return { lo, hi, places, blocks: space.blocks.filter((block) => block.u1 < hi && block.u2 > lo) };
+  };
+  const sStand = stand(su, ds, sFar);
+  const eStand = stand(eu, de, eFar);
+  if (!sStand || !eStand) return null;
+  // The first few places a leg can run from its box to the rail.
+  const legsTo = (side: NonNullable<typeof sStand>, v0: number, rail: number): number[] => {
+    const shut = side.blocks.filter((block) => overlap(v0, rail, block.v1, block.v2) > EPS);
+    const out: number[] = [];
+    for (const u of side.places) {
+      if (shut.some((block) => u > block.u1 && u < block.u2)) continue;
+      if (takenOn(space, false, u, v0, rail)) continue;
+      out.push(u);
+      if (out.length === 3) break;
+    }
+    return out;
+  };
+  // Whatever legs are chosen, the rail runs at least from one box's side of the
+  // gap between them to the other's. Rails a box closes there are never tried.
+  const gapLo = Math.min(sStand.hi, eStand.hi);
+  const gapHi = Math.max(sStand.lo, eStand.lo);
+  const closed = joined(
+    gapLo < gapHi
+      ? space.blocks
+          .filter((block) => overlap(gapLo, gapHi, block.u1, block.u2) > EPS)
+          .map((block): [number, number] => [block.v1, block.v2])
+      : [],
+  );
+  for (const rail of tracksAround((sv + ev) / 2, room.railLo, room.railHi)) {
+    if (Math.abs(rail - sv) < TRACK || Math.abs(rail - ev) < TRACK) continue;
+    if (closed.some(([lo, hi]) => rail > lo && rail < hi)) continue;
+    if (gapLo < gapHi && takenOn(space, true, rail, gapLo, gapHi)) continue;
+    const sLegs = legsTo(sStand, sv, rail);
+    if (sLegs.length === 0) continue;
+    const eLegs = legsTo(eStand, ev, rail);
+    for (const sLeg of sLegs) {
+      for (const eLeg of eLegs) {
+        if (Math.abs(sLeg - eLeg) < TRACK) continue;
+        if (!freeOn(space, true, rail, sLeg, eLeg)) continue;
+        return [start, at(sLeg, sv), at(sLeg, rail), at(eLeg, rail), at(eLeg, ev), end];
       }
     }
   }
   return null;
 }
 
-/** Path from stub to a vertical rail, on tracks no other line uses. */
-function reachX(
-  stub: Point,
-  rail: number,
-  prefer: number,
-  obstacles: LaidBox[],
-  used: TrackIndex,
-  from: LaidBox,
-  to: LaidBox,
-  bounds: { minX: number; minY: number; maxX: number; maxY: number },
-  lane: number,
-): Point[] | null {
-  const ys = [
-    ...nearby(stub.y, prefer, 360),
-    bounds.minY - 48 - lane * TRACK,
-    bounds.maxY + 48 + lane * TRACK,
-    bounds.minY - 48 - (lane + 300) * TRACK,
-    bounds.maxY + 48 + (lane + 300) * TRACK,
+/**
+ * A connection between a box and a group around it: straight from a side of the
+ * box to the same side of the group, the nearest side that is free.
+ */
+function routeInside(inner: LaidBox, outer: LaidBox, obstacles: LaidBox[], used: TrackIndex): Point[] {
+  const sides: { gap: number; line: (v: number) => Point[]; lo: number; hi: number }[] = [
+    { gap: inner.x - outer.x, line: (y) => [{ x: inner.x, y }, { x: outer.x, y }], lo: inner.y, hi: inner.y + inner.h },
+    { gap: outer.x + outer.w - inner.x - inner.w, line: (y) => [{ x: inner.x + inner.w, y }, { x: outer.x + outer.w, y }], lo: inner.y, hi: inner.y + inner.h },
+    { gap: inner.y - outer.y, line: (x) => [{ x, y: inner.y }, { x, y: outer.y }], lo: inner.x, hi: inner.x + inner.w },
+    { gap: outer.y + outer.h - inner.y - inner.h, line: (x) => [{ x, y: inner.y + inner.h }, { x, y: outer.y + outer.h }], lo: inner.x, hi: inner.x + inner.w },
   ];
-  const tryAt = (origin: Point, y: number): Point[] | null => {
-    const path = simplify([origin, { x: origin.x, y }, { x: rail, y }]);
-    return usable(path, obstacles, used, from, to) ? path : null;
-  };
-  for (const y of ys) {
-    const found = tryAt(stub, y);
-    if (found) return found;
-  }
-  const origins: Point[] = [stub];
-  for (const y of nearby(stub.y, prefer, 40)) {
-    if (Math.abs(y - stub.y) < EPS) continue;
-    if (usable([stub, { x: stub.x, y }], obstacles, used, from, to)) origins.push({ x: stub.x, y });
-    if (origins.length >= 12) break;
-  }
-  const climbYs = [...nearby(stub.y, prefer, 80), ...ys.slice(-4)];
-  for (const origin of origins) {
-    for (const x of gutterXs(obstacles, origin, bounds)) {
-      if (Math.abs(x - origin.x) < EPS) continue;
-      if (!usable([origin, { x, y: origin.y }], obstacles, used, from, to)) continue;
-      for (const y of climbYs) {
-        const rest = tryAt({ x, y: origin.y }, y);
-        if (rest) return simplify([stub, origin, ...rest]);
-      }
+  sides.sort((p, q) => p.gap - q.gap);
+  for (const side of sides) {
+    for (const v of tracksAround((side.lo + side.hi) / 2, side.lo + PORT, side.hi - PORT)) {
+      const points = side.line(v);
+      if (hitsAny(points, obstacles)) continue;
+      if (SHARED_TRACK_COST > 0 && crowds(points, used, CLOSE)) continue;
+      return points;
     }
   }
+  return sides[0].line((sides[0].lo + sides[0].hi) / 2);
+}
+
+const OPPOSITE: Record<Side, Side> = { left: "right", right: "left", top: "bottom", bottom: "top" };
+
+/** The free place on a side of a box nearest its middle, where a line has room to leave. */
+function openPort(space: Space, box: LaidBox, side: Side): Point | null {
+  const upright = side === "top" || side === "bottom";
+  const dir = side === "right" || side === "bottom" ? 1 : -1;
+  const u = upright ? (dir > 0 ? box.y + box.h : box.y) : dir > 0 ? box.x + box.w : box.x;
+  const lo = (upright ? box.x : box.y) + PORT;
+  const hi = (upright ? box.x + box.w : box.y + box.h) - PORT;
+  for (const v of tracksAround((lo + hi) / 2, lo, hi)) {
+    if (dir * (reachOut(space, u, v, dir) - u) >= STUB + TRACK) return upright ? { x: v, y: u } : { x: u, y: v };
+  }
   return null;
-}
-
-function viaY(
-  start: Point,
-  startStub: Point,
-  end: Point,
-  endStub: Point,
-  rail: number,
-  prefer: number,
-  obstacles: LaidBox[],
-  used: TrackIndex,
-  from: LaidBox,
-  to: LaidBox,
-  bounds: { minX: number; minY: number; maxX: number; maxY: number },
-  lane: number,
-): Point[] | null {
-  const out = reachY(startStub, rail, prefer, obstacles, used, from, to, bounds, lane);
-  const inn = reachY(endStub, rail, -prefer, obstacles, used, from, to, bounds, lane);
-  if (!out || !inn) return null;
-  const path = simplify([start, ...out, { x: inn[inn.length - 1].x, y: rail }, ...[...inn].reverse(), end]);
-  return usable(path, obstacles, used, from, to) ? path : null;
-}
-
-function viaX(
-  start: Point,
-  startStub: Point,
-  end: Point,
-  endStub: Point,
-  rail: number,
-  prefer: number,
-  obstacles: LaidBox[],
-  used: TrackIndex,
-  from: LaidBox,
-  to: LaidBox,
-  bounds: { minX: number; minY: number; maxX: number; maxY: number },
-  lane: number,
-): Point[] | null {
-  const out = reachX(startStub, rail, prefer, obstacles, used, from, to, bounds, lane);
-  const inn = reachX(endStub, rail, -prefer, obstacles, used, from, to, bounds, lane);
-  if (!out || !inn) return null;
-  const path = simplify([start, ...out, { x: rail, y: inn[inn.length - 1].y }, ...[...inn].reverse(), end]);
-  return usable(path, obstacles, used, from, to) ? path : null;
 }
 
 interface FaceUse {
@@ -633,6 +709,7 @@ export function routeConnections(
     const from = boxes[edge.from];
     const to = boxes[edge.to];
     if (!from || !to || edge.from === edge.to) return;
+    if (contains(from, to) || contains(to, from)) return;
     const { sSide, tSide } = facesFor(from, to);
     const a = `${edge.from}:${sSide}`;
     const b = `${edge.to}:${tSide}`;
@@ -667,71 +744,93 @@ export function routeConnections(
       return;
     }
     const obstacles = obstaclesOf(boxes, edge.from, edge.to);
+    if (contains(from, to) || contains(to, from)) {
+      const inward = contains(from, to);
+      const line = routeInside(inward ? to : from, inward ? from : to, obstacles, used);
+      const points = inward ? [...line].reverse() : line;
+      addUsed(used, points);
+      routes.push(finish(points));
+      return;
+    }
     const { sSide, tSide } = facesFor(from, to);
     const s = slotOf(index, "from", edge.from, sSide);
     const t = slotOf(index, "to", edge.to, tSide);
-    const startDist = SHARED_TRACK_COST > 0 ? STUB + s.slot * TRACK : STUB;
-    const endDist = SHARED_TRACK_COST > 0 ? STUB + t.slot * TRACK : STUB;
     let start = portAt(from, sSide, s.slot, s.slots);
     let end = portAt(to, tSide, t.slot, t.slots);
-    let startStub = outward(sSide, start, startDist);
-    let endStub = outward(tSide, end, endDist);
     if (SHARED_TRACK_COST > 0) {
-      for (let nudge = 1; nudge <= 24; nudge++) {
-        if (usable([start, startStub], obstacles, used, from, to)) break;
+      // A place on the side where another line already leaves, or a box stands
+      // right in front, is no port: the port moves along its side.
+      const leaves = (side: Side, port: Point): boolean => {
+        const out = [port, outward(side, port, STUB + TRACK)];
+        return !hitsAny(out, obstacles) && !crowds(out, used, CLOSE);
+      };
+      for (let nudge = 1; nudge <= 24 && !leaves(sSide, start); nudge++) {
         start = portAt(from, sSide, s.slot + nudge, s.slots + nudge);
-        startStub = outward(sSide, start, startDist);
       }
-      for (let nudge = 1; nudge <= 24; nudge++) {
-        if (usable([end, endStub], obstacles, used, from, to)) break;
+      for (let nudge = 1; nudge <= 24 && !leaves(tSide, end); nudge++) {
         end = portAt(to, tSide, t.slot + nudge, t.slots + nudge);
-        endStub = outward(tSide, end, endDist);
       }
     }
-    const prefer = sSide === "left" || sSide === "top" ? -1 : 1;
-    const lane = SHARED_TRACK_COST > 0 ? index : 0;
 
     // A straight line that keeps its distance from the others is best, then any
-    // straight line, then one bend.
+    // straight line.
     const straight = straightAcross(start, end, sSide, from, to).filter((cand) =>
       usable(cand, obstacles, used, from, to),
     );
-    const candidates = [
-      elbow(start, startStub, endStub, end, true),
-      elbow(start, startStub, endStub, end, false),
-    ];
-    let points: Point[] | null =
-      straight.find((cand) => !crowds(cand, used, 2 * TRACK)) ??
-      straight[0] ??
-      candidates.find((cand) => usable(cand, obstacles, used, from, to)) ??
-      null;
+    let points: Point[] | null = straight.find((cand) => !crowds(cand, used, 2 * TRACK)) ?? straight[0] ?? null;
 
     if (!points) {
-      const sky = bounds.minY - 48 - lane * TRACK;
-      const floor = bounds.maxY + 48 + lane * TRACK;
-      points = viaY(start, startStub, end, endStub, sky, prefer, obstacles, used, from, to, bounds, lane);
-      if (!points) points = viaY(start, startStub, end, endStub, floor, prefer, obstacles, used, from, to, bounds, lane);
-    }
-    if (!points) {
-      const left = bounds.minX - 48 - lane * TRACK;
-      const right = bounds.maxX + 48 + lane * TRACK;
-      points = viaX(start, startStub, end, endStub, left, prefer, obstacles, used, from, to, bounds, lane);
-      if (!points) points = viaX(start, startStub, end, endStub, right, prefer, obstacles, used, from, to, bounds, lane);
-    }
-    if (!points && SHARED_TRACK_COST > 0) {
-      for (let extra = 1; extra <= 12 && !points; extra++) {
-        const sky = bounds.minY - 48 - (lane + extra * connections.length) * TRACK;
-        points = viaY(start, startStub, end, endStub, sky, prefer, obstacles, used, from, to, bounds, lane + extra * connections.length);
+      // Then the nearest free tracks: a rail is looked for near the two ends first,
+      // and outside every box only when nothing nearer is free.
+      const out = 24 + (connections.length + 4) * TRACK;
+      const near = (space: Space, s: Point, e: Point, sFace: Side, eFace: Side): Point[] | null => {
+        const flat: Room = { railLo: bounds.minY - out, railHi: bounds.maxY + out, legLo: bounds.minX - out, legHi: bounds.maxX + out };
+        const tall: Room = { railLo: flat.legLo, railHi: flat.legHi, legLo: flat.railLo, legHi: flat.railHi };
+        const found = nearestFree(
+          space,
+          s,
+          e,
+          sFace === "right" || sFace === "bottom" ? 1 : -1,
+          eFace === "right" || eFace === "bottom" ? 1 : -1,
+          space.upright ? tall : flat,
+        );
+        return found && usable(found, obstacles, used, from, to) ? found : null;
+      };
+      const upright = sSide === "top" || sSide === "bottom";
+      const spaces = [spaceOf(upright, obstacles, from, to, used), spaceOf(!upright, obstacles, from, to, used)];
+      points = near(spaces[0], start, end, sSide, tSide);
+      if (!points && SHARED_TRACK_COST > 0) {
+        // The side that faces the other box is full. A line may leave by any side:
+        // the same two sides at other places first, then the others.
+        const turned: Side = upright
+          ? to.x + to.w / 2 >= from.x + from.w / 2 ? "right" : "left"
+          : to.y + to.h / 2 >= from.y + from.h / 2 ? "bottom" : "top";
+        const pairs: [Space, Side, Side][] = [];
+        for (const [space, first, second] of [
+          [spaces[0], sSide, tSide],
+          [spaces[1], turned, OPPOSITE[turned]],
+        ] as const) {
+          pairs.push([space, first, second], [space, first, OPPOSITE[second]]);
+          pairs.push([space, OPPOSITE[first], second], [space, OPPOSITE[first], OPPOSITE[second]]);
+        }
+        for (const [space, sFace, eFace] of pairs) {
+          const s = openPort(space, from, sFace);
+          const e = s && openPort(space, to, eFace);
+          points = s && e ? near(space, s, e, sFace, eFace) : null;
+          if (points) break;
+        }
       }
     }
     if (!points) {
-      const rail =
-        SHARED_TRACK_COST > 0
-          ? bounds.minY - 48 - (lane + 16 * connections.length) * TRACK
-          : bounds.minY - 48;
-      points =
-        viaY(start, startStub, end, endStub, rail, prefer, obstacles, used, from, to, bounds, lane + 16 * connections.length) ??
-        simplify([start, startStub, { x: startStub.x, y: rail }, { x: endStub.x, y: rail }, endStub, end]);
+      // No track is free on any side. The connection is still drawn, with one jog
+      // straight across, so a reader does not lose it.
+      const upright = sSide === "top" || sSide === "bottom";
+      const mid = upright ? (start.y + end.y) / 2 : (start.x + end.x) / 2;
+      points = simplify(
+        upright
+          ? [start, { x: start.x, y: mid }, { x: end.x, y: mid }, end]
+          : [start, { x: mid, y: start.y }, { x: mid, y: end.y }, end],
+      );
     }
 
     addUsed(used, points);
@@ -789,16 +888,20 @@ export function routeConnections(
   return { routes, used: used.all, width: width + 16, height: height + 16 };
 }
 
-/** True when two drawn connections share a track. */
-export function anySharedTrack(paths: Point[][]): boolean {
+/**
+ * True when two drawn connections share a track. With `within`, also when two run
+ * side by side nearer than that.
+ */
+export function anySharedTrack(paths: Point[][], within = EPS): boolean {
   const seen: Segment[] = [];
   for (const points of paths) {
-    for (const seg of segmentsOf(points)) {
+    const own = segmentsOf(points);
+    for (const seg of own) {
       for (const other of seen) {
-        if (sharedTrackLength(seg, other) > EPS) return true;
+        if (sharedTrackLength(seg, other, within) > EPS) return true;
       }
-      seen.push(seg);
     }
+    seen.push(...own);
   }
   return false;
 }

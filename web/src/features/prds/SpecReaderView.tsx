@@ -48,11 +48,21 @@ import { DiagramTextSlot } from "./DiagramTextEditor";
 export type SpecKind = "PRD" | "Preamble" | "Set constraints" | "Reference" | "Contract" | "Idea";
 
 /** The reader header: names the document kind; Back returns to Specs. */
-/** A canvas citation may name the page to return to. Only a same-origin path is used. */
+/**
+ * A canvas citation may name the page to return to. Only a page of this site is
+ * used: the address is read the way the browser would read it, so `/\other.site`
+ * and `//other.site`, which a browser opens as another site, give no way back.
+ */
 export function diagramBackPath(from: string | null): string | null {
-  if (!from) return null;
-  if (!from.startsWith("/") || from.startsWith("//")) return null;
-  return from;
+  if (!from || !from.startsWith("/")) return null;
+  let url: URL;
+  try {
+    url = new URL(from, window.location.origin);
+  } catch {
+    return null;
+  }
+  if (url.origin !== window.location.origin) return null;
+  return `${url.pathname}${url.search}${url.hash}`;
 }
 
 export function ReaderHeader({ kind, children }: { kind: SpecKind; children?: React.ReactNode }) {
