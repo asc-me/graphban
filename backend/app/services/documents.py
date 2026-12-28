@@ -25,6 +25,11 @@ Approving the PRD locks the draft at the next major version. A draft is stored u
 PRD's id, whatever reference the write used. A closed PRD, or an approved one with no open
 rebaseline, takes no draft. A draft the PRD owns and cannot lock holds its approval.
 
+Whether a save changed the text is one comparison, `spec_text_hash` (GRPH-3259): trailing
+spaces on a line and the line-ending style are ignored, and nothing else is. An idea or a
+new spec starts at 0.1; each save that changes the text is the next minor, and saving the
+same text stores no version.
+
 The Stack map is a generated spec with the reserved slug `stack` (GRPH-3280, P156). Nobody
 edits it: `put_document` refuses that slug. `get_document` with slug `stack` returns the
 current Markdown export, including the gap lines an unmapped or stale map states at the top.
@@ -308,7 +313,8 @@ def put_idea(
     """Create or edit a system-spec idea: no PRD, never governing (GRPH-3257).
 
     Same slug in the project is the next version when the text changed; the same text is
-    not a new version. Linking to a PRD is a later write.
+    not a new version. A new title on the same text is stored on the current unlocked
+    version. Linking to a PRD is a later write.
     """
     if prd_id:
         raise errors.Validation(
@@ -323,6 +329,7 @@ def put_idea(
     if not (body or "").strip():
         raise errors.Validation("body is empty", hint="an idea needs text")
     digest = content_hash(body)
+    identity = spec_text_hash(body)
     rows = list(db.scalars(select(Document).where(
         Document.project_id == project_id, Document.kind == SYSTEM_SPEC,
         Document.slug == slug).order_by(Document.version)))
@@ -335,14 +342,19 @@ def put_idea(
         raise errors.Validation(
             f"{slug} is locked at {_spec_label(current)}",
             hint="a locked version does not change; a later PRD opens a new draft")
-    if current is not None and current.content_hash == digest and current.title == title:
+    if current is not None and _same_spec_text(current, identity):
+        # Text is the only thing compared (P156). A rename is not a new version:
+        # the unlocked row keeps its id and number, and the new title is stored.
+        if title and current.title != title:
+            current.title = title
+            db.commit()
         return to_dict(current)
     nxt = (current.version + 1) if current else 1
     doc = Document(
         id=new_id(), project_id=project_id, kind=SYSTEM_SPEC, title=title, slug=slug,
         screen=slug, prd_id=None, version=nxt, spec_major=0, spec_minor=nxt,
-        spec_base="", status=IDEA, content_hash=digest, governing=False,
-        created_by=created_by)
+        spec_base="", status=IDEA, content_hash=digest, spec_text_hash=identity,
+        governing=False, created_by=created_by)
     _chunk(doc, body)
     for c in doc.chunks:
         c.governing = False
@@ -350,6 +362,27 @@ def put_idea(
     citations_svc.record_document(db, doc)
     db.commit()
     return to_dict(doc)
+
+
+def spec_text_hash(text: str) -> str:
+    """The identity hash of a spec's text (GRPH-3259, P156): trailing spaces on a line
+    and the line-ending style are ignored; everything else is compared as written.
+
+    One rule for saves, approvals and Stack snapshots. An editor that rewrites CRLF or
+    trims a line has not changed the spec; re-ordered nodes have, even when the picture
+    looks the same. There is no semantic comparison — the text is the only thing compared.
+    """
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return content_hash("\n".join(line.rstrip() for line in lines))
+
+
+def _same_spec_text(current: Document, identity: str) -> bool:
+    if current.spec_text_hash:
+        return current.spec_text_hash == identity
+    # A row written before the rule holds no identity hash. Its raw digest equals the
+    # normalized one only when the stored text was already in that shape, so this can
+    # miss a sameness (one extra minor) but never invent one.
+    return current.content_hash == identity
 
 
 def _spec_label(doc: Document) -> str:
@@ -499,12 +532,16 @@ def put_draft(
             raise errors.Validation("body is empty", hint="a draft needs text")
     prd = _draft_prd(db, project_id, prd_id)
     current = None if started else _link_rows(db, project_id, slug, prd)
+    identity = spec_text_hash(body)
     if current is not None:
         if not (body or "").strip():
             db.commit()
             return to_dict(current)
-        if current.content_hash == content_hash(body) and (
-                not title or current.title == title):
+        if _same_spec_text(current, identity):
+            # Same rule as an idea: the text decides the version. A new non-empty
+            # title is written on this unlocked row so the rename is not lost.
+            if title and current.title != title:
+                current.title = title
             db.commit()
             return to_dict(current)
     doc = Document(
@@ -514,7 +551,8 @@ def put_draft(
         spec_major=current.spec_major if current else 0,
         spec_minor=(current.spec_minor + 1) if current else 1,
         spec_base=current.spec_base if current else "", status=DRAFT,
-        content_hash=content_hash(body), governing=False, created_by=created_by)
+        content_hash=content_hash(body), spec_text_hash=identity,
+        governing=False, created_by=created_by)
     _chunk(doc, body)
     for c in doc.chunks:
         c.governing = False
@@ -589,6 +627,7 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
             title=current.title, slug=slug, screen=slug, prd_id=prd.id,
             version=current.version + 1, spec_major=nxt_major, spec_minor=0,
             spec_base=current.spec_base, status=LOCKED, content_hash=current.content_hash,
+            spec_text_hash=current.spec_text_hash,
             governing=True, created_by=current.created_by)
         _chunk(doc, body)
         doc.content_hash = current.content_hash
