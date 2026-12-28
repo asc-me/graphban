@@ -126,6 +126,64 @@ def test_rebase_regenerates_a_generated_file(tmp_path):
     assert "<<<<<<" not in _git(repo, "show", f"{sha}:{GEN}")
 
 
+def _autoupdate_rerere(monkeypatch) -> None:
+    """An operator's git config with `rerere.enabled` and `rerere.autoupdate` on."""
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    for n, key in enumerate(("rerere.enabled", "rerere.autoupdate")):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{n}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{n}", "true")
+
+
+def _record_resolution(repo: Path, *start: str) -> None:
+    """Resolve the generated file's conflict once by hand, so rerere remembers it, and put
+    the repository back. `start` is the git command that conflicts."""
+    _git(repo, "checkout", "-q", "--detach", "gb/w-1")
+    assert subprocess.run(["git", *_CFG, *start], cwd=repo, capture_output=True).returncode != 0
+    (repo / GEN).write_text("recorded\n")
+    _git(repo, "add", GEN)
+    _git(repo, *_CFG, "-c", "core.editor=true", start[0], "--continue")
+    _git(repo, "checkout", "-q", "main")
+    # The premise: git now stages that resolution, stops, and leaves nothing unmerged.
+    _git(repo, "checkout", "-q", "--detach", "gb/w-1")
+    assert subprocess.run(["git", *_CFG, *start], cwd=repo, capture_output=True).returncode != 0
+    assert _git(repo, "diff", "--name-only", "--diff-filter=U") == ""
+    _git(repo, start[0], "--abort")
+    _git(repo, "checkout", "-q", "main")
+
+
+def test_a_recorded_resolution_does_not_stop_the_rebase_from_regenerating(tmp_path, monkeypatch):
+    """GRPH-3222. Sabotage: drop `NO_RERERE` from `rebase_regenerating`'s `run` and the rebase
+    is abandoned with "rebase conflicts in files git did not name"."""
+    _autoupdate_rerere(monkeypatch)
+    repo = _repo(tmp_path)
+    _record_resolution(repo, "rebase", "main")
+    config = (repo / ".git" / "config").read_bytes()
+    gen = _generator(tmp_path, GEN, "generated\n")
+
+    sha, why = wt.rebase_regenerating(repo, "gb/w-1", "main", generator=gen, generated=(GEN,))
+
+    assert why == "" and sha
+    assert _git(repo, "show", f"{sha}:{GEN}") == "generated"
+    assert _git(repo, "show", f"{sha}:work.py") == "work"
+    assert (repo / ".git" / "config").read_bytes() == config
+
+
+def test_a_recorded_resolution_does_not_fail_a_resume_that_cannot_ask_merge_tree(
+        tmp_path, monkeypatch):
+    """GRPH-3222, the resume's merge. Where `merge-tree` cannot be asked (git older than
+    2.38) the merge itself finds the conflict, and the child must still be told the file.
+    Sabotage: drop `NO_RERERE` from that merge and `resume_bounced` raises `ResumeFailed`."""
+    _autoupdate_rerere(monkeypatch)
+    repo = _repo(tmp_path)
+    _record_resolution(repo, "merge", "main")
+    monkeypatch.setattr(wt, "conflicted_paths", lambda *a, **kw: None)
+
+    tree = wt.resume_bounced(repo, tmp_path / "wt", "gb/w-1", base="main")
+
+    assert tree.behind_conflicts == [GEN]
+    assert _git(tree.path, "status", "--porcelain") == ""
+
+
 def test_a_failed_rebase_leaves_the_old_tip(tmp_path):
     repo = _repo(tmp_path)
     old = _git(repo, "rev-parse", "gb/w-1")

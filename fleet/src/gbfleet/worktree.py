@@ -3211,7 +3211,7 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
     # Anything but a clean merge is git failing to answer, and still must not fall through
     # to a sibling cut from the base.
     proc = subprocess.run(
-        ["git", "merge", "--no-edit", base_sha],
+        ["git", *NO_RERERE, "merge", "--no-edit", base_sha],
         cwd=str(path), capture_output=True, text=True,
     )
     if proc.returncode != 0:
@@ -3776,6 +3776,13 @@ def _rebasing(cwd: Path) -> bool:
     return False
 
 
+#: `git rerere` off for a replay or a merge. With `rerere.autoupdate` on, git stages a
+#: resolution recorded in this repository and still stops, so the conflict is left with no
+#: unmerged file and reads as a rebase that failed (GRPH-3217, GRPH-3222). Passed with `-c`:
+#: the operator's git config is not written.
+NO_RERERE = ("-c", "rerere.enabled=false")
+
+
 def rebase_regenerating(repo: Path | str, branch: str, onto: str, *,
                         generator: str = "",
                         generated: tuple[str, ...] | list[str] = ()) -> tuple[str, str]:
@@ -3830,7 +3837,7 @@ def rebase_regenerating(repo: Path | str, branch: str, onto: str, *,
     env["GIT_SEQUENCE_EDITOR"] = "true"
 
     def run(args: list[str]) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", *args], cwd=str(tree), capture_output=True,
+        return subprocess.run(["git", *NO_RERERE, *args], cwd=str(tree), capture_output=True,
                               text=True, env=env)
 
     try:

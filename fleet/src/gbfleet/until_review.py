@@ -1071,10 +1071,8 @@ def _merges_hold_changes(repo: Path, onto: str, head: str) -> bool:
     return made.returncode != 0 or bool((made.stdout or "").strip())
 
 
-#: `git rerere` off for the replay and the merge. With `rerere.autoupdate` on, git stages a
-#: resolution recorded in this repository and still stops, so the conflict is left with no
-#: unmerged file and reads as a rebase that failed (GRPH-3217).
-_NO_RERERE = ("-c", "rerere.enabled=false")
+#: `git rerere` off for the replay and the merge (`worktree.NO_RERERE`).
+_NO_RERERE = wt_mod.NO_RERERE
 
 
 def _merge_trunk(tree: Path, branch: str, onto: str, onto_sha: str, lease: str,
