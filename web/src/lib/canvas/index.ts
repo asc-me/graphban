@@ -16,6 +16,7 @@ export {
   numbersOnDrawn,
 } from "./follow";
 export {
+  groupsAround,
   joinConnections,
   representative,
   visibleScene,

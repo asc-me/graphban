@@ -24,12 +24,23 @@ export interface GraphFind {
  * `active` deliberately tracks the QUERY, not the hit count: a search that found nothing must
  * dim the graph and say so, rather than falling back to looking exactly like no search at all.
  * That is the same absence-is-not-a-clean-result rule the presence design turns on.
+ *
+ * `opts.answers` is for a view that can be on a page more than once (one canvas per diagram
+ * in a document). Each mounted find box listens for `/`, so without it every one focuses its
+ * own input and the last one wins. A view that passes it takes the key only while it returns
+ * true, and leaves the key alone otherwise. A view that is alone on its page passes nothing.
  */
-export function useGraphFind(ids: string[], textOf: (id: string) => string): GraphFind {
+export function useGraphFind(
+  ids: string[],
+  textOf: (id: string) => string,
+  opts?: { answers?: () => boolean },
+): GraphFind {
   const [query, setQuery] = React.useState("");
   const inputRef = React.useRef<HTMLInputElement | null>(null);
   const textRef = React.useRef(textOf);
   textRef.current = textOf;
+  const answersRef = React.useRef(opts?.answers);
+  answersRef.current = opts?.answers;
 
   React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -38,6 +49,7 @@ export function useGraphFind(ids: string[], textOf: (id: string) => string): Gra
       const tag = el?.tagName;
       // Never steal the key from something the user is typing into.
       if (tag === "INPUT" || tag === "TEXTAREA" || el?.isContentEditable) return;
+      if (answersRef.current && !answersRef.current()) return;
       e.preventDefault();
       inputRef.current?.focus();
       inputRef.current?.select();

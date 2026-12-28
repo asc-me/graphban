@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
+import { useGraphFind } from "@/lib/graph/useGraphFind";
 
 const SOURCE = [
   "flowchart LR",
@@ -161,3 +162,141 @@ describe("GRPH-3239 follow a flow", () => {
   });
 });
 
+const NESTED = [
+  "flowchart TD",
+  '  subgraph outer["Outer"]',
+  '    subgraph inner["Inner"]',
+  "      t[Target]",
+  "    end",
+  "    o[Other]",
+  "  end",
+  "  n[Neighbor]",
+  "  t --> n",
+].join("\n");
+
+describe("GRPH-3240 finding things", () => {
+  it("search selects a box inside a closed group and opens the groups around it", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    fireEvent.click(screen.getByText("Outer"));
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "true");
+    expect(canvas.querySelector('[data-canvas-box="t"]')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Find a box"), { target: { value: "Target" } });
+    fireEvent.click(screen.getByRole("option", { name: "Target" }));
+
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "false");
+    expect(canvas.querySelector('[data-canvas-group="inner"]')).toHaveAttribute("data-closed", "false");
+    const found = canvas.querySelector('[data-canvas-box="t"]');
+    expect(found).not.toBeNull();
+    expect(found).toHaveAttribute("data-selected", "true");
+  });
+
+  it("says when a search matches nothing, and keeps Fit, zoom, drag and full screen on the canvas", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    fireEvent.change(screen.getByLabelText("Find a box"), { target: { value: "zzz-nope" } });
+    expect(screen.getByText("No box matches that.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Fit" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Zoom in" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Zoom out" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Full screen" })).toBeTruthy();
+    expect(screen.getByLabelText("Diagram canvas").getAttribute("class")).toContain("touch-none");
+  });
+
+  it("shows an overview map when only part of the canvas is visible", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    expect(screen.queryByTestId("canvas-overview")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(screen.getByTestId("canvas-overview")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
+    expect(screen.queryByTestId("canvas-overview")).toBeNull();
+  });
+
+  it("Fit gives back the view the canvas opens with, not a smaller one", () => {
+    // One row, left to right: the wide, low shape that padding the fit again shrinks most.
+    render(<DiagramCanvas source={["flowchart LR", "  a[A] --> b[B]", "  b --> c[C]"].join("\n")} />);
+    const scene = () => screen.getByLabelText("Diagram canvas").querySelector("g")!.getAttribute("transform");
+    const opening = scene();
+    expect(opening).toBe("translate(0,0) scale(1)");
+
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(scene()).not.toBe(opening);
+    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
+    expect(scene()).toBe(opening);
+
+    fireEvent.click(screen.getByRole("button", { name: "Zoom out" }));
+    expect(scene()).not.toBe(opening);
+    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
+    expect(scene()).toBe(opening);
+  });
+});
+
+function slash(target: Element = document.body): boolean {
+  // fireEvent answers false when a listener called preventDefault, so true means the key was left alone.
+  return fireEvent.keyDown(target, { key: "/" });
+}
+
+function LoneFind() {
+  const find = useGraphFind(["a"], (id) => id);
+  return <input ref={find.inputRef} aria-label="Find in graph" />;
+}
+
+describe("GRPH-3240 the / shortcut with several canvases on one page", () => {
+  const FIRST = ["flowchart LR", "  a[A] --> b[B]"].join("\n");
+  const SECOND = ["flowchart LR", "  c[C] --> d[D]"].join("\n");
+
+  function two() {
+    render(
+      <>
+        <DiagramCanvas source={FIRST} />
+        <p>Prose between the diagrams.</p>
+        <DiagramCanvas source={SECOND} />
+      </>,
+    );
+    const [first, second] = screen.getAllByTestId("diagram-canvas");
+    const [firstFind, secondFind] = screen.getAllByLabelText("Find a box");
+    return { first, second, firstFind, secondFind };
+  }
+
+  it("leaves the key alone when the reader is on neither canvas", () => {
+    const { firstFind, secondFind } = two();
+    expect(slash(screen.getByText("Prose between the diagrams."))).toBe(true);
+    expect(document.activeElement).not.toBe(firstFind);
+    expect(document.activeElement).not.toBe(secondFind);
+  });
+
+  it("goes to the canvas under the pointer, and stops when the pointer leaves", () => {
+    const { first, second, firstFind, secondFind } = two();
+    fireEvent.pointerEnter(first);
+    expect(slash()).toBe(false);
+    expect(document.activeElement).toBe(firstFind);
+
+    firstFind.blur();
+    fireEvent.pointerLeave(first);
+    fireEvent.pointerEnter(second);
+    expect(slash()).toBe(false);
+    expect(document.activeElement).toBe(secondFind);
+
+    secondFind.blur();
+    fireEvent.pointerLeave(second);
+    expect(slash()).toBe(true);
+    expect(document.activeElement).not.toBe(firstFind);
+    expect(document.activeElement).not.toBe(secondFind);
+  });
+
+  it("goes to the canvas that holds the focus", () => {
+    const { first, firstFind } = two();
+    const zoom = first.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')!;
+    zoom.focus();
+    expect(slash(zoom)).toBe(false);
+    expect(document.activeElement).toBe(firstFind);
+  });
+
+  it("still focuses a find box that is alone on its page, as in the code and links graphs", () => {
+    render(<LoneFind />);
+    expect(slash()).toBe(false);
+    expect(document.activeElement).toBe(screen.getByLabelText("Find in graph"));
+  });
+});

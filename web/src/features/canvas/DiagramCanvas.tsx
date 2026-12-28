@@ -4,18 +4,88 @@ import {
   closedGroupOfStep,
   drawnInFlow,
   flowIds,
+  groupsAround,
   layoutScene,
   numbersOnDrawn,
   readCanvasDiagram,
   representative,
   visibleScene,
+  type CanvasDiagram,
+  type CanvasLayout,
 } from "@/lib/canvas";
-import { useGraphViewport } from "@/lib/graph/useGraphViewport";
+import { useGraphFind } from "@/lib/graph/useGraphFind";
+import { useGraphViewport, zoomAbout, type Viewport } from "@/lib/graph/useGraphViewport";
 import {
   citationHref,
   splitLabel,
   type CitationVerdict,
 } from "@/lib/markdown";
+
+const ZOOM_STEP = 1.25;
+const FIND_ROWS = 8;
+
+function findIds(diagram: CanvasDiagram | null): string[] {
+  if (!diagram) return [];
+  return [...Object.keys(diagram.boxes), ...Object.keys(diagram.groups)];
+}
+
+function findText(diagram: CanvasDiagram | null, id: string): string {
+  const box = diagram?.boxes[id];
+  const group = diagram?.groups[id];
+  return `${id} ${box?.label ?? group?.label ?? ""}`;
+}
+
+/** True when the viewport does not hold the whole laid-out map. */
+function onlyPartVisible(viewport: Viewport, width: number, height: number): boolean {
+  const left = (0 - viewport.x) / viewport.k;
+  const top = (0 - viewport.y) / viewport.k;
+  const right = (width - viewport.x) / viewport.k;
+  const bottom = (height - viewport.y) / viewport.k;
+  const pad = 1;
+  return left > pad || top > pad || right < width - pad || bottom < height - pad;
+}
+
+function OverviewMap({
+  layout,
+  viewport,
+}: {
+  layout: CanvasLayout;
+  viewport: Viewport;
+}) {
+  const left = (0 - viewport.x) / viewport.k;
+  const top = (0 - viewport.y) / viewport.k;
+  const viewW = layout.width / viewport.k;
+  const viewH = layout.height / viewport.k;
+  return (
+    <svg
+      data-testid="canvas-overview"
+      viewBox={`0 0 ${layout.width} ${layout.height}`}
+      className="pointer-events-none absolute bottom-2 right-2 h-20 w-28 rounded border border-line-2 bg-surface/90"
+      aria-label="Overview map"
+    >
+      {Object.values(layout.boxes).map((box) => (
+        <rect
+          key={box.id}
+          x={box.x}
+          y={box.y}
+          width={box.w}
+          height={box.h}
+          className="fill-fg-2"
+          opacity={0.45}
+        />
+      ))}
+      <rect
+        data-testid="canvas-overview-view"
+        x={left}
+        y={top}
+        width={viewW}
+        height={viewH}
+        className="fill-accent/15 stroke-accent"
+        strokeWidth={Math.max(2, layout.width / 80)}
+      />
+    </svg>
+  );
+}
 
 function BoxLabel({
   label,
@@ -76,11 +146,40 @@ export function DiagramCanvas({
   const [closed, setClosed] = React.useState<Set<string>>(() => new Set());
   const [flowName, setFlowName] = React.useState<string | null>(null);
   const [stepIndex, setStepIndex] = React.useState(0);
+  const [selected, setSelected] = React.useState<string | null>(null);
+  const [revealId, setRevealId] = React.useState<string | null>(null);
+  const [full, setFull] = React.useState(false);
+  const rootRef = React.useRef<HTMLDivElement | null>(null);
+  const pointerInside = React.useRef(false);
+  const ids = React.useMemo(() => findIds(diagram), [diagram]);
+  // A document draws one canvas per diagram, so `/` goes to the canvas the reader is on:
+  // the one that holds the pointer or the focus, or the one in full screen.
+  const find = useGraphFind(ids, (id) => findText(diagram, id), {
+    answers: () => {
+      const root = rootRef.current;
+      if (!root) return false;
+      return (
+        pointerInside.current ||
+        root.contains(document.activeElement) ||
+        document.fullscreenElement === root
+      );
+    },
+  });
+
   React.useEffect(() => {
     setClosed(new Set());
     setFlowName(null);
     setStepIndex(0);
-  }, [source]);
+    setSelected(null);
+    setRevealId(null);
+    find.clear();
+  }, [source, find.clear]);
+
+  React.useEffect(() => {
+    const onFull = () => setFull(document.fullscreenElement === rootRef.current);
+    document.addEventListener("fullscreenchange", onFull);
+    return () => document.removeEventListener("fullscreenchange", onFull);
+  }, []);
 
   const scene = React.useMemo(
     () => (diagram ? visibleScene(diagram, closed) : null),
@@ -94,6 +193,16 @@ export function DiagramCanvas({
   const width = layout?.width ?? 320;
   const height = layout?.height ?? 180;
   const view = useGraphViewport(width, height, { panAnywhere: true });
+
+  React.useEffect(() => {
+    if (!revealId || !layout?.boxes[revealId]) return;
+    const box = layout.boxes[revealId];
+    view.fitTo([
+      { x: box.x, y: box.y },
+      { x: box.x + box.w, y: box.y + box.h },
+    ]);
+    setRevealId(null);
+  }, [revealId, layout, view.fitTo]);
 
   if (!diagram || !scene || !layout) return null;
 
@@ -119,9 +228,116 @@ export function DiagramCanvas({
       ])
     : null;
 
+  const hits = ids.filter((id) => find.matches.has(id));
+  const reveal = (id: string) => {
+    setClosed((prev) => {
+      const next = new Set(prev);
+      for (const group of groupsAround(diagram, id)) next.delete(group);
+      return next;
+    });
+    setSelected(id);
+    setRevealId(id);
+    find.clear();
+  };
+  // The viewBox is the layout's own size and the layout carries its own margin, so the whole
+  // diagram fits at the view the canvas opens with. `fitTo` would pad it again and shrink it.
+  const fitAll = view.reset;
+  const zoomBy = (factor: number) => {
+    view.setViewport((current) => zoomAbout(current, factor, width / 2, height / 2));
+  };
+  const toggleFull = () => {
+    const root = rootRef.current;
+    if (!root) return;
+    if (document.fullscreenElement === root) {
+      void document.exitFullscreen?.();
+      return;
+    }
+    void root.requestFullscreen?.();
+  };
+  const showOverview = onlyPartVisible(view.viewport, width, height);
+
   return (
-    <div data-testid="diagram-canvas" className="my-3 overflow-hidden rounded-lg border border-line-2 bg-surface-2">
+    <div
+      ref={rootRef}
+      data-testid="diagram-canvas"
+      onPointerEnter={() => {
+        pointerInside.current = true;
+      }}
+      onPointerLeave={() => {
+        pointerInside.current = false;
+      }}
+      className={
+        full
+          ? "flex h-screen flex-col overflow-hidden bg-surface-2"
+          : "my-3 overflow-hidden rounded-lg border border-line-2 bg-surface-2"
+      }
+    >
       {header}
+      <div
+        data-testid="canvas-find"
+        className="flex flex-wrap items-center gap-2 border-b border-line-2 px-3 py-2 text-sm"
+      >
+        <input
+          ref={find.inputRef}
+          value={find.query}
+          onChange={(event) => find.setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") find.clear();
+            if (event.key === "Enter" && hits[0]) {
+              event.preventDefault();
+              reveal(hits[0]);
+            }
+          }}
+          placeholder="Find a box"
+          aria-label="Find a box"
+          className="min-w-[10rem] flex-1 rounded border border-control bg-surface px-2 py-1 text-fg"
+        />
+        <button
+          type="button"
+          aria-label="Zoom out"
+          className="rounded border border-control px-2 py-1"
+          onClick={() => zoomBy(1 / ZOOM_STEP)}
+        >
+          −
+        </button>
+        <button
+          type="button"
+          aria-label="Zoom in"
+          className="rounded border border-control px-2 py-1"
+          onClick={() => zoomBy(ZOOM_STEP)}
+        >
+          +
+        </button>
+        <button type="button" className="rounded border border-control px-2 py-1" onClick={fitAll}>
+          Fit
+        </button>
+        <button type="button" className="rounded border border-control px-2 py-1" onClick={toggleFull}>
+          {full ? "Exit full screen" : "Full screen"}
+        </button>
+      </div>
+      {find.active ? (
+        <div
+          role="listbox"
+          aria-label="Matching boxes"
+          className="border-b border-line-2 bg-surface px-3 py-1 text-sm"
+        >
+          {hits.length === 0 ? (
+            <p className="py-1 text-muted">No box matches that.</p>
+          ) : (
+            hits.slice(0, FIND_ROWS).map((id) => (
+              <button
+                key={id}
+                type="button"
+                role="option"
+                className="block w-full rounded border border-control px-2 py-1 text-left"
+                onClick={() => reveal(id)}
+              >
+                {diagram.boxes[id]?.label ?? diagram.groups[id]?.label ?? id}
+              </button>
+            ))
+          )}
+        </div>
+      ) : null}
       {diagram.flows.length > 0 ? (
         <div data-testid="canvas-flow" className="flex flex-wrap items-center gap-2 border-b border-line-2 px-3 py-2 text-sm">
           <label className="flex items-center gap-2 text-muted">
@@ -172,13 +388,14 @@ export function DiagramCanvas({
           ) : null}
         </div>
       ) : null}
+      <div className="relative min-h-0 flex-1">
       <svg
         ref={view.svgRef}
         viewBox={`0 0 ${width} ${height}`}
         width="100%"
         role="img"
         aria-label="Diagram canvas"
-        className="block h-[min(420px,70vh)] w-full touch-none"
+        className={full ? "block h-full w-full touch-none" : "block h-[min(420px,70vh)] w-full touch-none"}
         {...view.svgHandlers}
       >
         <g transform={view.transform}>
@@ -194,6 +411,7 @@ export function DiagramCanvas({
                   data-canvas-group={box.id}
                   data-closed="false"
                   data-dimmed={faded ? "true" : undefined}
+                  data-selected={selected === box.id ? "true" : undefined}
                   opacity={faded ? 0.28 : 1}
                 >
                   <rect
@@ -295,16 +513,14 @@ export function DiagramCanvas({
                   data-flow-highlight={highlighted ? "true" : undefined}
                   data-flow-numbers={stepNumbers.length ? stepNumbers.join(",") : undefined}
                   data-current-step={onCurrent ? "true" : undefined}
+                  data-selected={selected === box.id ? "true" : undefined}
                   opacity={faded ? 0.28 : 1}
-                  style={{ cursor: closedGroup ? "pointer" : "default" }}
-                  onClick={
-                    closedGroup
-                      ? (event) => {
-                          event.stopPropagation();
-                          toggle(box.id);
-                        }
-                      : undefined
-                  }
+                  style={{ cursor: "pointer" }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (closedGroup) toggle(box.id);
+                    else setSelected(box.id);
+                  }}
                 >
                   <rect
                     x={laid.x}
@@ -313,11 +529,11 @@ export function DiagramCanvas({
                     height={laid.h}
                     rx={6}
                     className={
-                      highlighted || onCurrent || closedGroup
+                      highlighted || onCurrent || closedGroup || selected === box.id
                         ? "fill-surface-2 stroke-accent"
                         : "fill-surface stroke-line-2"
                     }
-                    strokeWidth={highlighted || onCurrent ? 2.5 : 1}
+                    strokeWidth={highlighted || onCurrent || selected === box.id ? 2.5 : 1}
                   />
                   <BoxLabel
                     label={box.label}
@@ -357,6 +573,8 @@ export function DiagramCanvas({
           </marker>
         </defs>
       </svg>
+      {showOverview ? <OverviewMap layout={layout} viewport={view.viewport} /> : null}
+      </div>
     </div>
   );
 }
