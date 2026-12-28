@@ -2846,3 +2846,156 @@ def test_a_gitlab_project_the_token_cannot_see_is_unreachable_not_an_empty_pipel
     assert f"{LAB_REPO} is unreachable" in clause and "not an empty pipeline list" in clause
     grant = db.query(InstallationGrant).filter_by(installation_id="ins_lab").one()
     assert grant.reach == "unreachable"
+
+
+# ---- a cancelled run a newer one replaced (GRPH-3227) ---------------------------------------
+# One workflow started twice on one head, the first run cancelled: the commit keeps both
+# runs' jobs, and only the newer run may decide.
+
+
+def _attempt(run_id, *, status="completed", conclusion="success", workflow=5):
+    return {**_run(run_id, status=status, conclusion=conclusion,
+                   url=f"https://github.com/asc-me/graphban/actions/runs/{run_id}"),
+            "workflow_id": workflow, "run_number": run_id, "check_suite_id": 1000 + run_id}
+
+
+def _job(run_id, status="completed", conclusion="success", name="CI"):
+    return {**_check(name, status, conclusion), "check_suite": {"id": 1000 + run_id}}
+
+
+def _twice(monkeypatch, route, old, new, old_jobs, new_jobs, **kwargs):
+    """`old` and `new` served over the check-runs route or the Actions fallback."""
+    checks = [*old_jobs, *new_jobs] if route == "checks" else None
+    return _owing(monkeypatch, checks=kwargs.pop("listed", checks), runs=[new, old],
+                  jobs={old["id"]: old_jobs, new["id"]: new_jobs}, **kwargs)
+
+
+ROUTES = pytest.mark.parametrize("route", ["checks", "actions"])
+
+
+@ROUTES
+def test_a_replaced_cancelled_run_does_not_fail_a_head_the_newer_run_passes(
+        db, monkeypatch, route):
+    item = _item(db, head=_sha(f"twice-pass-{route}"))
+    _twice(monkeypatch, route, _attempt(1, conclusion="cancelled"), _attempt(2),
+           [_job(1, conclusion="cancelled")], [_job(2)])
+    assert [pred["passed"] for pred in _pulled(db, item)] == [True]
+
+
+@ROUTES
+@pytest.mark.parametrize("jobs", [True, False], ids=["jobs", "no-jobs-yet"])
+def test_a_replaced_cancelled_run_waits_while_the_newer_run_runs(db, monkeypatch, route, jobs):
+    item = _item(db, head=_sha(f"twice-wait-{route}-{jobs}"))
+    _twice(monkeypatch, route, _attempt(1, conclusion="cancelled"),
+           _attempt(2, status="in_progress", conclusion=None),
+           [_job(1, conclusion="cancelled")],
+           [_job(2, status="in_progress", conclusion=None)] if jobs else [])
+    assert _pulled(db, item) == []
+    assert "still running" in _refusal(db, item)
+
+
+@ROUTES
+def test_a_replaced_cancelled_run_leaves_the_newer_runs_failure(db, monkeypatch, route):
+    item = _item(db, head=_sha(f"twice-fail-{route}"))
+    _twice(monkeypatch, route, _attempt(1, conclusion="cancelled"),
+           _attempt(2, conclusion="failure"),
+           [_job(1, conclusion="cancelled", name="old")], [_job(2, conclusion="failure")])
+    [pred] = _pulled(db, item)
+    assert pred["passed"] is False
+    assert "CI (failure)" in pred["detail"]
+    assert "cancelled" not in pred["detail"]
+
+
+@ROUTES
+def test_a_cancelled_run_with_no_newer_run_of_its_workflow_is_a_failure(db, monkeypatch, route):
+    item = _item(db, head=_sha(f"twice-other-{route}"))
+    _twice(monkeypatch, route, _attempt(1, conclusion="cancelled"),
+           _attempt(2, workflow=6), [_job(1, conclusion="cancelled")], [_job(2)])
+    [pred] = _pulled(db, item)
+    assert pred["passed"] is False
+    assert "cancelled" in pred["detail"]
+
+
+def test_a_token_that_cannot_list_runs_keeps_the_cancelled_check(db, monkeypatch):
+    item = _item(db, head=_sha("twice-unlisted"))
+    _twice(monkeypatch, "checks", _attempt(1, conclusion="cancelled"), _attempt(2),
+           [_job(1, conclusion="cancelled")], [_job(2)], refuse=("runs",))
+    assert [pred["passed"] for pred in _pulled(db, item)] == [False]
+
+
+def test_a_server_fault_listing_runs_writes_nothing(db, monkeypatch):
+    item = _item(db, head=_sha("twice-fault"))
+    _twice(monkeypatch, "checks", _attempt(1, conclusion="cancelled"), _attempt(2),
+           [_job(1, conclusion="cancelled")], [_job(2)], refuse=("runs",), status=502)
+    assert _pulled(db, item) == []
+    assert "GitHub answered 502" in _refusal(db, item)
+
+
+def _at(job, minute):
+    return {**job, "completed_at": f"2026-12-27T10:{minute:02d}:00Z"}
+
+
+@ROUTES
+def test_an_older_run_that_really_failed_is_not_hidden_by_a_newer_pass(db, monkeypatch, route):
+    """Its sibling was cancelled by fail-fast, after the failure, and the gate failed last."""
+    item = _item(db, head=_sha(f"twice-failfast-{route}"))
+    _twice(monkeypatch, route, _attempt(1, conclusion="failure"), _attempt(2),
+           [_at(_job(1, conclusion="failure", name="Backend (1/3)"), 1),
+            _at(_job(1, conclusion="cancelled", name="Backend (2/3)"), 2),
+            _at(_job(1, conclusion="failure"), 3)], [_job(2)])
+    [pred] = _pulled(db, item)
+    assert pred["passed"] is False
+    assert "Backend (1/3) (failure)" in pred["detail"]
+
+
+@ROUTES
+@pytest.mark.parametrize("cancelled", ["cancelled", None], ids=["untimed", "no-cancelled-job"])
+def test_an_older_failure_nothing_shows_was_cancelled_stands(db, monkeypatch, route, cancelled):
+    item = _item(db, head=_sha(f"twice-unproven-{route}-{cancelled}"))
+    jobs = [_job(1, conclusion="failure")]
+    if cancelled:
+        jobs.append(_job(1, conclusion=cancelled, name="Backend (2/3)"))
+    _twice(monkeypatch, route, _attempt(1, conclusion="failure"), _attempt(2), jobs, [_job(2)])
+    assert [pred["passed"] for pred in _pulled(db, item)] == [False]
+
+
+#: A cancelled run whose `if: always()` gate failed, before and after its matrix expanded.
+GATED = {
+    "unexpanded": [_job(1, conclusion="cancelled", name="Backend (${{ matrix.shard }}/3)"),
+                   _job(1, conclusion="failure")],
+    "expanded": [_at(_job(1, conclusion="cancelled", name="Backend (1/3)"), 1),
+                 _at(_job(1, conclusion="cancelled", name="Backend (2/3)"), 2),
+                 _at(_job(1, conclusion="failure"), 3)],
+}
+
+
+@ROUTES
+@pytest.mark.parametrize("shape", list(GATED))
+@pytest.mark.parametrize("newer", ["success", "failure", None])
+def test_a_cancelled_run_its_gate_job_turned_into_a_failure_is_replaced(
+        db, monkeypatch, route, shape, newer):
+    item = _item(db, head=_sha(f"twice-gate-{route}-{shape}-{newer}"))
+    status = "completed" if newer else "in_progress"
+    _twice(monkeypatch, route, _attempt(1, conclusion="failure"),
+           _attempt(2, status=status, conclusion=newer), GATED[shape],
+           [_job(2, status=status, conclusion=newer)])
+    assert [pred["passed"] for pred in _pulled(db, item)] == (
+        [newer == "success"] if newer else [])
+
+
+@pytest.mark.parametrize("left", [1, 0], ids=["gate-only", "nothing"])
+def test_a_replaced_run_is_known_by_its_own_jobs_when_the_commit_no_longer_lists_them(
+        db, monkeypatch, left):
+    item = _item(db, head=_sha(f"twice-dropped-{left}"))
+    _twice(monkeypatch, "checks", _attempt(1, conclusion="failure"), _attempt(2),
+           GATED["expanded"], [_job(2)],
+           listed=[*GATED["expanded"][3 - left:], _job(2)])
+    assert [pred["passed"] for pred in _pulled(db, item)] == [True]
+
+
+@pytest.mark.parametrize("status,verdict", [(403, [False]), (502, [])])
+def test_an_older_runs_jobs_that_cannot_be_read(db, monkeypatch, status, verdict):
+    item = _item(db, head=_sha(f"twice-jobs-{status}"))
+    _twice(monkeypatch, "checks", _attempt(1, conclusion="failure"), _attempt(2),
+           GATED["expanded"], [_job(2)], refuse=("jobs",), status=status)
+    assert [pred["passed"] for pred in _pulled(db, item)] == verdict
