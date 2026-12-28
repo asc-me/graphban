@@ -516,6 +516,37 @@ describe("GRPH-3241 access", () => {
     expect(document.activeElement).toBe(document.body);
   });
 
+  it("two versions with the same boxes and connections in a different layout show no change", () => {
+    const across = ["flowchart LR", "  a[A] --> b[B]", "  b --> c[C]"].join("\n");
+    const down = ["flowchart TD", "  a[A] --> b[B]", "  b --> c[C]"].join("\n");
+    const { rerender } = render(<DiagramCanvas source={across} />);
+    const acrossBox = screen.getByTestId("diagram-canvas").querySelector('[data-canvas-box="b"] rect');
+    const acrossPlace = `${acrossBox?.getAttribute("x")},${acrossBox?.getAttribute("y")}`;
+    rerender(<DiagramCanvas source={down} compareWith={across} />);
+    const downBox = screen.getByTestId("diagram-canvas").querySelector('[data-canvas-box="b"] rect');
+    const downPlace = `${downBox?.getAttribute("x")},${downBox?.getAttribute("y")}`;
+    expect(downPlace).not.toBe(acrossPlace);
+    expect(screen.getByTestId("canvas-what-changes")).toHaveTextContent("No change");
+    expect(screen.getByTestId("canvas-compare")).toHaveTextContent("No changed boxes or connections");
+    expect(screen.getByTestId("canvas-what-changes").querySelector("[data-change-box]")).toBeNull();
+    expect(screen.getByTestId("canvas-compare").querySelector("li")).toBeNull();
+  });
+
+  it("lists a real box and connection change in What changes and Compare", () => {
+    const before = ["flowchart LR", "  a[A] --> b[B]", "  b --> c[C]"].join("\n");
+    const after = ["flowchart TD", "  a[A] --> b[B]", "  d[D]"].join("\n");
+    render(<DiagramCanvas source={after} compareWith={before} />);
+    const what = screen.getByTestId("canvas-what-changes");
+    const compare = screen.getByTestId("canvas-compare");
+    expect(what).toHaveTextContent("D — New");
+    expect(what).toHaveTextContent("C — Goes away");
+    expect(what).toHaveTextContent("b → c — Goes away");
+    expect(compare).toHaveTextContent("Box d — New");
+    expect(compare).toHaveTextContent("Box c — Goes away");
+    expect(compare).toHaveTextContent("Connection b → c — Goes away");
+    expect(what).not.toHaveTextContent("No change");
+  });
+
   it("keeps the canvas from widening the page", () => {
     render(<DiagramCanvas source={NESTED} />);
     const root = screen.getByTestId("diagram-canvas");

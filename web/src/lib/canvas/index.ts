@@ -25,3 +25,10 @@ export {
   type VisibleScene,
 } from "./collapse";
 export { layoutScene, type CanvasLayout, type LaidBox, type LaidConnection } from "./layout";
+export {
+  canvasUnchanged,
+  compareCanvas,
+  type CanvasChange,
+  type ChangedBox,
+  type ChangedConnection,
+} from "./compare";

@@ -1,7 +1,9 @@
 import * as React from "react";
 
 import {
+  canvasUnchanged,
   closedGroupOfStep,
+  compareCanvas,
   drawnInFlow,
   flowIds,
   groupsAround,
@@ -10,8 +12,11 @@ import {
   readCanvasDiagram,
   representative,
   visibleScene,
+  type CanvasChange,
   type CanvasDiagram,
   type CanvasLayout,
+  type ChangedBox,
+  type ChangedConnection,
 } from "@/lib/canvas";
 import { useGraphFind } from "@/lib/graph/useGraphFind";
 import { NODE_TAB_INDEX, useGraphKeyboard } from "@/lib/graph/useGraphKeyboard";
@@ -52,6 +57,87 @@ function onlyPartVisible(viewport: Viewport, width: number, height: number): boo
   const bottom = (height - viewport.y) / viewport.k;
   const pad = 1;
   return left > pad || top > pad || right < width - pad || bottom < height - pad;
+}
+
+function boxChangeText(box: ChangedBox): string {
+  if (box.kind === "new") return `${box.label} — New`;
+  if (box.kind === "gone") return `${box.label} — Goes away`;
+  return `${box.label} — changed`;
+}
+
+function connectionChangeText(edge: ChangedConnection): string {
+  const line = edge.label ? `${edge.from} → ${edge.to} (${edge.label})` : `${edge.from} → ${edge.to}`;
+  return edge.kind === "new" ? `${line} — New` : `${line} — Goes away`;
+}
+
+function ChangeLists({
+  change,
+  unread,
+}: {
+  change: CanvasChange | null;
+  unread: boolean;
+}) {
+  const empty = change !== null && canvasUnchanged(change);
+  return (
+    <>
+      <section
+        data-testid="canvas-what-changes"
+        aria-label="What changes"
+        className="border-b border-line-2 px-3 py-2 text-sm"
+      >
+        <h2 className="font-semibold text-fg">What changes</h2>
+        {unread ? (
+          <p>The other version could not be read.</p>
+        ) : empty ? (
+          <p>No change</p>
+        ) : (
+          <ul>
+            {change?.boxes.map((box) => (
+              <li key={`box-${box.kind}-${box.id}`} data-change-box={box.id} data-change-kind={box.kind}>
+                {boxChangeText(box)}
+              </li>
+            ))}
+            {change?.connections.map((edge, i) => (
+              <li
+                key={`edge-${edge.kind}-${edge.from}-${edge.to}-${i}`}
+                data-change-connection={`${edge.from}->${edge.to}`}
+                data-change-kind={edge.kind}
+              >
+                {connectionChangeText(edge)}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      <section
+        data-testid="canvas-compare"
+        aria-label="Compare"
+        className="border-b border-line-2 px-3 py-2 text-sm"
+      >
+        <h2 className="font-semibold text-fg">Compare</h2>
+        {unread ? (
+          <p>The other version could not be read.</p>
+        ) : empty ? (
+          <p>No changed boxes or connections</p>
+        ) : (
+          <ul aria-label="Changed boxes and connections">
+            {change?.boxes.map((box) => (
+              <li key={`cmp-box-${box.kind}-${box.id}`}>
+                Box {box.id}
+                {box.kind === "new" ? " — New" : box.kind === "gone" ? " — Goes away" : " — changed"}
+              </li>
+            ))}
+            {change?.connections.map((edge, i) => (
+              <li key={`cmp-edge-${edge.kind}-${edge.from}-${edge.to}-${i}`}>
+                Connection {edge.from} → {edge.to}
+                {edge.kind === "new" ? " — New" : " — Goes away"}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </>
+  );
 }
 
 function OverviewMap({
@@ -144,14 +230,26 @@ function BoxLabel({
 
 export function DiagramCanvas({
   source,
+  compareWith,
   citationVerdicts,
   header,
 }: {
   source: string;
+  compareWith?: string;
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
   header?: React.ReactNode;
 }) {
   const diagram = React.useMemo(() => readCanvasDiagram(source), [source]);
+  const other = React.useMemo(
+    () => (compareWith === undefined ? null : readCanvasDiagram(compareWith)),
+    [compareWith],
+  );
+  const change = React.useMemo(
+    () => (diagram && other ? compareCanvas(other, diagram) : null),
+    [diagram, other],
+  );
+  const comparing = compareWith !== undefined;
+  const compareUnread = comparing && other === null;
   const [closed, setClosed] = React.useState<Set<string>>(() => new Set());
   const [flowName, setFlowName] = React.useState<string | null>(null);
   const [stepIndex, setStepIndex] = React.useState(0);
@@ -391,6 +489,7 @@ export function DiagramCanvas({
           )}
         </div>
       ) : null}
+      {comparing ? <ChangeLists change={change} unread={compareUnread} /> : null}
       {diagram.flows.length > 0 ? (
         <div data-testid="canvas-flow" className="flex flex-wrap items-center gap-2 border-b border-line-2 px-3 py-2 text-sm">
           <label className="flex items-center gap-2 text-muted">
