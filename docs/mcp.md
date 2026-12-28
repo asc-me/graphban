@@ -781,7 +781,9 @@ lists it. Fleet-only arguments (`collision_clusters`'s `prd_id`, `line_id` and `
 `fleet_status`'s `view`, and the rest of `_FLEET_ONLY_ARGS`) are accepted for the same
 reason — the dispatcher reads them whether or not the base manifest advertises them.
 `search_items` also accepts `hold`, `statuses`, `line_id`, `scopes` and
-`cross_project_waits` without advertising them (GRPH-2614, GRPH-2639).
+`cross_project_waits` without advertising them (GRPH-2614, GRPH-2639), and the fleet merger's
+two filters (GRPH-3228): `merge_unrecorded: true` keeps the items with no gbfleet merge receipt
+or with a backport not yet on `stable`, and `branch` keeps the items on exactly that branch.
 `get_item_details` accepts `include_brief` (default true). The reply's `brief_ms` is
 `{total, decider, measured, other, skipped}` in milliseconds; `include_brief: false`
 skips the brief, including the tier decider, and reports `skipped: true`.

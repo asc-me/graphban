@@ -2444,6 +2444,12 @@ def _scope_arg_refused(exc: BaseException) -> bool:
     return (_prd_arg_refused(exc) or "line_id" in text or "scopes" in text)
 
 
+def _filter_refused(exc: BaseException, name: str) -> bool:
+    """An old server that has not heard of the `search_items` filter `name` (GRPH-3228)."""
+    text = f"{exc} {getattr(exc, 'hint', '')}".lower()
+    return name in text or "does not take" in text
+
+
 def blocker_left_alone(text: str, tags: list | None) -> bool:
     """A person, a decision, a typed wait, a blocking-fix filing, or a fleet hold.
 
@@ -6645,8 +6651,15 @@ class Merger:
         if nothing were done and a signed-off PR opened by an earlier run stayed a
         draft. The wait pass already asks with `line_id` / `scopes`; this is the
         same filter, applied before the read.
+
+        GRPH-3228. A line's finished items only grow, and nearly all of them are already
+        merged and recorded. `merge_unrecorded` leaves those, and their evidence, on the
+        server. An item with a backport outstanding is still listed, and so is one whose
+        PR merged at an unreviewed head: neither is a recorded merge. A watched item the
+        listing leaves out is read by its id, in discovery or in `_attempt`.
         """
-        args: dict = {"status": "done", "fields": "full", "limit": 10_000}
+        args: dict = {"status": "done", "fields": "full", "limit": 10_000,
+                      "merge_unrecorded": True}
         if self.prd_id:
             args["prd_id"] = self.prd_id
             return args
@@ -6691,6 +6704,11 @@ class Merger:
                 self._disable(f"cannot read done items: {exc}")
                 return None
             except ToolFailed as exc:
+                if "merge_unrecorded" in kwargs and _filter_refused(exc, "merge_unrecorded"):
+                    # A server older than the filter: the same scope, every done item. Asked
+                    # again on the next look, so an upgraded server is used without a restart.
+                    del kwargs["merge_unrecorded"]
+                    continue
                 if unscoped or not (scoped and _scope_arg_refused(exc)):
                     observe.emit("merge_unread", detail=f"done items unread: {exc}")
                     return None
@@ -7170,9 +7188,15 @@ class Merger:
         reviewed = propose_mod.reviewed_commit(item)
         if not branch or not reviewed:
             return []
+        args = {"status": "done", "fields": "full", "limit": 10_000}
         try:
-            payload = self.client.call("search_items", status="done", fields="full",
-                                       limit=10_000)
+            try:
+                payload = self.client.call("search_items", branch=branch, **args)
+            except ToolFailed as exc:
+                if not _filter_refused(exc, "branch"):
+                    raise
+                # GRPH-3228: a server older than the filter. The rows are matched below.
+                payload = self.client.call("search_items", **args)
         except (NotPermitted, ToolFailed, ServerUnreachable):
             return []
         rows = payload.get("results") if isinstance(payload, dict) else None
