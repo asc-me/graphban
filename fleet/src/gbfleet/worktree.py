@@ -2197,14 +2197,18 @@ def sweep_worktree_processes(
 
     A child that started a dev server in the background and exited leaves it running in
     its own session, out of reach of the group signal, still writing into the tree. Its
-    working directory is the one thing that identifies it. This stops every process whose
-    cwd is inside `path` — and never one outside it, one belonging to another live child
-    (`keep_pids`), or this supervisor. A process whose cwd cannot be read is left running
-    and named in an event rather than killed on a guess.
+    working directory is the one thing that identifies that leak. It is not enough on its
+    own: a live sibling can have a helper whose cwd is inside this tree while the helper
+    still belongs to the sibling. This stops every process whose cwd is inside `path` —
+    and never one outside it, one belonging to another live child (`keep_pids`, and every
+    descendant of those pids), or this supervisor. A process whose cwd cannot be read is
+    left running and named in an event rather than killed on a guess. So is one whose
+    parent chain cannot be read while a live child is being kept: "I could not tell who
+    it belongs to" is not "it is the leak".
 
     Runs for a child stopped at its wall-clock limit and one that exits on its own alike:
-    both end in `reap`, which calls this, and neither the reason the child ended nor the
-    process's parentage is consulted — only where it works.
+    both end in `reap`, which calls this. Where a process works decides the leak. Who it
+    belongs to decides the exception.
     """
     from . import observe
 
@@ -2214,7 +2218,16 @@ def sweep_worktree_processes(
         observe.emit("worktree_sweep_skipped", worktree=str(root), reason=reason)
         return WorktreeSweep(skipped=True, reason=reason)
 
-    keep = {os.getpid(), *(int(p) for p in keep_pids)}
+    # The sweeper's own pid is never signalled. Its descendants are not kept for
+    # that reason: the leak this sweep exists to stop is often still a child of
+    # this process (a test starts it here; a server this supervisor launched was
+    # never the ended child's). Keeping every descendant of the sweeper would
+    # leave that leak running. The exception is the live children named in
+    # `keep_pids` and the processes that descend from them — a helper whose cwd
+    # is inside the tree being removed still belongs to the sibling.
+    keep = {os.getpid(), *(int(p) for p in keep_pids if int(p) > 0)}
+    roots = {p for p in keep if p != os.getpid()}
+    parents = hostos.process_parents() if roots else {}
     candidates = [p for p in hostos.own_live_pids() if p not in keep]
     cwds = hostos.process_cwds(candidates)
     stopped: list[int] = []
@@ -2229,9 +2242,17 @@ def sweep_worktree_processes(
         except OSError:
             uncertain.append(pid)
             continue
-        if inside:
-            hostos.end_pid(pid)
-            stopped.append(pid)
+        if not inside:
+            continue
+        if roots:
+            owned = _belongs_to_kept(pid, roots, parents)
+            if owned is None:
+                uncertain.append(pid)
+                continue
+            if owned:
+                continue
+        hostos.end_pid(pid)
+        stopped.append(pid)
 
     if stopped:
         deadline = time.monotonic() + SWEEP_EXIT_WAIT
@@ -2257,6 +2278,31 @@ def sweep_worktree_processes(
     return WorktreeSweep(stopped=tuple(stopped), uncertain=tuple(uncertain))
 
 
+def _belongs_to_kept(pid: int, roots: set[int], parents: dict[int, int]) -> bool | None:
+    """Whether `pid` is one of `roots` or descends from one.
+
+    None when the parent chain cannot be read far enough to say — a missing
+    parent, or a cycle. False when the chain ends at init (ppid <= 1) without
+    meeting a root. One level is not enough: a live child's helper can itself
+    have started the process whose cwd is inside the tree being swept.
+    """
+    current = pid
+    seen: set[int] = set()
+    for _ in range(64):
+        if current in roots:
+            return True
+        if current in seen:
+            return None
+        seen.add(current)
+        parent = parents.get(current)
+        if parent is None:
+            return None
+        if parent <= 1:
+            return False
+        current = parent
+    return None
+
+
 def reap(
     wt: Worktree, message: str | None = None, *, keep_pids: Iterable[int] = ()
 ) -> Reaped:
@@ -2274,7 +2320,8 @@ def reap(
     Before any of that, stop what the ended child left running inside the tree
     (GRPH-3289): a background dev server in its own session outlives the group signal and
     would keep writing into — and so keep alive — the folder this is about to remove.
-    `keep_pids` names the live children that must never be signalled.
+    `keep_pids` names the live children that must never be signalled, nor any
+    process that descends from them.
     """
     sweep_worktree_processes(wt.path, keep_pids=keep_pids)
 

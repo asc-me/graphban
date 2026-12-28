@@ -885,6 +885,77 @@ def process_cwds(pids) -> dict[int, str]:
     return out
 
 
+def _ppid_from_stat(text: str) -> int | None:
+    """The ppid field of a `/proc/<pid>/stat` line.
+
+    `comm` sits in parentheses and may itself contain spaces and parentheses, so
+    the fields after the last `)` are what is stable: state, then ppid.
+    """
+    end = text.rfind(")")
+    if end < 0:
+        return None
+    fields = text[end + 1:].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return int(fields[1])
+    except ValueError:
+        return None
+
+
+def process_parents() -> dict[int, int]:
+    """Every pid whose parent this user can read, mapped to that parent.
+
+    A pid absent from the result is one whose parent could not be read. Callers
+    walking "does this belong to a live child" must treat that absence as "I
+    could not tell", not as "it does not belong to one" — the same rule
+    `process_cwds` lives by. The map is the whole table, not a requested subset:
+    a walk has to step through ancestors the caller did not name, including ones
+    this user does not own, and a chain that stops at the edge of the request
+    would read as unreadable for a process whose parent is simply outside it.
+
+    Linux reads `/proc/<pid>/stat`. macOS has no `/proc`, so one `ps` lists
+    every pid and its parent. Windows has no sweep (see `cwd_sweep_supported`),
+    and this answers nothing there rather than guessing.
+    """
+    if WINDOWS:
+        return {}
+    proc = Path("/proc")
+    if proc.is_dir():
+        out: dict[int, int] = {}
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                text = (entry / "stat").read_text()
+            except OSError:
+                continue
+            ppid = _ppid_from_stat(text)
+            if ppid is not None:
+                out[int(entry.name)] = ppid
+        return out
+    try:
+        listed = subprocess.run(
+            ["ps", "-axo", "pid=,ppid="],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return {}
+    if listed.returncode != 0:
+        return {}
+    out = {}
+    for line in listed.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        out[pid] = ppid
+    return out
+
+
 # --- controlling a process AND everything it spawned -------------------------------
 
 def spawn_kwargs() -> dict:

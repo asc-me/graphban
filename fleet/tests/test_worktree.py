@@ -42,6 +42,7 @@ from gbfleet.worktree import (
     is_salvage_subject,
     agent_slug,
     sweep_worktree_processes,
+    _belongs_to_kept,
 )
 
 SEAT = SEAT_FILES[0]
@@ -466,6 +467,111 @@ def test_a_kept_pid_is_never_signalled_even_inside_the_tree(git_repo: Path, tmp_
         assert proc.pid not in sweep.stopped
     finally:
         _stop_leftovers(proc)
+
+
+# The live sibling's cwd is B. It starts a sleeper whose cwd is A and waits. The sweep
+# of A is handed only the sibling's pid. Keeping that exact pid used to leave the
+# sleeper to be killed by cwd, and the sibling's wait then reported -9.
+_SIBLING_WAITS_ON_HELPER = (
+    "import os, subprocess, sys\n"
+    "helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+    "    cwd=sys.argv[1], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "marker = sys.argv[2]\n"
+    "with open(marker + '.tmp', 'w') as f:\n"
+    "    f.write(str(helper.pid))\n"
+    "os.replace(marker + '.tmp', marker)\n"
+    "rc = helper.wait()\n"
+    "with open(sys.argv[3], 'w') as f:\n"
+    "    f.write(str(rc))\n"
+)
+
+
+def _sibling_waiting(helper_cwd: Path, sibling_cwd: Path, marker: Path, report: Path):
+    child = subprocess.Popen(
+        [sys.executable, "-c", _SIBLING_WAITS_ON_HELPER,
+         str(helper_cwd), str(marker), str(report)],
+        cwd=str(sibling_cwd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **hostos.spawn_kwargs(),
+    )
+    deadline = time.monotonic() + 20
+    while not marker.exists():
+        if time.monotonic() > deadline or child.poll() is not None:
+            child.kill()
+            pytest.fail("the live sibling never started its helper")
+        time.sleep(0.05)
+    return child, int(marker.read_text().strip())
+
+
+@posix_only
+def test_a_live_siblings_helper_working_inside_the_tree_is_not_signalled(tmp_path: Path):
+    """A helper belongs to the live sibling even when its cwd is the tree being swept.
+
+    Reproduced on macOS: directories A and B, a live Python child with cwd B that
+    starts a 30s sleeper with cwd A and waits for it, then
+    `sweep_worktree_processes(A, keep_pids=[child.pid])`. The sweep kept only the
+    exact pid and SIGKILLed by cwd, so the helper landed in `stopped` and the
+    parent's wait reported -9. A leak that nobody live owns, in the same tree, is
+    still stopped — protecting the sibling is not protecting every process there.
+    """
+    tree_a = tmp_path / "a"
+    tree_b = tmp_path / "b"
+    tree_a.mkdir()
+    tree_b.mkdir()
+    report = tmp_path / "helper-exit"
+    child, helper = _sibling_waiting(tree_a, tree_b, tmp_path / "helper.pid", report)
+    leak = _detached_server(tree_a)
+    try:
+        cwds = hostos.process_cwds([child.pid, helper, leak.pid])
+        assert Path(cwds[child.pid]).resolve() == tree_b.resolve(), cwds
+        assert Path(cwds[helper]).resolve() == tree_a.resolve(), cwds
+        assert Path(cwds[leak.pid]).resolve() == tree_a.resolve(), cwds
+        sweep = sweep_worktree_processes(tree_a, keep_pids=[child.pid])
+        reported = report.read_text() if report.exists() else "still waiting"
+        assert helper not in sweep.stopped, f"a live sibling's helper was signalled ({reported})"
+        assert _running(helper), f"a live sibling's helper was killed ({reported})"
+        assert child.poll() is None, f"the live parent exited {child.poll()} ({reported})"
+        assert reported == "still waiting", f"the parent saw its helper exit {reported}"
+        assert not _running(leak.pid), "a leak that belongs to no live child was left running"
+        assert leak.pid in sweep.stopped
+    finally:
+        _stop_leftovers(child, helper, leak)
+
+
+@posix_only
+def test_an_unreadable_parent_is_left_running_when_a_live_child_is_kept(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    """Not knowing who a process belongs to is not a reason to signal it.
+
+    With a live child in `keep_pids`, a process inside the tree whose parent
+    chain cannot be read stays running and is named. Killing it would be the
+    sibling-helper bug on a host where `ps` returned nothing.
+    """
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    leak = _detached_server(wt.path)
+    sibling = _detached_server(tmp_path)  # live, and its cwd is outside the tree
+    try:
+        monkeypatch.setattr(hostos, "process_parents", lambda: {})
+        heard: list = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(wt.path, keep_pids=[sibling.pid])
+        assert _running(leak.pid), "a process whose parent could not be read was killed"
+        assert leak.pid in sweep.uncertain
+        events = [f for e, f in heard if e == "worktree_sweep"]
+        assert events, "the unreadable-parent process was not named"
+        assert any(u["pid"] == leak.pid for u in events[0]["uncertain"])
+    finally:
+        _stop_leftovers(leak, sibling)
+
+
+def test_belongs_to_kept_walks_the_whole_chain_and_refuses_an_unreadable_one():
+    """A grandchild is a descendant. One hop would call it somebody else's."""
+    parents = {5: 4, 4: 3, 3: 2, 9: 1, 8: 7}
+    assert _belongs_to_kept(5, {3}, parents) is True
+    assert _belongs_to_kept(3, {3}, parents) is True
+    assert _belongs_to_kept(9, {3}, parents) is False
+    assert _belongs_to_kept(8, {3}, {8: 7}) is None  # 7's parent was not readable
+    assert _belongs_to_kept(5, {3}, {}) is None
 
 
 @posix_only

@@ -824,3 +824,16 @@ def test_process_cwds_omits_a_pid_whose_cwd_cannot_be_read():
     assert hostos.process_cwds([]) == {}
     ghost = 2**22 + 12345  # beyond any live pid on either platform
     assert ghost not in hostos.process_cwds([ghost])
+
+
+@posix_only
+def test_process_parents_reads_this_processs_parent():
+    parents = hostos.process_parents()
+    assert parents.get(os.getpid()) == os.getppid()
+    ghost = 2**22 + 12345
+    assert ghost not in parents
+
+
+def test_process_parents_is_empty_on_windows(monkeypatch):
+    monkeypatch.setattr(hostos, "WINDOWS", True)
+    assert hostos.process_parents() == {}

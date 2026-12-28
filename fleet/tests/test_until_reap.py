@@ -15,17 +15,22 @@ has no reap and no publish, and `unreaped` names it.
 """
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
 import gbfleet.supervisor as sup
+from gbfleet import hostos
 from gbfleet.spawn import Child
 from gbfleet.supervisor import Wave, _reap_all, reap_stragglers, unreaped
 from gbfleet.until import Report
 from gbfleet.worktree import create
+
+posix_only = pytest.mark.skipif(hostos.WINDOWS, reason="the cwd sweep is POSIX; Windows skips it")
 
 REUSED = "gb/wave-5"
 
@@ -127,6 +132,85 @@ def test_a_child_left_without_a_reap_is_named_in_the_summary(
     assert len(wave.reaped) == 1
     assert list(payload["unreaped"]) == [REUSED]
     assert "never reaped" in payload["unreaped"][REUSED]
+
+
+@posix_only
+def test_straggler_reap_does_not_kill_a_live_siblings_helper(
+    git_repo: Path, tmp_path: Path, published: list[str],
+):
+    """`reap_stragglers` reaps only exited children. That list used to be the whole
+    keep set, so it was empty, and the sweep SIGKILLed a live sibling's helper
+    solely because the helper's cwd was inside the tree being removed.
+
+    The helper is a real process the live child started and is waiting on. A leak
+    in the same tree that the live child did not start is still stopped.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    wt_a = create(git_repo, workspace / "a", "wave", "a")
+    wt_b = create(git_repo, workspace / "b", "wave", "b")
+    report = tmp_path / "helper-exit"
+    marker = tmp_path / "helper.pid"
+    child = subprocess.Popen(
+        [sys.executable, "-c",
+         "import os, subprocess, sys\n"
+         "helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+         "    cwd=sys.argv[1], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+         "with open(sys.argv[2] + '.tmp', 'w') as handle:\n"
+         "    handle.write(str(helper.pid))\n"
+         "os.replace(sys.argv[2] + '.tmp', sys.argv[2])\n"
+         "rc = helper.wait()\n"
+         "with open(sys.argv[3], 'w') as handle:\n"
+         "    handle.write(str(rc))\n",
+         str(wt_a.path), str(marker), str(report)],
+        cwd=str(wt_b.path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **hostos.spawn_kwargs(),
+    )
+    leak = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        cwd=str(wt_a.path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **hostos.spawn_kwargs(),
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not marker.exists():
+            if time.monotonic() > deadline or child.poll() is not None:
+                pytest.fail("the live sibling never started its helper")
+            time.sleep(0.05)
+        helper = int(marker.read_text().strip())
+        cwds = hostos.process_cwds([child.pid, helper])
+        assert Path(cwds[child.pid]).resolve() == wt_b.path.resolve()
+        assert Path(cwds[helper]).resolve() == wt_a.path.resolve()
+
+        exited = _child(wt_a, workspace, 6601, "GRPH-DEAD")
+        live = _child(wt_b, workspace, child.pid, "GRPH-LIVE", code=None)
+        wave = Wave()
+        wave.spawned.extend([exited, live])
+        reap_stragglers(wave, sup_client(), None)
+
+        reported = report.read_text() if report.exists() else "still waiting"
+        assert hostos.pid_is_alive(helper) and not hostos.pid_is_zombie(helper), (
+            f"a live sibling's helper was killed during straggler reap ({reported})"
+        )
+        assert child.poll() is None, f"the live parent exited {child.poll()} ({reported})"
+        assert reported == "still waiting"
+        assert not (hostos.pid_is_alive(leak.pid) and not hostos.pid_is_zombie(leak.pid)), (
+            "a leak that belongs to no live child was left running"
+        )
+        assert published == [wt_a.branch]
+        assert not live.reaped
+    finally:
+        for pid in (child.pid, leak.pid):
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        if marker.exists():
+            try:
+                os.kill(int(marker.read_text().strip()), 9)
+            except (OSError, ValueError):
+                pass
+        child.wait(timeout=5)
 
 
 def test_a_running_child_is_not_reaped_but_is_named(
