@@ -2909,6 +2909,8 @@ def resume_slot(branch: str) -> str:
     ResumeBlocked (GRPH-2735). A name that is not a divert keeps its own last
     segment, which is what `gb/w-4` and `gb/w-5` already resolved to. A divert
     of a divert is stripped until the name is the branch it was cut from.
+    Two branches that still share that last segment (`…-1` from two clones)
+    get distinct directories from `resume_bounced_apart` (GRPH-3283).
     """
     name = (branch or "").strip()
     for _ in range(8):
@@ -3246,6 +3248,54 @@ def resume_bounced(repo: Path, path: Path, branch: str, base: str = "", *,
         )
     return Worktree(path=path, branch=branch, repo=repo, base=base_sha,
                     merged_ref=merge_from, merged_ref_sha=base_sha, resumed_head=head)
+
+
+#: How many `<wave>-<slot>-bounce-<n>` directories one slot may occupy before
+#: resume says there is nowhere left (GRPH-3283). The same cap as the slot search.
+_BOUNCE_DIR_LIMIT = 1000
+
+
+def resume_bounced_apart(
+    repo: Path, workspace: Path, wave: str, slot: str, branch: str, base: str = "", *,
+    generator: str = "", generated: tuple[str, ...] | list[str] = (),
+) -> Worktree:
+    """Check `branch` out beside any bounce directory this slot already has (GRPH-3283).
+
+    The directory the drain asks for is `<wave>-<slot>-bounce`. Two branches
+    whose last segment is that same slot — two clones, both slot 1 — asked for
+    one directory, and `resume_bounced` refused the second while the first was
+    still being built. The next free `<wave>-<slot>-bounce-<n>` is used instead.
+
+    An existing directory is not removed, moved, or written into, including one
+    with uncommitted changes. `resume_bounced` still refuses a path that exists,
+    so a directory that appears between the check and the add is skipped rather
+    than reused. A failure that is not that refusal is the branch's own problem
+    and is not retried on another path. The branch name is not suffixed.
+    """
+    workspace = Path(workspace)
+    wave = (wave or "").strip()
+    slot = (slot or "").strip()
+    last = ""
+    for n in range(1, _BOUNCE_DIR_LIMIT + 1):
+        name = f"{wave}-{slot}-bounce" if n == 1 else f"{wave}-{slot}-bounce-{n}"
+        path = workspace / name
+        if path.exists():
+            last = str(path)
+            continue
+        try:
+            return resume_bounced(
+                repo, path, branch, base, generator=generator, generated=generated,
+            )
+        except ResumeFailed as exc:
+            if path.exists() and "already exists" in str(exc):
+                last = str(path)
+                continue
+            raise
+    raise ResumeFailed(
+        f"no free bounce directory for {wave}-{slot}"
+        + (f"; {last} exists" if last else "")
+        + f"; not resuming {branch}"
+    )
 
 
 def choose_resume(

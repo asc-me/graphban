@@ -710,10 +710,13 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
             bounced = wt_mod.bounce_branch_of(row) or wt_mod.prior_resume(
                 fleet.repo, row, merge_ref, item).branch
         if bounced:
+            # GRPH-3283. The same `<wave>-<slot>-bounce` the drain uses. A
+            # directory that is already there belongs to another resume; the
+            # next free name is used and that directory is left alone.
             bounce_slot = wt_mod.resume_slot(bounced) or slot
             try:
-                tree = wt_mod.resume_bounced(
-                    fleet.repo, fleet.workspace / f"{wave}-{bounce_slot}-bounce", bounced,
+                tree = wt_mod.resume_bounced_apart(
+                    fleet.repo, fleet.workspace, wave, bounce_slot, bounced,
                     base=merge_ref)
                 slot = bounce_slot
                 fleet.wave.resumed.append(bounced)

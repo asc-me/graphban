@@ -400,3 +400,89 @@ def test_up_resumes_two_late_diverts_in_one_wave(
     assert rows["GRPH-2"]["branch"] == late_2
     assert _git(git_repo, "show", f"{late_1}:GRPH-1-later.txt") == "the salvage"
     assert _git(git_repo, "show", f"{late_2}:GRPH-2-later.txt") == "the salvage"
+
+
+def test_a_drain_resumes_two_slot_mates_into_distinct_bounce_folders(
+    git_repo: Path, tmp_path: Path, scripts, state: Path,
+):
+    """GRPH-3283. The drain's `_spawn_one` names a bounce folder
+    `<wave>-<slot>-bounce`. Two bounced branches both end in `-1`, so the
+    second resume found the first child's folder and was `resume_blocked`
+    while that child was still building.
+
+    The first folder, including a file the child has not committed, stays.
+    After that child exits, the watch loop removes the folder it used and
+    leaves the other item's.
+
+    Sabotage: in `_start`, call `resume_bounced` on
+    `workspace / f"{wave_name}-{slot}-bounce"`. The second item is
+    `resume_blocked` and this fails.
+    """
+    from gbfleet.seat import Seat
+    from gbfleet.spawn import Reason, stop
+    from gbfleet.supervisor import Limits, Wave, watch_tick
+    from gbfleet.until_delegate import _spawn_one
+    from test_supervisor import KEY, _factory, _server
+
+    branch_a = "gb/watch-747bcaaa747bcaaa-1"
+    branch_b = "gb/watch-1544f9d91544f9d9-1"
+    assert wt.resume_slot(branch_a) == "1"
+    assert wt.resume_slot(branch_b) == "1"
+    _git(git_repo, "checkout", "-q", "-b", branch_a, "main")
+    (git_repo / "a.py").write_text("from-a\n")
+    _git(git_repo, "add", "a.py")
+    _git(git_repo, *_CFG, "commit", "-qm", "GRPH-3237: the build")
+    _git(git_repo, "checkout", "-q", "-b", branch_b, "main")
+    (git_repo / "b.py").write_text("from-b\n")
+    _git(git_repo, "add", "b.py")
+    _git(git_repo, *_CFG, "commit", "-qm", "GRPH-3257: the build")
+    _git(git_repo, "checkout", "-q", "main")
+
+    workspace = tmp_path / "ws"
+    rows = [
+        {"id": "GRPH-3237", "status": "next", "claimed_by": "",
+         "branch": branch_a, "bounce_reason": "tests failed"},
+        {"id": "GRPH-3257", "status": "next", "claimed_by": "",
+         "branch": branch_b, "bounce_reason": "tests failed"},
+    ]
+    client = _server(workspace, items=rows)
+    wave = Wave()
+    children: list = []
+    occupied: set[str] = set()
+    limits = Limits(max_workers=2)
+
+    def spawn(item: str, code: str) -> None:
+        _spawn_one(
+            wave, children, occupied, lambda: None,
+            Seat(code=code, server_url="http://gb.invalid", api_key=KEY, item=item),
+            _factory(scripts, "works_until_released"), git_repo, workspace, "watch",
+            client, limits, client, False, base="main",
+        )
+
+    try:
+        spawn("GRPH-3237", "WORKER-7F3K-1")
+        assert wave.resume_blocked == [], wave.resume_blocked
+        first = next(c for c in children if c.branch == branch_a)
+        assert Path(first.worktree).name == "watch-1-bounce"
+        (Path(first.worktree) / "notes.txt").write_text("uncommitted\n")
+
+        spawn("GRPH-3257", "WORKER-7F3K-2")
+        assert wave.resume_blocked == [], (wave.resume_blocked, wave.resume_misses, wave.failures)
+        assert wave.resume_misses == [], wave.resume_misses
+        second = next(c for c in children if c.branch == branch_b)
+        assert Path(second.worktree).name == "watch-1-bounce-2"
+        assert Path(second.worktree) != Path(first.worktree)
+        assert (Path(second.worktree) / "b.py").read_text() == "from-b\n"
+        assert (Path(first.worktree) / "notes.txt").read_text() == "uncommitted\n"
+        assert (Path(first.worktree) / "a.py").read_text() == "from-a\n"
+
+        stop(first, Reason.ASKED)
+        watch_tick(wave, children, limits, client)
+        assert not Path(first.worktree).exists(), wave.failures
+        assert Path(second.worktree).is_dir()
+        assert (Path(second.worktree) / "b.py").read_text() == "from-b\n"
+        assert not (Path(second.worktree) / "notes.txt").exists()
+    finally:
+        for child in children:
+            if getattr(child, "running", False):
+                stop(child, Reason.ASKED)
