@@ -206,10 +206,17 @@ def _wf_run(run_id: int, number: int, conclusion: str | None, workflow: int = 7)
 
 
 def _jobs(run_id: int, jobs) -> list[dict]:
-    return [{"name": name, "status": "completed" if conclusion else "in_progress",
-             "conclusion": conclusion, "app": {"slug": "github-actions"},
-             "details_url": f"https://github.com/o/r/actions/runs/{run_id}/job/{run_id}{n}"}
-            for n, (name, conclusion) in enumerate(jobs)]
+    """Check runs of one run from (name, conclusion) or (name, conclusion, started, ended),
+    the times as seconds into 02:44 UTC."""
+    out = []
+    for n, (name, conclusion, *times) in enumerate(jobs):
+        job = {"name": name, "status": "completed" if conclusion else "in_progress",
+               "conclusion": conclusion, "app": {"slug": "github-actions"},
+               "details_url": f"https://github.com/o/r/actions/runs/{run_id}/job/{run_id}{n}"}
+        for key, at in zip(("started_at", "completed_at"), times):
+            job[key] = f"2026-12-28T02:44:{at:02d}Z"
+        out.append(job)
+    return out
 
 
 def _rest(monkeypatch, checks: list[dict], wf_runs, log: str = PYTEST_LOG) -> list[str]:
@@ -298,6 +305,52 @@ def test_a_replaced_cancelled_run_waits_for_the_newer_one(monkeypatch, new_jobs,
         assert names and not {n for n, _ in CANCELLED_JOBS[:3]} & set(names)
 
 
+def _waits_for_the_newer_run(monkeypatch, gone: set[str]) -> None:
+    """Pending to every reader, held by the review gate, and none of `gone` handed on."""
+    assert propose.ci_rollup(Path("."), "gb/x") == ("pending", HEAD, "")
+    ready, waiting, blocked, planner = _gate(monkeypatch)
+    assert ([r["id"] for r in waiting], ready, blocked) == (["GRPH-3225"], [], [])
+    assert "bounce" not in [tool for tool, _ in planner.calls]
+    for names in _names_read():
+        assert names and not gone & set(names)
+
+
+@pytest.mark.rest_pr_reads
+@pytest.mark.parametrize("gate_status", ["queued", "in_progress"])
+@pytest.mark.parametrize("new_jobs", [[], [("What changed", None)]],
+                         ids=["no job registered", "a job running"])
+def test_a_cancelled_run_whose_gate_job_has_not_ended_waits_too(monkeypatch, new_jobs,
+                                                               gate_status):
+    """The gate job runs after the cancel (`if: always()`), so the run is not `completed`
+    yet while its other jobs already read cancelled. Sabotage: put the `completed` test back
+    at the top of `_was_cancelled`; all four fail red on the shadow job."""
+    old = _jobs(OLD_RUN, CANCELLED_JOBS[:3] + [("CI", None)])
+    old[-1]["status"] = gate_status
+    _rest(monkeypatch, old + _jobs(NEW_RUN, new_jobs),
+          [_wf_run(NEW_RUN, 902, None), _wf_run(OLD_RUN, 901, None)])
+    _waits_for_the_newer_run(monkeypatch, {n for n, _ in CANCELLED_JOBS[:3]})
+
+
+#: A run cancelled after its matrix was expanded: no job name tells it from a failed run.
+EXPANDED = [("What changed", "success", 0, 5),
+            ("Backend tests (SQLite) (1/3)", "cancelled", 6, 20),
+            ("Backend tests (SQLite) (2/3)", "cancelled", 6, 21)]
+
+
+@pytest.mark.rest_pr_reads
+@pytest.mark.parametrize("gate, old_conclusion", [
+    (("CI", None), None),
+    (("CI", "failure", 21, 30), "failure"),
+    (("CI", "failure", 21, 30), "cancelled"),
+], ids=["gate not ended", "gate made the run a failure", "run cancelled"])
+def test_a_run_cancelled_after_its_matrix_expanded_waits_too(monkeypatch, gate, old_conclusion):
+    """Cancelled jobs, and nothing failed before them: the gate started once they had ended.
+    Sabotage: make `_was_cancelled` return False when a job failed; the second case is red."""
+    _rest(monkeypatch, _jobs(OLD_RUN, EXPANDED + [gate]) + _jobs(NEW_RUN, [("What changed", None)]),
+          [_wf_run(NEW_RUN, 902, None), _wf_run(OLD_RUN, 901, old_conclusion)])
+    _waits_for_the_newer_run(monkeypatch, {n for n, *_ in EXPANDED[1:]} | {"CI"})
+
+
 @pytest.mark.rest_pr_reads
 def test_a_replaced_cancelled_run_is_green_when_the_newer_one_passes(monkeypatch):
     new = [("What changed", "success"), (SHADOW, "skipped"),
@@ -348,6 +401,28 @@ def test_a_failed_run_that_was_not_cancelled_is_still_red(monkeypatch):
     _rest(monkeypatch, _jobs(OLD_RUN, failed) + _jobs(NEW_RUN, [("What changed", None)]),
           [_wf_run(NEW_RUN, 902, None), _wf_run(OLD_RUN, 901, "failure")])
     assert propose.ci_rollup(Path("."), "gb/x") == ("red", HEAD, "Backend tests (SQLite) (1/3)")
+
+
+@pytest.mark.rest_pr_reads
+@pytest.mark.parametrize("gate, old_conclusion", [
+    (("CI", None), None),
+    (("CI", "failure", 21, 30), "failure"),
+], ids=["gate not ended", "gate ended"])
+@pytest.mark.parametrize("shard", [
+    ("Backend tests (SQLite) (1/3)", "failure", 6, 19),
+    ("Backend tests (SQLite) (1/3)", "failure"),
+    ("Backend tests (SQLite) (1/3)", "timed_out", 6, 19),
+], ids=["failed before the cancel", "no start time", "timed out before the cancel"])
+def test_a_run_whose_job_failed_before_its_siblings_were_cancelled_is_still_red(
+        monkeypatch, shard, gate, old_conclusion):
+    """Fail-fast, read with the same times the cancelled run above carries. Sabotage: make
+    `_was_cancelled` return True for any run holding a cancelled job; every case is pending."""
+    failed = [EXPANDED[0], shard, EXPANDED[2], gate]
+    _rest(monkeypatch, _jobs(OLD_RUN, failed) + _jobs(NEW_RUN, [("What changed", None)]),
+          [_wf_run(NEW_RUN, 902, None), _wf_run(OLD_RUN, 901, old_conclusion)])
+    assert propose.ci_rollup(Path("."), "gb/x") == ("red", HEAD, "Backend tests (SQLite) (1/3)")
+    _ready, _waiting, blocked, _planner = _gate(monkeypatch)
+    assert [r["id"] for r in blocked] == ["GRPH-3225"]
 
 
 @pytest.mark.rest_pr_reads

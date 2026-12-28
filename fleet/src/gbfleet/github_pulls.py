@@ -26,6 +26,7 @@ import json
 import re
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -213,18 +214,48 @@ def _run_id(check: dict) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _when(stamp) -> datetime | None:
+    try:
+        at = datetime.fromisoformat(str(stamp or ""))
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
 def _was_cancelled(wf_run: dict, checks: list[dict]) -> bool:
     """True when the whole run was cancelled, not only a job of it.
 
-    The run's own conclusion says so. A gate job that ends `failure` after the cancel may
-    turn that conclusion into a failure, so a cancelled job still carrying its unexpanded
-    matrix name counts too: only a cancelled run stops a matrix before it is expanded.
+    The run's own conclusion says so, but only once the run has ended, and a gate job with
+    `if: always()` still runs after the cancel: the run reads `queued` or `in_progress` until
+    that job ends, and a gate that ends `failure` may turn the conclusion into a failure. So
+    the run's jobs are read too, whatever the run's status:
+
+    - a cancelled job still carrying its unexpanded matrix name: only a cancelled run stops a
+      matrix before it is expanded;
+    - cancelled jobs, and no job that failed before the cancel. A job that failed first is
+      fail-fast stopping its siblings, and that run failed. A failed job that started only
+      after the last cancelled job ended is the gate reading the cancel. A failed job with no
+      start time counts as having failed first. A job stopped by its own time limit reads the
+      same as a cancel here; the newer run of the workflow then decides, as a re-run does.
     """
-    if str(wf_run.get("status") or "").lower() != "completed":
-        return False
-    if str(wf_run.get("conclusion") or "").lower() == "cancelled":
+    from . import propose
+    if (str(wf_run.get("status") or "").lower() == "completed"
+            and str(wf_run.get("conclusion") or "").lower() == "cancelled"):
         return True
-    return any(c["conclusion"] == "CANCELLED" and "${{" in c["name"] for c in checks)
+    cancelled = [c for c in checks if c["conclusion"] == "CANCELLED"]
+    if any("${{" in c["name"] for c in cancelled):
+        return True
+    if not cancelled:
+        return False
+    settled = propose._PASSING | propose._RUNNING | {"CANCELLED"}
+    failed = [c for c in checks if propose._check_verdict(c) not in settled]
+    if not failed:
+        return True
+    ended = [_when(c.get("completedAt")) for c in cancelled]
+    began = [_when(c.get("startedAt")) for c in failed]
+    if None in ended or None in began:
+        return False
+    return min(began) >= max(ended)
 
 
 def _without_replaced_runs(checks: list[dict], wf_runs: list[dict]) -> list[dict]:
