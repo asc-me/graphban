@@ -23,7 +23,7 @@ from app.models import (
     Project, SyncLink, SyncProject, Team, User, utcnow,
 )
 from app.security import authz, secrets
-from app.services import code_graph, link_device, quotas
+from app.services import code_graph, link_device, quotas, single_row
 
 _BATCH = 200      # nodes per request — bounds payload size and sets resumability granularity
 # Edges per request. The console's POST /api/sync/code-graph refuses more than 20000 edges in
@@ -68,10 +68,7 @@ def set_link(db: Session, *, cloud_url: str, api_key: str, org: str = "") -> Syn
     """Link this instance to a cloud tenant. The sync key is stored encrypted at rest and
     never read back out to the UI; a blank `api_key` on a re-link keeps the stored one so the
     redacted round-trip from the form can't wipe it. Overrides env SYNC_CLOUD_URL/KEY."""
-    link = db.get(SyncLink, _LINK_ID)
-    if link is None:
-        link = SyncLink(id=_LINK_ID)
-        db.add(link)
+    link, _ = single_row.get_or_insert(db, SyncLink, {"id": _LINK_ID})
     link.cloud_url = cloud_url.strip().rstrip("/")
     if api_key:
         link.api_key_enc = secrets.encrypt(api_key)
@@ -272,10 +269,15 @@ def push(db: Session, *, project_id: str, cloud_url: str = "", api_key: str = ""
     local = {p: (n.content_hash or "") for p, n in nodes.items()}
 
     state = db.get(CodeSyncState, project_id)
-    if state is None:
-        state = CodeSyncState(project_id=project_id, manifest={})
-        db.add(state)
-    pushed = dict(state.manifest or {})
+    pushed = dict(state.manifest or {}) if state is not None else {}
+
+    def save_progress() -> None:
+        # The row is created here, not before the posts: an uncommitted insert held across a
+        # network call would block another first push of this project (GRPH-3233).
+        row, _ = single_row.get_or_insert(db, CodeSyncState, {"project_id": project_id})
+        row.manifest = dict(pushed)
+        row.last_synced_at = utcnow()
+        db.commit()
 
     changed, removed = compute_diff(local, pushed)
 
@@ -290,18 +292,14 @@ def push(db: Session, *, project_id: str, cloud_url: str = "", api_key: str = ""
         _post(url, key, {"nodes": [_node_payload(nodes[p]) for p in chunk]}, headers)
         for p in chunk:
             pushed[p] = local[p]
-        state.manifest = dict(pushed)     # persist progress BEFORE the next batch → resumable
-        state.last_synced_at = utcnow()
-        db.commit()
+        save_progress()     # persist progress BEFORE the next batch → resumable
         sent += len(chunk)
 
     if removed:
         _post(url, key, {"remove": removed}, headers)
         for p in removed:
             pushed.pop(p, None)
-        state.manifest = dict(pushed)
-        state.last_synced_at = utcnow()
-        db.commit()
+        save_progress()
 
     # Edges are lightweight and idempotent on the cloud (upsert_edge skips dupes); push the
     # current set whenever nodes moved. Edge-level incrementality is a follow-up.

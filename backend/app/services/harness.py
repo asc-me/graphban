@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session
 from app.models import (Agent, AttemptTelemetry, Delegation, Enrolment,
                         HarnessRollup, Item, RecommendationMark)
 from app.services import harness_surface as surface_svc
+from app.services import single_row
 
 logger = logging.getLogger(__name__)
 
@@ -2898,12 +2899,10 @@ def _record_sighting(db: Session, instance_id: str, vendor: str, model: str,
                      model_hash: str) -> None:
     from app.models import PlatformModelSighting
 
-    existing = db.get(PlatformModelSighting, (vendor, model_hash, instance_id))
-    if existing is None:
-        db.add(PlatformModelSighting(
-            vendor=vendor, model_hash=model_hash, instance_id=instance_id,
-            model_plain=model, first_seen_at=_now()))
-        db.flush()
+    single_row.get_or_insert(
+        db, PlatformModelSighting,
+        {"vendor": vendor, "model_hash": model_hash, "instance_id": instance_id},
+        model_plain=model, first_seen_at=_now())
 
 
 def accept_contributions(db: Session, instance_id: str, rows: list[dict], *,
@@ -3160,10 +3159,7 @@ def publish_snapshot(db: Session) -> dict:
             "rate": served["rate"], "n": served["n"],
         })
     stamp = _now().date().isoformat()
-    existing = db.get(CapabilitySnapshot, stamp)
-    if existing is None:
-        existing = CapabilitySnapshot(snapshot_at=stamp)
-        db.add(existing)
+    existing, _ = single_row.get_or_insert(db, CapabilitySnapshot, {"snapshot_at": stamp})
     savings_out = savings_aggregate(db)
     existing.payload = {"snapshot_at": stamp, "cells": cells, "savings": savings_out}
     existing.cell_count = len(cells)
@@ -3259,8 +3255,7 @@ def post_contributions(db: Session, *, opted_out: bool = False) -> dict:
         logger.warning("contribution post failed: %s", exc)
         return {"posted": False, "reason": str(exc)[:200]}
     if link is None:
-        link = SyncLink(id="instance")
-        db.add(link)
+        link, _ = single_row.get_or_insert(db, SyncLink, {"id": "instance"})
     link.last_contribution_at = _now()
     link.last_contribution_rows = payload.get("accepted", len(rows))
     link.last_floors = payload.get("floors")
@@ -3318,10 +3313,7 @@ def instance_share(db: Session) -> dict:
 def set_instance_share(db: Session, on: bool) -> dict:
     from app.models import SyncLink
 
-    link = db.get(SyncLink, "instance")
-    if link is None:
-        link = SyncLink(id="instance")
-        db.add(link)
+    link, _ = single_row.get_or_insert(db, SyncLink, {"id": "instance"})
     link.telemetry_share = bool(on)
     db.flush()
     if not on:

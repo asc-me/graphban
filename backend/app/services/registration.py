@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import RegistrationOutbox, SyncLink, User
+from app.services import single_row
 
 logger = logging.getLogger("graphban.registration")
 
@@ -75,10 +76,11 @@ def deployment_id(db: Session) -> str:
     and read from there after, so re-linking the box never splits its registrations across
     two ids. Never derived from hostname or IP. Flushes; the caller commits.
     """
-    link = db.get(SyncLink, "instance")
-    if link is None:
-        link = SyncLink(id="instance")
-        db.add(link)
+    link, _ = single_row.get_or_insert(db, SyncLink, {"id": "instance"})
+    if not link.instance_id:
+        # Two first reads of a row that has no id yet must agree on one: take the row, then
+        # look again, so the second keeps what the first minted (GRPH-3233).
+        db.refresh(link, ["instance_id"], with_for_update=True)
     if not link.instance_id:
         link.instance_id = link.deployment_id or uuid.uuid4().hex
         db.flush()

@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import AutoUpdateConfig
-from app.services import instance_update
+from app.services import instance_update, single_row
 
 logger = logging.getLogger("graphban.auto_update")
 
@@ -146,10 +146,8 @@ def set_channel(db: Session, channel: str) -> str:
 
 
 def get_config(db: Session) -> AutoUpdateConfig:
-    row = db.get(AutoUpdateConfig, SINGLETON_ID)
-    if row is None:
-        row = AutoUpdateConfig(id=SINGLETON_ID)
-        db.add(row)
+    row, created = single_row.get_or_insert(db, AutoUpdateConfig, {"id": SINGLETON_ID})
+    if created:
         db.commit()
         db.refresh(row)
     return row

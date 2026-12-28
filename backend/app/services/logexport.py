@@ -57,7 +57,7 @@ from app.models import (
     LogExportConfig,
     Project,
 )
-from app.services import events as events_svc
+from app.services import events as events_svc, single_row
 from app.services.scrub import scrub
 
 logger = logging.getLogger("graphban.logexport")
@@ -202,10 +202,8 @@ def get_config(db: Session) -> LogExportConfig:
     the same row — which is the whole point, and is what
     `test_one_row_for_the_deployment_not_one_per_project` pins.
     """
-    row = db.get(LogExportConfig, SINGLETON_ID)
-    if row is None:
-        row = LogExportConfig(id=SINGLETON_ID)
-        db.add(row)
+    row, created = single_row.get_or_insert(db, LogExportConfig, {"id": SINGLETON_ID})
+    if created:
         db.commit()
         db.refresh(row)
     return row
