@@ -161,3 +161,55 @@ describe("GRPH-3239 follow a flow", () => {
   });
 });
 
+const NESTED = [
+  "flowchart TD",
+  '  subgraph outer["Outer"]',
+  '    subgraph inner["Inner"]',
+  "      t[Target]",
+  "    end",
+  "    o[Other]",
+  "  end",
+  "  n[Neighbor]",
+  "  t --> n",
+].join("\n");
+
+describe("GRPH-3240 finding things", () => {
+  it("search selects a box inside a closed group and opens the groups around it", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    fireEvent.click(screen.getByText("Outer"));
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "true");
+    expect(canvas.querySelector('[data-canvas-box="t"]')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Find a box"), { target: { value: "Target" } });
+    fireEvent.click(screen.getByRole("option", { name: "Target" }));
+
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "false");
+    expect(canvas.querySelector('[data-canvas-group="inner"]')).toHaveAttribute("data-closed", "false");
+    const found = canvas.querySelector('[data-canvas-box="t"]');
+    expect(found).not.toBeNull();
+    expect(found).toHaveAttribute("data-selected", "true");
+  });
+
+  it("says when a search matches nothing, and keeps Fit, zoom, drag and full screen on the canvas", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    fireEvent.change(screen.getByLabelText("Find a box"), { target: { value: "zzz-nope" } });
+    expect(screen.getByText("No box matches that.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Fit" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Zoom in" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Zoom out" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Full screen" })).toBeTruthy();
+    expect(screen.getByLabelText("Diagram canvas").getAttribute("class")).toContain("touch-none");
+  });
+
+  it("shows an overview map when only part of the canvas is visible", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    expect(screen.queryByTestId("canvas-overview")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(screen.getByTestId("canvas-overview")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
+    expect(screen.queryByTestId("canvas-overview")).toBeNull();
+  });
+});
+

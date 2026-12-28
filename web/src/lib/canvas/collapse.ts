@@ -39,6 +39,11 @@ function ancestors(diagram: CanvasDiagram, id: string): string[] {
   return out;
 }
 
+/** Groups that hide `id` when they are closed, innermost first. */
+export function groupsAround(diagram: CanvasDiagram, id: string): string[] {
+  return ancestors(diagram, id);
+}
+
 /** The drawn node that stands for `id` when some groups are closed. */
 export function representative(
   diagram: CanvasDiagram,
