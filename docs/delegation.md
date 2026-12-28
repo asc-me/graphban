@@ -211,6 +211,16 @@ conflict with the base, no PR / no commits beyond the base), and a stale-base bl
 the tier that was asked, basis `previous`. The bounce class is the stored
 `failure_class` (`work` or `delivery`), not a match on the reason prose.
 
+A dependency-only block keeps the tier too (GRPH-3288), beside the stale-base block: an
+attempt that ended `blocked`, wrote no commit (the branch was cut from the base and nothing
+since says it got a commit), while the item had a `dependency` link to an item that was not
+done when the attempt ended. The child found the work unbuildable because another item had
+not merged, recorded the dependency and blocked without changing code — nothing about that
+says the tier was too low. A dependency that merges minutes later still counts: its
+`done_at` falls after the attempt's `finished_at`. A block on the work itself still
+escalates, including when the item also has a dependency that was already done, and such a
+block spends no capped `s` attempt.
+
 Repeated red CI is the exception (GRPH-3210). After red CI on two different heads at the
 same tier, each naming a failing test, the brief suggests the next tier up with basis
 `red_ci` and lists the heads in `red_heads`; a delegation that follows it stores `red_ci` as
