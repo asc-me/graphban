@@ -239,6 +239,8 @@ export interface CitationVerdict {
   resolved: boolean;
   /** Shown when `resolved` is false. Empty falls back to the kind's own reason. */
   reason?: string;
+  /** `idea` when the cited document is a system-spec idea (GRPH-3257). */
+  label?: string;
 }
 
 const UNRESOLVED_REASON: Record<CitationKind, string> = {
@@ -375,9 +377,9 @@ export function citationHref(token: CitationToken, pathname?: string): string {
 }
 
 type DrawnVerdict =
-  | { state: "resolved" }
-  | { state: "unresolved"; reason: string }
-  | { state: "unchecked" };
+  | { state: "resolved"; label?: string }
+  | { state: "unresolved"; reason: string; label?: string }
+  | { state: "unchecked"; label?: string };
 
 function verdictFor(
   token: CitationToken,
@@ -385,7 +387,7 @@ function verdictFor(
 ): DrawnVerdict {
   const found = verdicts?.[token.raw];
   if (!found) return { state: "unchecked" };
-  if (found.resolved) return { state: "resolved" };
+  if (found.resolved) return { state: "resolved", label: found.label };
   const reason = found.reason?.trim() || fallbackReason(token);
   return { state: "unresolved", reason };
 }
@@ -403,6 +405,8 @@ export interface CitationView {
   token: string;
   state: CitationState;
   reason: string;
+  /** `idea` when the cited document is a system-spec idea (GRPH-3257). */
+  label?: string;
 }
 
 const CITATION_PHRASE: Record<CitationState, string> = {
@@ -599,6 +603,9 @@ function CitationAnchor({
       >
         {token.raw}
       </a>
+      {verdict.label === "idea" ? (
+        <tspan data-testid="citation-idea-label"> Idea</tspan>
+      ) : null}
       {verdict.state === "unresolved" ? (
         <tspan data-citation-mark="unresolved" className="fill-danger">
           {` — unresolved: ${verdict.reason}`}
@@ -693,17 +700,17 @@ interface CitationLookup {
 
 const CitationLookupContext = React.createContext<CitationLookup>({});
 
-type ProseVerdict = { state: CitationState | "unchecked"; reason: string };
+type ProseVerdict = { state: CitationState | "unchecked"; reason: string; label?: string };
 
 function proseVerdict(token: CitationToken, lookup: CitationLookup): ProseVerdict {
   const view = lookup.byToken?.get(token.raw);
   if (view) {
     if (view.state === "unresolved") return { state: "unresolved", reason: view.reason.trim() || fallbackReason(token) };
-    return { state: view.state, reason: "" };
+    return { state: view.state, reason: "", label: view.label };
   }
   const verdict = verdictFor(token, lookup.citationVerdicts);
   if (verdict.state === "unresolved") return verdict;
-  return { state: verdict.state, reason: "" };
+  return { state: verdict.state, reason: "", label: verdict.label };
 }
 
 /** A citation in prose: a link in one of the four states, never drawn as resolved before the check says so. */
@@ -734,6 +741,11 @@ function ProseCitation({ token }: { token: CitationToken }) {
       >
         {token.raw}
       </a>
+      {verdict.label === "idea" ? (
+        <span data-testid="citation-idea-label" className="ml-1 font-mono text-[10px] uppercase tracking-wide text-muted">
+          Idea
+        </span>
+      ) : null}
       {verdict.state === "unresolved" ? (
         <span data-citation-mark="unresolved" className="text-[12px] text-danger">
           {` — unresolved: ${verdict.reason}`}
@@ -1126,6 +1138,9 @@ function appendSvgCitation(
   if (verdict.state === "unresolved") a.setAttribute("data-reason", verdict.reason);
   a.textContent = token.raw;
   el.appendChild(a);
+  if (verdict.label === "idea") {
+    el.appendChild(doc.createTextNode(" Idea"));
+  }
   if (verdict.state === "unresolved") {
     el.appendChild(doc.createTextNode(` — unresolved: ${verdict.reason}`));
   }
@@ -1787,14 +1802,14 @@ function stateFor(
   if (!row || (row.status !== "resolved" && row.status !== "unresolved")) {
     return { token, state: "could-not-check", reason: "" };
   }
-  if (row.status === "resolved") return { token, state: "resolved", reason: "" };
+  if (row.status === "resolved") return { token, state: "resolved", reason: "", label: row.label };
   return { token, state: "unresolved", reason: row.reason };
 }
 
 function verdictsFromViews(byToken: ReadonlyMap<string, CitationView>): Record<string, CitationVerdict> | undefined {
   const out: Record<string, CitationVerdict> = {};
   for (const view of byToken.values()) {
-    if (view.state === "resolved") out[view.token] = { resolved: true };
+    if (view.state === "resolved") out[view.token] = { resolved: true, label: view.label };
     else if (view.state === "unresolved") out[view.token] = { resolved: false, reason: view.reason };
   }
   return Object.keys(out).length > 0 ? out : undefined;

@@ -492,6 +492,8 @@ export interface DiagramCitation {
   token: string;
   status: "resolved" | "unresolved";
   reason: string;
+  /** Present when the cited document is a system-spec idea (GRPH-3257). */
+  label?: string;
 }
 
 /** The whole document's citations, in the order sent. Empty means the document had none. */

@@ -685,3 +685,26 @@ def test_an_idea_is_created_and_edited_with_no_prd_by_a_person_and_by_an_agent_k
 def test_an_idea_refuses_a_prd_id(db, pid):
     with pytest.raises(errors.Validation, match="not linked"):
         _idea(db, pid, "x", prd_id="PRD-1")
+
+
+def test_a_prd_can_cite_an_idea_and_the_citation_is_labeled(client, auth, db, pid):
+    """A PRD cites an idea with `@doc:`; the citation resolves and is labeled as an idea.
+    Citing does not lock it (GRPH-3257)."""
+    idea = _idea(db, pid, "## Flow\ncite me")
+    token = f"@doc:{idea['id']}"
+    rows = prd_svc.resolve_diagram_citations(db, pid, [token])["citations"]
+    assert rows[0]["status"] == "resolved", rows
+    assert rows[0]["label"] == "idea"
+    assert idea["governing"] is False and idea["status"] == "idea"
+
+    res = client.post("/api/documents/citations/resolve", headers=auth,
+                      json={"project_id": pid, "citations": [token]})
+    assert res.status_code == 200, res.text
+    cited = res.json()["citations"][0]
+    assert cited["status"] == "resolved" and cited["label"] == "idea"
+
+    prd = prd_svc.create_prd(db, title="Cites an idea", project_id=pid,
+                             body=f"## Flow\nSee {token}.\n")
+    stored = docs.get_document(db, pid, idea["id"])
+    assert stored["governing"] is False and stored["status"] == "idea"
+    assert prd.id
