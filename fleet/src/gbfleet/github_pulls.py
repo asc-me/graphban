@@ -23,6 +23,7 @@ call count apply to these reads as to any other `gh` call.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -201,6 +202,103 @@ def _status(status: dict) -> dict:
     }
 
 
+_RUN_ID = re.compile(r"/actions/runs/(\d+)")
+#: GitHub answered and will answer the same next time: this credential cannot list runs.
+_RUNS_REFUSED = re.compile(r"\bHTTP (?:403|404)\b")
+
+
+def _run_id(check: dict) -> int:
+    """The Actions run a rollup entry belongs to, or 0 for anything that is not a job."""
+    m = _RUN_ID.search(str(check.get("detailsUrl") or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _was_cancelled(wf_run: dict, checks: list[dict]) -> bool:
+    """True when the whole run was cancelled, not only a job of it.
+
+    The run's own conclusion says so. A gate job that ends `failure` after the cancel may
+    turn that conclusion into a failure, so a cancelled job still carrying its unexpanded
+    matrix name counts too: only a cancelled run stops a matrix before it is expanded.
+    """
+    if str(wf_run.get("status") or "").lower() != "completed":
+        return False
+    if str(wf_run.get("conclusion") or "").lower() == "cancelled":
+        return True
+    return any(c["conclusion"] == "CANCELLED" and "${{" in c["name"] for c in checks)
+
+
+def _without_replaced_runs(checks: list[dict], wf_runs: list[dict]) -> list[dict]:
+    """`checks` less the jobs of every cancelled run a newer run of its workflow replaced.
+
+    GRPH-3226: GitHub can start one workflow twice for one head and cancel the first. The
+    commit then carries both runs' jobs, and the cancelled ones read as a failure while the
+    real run is still going. Job names cannot pair the two, so the runs are compared. The
+    newer run alone decides, so when its entries do not yet say that it is unfinished (its
+    jobs may not be registered), one entry for the run itself does.
+    """
+    from . import propose
+    by_run: dict[int, list[dict]] = {}
+    for c in checks:
+        by_run.setdefault(_run_id(c), []).append(c)
+    newest: dict[object, dict] = {}
+    for r in wf_runs:
+        have = newest.get(r.get("workflow_id"))
+        if have is None or _run_order(r) > _run_order(have):
+            newest[r.get("workflow_id")] = r
+    replaced: set[int] = set()
+    deciding: dict[int, dict] = {}
+    for r in wf_runs:
+        last = newest[r.get("workflow_id")]
+        if (r["id"] != last["id"] and r["id"] in by_run
+                and _was_cancelled(r, by_run[r["id"]])):
+            replaced.add(r["id"])
+            deciding[last["id"]] = last
+    out = [c for c in checks if _run_id(c) not in replaced]
+    for rid, r in deciding.items():
+        own = by_run.get(rid, [])
+        done = str(r.get("status") or "").lower() == "completed"
+        if own and (done or any(propose._check_verdict(c) in propose._RUNNING for c in own)):
+            continue
+        name = str(r.get("name") or "workflow run")
+        out.append({
+            "__typename": "CheckRun", "name": name, "workflowName": name,
+            "status": str(r.get("status") or "").upper(),
+            "conclusion": str(r.get("conclusion") or "").upper() if done else "",
+            "detailsUrl": r.get("html_url") or "",
+            "startedAt": r.get("run_started_at") or "", "completedAt": "",
+        })
+    return out
+
+
+def _run_order(wf_run: dict) -> tuple[int, int]:
+    return int(wf_run.get("run_number") or 0), wf_run["id"]
+
+
+def _deciding_checks(repo, sha: str, checks: list[dict], run: Run, timeout: float
+                     ) -> tuple[list[dict] | None, subprocess.CompletedProcess | None]:
+    """The checks that count at `sha`. Every reader of the rollup gets this one list.
+
+    Asks for the head's runs only when an Actions job is red. A listing this credential may
+    not read leaves the checks as they are; one that failed for a passing reason fails the
+    read, as a failed check-run listing does, because a guess here bounces the item.
+    """
+    from . import propose
+    settled = propose._PASSING | propose._RUNNING
+    if not any(_run_id(c) and propose._check_verdict(c) not in settled for c in checks):
+        return checks, None
+    done = _get(repo, f"repos/{{owner}}/{{repo}}/actions/runs?head_sha={sha}&per_page=100",
+                run, timeout)
+    if done.returncode != 0:
+        said = f"{done.stdout or ''}\n{done.stderr or ''}"
+        if _RUNS_REFUSED.search(said) and not propose._read_rate_limited(done):
+            return checks, None
+        return None, done
+    data = _json(done)
+    rows = data.get("workflow_runs") if isinstance(data, dict) else None
+    wf_runs = [r for r in rows or [] if isinstance(r, dict) and isinstance(r.get("id"), int)]
+    return _without_replaced_runs(checks, wf_runs), None
+
+
 def _rollup(repo, sha: str, run: Run, timeout: float) -> tuple[list[dict] | None,
                                                                subprocess.CompletedProcess]:
     runs = _get(repo, f"repos/{{owner}}/{{repo}}/commits/{sha}/check-runs?per_page=100",
@@ -219,7 +317,10 @@ def _rollup(repo, sha: str, run: Run, timeout: float) -> tuple[list[dict] | None
                    if isinstance(r, dict))
     if isinstance(got_status, dict):
         out.extend(_status(s) for s in got_status.get("statuses") or [] if isinstance(s, dict))
-    return out, runs
+    kept, failed = _deciding_checks(repo, sha, out, run, timeout)
+    if kept is None and failed is not None:
+        return None, failed
+    return kept, runs
 
 
 def _commits(repo, sha: str, run: Run, timeout: float) -> tuple[list[dict] | None,

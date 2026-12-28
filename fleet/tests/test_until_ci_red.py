@@ -181,3 +181,189 @@ def test_the_server_reads_the_mark_this_writes():
 def test_a_tier_pinned_on_the_drain_outranks_the_red_ci_raise(request_, lanes, want):
     brief = {"tier": {"value": "frontier", "basis": "red_ci", "red_heads": ["a", "b"]}}
     assert tiers.choose_tier(brief, "backend", request_, lanes) == want
+
+
+# ---- GRPH-3226: a cancelled run a newer run replaced ---------------------------------------
+#
+# Sabotage: make `github_pulls._rollup` return `out` instead of what `_deciding_checks` kept;
+# the pending, green and red tests below fail, each naming the cancelled run's jobs.
+
+OLD_RUN, NEW_RUN = 52211669397, 52211670444
+SHADOW = "Fleet-only shadow selection (advisory)"
+#: The first run as GitHub left it: matrix names unexpanded, and its gate job a `failure`.
+CANCELLED_JOBS = [
+    (SHADOW, "cancelled"),
+    ("Backend tests (SQLite) (${{ matrix.shard }}/3)", "cancelled"),
+    ("Backend tests (Postgres) (${{ matrix.shard }}/4)", "cancelled"),
+    ("CI", "failure"),
+]
+
+
+def _wf_run(run_id: int, number: int, conclusion: str | None, workflow: int = 7) -> dict:
+    return {"id": run_id, "run_number": number, "workflow_id": workflow, "name": "CI",
+            "status": "completed" if conclusion else "in_progress", "conclusion": conclusion,
+            "html_url": f"https://github.com/o/r/actions/runs/{run_id}"}
+
+
+def _jobs(run_id: int, jobs) -> list[dict]:
+    return [{"name": name, "status": "completed" if conclusion else "in_progress",
+             "conclusion": conclusion, "app": {"slug": "github-actions"},
+             "details_url": f"https://github.com/o/r/actions/runs/{run_id}/job/{run_id}{n}"}
+            for n, (name, conclusion) in enumerate(jobs)]
+
+
+def _rest(monkeypatch, checks: list[dict], wf_runs, log: str = PYTEST_LOG) -> list[str]:
+    """Answer the REST reads of one open PR. `wf_runs` may be a failed read's stderr.
+    Returns the endpoints asked."""
+    from gbfleet import github_pulls
+    github_pulls.clear()
+    pull = {"number": 4145, "state": "open", "html_url": "https://github.com/o/r/pull/4145",
+            "mergeable": True, "mergeable_state": "blocked",
+            "head": {"ref": "gb/x", "sha": HEAD}, "base": {"ref": "main"}}
+    asked: list[str] = []
+
+    def gh(repo, *args, **kw):
+        endpoint = next((a for a in args if a.startswith("repos/")), "")
+        asked.append(endpoint)
+        path = endpoint.partition("?")[0]
+        if path.endswith("/logs"):
+            if str(OLD_RUN) in path:
+                return subprocess.CompletedProcess([], 1, "", "gh: HTTP 404")
+            return subprocess.CompletedProcess([], 0, log, "")
+        if path.endswith("/actions/runs"):
+            assert f"head_sha={HEAD}" in endpoint
+            if isinstance(wf_runs, str):
+                return subprocess.CompletedProcess([], 1, "", wf_runs)
+            answer: object = {"workflow_runs": wf_runs}
+        elif path.endswith("/check-runs"):
+            answer = {"check_runs": checks}
+        elif path.endswith("/status"):
+            answer = {"statuses": []}
+        elif path.endswith("/pulls"):
+            answer = [pull]
+        elif "/pulls/" in path:
+            answer = pull
+        elif "/commits/" in path:
+            answer = {"commit": {"committer": {"date": "2026-12-28T02:44:00Z"}}}
+        else:
+            return subprocess.CompletedProcess([], 1, "", f"unexpected {args}")
+        return subprocess.CompletedProcess([], 0, json.dumps(answer), "")
+
+    monkeypatch.setattr(propose, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose, "_gh", gh)
+    return asked
+
+
+def _gate(monkeypatch) -> tuple[list, list, list, _Planner]:
+    """The review gate's split of one row, and the planner it wrote through."""
+    # The suite pins `ci_verdict` to unknown so no test shells out. This is the reading.
+    monkeypatch.setattr(until_merge, "ci_verdict", propose.ci_rollup)
+    monkeypatch.setattr(until_merge, "review_ci_branch", lambda repo, row, logged: ("gb/x", ""))
+    monkeypatch.setattr(until_merge, "_ledger_gate",
+                        lambda row, item, state, head, job, logged, **kw: (state, head, job))
+    planner = _Planner()
+    ready, waiting, blocked = until_merge._ci_attested(
+        [{"id": "GRPH-3225"}], Path("."), set(), planner=planner, agent_id="P")
+    return ready, waiting, blocked, planner
+
+
+def _names_read(branch: str = "gb/x") -> list[list[str]]:
+    """The check names each reader is handed: merge check, head state, bounce text."""
+    pr, err = propose.view(Path("."), branch)
+    assert err == ""
+    bounce = json.loads(propose._pr_view(Path("."), branch, "statusCheckRollup").stdout)
+    return [[c["name"] for c in rows] for rows in (
+        pr["statusCheckRollup"], propose.pr_head_state(Path("."), branch).runs,
+        bounce["statusCheckRollup"])]
+
+
+@pytest.mark.rest_pr_reads
+@pytest.mark.parametrize("old_conclusion", ["cancelled", "failure"],
+                         ids=["run cancelled", "gate job made the run a failure"])
+@pytest.mark.parametrize("new_jobs", [
+    [],
+    [("What changed", "success")],
+    [("What changed", "success"), ("Backend tests (SQLite) (1/3)", None)],
+], ids=["no job registered", "only a finished job registered", "a job running"])
+def test_a_replaced_cancelled_run_waits_for_the_newer_one(monkeypatch, new_jobs, old_conclusion):
+    _rest(monkeypatch, _jobs(OLD_RUN, CANCELLED_JOBS) + _jobs(NEW_RUN, new_jobs),
+          [_wf_run(NEW_RUN, 902, None), _wf_run(OLD_RUN, 901, old_conclusion)])
+    assert propose.ci_rollup(Path("."), "gb/x") == ("pending", HEAD, "")
+    pr, _err = propose.view(Path("."), "gb/x")
+    assert propose._checks_still_running(pr)
+    ready, waiting, blocked, planner = _gate(monkeypatch)
+    assert ([r["id"] for r in waiting], ready, blocked) == (["GRPH-3225"], [], [])
+    assert "bounce" not in [tool for tool, _ in planner.calls]
+    for names in _names_read():
+        assert names and not {n for n, _ in CANCELLED_JOBS[:3]} & set(names)
+
+
+@pytest.mark.rest_pr_reads
+def test_a_replaced_cancelled_run_is_green_when_the_newer_one_passes(monkeypatch):
+    new = [("What changed", "success"), (SHADOW, "skipped"),
+           ("Backend tests (SQLite) (1/3)", "success"), ("CI", "success")]
+    _rest(monkeypatch, _jobs(OLD_RUN, CANCELLED_JOBS) + _jobs(NEW_RUN, new),
+          [_wf_run(NEW_RUN, 902, "success"), _wf_run(OLD_RUN, 901, "cancelled")])
+    assert propose.ci_rollup(Path("."), "gb/x") == ("green", HEAD, "")
+    assert propose.ci_green(Path("."), "gb/x", HEAD)
+    ready, _waiting, _blocked, _planner = _gate(monkeypatch)
+    assert [r["id"] for r in ready] == ["GRPH-3225"]
+    assert _names_read() == [[n for n, _ in new]] * 3
+
+
+@pytest.mark.rest_pr_reads
+def test_a_replaced_cancelled_run_is_red_when_the_newer_one_fails(monkeypatch):
+    new = [("What changed", "success"), ("Backend tests (SQLite) (1/3)", "failure"),
+           ("CI", "failure")]
+    _rest(monkeypatch, _jobs(OLD_RUN, CANCELLED_JOBS) + _jobs(NEW_RUN, new),
+          [_wf_run(NEW_RUN, 902, "failure"), _wf_run(OLD_RUN, 901, "cancelled")])
+    assert propose.ci_rollup(Path("."), "gb/x") == ("red", HEAD, "Backend tests (SQLite) (1/3)")
+    _ready, _waiting, blocked, planner = _gate(monkeypatch)
+    assert [r["id"] for r in blocked] == ["GRPH-3225"]
+    (reason,) = [args["reason"] for tool, args in planner.calls if tool == "bounce"]
+    assert "FAILED tests/x.py::t1" in reason
+    assert "could not be read" not in reason and "matrix.shard" not in reason
+    assert SHADOW not in reason
+    assert _names_read() == [[n for n, _ in new]] * 3
+
+
+@pytest.mark.rest_pr_reads
+@pytest.mark.parametrize("others", [
+    [],
+    [_wf_run(NEW_RUN, 902, None, workflow=8)],
+    [_wf_run(OLD_RUN - 1, 900, "success")],
+], ids=["the only run", "newer run of another workflow", "older run of this workflow"])
+def test_a_cancelled_run_nothing_replaced_is_still_red(monkeypatch, others):
+    _rest(monkeypatch, _jobs(OLD_RUN, CANCELLED_JOBS),
+          [_wf_run(OLD_RUN, 901, "cancelled"), *others])
+    assert propose.ci_rollup(Path("."), "gb/x") == ("red", HEAD, SHADOW)
+    assert _names_read() == [[n for n, _ in CANCELLED_JOBS]] * 3
+
+
+@pytest.mark.rest_pr_reads
+def test_a_failed_run_that_was_not_cancelled_is_still_red(monkeypatch):
+    """Fail-fast cancels a failed shard's siblings. Their names are expanded: not a cancel."""
+    failed = [("Backend tests (SQLite) (1/3)", "failure"),
+              ("Backend tests (SQLite) (2/3)", "cancelled"), ("CI", "failure")]
+    _rest(monkeypatch, _jobs(OLD_RUN, failed) + _jobs(NEW_RUN, [("What changed", None)]),
+          [_wf_run(NEW_RUN, 902, None), _wf_run(OLD_RUN, 901, "failure")])
+    assert propose.ci_rollup(Path("."), "gb/x") == ("red", HEAD, "Backend tests (SQLite) (1/3)")
+
+
+@pytest.mark.rest_pr_reads
+@pytest.mark.parametrize("said, state", [
+    ("gh: Resource not accessible by personal access token (HTTP 403)", "red"),
+    ("gh: API rate limit exceeded for user ID 1. (HTTP 403)", "unknown"),
+    ("gh: Bad Gateway (HTTP 502)", "unknown"),
+], ids=["not permitted", "rate limited", "forge fault"])
+def test_a_run_listing_that_failed_does_not_guess(monkeypatch, said, state):
+    """Refused for good: the checks stand as they are. Failed for now: read again next cycle."""
+    _rest(monkeypatch, _jobs(OLD_RUN, CANCELLED_JOBS), said)
+    assert propose.ci_rollup(Path("."), "gb/x")[0] == state
+
+
+@pytest.mark.rest_pr_reads
+def test_a_head_with_nothing_red_does_not_list_runs(monkeypatch):
+    asked = _rest(monkeypatch, _jobs(NEW_RUN, [("CI", "success"), ("Docs", None)]), [])
+    assert propose.ci_rollup(Path("."), "gb/x")[0] == "pending"
+    assert asked and not [e for e in asked if "/actions/runs?" in e]
