@@ -491,3 +491,56 @@ def test_an_arbiter_key_never_carries_gate_and_a_read_write_key_mints_it(
                     headers={"X-API-Key": rw})
     assert r.status_code == 403, r.text
     assert "fleet_mint_within_asking_key" in r.text or "gate" in r.text
+
+
+def _tools_list(client, key):
+    r = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    return {t["name"]: t for t in r.json()["result"]["tools"]}
+
+
+def test_tools_list_is_exactly_the_arbiter_tools(client, bound, monkeypatch):
+    from app.config import settings
+    from app.security import authz
+    assert set(_tools_list(client, bound["key"])) == set(authz.ARBITER_KEY_TOOLS)
+    _register(client, bound)
+    assert set(_tools_list(client, bound["key"])) == set(authz.ARBITER_KEY_TOOLS)
+    monkeypatch.setattr(type(settings), "default_tool_tier_list",
+                        property(lambda self: ["misc", "fleet", "planning"]), raising=False)
+    assert set(_tools_list(client, bound["key"])) == set(authz.ARBITER_KEY_TOOLS)
+
+
+def test_recommend_ruling_schema_declares_every_argument_it_reads(client, bound):
+    import inspect
+    import re
+
+    from app import mcp_server
+    schema = _tools_list(client, bound["key"])["recommend_ruling"]["inputSchema"]
+    props = schema["properties"]
+    read = set(re.findall(r'args(?:\[|\.get\()"(\w+)"',
+                          inspect.getsource(mcp_server.tool_recommend_ruling)))
+    assert read and read <= set(props), read - set(props)
+    assert props["standards"]["type"] == "array"
+    assert props["standards"]["items"]["required"] == ["title", "url", "applies"]
+    assert props["standards_searched"]["type"] == "boolean"
+
+
+def test_recommend_ruling_is_called_with_what_the_listed_schema_allows(client, bound, proj, db):
+    from app.models import Project
+    me = _register(client, bound)
+    db.query(Project).filter(Project.id == proj).update({"arbiter_standards": True})
+    db.commit()
+    props = _tools_list(client, bound["key"])["recommend_ruling"]["inputSchema"]["properties"]
+    args = _recommend(client, bound["key"], me, bound["wait"])
+    args["standards"] = [{"title": "RFC 9110", "url": "https://www.rfc-editor.org/rfc/rfc9110",
+                          "applies": "HTTP semantics"}]
+    args["standards_searched"] = True
+    assert set(args) <= set(props)
+    out = _ok(client, bound["key"], "recommend_ruling", args)
+    assert out["ruling"]["standards"][0]["title"] == "RFC 9110"
+    assert out["ruling"]["standards_searched"] is True
+
+
+def test_an_ordinary_key_without_misc_still_lacks_recommend_ruling(client, watcher_key):
+    assert "recommend_ruling" not in _tools_list(client, watcher_key)

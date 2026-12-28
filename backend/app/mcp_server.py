@@ -2844,6 +2844,32 @@ def _with_attestation(tools: list[dict]) -> list[dict]:
     return out
 
 
+#: GRPH-3223: the arbiter key's `recommend_ruling` also declares the standards the tool reads.
+#: Only its copy carries them, so the shared manifest's measured size does not change.
+_ARBITER_RECOMMEND_EXTRA = {
+    "standards": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"title": {"type": "string"}, "url": {"type": "string"},
+                       "applies": {"type": "string"}},
+        "required": ["title", "url", "applies"]}},
+    "standards_searched": {"type": "boolean"},
+}
+
+
+def _arbiter_tools() -> list[dict]:
+    """An arbiter key's manifest: exactly `authz.ARBITER_KEY_TOOLS`, whatever its tiers or the
+    deployment's default tiers. The call gate (`require_arbiter_key_call`) is unchanged."""
+    out = []
+    for t in TOOLS:
+        if t["name"] not in authz.ARBITER_KEY_TOOLS:
+            continue
+        if t["name"] == "recommend_ruling":
+            t = copy.deepcopy(t)
+            t["inputSchema"]["properties"].update(copy.deepcopy(_ARBITER_RECOMMEND_EXTRA))
+        out.append(t)
+    return out
+
+
 def _visible_tools(key: ApiKey, role: str | None = None) -> list[dict]:
     """The manifest a given key should see, gated by SCOPE and then by ROLE.
 
@@ -2871,6 +2897,8 @@ def _visible_tools(key: ApiKey, role: str | None = None) -> list[dict]:
     """
     from app.services import fleet as fleet_svc
 
+    if key.arbiter_seat_id:
+        return _arbiter_tools()
     tools = TOOLS if "write" in (key.scopes or []) else [
         t for t in TOOLS if t["name"] in _READ_ONLY]
     if "gate" in (key.scopes or []):
