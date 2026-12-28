@@ -9,7 +9,7 @@ import { useGraphFind } from "@/lib/graph/useGraphFind";
 import { NODE_TAB_INDEX, useGraphKeyboard } from "@/lib/graph/useGraphKeyboard";
 import { useGraphLayout } from "@/lib/graph/useGraphLayout";
 import { useGraphPins } from "@/lib/graph/useGraphPins";
-import { useGraphViewport, zoomAbout } from "@/lib/graph/useGraphViewport";
+import { panToShow, useGraphViewport, zoomAbout } from "@/lib/graph/useGraphViewport";
 import { FETCH_FAILED, PlannerError } from "@/components/planner/PlannerStates";
 import { STATUS_META, STATUS_ORDER } from "@/lib/meta";
 import { useItems, useLinks } from "@/lib/queries";
@@ -25,6 +25,11 @@ const LINK_TYPES = Object.keys(LINK_META) as LinkType[];
 
 const W = 900;
 const H = 560;
+/** The focus ring drawn on a node. The view frames this, so the ring stays on screen. */
+const NODE_R = 12;
+/** The keys that move focus from node to node. With Shift the arrows slide the view instead. */
+const ARROWS = new Set(["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"]);
+const ENDS = new Set(["Home", "End"]);
 /**
  * Below this zoom a node's name is drawn only on hover, focus, selection or a find hit
  * (GRPH-2149). The shared LABEL_ZOOM (0.8) sits under the default scale of 1, so every one of
@@ -219,6 +224,18 @@ export function LinksGraphView() {
     onExpand: () => setDepth((d) => Math.min(4, d + 1)),
     setViewport: view.setViewport,
   });
+  // A key that moves focus to a node outside the zoomed view slides the view to that
+  // node, so the reader can see where focus went. Counted per key press: a click on a
+  // node moves focus too, and must not move the view.
+  const [moves, setMoves] = React.useState(0);
+  React.useEffect(() => {
+    const p = kb.focusId ? pos[kb.focusId] : null;
+    if (!moves || !p) return;
+    view.setViewport((current) =>
+      panToShow(current, { x: p.x - NODE_R, y: p.y - NODE_R, w: NODE_R * 2, h: NODE_R * 2 }, W, H),
+    );
+    // Only a key press runs this. The node and the layout are read as that press left them.
+  }, [moves]);
 
   // Find feeds the same dim path as selection rather than adding a second visual language.
   const lit = React.useMemo(
@@ -342,9 +359,14 @@ export function LinksGraphView() {
               `Arrow keys move between nodes, Enter selects, Shift+Enter widens by one ring, ` +
               `Shift+arrows pan, Escape clears.`
             }
-            onKeyDown={kb.onKeyDown}
             onClick={() => setSel(null)}
             {...view.svgHandlers}
+            onKeyDown={(event) => {
+              kb.onKeyDown(event);
+              if (ENDS.has(event.key) || (ARROWS.has(event.key) && !event.shiftKey)) {
+                setMoves((n) => n + 1);
+              }
+            }}
           >
             <g
               transform={view.transform}

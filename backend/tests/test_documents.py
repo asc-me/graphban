@@ -936,6 +936,80 @@ def test_an_approved_prd_with_an_open_rebaseline_takes_a_draft_and_locks_it(db, 
     assert newest.status == "approved" and (newest.spec_major, newest.spec_minor) == (1, 0)
 
 
+def test_finishing_the_grill_approves_and_locks_in_one_commit(db, pid, monkeypatch):
+    """Acceptance (GRPH-3260): finishing the grill of a PRD that owns a draft at 0.3
+    approves it and locks the draft at 1.0, in one transaction. The lock runs with
+    `commit=False` and nothing inside it commits, so a sabotage that commits the
+    approval and the lock separately fails here."""
+    _idea(db, pid, "## Flow\nv1")
+    _idea(db, pid, "## Flow\nv2")
+    _idea(db, pid, "## Flow\nv3")
+    prd = prd_svc.create_prd(db, title="Auth one approval", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    assert _history(db, pid, "auth-flow")[-1].spec_minor == 3
+
+    commits, during = [], []
+    real_commit, real_lock = db.commit, docs.lock_prd_drafts
+
+    def commit():
+        commits.append(1)
+        real_commit()
+
+    def lock(db_, prd_, **kw):
+        before = len(commits)
+        out = real_lock(db_, prd_, **kw)
+        during.append((len(out), len(commits) - before, kw))
+        return out
+
+    monkeypatch.setattr(db, "commit", commit)
+    monkeypatch.setattr(docs, "lock_prd_drafts", lock)
+    approve(db, prd)
+    assert during == [(1, 0, {"commit": False})]
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    newest = _history(db, pid, "auth-flow")[-1]
+    assert newest.status == docs.LOCKED and (newest.spec_major, newest.spec_minor) == (1, 0)
+
+
+def test_a_lock_that_fails_leaves_the_prd_unapproved_and_nothing_locked(db, pid, monkeypatch):
+    """Acceptance (GRPH-3260): if locking fails, the PRD is not approved — both happen
+    or neither does. The failure lands on the SECOND spec's locked row, so a sabotage
+    that commits the approval before the lock, or locks each spec in its own commit,
+    fails here. With the failure gone, the same PRD approves and both specs lock."""
+    _idea(db, pid, "## Flow\nv1")
+    _idea(db, pid, "## Flow\nv2")
+    _idea(db, pid, "## Flow\nv3")
+    prd = prd_svc.create_prd(db, title="Auth atomic", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    _draft(db, pid, "## Flow\nbill v1", prd.id, slug="billing-flow", title="Billing")
+    slugs = ("auth-flow", "billing-flow")
+    before = {s: [(r.id, r.status, r.version, r.spec_major, r.spec_minor)
+                  for r in _history(db, pid, s)] for s in slugs}
+
+    real_record = docs.citations_svc.record_document
+
+    def record(db_, doc):
+        if doc.kind == docs.SYSTEM_SPEC and doc.status == docs.LOCKED \
+                and doc.slug == "billing-flow":
+            raise RuntimeError("the lock fails on the second spec")
+        return real_record(db_, doc)
+
+    monkeypatch.setattr(docs.citations_svc, "record_document", record)
+    with pytest.raises(RuntimeError, match="second spec"):
+        approve(db, prd)
+    db.rollback()
+    assert prd_svc.get_prd(db, prd.id).status != "approved"
+    for s in slugs:
+        assert [(r.id, r.status, r.version, r.spec_major, r.spec_minor)
+                for r in _history(db, pid, s)] == before[s]
+
+    monkeypatch.undo()
+    approve(db, prd)
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    for s in slugs:
+        newest = _history(db, pid, s)[-1]
+        assert newest.status == docs.LOCKED and (newest.spec_major, newest.spec_minor) == (1, 0)
+
+
 def test_release_and_unlink_without_commit_leave_the_transaction_open(db, pid):
     """`commit=False` holds all the way down: close and withdraw release drafts inside
     their own transaction, so a rollback there takes the release back with it."""
@@ -1106,3 +1180,126 @@ def test_mcp_get_document_slug_stack_and_put_refuses_it(client, auth, pid):
     assert body["body"].startswith("# Stack map")
     first = "\n".join(body["body"].splitlines()[:6]).lower()
     assert "unmapped" in first
+
+
+# ---- GRPH-3259: numbering — 0.1, next minor on change, no version on the same text ----
+
+
+def test_a_new_spec_is_0_1_a_changed_save_is_0_2_and_the_same_text_stores_no_version(db, pid):
+    """Acceptance: a new spec is version 0.1, a save with changed text is 0.2, and a
+    save with the same text stores no version."""
+    first = _idea(db, pid, "## Flow\nv1")
+    assert first["version"] == 1 and first["spec_version"] == "0.1"
+    changed = _idea(db, pid, "## Flow\nv2")
+    assert changed["version"] == 2 and changed["spec_version"] == "0.2"
+    assert changed["id"] != first["id"]
+    same = _idea(db, pid, "## Flow\nv2")
+    assert same["id"] == changed["id"] and same["version"] == 2
+    assert same["spec_version"] == "0.2"
+    assert len(_history(db, pid, "auth-flow")) == 2
+
+
+def test_trailing_spaces_and_line_endings_are_not_a_change_but_reordered_text_is(db, pid):
+    """The one identity rule: trailing spaces on a line and the line-ending style are
+    ignored; the text is otherwise compared as written, so re-ordered nodes are a change
+    even when the picture looks the same."""
+    first = _idea(db, pid, "## Flow\nv1\nmore")
+    again = _idea(db, pid, "## Flow  \nv1\t\nmore\r\n")
+    assert again["id"] == first["id"] and again["version"] == 1
+    assert len(_history(db, pid, "auth-flow")) == 1
+    changed = _idea(db, pid, "## Flow\r\nmore\r\nv1\r\n")
+    assert changed["version"] == 2 and changed["spec_version"] == "0.2"
+    assert docs.spec_text_hash("a \nb\r\n") == docs.spec_text_hash("a\nb\n")
+    assert docs.spec_text_hash("a\nb") != docs.spec_text_hash("b\na")
+
+
+def test_a_save_stores_the_identity_hash_so_a_later_normalized_save_is_the_same_version(db, pid):
+    """The identity hash is stored with the row: a later save whose text differs only in
+    trailing spaces matches it. Without the stored hash the raw digest would differ and
+    the same text would take a new minor."""
+    first = _idea(db, pid, "## Flow\nv1  \nmore")
+    row = _history(db, pid, "auth-flow")[-1]
+    assert row.spec_text_hash == docs.spec_text_hash("## Flow\nv1  \nmore")
+    assert row.spec_text_hash != row.content_hash
+    again = _idea(db, pid, "## Flow\nv1\nmore")
+    assert again["id"] == first["id"] and len(_history(db, pid, "auth-flow")) == 1
+
+
+def test_a_draft_save_with_the_same_text_modulo_spaces_and_line_endings_stores_no_version(db, pid):
+    """The draft path numbers by the same rule, and the lock carries the identity hash."""
+    prd = prd_svc.create_prd(db, title="Auth numbering", project_id=pid, body=BODY)
+    first = _draft(db, pid, "## Flow\nv1", prd.id)
+    assert first["spec_version"] == "0.1"
+    same = _draft(db, pid, "## Flow  \r\nv1\r\n", prd.id)
+    assert same["id"] == first["id"] and same["spec_version"] == "0.1"
+    changed = _draft(db, pid, "## Flow\nv2", prd.id)
+    assert changed["spec_version"] == "0.2" and changed["id"] != first["id"]
+    assert len(_history(db, pid, "auth-flow")) == 2
+    approve(db, prd)
+    rows = _history(db, pid, "auth-flow")
+    assert rows[-1].status == "approved" and (rows[-1].spec_major, rows[-1].spec_minor) == (1, 0)
+    assert rows[-1].spec_text_hash == rows[-2].spec_text_hash != ""
+
+
+def test_a_row_written_before_the_rule_never_invents_sameness(db, pid):
+    """A legacy row holds no identity hash: its raw digest can still prove sameness for
+    text already in normalized shape, but never claims it for text it cannot compare."""
+    first = _idea(db, pid, "## Flow\nv1")
+    legacy = _history(db, pid, "auth-flow")[-1]
+    legacy.spec_text_hash = ""
+    db.commit()
+    assert _idea(db, pid, "## Flow\nv1")["id"] == first["id"]
+    assert len(_history(db, pid, "auth-flow")) == 1
+
+    spaced = _idea(db, pid, "## Flow\nv1  \nmore", slug="billing-flow", title="Billing")
+    row = _history(db, pid, "billing-flow")[-1]
+    row.spec_text_hash = ""
+    db.commit()
+    again = _idea(db, pid, "## Flow\nv1\nmore", slug="billing-flow", title="Billing")
+    assert again["id"] != spaced["id"] and again["spec_version"] == "0.2"
+
+
+def test_an_idea_save_with_the_same_text_and_a_new_title_keeps_the_version(db, pid):
+    """A rename is not a text change: same id, version and row count, and the new
+    title is returned on the current unlocked version."""
+    first = _idea(db, pid, "## Flow\nv1", title="T")
+    renamed = _idea(db, pid, "## Flow\nv1", title="Renamed")
+    assert renamed["id"] == first["id"]
+    assert renamed["version"] == first["version"] == 1
+    assert renamed["spec_version"] == "0.1"
+    assert renamed["title"] == "Renamed"
+    rows = _history(db, pid, "auth-flow")
+    assert len(rows) == 1 and rows[-1].title == "Renamed"
+
+
+def test_a_draft_save_with_the_same_text_and_a_new_title_keeps_the_version(db, pid):
+    """The draft path numbers by the same rule: a rename keeps the id, the version
+    and the row count, and the new title is returned."""
+    prd = prd_svc.create_prd(db, title="Auth rename", project_id=pid, body=BODY)
+    first = _draft(db, pid, "## Flow\nv1", prd.id, title="T")
+    renamed = _draft(db, pid, "## Flow\nv1", prd.id, title="Renamed")
+    assert renamed["id"] == first["id"]
+    assert renamed["version"] == first["version"]
+    assert renamed["spec_version"] == "0.1"
+    assert renamed["title"] == "Renamed"
+    rows = _history(db, pid, "auth-flow")
+    assert len(rows) == 1 and rows[-1].title == "Renamed"
+
+
+def test_a_locked_version_does_not_take_a_rename(db, pid):
+    """A locked version does not change: a same-text save with a new title is refused
+    and the stored title stays."""
+    first = _idea(db, pid, "## Flow\nv1", title="T")
+    prd = prd_svc.create_prd(db, title="Auth lock rename", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    approve(db, prd)
+    locked = _history(db, pid, "auth-flow")[-1]
+    assert locked.status == "approved" and locked.title == "T"
+    with pytest.raises(errors.Validation, match="linked to a PRD|locked"):
+        _idea(db, pid, "## Flow\nv1", title="Renamed")
+    with pytest.raises(errors.Validation, match="already approved|locked"):
+        _draft(db, pid, "## Flow\nv1", prd.id, title="Renamed")
+    db.refresh(locked)
+    assert locked.title == "T" and locked.status == "approved"
+    rows = _history(db, pid, "auth-flow")
+    assert len(rows) == 2 and rows[0].id == first["id"] and rows[0].title == "T"
