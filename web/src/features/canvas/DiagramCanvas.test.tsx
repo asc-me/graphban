@@ -300,3 +300,72 @@ describe("GRPH-3240 the / shortcut with several canvases on one page", () => {
     expect(document.activeElement).toBe(screen.getByLabelText("Find in graph"));
   });
 });
+
+describe("GRPH-3241 access", () => {
+  function press(key: string) {
+    fireEvent.keyDown(document.activeElement ?? document.body, { key });
+  }
+
+  function focusedId(): string | null {
+    return document.activeElement?.getAttribute("data-canvas-id") ?? null;
+  }
+
+  function reach(id: string) {
+    const svg = screen.getByLabelText("Diagram canvas");
+    if (document.activeElement !== svg && !svg.contains(document.activeElement)) svg.focus();
+    for (let i = 0; i < 24 && focusedId() !== id; i++) press("ArrowRight");
+    expect(focusedId()).toBe(id);
+  }
+
+  it("every box and group can be opened with the keyboard alone", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    const svg = screen.getByLabelText("Diagram canvas");
+    expect(svg).toHaveAttribute("tabindex", "0");
+    expect(svg.querySelectorAll('[tabindex="0"]')).toHaveLength(0);
+
+    svg.focus();
+    const drawn = () =>
+      [...canvas.querySelectorAll("[data-canvas-id]")].map((el) => el.getAttribute("data-canvas-id"));
+    const reached = new Set<string>();
+    for (let i = 0; i < drawn().length; i++) {
+      press("ArrowRight");
+      const id = focusedId();
+      expect(id).toBeTruthy();
+      reached.add(id!);
+    }
+    expect([...reached].sort()).toEqual([...drawn()].sort());
+
+    reach("outer");
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "true");
+    expect(canvas.querySelector('[data-canvas-box="t"]')).toBeNull();
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "false");
+    expect(canvas.querySelector('[data-canvas-box="t"]')).not.toBeNull();
+
+    reach("inner");
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-group="inner"]')).toHaveAttribute("data-closed", "true");
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-group="inner"]')).toHaveAttribute("data-closed", "false");
+
+    for (const id of ["t", "o", "n"]) {
+      reach(id);
+      press("Enter");
+      expect(canvas.querySelector(`[data-canvas-box="${id}"]`)).toHaveAttribute("data-selected", "true");
+    }
+  });
+
+  it("keeps the canvas from widening the page", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    const root = screen.getByTestId("diagram-canvas");
+    expect(root.className).toContain("max-w-full");
+    expect(root.className).toContain("min-w-0");
+    expect(root.className).toContain("overflow-x-hidden");
+    const svg = screen.getByLabelText("Diagram canvas");
+    expect(svg.getAttribute("width")).toBe("100%");
+    expect(svg.getAttribute("class")).toContain("w-full");
+    expect(svg.getAttribute("class")).toContain("max-w-full");
+  });
+});

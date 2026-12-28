@@ -14,6 +14,7 @@ import {
   type CanvasLayout,
 } from "@/lib/canvas";
 import { useGraphFind } from "@/lib/graph/useGraphFind";
+import { NODE_TAB_INDEX, useGraphKeyboard } from "@/lib/graph/useGraphKeyboard";
 import { useGraphViewport, zoomAbout, type Viewport } from "@/lib/graph/useGraphViewport";
 import {
   citationHref,
@@ -193,6 +194,25 @@ export function DiagramCanvas({
   const width = layout?.width ?? 320;
   const height = layout?.height ?? 180;
   const view = useGraphViewport(width, height, { panAnywhere: true });
+  const tabOrder = React.useMemo(() => (scene ? scene.boxes.map((box) => box.id) : []), [scene]);
+  const toggle = React.useCallback((id: string) => {
+    setClosed((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const kb = useGraphKeyboard({
+    order: tabOrder,
+    onSelect: (id) => {
+      if (diagram?.groups[id]) toggle(id);
+      else setSelected(id);
+    },
+    onClear: () => setSelected(null),
+    onExpand: () => {},
+    setViewport: view.setViewport,
+  });
 
   React.useEffect(() => {
     if (!revealId || !layout?.boxes[revealId]) return;
@@ -204,16 +224,29 @@ export function DiagramCanvas({
     setRevealId(null);
   }, [revealId, layout, view.fitTo]);
 
-  if (!diagram || !scene || !layout) return null;
+  // Closing or opening a group remounts that group's node. Put focus back on it so
+  // the next Enter still reaches the same group.
+  React.useEffect(() => {
+    const id = kb.focusId;
+    if (!id) return;
+    const svg = view.svgRef.current;
+    if (!svg) return;
+    const active = document.activeElement;
+    const ours =
+      active === svg ||
+      svg.contains(active) ||
+      active === document.body ||
+      active === document.documentElement;
+    if (!ours) return;
+    const el = [...svg.querySelectorAll("[data-canvas-id]")].find(
+      (node) => node.getAttribute("data-canvas-id") === id,
+    );
+    if (el instanceof SVGElement && document.activeElement !== el) {
+      el.focus({ preventScroll: true });
+    }
+  }, [closed, kb.focusId, view.svgRef]);
 
-  const toggle = (id: string) => {
-    setClosed((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
+  if (!diagram || !scene || !layout) return null;
 
   const flow = flowName ? diagram.flows.find((item) => item.name === flowName) ?? null : null;
   const inFlow = flow ? flowIds(flow) : null;
@@ -268,8 +301,8 @@ export function DiagramCanvas({
       }}
       className={
         full
-          ? "flex h-screen flex-col overflow-hidden bg-surface-2"
-          : "my-3 overflow-hidden rounded-lg border border-line-2 bg-surface-2"
+          ? "flex h-screen max-w-full min-w-0 flex-col overflow-hidden overflow-x-hidden bg-surface-2"
+          : "my-3 max-w-full min-w-0 overflow-hidden overflow-x-hidden rounded-lg border border-line-2 bg-surface-2"
       }
     >
       {header}
@@ -290,7 +323,7 @@ export function DiagramCanvas({
           }}
           placeholder="Find a box"
           aria-label="Find a box"
-          className="min-w-[10rem] flex-1 rounded border border-control bg-surface px-2 py-1 text-fg"
+          className="min-w-0 flex-1 rounded border border-control bg-surface px-2 py-1 text-fg"
         />
         <button
           type="button"
@@ -388,15 +421,21 @@ export function DiagramCanvas({
           ) : null}
         </div>
       ) : null}
-      <div className="relative min-h-0 flex-1">
+      <div className="relative min-h-0 min-w-0 max-w-full flex-1 overflow-hidden">
       <svg
         ref={view.svgRef}
         viewBox={`0 0 ${width} ${height}`}
         width="100%"
-        role="img"
+        role="application"
+        tabIndex={0}
         aria-label="Diagram canvas"
-        className={full ? "block h-full w-full touch-none" : "block h-[min(420px,70vh)] w-full touch-none"}
+        className={
+          full
+            ? "block h-full w-full max-w-full touch-none"
+            : "block h-[min(420px,70vh)] w-full max-w-full touch-none"
+        }
         {...view.svgHandlers}
+        onKeyDown={kb.onKeyDown}
       >
         <g transform={view.transform}>
           {scene.boxes
@@ -408,10 +447,17 @@ export function DiagramCanvas({
               return (
                 <g
                   key={`frame-${box.id}`}
+                  ref={kb.registerNode(box.id)}
+                  tabIndex={NODE_TAB_INDEX}
+                  role="button"
+                  aria-label={`${box.label}, group, open`}
+                  aria-expanded={true}
+                  data-canvas-id={box.id}
                   data-canvas-group={box.id}
                   data-closed="false"
                   data-dimmed={faded ? "true" : undefined}
                   data-selected={selected === box.id ? "true" : undefined}
+                  data-focused={kb.focusId === box.id ? "true" : undefined}
                   opacity={faded ? 0.28 : 1}
                 >
                   <rect
@@ -505,6 +551,12 @@ export function DiagramCanvas({
               return (
                 <g
                   key={box.id}
+                  ref={kb.registerNode(box.id)}
+                  tabIndex={NODE_TAB_INDEX}
+                  role="button"
+                  aria-label={closedGroup ? `${box.label}, group, closed` : box.label}
+                  aria-expanded={closedGroup ? false : undefined}
+                  data-canvas-id={box.id}
                   data-canvas-box={box.kind === "box" ? box.id : undefined}
                   data-canvas-group={closedGroup ? box.id : undefined}
                   data-closed={closedGroup ? "true" : undefined}
@@ -514,6 +566,7 @@ export function DiagramCanvas({
                   data-flow-numbers={stepNumbers.length ? stepNumbers.join(",") : undefined}
                   data-current-step={onCurrent ? "true" : undefined}
                   data-selected={selected === box.id ? "true" : undefined}
+                  data-focused={kb.focusId === box.id ? "true" : undefined}
                   opacity={faded ? 0.28 : 1}
                   style={{ cursor: "pointer" }}
                   onClick={(event) => {
