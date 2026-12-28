@@ -2190,9 +2190,13 @@ SWEEP_EXIT_WAIT = 5.0
 
 
 def sweep_worktree_processes(
-    path: Path | str, *, keep_pids: Iterable[int] | None = ()
+    path: Path | str, *, keep_pids: Iterable[int] | None = None
 ) -> WorktreeSweep:
-    """Stop processes still working inside `path` before the worktree is removed.
+    """Report processes working inside `path` before the worktree is removed.
+
+    By default, report a skipped sweep and leave every process running. Pass the
+    live children's pids to enable signalling, including an empty collection when
+    the caller knows there are no live children.
 
     A child that started a dev server in the background and exited leaves it running in
     its own session, out of reach of the group signal, still writing into the tree. Its
@@ -2273,7 +2277,7 @@ def sweep_worktree_processes(
     ]
 
     if keep_pids is None:
-        reason = "unreadable roster: cannot distinguish live children from leaks"
+        reason = "no live child roster supplied: cannot distinguish live children from leaks"
         observe.emit(
             "worktree_sweep_skipped", worktree=str(root), reason=reason,
             uncertain=[{"pid": p, "command": hostos.process_command(p)} for p in uncertain],
@@ -2313,7 +2317,7 @@ def _belongs_to_kept(pid: int, roots: set[int], parents: dict[int, int]) -> bool
 
 
 def reap(
-    wt: Worktree, message: str | None = None, *, keep_pids: Iterable[int] | None = ()
+    wt: Worktree, message: str | None = None, *, keep_pids: Iterable[int] | None = None
 ) -> Reaped:
     """Classify, salvage if there is anything to save, then remove the worktree.
 
@@ -2326,12 +2330,12 @@ def reap(
     Either way an unexpected leftover reports `LEFT_DIRTY` and the worktree stays on
     disk for a human. Disk growing is a much smaller problem than work disappearing.
 
-    Before any of that, stop what the ended child left running inside the tree
+    With an explicit `keep_pids`, first stop what the ended child left running inside the tree
     (GRPH-3289): a background dev server in its own session outlives the group signal and
     would keep writing into — and so keep alive — the folder this is about to remove.
     `keep_pids` names the live children that must never be signalled, nor any
-    process that descends from them. Pass None when the roster is unreadable to
-    report potential leaks without signalling any process.
+    process that descends from them. The default None reports potential leaks
+    without signalling any process.
     """
     sweep_worktree_processes(wt.path, keep_pids=keep_pids)
 
@@ -2775,7 +2779,7 @@ def push_commit(repo: Path | str, sha: str, branch: str) -> Pushed:
 
 def reap_held(
     wt: Worktree, adapter: str, items: list[str] | tuple[str, ...] = (),
-    *, keep_pids: Iterable[int] = (),
+    *, keep_pids: Iterable[int] | None = None,
 ) -> Reaped:
     """`reap`, writing one salvage commit per held item and never one naming several (GRPH-948).
 

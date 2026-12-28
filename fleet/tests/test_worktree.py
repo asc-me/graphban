@@ -34,6 +34,7 @@ from gbfleet.worktree import (
     porcelain,
     qualify_host,
     reap,
+    reap_held,
     resume,
     resume_bounced,
     resume_bounced_apart,
@@ -399,6 +400,32 @@ def _child_with_server(wt: Path, marker: Path, mode: str):
 
 
 @posix_only
+@pytest.mark.parametrize("entry", ["reap", "reap_held", "sweep"])
+def test_default_leaves_a_detached_server_running_and_names_it(
+    git_repo: Path, tmp_path: Path, entry: str
+):
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    server = _detached_server(wt.path)
+    try:
+        heard = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            if entry == "reap":
+                assert reap(wt).removed
+            elif entry == "reap_held":
+                assert reap_held(wt, "fake").removed
+            else:
+                sweep = sweep_worktree_processes(wt.path)
+                assert sweep.skipped and not sweep.stopped
+                assert server.pid in sweep.uncertain
+
+        assert server.poll() is None
+        skipped = [f for e, f in heard if e == "worktree_sweep_skipped"]
+        assert any(p["pid"] == server.pid for p in skipped[0]["uncertain"])
+    finally:
+        _stop_leftovers(server)
+
+
+@posix_only
 def test_reap_stops_a_server_the_ended_child_left_and_removes_the_folder(
     git_repo: Path, tmp_path: Path
 ):
@@ -410,7 +437,7 @@ def test_reap_stops_a_server_the_ended_child_left_and_removes_the_folder(
         # The server is in a session of its own, so the group signal that could stop the
         # child cannot reach it — the leak this item is about.
         assert os.getpgid(server_pid) != os.getpgid(0)
-        reaped = reap(wt)
+        reaped = reap(wt, keep_pids=())
         assert not _running(server_pid), "the leaked server outlived the reap"
         assert reaped.removed and not wt.path.exists()
     finally:
@@ -430,7 +457,7 @@ def test_reap_stops_the_server_after_a_wall_clock_stop_too(git_repo: Path, tmp_p
         os.killpg(os.getpgid(child.pid), 9)  # the wall-clock stop signals the child's group
         child.wait(timeout=20)
         assert _running(server_pid), "the group signal should not have reached the server"
-        reaped = reap(wt)
+        reaped = reap(wt, keep_pids=())
         assert not _running(server_pid), "the reap after a wall-clock stop left the server"
         assert reaped.removed and not wt.path.exists()
     finally:
@@ -448,7 +475,7 @@ def test_reap_leaves_processes_in_other_worktrees_and_outside_alone(
     outside = _detached_server(tmp_path)
     try:
         assert _running(in_a.pid) and _running(in_b.pid) and _running(outside.pid)
-        reaped = reap(wt_a)
+        reaped = reap(wt_a, keep_pids=[in_b.pid])
         assert reaped.removed and not wt_a.path.exists()
         assert not _running(in_a.pid), "the server in the reaped tree should be stopped"
         assert _running(in_b.pid), "another child's worktree was signalled"
@@ -589,7 +616,7 @@ def test_an_unreadable_cwd_is_left_running_and_named(git_repo: Path, tmp_path: P
         monkeypatch.setattr(hostos, "process_cwds", unreadable)
         heard: list = []
         with observe.listening(lambda e, f: heard.append((e, f))):
-            sweep = sweep_worktree_processes(wt.path)
+            sweep = sweep_worktree_processes(wt.path, keep_pids=())
         assert _running(proc.pid), "a process whose cwd could not be read was killed"
         assert proc.pid in sweep.uncertain
         events = [f for e, f in heard if e == "worktree_sweep"]
@@ -606,7 +633,7 @@ def test_reap_on_a_platform_that_cannot_read_cwds_skips_the_sweep_and_says_so(
     monkeypatch.setattr(hostos, "cwd_sweep_supported", lambda: False)
     heard: list = []
     with observe.listening(lambda e, f: heard.append((e, f))):
-        reaped = reap(wt)
+        reaped = reap(wt, keep_pids=())
     assert reaped.removed and not wt.path.exists()  # the reap itself still works
     events = [f for e, f in heard if e == "worktree_sweep_skipped"]
     assert events, "the skip was not reported — an absence would read as a clean sweep"
