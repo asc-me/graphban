@@ -313,7 +313,8 @@ def put_idea(
     """Create or edit a system-spec idea: no PRD, never governing (GRPH-3257).
 
     Same slug in the project is the next version when the text changed; the same text is
-    not a new version. Linking to a PRD is a later write.
+    not a new version. A new title on the same text is stored on the current unlocked
+    version. Linking to a PRD is a later write.
     """
     if prd_id:
         raise errors.Validation(
@@ -341,7 +342,12 @@ def put_idea(
         raise errors.Validation(
             f"{slug} is locked at {_spec_label(current)}",
             hint="a locked version does not change; a later PRD opens a new draft")
-    if current is not None and _same_spec_text(current, identity) and current.title == title:
+    if current is not None and _same_spec_text(current, identity):
+        # Text is the only thing compared (P156). A rename is not a new version:
+        # the unlocked row keeps its id and number, and the new title is stored.
+        if title and current.title != title:
+            current.title = title
+            db.commit()
         return to_dict(current)
     nxt = (current.version + 1) if current else 1
     doc = Document(
@@ -531,7 +537,11 @@ def put_draft(
         if not (body or "").strip():
             db.commit()
             return to_dict(current)
-        if _same_spec_text(current, identity) and (not title or current.title == title):
+        if _same_spec_text(current, identity):
+            # Same rule as an idea: the text decides the version. A new non-empty
+            # title is written on this unlocked row so the rename is not lost.
+            if title and current.title != title:
+                current.title = title
             db.commit()
             return to_dict(current)
     doc = Document(

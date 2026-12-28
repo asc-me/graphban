@@ -1183,3 +1183,49 @@ def test_a_row_written_before_the_rule_never_invents_sameness(db, pid):
     db.commit()
     again = _idea(db, pid, "## Flow\nv1\nmore", slug="billing-flow", title="Billing")
     assert again["id"] != spaced["id"] and again["spec_version"] == "0.2"
+
+
+def test_an_idea_save_with_the_same_text_and_a_new_title_keeps_the_version(db, pid):
+    """A rename is not a text change: same id, version and row count, and the new
+    title is returned on the current unlocked version."""
+    first = _idea(db, pid, "## Flow\nv1", title="T")
+    renamed = _idea(db, pid, "## Flow\nv1", title="Renamed")
+    assert renamed["id"] == first["id"]
+    assert renamed["version"] == first["version"] == 1
+    assert renamed["spec_version"] == "0.1"
+    assert renamed["title"] == "Renamed"
+    rows = _history(db, pid, "auth-flow")
+    assert len(rows) == 1 and rows[-1].title == "Renamed"
+
+
+def test_a_draft_save_with_the_same_text_and_a_new_title_keeps_the_version(db, pid):
+    """The draft path numbers by the same rule: a rename keeps the id, the version
+    and the row count, and the new title is returned."""
+    prd = prd_svc.create_prd(db, title="Auth rename", project_id=pid, body=BODY)
+    first = _draft(db, pid, "## Flow\nv1", prd.id, title="T")
+    renamed = _draft(db, pid, "## Flow\nv1", prd.id, title="Renamed")
+    assert renamed["id"] == first["id"]
+    assert renamed["version"] == first["version"]
+    assert renamed["spec_version"] == "0.1"
+    assert renamed["title"] == "Renamed"
+    rows = _history(db, pid, "auth-flow")
+    assert len(rows) == 1 and rows[-1].title == "Renamed"
+
+
+def test_a_locked_version_does_not_take_a_rename(db, pid):
+    """A locked version does not change: a same-text save with a new title is refused
+    and the stored title stays."""
+    first = _idea(db, pid, "## Flow\nv1", title="T")
+    prd = prd_svc.create_prd(db, title="Auth lock rename", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    approve(db, prd)
+    locked = _history(db, pid, "auth-flow")[-1]
+    assert locked.status == "approved" and locked.title == "T"
+    with pytest.raises(errors.Validation, match="linked to a PRD|locked"):
+        _idea(db, pid, "## Flow\nv1", title="Renamed")
+    with pytest.raises(errors.Validation, match="already approved|locked"):
+        _draft(db, pid, "## Flow\nv1", prd.id, title="Renamed")
+    db.refresh(locked)
+    assert locked.title == "T" and locked.status == "approved"
+    rows = _history(db, pid, "auth-flow")
+    assert len(rows) == 2 and rows[0].id == first["id"] and rows[0].title == "T"
