@@ -4,8 +4,9 @@ The merger read every finished item of its line, evidence and all, to drop nearl
 them. The first filter leaves the recorded merges on the server; the second is the read of
 one branch. The receipt test runs as SQL, so this file is worth its Postgres shard.
 
-Sabotage: make `_merge_recorded_clause` match on the detail text alone and the row whose note
-QUOTES a receipt disappears, which is a signed-off item that would never be merged.
+Sabotage: make `_merge_recorded_clause` match on the detail alone, without the kind or the
+commit, and a row that only carries the receipt's words disappears: a signed-off item that
+would never be merged.
 """
 import pytest
 
