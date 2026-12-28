@@ -5,8 +5,16 @@ export {
   type CanvasBox,
   type CanvasConnection,
   type CanvasDiagram,
+  type CanvasFlow,
   type CanvasGroup,
+  type CanvasStep,
 } from "./read";
+export {
+  closedGroupOfStep,
+  drawnInFlow,
+  flowIds,
+  numbersOnDrawn,
+} from "./follow";
 export {
   joinConnections,
   representative,
