@@ -128,7 +128,7 @@ export function DiagramCanvas({
             Follow a flow
             <select
               aria-label="Follow a flow"
-              className="rounded border border-line-2 bg-surface px-2 py-1 text-fg"
+              className="rounded border border-control bg-surface px-2 py-1 text-fg"
               value={flowName ?? ""}
               onChange={(event) => {
                 const next = event.target.value;
@@ -148,7 +148,7 @@ export function DiagramCanvas({
             <>
               <button
                 type="button"
-                className="rounded border border-line-2 px-2 py-1"
+                className="rounded border border-control px-2 py-1"
                 disabled={stepIndex <= 0}
                 onClick={() => setStepIndex((n) => Math.max(0, n - 1))}
               >
@@ -156,7 +156,7 @@ export function DiagramCanvas({
               </button>
               <button
                 type="button"
-                className="rounded border border-line-2 px-2 py-1"
+                className="rounded border border-control px-2 py-1"
                 disabled={stepIndex >= flow.steps.length - 1}
                 onClick={() => setStepIndex((n) => Math.min(flow.steps.length - 1, n + 1))}
               >
