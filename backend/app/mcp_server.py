@@ -1675,11 +1675,10 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_document",
-        "description": "One document row by id (GRPH-1275); blob_key omitted until stored.",
+        "description": "Document by id; slug stack is the generated Stack map Markdown.",
         "inputSchema": {
             "type": "object",
-            "properties": {"id": {"type": "string"}},
-            "required": ["id"],
+            "properties": {"id": {"type": "string"}, "slug": {"type": "string"}},
         },
     },
     {
@@ -2986,8 +2985,8 @@ _CALLER_ARGS = frozenset({"agent_id"})
 #
 # Exempt, named in docs/mcp.md: identity reads (`get_item_details`, `get_prd`,
 # `grill_prd`, `related_work`, `code_neighbors`, `get_document`, `get_design_set`)
-# answer one subject named by a required id, so a dropped extra cannot widen a
-# page. Every other tool is a write. An unknown field there is not a filter of a
+# answer one subject named by id (or, for `get_document`, slug `stack`), so a
+# dropped extra cannot widen a page. Every other tool is a write. An unknown field there is not a filter of a
 # page the caller then reads as matched, and fleet-only / gate-only fields are
 # accepted on purpose when the manifest cannot carry them. `set_entitlement`
 # still refuses an unknown field in the service, because a dropped credential
@@ -6556,7 +6555,8 @@ def tool_get_design_set(call: ToolCall) -> Any:
 
 def tool_get_document(call: ToolCall) -> Any:
     db, args, pid = call.db, call.args, call.pid
-    return documents_svc.get_document(db, pid, str(args["id"]))
+    return documents_svc.get_document(
+        db, pid, str(args.get("id") or ""), slug=str(args.get("slug") or ""))
 
 
 def tool_search_docs(call: ToolCall) -> Any:

@@ -276,7 +276,7 @@ _FILTERS = {
     "scans_due", "prd_acceptance", "learning_loop", "search_docs", "list_threads",
     "tier_savings", "get_flow", "list_project_links",
 }
-# One subject, named by a required id. A dropped extra cannot widen a page.
+# One subject, named by id (get_document also by slug stack). A dropped extra cannot widen a page.
 _IDENTITY = {
     "get_item_details", "get_prd", "grill_prd", "related_work",
     "code_neighbors", "get_document", "get_design_set", "get_contract",
