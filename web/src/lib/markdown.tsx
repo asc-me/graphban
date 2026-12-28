@@ -25,6 +25,7 @@ import {
   stateEdges,
   stateNodes,
   visualEditorParse,
+  canvasUnreadableReason,
   type EditorEdge,
   type EditorNode,
 } from "@/lib/diagram-edit";
@@ -1197,6 +1198,7 @@ function MermaidDiagram({
   const prepared = React.useMemo(() => withCitationMarkers(source), [source]);
   const [svg, setSvg] = React.useState<string | null>(null);
   const [failure, setFailure] = React.useState<string | null>(null);
+  const canvasReason = React.useMemo(() => canvasUnreadableReason(source), [source]);
 
   React.useEffect(() => {
     if (source.trim() === "") return;
@@ -1272,6 +1274,12 @@ function MermaidDiagram({
       {list}
       <div data-testid="mermaid-diagram" className="my-3 overflow-x-auto">
         <UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />
+        {canvasReason ? (
+          // GRPH-3237: a diagram the canvas cannot read is drawn by Mermaid as before, and says why.
+          <p data-testid="diagram-canvas-reason" className="mb-1 text-[12px] text-muted">
+            Drawn by Mermaid: {canvasReason}.
+          </p>
+        ) : null}
         <div
           // mermaid.render returns an SVG document. strict mode has refused HTML labels, click handlers and script.
           // Citation links are written into that SVG afterwards, from the label text mermaid kept.

@@ -13,8 +13,31 @@ with no entry can still fail in the browser.
 
 A problem never refuses the write. An empty list means the body was checked and nothing
 was found.
+
+Diagram text (GRPH-3237, PRD-157 "Diagram text"). `read_diagram` is the one parser for
+the `%%` comment lines a Mermaid block can carry for the canvas, which other Mermaid
+viewers ignore:
+
+    %% flow "A person signs in"
+    %%   1. browser > web: Opens the sign-in page
+    %%   2. (screen) web > browser: Shows the form
+    %% base: @spec:stack@3.0
+    %% group edge "Edge": browser, cdn
+
+A step names two boxes and must follow a connection that exists, in either direction.
+A step kind, in brackets after the number, is one of `STEP_KINDS`. A `%% group` names a
+group and its members, for a type with no `subgraph`. A bad line is reported by
+`diagram_problems` with its line number in the body; it never refuses the write.
+
+Boxes and connections are read for flowcharts, state diagrams and ER diagrams, without
+the full Mermaid grammar. A line of one of these that is not read here is listed in
+`DiagramText.unread`, and then a step or a group is not checked against the names: a
+problem names "a name that does not exist" only when every line was read.
 """
 from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
 
 from app.services.diagram_edit import DiagramError, _fences, _parse_sketch
 
@@ -59,8 +82,531 @@ def _mermaid_problem(inner: str) -> str | None:
     return f'unknown diagram type "{word}" on the first line'
 
 
+STEP_KINDS = frozenset({"screen", "email", "device", "auto"})
+
+# The types whose boxes and connections are read here. Every other type keeps only its
+# `%%` lines, and its names are never checked.
+_READ = frozenset({"flowchart", "stateDiagram", "stateDiagram-v2", "erDiagram"})
+_DIRECTIONS = frozenset({"TB", "TD", "BT", "RL", "LR"})
+
+_NAME = r"[A-Za-z_]\w*(?:-\w+)*"
+_NAME_RE = re.compile(_NAME)
+# A connection as Mermaid's lexer reads it: `-->`, `---`, `--x`, `<-->`, `o--o`, `---->`,
+# `==>`, `-.->`, `-.-`, `~~~`. `_LINK_OPEN` starts one that carries its text inside
+# (`-- text -->`, `== text ==>`, `-. text .->`), closed by the same family.
+_LINK = re.compile(r"[xo<]?(?:--+[-xo>]|==+[=xo>]|-?\.+-[xo>]?|~~~+)")
+_LINK_OPEN = re.compile(r"[xo<]?(--|==|-\.)")
+_LINK_CLOSE = {"--": re.compile(r"--+[-xo>]"), "==": re.compile(r"==+[=xo>]"),
+               "-.": re.compile(r"\.+-[xo>]?")}
+# Shape openers, longest first, as Mermaid reads them.
+_SHAPES = (("(((", ")))"), ("([", "])"), ("[[", "]]"), ("[(", ")]"), ("((", "))"),
+           ("{{", "}}"), ("[/", "/]"), ("[\\", "\\]"), ("[/", "\\]"), ("[\\", "/]"),
+           (">", "]"), ("(", ")"), ("[", "]"), ("{", "}"))
+_OPAQUE = re.compile(r"^(?:classDef|class|style|linkStyle|click|direction|accTitle|accDescr)\b")
+_STYLED = re.compile(rf"^(?:style|click)\s+({_NAME})(?!\S)")
+_CLASSED = re.compile(r"^class\s+(\S+)\s+\S+\s*;?$")
+_SUBGRAPH = re.compile(rf'^subgraph\s+(?:({_NAME})\s*(?:\[\s*"?(.*?)"?\s*\])?|"(.*)")\s*$')
+_FLOW_LINE = re.compile(r'^flow\s+"([^"]+)"\s*$')
+_STEP_LINE = re.compile(
+    rf"^(\d+)\.\s*(?:\((\w+)\)\s*)?({_NAME})\s*>\s*({_NAME})\s*:\s*(\S.*)$")
+_BASE_LINE = re.compile(r"^base\s*:\s*(\S.*?)\s*$")
+_GROUP_LINE = re.compile(rf'^group\s+({_NAME})\s*(?:"([^"]*)")?\s*:\s*(.*)$')
+_KEYWORD = re.compile(r"^(?:flow|base|group)\b|^\d+\.")
+_STATE_END = rf"(\[\*\]|{_NAME})(?::::{_NAME})?"
+_STATE_EDGE = re.compile(rf"^{_STATE_END}\s*-->\s*{_STATE_END}\s*(?::.*)?$")
+_STATE_ALIAS = re.compile(rf'^state\s+"[^"]*"\s+as\s+({_NAME})\s*\{{?$')
+_STATE_BLOCK = re.compile(rf"^state\s+({_NAME})\s*(?:<<\w+>>|\[\[\w+\]\]|\{{)?$")
+_STATE_DESC = re.compile(rf"^({_NAME})(?::::{_NAME})?\s*(?::.*)?$")
+_STATE_NOTE = re.compile(rf"^note\s+(?:right|left)\s+of\s+({_NAME})\s*(:.*)?$")
+_STATE_QUIET = re.compile(r"^(?:hide\s+empty\s+description|scale\s+\d+(?:\s+\w+)?)$")
+_ER_REL = re.compile(rf"^({_NAME})\s+[|o{{}}]+(?:--|\.\.)[|o{{}}]+\s+({_NAME})\s*(?::.*)?$")
+_ER_ENTITY = re.compile(rf"^({_NAME})\s*(\{{)?$")
+
+Span = tuple[int, int]
+
+
+@dataclass
+class Box:
+    id: str
+    label: str
+    line: int
+    group: str | None = None
+
+
+@dataclass
+class Connection:
+    source: str
+    target: str
+    line: int
+    label: str | None = None
+
+
+@dataclass
+class Group:
+    id: str
+    label: str
+    line: int
+    parent: str | None = None
+    members: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Step:
+    number: int
+    source: str
+    target: str
+    text: str
+    line: int
+    kind: str | None = None
+
+
+@dataclass
+class Flow:
+    name: str
+    line: int
+    steps: list[Step] = field(default_factory=list)
+
+
+@dataclass
+class DiagramText:
+    """What a Mermaid block says, as the canvas reads it. `line` is 1-based in the block."""
+    type: str
+    boxes: dict[str, Box] = field(default_factory=dict)
+    connections: list[Connection] = field(default_factory=list)
+    groups: dict[str, Group] = field(default_factory=dict)
+    flows: list[Flow] = field(default_factory=list)
+    base: str | None = None
+    # The lines of a read type that could not be read. Mermaid may still draw them, so a
+    # box or connection can be missing from `boxes` and `connections`.
+    unread: list[int] = field(default_factory=list)
+    # True when every box and connection was read. Only then are the names in a step or
+    # a group checked: a name this parser missed is not a name that does not exist.
+    names_known: bool = False
+    # Where each line names a box or group, as `(start, end)` in that line. An edit that
+    # renames one changes these and nothing else.
+    names: dict[int, list[Span]] = field(default_factory=dict)
+    problems: list[dict] = field(default_factory=list)
+
+    def problem(self, line: int, reason: str) -> None:
+        self.problems.append({"line": line, "reason": reason})
+
+
+@dataclass
+class _Cursor:
+    """Where the reader is: the open groups `(id, line)`, and the line that ends a note or
+    an entity, inside which nothing is read."""
+    stack: list[tuple[str | None, int]] = field(default_factory=list)
+    until: str | None = None
+
+
+def _read_shape(line: str, i: int) -> tuple[str, int] | None:
+    """The label of the shape that opens at `i` and where it ends, or None."""
+    best: tuple[int, int, int] | None = None  # (where it closes, opener length, closer length)
+    for open_, close in _SHAPES:
+        if not line.startswith(open_, i):
+            continue
+        if best is not None and len(open_) < best[1]:
+            break
+        start = i + len(open_)
+        if line.startswith('"', start):
+            # A quoted label can hold the closing characters.
+            quote = line.find('"', start + 1)
+            if quote < 0:
+                continue
+            start = quote + 1
+        end = line.find(close, start)
+        if end >= 0 and (best is None or end < best[0]):
+            best = (end, len(open_), len(close))
+    if best is None:
+        return None
+    end, opened, closed = best
+    label = line[i + opened:end].strip()
+    if len(label) >= 2 and label[0] == '"' and label[-1] == '"':
+        label = label[1:-1]
+    return label, end + closed
+
+
+def _flow_tokens(line: str) -> list[tuple[str, int, int, str | None, str | None]]:
+    """A flowchart line as `(kind, start, end, a, b)`: a `node` (its id at start:end, a the
+    id, b its label or None), a `link` (a its text or None), `&`, `;`, or `?` for a
+    character that is none of these."""
+    out: list[tuple[str, int, int, str | None, str | None]] = []
+    i, n = 0, len(line)
+    after_node = False
+    while i < n:
+        ch = line[i]
+        if ch in " \t":
+            i += 1
+            continue
+        if ch in "&;":
+            out.append((ch, i, i + 1, None, None))
+            after_node = False
+            i += 1
+            continue
+        if after_node:
+            # Only after a box: `o--o` at the start of one is the box `o`, then a link.
+            end, text = -1, None
+            m = _LINK.match(line, i)
+            if m:
+                end = m.end()
+            else:
+                opened = _LINK_OPEN.match(line, i)
+                closed = _LINK_CLOSE[opened.group(1)].search(line, opened.end()) if opened else None
+                if opened and closed:
+                    end, text = closed.end(), line[opened.end():closed.start()].strip().strip('"')
+            if end >= 0:
+                bar = end
+                while bar < n and line[bar] in " \t":
+                    bar += 1
+                if bar < n and line[bar] == "|":
+                    close = line.find("|", bar + 1)
+                    if close >= 0:
+                        end, text = close + 1, line[bar + 1:close].strip().strip('"')
+                out.append(("link", i, end, text, None))
+                after_node = False
+                i = end
+                continue
+        m = _NAME_RE.match(line, i)
+        if not m:
+            out.append(("?", i, i + 1, None, None))
+            i += 1
+            continue
+        i = m.end()
+        label = None
+        shape = _read_shape(line, i)
+        if shape:
+            label, i = shape
+        if line.startswith(":::", i):
+            cls = _NAME_RE.match(line, i + 3)
+            if cls:
+                i = cls.end()
+        out.append(("node", m.start(), m.end(), m.group(0), label))
+        after_node = True
+    return out
+
+
+def _scan_flow_line(line: str) -> tuple[list[tuple[str, str | None]], list[tuple[str, str, str | None]], list[Span]] | None:
+    """The boxes `(id, label or None)` and connections a flowchart line names, and where
+    each id is in the line. None when the line cannot be read."""
+    boxes: list[tuple[str, str | None]] = []
+    edges: list[tuple[str, str, str | None]] = []
+    spans: list[Span] = []
+    left: list[str] = []  # the boxes before the open link: `a & b -->`
+    here: list[str] = []
+    text: str | None = None
+    linked = False
+    want = True  # the next token must be a box
+
+    def close() -> None:
+        if linked:
+            edges.extend((a, b, text) for a in left for b in here)
+
+    for kind, start, end, a, b in _flow_tokens(line):
+        if kind == "node":
+            if not want:
+                return None
+            here.append(a or "")
+            boxes.append((a or "", b))
+            spans.append((start, end))
+            want = False
+        elif kind == "&":
+            if want:
+                return None
+            want = True
+        elif kind == "link":
+            if want:
+                return None
+            close()
+            left, here, text, linked, want = here, [], a, True, True
+        elif kind == ";":
+            if want and (here or linked):
+                return None
+            close()
+            left, here, text, linked, want = [], [], None, False, True
+        else:
+            return None
+    if want and (here or linked):
+        return None
+    close()
+    return (boxes, edges, spans) if boxes else None
+
+
+def _opaque_names(text: str) -> list[Span] | None:
+    """Where a `style`, `click` or `class` line names a box. An empty list for a line that
+    names none (`classDef`, `linkStyle`, `direction`), None for any other line."""
+    if not _OPAQUE.match(text):
+        return None
+    m = _STYLED.match(text)
+    if m:
+        return [m.span(1)]
+    m = _CLASSED.match(text)
+    if m:
+        return [(m.start(1) + x.start(), m.start(1) + x.end()) for x in _NAME_RE.finditer(m.group(1))]
+    return []
+
+
+def _header(lines: list[str]) -> tuple[int, str]:
+    """Index of the type line and its first word ('' when the block is empty)."""
+    i = 0
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    if i < len(lines) and lines[i].strip() == "---":
+        i += 1
+        while i < len(lines) and lines[i].strip() != "---":
+            i += 1
+        i += 1
+    while i < len(lines):
+        text = lines[i].strip()
+        if text and not text.startswith("%%"):
+            return i, text.split()[0].rstrip(":;")
+        i += 1
+    return len(lines), ""
+
+
+def _add_box(d: DiagramText, nid: str, label: str | None, line: int, group: str | None) -> None:
+    box = d.boxes.get(nid)
+    if box is None:
+        if nid in d.groups:
+            return
+        d.boxes[nid] = Box(id=nid, label=label if label is not None else nid, line=line, group=group)
+        if group is not None:
+            d.groups[group].members.append(nid)
+    elif label is not None and box.label == box.id:
+        box.label = label
+
+
+def _flow_line(d: DiagramText, cur: _Cursor, text: str, lineno: int) -> list[Span] | None:
+    if text == "end":
+        if not cur.stack:
+            return None
+        cur.stack.pop()
+        return []
+    parent = cur.stack[-1][0] if cur.stack else None
+    if re.match(r"subgraph\b", text):
+        m = _SUBGRAPH.match(text)
+        if not m:
+            # Still a group to Mermaid: its `end` must not close the group outside it.
+            cur.stack.append((None, lineno))
+            return None
+        at = 1 if m.group(1) else 3
+        gid = m.group(at)
+        if gid not in d.groups:
+            # A connection above can name the group before this line opens it.
+            early = d.boxes.pop(gid, None)
+            if early is not None and early.group is not None:
+                d.groups[early.group].members.remove(gid)
+            d.groups[gid] = Group(id=gid, label=m.group(2) or m.group(3) or gid, line=lineno, parent=parent)
+            if parent is not None:
+                d.groups[parent].members.append(gid)
+        cur.stack.append((gid, lineno))
+        return [m.span(at)]
+    spans = _opaque_names(text)
+    if spans is not None:
+        return spans
+    scan = _scan_flow_line(text)
+    if scan is None:
+        return None
+    boxes, edges, spans = scan
+    for nid, label in boxes:
+        _add_box(d, nid, label, lineno, parent)
+    for src, dst, label in edges:
+        d.connections.append(Connection(source=src, target=dst, line=lineno, label=label))
+    return spans
+
+
+def _state_line(d: DiagramText, cur: _Cursor, text: str, lineno: int) -> list[Span] | None:
+    m = _STATE_NOTE.match(text)
+    if m:
+        if m.group(2) is None:
+            cur.until = "end note"
+        return [m.span(1)]
+    if text in ("}", "--") or _STATE_QUIET.match(text):
+        return []
+    spans = _opaque_names(text)
+    if spans is not None:
+        return spans
+    m = _STATE_EDGE.match(text)
+    if m:
+        ends = [g for g in (1, 2) if m.group(g) != "[*]"]
+        for g in ends:
+            _add_box(d, m.group(g), None, lineno, None)
+        if len(ends) == 2:
+            d.connections.append(Connection(source=m.group(1), target=m.group(2), line=lineno))
+        return [m.span(g) for g in ends]
+    m = _STATE_ALIAS.match(text) or _STATE_BLOCK.match(text) or _STATE_DESC.match(text)
+    if m:
+        _add_box(d, m.group(1), None, lineno, None)
+        return [m.span(1)]
+    return None
+
+
+def _er_line(d: DiagramText, cur: _Cursor, text: str, lineno: int) -> list[Span] | None:
+    spans = _opaque_names(text)
+    if spans is not None:
+        return spans
+    m = _ER_REL.match(text)
+    if m:
+        _add_box(d, m.group(1), None, lineno, None)
+        _add_box(d, m.group(2), None, lineno, None)
+        d.connections.append(Connection(source=m.group(1), target=m.group(2), line=lineno))
+        return [m.span(1), m.span(2)]
+    m = _ER_ENTITY.match(text)
+    if m:
+        _add_box(d, m.group(1), None, lineno, None)
+        if m.group(2):
+            cur.until = "}"  # the attributes of the entity
+        return [m.span(1)]
+    return None
+
+
+_LINE = {"flowchart": _flow_line, "stateDiagram": _state_line, "stateDiagram-v2": _state_line,
+         "erDiagram": _er_line}
+
+
+def read_diagram(inner: str) -> DiagramText:
+    """Read one Mermaid block: boxes, connections, groups, flows, base and the problems in
+    its `%%` lines. Never raises. A line of a flowchart, state diagram or ER diagram that
+    it cannot read is listed in `unread`, and then no name is reported as missing."""
+    lines = (inner or "").split("\n")
+    head, word = _header(lines)
+    d = DiagramText(type=word)
+    family = "flowchart" if word.lower() in ("flowchart", "graph") else word
+    read_line = _LINE.get(family)
+    cur = _Cursor()
+    comments: list[tuple[int, int, str]] = []
+    for idx, raw in enumerate(lines):
+        text = raw.strip()
+        lineno = idx + 1
+        off = len(raw) - len(raw.lstrip())
+        if text.startswith("%%"):
+            if not text.startswith("%%{"):
+                said = text[2:].lstrip()
+                comments.append((lineno, off + len(text) - len(said), said))
+            continue
+        if idx < head or not text or read_line is None:
+            continue
+        if idx == head:
+            # `graph TD; a --> b` puts a statement on the type line.
+            rest = text[len(text.split()[0]):].strip().rstrip(";").strip()
+            if rest and not (family == "flowchart" and rest in _DIRECTIONS):
+                d.unread.append(lineno)
+            continue
+        if cur.until is not None:
+            if text == cur.until:
+                cur.until = None
+            continue
+        spans = read_line(d, cur, text, lineno)
+        if spans is None:
+            d.unread.append(lineno)
+        elif spans:
+            d.names[lineno] = [(a + off, b + off) for a, b in spans]
+    # A group left open: Mermaid does not draw the block.
+    d.unread = sorted({*d.unread, *(line for _gid, line in cur.stack)})
+    d.names_known = read_line is not None and not d.unread
+    _read_comments(d, comments)
+    d.problems.sort(key=lambda p: p["line"])
+    return d
+
+
+def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]]) -> None:
+    flow: Flow | None = None
+    declared: list[tuple[Group, list[str]]] = []
+    for lineno, off, text in comments:
+        if not _KEYWORD.match(text):
+            continue
+        m = _FLOW_LINE.match(text)
+        if m:
+            flow = Flow(name=m.group(1), line=lineno)
+            d.flows.append(flow)
+            continue
+        m = _STEP_LINE.match(text)
+        if m:
+            number, kind, src, dst, what = int(m.group(1)), m.group(2), m.group(3), m.group(4), m.group(5)
+            d.names.setdefault(lineno, []).extend((a + off, b + off) for a, b in (m.span(3), m.span(4)))
+            if flow is None:
+                d.problem(lineno, f"step {number} is not under a %% flow line")
+                continue
+            if kind is not None and kind not in STEP_KINDS:
+                d.problem(lineno, f'unknown step kind "{kind}" (use {", ".join(sorted(STEP_KINDS))})')
+                kind = None
+            expected = len(flow.steps) + 1
+            if number != expected:
+                d.problem(lineno, f'step {number} of flow "{flow.name}" should be step {expected}')
+            flow.steps.append(Step(number=number, source=src, target=dst, text=what.strip(),
+                                   line=lineno, kind=kind))
+            continue
+        m = _BASE_LINE.match(text)
+        if m:
+            if d.base is not None:
+                d.problem(lineno, "the diagram names a second base")
+            else:
+                d.base = m.group(1)
+            continue
+        m = _GROUP_LINE.match(text)
+        if m:
+            gid = m.group(1)
+            members = [x.strip() for x in m.group(3).split(",") if x.strip()]
+            bad = [x for x in members if not _NAME_RE.fullmatch(x)]
+            if bad or not members:
+                d.problem(lineno, f'could not read the members of group "{gid}"')
+                continue
+            at = m.start(3) + off
+            d.names.setdefault(lineno, []).extend(
+                [(m.start(1) + off, m.end(1) + off)]
+                + [(at + x.start(), at + x.end()) for x in _NAME_RE.finditer(m.group(3))])
+            if gid in d.groups or gid in d.boxes:
+                d.problem(lineno, f'"{gid}" is already a name in this diagram')
+                continue
+            group = Group(id=gid, label=m.group(2) or gid, line=lineno)
+            d.groups[gid] = group
+            declared.append((group, members))
+            continue
+        d.problem(lineno, f"could not read the line: %% {text}")
+    for group, members in declared:
+        for member in members:
+            if d.names_known and member not in d.boxes and member not in d.groups:
+                d.problem(group.line, f'group "{group.id}" names "{member}", which does not exist')
+                continue
+            group.members.append(member)
+            if member in d.groups and d.groups[member].parent is None and member != group.id:
+                d.groups[member].parent = group.id
+            elif member in d.boxes and d.boxes[member].group is None:
+                d.boxes[member].group = group.id
+    for group, _members in declared:
+        if _contains_itself(d, group.id):
+            d.problem(group.line, f'group "{group.id}" contains itself')
+    if not d.names_known:
+        return
+    linked = {(c.source, c.target) for c in d.connections}
+    for flow_ in d.flows:
+        for step in flow_.steps:
+            missing = [x for x in (step.source, step.target) if x not in d.boxes and x not in d.groups]
+            if missing:
+                d.problem(step.line, f'step {step.number} names "{missing[0]}", which does not exist')
+                continue
+            if (step.source, step.target) not in linked and (step.target, step.source) not in linked:
+                d.problem(step.line, f'step {step.number} goes from "{step.source}" to "{step.target}", '
+                                     "which are not connected")
+
+
+def _contains_itself(d: DiagramText, gid: str) -> bool:
+    seen: set[str] = set()
+    todo = list(d.groups[gid].members)
+    while todo:
+        cur = todo.pop()
+        if cur == gid:
+            return True
+        if cur in seen or cur not in d.groups:
+            continue
+        seen.add(cur)
+        todo.extend(d.groups[cur].members)
+    return False
+
+
 def diagram_problems(body: str | None) -> list[dict]:
-    """One `{block, lang, reason}` per diagram block that cannot be drawn, in body order."""
+    """One `{block, lang, reason}` per diagram block that cannot be drawn, in body order,
+    then one `{block, lang, reason, line}` per bad `%%` line of a block that can, where
+    `line` counts from 1 in the whole body."""
     out: list[dict] = []
     position = 0
     for fence in _fences(body or ""):
@@ -78,6 +624,10 @@ def diagram_problems(body: str | None) -> list[dict]:
                 reason = str(e)
         else:
             reason = _mermaid_problem(fence.inner)
+            if reason is None:
+                for p in read_diagram(fence.inner).problems:
+                    out.append({"block": position, "lang": fence.lang, "reason": p["reason"],
+                                "line": fence.start + 1 + p["line"]})
         if reason:
             out.append({"block": position, "lang": fence.lang, "reason": reason})
     return out

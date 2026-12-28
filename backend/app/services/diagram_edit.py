@@ -427,3 +427,32 @@ def _parse_edge(line: str) -> tuple[str, str | None, str] | None:
     if not _ID.fullmatch(right):
         return None
     return left, label, right
+
+
+# ---- line-stable edits of Mermaid text (GRPH-3237, PRD-157 "Diagram text") ----
+def rename_box(source: str, old: str, new: str) -> str:
+    """Rename one box (or group) id. Only the lines naming it change: its definition, its
+    connections, its `subgraph`/`class`/`style` lines and the `%%` flow steps and groups
+    that name it. Labels, edge text, class names and step text are left as written.
+
+    The places are the ones `read_diagram` read the name at, so nothing else is touched.
+    A diagram with a line it could not read is refused: the name may be on that line."""
+    from app.services.diagrams import _NAME_RE, read_diagram
+
+    if not _NAME_RE.fullmatch(new or ""):
+        raise DiagramError(f'"{new}" is not a box name')
+    known = read_diagram(source)
+    if known.unread:
+        raise DiagramError(f"line {known.unread[0]} of the diagram cannot be read, so a box cannot be renamed")
+    if old not in known.boxes and old not in known.groups:
+        raise DiagramError(f'"{old}" is not a box in this diagram')
+    if new != old and (new in known.boxes or new in known.groups):
+        raise DiagramError(f'"{new}" is already a name in this diagram')
+    lines = source.split("\n")
+    for lineno, spans in known.names.items():
+        line = lines[lineno - 1]
+        for start, end in sorted(spans, reverse=True):
+            if line[start:end] == old:
+                line = line[:start] + new + line[end:]
+        lines[lineno - 1] = line
+    return "\n".join(lines)
