@@ -232,8 +232,8 @@ def _was_cancelled(wf_run: dict, checks: list[dict]) -> bool:
 
     - cancelled jobs, and no job that failed before the cancel. A job that failed first is a
       real failure whatever the other jobs are called (GRPH-3232), and that run failed. A
-      failed job that started only after the last cancelled job ended is the gate reading the
-      cancel. A failed job with a time missing counts as having failed first. A job stopped by
+      failed job that started only after the first cancelled job ended is the gate reading
+      the cancel (GRPH-3234). A failed job with a time missing counts as having failed first. A job stopped by
       its own time limit reads the same as a cancel here; the newer run of the workflow then
       decides, as a re-run does;
     - when no job carries a time, a cancelled job still carrying its unexpanded matrix name:
@@ -253,7 +253,12 @@ def _was_cancelled(wf_run: dict, checks: list[dict]) -> bool:
     broke = [_when(c.get("completedAt")) for c in failed]
     if None in ended or None in began or None in broke:
         return False
-    return min(began) >= max(ended) and min(broke) > max(ended)
+    # GRPH-3234: no job is cancelled before the cancel, so it had come by the FIRST cancelled
+    # job's end, and after it only an `if: always()` job starts. Every job that started before
+    # the cancel, a real failure among them, started before that first end. The last
+    # cancelled job is no mark: one the gate does not wait for may still be stopping when the
+    # gate starts and fails.
+    return min(began) >= min(ended)
 
 
 def _cancelled_and_failed(checks: list[dict]) -> tuple[list[dict], list[dict]]:

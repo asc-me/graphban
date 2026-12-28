@@ -3130,7 +3130,8 @@ def _timed_jobs(run_id, rows):
     for name, conclusion, *times in rows:
         job = _job(run_id, conclusion=conclusion, name=name)
         for key, at in zip(("started_at", "completed_at"), times):
-            job[key] = f"2026-12-28T02:{44 + at // 60}:{at % 60:02d}Z"
+            if at is not None:
+                job[key] = f"2026-12-28T02:{44 + at // 60}:{at % 60:02d}Z"
         out.append(job)
     return out
 
@@ -3162,3 +3163,52 @@ def test_the_incident_waits_for_the_newer_run_and_is_green_when_it_passes(
     assert [pred["passed"] for pred in _pulled(db, item)] == ([True] if newer else [])
     if not newer:
         assert "still running" in _refusal(db, item)
+
+
+# ---- a job the gate does not wait for still stopping when the gate fails (GRPH-3234) ---------
+#
+# Sabotage: put `max(ended)` back for `min(ended)` in `_after_the_cancel`; the slow-stop
+# cases read red.
+
+#: Cancelled at :10. The gate waits for Unit and Lint, which stopped then; Security scans is
+#: not in its `needs` and took until :40 to stop, after the gate had started and failed.
+SLOW_STOP = [("Unit", "cancelled", 1, 10), ("Lint", "cancelled", 1, 10),
+             ("Security scans", "cancelled", 1, 40), ("CI", "failure", 12, 15)]
+#: The same slow stop beside a job that really failed. None of these may read as green.
+FAILED_BESIDE_SLOW_STOP = {
+    "before the cancel": [("Unit", "failure", 1, 5), *SLOW_STOP[1:]],
+    "running when the cancel came": [("Unit", "failure", 1, 12), *SLOW_STOP[1:]],
+    "ended after the slow stop": [("Unit", "failure", 1, 45), *SLOW_STOP[1:]],
+    "no start time": [("Unit", "failure", None, 5), *SLOW_STOP[1:]],
+}
+SLOW_STOP_RERUN = ["Unit", "Lint", "Security scans"]
+
+
+@ROUTES
+@pytest.mark.parametrize("old_conclusion", ["cancelled", "failure"])
+@pytest.mark.parametrize("newer", ["success", None], ids=["passed", "going"])
+def test_a_gate_that_failed_before_a_slow_job_stopped_waits_and_is_green_when_newer_passes(
+        db, monkeypatch, route, old_conclusion, newer):
+    item = _item(db, head=_sha(f"slow-stop-{route}-{old_conclusion}-{newer}"))
+    status = "completed" if newer else "in_progress"
+    _twice(monkeypatch, route, _attempt(1, conclusion=old_conclusion),
+           _attempt(2, status=status, conclusion=newer), _timed_jobs(1, SLOW_STOP),
+           [_job(2, name=n) for n in SLOW_STOP_RERUN]
+           + [_job(2, status=status, conclusion=newer)])
+    assert [pred["passed"] for pred in _pulled(db, item)] == ([True] if newer else [])
+    if not newer:
+        assert "still running" in _refusal(db, item)
+
+
+@ROUTES
+@pytest.mark.parametrize("old_conclusion", ["cancelled", "failure"])
+@pytest.mark.parametrize("shape", list(FAILED_BESIDE_SLOW_STOP))
+def test_a_real_failure_beside_a_slow_stopping_job_is_not_green(
+        db, monkeypatch, route, old_conclusion, shape):
+    item = _item(db, head=_sha(f"slow-stop-failed-{route}-{old_conclusion}-{shape}"))
+    _twice(monkeypatch, route, _attempt(1, conclusion=old_conclusion), _attempt(2),
+           _timed_jobs(1, FAILED_BESIDE_SLOW_STOP[shape]),
+           [_job(2, name=n) for n in SLOW_STOP_RERUN] + [_job(2)])
+    [pred] = _pulled(db, item)
+    assert pred["passed"] is False
+    assert "Unit (failure)" in pred["detail"]
