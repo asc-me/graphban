@@ -39,6 +39,7 @@ RACED = {
     "services/bench.py": "test_a_task_outcome_locks_the_request_it_settles",
     "services/items.py": "test_sign_off_and_receipt_delivery_lock_the_same_review",
     "services/rulings.py": "test_recording_an_arbiter_try_locks_the_wait_it_writes",
+    "services/registration.py": "test_two_first_registration_ids_agree_on_the_locked_row",
 }
 
 postgres_only = pytest.mark.skipif(
@@ -481,3 +482,60 @@ def test_a_skip_with_a_stale_load_keeps_a_concurrent_outcome(org):
         tasks = s.get(BenchRequest, rid).pairs[0]["tasks"]
     assert [(t["task_id"], t["state"], t["outcome"]) for t in tasks] == [
         ("t1", "done", "check_red"), ("t2", "skipped", "")]
+
+
+@postgres_only
+def test_two_first_registration_ids_agree_on_the_locked_row(org):
+    """GRPH-3233: a link row with no id yet, and two sessions that each want to mint one.
+
+    Blocking alone proves nothing here: without the lock the second session still waits, on its
+    own UPDATE, and then answers an id that overwrote the first. So the claim is the ANSWER. The
+    first session mints and holds its transaction open; the second has to wait and then return
+    that same id.
+    """
+    import threading
+    import time
+
+    from app.models import SyncLink
+    from app.services import registration
+
+    with SessionLocal() as s:
+        s.add(SyncLink(id="instance", org="acme"))
+        s.commit()
+
+    out: list = []
+    pid: list = []
+
+    def second():
+        try:
+            with SessionLocal() as s:
+                pid.append(s.scalar(text("SELECT pg_backend_pid()")))
+                out.append(registration.deployment_id(s))
+                s.commit()
+        except Exception as e:  # noqa: BLE001 — the failure is what the test reports
+            out.append(e)
+
+    first = SessionLocal()
+    thread = threading.Thread(target=second)
+    try:
+        minted = registration.deployment_id(first)  # flushed, not committed
+        thread.start()
+        waiting = False
+        deadline = time.monotonic() + 15
+        while not waiting and not out and time.monotonic() < deadline:
+            if pid:
+                with SessionLocal() as s:
+                    waiting = s.scalar(text(
+                        "SELECT cardinality(pg_blocking_pids(:p)) > 0"), {"p": pid[0]})
+            time.sleep(0.02)
+        assert waiting, f"the second session never waited for the first: {out}"
+        first.commit()
+        thread.join(15)
+    finally:
+        first.rollback()
+        first.close()
+        if thread.ident:
+            thread.join(15)
+    assert out == [minted]
+    with SessionLocal() as s:
+        assert s.get(SyncLink, "instance").instance_id == minted
