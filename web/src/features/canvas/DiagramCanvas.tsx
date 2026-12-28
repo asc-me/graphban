@@ -150,8 +150,21 @@ export function DiagramCanvas({
   const [revealId, setRevealId] = React.useState<string | null>(null);
   const [full, setFull] = React.useState(false);
   const rootRef = React.useRef<HTMLDivElement | null>(null);
+  const pointerInside = React.useRef(false);
   const ids = React.useMemo(() => findIds(diagram), [diagram]);
-  const find = useGraphFind(ids, (id) => findText(diagram, id));
+  // A document draws one canvas per diagram, so `/` goes to the canvas the reader is on:
+  // the one that holds the pointer or the focus, or the one in full screen.
+  const find = useGraphFind(ids, (id) => findText(diagram, id), {
+    answers: () => {
+      const root = rootRef.current;
+      if (!root) return false;
+      return (
+        pointerInside.current ||
+        root.contains(document.activeElement) ||
+        document.fullscreenElement === root
+      );
+    },
+  });
 
   React.useEffect(() => {
     setClosed(new Set());
@@ -226,12 +239,9 @@ export function DiagramCanvas({
     setRevealId(id);
     find.clear();
   };
-  const fitAll = () => {
-    view.fitTo([
-      { x: 0, y: 0 },
-      { x: width, y: height },
-    ]);
-  };
+  // The viewBox is the layout's own size and the layout carries its own margin, so the whole
+  // diagram fits at the view the canvas opens with. `fitTo` would pad it again and shrink it.
+  const fitAll = view.reset;
   const zoomBy = (factor: number) => {
     view.setViewport((current) => zoomAbout(current, factor, width / 2, height / 2));
   };
@@ -250,6 +260,12 @@ export function DiagramCanvas({
     <div
       ref={rootRef}
       data-testid="diagram-canvas"
+      onPointerEnter={() => {
+        pointerInside.current = true;
+      }}
+      onPointerLeave={() => {
+        pointerInside.current = false;
+      }}
       className={
         full
           ? "flex h-screen flex-col overflow-hidden bg-surface-2"
