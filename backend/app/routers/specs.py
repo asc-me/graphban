@@ -15,6 +15,7 @@ from app.models import DesignSet, User
 from app.security import authz
 from app.security.deps import get_current_user
 from app.services import design_sets as design_svc
+from app.services import documents as docs_svc
 from app.services import specs as specs_svc
 
 router = APIRouter(prefix="/specs", tags=["specs"])
@@ -44,8 +45,9 @@ def _person(user: User) -> str:
 @router.get("/library")
 def library(project_id: str, db: Session = Depends(get_db),
             user: User = Depends(get_current_user)):
-    """One list: PRDs, the preamble or null, design-set documents, and `documents_other`
-    (reference documents and live-link contracts). No bodies.
+    """One list: PRDs, the preamble or null, design-set documents, `documents_other`
+    (reference documents and live-link contracts), and `ideas` (system specs with no PRD).
+    No bodies.
 
     The text filter on the Specs page is not this endpoint. `conflict_ids` counts rows
     whose sync state is conflict, not a failed export and not a file that could not be read.
@@ -89,11 +91,29 @@ def get_preamble(project_id: str, db: Session = Depends(get_db),
 @router.get("/documents/{doc_id}")
 def get_reference_document(doc_id: str, project_id: str, db: Session = Depends(get_db),
                            user: User = Depends(get_current_user)):
-    """One reference document for the reader: `body_state`, the body when it hashes to its
-    row (null otherwise, never an empty string), the row's sections, and the versions of its
-    title. Read-only. 404 for an id that is not a reference document of this project."""
+    """One reference document or system-spec idea for the reader: `body_state`, the body
+    when it hashes to its row (null otherwise, never an empty string), the row's sections,
+    and the versions of its title or slug. Read-only. 404 for an id that is not a reference
+    document or idea of this project."""
     authz.require_readable(db, user.id, project_id)
     return _call(specs_svc.reference_view, db, project_id, doc_id)
+
+
+class IdeaIn(BaseModel):
+    project_id: str
+    slug: str
+    title: str
+    body: str
+
+
+@router.put("/ideas")
+def put_idea(body: IdeaIn, db: Session = Depends(get_db),
+             user: User = Depends(get_current_user)):
+    """Create or edit a system-spec idea as the signed-in person. No PRD."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(docs_svc.put_document, db, project_id=body.project_id, kind="system_spec",
+                 body=body.body, prd_id=None, title=body.title, slug=body.slug,
+                 created_by=f"user:{user.id}")
 
 
 class PreambleIn(BaseModel):

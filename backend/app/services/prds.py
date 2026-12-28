@@ -16489,14 +16489,16 @@ def _resolve_item(db: Session, project_id: str, item_id: str) -> tuple[str, str]
     return ("resolved", "") if item is not None else ("unresolved", "no such item")
 
 
-def _resolve_doc(db: Session, project_id: str, doc_id: str) -> tuple[str, str]:
+def _resolve_doc(db: Session, project_id: str, doc_id: str) -> tuple[str, str, str]:
+    """Resolve `@doc:<id>`. A system-spec idea resolves and is labeled `idea` (GRPH-3257)."""
     from app.models import Document
 
     doc = db.get(Document, doc_id)
     if doc is None or doc.project_id != project_id or doc.kind not in (
-            "reference", "preamble", "contract"):
-        return "unresolved", "no such document"
-    return "resolved", ""
+            "reference", "preamble", "contract", "system_spec"):
+        return "unresolved", "no such document", ""
+    label = "idea" if doc.kind == "system_spec" else ""
+    return "resolved", "", label
 
 
 def _resolve_prd(db: Session, project_id: str, prd_id: str, heading: str) -> tuple[str, str]:
@@ -16568,15 +16570,19 @@ def resolve_diagram_citations(db: Session, project_id: str, tokens: list[str]) -
     An item or a code path that exists only in another project is `no such item`
     / `not in the code graph`, the same as one that does not exist.
     """
-    cache: dict[str, tuple[str, str]] = {}
+    cache: dict[str, tuple[str, str, str]] = {}
     rows: list[dict] = []
     for raw in tokens:
         token = raw.strip() if isinstance(raw, str) else ""
         if token in cache:
-            status, reason = cache[token]
-            rows.append(_citation(token, status, reason))
+            status, reason, label = cache[token]
+            row = _citation(token, status, reason)
+            if label:
+                row["label"] = label
+            rows.append(row)
             continue
         parsed = parse_diagram_citation(token)
+        label = ""
         if parsed is None:
             status, reason = "unresolved", "not a citation"
         else:
@@ -16588,9 +16594,12 @@ def resolve_diagram_citations(db: Session, project_id: str, tokens: list[str]) -
             elif kind == "prd":
                 status, reason = _resolve_prd(db, project_id, ref, heading)
             elif kind == "doc":
-                status, reason = _resolve_doc(db, project_id, ref)
+                status, reason, label = _resolve_doc(db, project_id, ref)
             else:
                 status, reason = _resolve_stack(db, project_id, ref)
-        cache[token] = (status, reason)
-        rows.append(_citation(token, status, reason))
+        cache[token] = (status, reason, label)
+        row = _citation(token, status, reason)
+        if label:
+            row["label"] = label
+        rows.append(row)
     return {"citations": rows}

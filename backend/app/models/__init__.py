@@ -5633,10 +5633,15 @@ class Document(Base):
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
-    # preamble | set_constraints | design_prompt | design_review | canvas | reference (services/documents.py)
+    # preamble | set_constraints | design_prompt | design_review | canvas | reference
+    # | system_spec (services/documents.py). A `system_spec` with no PRD is an idea.
     kind: Mapped[str] = mapped_column(String)
     title: Mapped[str] = mapped_column(String, default="", server_default="")
+    # Unique in the project for a `system_spec` (`auth-flow`). Empty for every other kind.
+    # Also stored in `screen` so the existing identity unique constraint versions by slug.
+    slug: Mapped[str] = mapped_column(String, default="", server_default="")
     # The PRD that owns the design set (or, for a preamble, the visual system).
+    # Null on a `system_spec` idea: it is not linked to a PRD.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # A `reference` document may also link to an item (GRPH-1495); empty for every other kind.
     item_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)

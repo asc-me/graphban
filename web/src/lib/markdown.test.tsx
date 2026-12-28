@@ -1122,6 +1122,18 @@ describe("GRPH-3003 citations in every body", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(resolve).toHaveBeenCalledTimes(1);
   });
+
+  it("labels a resolved idea citation as Idea (GRPH-3257)", async () => {
+    vi.spyOn(api, "projects").mockResolvedValue([PROJECT]);
+    vi.spyOn(api, "resolveDiagramCitations").mockResolvedValue({
+      citations: [{ token: "@doc:DOC-idea", status: "resolved", reason: "", label: "idea" }],
+    });
+    const { container } = renderDocument("See @doc:DOC-idea.");
+    await waitFor(() =>
+      expect(container.querySelector('a[data-citation="@doc:DOC-idea"]')!.getAttribute("data-citation-state")).toBe("resolved"),
+    );
+    expect(screen.getByTestId("citation-idea-label")).toHaveTextContent("Idea");
+  });
 });
 
 describe("GRPH-3237 a diagram the canvas cannot read", () => {

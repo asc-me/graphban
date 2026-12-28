@@ -45,7 +45,7 @@ import { DiagramTextSlot } from "./DiagramTextEditor";
  * `baseline` on a hash, nowhere else. Every other state word is readable as a word.
  */
 
-export type SpecKind = "PRD" | "Preamble" | "Set constraints" | "Reference" | "Contract";
+export type SpecKind = "PRD" | "Preamble" | "Set constraints" | "Reference" | "Contract" | "Idea";
 
 /** The reader header: names the document kind; Back returns to Specs. */
 export function ReaderHeader({ kind, children }: { kind: SpecKind; children?: React.ReactNode }) {
@@ -412,6 +412,7 @@ export function ReferenceReaderView() {
   useOpenAtHeading(!!doc && tab === "preview");
 
   if (isLoading || !activeId) return <div className="flex h-full items-center justify-center text-[13px] text-muted">Loading…</div>;
+  const idea = doc?.kind === "system_spec";
   if (!doc) {
     return <NotFound kind="Reference" what={error && !isNotFound(error) ? `Reference document ${docId} could not be read (${errText(error)}); it` : `Reference document ${docId}`} />;
   }
@@ -419,15 +420,15 @@ export function ReferenceReaderView() {
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="reference-reader">
-      <ReaderHeader kind="Reference">
-        <span className="min-w-0 flex-1 truncate text-[15px] font-semibold">{doc.title || "Reference document"}</span>
+      <ReaderHeader kind={idea ? "Idea" : "Reference"}>
+        <span className="min-w-0 flex-1 truncate text-[15px] font-semibold">{doc.title || (idea ? "Idea" : "Reference document")}</span>
         <span className="rounded-md bg-surface-4 px-2 py-1 font-mono text-[10px] text-muted-2" data-testid="reference-version">
           v{doc.version}
         </span>
         <HashChip label="hash" hash={doc.content_hash} />
       </ReaderHeader>
       <div className="flex flex-none items-center gap-3 border-b border-line px-5 py-2 text-small text-muted">
-        <span data-testid="reference-note">Read-only. A reference document is context for a spec and is never the spec.</span>
+        <span data-testid="reference-note">{idea ? "Idea. Agents never build from an idea." : "Read-only. A reference document is context for a spec and is never the spec."}</span>
         {newest && newest.id !== doc.id && (
           <span data-testid="reference-older">This is v{doc.version}. The newest version is v{newest.version}.</span>
         )}

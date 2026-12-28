@@ -11,10 +11,14 @@ Ledger rows for the non-PRD governing documents. A PRD stays a PRD: the index re
 | canvas          | never (blob only)                 | design-set operations     |
 | reference       | only with `include_reference`     | a person or an agent key  |
 | contract        | never (stored, not embedded)      | `put_contract`            |
+| system_spec     | never while it is an idea         | a person or an agent key  |
 
 A `reference` row (GRPH-1495) is a review, analysis or audit. It is never governing: default
 search excludes it and says so, and an opted-in hit carries `kind: "reference"`. A new body for
 the same title is a new version; older versions stay readable through `get_document`.
+
+A `system_spec` with no PRD is an idea (GRPH-3257, P156). Anyone who can write to the project,
+person or agent, can create and change one. It governs nothing. Identity is the slug.
 
 Absence is never reported as clean: an empty default search says drafts were excluded.
 """
@@ -37,10 +41,10 @@ from app.services import spec_alignment
 from app.spec_store import Unreadable
 
 KINDS = ("preamble", "set_constraints", "design_prompt", "design_review", "canvas", "reference",
-         "contract")
+         "contract", "system_spec")
 # Only these may be written through `put_document`; the rest belong to the design-set
 # operations, so a general ingest can never mint a governing prompt or review.
-PUT_KINDS = ("preamble", "reference")
+PUT_KINDS = ("preamble", "reference", "system_spec")
 # Nothing is accepted by a person any more (GRPH-1368). A non-PRD document is searchable only
 # when `spec_alignment` says its set (or it) is approved to build.
 ACCEPT_GATED: tuple[str, ...] = ()
@@ -51,6 +55,13 @@ NEVER_INDEXED = ("canvas", "preamble", "set_constraints", "contract")
 CONTRACT = "contract"
 # Chunked and searchable, but only on request and never as the spec.
 REFERENCE = "reference"
+# A system spec (P156). With no PRD it is an idea: never governing, never handed to a builder.
+SYSTEM_SPEC = "system_spec"
+IDEA = "idea"
+# `auth-flow`: lowercase letters, digits, hyphens; no leading, trailing or doubled hyphen.
+_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+# Rows whose chunks stay readable after `governing` is cleared, like a reference.
+_KEPT_TEXT = (REFERENCE, SYSTEM_SPEC)
 BLOB_STATUSES = ("none", "pending", "stored")
 # Bumped when chunking changes. Stored on every chunk; re-extraction is explicit.
 EXTRACTOR_VERSION = "1"
@@ -277,6 +288,55 @@ def put_reference(
     return to_dict(doc)
 
 
+def put_idea(
+    db: Session, *, project_id: str, body: str, title: str, slug: str,
+    prd_id: str | None = None, created_by: str = "",
+) -> dict:
+    """Create or edit a system-spec idea: no PRD, never governing (GRPH-3257).
+
+    Same slug in the project is the next version when the text changed; the same text is
+    not a new version. Linking to a PRD is a later write.
+    """
+    if prd_id:
+        raise errors.Validation(
+            "an idea is not linked to a PRD",
+            hint="omit prd_id; linking an idea to a PRD is a later write")
+    if not created_by:
+        raise errors.Validation("an idea needs a writer")
+    slug = (slug or "").strip()
+    title = (title or "").strip()
+    if not slug or not _SLUG.match(slug):
+        raise errors.Validation(
+            f"slug is not a spec slug: {slug!r}",
+            hint="lowercase letters, digits and hyphens, e.g. auth-flow")
+    if not title:
+        raise errors.Validation("title is empty", hint="an idea is listed by title")
+    if not (body or "").strip():
+        raise errors.Validation("body is empty", hint="an idea needs text")
+    digest = content_hash(body)
+    rows = list(db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == SYSTEM_SPEC,
+        Document.slug == slug).order_by(Document.version)))
+    current = rows[-1] if rows else None
+    if current is not None and current.prd_id:
+        raise errors.Validation(
+            f"{slug} is linked to a PRD",
+            hint="an idea has no PRD; unlink it before editing it as an idea")
+    if current is not None and current.content_hash == digest and current.title == title:
+        return to_dict(current)
+    doc = Document(
+        id=new_id(), project_id=project_id, kind=SYSTEM_SPEC, title=title, slug=slug,
+        screen=slug, prd_id=None, version=(current.version + 1) if current else 1,
+        status=IDEA, content_hash=digest, governing=False, created_by=created_by)
+    _chunk(doc, body)
+    for c in doc.chunks:
+        c.governing = False
+    db.add(doc)
+    citations_svc.record_document(db, doc)
+    db.commit()
+    return to_dict(doc)
+
+
 def references_for(db: Session, *, prd_id: str | None = None, item_id: str | None = None) -> list[dict]:
     """Latest version of each reference document linked to a PRD or item: id and title only."""
     col = Document.prd_id if prd_id else Document.item_id
@@ -290,19 +350,19 @@ def references_for(db: Session, *, prd_id: str | None = None, item_id: str | Non
 
 def put_document(
     db: Session, *, project_id: str, kind: str, body: str, prd_id: str | None,
-    title: str = "", created_by: str = "", item_id: str | None = None,
+    title: str = "", created_by: str = "", item_id: str | None = None, slug: str = "",
 ) -> dict:
-    """Write a preamble or reference row. The reply carries `diagram_problems` and
-    `unresolved_citations` for the body (GRPH-3011): always present, empty when the body was
-    checked and nothing was found, and never a reason to refuse the write."""
+    """Write a preamble, reference, or system-spec idea. The reply carries `diagram_problems`
+    and `unresolved_citations` for the body (GRPH-3011): always present, empty when the body
+    was checked and nothing was found, and never a reason to refuse the write."""
     out = _put_document_row(db, project_id=project_id, kind=kind, body=body, prd_id=prd_id,
-                            title=title, created_by=created_by, item_id=item_id)
+                            title=title, created_by=created_by, item_id=item_id, slug=slug)
     return out | citations_svc.write_feedback(db, project_id, body)
 
 
 def _put_document_row(
     db: Session, *, project_id: str, kind: str, body: str, prd_id: str | None,
-    title: str = "", created_by: str = "", item_id: str | None = None,
+    title: str = "", created_by: str = "", item_id: str | None = None, slug: str = "",
 ) -> dict:
     if kind not in KINDS:
         raise errors.Validation(f"unknown kind {kind!r}", hint=f"one of {', '.join(KINDS)}")
@@ -311,6 +371,9 @@ def _put_document_row(
             raise errors.Validation("a reference document needs a writer")
         return put_reference(db, project_id=project_id, body=body, title=title, prd_id=prd_id,
                              item_id=item_id, created_by=created_by)
+    if kind == SYSTEM_SPEC:
+        return put_idea(db, project_id=project_id, body=body, title=title, slug=slug,
+                        prd_id=prd_id, created_by=created_by)
     if kind not in PUT_KINDS:
         hint = "prompt, constraint, review and canvas rows come from the design-set operations"
         if kind == CONTRACT:
@@ -375,7 +438,7 @@ def body_text(doc: Document) -> str:
     """
     parts = []
     for c in sorted(doc.chunks, key=lambda c: c.ordinal):
-        if not (c.governing or doc.kind == REFERENCE):
+        if not (c.governing or doc.kind in _KEPT_TEXT):
             continue
         parts.append(f"## {c.heading}\n{c.text}" if c.heading else c.text)
     return "\n\n".join(parts)
@@ -420,13 +483,13 @@ def write_contract_version(
 def to_dict(doc: Document) -> dict:
     out = {
         "id": doc.id, "project_id": doc.project_id, "kind": doc.kind, "title": doc.title,
-        "prd_id": doc.prd_id, "item_id": doc.item_id, "prd_hash": doc.prd_hash, "set_id": doc.set_id,
-        "screen": doc.screen, "version": doc.version, "status": doc.status,
+        "slug": doc.slug, "prd_id": doc.prd_id, "item_id": doc.item_id, "prd_hash": doc.prd_hash,
+        "set_id": doc.set_id, "screen": doc.screen, "version": doc.version, "status": doc.status,
         "content_hash": doc.content_hash, "governing": doc.governing,
         "accepted": doc.accepted, "blob_status": doc.blob_status,
         "chunks": [{"heading": c.heading, "text": c.text, "content_hash": c.content_hash,
                     "extractor_version": c.extractor_version}
-                   for c in doc.chunks if c.governing or doc.kind == REFERENCE],
+                   for c in doc.chunks if c.governing or doc.kind in _KEPT_TEXT],
     }
     if doc.stale_reason:
         out["stale_reason"] = doc.stale_reason

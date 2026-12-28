@@ -134,7 +134,7 @@ resolves every citation in a document.
 | `@prd:<id>` | `@prd:GRPH-P1` | A whole PRD |
 | `@prd:<id>#<section>` | `@prd:GRPH-P1#Goals` | One section, checked against the approved baseline |
 | `@stack:` | `@stack:api` | A stack component |
-| `@doc:<id>` | `@doc:DOC-7` | A reference document, the preamble or a contract, at its newest version |
+| `@doc:<id>` | `@doc:DOC-7` | A reference document, the preamble, a contract, or a system-spec idea, at its newest version. An idea's citation is labeled as an idea |
 
 A web link is `[text](https://example.com)` and opens in a new tab. Only `http` and `https`
 addresses are links; any other scheme is drawn as plain text.

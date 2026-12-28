@@ -9,6 +9,7 @@ import { useProjectCtx } from "@/features/ProjectContext";
 import type {
   SpecLibrary,
   SpecLibraryDocument,
+  SpecLibraryIdea,
   SpecLibraryOtherDocument,
   SpecLibraryPrd,
   SpecScreen,
@@ -39,6 +40,9 @@ import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
  * its count, and open in the Spec reader. A PRD row with reference documents says how many.
  *
  * GRPH-3000: the search box under the filter searches the text of specs (`SpecSearch`).
+ *
+ * GRPH-3257: ideas (system specs with no PRD) list under their own heading, apart from
+ * system specs. Agents never build from an idea.
  */
 
 /** The selected row's highlight. Shared by every row so the panel's subject is never in doubt. */
@@ -156,12 +160,13 @@ export function SpecsLibraryView() {
     data.prds.length === 0 &&
     data.preamble == null &&
     data.documents.length === 0 &&
-    (data.documents_other ?? []).length === 0
+    (data.documents_other ?? []).length === 0 &&
+    (data.ideas ?? []).length === 0
   ) {
     body = (
       <PlannerEmpty
         title="No specs yet"
-        description="PRDs, the preamble, design-set documents, reference documents and contracts will list here."
+        description="PRDs, the preamble, design-set documents, ideas, reference documents and contracts will list here."
         action={
           <Link to="/prds/new" className={cn(buttonVariants({ size: "sm" }))}>
             New PRD
@@ -188,7 +193,7 @@ export function SpecsLibraryView() {
     <div className="flex h-full min-h-0 flex-col overflow-y-auto" data-testid="specs-library">
       <PlaceHeader
         viewName="Specs"
-        purpose="PRDs, the preamble, design-set documents, reference documents and contracts. The filter narrows this list by id and title; the status chips narrow the PRDs; the search box searches their text."
+        purpose="PRDs, the preamble, design-set documents, ideas, reference documents and contracts. The filter narrows this list by id and title; the status chips narrow the PRDs; the search box searches their text."
         action={
           <div className="flex items-center gap-3">
             {data && (
@@ -278,6 +283,7 @@ function LibraryBody({
     (d) => d.kind === "screen" && hit(q, d.title, [d.set_id, d.prd_id, d.screen]),
   );
   const others = data.documents_other ?? [];
+  const ideas = (data.ideas ?? []).filter((d) => hit(q, d.title, [d.id, d.slug]));
   const references = others.filter((d) => d.kind === "reference" && hit(q, d.title, [d.id, d.prd_id ?? ""]));
   const contracts = others.filter(
     (d) => d.kind === "contract" && hit(q, d.title, [d.id, d.link_id, d.from_project_id, d.to_project_id]),
@@ -293,6 +299,7 @@ function LibraryBody({
     prds.length > 0 ||
     constraints.length > 0 ||
     screens.length > 0 ||
+    ideas.length > 0 ||
     references.length > 0 ||
     contracts.length > 0;
 
@@ -389,6 +396,17 @@ function LibraryBody({
                     pressed={selected?.kind === "screen" && selected.setId === d.set_id && selected.screen === d.screen}
                     onSelect={() => onSelect({ kind: "screen", setId: d.set_id, screen: d.screen })}
                   />
+                </li>
+              ))}
+            </ul>
+          </Group>
+        )}
+        {ideas.length > 0 && (
+          <Group heading="Ideas" count={ideas.length}>
+            <ul className="space-y-1.5">
+              {ideas.map((d) => (
+                <li key={d.id}>
+                  <IdeaRow doc={d} />
                 </li>
               ))}
             </ul>
@@ -675,6 +693,23 @@ function DocRow({ doc, pressed, onSelect }: { doc: SpecLibraryDocument; pressed:
       <span className="font-mono text-[10.5px] text-muted">{word}</span>
       {doc.hash ? <HashChip label="hash" hash={doc.hash} /> : <span className="font-mono text-[10.5px] text-faint">no hash yet</span>}
     </RowButton>
+  );
+}
+
+/** An idea: dashed outline and the word Idea, so it is never read as a spec (GRPH-3257). */
+function IdeaRow({ doc }: { doc: SpecLibraryIdea }) {
+  return (
+    <Link
+      to={`/prds/documents/${encodeURIComponent(doc.id)}`}
+      data-testid={`spec-row-idea-${doc.slug}`}
+      className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-[12px] border border-dashed border-control bg-surface-2 px-3 py-2 text-left hover:border-control-hover"
+    >
+      <span className="font-mono text-[10px] uppercase tracking-wide text-muted">Idea</span>
+      <Id title={doc.slug} />
+      <Title>{doc.title}</Title>
+      <span className="font-mono text-[10px] text-muted-2">v{doc.version}</span>
+      <HashChip label="hash" hash={doc.content_hash} />
+    </Link>
   );
 }
 
