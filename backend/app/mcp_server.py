@@ -2985,8 +2985,11 @@ _FILTER_READS = frozenset({
 #: and `blocked_by` from that same one context, and no brief. `statuses` is the list
 #: of item statuses that read may name. Both are filters, so an unknown value is
 #: refused rather than dropped.
+#: `merge_unrecorded: true` and `branch` (GRPH-3228) are the merger's two reads: the items
+#: whose merge is not recorded or whose backport is outstanding, and the items on one branch.
 _SEARCH_WAIT_ARGS = frozenset({
-    "line_id", "scopes", "cross_project_waits", "hold", "statuses"})
+    "line_id", "scopes", "cross_project_waits", "hold", "statuses", "merge_unrecorded",
+    "branch"})
 
 
 def _known_args(name: str, props: dict) -> set[str]:
@@ -4558,6 +4561,17 @@ def tool_update_item(call: ToolCall) -> Any:
     return out
 
 
+def _merge_filters(args: dict) -> dict:
+    """`search_items`' `branch` and `merge_unrecorded`, or a refusal (GRPH-3228). A value that
+    cannot filter is refused: dropped, the caller would read the whole page as the match."""
+    branch, unrecorded = args.get("branch"), args.get("merge_unrecorded")
+    if branch is not None and not (isinstance(branch, str) and branch.strip()):
+        raise errors.Validation("branch must be a non-empty branch name")
+    if unrecorded is not None and not isinstance(unrecorded, bool):
+        raise errors.Validation("merge_unrecorded must be true or false")
+    return {"branch": branch, "merge_unrecorded": bool(unrecorded)}
+
+
 def tool_search_items(call: ToolCall) -> Any:
     db, args, readable, pid = call.db, call.args, call.readable, call.pid
     # GRPH-2614. `scopes` is a drain record. When it is present, `prd_id` and
@@ -4582,6 +4596,7 @@ def tool_search_items(call: ToolCall) -> Any:
         db, args.get("query", ""), status=args.get("status"), project_id=pid,
         tags=args.get("tags"), limit=10_000, prd_id=stored_prd,
         line_id=stored_line, scopes_union=scope, statuses=open_statuses, light=True,
+        **_merge_filters(args),
     )
     hold, lean = bool(args.get("hold")), not _full(args)
     fields = HOLD_FIELDS if hold else (LEAN_FIELDS if lean else None)

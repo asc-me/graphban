@@ -12,7 +12,7 @@ import time
 from contextlib import contextmanager
 from datetime import timedelta, timezone
 
-from sqlalchemy import delete, func, inspect as sa_inspect, or_, select, update
+from sqlalchemy import delete, func, inspect as sa_inspect, or_, select, text as sql_text, update
 from sqlalchemy.orm import Session, defer, selectinload
 
 from app.config import settings
@@ -4571,6 +4571,48 @@ def reorder_items(db: Session, ordered_ids: list[str]) -> list[Item]:
     return list_items(db)
 
 
+#: GRPH-3228. "This row's evidence holds the gbfleet Merger's receipt": the SQL twin of the
+#: first half of `fleet.merge_landed`, so asking it does not carry the evidence out of the
+#: database. It may only err towards NOT recorded: a row it misses is one the merger reads and
+#: settles itself, and a row it wrongly claims is work that never lands.
+_RECORDED_SQLITE = """EXISTS (
+    SELECT 1 FROM json_each(
+        CASE WHEN json_valid(items.evidence) THEN items.evidence ELSE '[]' END) AS e
+    WHERE CASE WHEN e.type = 'object' THEN
+        json_extract(e.value, '$.kind') = 'url'
+        AND substr(json_extract(e.value, '$.detail'), 1, length(:prefix)) = :prefix
+        AND trim(coalesce(json_extract(e.value, '$.commit'), '')) <> ''
+    ELSE 0 END)"""
+#: Matched on each entry's text and not with `->>`: Postgres refuses to decode a string that
+#: holds a NUL or half a surrogate pair, evidence can hold either, and one such row would fail
+#: every look. A quote inside a string is stored escaped, so `"detail": "…` is only ever a key
+#: and its value, never prose quoting one.
+_RECORDED_POSTGRES = """EXISTS (
+    SELECT 1 FROM json_array_elements(
+        CASE WHEN json_typeof(items.evidence) = 'array' THEN items.evidence
+             ELSE CAST('[]' AS json) END) AS e(value)
+    WHERE strpos(CAST(e.value AS text), :kind) > 0
+      AND strpos(CAST(e.value AS text), :detail) > 0
+      AND CAST(e.value AS text) ~ :commit)"""
+
+
+def _merge_recorded_clause(db: Session):
+    from app.services import fleet as fleet_svc  # local: fleet imports this module
+
+    prefix = fleet_svc.MERGE_RECEIPT_PREFIX
+    if db.get_bind().dialect.name == "sqlite":
+        return sql_text(_RECORDED_SQLITE).bindparams(prefix=prefix)
+    return sql_text(_RECORDED_POSTGRES).bindparams(
+        kind='"kind": "url"', detail=f'"detail": "{prefix}', commit='"commit": "[0-9A-Za-z]')
+
+
+def _backport_outstanding(tags, backport) -> bool:
+    """Marked for `stable` and not recorded there: the merger still has a cherry-pick to open.
+    The same rule as gbfleet's `propose.backport_outstanding`."""
+    column = backport if isinstance(backport, dict) else {}
+    return (_tags_carry_backport(tags) or bool(column)) and column.get("state") != "on_stable"
+
+
 def search_items(
     db: Session,
     query: str = "",
@@ -4583,7 +4625,12 @@ def search_items(
     scopes_union: tuple[list[str], list[str]] | None = None,
     statuses: tuple[str, ...] | None = None,
     light: bool = False,
+    branch: str | None = None,
+    merge_unrecorded: bool = False,
 ) -> list[Item]:
+    # `merge_unrecorded` keeps the rows a merger still has work on: no merge receipt yet, or a
+    # backport not on `stable` (GRPH-3228). `branch` is an exact match on the item's branch.
+    #
     # `light` leaves out the bodies the match does not read; the caller hands the rows it will
     # render to `load_whole` (GRPH-2972). Evidence is never matched on and is most of a row.
     #
@@ -4617,6 +4664,14 @@ def search_items(
         stmt = stmt.where(Item.line_id == line_id)
     elif prd_id:
         stmt = stmt.where(Item.prd_id == prd_id)
+    if branch:
+        stmt = stmt.where(Item.branch == branch)
+    if merge_unrecorded:
+        recorded = db.execute(stmt.with_only_columns(Item.id, Item.tags, Item.backport)
+                              .where(_merge_recorded_clause(db)))
+        settled = [iid for iid, item_tags, backport in recorded
+                   if not _backport_outstanding(item_tags, backport)]
+        stmt = stmt.where(Item.id.not_in(settled))
     q = query.lower().strip()
     if light:
         stmt = stmt.options(defer(Item.evidence), defer(Item.bounce_reason),

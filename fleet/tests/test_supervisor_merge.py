@@ -20,9 +20,11 @@ from gbfleet import observe
 from gbfleet import propose as propose_mod
 from gbfleet import until as until_mod
 from gbfleet import until_delegate
+from gbfleet.client import ToolFailed
+from gbfleet.supervisor import Merger, Wave
 from gbfleet.until import run
 
-from tests.test_merge_after_sign_off import _done_item, _only_gh, _server
+from tests.test_merge_after_sign_off import _Ledger, _done_item, _only_gh, _server
 from tests.test_propose import MERGE_OID, REVIEWED, _Forge, _opened
 from tests.test_supervisor import _factory
 
@@ -147,3 +149,130 @@ def test_a_head_that_moves_while_marked_ready_is_not_merged(forge):
     assert not got.ok and not got.skipped, got
     assert "moved" in got.reason
     assert "pr merge" not in [" ".join(c[1:3]) for c in gh.calls]
+
+
+# ---- GRPH-3228: the done listing asks for unrecorded merges only ------------------------------
+
+RECEIPT = {"kind": "url", "detail": "merged by gbfleet: squash of #1 landed as cccccccccccc",
+           "url": "https://github.com/o/r/pull/1", "commit": MERGE_OID}
+NEW_FILTERS = ("merge_unrecorded", "branch")
+
+
+class _FilterServer(_Ledger):
+    """A ledger whose done listing applies the two GRPH-3228 filters, as the server does
+    (backend/tests/test_search_items_merge_filter.py), and keeps the ids it sent. `old=True`
+    is a server that has not heard of them and refuses each by name."""
+
+    def __init__(self, items, *, old=False):
+        super().__init__(items)
+        self.old = old
+        self.sent: list[list[str]] = []
+
+    def call(self, tool, **kw):
+        if tool != "search_items" or kw.get("status") != "done":
+            return super().call(tool, **kw)
+        self.calls.append((tool, kw))
+        unknown = [k for k in NEW_FILTERS if k in kw]
+        if self.old and unknown:
+            raise ToolFailed(tool, "validation", f"search_items does not take {unknown[0]}")
+        rows = [r for r in self.items.values() if r["status"] == "done"]
+        if kw.get("line_id"):
+            rows = [r for r in rows if r.get("line_id") == kw["line_id"]]
+        if kw.get("branch"):
+            rows = [r for r in rows if r.get("branch") == kw["branch"]]
+        if kw.get("merge_unrecorded"):
+            rows = [r for r in rows if not propose_mod.merge_receipt(r)
+                    or propose_mod.backport_outstanding(r)]
+        self.sent.append([r["id"] for r in rows])
+        return {"results": rows}
+
+    def done_reads(self) -> list[dict]:
+        return [kw for t, kw in self.calls if t == "search_items" and kw.get("status") == "done"]
+
+
+def _merged(item_id: str) -> dict:
+    item = _signed_off_draft(item_id)
+    item["evidence"].append(dict(RECEIPT))
+    return item
+
+
+def _history(n: int = 40) -> dict[str, dict]:
+    return {f"SA-{i}": _merged(f"SA-{i}") for i in range(n)}
+
+
+def _line_merger(server) -> Merger:
+    return Merger(Path("/tmp/does-not-matter"), server, enabled=True, line_id="GRPH-L1",
+                  agent_id="GRPH-P")
+
+
+def test_a_line_full_of_merged_items_is_asked_only_for_the_unmerged_one(forge):
+    """Sabotage: drop `merge_unrecorded` from `Merger._done_search_args`; all 41 are sent."""
+    forge(_Forge(draft=True, head=REVIEWED))
+    server = _FilterServer({**_history(), "SA-2008": _signed_off_draft("SA-2008")})
+    wave = Wave()
+
+    assert _line_merger(server).tick(wave) is True
+    assert server.sent[0] == ["SA-2008"]
+    assert wave.merged["SA-2008"].ok and set(wave.merged) == {"SA-2008"}
+
+
+def test_a_merged_item_with_a_backport_outstanding_is_still_advanced(forge, monkeypatch):
+    forge(_Forge(draft=True, head=REVIEWED))
+    advanced: list[str] = []
+    monkeypatch.setattr(Merger, "_advance_backport",
+                        lambda self, wave, item, main_commit="": advanced.append(item["id"]))
+    due, landed = _merged("SA-2008"), _merged("SA-2009")
+    due["tags"] = landed["tags"] = ["backport: stable"]
+    landed["backport"] = {"state": "on_stable"}
+    server = _FilterServer({**_history(), "SA-2008": due, "SA-2009": landed})
+
+    _line_merger(server).tick(Wave())
+    assert server.sent[0] == ["SA-2008"] and advanced == ["SA-2008"]
+
+
+def test_a_pr_merged_at_an_unreviewed_head_is_found_noted_once_and_still_named(forge):
+    gh = forge(_Forge(state="MERGED", draft=False, head="f" * 40))
+    server = _FilterServer({**_history(), "SA-2008": _signed_off_draft("SA-2008")})
+    wave = Wave()
+    _line_merger(server).tick(wave)
+    assert wave.merged["SA-2008"].uncovered and not wave.merged["SA-2008"].ok
+    notes = [e for e in server.items["SA-2008"]["evidence"] if e["kind"] == "note"
+             and e["detail"].startswith(propose_mod.UNCOVERED_MERGE_PREFIX)]
+    assert len(notes) == 1
+
+    # A fresh process: still listed (that note is not a merge receipt), named, not re-asked.
+    asked, again = len(gh.calls), Wave()
+    _line_merger(server).tick(again)
+    assert server.sent[-1] == ["SA-2008"] and again.merged["SA-2008"].uncovered
+    assert len(gh.calls) == asked and len(server.wrote("update_item")) == 1
+
+
+def test_an_older_server_is_read_the_way_it_was(forge):
+    """Refused by name, the listing keeps its line and drops only the filter.
+
+    Sabotage: delete the `merge_unrecorded` branch in `_done_rows_in_scope`; the refusal then
+    drops the line too and the whole project is read."""
+    forge(_Forge(draft=True, head=REVIEWED))
+    server = _FilterServer({**_history(3), "SA-2008": _signed_off_draft("SA-2008")}, old=True)
+    wave = Wave()
+
+    assert _line_merger(server).tick(wave) is True
+    assert wave.merged["SA-2008"].ok
+    first, second = server.done_reads()[:2]
+    assert first["merge_unrecorded"] is True
+    assert "merge_unrecorded" not in second and second["line_id"] == "GRPH-L1"
+    assert sorted(server.sent[0]) == ["SA-0", "SA-1", "SA-2", "SA-2008"]
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_covering_reads_only_the_items_on_its_branch(old):
+    """The other item on the branch covers its files whether or not its merge is recorded."""
+    item, mate, stranger = (_signed_off_draft("SA-1"), _merged("SA-2"), _merged("SA-3"))
+    item["branch"] = mate["branch"] = "gb/shared"
+    mate["touchpoints"], stranger["touchpoints"] = ["mate.py"], ["stranger.py"]
+    stranger["branch"] = "gb/other"
+    server = _FilterServer({i["id"]: i for i in (item, mate, stranger)}, old=old)
+
+    assert _line_merger(server)._covering("SA-1", item) == ["mate.py"]
+    assert server.done_reads()[0]["branch"] == "gb/shared"
+    assert server.sent == [["SA-1", "SA-2", "SA-3"] if old else ["SA-1", "SA-2"]]
