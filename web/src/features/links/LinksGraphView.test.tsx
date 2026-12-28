@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -180,5 +181,76 @@ describe("labels wait for zoom (GRPH-2149)", () => {
     // Fit frames the nodes, and the legend names the status colour in use.
     fireEvent.click(screen.getByRole("button", { name: "Fit" }));
     expect(screen.getByLabelText("Node legend")).toHaveTextContent("Next");
+  });
+});
+
+/** Where a node's focus ring sits in the view, after the graph's own pan and zoom. */
+function placed(node: Element, svg: HTMLElement) {
+  const [, , width, height] = svg.getAttribute("viewBox")!.split(" ").map(Number);
+  const [vx, vy, k] = svg.querySelector("g")!.getAttribute("transform")!.match(/-?[\d.]+(?:e-?\d+)?/g)!.map(Number);
+  const [nx, ny] = node.getAttribute("transform")!.match(/-?[\d.]+(?:e-?\d+)?/g)!.map(Number);
+  // NODE_R in LinksGraphView: the ring the view is asked to keep on screen.
+  const r = 12 * k;
+  const cx = nx * k + vx;
+  const cy = ny * k + vy;
+  return { left: cx - r, top: cy - r, right: cx + r, bottom: cy + r, width, height };
+}
+
+function onScreen(at: ReturnType<typeof placed>) {
+  return at.left >= -0.5 && at.top >= -0.5 && at.right <= at.width + 0.5 && at.bottom <= at.height + 0.5;
+}
+
+function press(key: string) {
+  fireEvent.keyDown(document.activeElement ?? document.body, { key });
+}
+
+describe("an arrow press keeps the focused node on screen (GRPH-3286)", () => {
+  async function shown() {
+    mocked.links.mockResolvedValue([link(1, "GRPH-1", "GRPH-2"), link(2, "GRPH-2", "GRPH-3"), link(3, "GRPH-3", "GRPH-4")]);
+    mocked.items.mockResolvedValue([
+      item("GRPH-1", "next"),
+      item("GRPH-2", "next"),
+      item("GRPH-3", "next"),
+      item("GRPH-4", "next"),
+    ]);
+    show();
+    const svg = await graph(4);
+    await within(svg).findByRole("button", { name: /^item GRPH-1/ });
+    return svg;
+  }
+
+  it("slides the zoomed view onto a node an arrow, Home or End press focuses", async () => {
+    const svg = await shown();
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    const nodes = () => within(svg).getAllByRole("button");
+    expect(nodes().some((node) => !onScreen(placed(node, svg)))).toBe(true);
+
+    act(() => svg.focus());
+    for (const key of ["End", "Home"]) {
+      press(key);
+      expect(onScreen(placed(document.activeElement!, svg))).toBe(true);
+    }
+    for (let i = 0; i < nodes().length; i++) {
+      press("ArrowRight");
+      expect(onScreen(placed(document.activeElement!, svg))).toBe(true);
+    }
+  });
+
+  it("leaves the view alone when the node is already in it, and so does a click", async () => {
+    const user = userEvent.setup();
+    const svg = await shown();
+    const transform = () => svg.querySelector("g")!.getAttribute("transform");
+    const fit = transform();
+    act(() => svg.focus());
+    for (let i = 0; i < within(svg).getAllByRole("button").length; i++) press("ArrowRight");
+    expect(transform()).toBe(fit);
+
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    const zoomed = transform();
+    const outside = within(svg).getAllByRole("button").find((node) => !onScreen(placed(node, svg)));
+    expect(outside).toBeTruthy();
+    await user.click(outside!);
+    expect(document.activeElement).toBe(outside);
+    expect(transform()).toBe(zoomed);
   });
 });
