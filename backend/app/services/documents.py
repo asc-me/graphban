@@ -21,7 +21,9 @@ A `system_spec` with no PRD is an idea (GRPH-3257, P156). Anyone who can write t
 person or agent, can create and change one. It governs nothing. Identity is the slug.
 Linking an idea to a PRD makes a draft (GRPH-3258): text, number and history stay, and it
 belongs to that one PRD. Unlinking or withdrawing the PRD turns it back into an idea.
-Approving the PRD locks the draft at the next major version.
+Approving the PRD locks the draft at the next major version. A draft is stored under the
+PRD's id, whatever reference the write used. A closed PRD, or an approved one with no open
+rebaseline, takes no draft. A draft the PRD owns and cannot lock holds its approval.
 
 The Stack map is a generated spec with the reserved slug `stack` (GRPH-3280, P156). Nobody
 edits it: `put_document` refuses that slug. `get_document` with slug `stack` returns the
