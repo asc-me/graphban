@@ -2897,7 +2897,7 @@ def _visible_tools(key: ApiKey, role: str | None = None) -> list[dict]:
     """
     from app.services import fleet as fleet_svc
 
-    if key.arbiter_seat_id:
+    if getattr(key, "arbiter_seat_id", None):
         return _arbiter_tools()
     tools = TOOLS if "write" in (key.scopes or []) else [
         t for t in TOOLS if t["name"] in _READ_ONLY]
