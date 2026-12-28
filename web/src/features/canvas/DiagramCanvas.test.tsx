@@ -432,6 +432,19 @@ describe("GRPH-3241 access", () => {
     expect(focusedId()).toBe("c");
   });
 
+  it("Escape clears the selection and puts focus back on the canvas", () => {
+    render(<DiagramCanvas source={LINKED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    reach("b");
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-box="b"]')).toHaveAttribute("data-selected", "true");
+    press("Escape");
+    expect(canvas.querySelector('[data-canvas-box="b"]')).not.toHaveAttribute("data-selected");
+    expect(document.activeElement).toBe(screen.getByLabelText("Diagram canvas"));
+    press("Enter");
+    expect(canvas.querySelector("[data-selected]")).toBeNull();
+  });
+
   it("does not move focus when a group is closed with the mouse", () => {
     render(<DiagramCanvas source={NESTED} />);
     const canvas = screen.getByTestId("diagram-canvas");

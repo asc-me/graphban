@@ -219,7 +219,12 @@ export function DiagramCanvas({
         toggle(id);
       } else setSelected(id);
     },
-    onClear: () => setSelected(null),
+    onClear: () => {
+      setSelected(null);
+      // Escape leaves the box. Focus goes back to the canvas with it, so no box keeps
+      // focus that Enter would then pass over.
+      view.svgRef.current?.focus({ preventScroll: true });
+    },
     onExpand: () => {},
     setViewport: view.setViewport,
   });
