@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from gbfleet import adopt, hostos
+from gbfleet import adopt, hostos, observe
 from gbfleet.adopt import Snapshot, UnadoptableFile, classify, load, save
 from gbfleet.hostos import spawn_kwargs
 from gbfleet.lock import RepoLocked, hold
@@ -1008,6 +1008,32 @@ def _snap(tree, pid: int, slot: str = "1", log_dir: str = "") -> Snapshot:
         pid=pid, worktree=str(tree.path), branch=tree.branch, adapter="fake",
         slot=slot, base=tree.base, log_dir=log_dir, started_wall=time.time(),
     )
+
+
+@posix_only
+def test_corrupt_roster_leaves_live_workspace_process_running_and_names_it(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    path = adopt.children_path(git_repo, state)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    child = _detached_server(tree.path)
+    try:
+        heard = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            recovered = adopt.recover(git_repo, workspace, state)
+
+        assert child.poll() is None
+        assert tree.branch in recovered.occupied
+        assert any("salvaged unadoptable tree" in note for note in recovered.notes)
+        skipped = [f for e, f in heard if e == "worktree_sweep_skipped"]
+        assert "roster" in skipped[0]["reason"]
+        assert any(p["pid"] == child.pid for p in skipped[0]["uncertain"])
+    finally:
+        _stop_leftovers(child)
 
 
 @posix_only

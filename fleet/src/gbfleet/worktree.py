@@ -2172,10 +2172,9 @@ class WorktreeSweep:
     """What became of the processes still working inside a worktree at reap (GRPH-3289).
 
     `stopped` are the pids signalled because their working directory was inside the tree.
-    `uncertain` are processes whose working directory could not be read: they are left
-    running and named, because "I could not look" is not "it is outside". `skipped` says
-    the platform cannot read working directories at all, so no sweep ran — a real outcome
-    and not a clean one, reported so the absence is not mistaken for "nothing leaked".
+    `uncertain` are processes left running and named because their location or ownership
+    could not be established. `skipped` means the platform cannot read working directories
+    or the roster is unreadable, so the sweep sent no signals.
     """
 
     stopped: tuple[int, ...] = ()
@@ -2191,7 +2190,7 @@ SWEEP_EXIT_WAIT = 5.0
 
 
 def sweep_worktree_processes(
-    path: Path | str, *, keep_pids: Iterable[int] = ()
+    path: Path | str, *, keep_pids: Iterable[int] | None = ()
 ) -> WorktreeSweep:
     """Stop processes still working inside `path` before the worktree is removed.
 
@@ -2225,7 +2224,7 @@ def sweep_worktree_processes(
     # leave that leak running. The exception is the live children named in
     # `keep_pids` and the processes that descend from them — a helper whose cwd
     # is inside the tree being removed still belongs to the sibling.
-    keep = {os.getpid(), *(int(p) for p in keep_pids if int(p) > 0)}
+    keep = {os.getpid(), *(int(p) for p in (keep_pids or ()) if int(p) > 0)}
     roots = {p for p in keep if p != os.getpid()}
     parents = hostos.process_parents() if roots else {}
     candidates = [p for p in hostos.own_live_pids() if p not in keep]
@@ -2243,6 +2242,9 @@ def sweep_worktree_processes(
             uncertain.append(pid)
             continue
         if not inside:
+            continue
+        if keep_pids is None:
+            uncertain.append(pid)
             continue
         if roots:
             owned = _belongs_to_kept(pid, roots, parents)
@@ -2270,6 +2272,13 @@ def sweep_worktree_processes(
         if hostos.pid_is_alive(p) and not hostos.pid_is_zombie(p)
     ]
 
+    if keep_pids is None:
+        reason = "unreadable roster: cannot distinguish live children from leaks"
+        observe.emit(
+            "worktree_sweep_skipped", worktree=str(root), reason=reason,
+            uncertain=[{"pid": p, "command": hostos.process_command(p)} for p in uncertain],
+        )
+        return WorktreeSweep(uncertain=tuple(uncertain), skipped=True, reason=reason)
     if stopped or uncertain:
         observe.emit(
             "worktree_sweep", worktree=str(root), stopped=stopped,
@@ -2304,7 +2313,7 @@ def _belongs_to_kept(pid: int, roots: set[int], parents: dict[int, int]) -> bool
 
 
 def reap(
-    wt: Worktree, message: str | None = None, *, keep_pids: Iterable[int] = ()
+    wt: Worktree, message: str | None = None, *, keep_pids: Iterable[int] | None = ()
 ) -> Reaped:
     """Classify, salvage if there is anything to save, then remove the worktree.
 
@@ -2321,7 +2330,8 @@ def reap(
     (GRPH-3289): a background dev server in its own session outlives the group signal and
     would keep writing into — and so keep alive — the folder this is about to remove.
     `keep_pids` names the live children that must never be signalled, nor any
-    process that descends from them.
+    process that descends from them. Pass None when the roster is unreadable to
+    report potential leaks without signalling any process.
     """
     sweep_worktree_processes(wt.path, keep_pids=keep_pids)
 

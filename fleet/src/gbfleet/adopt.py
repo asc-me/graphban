@@ -475,9 +475,9 @@ def _salvage_workspace(repo: Path, workspace: Path, notes: list[str]) -> None:
     for path in workspace.iterdir():
         if path.is_dir() and path.name != "logs":
             try:
-                reaped = reap_tree(Worktree(
-                    path=path, branch="", repo=Path(repo), base="",
-                ))
+                # With no readable roster, every process here could be a live child.
+                tree = Worktree(path=path, branch="", repo=Path(repo), base="")
+                reaped = reap_tree(tree, keep_pids=None)
                 notes.append(f"{path.name}: salvaged unadoptable tree ({reaped.disposition.value})")
             except Exception as exc:  # noqa: BLE001
                 notes.append(f"{path.name}: salvage failed ({exc})")
