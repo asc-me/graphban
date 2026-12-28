@@ -24,6 +24,7 @@ import { panToShow, useGraphViewport, zoomAbout, type Viewport } from "@/lib/gra
 import {
   citationHref,
   splitLabel,
+  type CitationToken,
   type CitationVerdict,
 } from "@/lib/markdown";
 
@@ -47,6 +48,24 @@ function findText(diagram: CanvasDiagram | null, id: string): string {
 /** True when a label draws a citation as a link. */
 function hasLink(label: string): boolean {
   return splitLabel(label).some((part) => part.token);
+}
+
+/** A spec citation opens the spec, and the spec can send the reader back here. */
+function specHref(token: CitationToken): string {
+  const href = citationHref(token);
+  if (token.kind !== "prd" && token.kind !== "doc") return href;
+  const from =
+    typeof window === "undefined" ? "/" : `${window.location.pathname}${window.location.search}`;
+  const join = href.includes("?") ? "&" : "?";
+  return `${href}${join}from=${encodeURIComponent(from)}`;
+}
+
+const SHOW_COLORS = ["#2563eb", "#059669", "#d97706", "#7c3aed", "#db2777", "#0f766e"];
+
+function colorOf(key: string): string {
+  let n = 0;
+  for (let i = 0; i < key.length; i++) n = (n * 33 + key.charCodeAt(i)) >>> 0;
+  return SHOW_COLORS[n % SHOW_COLORS.length];
 }
 
 /** True when the viewport does not hold the whole laid-out map. */
@@ -211,7 +230,7 @@ function BoxLabel({
         return (
           <a
             key={i}
-            href={citationHref(part.token)}
+            href={specHref(part.token)}
             data-citation={part.token.raw}
             data-citation-state={state}
             data-reason={state === "unresolved" ? reason : undefined}
@@ -254,6 +273,7 @@ export function DiagramCanvas({
   const [flowName, setFlowName] = React.useState<string | null>(null);
   const [stepIndex, setStepIndex] = React.useState(0);
   const [selected, setSelected] = React.useState<string | null>(null);
+  const [showBy, setShowBy] = React.useState<string>("");
   const [revealId, setRevealId] = React.useState<string | null>(null);
   const [full, setFull] = React.useState(false);
   const rootRef = React.useRef<HTMLDivElement | null>(null);
@@ -278,6 +298,7 @@ export function DiagramCanvas({
     setFlowName(null);
     setStepIndex(0);
     setSelected(null);
+    setShowBy("");
     setRevealId(null);
     find.clear();
   }, [source, find.clear]);
@@ -370,7 +391,23 @@ export function DiagramCanvas({
   const inFlow = flow ? flowIds(flow) : null;
   const step = flow?.steps[stepIndex] ?? null;
   const insideGroup = step ? closedGroupOfStep(diagram, step, closed) : null;
-  const dimmed = (id: string) => Boolean(inFlow && !drawnInFlow(diagram, id, inFlow));
+  const neighbors = React.useMemo(() => {
+    if (!selected || !scene) return null;
+    const near = new Set<string>([selected]);
+    for (const edge of scene.connections) {
+      if (edge.from === selected) near.add(edge.to);
+      if (edge.to === selected) near.add(edge.from);
+    }
+    return near;
+  }, [selected, scene]);
+  const dimmed = (id: string) =>
+    Boolean((inFlow && !drawnInFlow(diagram, id, inFlow)) || (neighbors && !neighbors.has(id)));
+  const showWord = (id: string): string | null => {
+    if (showBy !== "group") return null;
+    const parent = scene.boxes.find((box) => box.id === id)?.parent;
+    if (!parent) return "ungrouped";
+    return diagram.groups[parent]?.label ?? parent;
+  };
   const numbers = (id: string) => (flow ? numbersOnDrawn(diagram, flow, id, closed) : []);
   const currentEnds = step
     ? new Set([
@@ -465,7 +502,46 @@ export function DiagramCanvas({
         <button type="button" className="rounded border border-control px-2 py-1" onClick={toggleFull}>
           {full ? "Exit full screen" : "Full screen"}
         </button>
+        <label className="flex items-center gap-2 text-muted">
+          Show
+          <select
+            aria-label="Show"
+            className="rounded border border-control bg-surface px-2 py-1 text-fg"
+            value={showBy}
+            onChange={(event) => setShowBy(event.target.value)}
+          >
+            <option value="">None</option>
+            <option value="group">By group</option>
+          </select>
+        </label>
       </div>
+      {selected ? (
+        <section
+          data-testid="canvas-inspector"
+          aria-label="Selected box"
+          className="border-b border-line-2 px-3 py-2 text-sm"
+        >
+          <h2 className="font-semibold text-fg">
+            {diagram.boxes[selected]?.label ?? diagram.groups[selected]?.label ?? selected}
+          </h2>
+          <p className="text-muted">
+            {diagram.groups[selected] ? "Group" : "Box"} {selected}
+            {diagram.boxes[selected]?.group
+              ? ` in ${diagram.groups[diagram.boxes[selected]!.group!]?.label ?? diagram.boxes[selected]!.group}`
+              : ""}
+          </p>
+          <ul aria-label="Connections">
+            {(scene.connections.filter((edge) => edge.from === selected || edge.to === selected)).map(
+              (edge, i) => (
+                <li key={`${edge.from}->${edge.to}-${i}`}>
+                  {edge.from} → {edge.to}
+                  {edge.label ? ` (${edge.label})` : ""}
+                </li>
+              ),
+            )}
+          </ul>
+        </section>
+      ) : null}
       {find.active ? (
         <div
           role="listbox"
@@ -572,6 +648,7 @@ export function DiagramCanvas({
               const laid = layout.boxes[box.id];
               if (!laid) return null;
               const faded = dimmed(box.id);
+              const word = showWord(box.id);
               return (
                 <g
                   key={`frame-${box.id}`}
@@ -596,6 +673,8 @@ export function DiagramCanvas({
                     height={laid.h}
                     rx={8}
                     className="fill-surface stroke-line-2"
+                    fill={word ? colorOf(word) : undefined}
+                    fillOpacity={word ? 0.18 : undefined}
                   />
                   <text
                     x={laid.x + 10}
@@ -610,6 +689,17 @@ export function DiagramCanvas({
                   >
                     {box.label}
                   </text>
+                  {word ? (
+                    <text
+                      x={laid.x + 10}
+                      y={laid.y + 28}
+                      fontSize={10}
+                      className="fill-fg font-sans"
+                      data-show-word={word}
+                    >
+                      {word}
+                    </text>
+                  ) : null}
                 </g>
               );
             })}
@@ -674,6 +764,7 @@ export function DiagramCanvas({
               if (!laid) return null;
               const closedGroup = box.kind === "group" && box.closed;
               const faded = dimmed(box.id);
+              const word = showWord(box.id);
               const highlighted = closedGroup && insideGroup === box.id;
               const stepNumbers = numbers(box.id);
               const onCurrent = Boolean(currentEnds?.has(box.id));
@@ -722,6 +813,8 @@ export function DiagramCanvas({
                         : "fill-surface stroke-line-2"
                     }
                     strokeWidth={highlighted || onCurrent || selected === box.id ? 2.5 : 1}
+                    fill={word ? colorOf(word) : undefined}
+                    fillOpacity={word ? 0.22 : undefined}
                   />
                   <BoxLabel
                     label={box.label}
@@ -738,6 +831,18 @@ export function DiagramCanvas({
                       className="fill-muted font-sans"
                     >
                       {box.count} {box.count === 1 ? "box" : "boxes"}
+                    </text>
+                  ) : null}
+                  {word ? (
+                    <text
+                      x={laid.x + laid.w / 2}
+                      y={laid.y + laid.h - 8}
+                      textAnchor="middle"
+                      fontSize={10}
+                      className="fill-fg font-sans"
+                      data-show-word={word}
+                    >
+                      {word}
                     </text>
                   ) : null}
                   {stepNumbers.length ? (

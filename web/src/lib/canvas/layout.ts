@@ -2,6 +2,7 @@
 
 import type { CanvasDiagram } from "./read";
 import type { VisibleBox, VisibleConnection, VisibleScene } from "./collapse";
+import { routeConnections } from "./route";
 
 export interface LaidBox {
   id: string;
@@ -49,24 +50,38 @@ const MARGIN = 24;
 const BOX_CHAR_W = 7;
 const TITLE_CHAR_W = 6.5;
 const LABEL_CHAR_W = 6;
-/** Distance between two connections that join the same two boxes. */
-const LANE = 14;
-const LANE_SPREAD = 36;
-const LOOP = 30;
 
-/** Order by code unit, not by locale: every reader gets the same picture. */
-function compareIds(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
+function sizeOf(box: VisibleBox, degree: number): { w: number; h: number } {
+  const need = 16 + Math.max(1, degree) * 8;
+  const w = Math.min(BOX_MAX_W, Math.max(BOX_W, box.label.length * BOX_CHAR_W + 28, need));
+  if (box.kind === "group" && box.closed) return { w, h: Math.max(GROUP_BOX_H, need) };
+  return { w, h: Math.max(BOX_H, need) };
 }
 
-function sizeOf(box: VisibleBox): { w: number; h: number } {
-  const w = Math.min(BOX_MAX_W, Math.max(BOX_W, box.label.length * BOX_CHAR_W + 28));
-  if (box.kind === "group" && box.closed) return { w, h: GROUP_BOX_H };
-  return { w, h: BOX_H };
+function degreesOf(scene: VisibleScene): Map<string, number> {
+  const degree = new Map<string, number>();
+  for (const box of scene.boxes) degree.set(box.id, 0);
+  for (const edge of scene.connections) {
+    if (edge.from === edge.to) {
+      degree.set(edge.from, (degree.get(edge.from) ?? 0) + 2);
+      continue;
+    }
+    degree.set(edge.from, (degree.get(edge.from) ?? 0) + 1);
+    degree.set(edge.to, (degree.get(edge.to) ?? 0) + 1);
+  }
+  return degree;
 }
 
-function childrenOfVisible(scene: VisibleScene, parent: string | null): VisibleBox[] {
-  return scene.boxes.filter((box) => box.parent === parent).sort((a, b) => compareIds(a.id, b.id));
+function childrenOfVisible(
+  scene: VisibleScene,
+  parent: string | null,
+  order: readonly string[],
+): VisibleBox[] {
+  const rank = new Map(order.map((id, i) => [id, i]));
+  // Text order, not id order: renaming a box leaves every other box where it was.
+  return scene.boxes
+    .filter((box) => box.parent === parent)
+    .sort((a, b) => (rank.get(a.id) ?? order.length) - (rank.get(b.id) ?? order.length));
 }
 
 /**
@@ -80,7 +95,7 @@ function ranksOf(
   nodes: VisibleBox[],
   connections: VisibleConnection[],
 ): Map<string, number> {
-  const ids = nodes.map((node) => node.id).sort(compareIds);
+  const ids = nodes.map((node) => node.id);
   const known = new Set(ids);
   const outgoing = new Map<string, string[]>();
   for (const id of ids) outgoing.set(id, []);
@@ -146,12 +161,14 @@ function pack(
   scene: VisibleScene,
   parent: string | null,
   direction: CanvasDiagram["direction"],
+  order: readonly string[],
+  degree: Map<string, number>,
 ): Packed {
   const horizontal = direction === "LR" || direction === "RL";
-  const kids = childrenOfVisible(scene, parent);
+  const kids = childrenOfVisible(scene, parent, order);
   const inner: Record<string, Packed> = {};
   for (const kid of kids) {
-    if (kid.kind === "group" && !kid.closed) inner[kid.id] = pack(scene, kid.id, direction);
+    if (kid.kind === "group" && !kid.closed) inner[kid.id] = pack(scene, kid.id, direction, order, degree);
   }
   // A connection to a box inside a group here orders that group, so it is read at this
   // level as a connection to the group.
@@ -179,23 +196,24 @@ function pack(
   // A label is drawn across the gap between two columns: the gap is as wide as the longest.
   let longest = 0;
   for (const edge of lifted) longest = Math.max(longest, edge.label.length);
-  const gapX = Math.max(GAP_X, longest ? longest * LABEL_CHAR_W + 24 : 0);
-  const gapAlong = horizontal ? GAP_Y : gapX;
-  const gapAcross = horizontal ? gapX : GAP_Y;
+  const gapX = Math.max(GAP_X, longest ? longest * LABEL_CHAR_W + 24 : 0, 32 + lifted.length * 8);
+  const gapY = Math.max(GAP_Y, 24 + lifted.length * 4);
+  const gapAlong = horizontal ? gapY : gapX;
+  const gapAcross = horizontal ? gapX : gapY;
 
   const ranks = [...columns.keys()].sort((a, b) => a - b);
   const own: LaidBox[] = [];
   let cursor = 0;
   let cross = 0;
   for (const r of ranks) {
-    const column = columns.get(r)!.sort((a, b) => compareIds(a.id, b.id));
+    const column = columns.get(r)!;
     let along = 0;
     let thick = 0;
     for (const kid of column) {
       const packed = inner[kid.id];
       const title = Math.min(BOX_MAX_W, kid.label.length * TITLE_CHAR_W + 20);
-      const w = packed ? Math.max(packed.w + PAD * 2, title) : sizeOf(kid).w;
-      const h = packed ? packed.h + PAD * 2 + TITLE : sizeOf(kid).h;
+      const w = packed ? Math.max(packed.w + PAD * 2, title) : sizeOf(kid, degree.get(kid.id) ?? 0).w;
+      const h = packed ? packed.h + PAD * 2 + TITLE : sizeOf(kid, degree.get(kid.id) ?? 0).h;
       own.push({ id: kid.id, x: horizontal ? cursor : along, y: horizontal ? along : cursor, w, h });
       along += (horizontal ? h : w) + gapAlong;
       thick = Math.max(thick, horizontal ? w : h);
@@ -223,121 +241,39 @@ function pack(
   return { w: width, h: height, boxes: placed };
 }
 
-interface Point {
-  x: number;
-  y: number;
-}
-
-function center(box: LaidBox): Point {
-  return { x: box.x + box.w / 2, y: box.y + box.h / 2 };
-}
-
-/** Where a line that leaves `from`, a point inside `box`, toward (dx, dy) crosses its border. */
-function leave(box: LaidBox, from: Point, dx: number, dy: number): Point {
-  const sx = dx === 0 ? Infinity : (dx > 0 ? box.x + box.w - from.x : from.x - box.x) / Math.abs(dx);
-  const sy = dy === 0 ? Infinity : (dy > 0 ? box.y + box.h - from.y : from.y - box.y) / Math.abs(dy);
-  const s = Math.min(sx, sy);
-  if (!Number.isFinite(s)) return from;
-  return { x: from.x + dx * s, y: from.y + dy * s };
-}
-
-/** A straight line between two boxes, moved `shift` to the side of the line between their centers. */
-function straight(
-  from: LaidBox,
-  to: LaidBox,
-  shift: number,
-  flip: boolean,
-): { start: Point; end: Point; side: number } {
-  const a = center(from);
-  const b = center(to);
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const length = Math.hypot(dx, dy);
-  if (length === 0) return { start: a, end: b, side: 0 };
-  // The side is measured the same way for a-->b and b-->a, so the two do not share a track.
-  const side = flip ? -1 : 1;
-  const nx = (-dy / length) * shift * side;
-  const ny = (dx / length) * shift * side;
-  const start = leave(from, { x: a.x + nx, y: a.y + ny }, dx, dy);
-  const end = leave(to, { x: b.x + nx, y: b.y + ny }, -dx, -dy);
-  return { start, end, side: nx };
-}
-
-function round(n: number): number {
-  return Math.round(n * 100) / 100;
-}
-
 /** Lay out a visible scene. Direction comes from the diagram header. */
 export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): CanvasLayout {
-  const packed = pack(scene, null, diagram.direction);
+  const packed = pack(scene, null, diagram.direction, diagram.order, degreesOf(scene));
   const boxes: Record<string, LaidBox> = {};
   for (const [id, box] of Object.entries(packed.boxes)) {
     boxes[id] = { ...box, x: box.x + MARGIN, y: box.y + MARGIN };
   }
   let width = Math.max(320, packed.w + MARGIN * 2);
-  const height = Math.max(180, packed.h + MARGIN * 2);
+  let height = Math.max(180, packed.h + MARGIN * 2);
 
-  // Connections that join the same two boxes, in either direction, each get a track.
-  const pairOf = (edge: VisibleConnection) =>
-    compareIds(edge.from, edge.to) <= 0 ? `${edge.from}\0${edge.to}` : `${edge.to}\0${edge.from}`;
-  const tracks = new Map<string, number>();
-  for (const edge of scene.connections) {
-    if (edge.from !== edge.to) tracks.set(pairOf(edge), (tracks.get(pairOf(edge)) ?? 0) + 1);
-  }
-  const used = new Map<string, number>();
+  const routed = routeConnections(boxes, scene.connections);
+  width = Math.max(width, routed.width + MARGIN);
+  height = Math.max(height, routed.height + MARGIN);
 
   const connections: LaidConnection[] = [];
-  for (const edge of scene.connections) {
-    const from = boxes[edge.from];
-    const to = boxes[edge.to];
-    if (!from || !to) continue;
-    if (edge.from === edge.to) {
-      const x = from.x + from.w;
-      const y = from.y + from.h / 2;
-      width = Math.max(width, x + LOOP + MARGIN);
-      connections.push({
-        ...edge,
-        x1: x,
-        y1: y - 8,
-        x2: x,
-        y2: y + 8,
-        d: `M ${round(x)} ${round(y - 8)} C ${round(x + LOOP)} ${round(y - 26)} ${round(x + LOOP)} ${round(y + 26)} ${round(x)} ${round(y + 8)}`,
-        labelX: x + LOOP,
-        labelY: y - 24,
-        labelAnchor: "middle",
-      });
-      width = Math.max(width, x + LOOP + (edge.label.length * LABEL_CHAR_W) / 2 + MARGIN);
-      continue;
-    }
-    const pair = pairOf(edge);
-    const count = tracks.get(pair) ?? 1;
-    const index = used.get(pair) ?? 0;
-    used.set(pair, index + 1);
-    const lane = count > 1 ? Math.min(LANE, LANE_SPREAD / (count - 1)) : 0;
-    const shift = (index - (count - 1) / 2) * lane;
-    const { start, end, side } = straight(from, to, shift, compareIds(edge.from, edge.to) > 0);
-    // Labels of connections on neighboring tracks sit at different points along the line.
-    const along = (index + 1) / (count + 1);
-    const px = start.x + (end.x - start.x) * along;
-    const py = start.y + (end.y - start.y) * along;
-    // Across a flat line the label sits above it. A steep line would run through the
-    // words, so there the label sits beside the line, away from the other tracks.
-    const steep = Math.abs(end.y - start.y) > Math.abs(end.x - start.x);
-    const labelAnchor = !steep ? "middle" : side < 0 ? "end" : "start";
-    const labelX = !steep ? px : side < 0 ? px - 6 : px + 6;
-    const reach = edge.label.length * LABEL_CHAR_W * (labelAnchor === "start" ? 1 : labelAnchor === "middle" ? 0.5 : 0);
-    width = Math.max(width, labelX + reach + MARGIN);
+  scene.connections.forEach((edge, i) => {
+    const route = routed.routes[i];
+    if (!route) return;
+    const reach =
+      edge.label.length * LABEL_CHAR_W * (route.labelAnchor === "start" ? 1 : route.labelAnchor === "middle" ? 0.5 : 0);
+    width = Math.max(width, route.labelX + reach + MARGIN);
     connections.push({
       ...edge,
-      x1: start.x,
-      y1: start.y,
-      x2: end.x,
-      y2: end.y,
-      d: `M ${round(start.x)} ${round(start.y)} L ${round(end.x)} ${round(end.y)}`,
-      labelX,
-      labelY: steep ? py + 3 : py - 6,
-      labelAnchor,
+      x1: route.x1,
+      y1: route.y1,
+      x2: route.x2,
+      y2: route.y2,
+      d: route.d,
+      labelX: route.labelX,
+      labelY: route.labelY,
+      labelAnchor: route.labelAnchor,
     });
-  }
+  });
   return { width, height, boxes, connections };
 }
+

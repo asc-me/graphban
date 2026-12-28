@@ -547,6 +547,60 @@ describe("GRPH-3241 access", () => {
     expect(what).not.toHaveTextContent("No change");
   });
 
+  it("selecting a box shows its details and connections, and dims what it is not connected to", async () => {
+    const user = userEvent.setup();
+    render(
+      <DiagramCanvas
+        source={["flowchart LR", "  a[A] --> b[B]", "  b --> c[C]", "  d[D]"].join("\n")}
+      />,
+    );
+    const canvas = screen.getByTestId("diagram-canvas");
+    await user.click(canvas.querySelector('[data-canvas-box="b"]')!);
+    const inspector = screen.getByTestId("canvas-inspector");
+    expect(inspector).toHaveTextContent("B");
+    expect(inspector).toHaveTextContent("a → b");
+    expect(inspector).toHaveTextContent("b → c");
+    expect(canvas.querySelector('[data-canvas-box="a"]')).not.toHaveAttribute("data-dimmed");
+    expect(canvas.querySelector('[data-canvas-box="c"]')).not.toHaveAttribute("data-dimmed");
+    expect(canvas.querySelector('[data-canvas-box="d"]')).toHaveAttribute("data-dimmed", "true");
+  });
+
+  it("Show colors the map by group, and each color has its word", async () => {
+    const user = userEvent.setup();
+    render(<DiagramCanvas source={SOURCE} />);
+    await user.selectOptions(screen.getByLabelText("Show"), "group");
+    const canvas = screen.getByTestId("diagram-canvas");
+    expect(canvas.querySelector('[data-canvas-box="a"] [data-show-word="Group"]')).not.toBeNull();
+    expect(canvas.querySelector('[data-canvas-box="n"] [data-show-word="ungrouped"]')).not.toBeNull();
+  });
+
+  it("a spec citation opens the spec with a way back to this diagram", () => {
+    render(
+      <DiagramCanvas source={['flowchart LR', '  a["See @prd:GRPH-P157"] --> b[Home]'].join("\n")} />,
+    );
+    const link = screen.getByTestId("diagram-canvas").querySelector('[data-canvas-box="a"] a[href]')!;
+    expect(link.getAttribute("href")).toContain("/prds/GRPH-P157");
+    expect(link.getAttribute("href")).toContain("from=");
+  });
+
+  it("opening, selecting and zooming store nothing", async () => {
+    const user = userEvent.setup();
+    const writes: string[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (method !== "GET" && method !== "HEAD") writes.push(`${method} ${String(input)}`);
+      return new Response("{}", { status: 200 });
+    });
+    render(<DiagramCanvas source={SOURCE} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    await user.click(screen.getByText("Group"));
+    await user.click(canvas.querySelector('[data-canvas-group="g"]')!);
+    await user.click(canvas.querySelector('[data-canvas-box="n"]')!);
+    await user.click(screen.getByLabelText("Zoom in"));
+    expect(writes).toEqual([]);
+    fetchSpy.mockRestore();
+  });
+
   it("keeps the canvas from widening the page", () => {
     render(<DiagramCanvas source={NESTED} />);
     const root = screen.getByTestId("diagram-canvas");

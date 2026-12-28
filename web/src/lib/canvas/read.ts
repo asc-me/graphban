@@ -38,6 +38,8 @@ export interface CanvasDiagram {
   connections: CanvasConnection[];
   groups: Record<string, CanvasGroup>;
   flows: CanvasFlow[];
+  /** First appearance of each box and group, in the order the text names them. */
+  order: string[];
 }
 
 const NAME = /^[A-Za-z_][\w-]*/;
@@ -242,6 +244,10 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
     connections: [],
     groups: {},
     flows: [],
+    order: [],
+  };
+  const note = (id: string) => {
+    if (!diagram.order.includes(id)) diagram.order.push(id);
   };
   const stack: (string | null)[] = [];
   const pendingGroups: { group: CanvasGroup; members: string[] }[] = [];
@@ -289,6 +295,7 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
         members: [],
       };
       diagram.groups[id] = group;
+      note(id);
       pendingGroups.push({ group, members });
       continue;
     }
@@ -316,6 +323,7 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
           delete diagram.boxes[id];
         }
         diagram.groups[id] = { id, label, parent: null, members: [] };
+        note(id);
         if (outer !== null && diagram.groups[outer]) moveInto(diagram, id, outer);
       } else {
         mentionInside(diagram, id, outer);
@@ -326,7 +334,10 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
     const scan = scanFlowLine(raw);
     if (!scan) continue;
     const here = parent();
-    for (const node of scan.nodes) addBox(diagram, node.id, node.label, here);
+    for (const node of scan.nodes) {
+      addBox(diagram, node.id, node.label, here);
+      note(node.id);
+    }
     for (const edge of scan.edges) diagram.connections.push(edge);
   }
 
