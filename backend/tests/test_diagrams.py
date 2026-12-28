@@ -174,3 +174,124 @@ def test_a_flow_step_between_unconnected_boxes_is_reported_by_line_and_the_write
         "block": 1, "lang": "mermaid", "line": line,
         "reason": 'step 1 goes from "a" to "c", which are not connected'}]
     assert block in stored
+
+
+# ---- GRPH-3237 bounce: a name this parser missed is not a name that does not exist ----
+def _problems(*lines):
+    return read_diagram("\n".join(lines)).problems
+
+
+@pytest.mark.parametrize("line, pairs", [
+    ("a -- calls --> b", [("a", "b", "calls")]),
+    ("a & c --> b", [("a", "b", None), ("c", "b", None)]),
+    ("a:::hot --> b", [("a", "b", None)]),
+    ("a == calls ==> b", [("a", "b", "calls")]),
+    ("a -. calls .-> b", [("a", "b", "calls")]),
+    ('a["A [1]"]:::hot -->|uses| b(B) & c', [("a", "b", "uses"), ("a", "c", "uses")]),
+    ("a ---> b; c o--o b", [("a", "b", None), ("c", "b", None)]),
+    ("a[/in\\] --> b[/out/]", [("a", "b", None)]),
+])
+def test_each_way_of_writing_a_connection_is_read(line, pairs):
+    d = read_diagram("\n".join(["flowchart LR", "  " + line, "  c",
+                                '  %% flow "f"', "  %%   1. a > b: x", "  %%   2. b > a: back"]))
+    assert d.unread == [] and d.names_known
+    assert [(c.source, c.target, c.label) for c in d.connections] == pairs
+    assert d.problems == []
+
+
+def test_valid_mermaid_gets_no_missing_name_problem():
+    # The reviewer's case: both steps follow connections that exist.
+    body = "\n".join(["```mermaid", "flowchart LR", "  a -- calls --> b", "  a & c --> d",
+                      '  %% flow "f"', "  %%   1. a > b: x", "  %%   2. c > d: y", "```"])
+    assert diagram_problems(body) == []
+
+
+@pytest.mark.parametrize("line", [
+    "a@{ shape: rect } --> b",       # a shape this parser does not read
+    "1 --> a",                        # a box named by a number
+    "subgraph Two words",             # a group named by its title
+    "a --> ",                         # half a connection
+])
+def test_a_line_that_is_not_read_stops_the_name_checks_and_nothing_else(line):
+    d = read_diagram("\n".join([
+        "flowchart LR", "  " + line, "  b --> c",
+        '  %% flow "f"',
+        "  %%   1. a > b: a is on the line that was not read",
+        "  %%   2. b > zz: nor can zz be called missing",
+        "  %%   4. b > c: the number is still wrong",
+        "  %% group g: a, zz",
+    ]))
+    assert d.unread == [2] and not d.names_known
+    assert d.problems == [{"line": 7, "reason": 'step 4 of flow "f" should be step 3'}]
+    # What was read is still there for the canvas.
+    assert ("b", "c") in [(c.source, c.target) for c in d.connections]
+
+
+def test_a_flowchart_with_no_unread_line_still_reports_a_missing_name():
+    assert _problems("flowchart LR", '  %% flow "f"', "  %%   1. a > b: x") == [
+        {"line": 3, "reason": 'step 1 names "a", which does not exist'}]
+    assert read_diagram("graph TD; a --> b\n  %% flow \"f\"\n  %%   1. a > b: x").problems == []
+
+
+def test_state_and_er_lines_that_declare_a_name_are_read():
+    state = read_diagram("\n".join([
+        "stateDiagram-v2", "  direction LR", "  [*] --> Idle", "  Idle:::calm --> Busy: start",
+        "  Busy: Working on it", "  state Done <<choice>>", "  Busy --> Done",
+        "  note right of Busy", "    free text, Nowhere --> Idle", "  end note",
+        "  classDef calm fill:#eef",
+        '  %% flow "f"', "  %%   1. Idle > Busy: start", "  %%   2. Busy > Done: finish",
+    ]))
+    assert state.unread == [] and state.problems == []
+    assert list(state.boxes) == ["Idle", "Busy", "Done"]
+    er = read_diagram("\n".join([
+        "erDiagram", "  CUSTOMER ||--o{ ORDER : places", "  ORDER {", "    string CUSTOMER", "  }",
+        "  NOTE", '  %% flow "f"', "  %%   1. ORDER > CUSTOMER: x", "  %%   2. NOTE > ORDER: y",
+    ]))
+    assert er.unread == []
+    assert er.problems == [{"line": 9, "reason": 'step 2 goes from "NOTE" to "ORDER", which are not connected'}]
+    # A state line this parser does not read stops the name checks there too.
+    odd = read_diagram("stateDiagram-v2\n  A --> B\n  A -[#red]-> C\n  %% flow \"f\"\n  %%   1. A > C: x")
+    assert odd.unread == [3] and odd.problems == []
+
+
+def test_renaming_a_box_leaves_edge_text_labels_and_class_names_as_written():
+    source = "\n".join([
+        "flowchart LR",
+        "  api -- web traffic --> db",
+        "  api == web ==> web",
+        "  db -. to web .-> web:::web",
+        '  web["web"] -->|web| api & web',
+        "  classDef web fill:#eef",
+        "  class api,web web",
+        "  click web href \"https://web.example\"",
+        '  %% flow "web"',
+        "  %%   1. api > web: web answers",
+        '  %% group edge "web": web, api',
+    ])
+    assert rename_box(source, "web", "fe").split("\n") == [
+        "flowchart LR",
+        "  api -- web traffic --> db",
+        "  api == web ==> fe",
+        "  db -. to web .-> fe:::web",
+        '  fe["web"] -->|web| api & fe',
+        "  classDef web fill:#eef",
+        "  class api,fe web",
+        "  click fe href \"https://web.example\"",
+        '  %% flow "web"',
+        "  %%   1. api > fe: web answers",
+        '  %% group edge "web": fe, api',
+    ]
+    state = "stateDiagram-v2\n  web --> api: web calls\n  web: the web app\n  note right of web: web"
+    assert rename_box(state, "web", "fe") == (
+        "stateDiagram-v2\n  fe --> api: web calls\n  fe: the web app\n  note right of fe: web")
+    er = "erDiagram\n  web ||--o{ api : web\n  api {\n    string web\n  }"
+    assert rename_box(er, "web", "fe") == "erDiagram\n  fe ||--o{ api : web\n  api {\n    string web\n  }"
+    # A group is renamed where it is opened and where a connection names it.
+    grouped = 'flowchart LR\n  a --> web\n  subgraph web["Web"]\n    b\n  end'
+    assert rename_box(grouped, "web", "fe") == 'flowchart LR\n  a --> fe\n  subgraph fe["Web"]\n    b\n  end'
+    assert list(read_diagram(grouped).boxes) == ["a", "b"]
+
+
+def test_rename_refuses_a_diagram_with_a_line_it_cannot_read():
+    with pytest.raises(DiagramError, match="line 3 of the diagram cannot be read"):
+        rename_box("flowchart LR\n  a --> b\n  a@{ shape: rect }", "a", "x")

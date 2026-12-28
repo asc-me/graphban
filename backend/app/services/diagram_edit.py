@@ -433,65 +433,26 @@ def _parse_edge(line: str) -> tuple[str, str | None, str] | None:
 def rename_box(source: str, old: str, new: str) -> str:
     """Rename one box (or group) id. Only the lines naming it change: its definition, its
     connections, its `subgraph`/`class`/`style` lines and the `%%` flow steps and groups
-    that name it. Labels, edge text and step text are left as written."""
+    that name it. Labels, edge text, class names and step text are left as written.
+
+    The places are the ones `read_diagram` read the name at, so nothing else is touched.
+    A diagram with a line it could not read is refused: the name may be on that line."""
     from app.services.diagrams import _NAME_RE, read_diagram
 
     if not _NAME_RE.fullmatch(new or ""):
         raise DiagramError(f'"{new}" is not a box name')
     known = read_diagram(source)
+    if known.unread:
+        raise DiagramError(f"line {known.unread[0]} of the diagram cannot be read, so a box cannot be renamed")
     if old not in known.boxes and old not in known.groups:
         raise DiagramError(f'"{old}" is not a box in this diagram')
     if new != old and (new in known.boxes or new in known.groups):
         raise DiagramError(f'"{new}" is already a name in this diagram')
-    return "\n".join(_rename_line(line, old, new) for line in source.split("\n"))
-
-
-_STEP_NAMES = re.compile(r"^(\s*%%\s*\d+\.\s*(?:\(\w+\)\s*)?)([^:]*)(:.*)$")
-_GROUP_NAMES = re.compile(r'^(\s*%%\s*group\s+)([^\s":]+)(\s*(?:"[^"]*")?\s*:)(.*)$')
-
-
-def _swap_names(text: str, old: str, new: str) -> str:
-    return re.sub(rf"(?<![\w-]){re.escape(old)}(?![\w-]*\w)", new, text)
-
-
-def _rename_line(line: str, old: str, new: str) -> str:
-    stripped = line.strip()
-    if stripped.startswith("%%"):
-        m = _STEP_NAMES.match(line)
-        if m:
-            return m.group(1) + _swap_names(m.group(2), old, new) + m.group(3)
-        m = _GROUP_NAMES.match(line)
-        if m:
-            gid = new if m.group(2) == old else m.group(2)
-            return m.group(1) + gid + m.group(3) + _swap_names(m.group(4), old, new)
-        return line
-    from app.services.diagrams import _NAME_RE, _read_shape
-
-    out: list[str] = []
-    i, n = 0, len(line)
-    while i < n:
-        ch = line[i]
-        if ch == '"':
-            end = line.find('"', i + 1)
-            end = n if end < 0 else end + 1
-            out.append(line[i:end])
-            i = end
-            continue
-        if ch == "|":
-            end = line.find("|", i + 1)
-            end = n if end < 0 else end + 1
-            out.append(line[i:end])
-            i = end
-            continue
-        m = _NAME_RE.match(line, i) if (i == 0 or not (line[i - 1].isalnum() or line[i - 1] in "_-")) else None
-        if m:
-            out.append(new if m.group(0) == old else m.group(0))
-            i = m.end()
-            shape = _read_shape(line, i)
-            if shape:
-                out.append(line[i:shape[1]])
-                i = shape[1]
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+    lines = source.split("\n")
+    for lineno, spans in known.names.items():
+        line = lines[lineno - 1]
+        for start, end in sorted(spans, reverse=True):
+            if line[start:end] == old:
+                line = line[:start] + new + line[end:]
+        lines[lineno - 1] = line
+    return "\n".join(lines)
