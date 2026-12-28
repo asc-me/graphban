@@ -78,6 +78,12 @@ S_TAG = "tier:s"
 ESCALATES_TO_S = ("frontier", "s")
 FAILURE_WORK = "work"
 FAILURE_DELIVERY = "delivery"
+#: GRPH-3288. A block that wrote no commit while a dependency was still open.
+#: Stored on the delegation when the block is written. Re-reading the item's
+#: evidence later would count the attempt once a retry commits on the same branch.
+#: Not a bounce class: `FAILURE_CLASSES` is what a reviewer may pass, and this
+#: value is only written here.
+FAILURE_DEPENDENCY = "dependency"
 FAILURE_CLASSES = (FAILURE_WORK, FAILURE_DELIVERY)
 S_ATTEMPT_CAP = 2
 #: Refusal detail key that `gbfleet until` matches as `s_attempt_cap=`.
@@ -508,8 +514,9 @@ def tier_for(previous: Delegation | None, needs: str | None = None, *,
     With `db` and `item`, an item with no previous delegation asks the `delegation.tier`
     decider (GRPH-P105 D3) after `needs` and the failure rule, and before the default.
     A prior work failure (a reviewer bounce or a block on the work) suggests one tier up.
-    A lost lease, a delivery bounce, a stale-base block, a block that wrote no commit while
-    a dependency was still open (GRPH-3288), and any other prior attempt
+    A lost lease, a delivery bounce, a stale-base block, a block whose stored
+    `failure_class` is `dependency` (wrote no commit while a dependency was still
+    open — GRPH-3288, recorded when the block was written), and any other prior attempt
     (withdrawn, superseded, expired) suggest what was asked last time, unless CI was red on
     `RED_HEADS_TO_RAISE` different heads at that tier, each naming a failing test: then one
     tier up, basis `red_ci`, with the heads in `red_heads` (GRPH-3210). `s` has no tier up.
@@ -568,16 +575,23 @@ def fidelity_floor(suggested: dict, lane: str | None, item: Item | None) -> dict
 
 
 def _dependency_only_block(db: Session, item: Item, row: Delegation) -> bool:
-    """GRPH-3288. A block that wrote no commit while a dependency was still open.
+    """GRPH-3288. Whether THIS block, at `row.finished_at`, wrote no commit while a
+    dependency was still open.
+
+    Called when the outcome is written (`on_outcome`), and the answer is stored as
+    `failure_class=dependency`. A later read trusts that field. Re-running this against
+    the item's evidence as it stands now would see a retry's commit and count the
+    earlier block (the acceptance-3 bounce).
 
     The child found the work unbuildable because another item had not merged, recorded the
     dependency and blocked without changing code. Nothing about that attempt says the tier
     was too low — the same exemption the stale-base block has (GRPH-2778).
 
-    "Wrote no commit" is the ledger's own reading: the branch was cut from the base and
-    nothing since says it got a commit (`items.cut_without_work`). Without that receipt the
+    "Wrote no commit" is the ledger's own reading of the evidence present now, which at
+    the transition is the evidence present then: the branch was cut from the base and
+    nothing yet says it got a commit (`items.cut_without_work`). Without that receipt the
     ledger cannot establish an empty branch, so the block is not exempted. A dependency
-    counts as open at the attempt's end when it is not done now, or its `done_at` falls
+    counts as open at the attempt's end when it is not done, or its `done_at` falls
     after the attempt's `finished_at` (the dependency merged minutes later). A dependency
     already done when the attempt ended does not exempt it."""
     from app.models import Link
@@ -605,13 +619,15 @@ def _work_failure(row: Delegation, db: Session | None = None,
                   item: Item | None = None) -> bool:
     """True when this finished attempt failed on the work, so the next tier may escalate.
 
-    A block that wrote no commit while a dependency was still open is not a work failure
-    (GRPH-3288); reading that needs `db` and `item` for the branch and the links. Without
-    them a `blocked` outcome escalates as before."""
+    A dependency-only block is not a work failure (GRPH-3288). That fact is the
+    `failure_class` stored when the block was written, not a fresh read of the item:
+    the item's evidence later gains the next attempt's commit, and reading it again
+    would count the exempt block. `db` and `item` stay on the signature because every
+    caller passes them; the classification no longer consults them.
+    """
+    del db, item
     if row.outcome == "blocked":
-        if db is not None and item is not None and _dependency_only_block(db, item, row):
-            return False
-        return True
+        return row.failure_class != FAILURE_DEPENDENCY
     if row.outcome == "bounced":
         return row.failure_class != FAILURE_DELIVERY
     return False
@@ -1828,8 +1844,10 @@ def _unsigned_s_attempts(db: Session, item: Item) -> list[Delegation]:
     GRPH-2902: the cap uses the same split as the tier rule (`_work_failure`). A lost lease
     (`released`), a stale-base block, a bounce stored with `failure_class=delivery` (a
     conflict with the base, CI red outside the diff, a false-positive scan), and a block
-    that wrote no commit while a dependency was still open (GRPH-3288) did not fail on
-    the work, so they spend no capped attempt.
+    stored with `failure_class=dependency` (GRPH-3288 — no commit, and a dependency still
+    open when that attempt ended) did not fail on the work, so they spend no capped
+    attempt. The class is the one written at the block. A later commit on the branch
+    does not reclassify the earlier row.
 
     An attempt an ANSWERED cap wait listed is not counted again: a person read it and
     allowed more, so the count restarts from that answer. Without this the answer
@@ -2210,7 +2228,15 @@ def on_outcome(db: Session, item: Item, outcome: str, *,
             if row.agent_id and not row.outcome and not row.closed_reason:
                 row.outcome = outcome
                 row.finished_at = now
-                row.failure_class = stored_class
+                # GRPH-3288. Classify from the evidence and the links as they stand NOW,
+                # which is when the attempt ends, and store it. `finished_at` is set
+                # first so the dependency's `done_at` is compared with this ending.
+                # A later attempt's commit note must not be able to change the answer.
+                klass = stored_class
+                if (outcome == "blocked" and item is not None
+                        and _dependency_only_block(db, item, row)):
+                    klass = FAILURE_DEPENDENCY
+                row.failure_class = klass
                 if stored_reason:
                     row.bounce_reason = _with_red_heads(
                         stored_reason, red_heads(row.bounce_reason))
