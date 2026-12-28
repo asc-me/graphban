@@ -1817,6 +1817,18 @@ def _adopt_service_key(args, api_key: str) -> str:
     return result.key
 
 
+def _log_by_line() -> None:
+    """Write stdout a line at a time (GRPH-3224).
+
+    A service's stdout is a file, which Python buffers in blocks: a watcher's log gained nothing
+    while it ran, and SIGTERM threw the buffered lines away. Set here and not in the unit file,
+    so a service installed before this has it too. stderr is always written by line.
+    """
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure:  # absent on a stream a caller put in stdout's place
+        reconfigure(line_buffering=True)
+
+
 def _until(args) -> int:
     """Planner loop. Two clients, one key: minting never goes through ALLOWED_TOOLS."""
     api_key = os.environ.get(API_KEY_ENV)
@@ -3559,6 +3571,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_usage(sys.stderr)
         print("gbfleet: no command given. Try `gbfleet up --help`.", file=sys.stderr)
         return 2
+
+    if args.command in ("until", "up"):
+        # `up` and a plain drain too: the ones a watcher starts write to the watcher's log.
+        _log_by_line()
 
     if args.command == "mcp":
         return _serve_stdio(args)
