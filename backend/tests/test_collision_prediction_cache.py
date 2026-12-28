@@ -1,8 +1,11 @@
 """GRPH-3219: `collision_clusters` asks the embedder once per item text, not once per call."""
+import time
+
 import pytest
 from sqlalchemy import select
 
-from app.db import SessionLocal
+from app.config import settings
+from app.db import SessionLocal, engine
 from app.models import CodeNode, Item, Link, TouchPrediction
 from app.providers.stub import StubEmbedder
 from app.services import code_graph, collision
@@ -193,7 +196,68 @@ def test_a_store_that_cannot_write_does_not_break_the_clusters(board, call, embe
     def refuse():
         raise RuntimeError("no connection")
     with monkeypatch.context() as m:
-        m.setattr("app.db.SessionLocal", refuse)
+        m.setattr(collision, "_side_session", refuse)
         areas, _ = collision._areas_for(
             board, items_svc.list_items(board, project_id="core", open_only=True), "core")
     assert areas["p-3"] == _areas(expected, "p-3")
+
+
+def test_a_store_does_not_queue_behind_an_exhausted_pool(board, embedder, monkeypatch):
+    """GRPH-3221: every pooled connection taken, the prediction is still stored, at once."""
+    pool = engine.pool
+    monkeypatch.setattr(pool, "_timeout", 3)  # a regression waits this long, not 30 s
+    board.connection()  # the caller's own connection, as a request holds it
+    held = []
+    try:
+        while pool.checkedout() < pool.size() + pool._max_overflow:
+            held.append(engine.connect())
+        started = time.monotonic()
+        areas, _ = collision._areas_for(
+            board, items_svc.list_items(board, project_id="core", open_only=True), "core")
+        elapsed = time.monotonic() - started
+    finally:
+        for conn in held:
+            conn.close()
+    board.rollback()
+    assert "app/m3/x.py" in areas["p-3"]
+    assert elapsed < 2, elapsed
+    assert board.get(TouchPrediction, "p-3") is not None
+
+
+def test_a_changed_embed_max_chars_asks_again_for_a_long_text_only(board, call, embedder,
+                                                                     monkeypatch):
+    """GRPH-3221: how much of the text is embedded is part of what the answer depends on."""
+    long_text = WORDS[2] + " " + "padding " * 100
+    board.get(Item, "p-2").description = long_text
+    board.commit()
+    monkeypatch.setattr(settings, "embed_max_chars", 300)
+    call()
+    embedder.asked.clear()
+    call()
+    assert embedder.asked == []
+    monkeypatch.setattr(settings, "embed_max_chars", 400)
+    call()
+    assert len(embedder.asked) == 1 and embedder.asked[0].startswith(WORDS[2])
+    embedder.asked.clear()
+    call()
+    assert embedder.asked == []
+
+
+def test_undoing_an_accept_leaves_no_prediction_row(client, auth, board, embedder):
+    """GRPH-3221: the item an accept created goes on undo, and so does its remembered row."""
+    r = client.post("/api/requests", headers=auth, json={
+        "type": "feature", "title": "webhook retry queue", "project_id": "core"})
+    assert r.status_code == 201, r.text
+    rid = r.json()["id"]
+    r = client.post(f"/api/requests/{rid}/accept", headers=auth, json={"status": "next"})
+    assert r.status_code == 200, r.text
+    item_id, action_id = r.json()["item"]["id"], r.json()["action_id"]
+    collision._areas_for(board, items_svc.list_items(board, project_id="core", open_only=True),
+                         "core")
+    board.rollback()
+    assert board.get(TouchPrediction, item_id) is not None
+    u = client.post(f"/api/requests/{rid}/undo", headers=auth, json={"action_id": action_id})
+    assert u.status_code == 200, u.text
+    board.expire_all()
+    assert board.get(Item, item_id) is None
+    assert board.get(TouchPrediction, item_id) is None
