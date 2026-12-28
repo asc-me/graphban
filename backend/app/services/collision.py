@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import Item, TouchPrediction
+from app.providers.base import clamp_embed_input
 from app.services import clustering
 from app.services import code_graph
 from app.services import items as items_svc
@@ -66,7 +67,7 @@ def _inferred(db: Session, items: list[Item], project_id: str | None) -> dict[st
     """`_infer_paths` for each item, asking the embedder only for what changed (GRPH-3219).
 
     An answer is remembered in `touch_predictions`, so every API worker reuses it, under a digest
-    of the item's text and `code_graph.search_basis`. The basis is read BEFORE the searches: a
+    of the item's text, how much of it the embedder reads, and `code_graph.search_basis`. The basis is read BEFORE the searches: a
     graph published while they run leaves rows the next call does not accept. A failed inference
     is empty for this call and is not remembered."""
     if not items:
@@ -85,8 +86,11 @@ def _inferred(db: Session, items: list[Item], project_id: str | None) -> dict[st
     out: dict[str, list[str]] = {}
     learned: list[dict] = []
     for it in items:
-        key = hashlib.sha256(repr((basis, _PREDICT_TOP_K, _PREDICT_MIN_SIM,
-                                   _inference_text(it))).encode()).hexdigest()
+        text = _inference_text(it)
+        # How much of the text the embedder reads is part of what it read: a changed
+        # `embed_max_chars` asks again for a text longer than either bound, and only for one.
+        key = hashlib.sha256(repr((basis, _PREDICT_TOP_K, _PREDICT_MIN_SIM, text,
+                                   len(clamp_embed_input(text)))).encode()).hexdigest()
         row = known.get(it.id)
         if row is not None and row.basis == key:
             out[it.id] = list(row.paths)
@@ -101,20 +105,41 @@ def _inferred(db: Session, items: list[Item], project_id: str | None) -> dict[st
     return out
 
 
+_side_engine = None
+
+
+def _side_session() -> Session:
+    """A session on a connection of its own, outside the app's pool (GRPH-3221).
+
+    The caller still holds a pooled connection while it stores, so a pooled second one would
+    wait the pool timeout (30 s) whenever busy planner requests had taken the pool. Unpooled,
+    the store opens a connection or fails at once; it never queues behind the requests."""
+    global _side_engine
+    if _side_engine is None:
+        from sqlalchemy import create_engine
+        from sqlalchemy.pool import NullPool
+
+        from app.db import engine
+        _side_engine = create_engine(
+            engine.url, poolclass=NullPool,
+            connect_args=({"check_same_thread": False} if settings.is_sqlite
+                          else {"connect_timeout": 2}))
+    return Session(bind=_side_engine)
+
+
 def _remember(project_id: str, rows: list[dict]) -> None:
     """Store predictions on a session of their own, and drop those of finished items.
 
     Its own session because clustering is a read: committing the caller's would publish whatever
-    it has half done and expire every item it loaded. Never raises and never waits long for a
-    lock: a prediction that was not stored is only computed again."""
-    from app.db import SessionLocal
-
+    it has half done and expire every item it loaded. Never raises and never waits long, for a
+    lock or for a connection (`_side_session`): a prediction that was not stored is only
+    computed again."""
     if settings.is_sqlite:
         from sqlalchemy.dialects.sqlite import insert
     else:
         from sqlalchemy.dialects.postgresql import insert
     try:
-        own = SessionLocal()
+        own = _side_session()
         try:
             # The same bound as `llm_meter`: on SQLite the caller may itself hold the write lock.
             own.execute(sql_text("PRAGMA busy_timeout=250" if settings.is_sqlite
@@ -131,11 +156,7 @@ def _remember(project_id: str, rows: list[dict]) -> None:
             ).execution_options(synchronize_session=False))
             own.commit()
         finally:
-            own.rollback()
-            if settings.is_sqlite:
-                # Back to the driver's default before the pool hands the connection on.
-                own.execute(sql_text("PRAGMA busy_timeout=5000"))
-            own.close()
+            own.close()  # unpooled: the connection, and its timeout setting, end here
     except Exception as exc:  # noqa: BLE001 — a cache write never breaks the planner
         logger.warning("touch-area predictions not stored for %s (%s: %s)", project_id,
                        type(exc).__name__, exc)
