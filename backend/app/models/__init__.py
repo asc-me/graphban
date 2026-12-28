@@ -5640,8 +5640,10 @@ class Document(Base):
     # Unique in the project for a `system_spec` (`auth-flow`). Empty for every other kind.
     # Also stored in `screen` so the existing identity unique constraint versions by slug.
     slug: Mapped[str] = mapped_column(String, default="", server_default="")
-    # `major.minor` for a `system_spec` (GRPH-3258). Ideas and drafts are 0.n; a lock
-    # writes the next major as n.0. Other kinds leave both at 0.
+    # `major.minor` for a `system_spec` (GRPH-3258). A spec with no approved base is 0.n;
+    # a draft from an approved version carries that version's major, and a lock writes the
+    # next major as n.0. Minors are allocated across the whole spec and never reused
+    # (GRPH-3261). Other kinds leave both at 0.
     spec_major: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     spec_minor: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     # The approved `major.minor` this draft started from. Empty: started from an idea,
@@ -5714,6 +5716,28 @@ class DocumentChunk(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     document: Mapped[Document | None] = relationship(back_populates="chunks")
+
+
+class PrdSpec(Base):
+    """One approval's reliance on a system spec (GRPH-3261, P156): the version the PRD
+    relied on and the version it produced. Written when the PRD's approval locks its
+    drafts, in the approval's transaction. `produces` empty is "no change, no version":
+    the draft's text was identical to its base, so the PRD is recorded as relying on the
+    base and no new major exists. A cited idea is never linked, so it never gets a row.
+    Append-only: a rebaseline that locks the same slug again writes a new row.
+    """
+
+    __tablename__ = "prd_specs"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    prd_id: Mapped[str] = mapped_column(String, index=True)
+    slug: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The approved `major.minor` the draft started from. Empty: no approved base existed.
+    relies_on: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The `major.minor` the approval locked. Empty: the text was unchanged, no version made.
+    produces: Mapped[str] = mapped_column(String, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class Citation(Base):
