@@ -23,6 +23,8 @@ export interface LaidConnection {
   /** Where the label is drawn. Connections between the same two boxes get separate places. */
   labelX: number;
   labelY: number;
+  /** A label on a steep line sits beside it, on the outer side of its track. */
+  labelAnchor: "start" | "middle" | "end";
   label: string;
   joined: number;
 }
@@ -151,7 +153,22 @@ function pack(
   for (const kid of kids) {
     if (kid.kind === "group" && !kid.closed) inner[kid.id] = pack(scene, kid.id, direction);
   }
-  const rank = ranksOf(kids, scene.connections);
+  // A connection to a box inside a group here orders that group, so it is read at this
+  // level as a connection to the group.
+  const here = new Set(kids.map((kid) => kid.id));
+  const parents = new Map(scene.boxes.map((box) => [box.id, box.parent]));
+  const lift = (id: string): string | null => {
+    let at: string | null | undefined = id;
+    for (let hops = 0; at != null && !here.has(at) && hops <= scene.boxes.length; hops++) at = parents.get(at);
+    return at != null && here.has(at) ? at : null;
+  };
+  const lifted: VisibleConnection[] = [];
+  for (const edge of scene.connections) {
+    const from = lift(edge.from);
+    const to = lift(edge.to);
+    if (from !== null && to !== null && from !== to) lifted.push({ ...edge, from, to });
+  }
+  const rank = ranksOf(kids, lifted);
   const columns = new Map<number, VisibleBox[]>();
   for (const kid of kids) {
     const r = rank.get(kid.id) ?? 0;
@@ -160,11 +177,8 @@ function pack(
     columns.set(r, list);
   }
   // A label is drawn across the gap between two columns: the gap is as wide as the longest.
-  const here = new Set(kids.map((kid) => kid.id));
   let longest = 0;
-  for (const edge of scene.connections) {
-    if (here.has(edge.from) && here.has(edge.to)) longest = Math.max(longest, edge.label.length);
-  }
+  for (const edge of lifted) longest = Math.max(longest, edge.label.length);
   const gapX = Math.max(GAP_X, longest ? longest * LABEL_CHAR_W + 24 : 0);
   const gapAlong = horizontal ? GAP_Y : gapX;
   const gapAcross = horizontal ? gapX : GAP_Y;
@@ -228,20 +242,25 @@ function leave(box: LaidBox, from: Point, dx: number, dy: number): Point {
 }
 
 /** A straight line between two boxes, moved `shift` to the side of the line between their centers. */
-function straight(from: LaidBox, to: LaidBox, shift: number, flip: boolean): { start: Point; end: Point } {
+function straight(
+  from: LaidBox,
+  to: LaidBox,
+  shift: number,
+  flip: boolean,
+): { start: Point; end: Point; side: number } {
   const a = center(from);
   const b = center(to);
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const length = Math.hypot(dx, dy);
-  if (length === 0) return { start: a, end: b };
+  if (length === 0) return { start: a, end: b, side: 0 };
   // The side is measured the same way for a-->b and b-->a, so the two do not share a track.
   const side = flip ? -1 : 1;
   const nx = (-dy / length) * shift * side;
   const ny = (dx / length) * shift * side;
   const start = leave(from, { x: a.x + nx, y: a.y + ny }, dx, dy);
   const end = leave(to, { x: b.x + nx, y: b.y + ny }, -dx, -dy);
-  return { start, end };
+  return { start, end, side: nx };
 }
 
 function round(n: number): number {
@@ -285,7 +304,9 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
         d: `M ${round(x)} ${round(y - 8)} C ${round(x + LOOP)} ${round(y - 26)} ${round(x + LOOP)} ${round(y + 26)} ${round(x)} ${round(y + 8)}`,
         labelX: x + LOOP,
         labelY: y - 24,
+        labelAnchor: "middle",
       });
+      width = Math.max(width, x + LOOP + (edge.label.length * LABEL_CHAR_W) / 2 + MARGIN);
       continue;
     }
     const pair = pairOf(edge);
@@ -294,9 +315,18 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
     used.set(pair, index + 1);
     const lane = count > 1 ? Math.min(LANE, LANE_SPREAD / (count - 1)) : 0;
     const shift = (index - (count - 1) / 2) * lane;
-    const { start, end } = straight(from, to, shift, compareIds(edge.from, edge.to) > 0);
+    const { start, end, side } = straight(from, to, shift, compareIds(edge.from, edge.to) > 0);
     // Labels of connections on neighboring tracks sit at different points along the line.
     const along = (index + 1) / (count + 1);
+    const px = start.x + (end.x - start.x) * along;
+    const py = start.y + (end.y - start.y) * along;
+    // Across a flat line the label sits above it. A steep line would run through the
+    // words, so there the label sits beside the line, away from the other tracks.
+    const steep = Math.abs(end.y - start.y) > Math.abs(end.x - start.x);
+    const labelAnchor = !steep ? "middle" : side < 0 ? "end" : "start";
+    const labelX = !steep ? px : side < 0 ? px - 6 : px + 6;
+    const reach = edge.label.length * LABEL_CHAR_W * (labelAnchor === "start" ? 1 : labelAnchor === "middle" ? 0.5 : 0);
+    width = Math.max(width, labelX + reach + MARGIN);
     connections.push({
       ...edge,
       x1: start.x,
@@ -304,8 +334,9 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
       x2: end.x,
       y2: end.y,
       d: `M ${round(start.x)} ${round(start.y)} L ${round(end.x)} ${round(end.y)}`,
-      labelX: start.x + (end.x - start.x) * along,
-      labelY: start.y + (end.y - start.y) * along - 6,
+      labelX,
+      labelY: steep ? py + 3 : py - 6,
+      labelAnchor,
     });
   }
   return { width, height, boxes, connections };

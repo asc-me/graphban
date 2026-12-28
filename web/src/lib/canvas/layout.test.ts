@@ -200,7 +200,20 @@ describe("GRPH-3238 layout keeps what the text says", () => {
       expect(ok.d).not.toBe(fails.d);
       const apart = Math.hypot(ok.labelX - fails.labelX, ok.labelY - fails.labelY);
       expect(apart).toBeGreaterThanOrEqual(14);
+      // Across a flat line a label sits above it; beside a steep one, each on its outer side.
+      expect([ok.labelAnchor, fails.labelAnchor].sort()).toEqual(
+        direction === "LR" ? ["middle", "middle"] : ["end", "start"],
+      );
     }
+  });
+
+  it("makes the picture wide enough for a label beside a steep line", () => {
+    const label = "the password does not match the stored hash";
+    const { scene, layout } = lay(["flowchart TD", `  a -->|${label}| b`]);
+    expectPlaced(scene, layout);
+    const [edge] = layout.connections;
+    expect(edge.labelAnchor).toBe("start");
+    expect(layout.width).toBeGreaterThanOrEqual(edge.labelX + label.length * 6);
   });
 
   it("reads RL and BT from the other side", () => {
@@ -231,6 +244,24 @@ describe("GRPH-3238 layout keeps what the text says", () => {
     expect(layout.boxes.a.w).toBeGreaterThanOrEqual("Check the password against the stored hash".length * 7);
     const gap = layout.boxes.b.x - (layout.boxes.a.x + layout.boxes.a.w);
     expect(gap).toBeGreaterThanOrEqual("the password does not match".length * 6);
+  });
+
+  it("puts a group after a box that connects into it, and before one it connects out to", () => {
+    const { scene, layout } = lay([
+      "flowchart TD",
+      "  z --> b",
+      '  subgraph g["G"]',
+      '    subgraph inner["Inner"]',
+      "      b",
+      "    end",
+      "    c",
+      "  end",
+      "  c --> a",
+    ]);
+    expectPlaced(scene, layout);
+    const bottom = (id: string) => layout.boxes[id].y + layout.boxes[id].h;
+    expect(bottom("z")).toBeLessThan(layout.boxes.g.y);
+    expect(bottom("g")).toBeLessThan(layout.boxes.a.y);
   });
 
   it("orders boxes by their ids the same way in every locale", () => {

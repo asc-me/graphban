@@ -157,7 +157,7 @@ export function DiagramCanvas({
                 <text
                   x={edge.labelX}
                   y={edge.labelY}
-                  textAnchor="middle"
+                  textAnchor={edge.labelAnchor}
                   fontSize={10}
                   className="fill-muted font-sans"
                 >
