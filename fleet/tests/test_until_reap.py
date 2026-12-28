@@ -25,7 +25,8 @@ import pytest
 
 import gbfleet.supervisor as sup
 from gbfleet import hostos
-from gbfleet.spawn import Child
+from gbfleet.seat import Seat
+from gbfleet.spawn import Child, LaunchFailed
 from gbfleet.supervisor import Wave, _reap_all, reap_stragglers, unreaped
 from gbfleet.until import Report
 from gbfleet.worktree import create
@@ -132,6 +133,45 @@ def test_a_child_left_without_a_reap_is_named_in_the_summary(
     assert len(wave.reaped) == 1
     assert list(payload["unreaped"]) == [REUSED]
     assert "never reaped" in payload["unreaped"][REUSED]
+
+
+@posix_only
+def test_failed_launch_reaps_its_tree_without_signalling_a_live_siblings_helper(
+    git_repo: Path, tmp_path: Path, monkeypatch,
+):
+    """The second seat fails before registration while the first has a helper in its tree."""
+    workspace = tmp_path / "ws"
+    wave = Wave()
+    live, helper, leak = 6601, 6602, 6603
+    signalled = []
+
+    def launch(tree, *args, on_spawned, **kwargs):
+        if not wave.spawned:
+            on_spawned(_child(tree, workspace, live, "GRPH-LIVE", code=None))
+            return
+
+        # Only the helper belongs to the first seat. Both processes work in the
+        # second tree, so cwd alone would select both for termination.
+        monkeypatch.setattr(hostos, "own_live_pids", lambda: [live, helper, leak])
+        monkeypatch.setattr(hostos, "process_parents", lambda: {helper: live, leak: 1})
+        monkeypatch.setattr(hostos, "process_cwds", lambda pids: {
+            live: str(wave.spawned[0].worktree), helper: str(tree.path), leak: str(tree.path),
+        })
+        monkeypatch.setattr(hostos, "end_pid", signalled.append)
+        monkeypatch.setattr(hostos, "pid_is_alive", lambda pid: pid not in signalled)
+        raise LaunchFailed("second seat failed")
+
+    monkeypatch.setattr(sup, "start_one", launch)
+    seats = [
+        Seat(code=f"WORKER-{slot}", server_url="http://gb.invalid", api_key="k")
+        for slot in (1, 2)
+    ]
+    sup._start(wave, seats, lambda *a, **kw: None, git_repo, workspace, "wave",
+               sup_client(), sup.Limits(max_workers=2), base="main")
+
+    assert len(wave.spawned) == 1 and wave.spawned[0].running
+    assert len(wave.reaped) == 1 and wave.reaped[0].removed
+    assert signalled == [leak]
 
 
 @posix_only

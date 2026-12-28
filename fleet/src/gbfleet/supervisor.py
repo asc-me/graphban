@@ -2234,7 +2234,7 @@ def _start(
                 # Nothing ever ran in it, so there is nothing to salvage — but reap it
                 # rather than unlinking, so the one code path that removes worktrees
                 # stays the one that knows about seat files.
-                wave.reaped.append(wt_mod.reap(tree))
+                wave.reaped.append(wt_mod.reap(tree, keep_pids=_live_keep_pids(wave, started)))
             # The one that failed AND every one after it. Counting only the failure
             # leaves the caller to work the rest out from len(spawned), which is the
             # inference this field exists to remove — and a short list reads as
