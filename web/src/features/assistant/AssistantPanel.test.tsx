@@ -108,7 +108,7 @@ it("shows the diagram before and after, the text diff, and approve or reject", a
   const before = within(changed).getByTestId("diagram-before");
   const sketch = within(before).getByTestId("sketch-diagram");
   expect(sketch.textContent).toContain("Start");
-  const after = await within(changed).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+  const after = await within(changed).findByTestId("diagram-canvas", {}, { timeout: 15000 });
   expect(after.querySelector("svg")).not.toBeNull();
   expect(after.textContent).toContain("Retry");
   expect(within(changed).getByTestId("diagram-diff").textContent).toContain('retry["Retry"]');

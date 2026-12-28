@@ -73,7 +73,7 @@ function show(path: string) {
 }
 
 async function expectMermaid(root: HTMLElement) {
-  const diagram = await within(root).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+  const diagram = await within(root).findByTestId("diagram-canvas", {}, { timeout: 15000 });
   expect(diagram.querySelector("svg")).not.toBeNull();
 }
 

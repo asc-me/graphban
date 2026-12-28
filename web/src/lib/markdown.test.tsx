@@ -56,7 +56,7 @@ function diagramBody(): string {
 }
 
 async function expectBothDiagrams(root: HTMLElement) {
-  const diagram = await within(root).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+  const diagram = await within(root).findByTestId("diagram-canvas", {}, { timeout: 15000 });
   expect(diagram.querySelector("svg")).not.toBeNull();
   const sketch = within(root).getByTestId("sketch-diagram");
   expect(sketch.tagName).toBe("svg");
@@ -427,9 +427,8 @@ describe("GRPH-2706 mermaid failure and security", () => {
     const spy = vi.spyOn(mermaid, "initialize");
     const source = [
       "```mermaid",
-      "flowchart LR",
-      '  A["<b>Hi</b><script>alert(1)</script>"]',
-      "  click A callback",
+      "sequenceDiagram",
+      "  Alice->>Bob: <b>Hi</b>",
       "```",
     ].join("\n");
     const { container } = render(<Markdown source={source} />);
@@ -592,7 +591,7 @@ describe("GRPH-2704 diagram citations", () => {
       "```",
     ].join("\n");
     const { container } = render(<Markdown source={source} citationVerdicts={CITATION_VERDICTS} />);
-    const diagram = await within(container).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    const diagram = await within(container).findByTestId("diagram-canvas", {}, { timeout: 15000 });
     expect(diagram.querySelector("svg")).not.toBeNull();
     expectCitationLink(diagram, RESOLVED, "/code?sel=web%2Fsrc%2FApp.tsx", "resolved");
     expectCitationLink(diagram, RESOLVED_ITEM, "/tracker?select=GRPH-1", "resolved");
@@ -1028,7 +1027,7 @@ describe("GRPH-3003 citations in every body", () => {
   it("renders every kind in a mermaid node label as a link to its route", async () => {
     const source = ["```mermaid", "flowchart LR", ...KINDS.map(([raw], i) => `  N${i}["${raw}"]`), "```"].join("\n");
     const { container } = render(<Markdown source={source} citationVerdicts={ALL_RESOLVED} />);
-    const diagram = await within(container).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    const diagram = await within(container).findByTestId("diagram-canvas", {}, { timeout: 15000 });
     for (const [raw, href] of KINDS) expectCitationLink(diagram, raw, href, "resolved");
   });
 
@@ -1167,7 +1166,8 @@ describe("GRPH-3237 a diagram the canvas cannot read", () => {
       "```",
     ].join("\n");
     render(<Markdown source={readable} />);
-    await screen.findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    await screen.findByTestId("diagram-canvas", {}, { timeout: 15000 });
+    expect(screen.queryByTestId("mermaid-diagram")).toBeNull();
     expect(screen.queryByTestId("diagram-canvas-reason")).toBeNull();
   });
 });
