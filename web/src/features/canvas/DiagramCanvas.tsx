@@ -1,21 +1,186 @@
 import * as React from "react";
 
 import {
+  canvasUnchanged,
   closedGroupOfStep,
+  compareCanvas,
   drawnInFlow,
   flowIds,
+  groupsAround,
   layoutScene,
   numbersOnDrawn,
   readCanvasDiagram,
   representative,
   visibleScene,
+  type CanvasChange,
+  type CanvasDiagram,
+  type CanvasLayout,
+  type ChangedBox,
+  type ChangedConnection,
 } from "@/lib/canvas";
-import { useGraphViewport } from "@/lib/graph/useGraphViewport";
+import { useGraphFind } from "@/lib/graph/useGraphFind";
+import { NODE_TAB_INDEX, useGraphKeyboard } from "@/lib/graph/useGraphKeyboard";
+import { panToShow, useGraphViewport, zoomAbout, type Viewport } from "@/lib/graph/useGraphViewport";
 import {
   citationHref,
   splitLabel,
   type CitationVerdict,
 } from "@/lib/markdown";
+
+const ZOOM_STEP = 1.25;
+/** The keys that move focus from box to box. With Shift the arrows slide the view instead. */
+const ARROWS = new Set(["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"]);
+const ENDS = new Set(["Home", "End"]);
+const FIND_ROWS = 8;
+
+function findIds(diagram: CanvasDiagram | null): string[] {
+  if (!diagram) return [];
+  return [...Object.keys(diagram.boxes), ...Object.keys(diagram.groups)];
+}
+
+function findText(diagram: CanvasDiagram | null, id: string): string {
+  const box = diagram?.boxes[id];
+  const group = diagram?.groups[id];
+  return `${id} ${box?.label ?? group?.label ?? ""}`;
+}
+
+/** True when a label draws a citation as a link. */
+function hasLink(label: string): boolean {
+  return splitLabel(label).some((part) => part.token);
+}
+
+/** True when the viewport does not hold the whole laid-out map. */
+function onlyPartVisible(viewport: Viewport, width: number, height: number): boolean {
+  const left = (0 - viewport.x) / viewport.k;
+  const top = (0 - viewport.y) / viewport.k;
+  const right = (width - viewport.x) / viewport.k;
+  const bottom = (height - viewport.y) / viewport.k;
+  const pad = 1;
+  return left > pad || top > pad || right < width - pad || bottom < height - pad;
+}
+
+function boxChangeText(box: ChangedBox): string {
+  if (box.kind === "new") return `${box.label} — New`;
+  if (box.kind === "gone") return `${box.label} — Goes away`;
+  return `${box.label} — changed`;
+}
+
+function connectionChangeText(edge: ChangedConnection): string {
+  const line = edge.label ? `${edge.from} → ${edge.to} (${edge.label})` : `${edge.from} → ${edge.to}`;
+  return edge.kind === "new" ? `${line} — New` : `${line} — Goes away`;
+}
+
+function ChangeLists({
+  change,
+  unread,
+}: {
+  change: CanvasChange | null;
+  unread: boolean;
+}) {
+  const empty = change !== null && canvasUnchanged(change);
+  return (
+    <>
+      <section
+        data-testid="canvas-what-changes"
+        aria-label="What changes"
+        className="border-b border-line-2 px-3 py-2 text-sm"
+      >
+        <h2 className="font-semibold text-fg">What changes</h2>
+        {unread ? (
+          <p>The other version could not be read.</p>
+        ) : empty ? (
+          <p>No change</p>
+        ) : (
+          <ul>
+            {change?.boxes.map((box) => (
+              <li key={`box-${box.kind}-${box.id}`} data-change-box={box.id} data-change-kind={box.kind}>
+                {boxChangeText(box)}
+              </li>
+            ))}
+            {change?.connections.map((edge, i) => (
+              <li
+                key={`edge-${edge.kind}-${edge.from}-${edge.to}-${i}`}
+                data-change-connection={`${edge.from}->${edge.to}`}
+                data-change-kind={edge.kind}
+              >
+                {connectionChangeText(edge)}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+      <section
+        data-testid="canvas-compare"
+        aria-label="Compare"
+        className="border-b border-line-2 px-3 py-2 text-sm"
+      >
+        <h2 className="font-semibold text-fg">Compare</h2>
+        {unread ? (
+          <p>The other version could not be read.</p>
+        ) : empty ? (
+          <p>No changed boxes or connections</p>
+        ) : (
+          <ul aria-label="Changed boxes and connections">
+            {change?.boxes.map((box) => (
+              <li key={`cmp-box-${box.kind}-${box.id}`}>
+                Box {box.id}
+                {box.kind === "new" ? " — New" : box.kind === "gone" ? " — Goes away" : " — changed"}
+              </li>
+            ))}
+            {change?.connections.map((edge, i) => (
+              <li key={`cmp-edge-${edge.kind}-${edge.from}-${edge.to}-${i}`}>
+                Connection {edge.from} → {edge.to}
+                {edge.kind === "new" ? " — New" : " — Goes away"}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </>
+  );
+}
+
+function OverviewMap({
+  layout,
+  viewport,
+}: {
+  layout: CanvasLayout;
+  viewport: Viewport;
+}) {
+  const left = (0 - viewport.x) / viewport.k;
+  const top = (0 - viewport.y) / viewport.k;
+  const viewW = layout.width / viewport.k;
+  const viewH = layout.height / viewport.k;
+  return (
+    <svg
+      data-testid="canvas-overview"
+      viewBox={`0 0 ${layout.width} ${layout.height}`}
+      className="pointer-events-none absolute bottom-2 right-2 h-20 w-28 rounded border border-line-2 bg-surface/90"
+      aria-label="Overview map"
+    >
+      {Object.values(layout.boxes).map((box) => (
+        <rect
+          key={box.id}
+          x={box.x}
+          y={box.y}
+          width={box.w}
+          height={box.h}
+          className="fill-fg-2"
+          opacity={0.45}
+        />
+      ))}
+      <rect
+        data-testid="canvas-overview-view"
+        x={left}
+        y={top}
+        width={viewW}
+        height={viewH}
+        className="fill-accent/15 stroke-accent"
+        strokeWidth={Math.max(2, layout.width / 80)}
+      />
+    </svg>
+  );
+}
 
 function BoxLabel({
   label,
@@ -65,22 +230,63 @@ function BoxLabel({
 
 export function DiagramCanvas({
   source,
+  compareWith,
   citationVerdicts,
   header,
 }: {
   source: string;
+  compareWith?: string;
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
   header?: React.ReactNode;
 }) {
   const diagram = React.useMemo(() => readCanvasDiagram(source), [source]);
+  const other = React.useMemo(
+    () => (compareWith === undefined ? null : readCanvasDiagram(compareWith)),
+    [compareWith],
+  );
+  const change = React.useMemo(
+    () => (diagram && other ? compareCanvas(other, diagram) : null),
+    [diagram, other],
+  );
+  const comparing = compareWith !== undefined;
+  const compareUnread = comparing && other === null;
   const [closed, setClosed] = React.useState<Set<string>>(() => new Set());
   const [flowName, setFlowName] = React.useState<string | null>(null);
   const [stepIndex, setStepIndex] = React.useState(0);
+  const [selected, setSelected] = React.useState<string | null>(null);
+  const [revealId, setRevealId] = React.useState<string | null>(null);
+  const [full, setFull] = React.useState(false);
+  const rootRef = React.useRef<HTMLDivElement | null>(null);
+  const pointerInside = React.useRef(false);
+  const ids = React.useMemo(() => findIds(diagram), [diagram]);
+  // A document draws one canvas per diagram, so `/` goes to the canvas the reader is on:
+  // the one that holds the pointer or the focus, or the one in full screen.
+  const find = useGraphFind(ids, (id) => findText(diagram, id), {
+    answers: () => {
+      const root = rootRef.current;
+      if (!root) return false;
+      return (
+        pointerInside.current ||
+        root.contains(document.activeElement) ||
+        document.fullscreenElement === root
+      );
+    },
+  });
+
   React.useEffect(() => {
     setClosed(new Set());
     setFlowName(null);
     setStepIndex(0);
-  }, [source]);
+    setSelected(null);
+    setRevealId(null);
+    find.clear();
+  }, [source, find.clear]);
+
+  React.useEffect(() => {
+    const onFull = () => setFull(document.fullscreenElement === rootRef.current);
+    document.addEventListener("fullscreenchange", onFull);
+    return () => document.removeEventListener("fullscreenchange", onFull);
+  }, []);
 
   const scene = React.useMemo(
     () => (diagram ? visibleScene(diagram, closed) : null),
@@ -94,17 +300,71 @@ export function DiagramCanvas({
   const width = layout?.width ?? 320;
   const height = layout?.height ?? 180;
   const view = useGraphViewport(width, height, { panAnywhere: true });
-
-  if (!diagram || !scene || !layout) return null;
-
-  const toggle = (id: string) => {
+  const tabOrder = React.useMemo(() => (scene ? scene.boxes.map((box) => box.id) : []), [scene]);
+  const toggle = React.useCallback((id: string) => {
     setClosed((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
+  // The group Enter or Space just closed or opened. Its node is drawn again, so focus has
+  // to be put back on it. A group toggled with the mouse never sets this.
+  const refocus = React.useRef<string | null>(null);
+  const kb = useGraphKeyboard({
+    order: tabOrder,
+    onSelect: (id) => {
+      if (diagram?.groups[id]) {
+        refocus.current = id;
+        toggle(id);
+      } else setSelected(id);
+    },
+    onClear: () => {
+      setSelected(null);
+      // Escape leaves the box. Focus goes back to the canvas with it, so no box keeps
+      // focus that Enter would then pass over.
+      view.svgRef.current?.focus({ preventScroll: true });
+    },
+    onExpand: () => {},
+    setViewport: view.setViewport,
+  });
+
+  React.useEffect(() => {
+    if (!revealId || !layout?.boxes[revealId]) return;
+    const box = layout.boxes[revealId];
+    view.fitTo([
+      { x: box.x, y: box.y },
+      { x: box.x + box.w, y: box.y + box.h },
+    ]);
+    setRevealId(null);
+  }, [revealId, layout, view.fitTo]);
+
+  // A key that moves focus to a box outside the zoomed view slides the view to that box,
+  // so the reader can see where focus went. Counted per key press: a click on a box
+  // moves focus too, and must not move the view.
+  const [moves, setMoves] = React.useState(0);
+  React.useEffect(() => {
+    const box = kb.focusId ? layout?.boxes[kb.focusId] : null;
+    if (!moves || !box) return;
+    view.setViewport((current) => panToShow(current, box, width, height));
+    // Only a key press runs this. The box and the layout are read as that press left them.
+  }, [moves]);
+
+  // Closing or opening a group from the keyboard remounts that group's node. Put focus back
+  // on it so the next Enter still reaches the same group. Nothing else moves focus here:
+  // a group toggled with the mouse leaves focus where the reader put it.
+  React.useEffect(() => {
+    const id = refocus.current;
+    refocus.current = null;
+    if (!id) return;
+    const el = [...(view.svgRef.current?.querySelectorAll("[data-canvas-id]") ?? [])].find(
+      (node) => node.getAttribute("data-canvas-id") === id,
+    );
+    if (el instanceof SVGElement) el.focus({ preventScroll: true });
+  }, [closed, view.svgRef]);
+
+  if (!diagram || !scene || !layout) return null;
 
   const flow = flowName ? diagram.flows.find((item) => item.name === flowName) ?? null : null;
   const inFlow = flow ? flowIds(flow) : null;
@@ -119,9 +379,117 @@ export function DiagramCanvas({
       ])
     : null;
 
+  const hits = ids.filter((id) => find.matches.has(id));
+  const reveal = (id: string) => {
+    setClosed((prev) => {
+      const next = new Set(prev);
+      for (const group of groupsAround(diagram, id)) next.delete(group);
+      return next;
+    });
+    setSelected(id);
+    setRevealId(id);
+    find.clear();
+  };
+  // The viewBox is the layout's own size and the layout carries its own margin, so the whole
+  // diagram fits at the view the canvas opens with. `fitTo` would pad it again and shrink it.
+  const fitAll = view.reset;
+  const zoomBy = (factor: number) => {
+    view.setViewport((current) => zoomAbout(current, factor, width / 2, height / 2));
+  };
+  const toggleFull = () => {
+    const root = rootRef.current;
+    if (!root) return;
+    if (document.fullscreenElement === root) {
+      void document.exitFullscreen?.();
+      return;
+    }
+    void root.requestFullscreen?.();
+  };
+  const showOverview = onlyPartVisible(view.viewport, width, height);
+
   return (
-    <div data-testid="diagram-canvas" className="my-3 overflow-hidden rounded-lg border border-line-2 bg-surface-2">
+    <div
+      ref={rootRef}
+      data-testid="diagram-canvas"
+      onPointerEnter={() => {
+        pointerInside.current = true;
+      }}
+      onPointerLeave={() => {
+        pointerInside.current = false;
+      }}
+      className={
+        full
+          ? "flex h-screen max-w-full min-w-0 flex-col overflow-hidden overflow-x-hidden bg-surface-2"
+          : "my-3 max-w-full min-w-0 overflow-hidden overflow-x-hidden rounded-lg border border-line-2 bg-surface-2"
+      }
+    >
       {header}
+      <div
+        data-testid="canvas-find"
+        className="flex flex-wrap items-center gap-2 border-b border-line-2 px-3 py-2 text-sm"
+      >
+        <input
+          ref={find.inputRef}
+          value={find.query}
+          onChange={(event) => find.setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") find.clear();
+            if (event.key === "Enter" && hits[0]) {
+              event.preventDefault();
+              reveal(hits[0]);
+            }
+          }}
+          placeholder="Find a box"
+          aria-label="Find a box"
+          className="min-w-0 flex-1 rounded border border-control bg-surface px-2 py-1 text-fg"
+        />
+        <button
+          type="button"
+          aria-label="Zoom out"
+          className="rounded border border-control px-2 py-1"
+          onClick={() => zoomBy(1 / ZOOM_STEP)}
+        >
+          −
+        </button>
+        <button
+          type="button"
+          aria-label="Zoom in"
+          className="rounded border border-control px-2 py-1"
+          onClick={() => zoomBy(ZOOM_STEP)}
+        >
+          +
+        </button>
+        <button type="button" className="rounded border border-control px-2 py-1" onClick={fitAll}>
+          Fit
+        </button>
+        <button type="button" className="rounded border border-control px-2 py-1" onClick={toggleFull}>
+          {full ? "Exit full screen" : "Full screen"}
+        </button>
+      </div>
+      {find.active ? (
+        <div
+          role="listbox"
+          aria-label="Matching boxes"
+          className="border-b border-line-2 bg-surface px-3 py-1 text-sm"
+        >
+          {hits.length === 0 ? (
+            <p className="py-1 text-muted">No box matches that.</p>
+          ) : (
+            hits.slice(0, FIND_ROWS).map((id) => (
+              <button
+                key={id}
+                type="button"
+                role="option"
+                className="block w-full rounded border border-control px-2 py-1 text-left"
+                onClick={() => reveal(id)}
+              >
+                {diagram.boxes[id]?.label ?? diagram.groups[id]?.label ?? id}
+              </button>
+            ))
+          )}
+        </div>
+      ) : null}
+      {comparing ? <ChangeLists change={change} unread={compareUnread} /> : null}
       {diagram.flows.length > 0 ? (
         <div data-testid="canvas-flow" className="flex flex-wrap items-center gap-2 border-b border-line-2 px-3 py-2 text-sm">
           <label className="flex items-center gap-2 text-muted">
@@ -172,14 +540,30 @@ export function DiagramCanvas({
           ) : null}
         </div>
       ) : null}
+      <div className="relative min-h-0 min-w-0 max-w-full flex-1 overflow-hidden">
       <svg
         ref={view.svgRef}
         viewBox={`0 0 ${width} ${height}`}
         width="100%"
-        role="img"
+        role="application"
+        tabIndex={0}
         aria-label="Diagram canvas"
-        className="block h-[min(420px,70vh)] w-full touch-none"
+        className={
+          full
+            ? "block h-full w-full max-w-full touch-none"
+            : "block h-[min(420px,70vh)] w-full max-w-full touch-none"
+        }
         {...view.svgHandlers}
+        onKeyDown={(event) => {
+          // Enter and Space act on the box that holds focus. With focus on the canvas itself
+          // no box holds it, so the box the arrows last reached is not opened behind the reader.
+          const opens = event.key === "Enter" || event.key === " ";
+          if (opens && event.target === event.currentTarget) return;
+          kb.onKeyDown(event);
+          if (ENDS.has(event.key) || (ARROWS.has(event.key) && !event.shiftKey)) {
+            setMoves((n) => n + 1);
+          }
+        }}
       >
         <g transform={view.transform}>
           {scene.boxes
@@ -191,9 +575,18 @@ export function DiagramCanvas({
               return (
                 <g
                   key={`frame-${box.id}`}
+                  ref={kb.registerNode(box.id)}
+                  tabIndex={NODE_TAB_INDEX}
+                  role="button"
+                  aria-label={`${box.label}, group, open`}
+                  aria-expanded={true}
+                  onFocus={() => kb.setFocusId(box.id)}
+                  data-canvas-id={box.id}
                   data-canvas-group={box.id}
                   data-closed="false"
                   data-dimmed={faded ? "true" : undefined}
+                  data-selected={selected === box.id ? "true" : undefined}
+                  data-focused={kb.focusId === box.id ? "true" : undefined}
                   opacity={faded ? 0.28 : 1}
                 >
                   <rect
@@ -284,9 +677,21 @@ export function DiagramCanvas({
               const highlighted = closedGroup && insideGroup === box.id;
               const stepNumbers = numbers(box.id);
               const onCurrent = Boolean(currentEnds?.has(box.id));
+              // A button's children are hidden from assistive technology, so a box whose
+              // label holds a link is a group: the link inside it stays a link.
+              const holdsLink = hasLink(box.label);
               return (
                 <g
                   key={box.id}
+                  ref={kb.registerNode(box.id)}
+                  tabIndex={NODE_TAB_INDEX}
+                  role={holdsLink ? "group" : "button"}
+                  aria-roledescription={holdsLink && !closedGroup ? "box" : undefined}
+                  aria-label={closedGroup ? `${box.label}, group, closed` : box.label}
+                  aria-expanded={closedGroup && !holdsLink ? false : undefined}
+                  // Focus on the box, or on a link inside it, makes it the box the keys act on.
+                  onFocus={() => kb.setFocusId(box.id)}
+                  data-canvas-id={box.id}
                   data-canvas-box={box.kind === "box" ? box.id : undefined}
                   data-canvas-group={closedGroup ? box.id : undefined}
                   data-closed={closedGroup ? "true" : undefined}
@@ -295,16 +700,15 @@ export function DiagramCanvas({
                   data-flow-highlight={highlighted ? "true" : undefined}
                   data-flow-numbers={stepNumbers.length ? stepNumbers.join(",") : undefined}
                   data-current-step={onCurrent ? "true" : undefined}
+                  data-selected={selected === box.id ? "true" : undefined}
+                  data-focused={kb.focusId === box.id ? "true" : undefined}
                   opacity={faded ? 0.28 : 1}
-                  style={{ cursor: closedGroup ? "pointer" : "default" }}
-                  onClick={
-                    closedGroup
-                      ? (event) => {
-                          event.stopPropagation();
-                          toggle(box.id);
-                        }
-                      : undefined
-                  }
+                  style={{ cursor: "pointer" }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    if (closedGroup) toggle(box.id);
+                    else setSelected(box.id);
+                  }}
                 >
                   <rect
                     x={laid.x}
@@ -313,11 +717,11 @@ export function DiagramCanvas({
                     height={laid.h}
                     rx={6}
                     className={
-                      highlighted || onCurrent || closedGroup
+                      highlighted || onCurrent || closedGroup || selected === box.id
                         ? "fill-surface-2 stroke-accent"
                         : "fill-surface stroke-line-2"
                     }
-                    strokeWidth={highlighted || onCurrent ? 2.5 : 1}
+                    strokeWidth={highlighted || onCurrent || selected === box.id ? 2.5 : 1}
                   />
                   <BoxLabel
                     label={box.label}
@@ -357,6 +761,8 @@ export function DiagramCanvas({
           </marker>
         </defs>
       </svg>
+      {showOverview ? <OverviewMap layout={layout} viewport={view.viewport} /> : null}
+      </div>
     </div>
   );
 }

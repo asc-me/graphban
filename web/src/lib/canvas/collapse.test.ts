@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  groupsAround,
   joinConnections,
   layoutScene,
   readCanvasDiagram,
@@ -333,5 +334,19 @@ describe("GRPH-3238 groups", () => {
       { from: "a", to: "b", label: "", joined: 1 },
     ]);
     expect(visibleScene(diagram, new Set(["g"])).connections).toEqual([]);
+  });
+
+  it("names every group a nested box sits in, innermost first", () => {
+    const diagram = read(
+      "flowchart TD",
+      '  subgraph outer["Outer"]',
+      '    subgraph inner["Inner"]',
+      "      t[Target]",
+      "    end",
+      "  end",
+    );
+    expect(groupsAround(diagram, "t")).toEqual(["inner", "outer"]);
+    expect(groupsAround(diagram, "inner")).toEqual(["outer"]);
+    expect(groupsAround(diagram, "outer")).toEqual([]);
   });
 });

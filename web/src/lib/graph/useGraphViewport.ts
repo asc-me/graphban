@@ -62,6 +62,33 @@ export function clientToView(
   return { x: ((clientX - r.left) / r.width) * width, y: ((clientY - r.top) / r.height) * height };
 }
 
+/** How close to the edge of the view a box may sit and still count as shown. */
+const SHOW_MARGIN = 8;
+
+/**
+ * Slide the view just far enough that `box` is inside an `<svg viewBox="0 0 width height">`.
+ * The zoom never changes, and a box that is already inside gives back the same viewport.
+ * A box larger than the view is shown from its top-left corner.
+ */
+export function panToShow(
+  v: Viewport,
+  box: { x: number; y: number; w: number; h: number },
+  width: number,
+  height: number,
+): Viewport {
+  const shift = (start: number, size: number, extent: number, t: number) => {
+    const lo = start * v.k + t;
+    const hi = (start + size) * v.k + t;
+    if (lo < SHOW_MARGIN) return SHOW_MARGIN - lo;
+    if (hi > extent - SHOW_MARGIN) return Math.max(extent - SHOW_MARGIN - hi, SHOW_MARGIN - lo);
+    return 0;
+  };
+  const dx = shift(box.x, box.w, width, v.x);
+  const dy = shift(box.y, box.h, height, v.y);
+  if (dx === 0 && dy === 0) return v;
+  return { ...v, x: v.x + dx, y: v.y + dy };
+}
+
 /** Viewport that frames `points` with padding, clamped to the zoom range. */
 export function fitViewport(
   points: Pos[],

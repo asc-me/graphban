@@ -1,7 +1,9 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
+import { useGraphFind } from "@/lib/graph/useGraphFind";
 
 const SOURCE = [
   "flowchart LR",
@@ -161,3 +163,399 @@ describe("GRPH-3239 follow a flow", () => {
   });
 });
 
+const NESTED = [
+  "flowchart TD",
+  '  subgraph outer["Outer"]',
+  '    subgraph inner["Inner"]',
+  "      t[Target]",
+  "    end",
+  "    o[Other]",
+  "  end",
+  "  n[Neighbor]",
+  "  t --> n",
+].join("\n");
+
+describe("GRPH-3240 finding things", () => {
+  it("search selects a box inside a closed group and opens the groups around it", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    fireEvent.click(screen.getByText("Outer"));
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "true");
+    expect(canvas.querySelector('[data-canvas-box="t"]')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Find a box"), { target: { value: "Target" } });
+    fireEvent.click(screen.getByRole("option", { name: "Target" }));
+
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "false");
+    expect(canvas.querySelector('[data-canvas-group="inner"]')).toHaveAttribute("data-closed", "false");
+    const found = canvas.querySelector('[data-canvas-box="t"]');
+    expect(found).not.toBeNull();
+    expect(found).toHaveAttribute("data-selected", "true");
+  });
+
+  it("says when a search matches nothing, and keeps Fit, zoom, drag and full screen on the canvas", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    fireEvent.change(screen.getByLabelText("Find a box"), { target: { value: "zzz-nope" } });
+    expect(screen.getByText("No box matches that.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Fit" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Zoom in" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Zoom out" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Full screen" })).toBeTruthy();
+    expect(screen.getByLabelText("Diagram canvas").getAttribute("class")).toContain("touch-none");
+  });
+
+  it("shows an overview map when only part of the canvas is visible", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    expect(screen.queryByTestId("canvas-overview")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(screen.getByTestId("canvas-overview")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
+    expect(screen.queryByTestId("canvas-overview")).toBeNull();
+  });
+
+  it("Fit gives back the view the canvas opens with, not a smaller one", () => {
+    // One row, left to right: the wide, low shape that padding the fit again shrinks most.
+    render(<DiagramCanvas source={["flowchart LR", "  a[A] --> b[B]", "  b --> c[C]"].join("\n")} />);
+    const scene = () => screen.getByLabelText("Diagram canvas").querySelector("g")!.getAttribute("transform");
+    const opening = scene();
+    expect(opening).toBe("translate(0,0) scale(1)");
+
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    fireEvent.click(screen.getByRole("button", { name: "Zoom in" }));
+    expect(scene()).not.toBe(opening);
+    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
+    expect(scene()).toBe(opening);
+
+    fireEvent.click(screen.getByRole("button", { name: "Zoom out" }));
+    expect(scene()).not.toBe(opening);
+    fireEvent.click(screen.getByRole("button", { name: "Fit" }));
+    expect(scene()).toBe(opening);
+  });
+});
+
+function slash(target: Element = document.body): boolean {
+  // fireEvent answers false when a listener called preventDefault, so true means the key was left alone.
+  return fireEvent.keyDown(target, { key: "/" });
+}
+
+function LoneFind() {
+  const find = useGraphFind(["a"], (id) => id);
+  return <input ref={find.inputRef} aria-label="Find in graph" />;
+}
+
+describe("GRPH-3240 the / shortcut with several canvases on one page", () => {
+  const FIRST = ["flowchart LR", "  a[A] --> b[B]"].join("\n");
+  const SECOND = ["flowchart LR", "  c[C] --> d[D]"].join("\n");
+
+  function two() {
+    render(
+      <>
+        <DiagramCanvas source={FIRST} />
+        <p>Prose between the diagrams.</p>
+        <DiagramCanvas source={SECOND} />
+      </>,
+    );
+    const [first, second] = screen.getAllByTestId("diagram-canvas");
+    const [firstFind, secondFind] = screen.getAllByLabelText("Find a box");
+    return { first, second, firstFind, secondFind };
+  }
+
+  it("leaves the key alone when the reader is on neither canvas", () => {
+    const { firstFind, secondFind } = two();
+    expect(slash(screen.getByText("Prose between the diagrams."))).toBe(true);
+    expect(document.activeElement).not.toBe(firstFind);
+    expect(document.activeElement).not.toBe(secondFind);
+  });
+
+  it("goes to the canvas under the pointer, and stops when the pointer leaves", () => {
+    const { first, second, firstFind, secondFind } = two();
+    fireEvent.pointerEnter(first);
+    expect(slash()).toBe(false);
+    expect(document.activeElement).toBe(firstFind);
+
+    firstFind.blur();
+    fireEvent.pointerLeave(first);
+    fireEvent.pointerEnter(second);
+    expect(slash()).toBe(false);
+    expect(document.activeElement).toBe(secondFind);
+
+    secondFind.blur();
+    fireEvent.pointerLeave(second);
+    expect(slash()).toBe(true);
+    expect(document.activeElement).not.toBe(firstFind);
+    expect(document.activeElement).not.toBe(secondFind);
+  });
+
+  it("goes to the canvas that holds the focus", () => {
+    const { first, firstFind } = two();
+    const zoom = first.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')!;
+    zoom.focus();
+    expect(slash(zoom)).toBe(false);
+    expect(document.activeElement).toBe(firstFind);
+  });
+
+  it("still focuses a find box that is alone on its page, as in the code and links graphs", () => {
+    render(<LoneFind />);
+    expect(slash()).toBe(false);
+    expect(document.activeElement).toBe(screen.getByLabelText("Find in graph"));
+  });
+});
+
+describe("GRPH-3241 access", () => {
+  function press(key: string) {
+    fireEvent.keyDown(document.activeElement ?? document.body, { key });
+  }
+
+  function focusedId(): string | null {
+    return document.activeElement?.getAttribute("data-canvas-id") ?? null;
+  }
+
+  function reach(id: string) {
+    const svg = screen.getByLabelText("Diagram canvas");
+    if (document.activeElement !== svg && !svg.contains(document.activeElement)) svg.focus();
+    for (let i = 0; i < 24 && focusedId() !== id; i++) press("ArrowRight");
+    expect(focusedId()).toBe(id);
+  }
+
+  it("every box and group can be opened with the keyboard alone", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    const svg = screen.getByLabelText("Diagram canvas");
+    expect(svg).toHaveAttribute("tabindex", "0");
+    expect(svg.querySelectorAll('[tabindex="0"]')).toHaveLength(0);
+
+    svg.focus();
+    const drawn = () =>
+      [...canvas.querySelectorAll("[data-canvas-id]")].map((el) => el.getAttribute("data-canvas-id"));
+    const reached = new Set<string>();
+    for (let i = 0; i < drawn().length; i++) {
+      press("ArrowRight");
+      const id = focusedId();
+      expect(id).toBeTruthy();
+      reached.add(id!);
+    }
+    expect([...reached].sort()).toEqual([...drawn()].sort());
+
+    reach("outer");
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "true");
+    expect(canvas.querySelector('[data-canvas-box="t"]')).toBeNull();
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "false");
+    expect(canvas.querySelector('[data-canvas-box="t"]')).not.toBeNull();
+
+    reach("inner");
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-group="inner"]')).toHaveAttribute("data-closed", "true");
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-group="inner"]')).toHaveAttribute("data-closed", "false");
+
+    for (const id of ["t", "o", "n"]) {
+      reach(id);
+      press("Enter");
+      expect(canvas.querySelector(`[data-canvas-box="${id}"]`)).toHaveAttribute("data-selected", "true");
+    }
+  });
+
+  const LINKED = ["flowchart LR", '  a["Sign in @item:GRPH-1"] --> b[Home]', "  b --> c[Away]"].join("\n");
+
+  it("leaves Enter and Space on a link inside a box to the link", () => {
+    render(<DiagramCanvas source={LINKED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    reach("a");
+    const link = canvas.querySelector<SVGAElement>('[data-canvas-box="a"] a[href]')!;
+    act(() => link.focus());
+    expect(document.activeElement).toBe(link);
+    // fireEvent answers false when a handler cancelled the event.
+    expect(fireEvent.keyDown(link, { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(link, { key: " " })).toBe(true);
+    expect(canvas.querySelector('[data-canvas-box="a"]')).not.toHaveAttribute("data-selected");
+    expect(document.activeElement).toBe(link);
+  });
+
+  it("gives a box that holds a link a role that may contain one", () => {
+    render(<DiagramCanvas source={LINKED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    const linked = canvas.querySelector('[data-canvas-box="a"]')!;
+    expect(linked).toHaveAttribute("role", "group");
+    expect(linked).toHaveAttribute("aria-roledescription", "box");
+    expect(linked.querySelector("a[href]")).not.toBeNull();
+    expect(canvas.querySelector('[data-canvas-box="b"]')).toHaveAttribute("role", "button");
+  });
+
+  it("keeps focus on a link that takes it, and the arrows go on from its box", () => {
+    render(<DiagramCanvas source={LINKED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    reach("c");
+    const link = canvas.querySelector<SVGAElement>('[data-canvas-box="a"] a[href]')!;
+    act(() => link.focus());
+    expect(document.activeElement).toBe(link);
+    expect(canvas.querySelector('[data-canvas-box="a"]')).toHaveAttribute("data-focused", "true");
+    press("ArrowRight");
+    expect(focusedId()).toBe("b");
+  });
+
+  it("Enter acts on the box that was clicked, not on the one the arrows reached before", async () => {
+    const user = userEvent.setup();
+    render(<DiagramCanvas source={LINKED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    const box = (id: string) => canvas.querySelector(`[data-canvas-box="${id}"]`)!;
+    reach("b");
+    await user.click(box("c"));
+    expect(focusedId()).toBe("c");
+    press("Enter");
+    expect(box("c")).toHaveAttribute("data-selected", "true");
+    expect(box("b")).not.toHaveAttribute("data-selected");
+  });
+
+  it("Enter acts on an open group whose frame was clicked", async () => {
+    const user = userEvent.setup();
+    render(<DiagramCanvas source={NESTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    reach("n");
+    await user.click(canvas.querySelector('[data-canvas-group="outer"] rect')!);
+    expect(focusedId()).toBe("outer");
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "true");
+    expect(canvas.querySelector('[data-canvas-box="n"]')).not.toHaveAttribute("data-selected");
+  });
+
+  it("Enter with focus on the canvas itself opens nothing, and the arrows go on from the last box", () => {
+    render(<DiagramCanvas source={LINKED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    reach("b");
+    act(() => screen.getByLabelText("Diagram canvas").focus());
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-box="b"]')).not.toHaveAttribute("data-selected");
+    press("ArrowRight");
+    expect(focusedId()).toBe("c");
+  });
+
+  it("Escape clears the selection and puts focus back on the canvas", () => {
+    render(<DiagramCanvas source={LINKED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    reach("b");
+    press("Enter");
+    expect(canvas.querySelector('[data-canvas-box="b"]')).toHaveAttribute("data-selected", "true");
+    press("Escape");
+    expect(canvas.querySelector('[data-canvas-box="b"]')).not.toHaveAttribute("data-selected");
+    expect(document.activeElement).toBe(screen.getByLabelText("Diagram canvas"));
+    press("Enter");
+    expect(canvas.querySelector("[data-selected]")).toBeNull();
+  });
+
+  /** Where a drawn node sits in the view, after the canvas's own pan and zoom. */
+  function placed(node: Element) {
+    const svg = screen.getByLabelText("Diagram canvas");
+    const [, , width, height] = svg.getAttribute("viewBox")!.split(" ").map(Number);
+    const [x, y, k] = svg.querySelector("g")!.getAttribute("transform")!.match(/-?[\d.]+(e-?\d+)?/g)!.map(Number);
+    const rect = node.querySelector("rect")!;
+    const at = (name: string) => Number(rect.getAttribute(name));
+    const left = at("x") * k + x;
+    const top = at("y") * k + y;
+    return { left, top, right: left + at("width") * k, bottom: top + at("height") * k, width, height };
+  }
+
+  it("an arrow press slides the zoomed view to the box that takes focus", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    const svg = screen.getByLabelText("Diagram canvas");
+    for (let i = 0; i < 4; i++) fireEvent.click(screen.getByLabelText("Zoom in"));
+    const outside = [...canvas.querySelectorAll("[data-canvas-box]")].filter((node) => {
+      const at = placed(node);
+      return at.left < 0 || at.top < 0 || at.right > at.width || at.bottom > at.height;
+    });
+    expect(outside.length).toBeGreaterThan(0);
+
+    act(() => svg.focus());
+    const count = canvas.querySelectorAll("[data-canvas-id]").length;
+    for (let i = 0; i < count; i++) {
+      press("ArrowRight");
+      const node = document.activeElement!;
+      const at = placed(node);
+      // The corner a reader starts from is always shown. A box, which is small, is shown whole.
+      expect(at.left).toBeGreaterThanOrEqual(0);
+      expect(at.top).toBeGreaterThanOrEqual(0);
+      expect(at.left).toBeLessThan(at.width);
+      expect(at.top).toBeLessThan(at.height);
+      if (node.hasAttribute("data-canvas-box")) {
+        expect(at.right).toBeLessThanOrEqual(at.width);
+        expect(at.bottom).toBeLessThanOrEqual(at.height);
+      }
+    }
+  });
+
+  it("an arrow press leaves the view alone when the box is already in it, and so does a click", async () => {
+    const user = userEvent.setup();
+    render(<DiagramCanvas source={NESTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    const svg = screen.getByLabelText("Diagram canvas");
+    const transform = () => svg.querySelector("g")!.getAttribute("transform");
+    const fit = transform();
+    act(() => svg.focus());
+    const count = canvas.querySelectorAll("[data-canvas-id]").length;
+    for (let i = 0; i < count; i++) press("ArrowRight");
+    expect(transform()).toBe(fit);
+
+    for (let i = 0; i < 4; i++) fireEvent.click(screen.getByLabelText("Zoom in"));
+    const zoomed = transform();
+    await user.click(canvas.querySelector('[data-canvas-box="n"]')!);
+    expect(focusedId()).toBe("n");
+    expect(transform()).toBe(zoomed);
+  });
+
+  it("does not move focus when a group is closed with the mouse", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    reach("n");
+    act(() => (document.activeElement as SVGElement).blur());
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.click(screen.getByText("Outer"));
+    expect(canvas.querySelector('[data-canvas-group="outer"]')).toHaveAttribute("data-closed", "true");
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("two versions with the same boxes and connections in a different layout show no change", () => {
+    const across = ["flowchart LR", "  a[A] --> b[B]", "  b --> c[C]"].join("\n");
+    const down = ["flowchart TD", "  a[A] --> b[B]", "  b --> c[C]"].join("\n");
+    const { rerender } = render(<DiagramCanvas source={across} />);
+    const acrossBox = screen.getByTestId("diagram-canvas").querySelector('[data-canvas-box="b"] rect');
+    const acrossPlace = `${acrossBox?.getAttribute("x")},${acrossBox?.getAttribute("y")}`;
+    rerender(<DiagramCanvas source={down} compareWith={across} />);
+    const downBox = screen.getByTestId("diagram-canvas").querySelector('[data-canvas-box="b"] rect');
+    const downPlace = `${downBox?.getAttribute("x")},${downBox?.getAttribute("y")}`;
+    expect(downPlace).not.toBe(acrossPlace);
+    expect(screen.getByTestId("canvas-what-changes")).toHaveTextContent("No change");
+    expect(screen.getByTestId("canvas-compare")).toHaveTextContent("No changed boxes or connections");
+    expect(screen.getByTestId("canvas-what-changes").querySelector("[data-change-box]")).toBeNull();
+    expect(screen.getByTestId("canvas-compare").querySelector("li")).toBeNull();
+  });
+
+  it("lists a real box and connection change in What changes and Compare", () => {
+    const before = ["flowchart LR", "  a[A] --> b[B]", "  b --> c[C]"].join("\n");
+    const after = ["flowchart TD", "  a[A] --> b[B]", "  d[D]"].join("\n");
+    render(<DiagramCanvas source={after} compareWith={before} />);
+    const what = screen.getByTestId("canvas-what-changes");
+    const compare = screen.getByTestId("canvas-compare");
+    expect(what).toHaveTextContent("D — New");
+    expect(what).toHaveTextContent("C — Goes away");
+    expect(what).toHaveTextContent("b → c — Goes away");
+    expect(compare).toHaveTextContent("Box d — New");
+    expect(compare).toHaveTextContent("Box c — Goes away");
+    expect(compare).toHaveTextContent("Connection b → c — Goes away");
+    expect(what).not.toHaveTextContent("No change");
+  });
+
+  it("keeps the canvas from widening the page", () => {
+    render(<DiagramCanvas source={NESTED} />);
+    const root = screen.getByTestId("diagram-canvas");
+    expect(root.className).toContain("max-w-full");
+    expect(root.className).toContain("min-w-0");
+    expect(root.className).toContain("overflow-x-hidden");
+    const svg = screen.getByLabelText("Diagram canvas");
+    expect(svg.getAttribute("width")).toBe("100%");
+    expect(svg.getAttribute("class")).toContain("w-full");
+    expect(svg.getAttribute("class")).toContain("max-w-full");
+  });
+});
