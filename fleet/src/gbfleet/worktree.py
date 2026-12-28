@@ -2167,7 +2167,99 @@ def push_branch(repo: Path | str, branch: str, base: str) -> Pushed:
     return Pushed(branch=branch, remote=remote, ok=True)
 
 
-def reap(wt: Worktree, message: str | None = None) -> Reaped:
+@dataclass(frozen=True)
+class WorktreeSweep:
+    """What became of the processes still working inside a worktree at reap (GRPH-3289).
+
+    `stopped` are the pids signalled because their working directory was inside the tree.
+    `uncertain` are processes whose working directory could not be read: they are left
+    running and named, because "I could not look" is not "it is outside". `skipped` says
+    the platform cannot read working directories at all, so no sweep ran — a real outcome
+    and not a clean one, reported so the absence is not mistaken for "nothing leaked".
+    """
+
+    stopped: tuple[int, ...] = ()
+    uncertain: tuple[int, ...] = ()
+    skipped: bool = False
+    reason: str = ""
+
+
+#: How long the sweep waits for the processes it signalled to actually be gone before the
+#: caller removes the folder they were writing into. SIGKILL is guaranteed; this is the
+#: real wait for it to land, bounded so one stuck pid cannot hang the reap.
+SWEEP_EXIT_WAIT = 5.0
+
+
+def sweep_worktree_processes(
+    path: Path | str, *, keep_pids: Iterable[int] = ()
+) -> WorktreeSweep:
+    """Stop processes still working inside `path` before the worktree is removed.
+
+    A child that started a dev server in the background and exited leaves it running in
+    its own session, out of reach of the group signal, still writing into the tree. Its
+    working directory is the one thing that identifies it. This stops every process whose
+    cwd is inside `path` — and never one outside it, one belonging to another live child
+    (`keep_pids`), or this supervisor. A process whose cwd cannot be read is left running
+    and named in an event rather than killed on a guess.
+
+    Runs for a child stopped at its wall-clock limit and one that exits on its own alike:
+    both end in `reap`, which calls this, and neither the reason the child ended nor the
+    process's parentage is consulted — only where it works.
+    """
+    from . import observe
+
+    root = Path(path).resolve()
+    if not hostos.cwd_sweep_supported():
+        reason = "process working directories cannot be read on this platform"
+        observe.emit("worktree_sweep_skipped", worktree=str(root), reason=reason)
+        return WorktreeSweep(skipped=True, reason=reason)
+
+    keep = {os.getpid(), *(int(p) for p in keep_pids)}
+    candidates = [p for p in hostos.own_live_pids() if p not in keep]
+    cwds = hostos.process_cwds(candidates)
+    stopped: list[int] = []
+    uncertain: list[int] = []
+    for pid in candidates:
+        cwd = cwds.get(pid)
+        if cwd is None:
+            uncertain.append(pid)
+            continue
+        try:
+            inside = Path(cwd).resolve().is_relative_to(root)
+        except OSError:
+            uncertain.append(pid)
+            continue
+        if inside:
+            hostos.end_pid(pid)
+            stopped.append(pid)
+
+    if stopped:
+        deadline = time.monotonic() + SWEEP_EXIT_WAIT
+        while time.monotonic() < deadline and any(
+            hostos.pid_is_alive(p) for p in stopped
+        ):
+            time.sleep(0.05)
+
+    # A pid whose cwd could not be read may simply have exited between the enumeration
+    # and the read. Only name one that is still running: "left running and uncertain" is
+    # not true of a process that is already gone — and a zombie answers `kill(pid, 0)`
+    # while being exactly that, so it is excluded too rather than named on every sweep.
+    uncertain = [
+        p for p in uncertain
+        if hostos.pid_is_alive(p) and not hostos.pid_is_zombie(p)
+    ]
+
+    if stopped or uncertain:
+        observe.emit(
+            "worktree_sweep", worktree=str(root), stopped=stopped,
+            uncertain=[{"pid": p, "command": hostos.process_command(p)} for p in uncertain],
+        )
+    return WorktreeSweep(stopped=tuple(stopped), uncertain=tuple(uncertain))
+
+
+def reap(
+    wt: Worktree, message: str | None = None, *, keep_pids: Iterable[int] = ()
+) -> Reaped:
     """Classify, salvage if there is anything to save, then remove the worktree.
 
     Removal is never forced, and the leftover check above is what that actually rests
@@ -2178,7 +2270,14 @@ def reap(wt: Worktree, message: str | None = None) -> Reaped:
 
     Either way an unexpected leftover reports `LEFT_DIRTY` and the worktree stays on
     disk for a human. Disk growing is a much smaller problem than work disappearing.
+
+    Before any of that, stop what the ended child left running inside the tree
+    (GRPH-3289): a background dev server in its own session outlives the group signal and
+    would keep writing into — and so keep alive — the folder this is about to remove.
+    `keep_pids` names the live children that must never be signalled.
     """
+    sweep_worktree_processes(wt.path, keep_pids=keep_pids)
+
     result: Salvage | None = None
     disposition = Disposition.CLEAN
 
@@ -2617,7 +2716,10 @@ def push_commit(repo: Path | str, sha: str, branch: str) -> Pushed:
     return Pushed(branch=branch, remote=remote, ok=True)
 
 
-def reap_held(wt: Worktree, adapter: str, items: list[str] | tuple[str, ...] = ()) -> Reaped:
+def reap_held(
+    wt: Worktree, adapter: str, items: list[str] | tuple[str, ...] = (),
+    *, keep_pids: Iterable[int] = (),
+) -> Reaped:
     """`reap`, writing one salvage commit per held item and never one naming several (GRPH-948).
 
     The first item's commit lands on the worker's own branch, as before. Every other item gets
@@ -2641,14 +2743,14 @@ def reap_held(wt: Worktree, adapter: str, items: list[str] | tuple[str, ...] = (
         # reported as it is; the later item is returned as a sibling for the caller to
         # publish and receipt. Named for the first item, this was a salvage for one item
         # sitting on another item's branch, with a receipt pointing at a branch without it.
-        reaped = reap(wt, message=salvage_message(adapter, [later]))
+        reaped = reap(wt, message=salvage_message(adapter, [later]), keep_pids=keep_pids)
         if not (reaped.salvage and reaped.salvage.committed):
             return reaped
         return replace(
             reaped, salvage=None, siblings=((later, on),),
             disposition=(Disposition.CLEAN if reaped.disposition is Disposition.SALVAGED
                          else reaped.disposition))
-    reaped = reap(wt, message=salvage_message(adapter, held[:1]))
+    reaped = reap(wt, message=salvage_message(adapter, held[:1]), keep_pids=keep_pids)
     commit = reaped.salvage.commit if reaped.salvage and reaped.salvage.committed else None
     if not commit or len(held) < 2:
         return reaped

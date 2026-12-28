@@ -789,3 +789,38 @@ def test_the_suite_does_not_pass_start_new_session_as_a_raw_popen_flag():
         "start_new_session=True is ignored on Windows; use **spawn_kwargs() so a "
         f"CTRL_BREAK stays in the child's group: {offenders}"
     )
+
+
+# --- reading where a process works, so a reap can stop what a child left (GRPH-3289) --
+
+@posix_only
+def test_process_cwds_reads_this_processs_working_directory():
+    got = hostos.process_cwds([os.getpid()])
+    assert os.getpid() in got, "the one pid whose cwd this host can certainly read"
+    assert Path(got[os.getpid()]).resolve() == Path(os.getcwd()).resolve()
+
+
+@posix_only
+def test_own_live_pids_includes_self_and_excludes_other_users():
+    pids = hostos.own_live_pids()
+    assert os.getpid() in pids
+    # pid 1 belongs to root. A non-root supervisor cannot signal it and it cannot be
+    # this user's child, so it is not a candidate — and must not fill the uncertain list.
+    if os.getuid() != 0:
+        assert 1 not in pids
+
+
+def test_cwd_sweep_is_unsupported_on_windows(monkeypatch):
+    monkeypatch.setattr(hostos, "WINDOWS", True)
+    assert not hostos.cwd_sweep_supported()
+    assert hostos.own_live_pids() == []
+    assert hostos.process_cwds([os.getpid()]) == {}
+
+
+@posix_only
+def test_process_cwds_omits_a_pid_whose_cwd_cannot_be_read():
+    # Absent means "could not look", not "outside every worktree". A pid that is not
+    # there must not be mapped to a directory, and an empty ask reads nothing.
+    assert hostos.process_cwds([]) == {}
+    ghost = 2**22 + 12345  # beyond any live pid on either platform
+    assert ghost not in hostos.process_cwds([ghost])

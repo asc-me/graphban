@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import errno
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -767,6 +768,121 @@ def process_start_token(pid: int) -> str | None:
         return token or None
     except OSError:
         return None
+
+
+# --- reading where a process works, so a reap can stop what a child left behind ------
+#
+# GRPH-3289. A child that starts a dev server in the background and exits leaves it
+# running. The vendor's shell puts that server in its OWN session, so the group signal
+# in `_signal_group_posix` cannot reach it, and it keeps writing into the worktree after
+# the worktree is removed — the folder is left behind and blocks the item's rework. The
+# one thing that still identifies the server is its working directory: inside the tree
+# the child used. These primitives read that so `worktree.reap` can stop the leak before
+# it removes the folder.
+
+def cwd_sweep_supported() -> bool:
+    """Whether this platform can read a process's working directory at all.
+
+    Windows has no cheap answer — the same reason `pid_has_path_open` returns None there
+    — so the sweep is skipped rather than guessed at, and the skip is reported. POSIX
+    reads it from `/proc` where that exists, else from `lsof`.
+    """
+    if WINDOWS:
+        return False
+    return Path("/proc").is_dir() or shutil.which("lsof") is not None
+
+
+def own_live_pids() -> list[int]:
+    """Live pids this user owns — the only ones a child of this supervisor could have
+    started, and the only ones it may signal.
+
+    A process owned by somebody else cannot be the ended child's (the child ran as this
+    user) and cannot be signalled by this supervisor, so it is not a candidate and is not
+    named as uncertain. Without this, kernel threads and other users' daemons — whose
+    working directories this user cannot read — would fill every sweep's uncertain list
+    with processes nobody could act on.
+
+    Empty when the platform cannot enumerate (Windows).
+    """
+    if WINDOWS:
+        return []
+    me = os.getuid()
+    proc = Path("/proc")
+    if proc.is_dir():
+        out = []
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                if entry.stat().st_uid == me:
+                    out.append(int(entry.name))
+            except OSError:
+                continue
+        return sorted(out)
+    try:
+        listed = subprocess.run(
+            ["ps", "-axo", "pid=,uid="], capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return []
+    if listed.returncode != 0:
+        return []
+    out = []
+    for line in listed.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid, uid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if uid == me:
+            out.append(pid)
+    return sorted(out)
+
+
+def process_cwds(pids) -> dict[int, str]:
+    """The working directories of `pids` that can be read, keyed by pid.
+
+    A pid missing from the result is one whose working directory could NOT be read — not
+    one that is outside every worktree. The caller must treat the absence as "I could not
+    look" and leave that process running, the same rule `process_command` lives by.
+
+    Linux reads `/proc/<pid>/cwd` per pid. macOS has no `/proc`, so one `lsof` call lists
+    the cwd of every process it can read, which is both faster than one call per pid and
+    the same answer. The extra `f` field line `lsof -d cwd` emits is ignored.
+    """
+    wanted = {p for p in pids if p > 0}
+    if WINDOWS or not wanted:
+        return {}
+    if Path("/proc").is_dir():
+        out = {}
+        for pid in sorted(wanted):
+            try:
+                out[pid] = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                continue
+        return out
+    try:
+        listed = subprocess.run(
+            ["lsof", "-a", "-d", "cwd", "-F", "pn"],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return {}
+    if listed.returncode != 0:
+        return {}
+    out = {}
+    pid = None
+    for line in listed.stdout.splitlines():
+        if line.startswith("p"):
+            try:
+                pid = int(line[1:])
+            except ValueError:
+                pid = None
+        elif line.startswith("n") and pid is not None and pid in wanted:
+            out[pid] = line[1:]
+    return out
 
 
 # --- controlling a process AND everything it spawned -------------------------------

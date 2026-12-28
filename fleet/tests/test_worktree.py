@@ -8,11 +8,15 @@ succeeds by forcing away the work salvage exists to keep.
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
+from gbfleet import hostos, observe
 from gbfleet.worktree import (
     BranchExists,
     Disposition,
@@ -37,6 +41,7 @@ from gbfleet.worktree import (
     salvage_message,
     is_salvage_subject,
     agent_slug,
+    sweep_worktree_processes,
 )
 
 SEAT = SEAT_FILES[0]
@@ -317,6 +322,189 @@ def test_an_unexpected_leftover_is_left_alone_rather_than_forced(
     assert not reaped.removed
     assert wt.path.exists(), "forced away a worktree it could not account for"
     assert "not forcing" in reaped.reason
+
+
+# --- stopping what an ended child left running inside its worktree (GRPH-3289) -------
+#
+# A builder child that starts a dev server in the background and exits leaves it running
+# in its OWN session, out of reach of the group signal, still writing into the worktree —
+# so the folder is left behind and blocks the item's rework. These drive real processes:
+# the leak is a kernel fact, not a mock, and the sweep must stop it without touching
+# anything that works elsewhere.
+
+posix_only = pytest.mark.skipif(hostos.WINDOWS, reason="the cwd sweep is POSIX; Windows skips it")
+
+
+def _running(pid: int) -> bool:
+    """Alive and not a zombie — a corpse still answers `kill(pid, 0)`."""
+    return hostos.pid_is_alive(pid) and not hostos.pid_is_zombie(pid)
+
+
+def _stop_leftovers(*procs) -> None:
+    for p in procs:
+        pid = p.pid if isinstance(p, subprocess.Popen) else int(p)
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    for p in procs:
+        if isinstance(p, subprocess.Popen):
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def _detached_server(cwd: Path) -> subprocess.Popen:
+    """A background process in a session of its own, working at `cwd` — the leaked dev
+    server, modelled. `spawn_kwargs` puts it in its own session, so a group signal aimed
+    at the child that started it cannot reach it."""
+    return subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        cwd=str(cwd), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **hostos.spawn_kwargs(),
+    )
+
+
+# The child starts a server in a NEW session with its working directory inside the
+# worktree, publishes the server's pid by rename (existence must mean complete content),
+# then exits ('exit') or keeps running until stopped ('sleep').
+_CHILD_STARTS_A_SERVER = (
+    "import os, subprocess, sys, time\n"
+    "server = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'],\n"
+    "    cwd=sys.argv[1], start_new_session=True,\n"
+    "    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "tmp = sys.argv[2] + '.tmp'\n"
+    "with open(tmp, 'w') as f:\n"
+    "    f.write(str(server.pid))\n"
+    "os.replace(tmp, sys.argv[2])\n"
+    "if sys.argv[3] == 'sleep':\n"
+    "    time.sleep(300)\n"
+)
+
+
+def _child_with_server(wt: Path, marker: Path, mode: str):
+    child = subprocess.Popen(
+        [sys.executable, "-c", _CHILD_STARTS_A_SERVER, str(wt), str(marker), mode],
+        cwd=str(wt), **hostos.spawn_kwargs(),
+    )
+    deadline = time.monotonic() + 20
+    while not marker.exists():
+        if time.monotonic() > deadline:
+            child.kill()
+            pytest.fail("the child never started its server")
+        time.sleep(0.05)
+    return child, int(marker.read_text().strip())
+
+
+@posix_only
+def test_reap_stops_a_server_the_ended_child_left_and_removes_the_folder(
+    git_repo: Path, tmp_path: Path
+):
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    child, server_pid = _child_with_server(wt.path, tmp_path / "server.pid", "exit")
+    try:
+        child.wait(timeout=20)  # the child exits on its own
+        assert _running(server_pid)
+        # The server is in a session of its own, so the group signal that could stop the
+        # child cannot reach it — the leak this item is about.
+        assert os.getpgid(server_pid) != os.getpgid(0)
+        reaped = reap(wt)
+        assert not _running(server_pid), "the leaked server outlived the reap"
+        assert reaped.removed and not wt.path.exists()
+    finally:
+        _stop_leftovers(child, server_pid)
+
+
+@posix_only
+def test_reap_stops_the_server_after_a_wall_clock_stop_too(git_repo: Path, tmp_path: Path):
+    """The same cleanup runs for a child stopped at its wall-clock limit: the group
+    signal kills the child but not the server in its own session, and the reap that
+    follows stops the server exactly as it does for a child that exited on its own."""
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    child, server_pid = _child_with_server(wt.path, tmp_path / "server.pid", "sleep")
+    try:
+        assert _running(server_pid)
+        assert os.getpgid(child.pid) != os.getpgid(0)
+        os.killpg(os.getpgid(child.pid), 9)  # the wall-clock stop signals the child's group
+        child.wait(timeout=20)
+        assert _running(server_pid), "the group signal should not have reached the server"
+        reaped = reap(wt)
+        assert not _running(server_pid), "the reap after a wall-clock stop left the server"
+        assert reaped.removed and not wt.path.exists()
+    finally:
+        _stop_leftovers(child, server_pid)
+
+
+@posix_only
+def test_reap_leaves_processes_in_other_worktrees_and_outside_alone(
+    git_repo: Path, tmp_path: Path
+):
+    wt_a = create(git_repo, tmp_path / "a", "wave-1", "GRPH-A1")
+    wt_b = create(git_repo, tmp_path / "b", "wave-1", "GRPH-A2")
+    in_a = _detached_server(wt_a.path)
+    in_b = _detached_server(wt_b.path)
+    outside = _detached_server(tmp_path)
+    try:
+        assert _running(in_a.pid) and _running(in_b.pid) and _running(outside.pid)
+        reaped = reap(wt_a)
+        assert reaped.removed and not wt_a.path.exists()
+        assert not _running(in_a.pid), "the server in the reaped tree should be stopped"
+        assert _running(in_b.pid), "another child's worktree was signalled"
+        assert _running(outside.pid), "a process outside any worktree was signalled"
+    finally:
+        _stop_leftovers(in_a, in_b, outside)
+
+
+@posix_only
+def test_a_kept_pid_is_never_signalled_even_inside_the_tree(git_repo: Path, tmp_path: Path):
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    proc = _detached_server(wt.path)  # its cwd IS inside the tree
+    try:
+        sweep = sweep_worktree_processes(wt.path, keep_pids=[proc.pid])
+        assert _running(proc.pid), "a live child's pid was signalled despite keep_pids"
+        assert proc.pid not in sweep.stopped
+    finally:
+        _stop_leftovers(proc)
+
+
+@posix_only
+def test_an_unreadable_cwd_is_left_running_and_named(git_repo: Path, tmp_path: Path, monkeypatch):
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    proc = _detached_server(tmp_path)  # a real live process, cwd outside the tree
+    try:
+        original = hostos.process_cwds
+
+        def unreadable(pids):
+            d = original(pids)
+            d.pop(proc.pid, None)  # pretend this one's cwd could not be read
+            return d
+
+        monkeypatch.setattr(hostos, "process_cwds", unreadable)
+        heard: list = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            sweep = sweep_worktree_processes(wt.path)
+        assert _running(proc.pid), "a process whose cwd could not be read was killed"
+        assert proc.pid in sweep.uncertain
+        events = [f for e, f in heard if e == "worktree_sweep"]
+        assert events, "the uncertain process was not named in an event"
+        assert any(u["pid"] == proc.pid for u in events[0]["uncertain"])
+    finally:
+        _stop_leftovers(proc)
+
+
+def test_reap_on_a_platform_that_cannot_read_cwds_skips_the_sweep_and_says_so(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
+    monkeypatch.setattr(hostos, "cwd_sweep_supported", lambda: False)
+    heard: list = []
+    with observe.listening(lambda e, f: heard.append((e, f))):
+        reaped = reap(wt)
+    assert reaped.removed and not wt.path.exists()  # the reap itself still works
+    events = [f for e, f in heard if e == "worktree_sweep_skipped"]
+    assert events, "the skip was not reported — an absence would read as a clean sweep"
+    assert events[0]["reason"]
 
 
 # --- orphans ----------------------------------------------------------------------
