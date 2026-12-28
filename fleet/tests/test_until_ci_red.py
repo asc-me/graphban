@@ -617,3 +617,53 @@ def test_a_real_failure_beside_a_slow_stopping_job_is_not_green(
     assert not propose.ci_green(Path("."), "gb/x", HEAD)
     ready, _waiting, blocked, _planner = _gate(monkeypatch)
     assert (ready, [r["id"] for r in blocked]) == ([], ["GRPH-3225"])
+
+
+# ---- GRPH-3236: a real failure that began after another job was cancelled --------------------
+#
+# Sabotage: drop the `<= ran` test in `_newer_ran`; the skipped and never-listed cases are green.
+
+#: `lint` is stopped by its own time limit, which GitHub records as `cancelled`; `integration`
+#: starts after that and really fails. By time alone it reads as the gate of a cancelled run.
+FAILED_AFTER_A_CANCEL = {
+    "alone": [("lint", "cancelled", 1, 10), ("integration", "failure", 12, 30)],
+    "with a gate": [("lint", "cancelled", 1, 10), ("integration", "failure", 12, 30),
+                    ("CI", "failure", 31, 33)],
+}
+
+
+@pytest.mark.rest_pr_reads
+@pytest.mark.parametrize("old_conclusion", ["cancelled", "failure"])
+@pytest.mark.parametrize("shape", list(FAILED_AFTER_A_CANCEL))
+@pytest.mark.parametrize("unrun", [[("integration", "skipped")], []],
+                         ids=["skipped", "never listed"])
+def test_a_failure_after_a_cancel_stands_when_the_newer_run_did_not_run_that_job(
+        monkeypatch, unrun, shape, old_conclusion):
+    _rest(monkeypatch, _jobs(OLD_RUN, FAILED_AFTER_A_CANCEL[shape])
+          + _jobs(NEW_RUN, [("lint", "success"), ("CI", "success"), *unrun]),
+          [_wf_run(NEW_RUN, 902, "success"), _wf_run(OLD_RUN, 901, old_conclusion)])
+    assert propose.ci_rollup(Path("."), "gb/x")[:2] == ("red", HEAD)
+    assert not propose.ci_green(Path("."), "gb/x", HEAD)
+    assert all("integration" in names for names in _names_read())
+    ready, _waiting, blocked, _planner = _gate(monkeypatch)
+    assert (ready, [r["id"] for r in blocked]) == ([], ["GRPH-3225"])
+
+
+@pytest.mark.rest_pr_reads
+@pytest.mark.parametrize("old_conclusion", ["cancelled", "failure"])
+@pytest.mark.parametrize("shape", list(FAILED_AFTER_A_CANCEL))
+@pytest.mark.parametrize("newer", ["success", None], ids=["passed", "going"])
+def test_a_failure_after_a_cancel_waits_for_the_newer_run_and_is_green_when_it_ran_that_job(
+        monkeypatch, newer, shape, old_conclusion):
+    """While it goes on, the failed job is not listed yet: the head is pending, not red."""
+    new = ([("lint", "success"), ("integration", "success"), ("CI", "success")] if newer
+           else [("lint", None)])
+    _rest(monkeypatch, _jobs(OLD_RUN, FAILED_AFTER_A_CANCEL[shape]) + _jobs(NEW_RUN, new),
+          [_wf_run(NEW_RUN, 902, newer), _wf_run(OLD_RUN, 901, old_conclusion)])
+    if newer is None:
+        _waits_for_the_newer_run(monkeypatch, {"integration"})
+        return
+    assert propose.ci_rollup(Path("."), "gb/x") == ("green", HEAD, "")
+    assert propose.ci_green(Path("."), "gb/x", HEAD)
+    ready, _waiting, _blocked, _planner = _gate(monkeypatch)
+    assert [r["id"] for r in ready] == ["GRPH-3225"]

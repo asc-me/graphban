@@ -3212,3 +3212,50 @@ def test_a_real_failure_beside_a_slow_stopping_job_is_not_green(
     [pred] = _pulled(db, item)
     assert pred["passed"] is False
     assert "Unit (failure)" in pred["detail"]
+
+
+# ---- a real failure that began after another job was cancelled (GRPH-3236) -------------------
+#
+# Sabotage: drop the `<= ran` test in `_replaced_runs`; the skipped and never-listed cases
+# are green.
+
+#: `lint` is stopped by its own time limit, which GitHub records as `cancelled`; `integration`
+#: starts after that and really fails. By time alone it reads as the gate of a cancelled run.
+FAILED_AFTER_A_CANCEL = {
+    "alone": [("lint", "cancelled", 1, 10), ("integration", "failure", 12, 30)],
+    "with a gate": [("lint", "cancelled", 1, 10), ("integration", "failure", 12, 30),
+                    ("CI", "failure", 31, 33)],
+}
+
+
+@ROUTES
+@pytest.mark.parametrize("old_conclusion", ["cancelled", "failure"])
+@pytest.mark.parametrize("shape", list(FAILED_AFTER_A_CANCEL))
+@pytest.mark.parametrize("listed", [True, False], ids=["skipped", "never listed"])
+def test_a_failure_after_a_cancel_stands_when_the_newer_run_did_not_run_that_job(
+        db, monkeypatch, route, old_conclusion, shape, listed):
+    item = _item(db, head=_sha(f"after-cancel-{route}-{old_conclusion}-{shape}-{listed}"))
+    _twice(monkeypatch, route, _attempt(1, conclusion=old_conclusion), _attempt(2),
+           _timed_jobs(1, FAILED_AFTER_A_CANCEL[shape]),
+           [_job(2, name="lint"), _job(2)] + ([_skipped("integration")] if listed else []))
+    [pred] = _pulled(db, item)
+    assert pred["passed"] is False
+    assert "integration (failure)" in pred["detail"]
+
+
+@ROUTES
+@pytest.mark.parametrize("old_conclusion", ["cancelled", "failure"])
+@pytest.mark.parametrize("shape", list(FAILED_AFTER_A_CANCEL))
+@pytest.mark.parametrize("newer", ["success", None], ids=["passed", "going"])
+def test_a_failure_after_a_cancel_waits_for_the_newer_run_and_is_green_when_it_ran_that_job(
+        db, monkeypatch, route, old_conclusion, shape, newer):
+    """While it goes on, the failed job is not listed yet: the head is pending, not red."""
+    item = _item(db, head=_sha(f"after-cancel-ran-{route}-{old_conclusion}-{shape}-{newer}"))
+    _twice(monkeypatch, route, _attempt(1, conclusion=old_conclusion),
+           _attempt(2, status="completed" if newer else "in_progress", conclusion=newer),
+           _timed_jobs(1, FAILED_AFTER_A_CANCEL[shape]),
+           [_job(2, name="lint"), _job(2, name="integration"), _job(2)] if newer
+           else [_job(2, name="lint", status="in_progress", conclusion=None)])
+    assert [pred["passed"] for pred in _pulled(db, item)] == ([True] if newer else [])
+    if not newer:
+        assert "still running" in _refusal(db, item)
