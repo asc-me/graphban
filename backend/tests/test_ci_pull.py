@@ -2999,3 +2999,51 @@ def test_an_older_runs_jobs_that_cannot_be_read(db, monkeypatch, status, verdict
     _twice(monkeypatch, "checks", _attempt(1, conclusion="failure"), _attempt(2),
            GATED["expanded"], [_job(2)], refuse=("jobs",), status=status)
     assert [pred["passed"] for pred in _pulled(db, item)] == verdict
+
+
+# ---- a real failure is not hidden by a cancel and a newer run that ran nothing (GRPH-3230) ----
+
+
+def _timed(job, started, ended):
+    return {**job, "started_at": f"2026-12-28T02:44:{started:02d}Z",
+            "completed_at": f"2026-12-28T02:44:{ended:02d}Z"}
+
+
+def _failed_then_cancelled():
+    return [_timed(_job(1, conclusion="failure", name="Unit"), 1, 5),
+            _timed(_job(1, conclusion="cancelled", name="Lint"), 1, 9)]
+
+
+def _skipped(name):
+    return _job(2, conclusion="skipped", name=name)
+
+
+@ROUTES
+@pytest.mark.parametrize("old", ["failed-first", "only-cancelled"])
+@pytest.mark.parametrize("newer_conclusion", ["success", "skipped"])
+def test_a_newer_run_that_skipped_every_job_never_stands_in_for_a_cancelled_run(
+        db, monkeypatch, route, old, newer_conclusion):
+    item = _item(db, head=_sha(f"skipped-{route}-{old}-{newer_conclusion}"))
+    old_jobs = (_failed_then_cancelled() if old == "failed-first"
+                else [_job(1, conclusion="cancelled", name="Lint")])
+    _twice(monkeypatch, route, _attempt(1, conclusion="cancelled"),
+           _attempt(2, conclusion=newer_conclusion), old_jobs,
+           [_skipped("Unit"), _skipped("Lint")])
+    assert [pred["passed"] for pred in _pulled(db, item)] == [False]
+
+
+@ROUTES
+def test_a_failure_before_a_cancel_stays_a_failure_when_the_newer_run_passed(
+        db, monkeypatch, route):
+    item = _item(db, head=_sha(f"failed-first-pass-{route}"))
+    _twice(monkeypatch, route, _attempt(1, conclusion="cancelled"), _attempt(2),
+           _failed_then_cancelled(), [_job(2, name="Unit")])
+    assert [pred["passed"] for pred in _pulled(db, item)] == [False]
+
+
+@ROUTES
+def test_a_cancelled_run_whose_jobs_cannot_be_read_is_not_green(db, monkeypatch, route):
+    item = _item(db, head=_sha(f"cancelled-unread-{route}"))
+    _twice(monkeypatch, route, _attempt(1, conclusion="cancelled"), _attempt(2),
+           [_job(1, conclusion="cancelled")], [_job(2)], refuse=("jobs",), status=403)
+    assert True not in [pred["passed"] for pred in _pulled(db, item)]

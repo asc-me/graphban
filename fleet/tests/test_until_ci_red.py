@@ -442,3 +442,47 @@ def test_a_head_with_nothing_red_does_not_list_runs(monkeypatch):
     asked = _rest(monkeypatch, _jobs(NEW_RUN, [("CI", "success"), ("Docs", None)]), [])
     assert propose.ci_rollup(Path("."), "gb/x")[0] == "pending"
     assert asked and not [e for e in asked if "/actions/runs?" in e]
+
+
+# ---- GRPH-3230: a real failure is not hidden by a cancel and a newer run that ran nothing ----
+
+REAL_FAILURE_THEN_CANCEL = [("Unit", "failure", 1, 5), ("Lint", "cancelled", 1, 9)]
+ALL_SKIPPED = [("Unit", "skipped"), ("Lint", "skipped")]
+
+
+@pytest.mark.rest_pr_reads
+@pytest.mark.parametrize("old", [REAL_FAILURE_THEN_CANCEL, [("Lint", "cancelled", 1, 9)]],
+                         ids=["a job failed before the cancel", "nothing failed"])
+@pytest.mark.parametrize("newer", ["success", "skipped"])
+def test_a_newer_run_that_skipped_every_job_never_stands_in_for_a_cancelled_run(
+        monkeypatch, old, newer):
+    _rest(monkeypatch, _jobs(OLD_RUN, old) + _jobs(NEW_RUN, ALL_SKIPPED),
+          [_wf_run(NEW_RUN, 902, newer), _wf_run(OLD_RUN, 901, "cancelled")])
+    state, head, _name = propose.ci_rollup(Path("."), "gb/x")
+    assert (state, head) == ("red", HEAD)
+    assert not propose.ci_green(Path("."), "gb/x", HEAD)
+    _ready, _waiting, blocked, _planner = _gate(monkeypatch)
+    assert [r["id"] for r in blocked] == ["GRPH-3225"]
+
+
+@pytest.mark.rest_pr_reads
+def test_a_failure_before_a_cancel_is_not_replaced_by_a_newer_run_that_passed(monkeypatch):
+    _rest(monkeypatch, _jobs(OLD_RUN, REAL_FAILURE_THEN_CANCEL)
+          + _jobs(NEW_RUN, [("Unit", "success")]),
+          [_wf_run(NEW_RUN, 902, "success"), _wf_run(OLD_RUN, 901, "cancelled")])
+    assert propose.ci_rollup(Path("."), "gb/x")[0] == "red"
+
+
+@pytest.mark.rest_pr_reads
+def test_a_cancelled_run_with_no_failure_is_replaced_by_a_newer_run_that_passed(monkeypatch):
+    _rest(monkeypatch, _jobs(OLD_RUN, [("Lint", "cancelled", 1, 9)])
+          + _jobs(NEW_RUN, [("Unit", "success"), ("Lint", "skipped")]),
+          [_wf_run(NEW_RUN, 902, "success"), _wf_run(OLD_RUN, 901, "cancelled")])
+    assert propose.ci_rollup(Path("."), "gb/x") == ("green", HEAD, "")
+
+
+@pytest.mark.rest_pr_reads
+def test_a_cancelled_run_with_nothing_failed_waits_while_the_newer_run_runs(monkeypatch):
+    _rest(monkeypatch, _jobs(OLD_RUN, [("Lint", "cancelled", 1, 9)]) + _jobs(NEW_RUN, [("Unit", None)]),
+          [_wf_run(NEW_RUN, 902, None), _wf_run(OLD_RUN, 901, "cancelled")])
+    assert propose.ci_rollup(Path("."), "gb/x") == ("pending", HEAD, "")
