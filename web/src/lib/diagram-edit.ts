@@ -531,3 +531,50 @@ function firstUnparsedLine(body: string, family: DiagramFamily): string | null {
   }
   return erOpen;
 }
+
+const SUBGRAPH_LINE = /^subgraph\s+(?:[A-Za-z_][\w-]*\s*(?:\[[^\]]*\])?|"[^"]*")\s*$/;
+
+/**
+ * Why the diagram canvas cannot read this Mermaid body, or null when it can (GRPH-3237).
+ * A body the canvas cannot read is still drawn by Mermaid, with this reason beside it.
+ * The `%%` lines are checked by the document service (`diagram_problems`), not here.
+ */
+export function canvasUnreadableReason(source: string): string | null {
+  // Front matter (`---` … `---`) holds config, not the diagram: blank it so line numbers hold.
+  const all = source.split("\n");
+  const first = all.findIndex((line) => line.trim() !== "");
+  if (first >= 0 && all[first].trim() === "---") {
+    const close = all.findIndex((line, i) => i > first && line.trim() === "---");
+    const stop = close < 0 ? all.length : close + 1;
+    for (let i = first; i < stop; i++) all[i] = "";
+  }
+  const body = all.join("\n");
+  const kind = diagramKind(body);
+  if (kind.family === "other") return `the canvas does not read ${kind.typeName} diagrams yet`;
+  if (kind.family !== "flowchart") return null;
+  const lines = body.split("\n");
+  let headerSeen = false;
+  let depth = 0;
+  for (let n = 0; n < lines.length; n++) {
+    const text = lines[n].trim();
+    if (text === "" || text.startsWith("%%")) continue;
+    if (!headerSeen) {
+      headerSeen = true;
+      continue;
+    }
+    if (text === "end") {
+      if (depth === 0) return `line ${n + 1} closes a group that was never opened`;
+      depth--;
+      continue;
+    }
+    if (/^subgraph\b/.test(text)) {
+      if (!SUBGRAPH_LINE.test(text)) return `the canvas cannot read line ${n + 1}: ${text}`;
+      depth++;
+      continue;
+    }
+    if (OPAQUE.test(text)) continue;
+    if (!scanFlowLine(text)) return `the canvas cannot read line ${n + 1}: ${text}`;
+  }
+  if (depth > 0) return "a group is not closed with end";
+  return null;
+}

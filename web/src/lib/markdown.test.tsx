@@ -1123,3 +1123,39 @@ describe("GRPH-3003 citations in every body", () => {
     expect(resolve).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("GRPH-3237 a diagram the canvas cannot read", () => {
+  it("is drawn by Mermaid with the reason shown", async () => {
+    const source = ["```mermaid", "sequenceDiagram", "  Alice->>Bob: Hello", "```"].join("\n");
+    render(<Markdown source={source} />);
+    const diagram = await screen.findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    expect(diagram.querySelector("svg")).not.toBeNull();
+    expect(screen.getByTestId("diagram-canvas-reason").textContent).toBe(
+      "Drawn by Mermaid: the canvas does not read sequenceDiagram diagrams yet.",
+    );
+  });
+
+  it("names the flowchart line it cannot read, and says nothing for one it can", async () => {
+    const unreadable = ["```mermaid", "flowchart LR", "  a --> b", "  a & b --> c", "```"].join("\n");
+    const { unmount } = render(<Markdown source={unreadable} />);
+    await screen.findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    expect(screen.getByTestId("diagram-canvas-reason").textContent).toBe(
+      "Drawn by Mermaid: the canvas cannot read line 3: a & b --> c.",
+    );
+    unmount();
+    const readable = [
+      "```mermaid",
+      "flowchart LR",
+      '  subgraph server["Graphban server"]',
+      '    web["Web app"]',
+      "  end",
+      '  browser["Browser"] -->|HTTPS| web',
+      '  %% flow "A person signs in"',
+      "  %%   1. browser > web: Opens the sign-in page",
+      "```",
+    ].join("\n");
+    render(<Markdown source={readable} />);
+    await screen.findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    expect(screen.queryByTestId("diagram-canvas-reason")).toBeNull();
+  });
+});
