@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import Item, Request, RequestAction, RequestComment, RequestVote, User, utcnow
+from app.models import (Item, Request, RequestAction, RequestComment, RequestVote, TouchPrediction,
+                        User, utcnow)
 from app.services import email as email_svc
 from app.services import events as events_svc
 from app.services import items as items_svc
@@ -692,6 +693,9 @@ def undo_action(db: Session, request_id: str, action_id: str, *, actor: User | N
         _apply_state(req, row.prior)
         db.flush()
         if item is not None:
+            # Its remembered touch prediction has no foreign key (GRPH-3219), so it goes by hand.
+            db.execute(TouchPrediction.__table__.delete().where(
+                TouchPrediction.item_id == item.id))
             db.delete(item)
     elif row.action == "merge" and data.get("target_kind") == "request":
         target = db.get(Request, data["target_id"])
