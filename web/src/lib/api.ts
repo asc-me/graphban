@@ -2415,7 +2415,13 @@ export interface SpecReferenceDocument {
   sections: { heading: string; text: string }[];
   body_state: SpecBodyState;
   body: string | null;
-  history: { id: string; version: number; content_hash: string; created_by: string; current: boolean }[];
+  history: { id: string; version: number; content_hash: string; created_by: string; current: boolean;
+             status?: string; spec_version?: string }[];
+  /** GRPH-3261: a system spec's lifecycle — `idea`, `draft` or `approved` (locked) — its
+   *  `major.minor` number, and the PRD it belongs to. Older servers leave them out. */
+  status?: string;
+  spec_version?: string;
+  prd_id?: string | null;
   /** GRPH-3008: what cites this document (any version). Null while the citation table is not
    *  built. Older servers leave both out. */
   cited_by?: CitedBy[] | null;

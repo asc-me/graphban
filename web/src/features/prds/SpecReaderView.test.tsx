@@ -164,6 +164,71 @@ describe("reference document", () => {
   });
 });
 
+describe("system spec lifecycle (GRPH-3261)", () => {
+  function specDoc(over: Record<string, unknown> = {}) {
+    return reference({
+      kind: "system_spec", slug: "auth-flow", title: "Auth flow",
+      history: [
+        { id: "DOC-1", version: 1, content_hash: H("a"), created_by: "key:Dana", current: false, status: "idea", spec_version: "0.1" },
+        { id: "DOC-2", version: 2, content_hash: H("b"), created_by: "key:Dana", current: true, status: "idea", spec_version: "0.2" },
+      ],
+      ...over,
+    });
+  }
+
+  it("reads an idea as an idea, with its spec number and the idea note", async () => {
+    mocks.specDocument.mockResolvedValue(specDoc({ status: "idea", spec_version: "0.2", prd_id: null }));
+    show("/prds/documents/DOC-2");
+    await screen.findByTestId("reference-reader");
+    expect(screen.getByTestId("spec-reader-kind")).toHaveTextContent("Idea");
+    expect(screen.getByTestId("spec-lifecycle")).toHaveTextContent("idea");
+    expect(screen.getByTestId("reference-version")).toHaveTextContent("0.2");
+    expect(screen.getByTestId("reference-note")).toHaveTextContent("Idea. Agents never build from an idea.");
+  });
+
+  it("reads a draft as a draft, names its PRD, and says it locks on approval", async () => {
+    mocks.specDocument.mockResolvedValue(specDoc({
+      status: "draft", spec_version: "1.1", prd_id: "GRPH-P9",
+      history: [
+        { id: "DOC-1", version: 1, content_hash: H("a"), created_by: "key:Dana", current: false, status: "approved", spec_version: "1.0" },
+        { id: "DOC-2", version: 2, content_hash: H("b"), created_by: "key:Dana", current: true, status: "draft", spec_version: "1.1" },
+      ],
+    }));
+    show("/prds/documents/DOC-2");
+    await screen.findByTestId("reference-reader");
+    expect(screen.getByTestId("spec-reader-kind")).toHaveTextContent("Spec");
+    expect(screen.getByTestId("spec-lifecycle")).toHaveTextContent("draft");
+    expect(screen.getByTestId("reference-version")).toHaveTextContent("1.1");
+    expect(screen.getByTestId("reference-note")).toHaveTextContent("Draft of GRPH-P9. Locks when its PRD is approved.");
+    await userEvent.click(screen.getByText("history"));
+    const rows = screen.getAllByTestId("reference-history-row");
+    expect(rows[0]).toHaveTextContent("1.1");
+    expect(within(rows[0]).getByTestId("spec-history-state")).toHaveTextContent("draft");
+    expect(rows[1]).toHaveTextContent("1.0");
+    expect(within(rows[1]).getByTestId("spec-history-state")).toHaveTextContent("locked");
+  });
+
+  it("reads a locked version as locked and says it describes the system today", async () => {
+    mocks.specDocument.mockResolvedValue(specDoc({ status: "approved", spec_version: "1.0", prd_id: "GRPH-P9" }));
+    show("/prds/documents/DOC-2");
+    await screen.findByTestId("reference-reader");
+    expect(screen.getByTestId("spec-reader-kind")).toHaveTextContent("Spec");
+    expect(screen.getByTestId("spec-lifecycle")).toHaveTextContent("locked");
+    expect(screen.getByTestId("reference-version")).toHaveTextContent("1.0");
+    expect(screen.getByTestId("reference-note")).toHaveTextContent("Locked. Describes the system as it is today");
+  });
+
+  it("a server that sends no lifecycle is read as an idea, never as a state it did not say", async () => {
+    mocks.specDocument.mockResolvedValue(specDoc());
+    show("/prds/documents/DOC-2");
+    await screen.findByTestId("reference-reader");
+    expect(screen.getByTestId("spec-reader-kind")).toHaveTextContent("Idea");
+    expect(screen.queryByTestId("spec-lifecycle")).not.toBeInTheDocument();
+    expect(screen.getByTestId("reference-version")).toHaveTextContent("v2");
+    expect(screen.getByTestId("reference-note")).toHaveTextContent("Idea. Agents never build from an idea.");
+  });
+});
+
 describe("contract", () => {
   it("draws the contract through Markdown, Mermaid block included, with its version and owner", async () => {
     mocks.linkContract.mockResolvedValue(contract());
