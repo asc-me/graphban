@@ -201,10 +201,68 @@ describe("GRPH-3238 layout keeps what the text says", () => {
       const apart = Math.hypot(ok.labelX - fails.labelX, ok.labelY - fails.labelY);
       expect(apart).toBeGreaterThanOrEqual(14);
       // Across a flat line a label sits above it; beside a steep one, each on its outer side.
-      expect([ok.labelAnchor, fails.labelAnchor].every((anchor) =>
-        direction === "LR" ? anchor === "middle" : anchor === "start" || anchor === "end",
-      )).toBe(true);
+      expect([ok.labelAnchor, fails.labelAnchor].sort()).toEqual(
+        direction === "LR" ? ["middle", "middle"] : ["end", "start"],
+      );
     }
+  });
+
+  it("puts each label of two steep lines between the same boxes on the outer side of its own line", () => {
+    for (const lines of [
+      ["flowchart TD", "  a -->|ok| b", "  a -->|fails| b"],
+      ["flowchart TD", "  a -->|ask| b", "  b -->|answer| a"],
+    ]) {
+      const { scene, layout } = lay(lines);
+      expectPlaced(scene, layout);
+      const [left, right] = [...layout.connections].sort((p, q) => p.x1 - q.x1);
+      expect(left.x1).toBeLessThan(right.x1);
+      expect(left.labelAnchor).toBe("end");
+      expect(left.labelX).toBeLessThan(left.x1);
+      expect(right.labelAnchor).toBe("start");
+      expect(right.labelX).toBeGreaterThan(right.x1);
+    }
+  });
+
+  it("keeps the labels of three steep lines between the same boxes off each other", () => {
+    const { scene, layout } = lay(["flowchart TD", "  a -->|one| b", "  a -->|two| b", "  a -->|three| b"]);
+    expectPlaced(scene, layout);
+    const byX = [...layout.connections].sort((p, q) => p.x1 - q.x1);
+    expect(byX.map((edge) => edge.labelAnchor)).toEqual(["end", "start", "start"]);
+    // The two labels on the right start at different heights, a text line apart.
+    expect(Math.abs(byX[1].labelY - byX[2].labelY)).toBeGreaterThanOrEqual(12);
+  });
+
+  it("draws connections between two facing boxes of different widths straight, apart, each label beside its line", () => {
+    const { scene, layout } = lay([
+      "flowchart TD",
+      '  a["A box with a rather long name"] -->|ok| b[Home]',
+      "  a -->|fails| b",
+      "  b -->|again| a",
+    ]);
+    expectPlaced(scene, layout);
+    const byX = [...layout.connections].sort((p, q) => p.x1 - q.x1);
+    for (const edge of byX) {
+      // One stretch, straight down or up: no bend for a label to lie across.
+      expect(edge.d.match(/[ML]/g)).toEqual(["M", "L"]);
+      expect(edge.x1).toBe(edge.x2);
+      expect(edge.labelAnchor).not.toBe("middle");
+    }
+    expect(byX[1].x1 - byX[0].x1).toBeGreaterThanOrEqual(16);
+    expect(byX[2].x1 - byX[1].x1).toBeGreaterThanOrEqual(16);
+    // The line between the two has more room on its left here, so its label sits there.
+    expect(byX[1].x1 - byX[0].x1).toBeGreaterThan(byX[2].x1 - byX[1].x1);
+    expect(byX.map((edge) => edge.labelAnchor)).toEqual(["end", "end", "start"]);
+    // Two labels on one side sit at different heights.
+    expect(byX[0].labelY).not.toBe(byX[1].labelY);
+  });
+
+  it("makes room on the left for a label that sits left of its line", () => {
+    const label = "the password does not match the stored hash";
+    const { scene, layout } = lay(["flowchart TD", `  a -->|${label}| b`, "  a -->|ok| b"]);
+    expectPlaced(scene, layout);
+    const [edge] = layout.connections;
+    expect(edge.labelAnchor).toBe("end");
+    expect(edge.labelX - label.length * 6).toBeGreaterThanOrEqual(0);
   });
 
   it("makes the picture wide enough for a label beside a steep line", () => {

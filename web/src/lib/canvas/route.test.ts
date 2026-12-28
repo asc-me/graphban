@@ -14,23 +14,35 @@ import {
   visibleScene,
 } from "@/lib/canvas";
 
+/**
+ * A stand-in in the Stack map's shape: hosts are groups, the apps on a host are its
+ * boxes, and connections run between apps, to a service outside, and between hosts.
+ * The Stack page's own export arrives with GRPH-3245.
+ */
 const STACK = [
   "flowchart LR",
-  '  n_app__web["web"]',
-  '  n_app__backend["backend"]',
-  '  n_app__db["postgres"]',
-  '  n_app__redis["redis"]',
-  '  n_host__api["api host"]',
-  '  n_host__web["web host"]',
+  '  subgraph n_host__web["web host"]',
+  '    n_app__web["web"]',
+  '    n_app__docs["docs"]',
+  "  end",
+  '  subgraph n_host__api["api host"]',
+  '    n_app__backend["backend"]',
+  '    n_app__worker["worker"]',
+  '    n_app__db["postgres"]',
+  '    n_app__redis["redis"]',
+  "  end",
+  '  n_ext__mail["mail provider"]',
   "  n_app__web --> n_app__backend",
+  "  n_app__docs --> n_app__backend",
   "  n_app__backend --> n_app__db",
   "  n_app__backend --> n_app__redis",
-  "  n_app__web --> n_host__web",
-  "  n_app__backend --> n_host__api",
-  "  n_app__db --> n_host__api",
-  "  n_app__redis --> n_host__api",
+  "  n_app__worker --> n_app__redis",
+  "  n_app__worker --> n_app__db",
+  "  n_app__worker --> n_ext__mail",
+  "  n_app__backend --> n_ext__mail",
   "  n_host__web --> n_host__api",
 ].join("\n");
+const STACK_GROUPS = ["n_host__web", "n_host__api"];
 
 const CYCLE_NESTED = [
   "flowchart LR",
@@ -126,10 +138,14 @@ describe("GRPH-3244 lines", () => {
     const closed = ["g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9"];
     for (const [source, shut] of [
       [STACK, []],
+      [STACK, STACK_GROUPS],
       [generatedSource, []],
       [generatedSource, closed],
     ] as const) {
-      const { crosses, shared } = inspect(source, [...shut]);
+      const { layout, crosses, shared } = inspect(source, [...shut]);
+      // The groups named are the diagram's groups, and closing them leaves lines to check.
+      for (const group of shut) expect(layout.boxes[group], group).toBeDefined();
+      expect(layout.connections.length).toBeGreaterThan(0);
       expect(crosses).toEqual([]);
       expect(shared).toBe(false);
     }

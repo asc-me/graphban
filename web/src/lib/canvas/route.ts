@@ -267,8 +267,9 @@ function runsThroughOwnBox(points: Point[], from: LaidBox, to: LaidBox): boolean
   });
 }
 
-function labelOn(points: Point[]): { labelX: number; labelY: number; labelAnchor: "start" | "middle" | "end" } {
-  let best = segmentsOf(points)[0];
+/** The stretch of a line its label is drawn on: the longest one. */
+function labelSegment(points: Point[]): Segment | undefined {
+  let best: Segment | undefined;
   let bestLen = -1;
   for (const seg of segmentsOf(points)) {
     const len = Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1);
@@ -277,15 +278,69 @@ function labelOn(points: Point[]): { labelX: number; labelY: number; labelAnchor
       bestLen = len;
     }
   }
+  return best;
+}
+
+function isSteep(seg: Segment): boolean {
+  return Math.abs(seg.y2 - seg.y1) > Math.abs(seg.x2 - seg.x1);
+}
+
+function labelOn(points: Point[]): { labelX: number; labelY: number; labelAnchor: "start" | "middle" | "end" } {
+  const best = labelSegment(points);
   if (!best) {
     const p = points[0] ?? { x: 0, y: 0 };
     return { labelX: p.x, labelY: p.y, labelAnchor: "middle" };
   }
-  const steep = Math.abs(best.y2 - best.y1) > Math.abs(best.x2 - best.x1);
   const px = (best.x1 + best.x2) / 2;
   const py = (best.y1 + best.y2) / 2;
-  if (!steep) return { labelX: px, labelY: py - 6, labelAnchor: "middle" };
+  if (!isSteep(best)) return { labelX: px, labelY: py - 6, labelAnchor: "middle" };
   return { labelX: px + 6, labelY: py + 3, labelAnchor: "start" };
+}
+
+/**
+ * Connections between the same two boxes run side by side. Beside a steep line a
+ * label would lie over the neighboring line, so each label sits on the outer side
+ * of its own track: left of the leftmost line, right of the rightmost. Labels that
+ * share a side sit at different heights, so they do not run into each other.
+ */
+function placeParallelLabels(
+  connections: { from: string; to: string }[],
+  routes: (RoutedLine | null)[],
+): void {
+  const pairs = new Map<string, { route: RoutedLine; seg: Segment; index: number }[]>();
+  connections.forEach((edge, index) => {
+    const route = routes[index];
+    if (!route || edge.from === edge.to) return;
+    const seg = labelSegment(route.points);
+    if (!seg || !isSteep(seg)) return;
+    const key = edge.from < edge.to ? `${edge.from}\0${edge.to}` : `${edge.to}\0${edge.from}`;
+    const list = pairs.get(key) ?? [];
+    list.push({ route, seg, index });
+    pairs.set(key, list);
+  });
+  for (const lines of pairs.values()) {
+    if (lines.length < 2) continue;
+    lines.sort((p, q) => p.seg.x1 - q.seg.x1 || p.index - q.index);
+    // The outer lines take the outer sides. A line between two others takes the side
+    // with more room before the next line.
+    const onLeft = (rank: number): boolean => {
+      if (rank === 0) return true;
+      if (rank === lines.length - 1) return false;
+      const x = lines[rank].seg.x1;
+      return x - lines[rank - 1].seg.x1 > lines[rank + 1].seg.x1 - x;
+    };
+    const sides = [lines.filter((_, rank) => onLeft(rank)), lines.filter((_, rank) => !onLeft(rank))];
+    sides.forEach((side, sideIndex) => {
+      const left = sideIndex === 0;
+      side.forEach(({ route, seg }, k) => {
+        const top = Math.min(seg.y1, seg.y2);
+        const bottom = Math.max(seg.y1, seg.y2);
+        route.labelAnchor = left ? "end" : "start";
+        route.labelX = seg.x1 + (left ? -6 : 6);
+        route.labelY = top + ((bottom - top) * (k + 1)) / (side.length + 1) + 3;
+      });
+    });
+  }
 }
 
 export function routeLoop(box: LaidBox, index: number): RoutedLine {
@@ -340,6 +395,49 @@ function elbow(start: Point, startStub: Point, endStub: Point, end: Point, viaX:
     return simplify([start, startStub, { x: endStub.x, y: startStub.y }, endStub, end]);
   }
   return simplify([start, startStub, { x: startStub.x, y: endStub.y }, endStub, end]);
+}
+
+/** True when a line would run closer than `gap` beside a line already drawn. */
+function crowds(points: Point[], used: TrackIndex, gap: number): boolean {
+  for (const seg of segmentsOf(points)) {
+    const flat = Math.abs(seg.y1 - seg.y2) < EPS;
+    const tracks = flat ? used.horiz : used.vert;
+    const at = flat ? seg.y1 : seg.x1;
+    for (let off = 0.5 - gap; off < gap; off += 0.5) {
+      for (const other of tracks.get(trackKey(at + off)) ?? []) {
+        const beside = flat
+          ? overlap(seg.x1, seg.x2, other.x1, other.x2)
+          : overlap(seg.y1, seg.y2, other.y1, other.y2);
+        if (beside > EPS) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Straight lines between two sides that face each other, nearest the ports first.
+ * A line with no bend is the easiest to follow, and its label has a place beside
+ * it. Both ports move together, as far as both sides reach.
+ */
+function straightAcross(start: Point, end: Point, sSide: Side, from: LaidBox, to: LaidBox): Point[][] {
+  const upright = sSide === "top" || sSide === "bottom";
+  const low = upright ? Math.max(from.x, to.x) + PORT : Math.max(from.y, to.y) + PORT;
+  const high = upright ? Math.min(from.x + from.w, to.x + to.w) - PORT : Math.min(from.y + from.h, to.y + to.h) - PORT;
+  const out: Point[][] = [];
+  const seen = new Set<number>();
+  for (const at of [...nearby(upright ? start.x : start.y, 1, 6), ...nearby(upright ? end.x : end.y, 1, 6)]) {
+    if (at < low || at > high || seen.has(at)) continue;
+    seen.add(at);
+    out.push(upright ? [{ x: at, y: start.y }, { x: at, y: end.y }] : [{ x: start.x, y: at }, { x: end.x, y: at }]);
+  }
+  const from0 = upright ? start.x : start.y;
+  const to0 = upright ? end.x : end.y;
+  const far = (line: Point[]) => {
+    const at = upright ? line[0].x : line[0].y;
+    return Math.min(Math.abs(at - from0), Math.abs(at - to0));
+  };
+  return out.sort((p, q) => far(p) - far(q));
 }
 
 function nearby(origin: number, prefer: number, steps: number): number[] {
@@ -514,10 +612,15 @@ interface FaceUse {
   side: Side;
 }
 
-/** Route every connection. Order is the text order, so the picture stays the same. */
+/**
+ * Route every connection. Order is the text order, so the picture stays the same.
+ * `labelWidth` is how wide the label of connection `index` is drawn: a label that
+ * sits left of its line gets that much room, so it never runs off the picture.
+ */
 export function routeConnections(
   boxes: Record<string, LaidBox>,
   connections: { from: string; to: string }[],
+  labelWidth: (index: number) => number = () => 0,
 ): { routes: (RoutedLine | null)[]; used: Segment[]; width: number; height: number } {
   const used: TrackIndex = { horiz: new Map(), vert: new Map(), all: [] };
   const routes: (RoutedLine | null)[] = [];
@@ -588,11 +691,20 @@ export function routeConnections(
     const prefer = sSide === "left" || sSide === "top" ? -1 : 1;
     const lane = SHARED_TRACK_COST > 0 ? index : 0;
 
+    // A straight line that keeps its distance from the others is best, then any
+    // straight line, then one bend.
+    const straight = straightAcross(start, end, sSide, from, to).filter((cand) =>
+      usable(cand, obstacles, used, from, to),
+    );
     const candidates = [
       elbow(start, startStub, endStub, end, true),
       elbow(start, startStub, endStub, end, false),
     ];
-    let points = candidates.find((cand) => usable(cand, obstacles, used, from, to)) ?? null;
+    let points: Point[] | null =
+      straight.find((cand) => !crowds(cand, used, 2 * TRACK)) ??
+      straight[0] ??
+      candidates.find((cand) => usable(cand, obstacles, used, from, to)) ??
+      null;
 
     if (!points) {
       const sky = bounds.minY - 48 - lane * TRACK;
@@ -632,15 +744,18 @@ export function routeConnections(
     routes.push(finish(points));
   });
 
+  placeParallelLabels(connections, routes);
+
   let liftX = 0;
   let liftY = 0;
-  for (const route of routes) {
-    if (!route) continue;
+  routes.forEach((route, index) => {
+    if (!route) return;
     for (const p of route.points) {
       liftX = Math.min(liftX, p.x);
       liftY = Math.min(liftY, p.y);
     }
-  }
+    if (route.labelAnchor === "end") liftX = Math.min(liftX, route.labelX - labelWidth(index));
+  });
   const dx = liftX < 8 ? 8 - liftX : 0;
   const dy = liftY < 8 ? 8 - liftY : 0;
   if (dx || dy) {

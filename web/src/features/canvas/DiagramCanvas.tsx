@@ -50,14 +50,30 @@ function hasLink(label: string): boolean {
   return splitLabel(label).some((part) => part.token);
 }
 
-/** A spec citation opens the spec, and the spec can send the reader back here. */
-function specHref(token: CitationToken): string {
-  const href = citationHref(token);
-  if (token.kind !== "prd" && token.kind !== "doc") return href;
-  const from =
-    typeof window === "undefined" ? "/" : `${window.location.pathname}${window.location.search}`;
-  const join = href.includes("?") ? "&" : "?";
-  return `${href}${join}from=${encodeURIComponent(from)}`;
+/** A spec's address with the page to come back to. The query goes before the section. */
+export function specHrefWithBack(href: string, from: string): string {
+  const at = href.indexOf("#");
+  const path = at < 0 ? href : href.slice(0, at);
+  const section = at < 0 ? "" : href.slice(at);
+  const join = path.includes("?") ? "&" : "?";
+  return `${path}${join}from=${encodeURIComponent(from)}${section}`;
+}
+
+/** Where the browser goes when a reader follows a spec citation. A seam so tests can watch it. */
+export const leave = { to: (url: string) => window.location.assign(url) };
+
+/**
+ * A spec citation opens the spec, and the spec can send the reader back here. The
+ * link's address stays the spec's own, so opening it in a new tab leaves this page
+ * where it is. A plain click leaves this page, so it carries the way back.
+ */
+function openSpec(event: React.MouseEvent, token: CitationToken): void {
+  if (token.kind !== "prd" && token.kind !== "doc") return;
+  if (event.defaultPrevented || event.button !== 0) return;
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  const here = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  leave.to(specHrefWithBack(citationHref(token), here));
 }
 
 const SHOW_COLORS = ["#2563eb", "#059669", "#d97706", "#7c3aed", "#db2777", "#0f766e"];
@@ -223,19 +239,21 @@ function BoxLabel({
       className="fill-fg font-sans"
     >
       {parts.map((part, i) => {
-        if (!part.token) return <tspan key={i}>{part.text}</tspan>;
-        const verdict = citationVerdicts?.[part.token.raw];
+        const token = part.token;
+        if (!token) return <tspan key={i}>{part.text}</tspan>;
+        const verdict = citationVerdicts?.[token.raw];
         const state = !verdict ? "unchecked" : verdict.resolved ? "resolved" : "unresolved";
         const reason = verdict?.reason?.trim() || "unresolved";
         return (
           <a
             key={i}
-            href={specHref(part.token)}
-            data-citation={part.token.raw}
+            href={citationHref(token)}
+            onClick={(event) => openSpec(event, token)}
+            data-citation={token.raw}
             data-citation-state={state}
             data-reason={state === "unresolved" ? reason : undefined}
           >
-            <tspan>{part.token.raw}</tspan>
+            <tspan>{token.raw}</tspan>
             {verdict?.label === "idea" ? <tspan data-testid="citation-idea-label"> Idea</tspan> : null}
             {state === "unresolved" ? (
               <tspan data-citation-mark="unresolved">{` — unresolved: ${reason}`}</tspan>

@@ -251,7 +251,11 @@ export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): Canvas
   let width = Math.max(320, packed.w + MARGIN * 2);
   let height = Math.max(180, packed.h + MARGIN * 2);
 
-  const routed = routeConnections(boxes, scene.connections);
+  const routed = routeConnections(
+    boxes,
+    scene.connections,
+    (index) => scene.connections[index].label.length * LABEL_CHAR_W,
+  );
   width = Math.max(width, routed.width + MARGIN);
   height = Math.max(height, routed.height + MARGIN);
 
