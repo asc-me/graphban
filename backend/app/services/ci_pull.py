@@ -1388,7 +1388,12 @@ def _was_cancelled(jobs: list, run_cancelled: bool = False) -> bool:
     cancelled when every failure in it started after the first of them had ended (GRPH-3234,
     see `_after_the_cancel`). A failure that came first, or was already running, is a real one whatever the other jobs are called
     (GRPH-3232), and so is one whose time cannot be compared. Only when no job carries a time
-    does a name say it: see `_untimed_gate`, whose answer the newer run has to bear out.
+    does a name say it: see `_untimed_gate`.
+
+    That a failed job came after a cancelled one ended does not prove it is the gate: a job
+    stopped by its own time limit is `cancelled` too, and a real test may start after it. So
+    a newer run that is over has to have run every job that failed here (GRPH-3236, see
+    `_replaced_runs`).
 
     A run GitHub itself concluded `cancelled` (`run_cancelled`) is read the same way (GRPH-3230):
     a job that failed before the cancel is a real failure, and a cancel after it does not
@@ -1397,7 +1402,7 @@ def _was_cancelled(jobs: list, run_cancelled: bool = False) -> bool:
     stopped, failed = _stopped_and_failed(jobs)
     if not stopped:
         return run_cancelled and not failed
-    if not failed or _untimed_gate(jobs) is not None:
+    if not failed or _untimed_gate(jobs):
         return True
     ended = [_parse_time(job.get("completed_at")) for job in stopped]
     if None in ended or any(_parse_time(job.get("completed_at")) is None for job in failed):
@@ -1429,19 +1434,17 @@ def _stopped_and_failed(jobs: list) -> tuple[list[dict], list[dict]]:
              if _conclusion(job) in FAIL_CONCLUSIONS and _conclusion(job) != "cancelled"])
 
 
-def _untimed_gate(jobs: list) -> str | None:
-    """The one failed job of a cancelled run whose jobs carry no times, or None.
+def _untimed_gate(jobs: list) -> bool:
+    """Whether the one failed job of a run whose jobs carry no times is taken for its gate.
 
     A matrix name never expanded is left only by a cancelled run, but it does not say that the
     failed job came after the cancel. With no time to place it, the job is taken for the gate
     only while the newer run goes on, or once the newer run ran a job of that name (GRPH-3232).
     """
     stopped, failed = _stopped_and_failed(jobs)
-    if (len(failed) != 1 or not any("${{" in _name(job) for job in stopped)
-            or any(job.get(key) for job in stopped + failed
-                   for key in ("started_at", "completed_at"))):
-        return None
-    return _name(failed[0])
+    return (len(failed) == 1 and any("${{" in _name(job) for job in stopped)
+            and not any(job.get(key) for job in stopped + failed
+                        for key in ("started_at", "completed_at")))
 
 
 def _replaced_runs(owner: str, repo: str, workflows: list, token: str,
@@ -1493,8 +1496,9 @@ def _replaced_runs(owner: str, repo: str, workflows: list, token: str,
                         ran = {_name(j) for j in njobs or []
                                if isinstance(j, dict) and _conclusion(j) != "skipped"}
                 newer_ran[newer.get("id")] = ran
-            gate = _untimed_gate(jobs or [])
-            cancelled = bool(ran) and (gate is None or gate in ran)
+            # Nor does one that did not run a job that failed here (GRPH-3236).
+            _, failed = _stopped_and_failed(jobs or [])
+            cancelled = bool(ran) and {_name(job) for job in failed} <= ran
         if cancelled:
             replaced.append((run, newer))
     return replaced, None
