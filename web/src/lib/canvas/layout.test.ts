@@ -190,6 +190,43 @@ describe("GRPH-3238 layout ends on a diagram with a cycle", () => {
   });
 });
 
+/** `groups` groups of 15 boxes, and `edges` connections spread over all of them. */
+function generated(direction = "LR", groups = 10, edges = 300): string {
+  const boxes = groups * 15;
+  const lines = [`flowchart ${direction}`];
+  for (let g = 0; g < groups; g++) {
+    lines.push(`  subgraph g${g}["Group ${g}"]`);
+    for (let b = 0; b < 15; b++) lines.push(`    b${g * 15 + b}[Box ${g * 15 + b}]`);
+    lines.push("  end");
+  }
+  for (let e = 0; e < edges; e++) lines.push(`  b${(e * 7) % boxes} --> b${(e * 13 + 5) % boxes}`);
+  return lines.join("\n");
+}
+
+describe("GRPH-3243 size", () => {
+  it("lays out the generated diagram of 150 boxes and 300 connections in under a second", () => {
+    const closedAll = Array.from({ length: 10 }, (_, g) => `g${g}`);
+    for (const direction of ["LR", "RL", "TD", "BT"]) {
+      const diagram = readCanvasDiagram(generated(direction));
+      expect(diagram).not.toBeNull();
+      expect(Object.keys(diagram!.boxes)).toHaveLength(150);
+      expect(diagram!.connections).toHaveLength(300);
+      for (const closed of [[], closedAll]) {
+        const started = performance.now();
+        const scene = visibleScene(diagram!, new Set(closed));
+        const layout = layoutScene(diagram!, scene);
+        const elapsed = performance.now() - started;
+        expect(elapsed, `${direction} closed=${closed.length} took ${elapsed.toFixed(1)}ms`).toBeLessThan(1000);
+        expectPlaced(scene, layout);
+        if (closed.length === 0) {
+          expect(scene.boxes.filter((box) => box.kind === "box")).toHaveLength(150);
+          expect(layout.connections).toHaveLength(300);
+        }
+      }
+    }
+  });
+});
+
 describe("GRPH-3238 layout keeps what the text says", () => {
   it("draws two connections between the same boxes on separate tracks, each with its label apart", () => {
     for (const direction of ["LR", "TD"]) {
