@@ -1385,8 +1385,8 @@ def _was_cancelled(jobs: list, run_cancelled: bool = False) -> bool:
 
     A gate job with `if: always()` still runs after a cancel and fails on what it finds, and
     that may turn the run's own conclusion into `failure`. So a run with cancelled jobs was
-    cancelled when every failure in it ran after the last of them had ended. A failure that
-    came first, or was already running, is a real one whatever the other jobs are called
+    cancelled when every failure in it started after the first of them had ended (GRPH-3234,
+    see `_after_the_cancel`). A failure that came first, or was already running, is a real one whatever the other jobs are called
     (GRPH-3232), and so is one whose time cannot be compared. Only when no job carries a time
     does a name say it: see `_untimed_gate`, whose answer the newer run has to bear out.
 
@@ -1400,12 +1400,26 @@ def _was_cancelled(jobs: list, run_cancelled: bool = False) -> bool:
     if not failed or _untimed_gate(jobs) is not None:
         return True
     ended = [_parse_time(job.get("completed_at")) for job in stopped]
-    broke = [_parse_time(job.get("completed_at")) for job in failed]
-    if None in ended or None in broke or min(broke) <= max(ended):
+    if None in ended or any(_parse_time(job.get("completed_at")) is None for job in failed):
         return False
-    # A start time GitHub gave must agree: a job running when the cancel came may end after it.
-    began = [_parse_time(job.get("started_at")) for job in failed if job.get("started_at")]
-    return None not in began and (not began or min(began) >= max(ended))
+    return all(_after_the_cancel(job, ended) for job in failed)
+
+
+def _after_the_cancel(job: dict, ended: list) -> bool:
+    """Whether a failed job of a run with cancelled jobs started only once the cancel had come.
+
+    No job is cancelled before the cancel, so the cancel came by the time the FIRST cancelled
+    job ended, and after a cancel only a job with `if: always()` starts: a failed job that
+    started then is the gate reading the cancel. Every job that started before the cancel,
+    a real failure among them, started before that first end. The last cancelled job is not
+    the mark (GRPH-3234): a job the gate does not wait for may take longer to stop than the
+    gate takes to start and fail. A job with no start time is placed by its end, after the
+    last cancelled job, as before.
+    """
+    if not job.get("started_at"):
+        return _parse_time(job.get("completed_at")) > max(ended)
+    began = _parse_time(job.get("started_at"))
+    return began is not None and began >= min(ended)
 
 
 def _stopped_and_failed(jobs: list) -> tuple[list[dict], list[dict]]:

@@ -567,3 +567,53 @@ def test_the_incident_waits_for_the_newer_run_and_is_green_when_it_passes(
     assert propose.ci_green(Path("."), "gb/x", HEAD)
     ready, _waiting, _blocked, _planner = _gate(monkeypatch)
     assert [r["id"] for r in ready] == ["GRPH-3225"]
+
+
+# ---- GRPH-3234: a job the gate does not wait for still stopping when the gate fails ----------
+#
+# Sabotage: put `max(ended)` back for `min(ended)` in `_was_cancelled`; the slow-stop cases
+# read red.
+
+#: Cancelled at :10. The gate waits for Unit and Lint, which stopped then; Security scans is
+#: not in its `needs` and took until :40 to stop, after the gate had started and failed.
+SLOW_STOP = [("Unit", "cancelled", 1, 10), ("Lint", "cancelled", 1, 10),
+             ("Security scans", "cancelled", 1, 40), ("CI", "failure", 12, 15)]
+#: The same slow stop beside a job that really failed. None of these may read as green.
+FAILED_BESIDE_SLOW_STOP = {
+    "before the cancel": [("Unit", "failure", 1, 5), *SLOW_STOP[1:]],
+    "running when the cancel came": [("Unit", "failure", 1, 12), *SLOW_STOP[1:]],
+    "ended after the slow stop": [("Unit", "failure", 1, 45), *SLOW_STOP[1:]],
+}
+
+
+@pytest.mark.rest_pr_reads
+@pytest.mark.parametrize("old_conclusion", ["cancelled", "failure"])
+@pytest.mark.parametrize("newer", ["success", None], ids=["passed", "going"])
+def test_a_gate_that_failed_before_a_slow_job_stopped_waits_and_is_green_when_newer_passes(
+        monkeypatch, newer, old_conclusion):
+    _rest(monkeypatch, _jobs(OLD_RUN, SLOW_STOP)
+          + _jobs(NEW_RUN, [("Unit", "success"), ("Lint", "success"),
+                            ("Security scans", "success"), ("CI", newer)]),
+          [_wf_run(NEW_RUN, 902, newer), _wf_run(OLD_RUN, 901, old_conclusion)])
+    if newer is None:
+        _waits_for_the_newer_run(monkeypatch, set())
+        return
+    assert propose.ci_rollup(Path("."), "gb/x") == ("green", HEAD, "")
+    assert propose.ci_green(Path("."), "gb/x", HEAD)
+    ready, _waiting, _blocked, _planner = _gate(monkeypatch)
+    assert [r["id"] for r in ready] == ["GRPH-3225"]
+
+
+@pytest.mark.rest_pr_reads
+@pytest.mark.parametrize("old_conclusion", ["cancelled", "failure"])
+@pytest.mark.parametrize("shape", list(FAILED_BESIDE_SLOW_STOP))
+def test_a_real_failure_beside_a_slow_stopping_job_is_not_green(
+        monkeypatch, shape, old_conclusion):
+    _rest(monkeypatch, _jobs(OLD_RUN, FAILED_BESIDE_SLOW_STOP[shape])
+          + _jobs(NEW_RUN, [("Unit", "success"), ("Lint", "success"),
+                            ("Security scans", "success"), ("CI", "success")]),
+          [_wf_run(NEW_RUN, 902, "success"), _wf_run(OLD_RUN, 901, old_conclusion)])
+    assert propose.ci_rollup(Path("."), "gb/x") == ("red", HEAD, "Unit")
+    assert not propose.ci_green(Path("."), "gb/x", HEAD)
+    ready, _waiting, blocked, _planner = _gate(monkeypatch)
+    assert (ready, [r["id"] for r in blocked]) == ([], ["GRPH-3225"])
