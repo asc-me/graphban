@@ -936,6 +936,80 @@ def test_an_approved_prd_with_an_open_rebaseline_takes_a_draft_and_locks_it(db, 
     assert newest.status == "approved" and (newest.spec_major, newest.spec_minor) == (1, 0)
 
 
+def test_finishing_the_grill_approves_and_locks_in_one_commit(db, pid, monkeypatch):
+    """Acceptance (GRPH-3260): finishing the grill of a PRD that owns a draft at 0.3
+    approves it and locks the draft at 1.0, in one transaction. The lock runs with
+    `commit=False` and nothing inside it commits, so a sabotage that commits the
+    approval and the lock separately fails here."""
+    _idea(db, pid, "## Flow\nv1")
+    _idea(db, pid, "## Flow\nv2")
+    _idea(db, pid, "## Flow\nv3")
+    prd = prd_svc.create_prd(db, title="Auth one approval", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    assert _history(db, pid, "auth-flow")[-1].spec_minor == 3
+
+    commits, during = [], []
+    real_commit, real_lock = db.commit, docs.lock_prd_drafts
+
+    def commit():
+        commits.append(1)
+        real_commit()
+
+    def lock(db_, prd_, **kw):
+        before = len(commits)
+        out = real_lock(db_, prd_, **kw)
+        during.append((len(out), len(commits) - before, kw))
+        return out
+
+    monkeypatch.setattr(db, "commit", commit)
+    monkeypatch.setattr(docs, "lock_prd_drafts", lock)
+    approve(db, prd)
+    assert during == [(1, 0, {"commit": False})]
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    newest = _history(db, pid, "auth-flow")[-1]
+    assert newest.status == docs.LOCKED and (newest.spec_major, newest.spec_minor) == (1, 0)
+
+
+def test_a_lock_that_fails_leaves_the_prd_unapproved_and_nothing_locked(db, pid, monkeypatch):
+    """Acceptance (GRPH-3260): if locking fails, the PRD is not approved — both happen
+    or neither does. The failure lands on the SECOND spec's locked row, so a sabotage
+    that commits the approval before the lock, or locks each spec in its own commit,
+    fails here. With the failure gone, the same PRD approves and both specs lock."""
+    _idea(db, pid, "## Flow\nv1")
+    _idea(db, pid, "## Flow\nv2")
+    _idea(db, pid, "## Flow\nv3")
+    prd = prd_svc.create_prd(db, title="Auth atomic", project_id=pid, body=BODY)
+    docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    _draft(db, pid, "## Flow\nbill v1", prd.id, slug="billing-flow", title="Billing")
+    slugs = ("auth-flow", "billing-flow")
+    before = {s: [(r.id, r.status, r.version, r.spec_major, r.spec_minor)
+                  for r in _history(db, pid, s)] for s in slugs}
+
+    real_record = docs.citations_svc.record_document
+
+    def record(db_, doc):
+        if doc.kind == docs.SYSTEM_SPEC and doc.status == docs.LOCKED \
+                and doc.slug == "billing-flow":
+            raise RuntimeError("the lock fails on the second spec")
+        return real_record(db_, doc)
+
+    monkeypatch.setattr(docs.citations_svc, "record_document", record)
+    with pytest.raises(RuntimeError, match="second spec"):
+        approve(db, prd)
+    db.rollback()
+    assert prd_svc.get_prd(db, prd.id).status != "approved"
+    for s in slugs:
+        assert [(r.id, r.status, r.version, r.spec_major, r.spec_minor)
+                for r in _history(db, pid, s)] == before[s]
+
+    monkeypatch.undo()
+    approve(db, prd)
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    for s in slugs:
+        newest = _history(db, pid, s)[-1]
+        assert newest.status == docs.LOCKED and (newest.spec_major, newest.spec_minor) == (1, 0)
+
+
 def test_release_and_unlink_without_commit_leave_the_transaction_open(db, pid):
     """`commit=False` holds all the way down: close and withdraw release drafts inside
     their own transaction, so a rollback there takes the release back with it."""
