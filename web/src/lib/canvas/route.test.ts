@@ -254,6 +254,111 @@ describe("GRPH-3244 lines", () => {
     expect(small.height + small.top).toBeLessThanOrEqual(160);
   });
 
+  it("keeps boxes at their normal gaps however many lines meet at one box", () => {
+    // 16 boxes that each connect to one hub. A gap is sized by the lines that use it,
+    // so the 16 stand as close as 16 unconnected boxes do: 48 high and 36 apart across
+    // the page, 148 wide and 56 apart down it.
+    const normal = { high: 16 * 48 + 15 * 36, wide: 16 * 148 + 15 * 56 };
+    for (const direction of ["LR", "RL", "TD", "BT"]) {
+      for (const callers of [16, 24]) {
+        const names = Array.from({ length: callers }, (_, i) => `c${i}`);
+        const { layout, crosses, entersOwn, shared, close } = inspect(
+          [`flowchart ${direction}`, ...names.map((name) => `  ${name} --> hub`)].join("\n"),
+        );
+        const boxes = names.map((name) => layout.boxes[name]);
+        const sideways = direction === "LR" || direction === "RL";
+        const span = sideways
+          ? Math.max(...boxes.map((box) => box.y + box.h)) - Math.min(...boxes.map((box) => box.y))
+          : Math.max(...boxes.map((box) => box.x + box.w)) - Math.min(...boxes.map((box) => box.x));
+        const most = ((sideways ? normal.high : normal.wide) * callers) / 16;
+        const where = `${direction} ${callers}`;
+        expect(span, where).toBeLessThanOrEqual(most * 1.15);
+        // The picture is the boxes and its margin, with no room added for lines.
+        expect(sideways ? layout.height : layout.width, where).toBeLessThanOrEqual((most + 48) * 1.15);
+        expect(crosses, where).toEqual([]);
+        expect(entersOwn, where).toEqual([]);
+        expect(shared, where).toBe(false);
+        expect(close, where).toBe(false);
+      }
+    }
+  });
+
+  it("keeps the rules for a hub of any size, lines in or out, in every direction", () => {
+    for (const direction of ["LR", "RL", "TD", "BT"]) {
+      for (let callers = 1; callers <= 40; callers++) {
+        for (const line of [(i: number) => `  c${i} --> hub`, (i: number) => `  hub --> c${i}`]) {
+          const found = inspect([`flowchart ${direction}`, ...Array.from({ length: callers }, (_, i) => line(i))].join("\n"));
+          const where = `${direction} ${callers} ${line(0)}`;
+          expect(found.lines, where).toBe(callers);
+          expect(found.crosses, where).toEqual([]);
+          expect(found.entersOwn, where).toEqual([]);
+          expect(found.shared, where).toBe(false);
+          expect(found.close, where).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("widens only the gap its lines turn in", () => {
+    // Twelve lines turn between the first two columns. One runs on to the third.
+    const text = ["flowchart LR", ...Array.from({ length: 12 }, (_, i) => `  a${i} --> b`), "  b --> c"];
+    const { layout, crosses, shared } = inspect(text.join("\n"));
+    const { a0, b, c } = layout.boxes;
+    expect(b.x - (a0.x + a0.w)).toBeGreaterThanOrEqual(12 * TRACK);
+    expect(c.x - (b.x + b.w)).toBe(56);
+    expect(crosses).toEqual([]);
+    expect(shared).toBe(false);
+  });
+
+  it("makes room between the boxes of a column for the lines that run past it", () => {
+    // The second column has three boxes. Every line from the first column to the
+    // third runs past it.
+    const past = (lines: number) => {
+      const text = ["flowchart LR", "  a0 --> m0", "  a0 --> m1", "  a0 --> m2"];
+      for (let i = 0; i < lines; i++) text.push(`  m0 --> z${i}`, `  a${i} --> z${i}`);
+      const found = inspect(text.join("\n"));
+      expect(found.crosses).toEqual([]);
+      expect(found.entersOwn).toEqual([]);
+      expect(found.shared).toBe(false);
+      expect(found.close).toBe(false);
+      const { m0, m1 } = found.layout.boxes;
+      return m1.y - (m0.y + m0.h);
+    };
+    // A few lines fit in the normal gap. Many get one track each, shared out over the gaps.
+    expect(past(2)).toBe(36);
+    expect(past(20)).toBeGreaterThan(36);
+    expect(past(20)).toBeLessThanOrEqual(TRACK + 10 * TRACK);
+  });
+
+  it("turns the line of a boxed-in box once, through the gap beside it, to its group's border", () => {
+    for (const direction of ["LR", "TD"]) {
+      // Nine boxes in three rows of three. The middle one has a box on every side.
+      const text = [`flowchart ${direction}`, '  subgraph g["G"]'];
+      for (const row of [1, 2, 3]) text.push(`    a${row} --> m${row}`, `    m${row} --> z${row}`);
+      text.push("  end", "  m2 --> g", "  g --> m2");
+      const { layout, crosses, entersOwn, shared, close } = inspect(text.join("\n"));
+      expect(crosses, direction).toEqual([]);
+      expect(entersOwn, direction).toEqual([]);
+      expect(shared, direction).toBe(false);
+      expect(close, direction).toBe(false);
+      const g = layout.boxes.g;
+      for (const edge of layout.connections.filter((line) => line.from === "g" || line.to === "g")) {
+        const points = pointsFromPath(edge.d);
+        expect(points, direction).toHaveLength(3);
+        const atGroup = edge.to === "g" ? points[2] : points[0];
+        const onBorder =
+          [g.x, g.x + g.w].some((x) => Math.abs(atGroup.x - x) < 0.01) || [g.y, g.y + g.h].some((y) => Math.abs(atGroup.y - y) < 0.01);
+        expect(onBorder, direction).toBe(true);
+        for (const p of points) {
+          expect(p.x).toBeGreaterThanOrEqual(g.x - 0.01);
+          expect(p.x).toBeLessThanOrEqual(g.x + g.w + 0.01);
+          expect(p.y).toBeGreaterThanOrEqual(g.y - 0.01);
+          expect(p.y).toBeLessThanOrEqual(g.y + g.h + 0.01);
+        }
+      }
+    }
+  });
+
   it("draws a connection between a box and the group around it straight to the group's border", () => {
     for (const lines of [
       ["flowchart LR", '  subgraph g["G"]', "    a --> b", "  end", "  a --> g"],

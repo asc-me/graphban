@@ -2,7 +2,7 @@
 
 import type { CanvasDiagram } from "./read";
 import type { VisibleBox, VisibleConnection, VisibleScene } from "./collapse";
-import { routeConnections } from "./route";
+import { TRACK, routeConnections } from "./route";
 
 export interface LaidBox {
   id: string;
@@ -46,6 +46,9 @@ const TITLE = 22;
 const GAP_X = 56;
 const GAP_Y = 36;
 const MARGIN = 24;
+/** Room in a gap between two columns before any line turns in it: across, and down. */
+const TURN_ROOM_X = 32;
+const TURN_ROOM_Y = 24;
 /** Rough width of one character: 12px in a box, 11px in a group title, 10px on a connection. */
 const BOX_CHAR_W = 7;
 const TITLE_CHAR_W = 6.5;
@@ -196,17 +199,44 @@ function pack(
   // A label is drawn across the gap between two columns: the gap is as wide as the longest.
   let longest = 0;
   for (const edge of lifted) longest = Math.max(longest, edge.label.length);
-  const gapX = Math.max(GAP_X, longest ? longest * LABEL_CHAR_W + 24 : 0, 32 + lifted.length * 8);
-  const gapY = Math.max(GAP_Y, 24 + lifted.length * 4);
-  const gapAlong = horizontal ? gapY : gapX;
-  const gapAcross = horizontal ? gapX : gapY;
+  const labelGap = longest ? longest * LABEL_CHAR_W + 24 : 0;
 
+  // Each gap has room for the lines that use it, and no more: a gap sized by every
+  // line of the diagram pushes the boxes apart by boxes times lines.
   const ranks = [...columns.keys()].sort((a, b) => a - b);
+  const columnOf = new Map(ranks.map((r, i) => [r, i]));
+  /** Lines that turn in the gap after column `i`: one track each. */
+  const turns = ranks.map(() => 0);
+  /** Lines that run past column `i`, between its boxes. */
+  const through = ranks.map(() => 0);
+  for (const edge of lifted) {
+    const a = columnOf.get(rank.get(edge.from) ?? 0) ?? 0;
+    const b = columnOf.get(rank.get(edge.to) ?? 0) ?? 0;
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    if (lo === hi) continue;
+    // A line turns beside the box it leaves and beside the box it reaches.
+    turns[lo]++;
+    if (hi - 1 > lo) turns[hi - 1]++;
+    for (let i = lo + 1; i < hi; i++) through[i]++;
+  }
+  // Down the page a turn gets half a track: a line that finds the gap full leaves
+  // its box by another side.
+  const gapAfter = (i: number): number =>
+    horizontal ? Math.max(GAP_X, labelGap, TURN_ROOM_X + turns[i] * TRACK) : Math.max(GAP_Y, TURN_ROOM_Y + turns[i] * (TRACK / 2));
+  const gapWithin = (i: number): number => {
+    // The lines that pass share the gaps of the column. With none, it is the normal gap.
+    const gaps = columns.get(ranks[i])!.length - 1;
+    const room = gaps > 0 && through[i] > 0 ? TRACK + Math.ceil(through[i] / gaps) * TRACK : 0;
+    return horizontal ? Math.max(GAP_Y, room) : Math.max(GAP_X, labelGap, room);
+  };
+
   const own: LaidBox[] = [];
   let cursor = 0;
   let cross = 0;
-  for (const r of ranks) {
+  ranks.forEach((r, i) => {
     const column = columns.get(r)!;
+    const gapAlong = gapWithin(i);
     let along = 0;
     let thick = 0;
     for (const kid of column) {
@@ -219,9 +249,8 @@ function pack(
       thick = Math.max(thick, horizontal ? w : h);
     }
     cross = Math.max(cross, along - gapAlong);
-    cursor += thick + gapAcross;
-  }
-  cursor = Math.max(0, cursor - (ranks.length ? gapAcross : 0));
+    cursor += thick + (i + 1 < ranks.length ? gapAfter(i) : 0);
+  });
   const width = horizontal ? cursor : cross;
   const height = horizontal ? cross : cursor;
 

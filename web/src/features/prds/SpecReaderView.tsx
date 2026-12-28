@@ -47,7 +47,6 @@ import { DiagramTextSlot } from "./DiagramTextEditor";
 
 export type SpecKind = "PRD" | "Preamble" | "Set constraints" | "Reference" | "Contract" | "Idea";
 
-/** The reader header: names the document kind; Back returns to Specs. */
 /**
  * A canvas citation may name the page to return to. Only a page of this site is
  * used: the address is read the way the browser would read it, so `/\other.site`
@@ -65,6 +64,7 @@ export function diagramBackPath(from: string | null): string | null {
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
+/** The reader header: names the document kind; Back returns to Specs. */
 export function ReaderHeader({ kind, children }: { kind: SpecKind; children?: React.ReactNode }) {
   const navigate = useNavigate();
   const [search] = useSearchParams();

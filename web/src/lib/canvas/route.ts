@@ -664,7 +664,46 @@ function routeInside(inner: LaidBox, outer: LaidBox, obstacles: LaidBox[], used:
       return points;
     }
   }
-  return sides[0].line((sides[0].lo + sides[0].hi) / 2);
+  return bentInside(inner, outer, obstacles, used) ?? sides[0].line((sides[0].lo + sides[0].hi) / 2);
+}
+
+/**
+ * A box with other boxes on every side has no straight line to its group's
+ * border. Its line then takes one turn: out of the box into the gap beside it,
+ * and along that gap to the border. The shortest free one is drawn.
+ */
+function bentInside(inner: LaidBox, outer: LaidBox, obstacles: LaidBox[], used: TrackIndex): Point[] | null {
+  // A line keeps as far from a foreign box as from another line.
+  const pad = CLOSE - 1;
+  const kept = obstacles.map((box) => ({ ...box, x: box.x - pad, y: box.y - pad, w: box.w + 2 * pad, h: box.h + 2 * pad }));
+  const found: { points: Point[]; length: number }[] = [];
+  for (const upright of [false, true]) {
+    const at = (u: number, v: number): Point => (upright ? { x: v, y: u } : { x: u, y: v });
+    const [boxU, boxV, boxAlong, boxAcross] = upright ? [inner.y, inner.x, inner.h, inner.w] : [inner.x, inner.y, inner.w, inner.h];
+    const [outU, outV, outAlong, outAcross] = upright ? [outer.y, outer.x, outer.h, outer.w] : [outer.x, outer.y, outer.w, outer.h];
+    const ports = tracksAround(boxV + boxAcross / 2, boxV + PORT, boxV + boxAcross - PORT).slice(0, 5);
+    for (const dir of [-1, 1]) {
+      const edge = dir > 0 ? boxU + boxAlong : boxU;
+      const first = nextTrack(edge + dir * STUB, dir);
+      for (let step = 0; step < 8; step++) {
+        const turn = first + dir * step * TRACK;
+        if (turn <= outU + CLOSE || turn >= outU + outAlong - CLOSE) break;
+        for (const v of ports) {
+          for (const border of [outV, outV + outAcross]) {
+            found.push({ points: [at(edge, v), at(turn, v), at(turn, border)], length: Math.abs(turn - edge) + Math.abs(border - v) });
+          }
+        }
+      }
+    }
+  }
+  // Shortest first; lines of one length keep the order they were made in.
+  found.sort((p, q) => p.length - q.length);
+  for (const { points } of found) {
+    if (hitsAny(points, kept)) continue;
+    if (SHARED_TRACK_COST > 0 && crowds(points, used, CLOSE)) continue;
+    return points;
+  }
+  return null;
 }
 
 const OPPOSITE: Record<Side, Side> = { left: "right", right: "left", top: "bottom", bottom: "top" };
