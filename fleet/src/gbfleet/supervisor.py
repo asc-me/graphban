@@ -1961,6 +1961,10 @@ def _start(
                 # The slot is the branch the divert was cut from. The divert's
                 # own last segment is `late` (or a sha) for every item, so two
                 # resumes in one wave shared `<wave>-late-bounce` (GRPH-2735).
+                # Two ordinary branches can still share that last segment
+                # (`…-1` from two clones). Both then ask for
+                # `<wave>-<slot>-bounce`, and the second was resume_blocked
+                # while the first was being built (GRPH-3283).
                 slot = wt_mod.resume_slot(bounced) or slot
                 agent_slot = f"{wave_name}-{slot}"
                 holder = wt_mod.worktree_holding(repo, bounced)
@@ -1986,8 +1990,8 @@ def _start(
                         # GRPH-2610: a conflict that is only generated files is regenerated
                         # from the project's generator. No generator keeps today's hand-resolve.
                         generator, generated = _regen_config(client)
-                        tree = wt_mod.resume_bounced(
-                            repo, workspace / f"{wave_name}-{slot}-bounce", bounced,
+                        tree = wt_mod.resume_bounced_apart(
+                            repo, workspace, wave_name, slot, bounced,
                             base=resume_base, generator=generator, generated=generated,
                         )
                         wave.resumed.append(bounced)

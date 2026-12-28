@@ -32,6 +32,7 @@ from gbfleet.worktree import (
     reap,
     resume,
     resume_bounced,
+    resume_bounced_apart,
     salvage,
     salvage_message,
     is_salvage_subject,
@@ -484,6 +485,48 @@ def test_resume_bounced_checks_out_the_existing_head_and_merges_the_base(
 def test_resume_bounced_refuses_a_missing_branch(git_repo: Path, tmp_path: Path):
     with pytest.raises(ResumeFailed):
         resume_bounced(git_repo, tmp_path / "nope", "gb/does-not-exist", base="HEAD")
+
+
+def _branch_at(repo: Path, name: str, filename: str, body: str) -> None:
+    _git(repo, "checkout", "-q", "-b", name, "HEAD")
+    (repo / filename).write_text(body, encoding="utf-8")
+    _git(repo, "add", filename)
+    _git(repo, "commit", "-qm", f"{filename}: work")
+    _git(repo, "checkout", "-q", "-")
+
+
+def test_resume_bounced_apart_leaves_an_occupied_directory_untouched(
+    git_repo: Path, tmp_path: Path,
+):
+    """GRPH-3283. The preferred `<wave>-<slot>-bounce` is used when it is free.
+    When it already holds another checkout, including uncommitted changes, the
+    next branch is checked out beside it and that directory is not reused,
+    overwritten or removed.
+
+    Sabotage: make `resume_bounced_apart` call `resume_bounced` on the preferred
+    path only. The second call raises ResumeFailed and this fails.
+    """
+    _branch_at(git_repo, "gb/watch-747bcaaa747bcaaa-1", "a.py", "from-a\n")
+    _branch_at(git_repo, "gb/watch-1544f9d91544f9d9-1", "b.py", "from-b\n")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    first = resume_bounced_apart(
+        git_repo, workspace, "watch", "1", "gb/watch-747bcaaa747bcaaa-1", base="HEAD",
+    )
+    assert first.path.name == "watch-1-bounce"
+    assert (first.path / "a.py").read_text(encoding="utf-8") == "from-a\n"
+    (first.path / "notes.txt").write_text("uncommitted\n", encoding="utf-8")
+
+    second = resume_bounced_apart(
+        git_repo, workspace, "watch", "1", "gb/watch-1544f9d91544f9d9-1", base="HEAD",
+    )
+    assert second.path.name == "watch-1-bounce-2"
+    assert second.path != first.path
+    assert second.branch == "gb/watch-1544f9d91544f9d9-1"
+    assert (second.path / "b.py").read_text(encoding="utf-8") == "from-b\n"
+    assert first.path.is_dir()
+    assert (first.path / "notes.txt").read_text(encoding="utf-8") == "uncommitted\n"
+    assert (first.path / "a.py").read_text(encoding="utf-8") == "from-a\n"
 
 
 def test_paths_unchanged_is_true_only_for_the_named_files(git_repo: Path):

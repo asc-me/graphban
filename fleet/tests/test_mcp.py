@@ -1243,6 +1243,82 @@ def _bounced_fleet(git_repo: Path, tmp_path: Path, scripts, reason: str, *,
     return fleet, dead
 
 
+def test_mcp_spawn_resumes_two_bounced_branches_that_share_a_slot(
+    git_repo: Path, tmp_path: Path, scripts,
+):
+    """GRPH-3283. `spawn` used `<wave>-<slot>-bounce` from the branch's last
+    segment. Two bounced branches ending in `-1` shared that folder and the
+    second spawn refused it. Stopping the first child removes its folder and
+    leaves the second's.
+
+    Sabotage: call `resume_bounced` on
+    `workspace / f"{wave}-{bounce_slot}-bounce"` in `call_tool('spawn')`.
+    The second spawn errors because the path exists.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    branch_a = "gb/watch-747bcaaa747bcaaa-1"
+    branch_b = "gb/watch-1544f9d91544f9d9-1"
+    for branch, name, body in (
+        (branch_a, "a.py", "from-a\n"),
+        (branch_b, "b.py", "from-b\n"),
+    ):
+        _git(git_repo, "checkout", "-q", "-b", branch, "main")
+        (git_repo / name).write_text(body, encoding="utf-8")
+        _git(git_repo, "add", name)
+        _git(git_repo, "commit", "-qm", f"{name}: work")
+        _git(git_repo, "checkout", "-q", "main")
+    fleet = Fleet(
+        repo=git_repo, workspace=workspace,
+        client=_server(workspace, items=[
+            {"id": "GRPH-3237", "status": "next", "claimed_by": "",
+             "branch": branch_a, "bounce_reason": "tests failed"},
+            {"id": "GRPH-3257", "status": "next", "claimed_by": "",
+             "branch": branch_b, "bounce_reason": "tests failed"},
+        ]),
+        launch_for=lambda name, model="", tuning=None: _factory(
+            scripts, "works_until_released", adapter=name),
+        limits=Limits(max_workers=2),
+    )
+    started: list[dict] = []
+    try:
+        first = _value(_call(
+            fleet, "spawn", adapter="fake", enrolment_code="WORKER-1",
+            item="GRPH-3237", wave="watch",
+        ))
+        started.append(first)
+        tree_a = Path(first["worktree"])
+        assert first["branch"] == branch_a, first
+        assert tree_a.name == "watch-1-bounce", first["worktree"]
+        (tree_a / "notes.txt").write_text("uncommitted\n", encoding="utf-8")
+
+        second = _value(_call(
+            fleet, "spawn", adapter="fake", enrolment_code="WORKER-2",
+            item="GRPH-3257", wave="watch",
+        ))
+        assert second.get("branch") == branch_b, second
+        started.append(second)
+        tree_b = Path(second["worktree"])
+        assert second["branch"] == branch_b, second
+        assert tree_b.name == "watch-1-bounce-2", second["worktree"]
+        assert tree_a != tree_b
+        assert (tree_a / "notes.txt").read_text(encoding="utf-8") == "uncommitted\n"
+        assert (tree_a / "a.py").read_text(encoding="utf-8") == "from-a\n"
+        assert (tree_b / "b.py").read_text(encoding="utf-8") == "from-b\n"
+
+        _call(fleet, "stop", agent_id=first["agent_id"])
+        fleet.tick()
+        assert not tree_a.exists(), fleet.wave.failures
+        assert tree_b.is_dir()
+        assert (tree_b / "b.py").read_text(encoding="utf-8") == "from-b\n"
+        assert not (tree_b / "notes.txt").exists()
+    finally:
+        for value in started:
+            agent_id = value.get("agent_id") if isinstance(value, dict) else None
+            if agent_id:
+                _call(fleet, "stop", agent_id=agent_id)
+
+
 def test_mcp_spawn_resumes_a_bounced_item_merged_with_the_base(
     git_repo: Path, tmp_path: Path, scripts
 ):
