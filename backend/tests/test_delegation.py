@@ -1065,6 +1065,227 @@ def test_a_stale_base_block_does_not_escalate_the_next_tier(client, key, db):
         "value": "s", "basis": "escalation"}
 
 
+# ---- GRPH-3288: a dependency-only block is not a failed attempt ----------------------------
+
+def _dep_item(client, key, db, title, *, dep_done_before=False):
+    """An item with a `dependency` link to a second item. `dep_done_before` marks the
+    dependency done well BEFORE any attempt ends. Returns (item, dep)."""
+    dep = _item(client, key, f"{title} dep")
+    if dep_done_before:
+        d = _stored(db, dep)
+        d.status = "done"
+        d.done_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+        db.commit()
+    item = _item(client, key, title)
+    _ok(_mcp(client, key, "link_items", {"a": item, "b": dep, "type": "dependency"}))
+    return item, dep
+
+
+def _blocked_attempt(client, key, db, planner, item, *, tier, n, wrote_commit=False,
+                     commit_sha=None, blocker="blocked: needs a person to decide the approach"):
+    """Delegate at `tier`, claim with a declared child, and end the attempt `blocked`.
+
+    The fleet records the cut before the block. `wrote_commit` makes that cut note say
+    the branch already holds commits. `commit_sha` reports a later attempt's commit on
+    the same branch in the blocking update itself. Returns the finished delegation row."""
+    from app.services import fleet as fleet_svc
+
+    prior = _stored(db, item)
+    prior_branch = (prior.branch or "").strip()
+    prior_evidence = list(prior.evidence or [])
+    _ok(_delegate(client, key, item, planner, tier=tier))
+    child = _child(client, key, planner, label=f"child-{item}-{n}",
+                   instance=f"{item}-{n}", model="opus", tier=tier)
+    assert items_svc.claim_item(db, item, child) is not None
+    stored = _stored(db, item)
+    evidence = []
+    if commit_sha:
+        # The claim stamps the new child's own branch. Put the item back on the branch
+        # the earlier attempt left, and record this attempt's commit on it.
+        branch = prior_branch or f"gb/dep-{stored.id[:8]}"
+        stored.branch = branch
+        stored.evidence = prior_evidence
+        evidence.append({
+            "kind": "note",
+            "detail": f"gbfleet: committed {commit_sha} on `{branch}` by {child}",
+        })
+    else:
+        branch = f"gb/dep-{stored.id[:8]}"
+        stored.branch = branch
+        stored.evidence = [fleet_svc._observation_receipt(
+            "cut_from", branch=branch, base="9" * 40, url=None, commit=None,
+            reason=("a1b2c3d" if wrote_commit else None))]
+    db.commit()
+    _ok(_mcp(client, key, "update_item", {
+        "id": item, "agent_id": child, "status": "blocked",
+        "blocker": blocker, "evidence": evidence}))
+    return [r for r in _rows(db) if r.item_id == _stored(db, item).id][-1]
+
+
+@pytest.mark.parametrize("tier", ["cheap", "frontier"])
+def test_a_dependency_only_block_keeps_the_tier(client, key, db, tier):
+    """GRPH-3288. A block that wrote no commit while a dependency was still open is not a
+    work failure: the next tier is the one last asked, basis `previous`, not an escalation.
+
+    Sabotage: in `on_outcome`, always store `failure_class=work` on a block (skip
+    `_dependency_only_block`). The cheap case reads `frontier` / `blocked` and the
+    frontier case `s` / `escalation`, and this fails. Dropping `db`/`item` at the
+    `tier_for` call does not: the class is already on the row.
+    """
+    planner = _agent(client, key, "planner")
+    item, _dep = _dep_item(client, key, db, f"dep-block-{tier}")
+    row = _blocked_attempt(client, key, db, planner, item, tier=tier, n=1)
+    assert row.outcome == "blocked" and row.failure_class == dsvc.FAILURE_DEPENDENCY
+    stored = _stored(db, item)
+    assert dsvc.tier_for(row, db=db, item=stored) == {"value": tier, "basis": "previous"}
+    assert _details(client, key, item)["brief"]["tier"] == {"value": tier, "basis": "previous"}
+
+
+def test_a_dependency_named_in_the_blocker_keeps_the_tier(client, key, db):
+    """The blocking update creates the only dependency link. Closing the attempt before
+    recording that link would escalate the tier despite the empty cut."""
+    planner = _agent(client, key, "planner")
+    dep = _item(client, key, "unmerged prerequisite")
+    item = _item(client, key, "needs the prerequisite")
+    row = _blocked_attempt(client, key, db, planner, item, tier="cheap", n=1,
+                           blocker=f"needs {dep} to merge")
+    assert items_svc.unfinished_dependency_ids(db, _stored(db, item)) == [_stored(db, dep).id]
+    assert row.failure_class == dsvc.FAILURE_DEPENDENCY
+    assert _details(client, key, item)["brief"]["tier"] == {"value": "cheap", "basis": "previous"}
+
+
+def test_a_dependency_only_block_keeps_the_tier_when_the_dependency_merges_later(client, key, db):
+    """GRPH-3288. The incident: the dependency merged minutes after the child blocked. Its
+    `done_at` falls after the attempt's `finished_at`. The exemption was stored while the
+    dependency was open (`failure_class=dependency`), so the tier stays `previous`.
+
+    Sabotage: in `on_outcome`, always store `failure_class=work` (skip
+    `_dependency_only_block`). The dependency is done now, nothing on the row says
+    otherwise, and the brief escalates.
+    """
+    planner = _agent(client, key, "planner")
+    item, dep = _dep_item(client, key, db, "dep-merges-later")
+    row = _blocked_attempt(client, key, db, planner, item, tier="frontier", n=1)
+    dep_stored = _stored(db, dep)
+    dep_stored.status = "done"
+    db.commit()
+    row.finished_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    db.commit()
+    assert dep_stored.done_at > row.finished_at
+    stored = _stored(db, item)
+    assert dsvc.tier_for(row, db=db, item=stored) == {"value": "frontier", "basis": "previous"}
+    assert _details(client, key, item)["brief"]["tier"] == {
+        "value": "frontier", "basis": "previous"}
+
+
+@pytest.mark.parametrize("tier,expected", [
+    ("cheap", {"value": "frontier", "basis": "blocked"}),
+    ("frontier", {"value": "s", "basis": "escalation"}),
+])
+def test_a_work_block_with_an_already_done_dependency_still_escalates(client, key, db, tier,
+                                                                      expected):
+    """GRPH-3288. The exemption is for a dependency that was OPEN at the attempt's end. A
+    dependency already done when the child blocked does not exempt the block: it still
+    escalates as a work failure.
+
+    Sabotage: treat any dependency link (done or not) as exempting in `_dependency_only_block`.
+    The block reads `previous` and this fails.
+    """
+    planner = _agent(client, key, "planner")
+    item, _dep = _dep_item(client, key, db, f"work-block-{tier}", dep_done_before=True)
+    row = _blocked_attempt(client, key, db, planner, item, tier=tier, n=1)
+    stored = _stored(db, item)
+    assert dsvc.tier_for(row, db=db, item=stored) == expected
+    assert _details(client, key, item)["brief"]["tier"] == expected
+
+
+def test_a_block_that_wrote_commits_still_escalates_even_with_an_open_dependency(client, key, db):
+    """GRPH-3288. "Wrote no commit" is a condition: a child that committed and then blocked
+    on the work failed on the work, even with an open dependency. The cut note says the
+    branch holds commits beyond the base, so `cut_without_work` is false.
+
+    Sabotage: drop the `cut_without_work` condition from `_dependency_only_block`. The block
+    reads `previous` and this fails.
+    """
+    planner = _agent(client, key, "planner")
+    item, _dep = _dep_item(client, key, db, "committed-block")
+    row = _blocked_attempt(client, key, db, planner, item, tier="frontier", n=1,
+                           wrote_commit=True)
+    stored = _stored(db, item)
+    assert dsvc.tier_for(row, db=db, item=stored) == {"value": "s", "basis": "escalation"}
+    assert _details(client, key, item)["brief"]["tier"] == {"value": "s", "basis": "escalation"}
+
+
+def test_a_dependency_only_block_spends_no_s_attempt(client, key, db):
+    """GRPH-3288. The cap counts S attempts that failed on the work. Two dependency-only
+    blocks at S spend nothing: the next S delegation is not refused and no cap wait is filed.
+
+    Sabotage: `_unsigned_s_attempts` counts every finished non-signed-off S row instead of
+    calling `_work_failure`. Both blocks count, the third S delegation is refused with
+    `s_attempt_cap=2`, and this fails. Dropping `db`/`item` on that call does not: the
+    class is already on the row.
+    """
+    planner = _agent(client, key, "planner")
+    item, _dep = _dep_item(client, key, db, "s-dep-block")
+    for n in (1, 2):
+        row = _blocked_attempt(client, key, db, planner, item, tier="s", n=n)
+        assert row.outcome == "blocked"
+        stored = _stored(db, item)
+        stored.status, stored.blocker = "next", ""
+        stored.claimed_by, stored.assignee = None, ""
+        db.commit()
+    assert dsvc._unsigned_s_attempts(db, _stored(db, item)) == []
+    _ok(_delegate(client, key, item, planner, tier="s"))
+    stored = _stored(db, item)
+    assert stored.status != "blocked" and dsvc._s_cap_waits(db, stored) == []
+
+
+def test_a_dependency_only_s_block_stays_uncounted_after_a_later_attempt_commits(
+        client, key, db):
+    """GRPH-3288 bounce. Acceptance 3 breaks if the empty-branch check re-reads the item's
+    current evidence. Attempt 1 ends as a dependency-only S block and spends nothing.
+    Attempt 2, the normal retry, commits on that same branch and then blocks. The commit
+    note makes `cut_without_work` false for the item as it stands now. Attempt 1 was
+    classified when it ended, so it is still not counted; only attempt 2 is. One real
+    work failure does not hit the cap of two.
+
+    Sabotage: `_work_failure` treats every `blocked` row as a work failure (ignore
+    `failure_class`). `_unsigned_s_attempts` returns both rows, the next S delegation is
+    refused, and this fails. Skipping `_dependency_only_block` in `on_outcome` does the
+    same, because the class is never stored.
+    """
+    planner = _agent(client, key, "planner")
+    item, _dep = _dep_item(client, key, db, "s-dep-then-commit")
+    row1 = _blocked_attempt(client, key, db, planner, item, tier="s", n=1)
+    assert row1.outcome == "blocked" and row1.failure_class == dsvc.FAILURE_DEPENDENCY
+    stored = _stored(db, item)
+    assert dsvc._unsigned_s_attempts(db, stored) == []
+    stored.status, stored.blocker = "next", ""
+    stored.claimed_by, stored.assignee = None, ""
+    db.commit()
+    row2 = _blocked_attempt(
+        client, key, db, planner, item, tier="s", n=2, commit_sha="a" * 40)
+    assert row2.id != row1.id
+    assert row2.outcome == "blocked" and row2.failure_class == dsvc.FAILURE_WORK
+    stored = _stored(db, item)
+    # The later note is the one the bounce named, on the same branch.
+    committed = f"gbfleet: committed {'a' * 40} on `{stored.branch}`"
+    assert any(
+        isinstance(e, dict) and committed in str(e.get("detail") or "")
+        for e in (stored.evidence or []))
+    assert items_svc.cut_without_work(stored.evidence, stored.branch) is False
+    counted = dsvc._unsigned_s_attempts(db, stored)
+    assert [r.id for r in counted] == [row2.id]
+    assert dsvc.tier_for(row1, db=db, item=stored) == {"value": "s", "basis": "previous"}
+    assert dsvc.tier_for(row2, db=db, item=stored) == {"value": "s", "basis": "escalation"}
+    stored.status, stored.blocker = "next", ""
+    stored.claimed_by, stored.assignee = None, ""
+    db.commit()
+    _ok(_delegate(client, key, item, planner, tier="s"))
+    stored = _stored(db, item)
+    assert stored.status != "blocked" and dsvc._s_cap_waits(db, stored) == []
+
+
 def test_a_push_hold_does_not_end_the_attempt_as_a_failure(client, key, db):
     """GRPH-2824. The drain blocks a finished item because its token may not push a branch
     that changes a workflow file. That is not a failed build: no outcome is recorded and the

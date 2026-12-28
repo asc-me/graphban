@@ -209,7 +209,22 @@ reviewer's bounce, or a block on the work itself — escalates (`cheap` → `fro
 `frontier` or `s` → `s`). A lost lease (`released`), a gbfleet delivery bounce (CI red,
 conflict with the base, no PR / no commits beyond the base), and a stale-base block keep
 the tier that was asked, basis `previous`. The bounce class is the stored
-`failure_class` (`work` or `delivery`), not a match on the reason prose.
+`failure_class` (`work` or `delivery`), not a match on the reason prose. A dependency-only
+block stores `dependency` on that same field.
+
+A dependency-only block keeps the tier too (GRPH-3288), beside the stale-base block: an
+attempt that ended `blocked`, wrote no commit (the branch was cut from the base and nothing
+yet said it got a commit), while the item had a `dependency` link to an item that was not
+done when the attempt ended. The blocking update itself can supply a commit receipt or
+name a dependency in the blocker text. Both count when the server classifies the attempt.
+The child found the work unbuildable because another item had
+not merged, recorded the dependency and blocked without changing code — nothing about that
+says the tier was too low. A dependency that merges minutes later still counts: the
+exemption was stored while it was open. A block on the work itself still escalates,
+including when the item also has a dependency that was already done. The dependency-only
+attempt spends no capped `s` attempt. That exemption is written when the block is recorded,
+the same way a stale-base block is stored as its own outcome: a later attempt that commits
+on the same branch does not make the earlier block count.
 
 Repeated red CI is the exception (GRPH-3210). After red CI on two different heads at the
 same tier, each naming a failing test, the brief suggests the next tier up with basis
