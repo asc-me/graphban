@@ -981,6 +981,10 @@ def apply_decisions(db: Session, record: dict) -> RuleDecisionPull:
     # Two first pulls at once both find no mirror org and no pull row (GRPH-3235).
     single_row.get_or_insert(db, Organization, {"id": org_id},
                              name=record.get("org_name") or org_id)
+    pull, _ = single_row.get_or_insert(db, RuleDecisionPull, {"id": "instance"})
+    # One apply at a time. The toggles are read and then added, and a rule has one row per org,
+    # so a second pull waits here and then finds what the first wrote.
+    db.refresh(pull, with_for_update=True)
     wanted = {t["rule_id"]: t for t in record["toggles"]}
     for row in db.scalars(select(RuleToggle).where(RuleToggle.org_id == org_id)):
         if row.rule_id not in wanted:
@@ -991,7 +995,6 @@ def apply_decisions(db: Session, record: dict) -> RuleDecisionPull:
         row = existing.get(rid) or RuleToggle(rule_id=rid, org_id=org_id)
         row.on, row.params, row.locked = t.get("on"), t.get("params"), bool(t.get("locked"))
         db.add(row)
-    pull, _ = single_row.get_or_insert(db, RuleDecisionPull, {"id": "instance"})
     prof = record.get("profile") or {}
     pull.org_id, pull.applied_version, pull.applied_at = org_id, version, utcnow()
     pull.profile, pull.profile_version, pull.reported = prof.get("id"), prof.get("version"), False
