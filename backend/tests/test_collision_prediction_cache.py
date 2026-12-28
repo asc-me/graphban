@@ -1,4 +1,5 @@
 """GRPH-3219: `collision_clusters` asks the embedder once per item text, not once per call."""
+import threading
 import time
 
 import pytest
@@ -221,6 +222,51 @@ def test_a_store_does_not_queue_behind_an_exhausted_pool(board, embedder, monkey
     board.rollback()
     assert "app/m3/x.py" in areas["p-3"]
     assert elapsed < 2, elapsed
+    assert board.get(TouchPrediction, "p-3") is not None
+
+
+def test_stores_open_at_once_are_bounded_and_one_over_is_skipped(board, embedder, monkeypatch):
+    """GRPH-3231: each store holds a connection outside the pool, so one worker opens at most
+    `MAX_STORES_AT_ONCE` of them; one more is skipped at once, not queued."""
+    real, opened, release = collision._side_session, [], threading.Event()
+    stalled = threading.Semaphore(0)
+
+    def slow():
+        opened.append(threading.current_thread().name)
+        if threading.current_thread() is not threading.main_thread():
+            stalled.release()
+            release.wait(10)
+        return real()
+    monkeypatch.setattr(collision, "_side_session", slow)
+    row = {"project_id": "core", "basis": "b", "paths": ["app/m0/x.py"]}
+    busy = [threading.Thread(target=collision._remember, name=f"store-{n}",
+                             args=("core", [{**row, "item_id": f"p-{n}"}]))
+            for n in range(collision.MAX_STORES_AT_ONCE)]
+    for t in busy:
+        t.start()
+    try:
+        for _ in busy:
+            assert stalled.acquire(timeout=5)
+        started = time.monotonic()
+        areas, _ = collision._areas_for(
+            board, items_svc.list_items(board, project_id="core", open_only=True), "core")
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+        for t in busy:
+            t.join(10)
+    assert "app/m3/x.py" in areas["p-3"]
+    assert elapsed < 2, elapsed
+    assert "MainThread" not in opened
+    assert len(opened) == collision.MAX_STORES_AT_ONCE
+    board.expire_all()
+    assert board.get(TouchPrediction, "p-3") is None
+    assert board.get(TouchPrediction, "p-0") is not None  # the bounded ones still stored
+
+    # The bound is a count held only while storing: once they finish, the next store runs.
+    collision._areas_for(
+        board, items_svc.list_items(board, project_id="core", open_only=True), "core")
+    board.expire_all()
     assert board.get(TouchPrediction, "p-3") is not None
 
 
