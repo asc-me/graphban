@@ -1,4 +1,4 @@
-/** Read a flowchart the canvas can draw: boxes, connections and nested groups. */
+/** Read a flowchart the canvas can draw: boxes, connections, nested groups and flows. */
 
 export interface CanvasBox {
   id: string;
@@ -19,17 +19,34 @@ export interface CanvasGroup {
   members: string[];
 }
 
+export interface CanvasStep {
+  number: number;
+  from: string;
+  to: string;
+  text: string;
+  kind: string | null;
+}
+
+export interface CanvasFlow {
+  name: string;
+  steps: CanvasStep[];
+}
+
 export interface CanvasDiagram {
   direction: "LR" | "RL" | "TD" | "BT";
   boxes: Record<string, CanvasBox>;
   connections: CanvasConnection[];
   groups: Record<string, CanvasGroup>;
+  flows: CanvasFlow[];
 }
 
 const NAME = /^[A-Za-z_][\w-]*/;
 const SUBGRAPH =
   /^subgraph\s+(?:([A-Za-z_][\w-]*)\s*(?:\[\s*"?(.*?)"?\s*\])?|"(.*)")\s*$/;
 const GROUP_LINE = /^group\s+([A-Za-z_][\w-]*)\s*(?:"([^"]*)")?\s*:\s*(.*)$/;
+const FLOW_LINE = /^flow\s+"([^"]+)"\s*$/;
+const STEP_LINE =
+  /^(\d+)\.\s*(?:\((\w+)\)\s*)?([A-Za-z_][\w-]*)\s*>\s*([A-Za-z_][\w-]*)\s*:\s*(\S.*)$/;
 const OPAQUE = /^(?:classDef|class|style|linkStyle|click|direction|accTitle|accDescr)\b/;
 const EDGE_OPS = ["-.->", "==>", "-->", "---"] as const;
 const SHAPE_OPENERS: readonly [string, string][] = [
@@ -224,9 +241,11 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
     boxes: {},
     connections: [],
     groups: {},
+    flows: [],
   };
   const stack: (string | null)[] = [];
   const pendingGroups: { group: CanvasGroup; members: string[] }[] = [];
+  let currentFlow: CanvasFlow | null = null;
 
   const parent = (): string | null => (stack.length ? stack[stack.length - 1] : null);
 
@@ -236,6 +255,25 @@ export function readCanvasDiagram(source: string): CanvasDiagram | null {
     if (text === "") continue;
     if (text.startsWith("%%")) {
       const comment = text.slice(2).trim();
+      const started = FLOW_LINE.exec(comment);
+      if (started) {
+        currentFlow = { name: started[1], steps: [] };
+        diagram.flows.push(currentFlow);
+        continue;
+      }
+      const stepped = STEP_LINE.exec(comment);
+      if (stepped) {
+        if (currentFlow) {
+          currentFlow.steps.push({
+            number: Number(stepped[1]),
+            kind: stepped[2] ?? null,
+            from: stepped[3],
+            to: stepped[4],
+            text: stepped[5].trim(),
+          });
+        }
+        continue;
+      }
       const grouped = GROUP_LINE.exec(comment);
       if (!grouped) continue;
       const id = grouped[1];

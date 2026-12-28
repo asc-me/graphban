@@ -117,3 +117,47 @@ describe("GRPH-3238 canvas groups", () => {
     errors.mockRestore();
   });
 });
+
+const FLOW_SOURCE = [
+  "flowchart LR",
+  '  subgraph g["Group"]',
+  "    a[A]",
+  "    b[B]",
+  "  end",
+  "  c[C]",
+  "  d[D]",
+  "  a --> b",
+  "  b --> c",
+  '  %% flow "Walk"',
+  "  %%   1. a > b: Inside the group",
+  "  %%   2. b > c: Leaves the group",
+].join("\n");
+
+describe("GRPH-3239 follow a flow", () => {
+  it("following a flow dims every box not in it, and a step inside a closed group highlights the group", () => {
+    render(<DiagramCanvas source={FLOW_SOURCE} />);
+    const canvas = screen.getByTestId("diagram-canvas");
+    fireEvent.change(screen.getByLabelText("Follow a flow"), { target: { value: "Walk" } });
+
+    const box = (id: string) => canvas.querySelector(`[data-canvas-box="${id}"]`);
+    expect(box("d")).toHaveAttribute("data-dimmed", "true");
+    expect(box("a")).not.toHaveAttribute("data-dimmed");
+    expect(box("b")).not.toHaveAttribute("data-dimmed");
+    expect(box("c")).not.toHaveAttribute("data-dimmed");
+    expect(box("a")).toHaveAttribute("data-flow-numbers", "1");
+    expect(screen.getByTestId("canvas-flow-step").textContent).toContain("1. Inside the group");
+
+    fireEvent.click(screen.getByText("Group"));
+    const closed = canvas.querySelector('[data-canvas-group="g"]');
+    expect(closed).toHaveAttribute("data-closed", "true");
+    expect(closed).toHaveAttribute("data-flow-highlight", "true");
+    expect(closed).not.toHaveAttribute("data-dimmed");
+    expect(screen.getByTestId("canvas-flow-step").textContent).toContain("inside Group");
+    expect(box("d")).toHaveAttribute("data-dimmed", "true");
+
+    fireEvent.click(screen.getByText("Next step"));
+    expect(screen.getByTestId("canvas-flow-step").textContent).toContain("2. Leaves the group");
+    expect(canvas.querySelector('[data-canvas-group="g"]')).not.toHaveAttribute("data-flow-highlight");
+  });
+});
+
