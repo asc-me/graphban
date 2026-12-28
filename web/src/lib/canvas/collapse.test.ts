@@ -276,4 +276,62 @@ describe("GRPH-3238 groups", () => {
     expect(diagram.boxes.a.label).toBe("First second");
     expect(diagram.connections).toEqual([{ from: "a", to: "n", label: "goes on" }]);
   });
+
+  it("keeps two connections between the same boxes apart while both boxes are drawn", () => {
+    const diagram = read(
+      "flowchart LR",
+      '  subgraph g["G"]',
+      "    a",
+      "  end",
+      "  a -->|ok| b",
+      "  a -->|fails| b",
+      "  b --> a",
+    );
+    expect(visibleScene(diagram, new Set()).connections).toEqual([
+      { from: "a", to: "b", label: "ok", joined: 1 },
+      { from: "a", to: "b", label: "fails", joined: 1 },
+      { from: "b", to: "a", label: "", joined: 1 },
+    ]);
+    // Closed, the group's connections join into one per neighbor and direction, and keep every label.
+    expect(visibleScene(diagram, new Set(["g"])).connections).toEqual([
+      { from: "g", to: "b", label: "ok / fails", joined: 2 },
+      { from: "b", to: "g", label: "", joined: 1 },
+    ]);
+    expect(visibleScene(diagram, new Set()).connections).toHaveLength(3);
+  });
+
+  it("joins only what ends at a closed group, and says a repeated label once", () => {
+    const diagram = read(
+      "flowchart LR",
+      '  subgraph g["G"]',
+      "    a",
+      "    b",
+      "  end",
+      "  a -->|reads| n",
+      "  b -->|reads| n",
+      "  b --> n",
+      "  n -->|one| m",
+      "  n -->|two| m",
+    );
+    expect(visibleScene(diagram, new Set(["g"])).connections).toEqual([
+      { from: "g", to: "n", label: "reads", joined: 3 },
+      { from: "n", to: "m", label: "one", joined: 1 },
+      { from: "n", to: "m", label: "two", joined: 1 },
+    ]);
+  });
+
+  it("draws a box connected to itself as a loop, and nothing for one inside a closed group", () => {
+    const diagram = read(
+      "flowchart LR",
+      '  subgraph g["G"]',
+      "    a -->|again| a",
+      "    a --> b",
+      "  end",
+    );
+    expect(visibleScene(diagram, new Set()).connections).toEqual([
+      { from: "a", to: "a", label: "again", joined: 1 },
+      { from: "a", to: "b", label: "", joined: 1 },
+    ]);
+    expect(visibleScene(diagram, new Set(["g"])).connections).toEqual([]);
+  });
 });

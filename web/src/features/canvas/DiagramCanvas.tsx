@@ -137,27 +137,26 @@ export function DiagramCanvas({
                 </g>
               );
             })}
-          {layout.connections.map((edge) => (
+          {layout.connections.map((edge, i) => (
             <g
-              key={`${edge.from}->${edge.to}`}
+              // Two connections can join the same two boxes, so the place in the list is the key.
+              key={`${i}:${edge.from}->${edge.to}`}
               data-canvas-connection=""
               data-from={edge.from}
               data-to={edge.to}
               data-joined={edge.joined}
             >
-              <line
-                x1={edge.x1}
-                y1={edge.y1}
-                x2={edge.x2}
-                y2={edge.y2}
+              <path
+                d={edge.d}
+                fill="none"
                 className="stroke-fg-2"
                 strokeWidth={1.5}
                 markerEnd={`url(#${markerId})`}
               />
               {edge.label ? (
                 <text
-                  x={(edge.x1 + edge.x2) / 2}
-                  y={(edge.y1 + edge.y2) / 2 - 6}
+                  x={edge.labelX}
+                  y={edge.labelY}
                   textAnchor="middle"
                   fontSize={10}
                   className="fill-muted font-sans"

@@ -18,6 +18,11 @@ export interface LaidConnection {
   y1: number;
   x2: number;
   y2: number;
+  /** The drawn line, as an SVG path. A box connected to itself is a loop. */
+  d: string;
+  /** Where the label is drawn. Connections between the same two boxes get separate places. */
+  labelX: number;
+  labelY: number;
   label: string;
   joined: number;
 }
@@ -30,6 +35,7 @@ export interface CanvasLayout {
 }
 
 const BOX_W = 148;
+const BOX_MAX_W = 360;
 const BOX_H = 48;
 const GROUP_BOX_H = 56;
 const PAD = 16;
@@ -37,49 +43,94 @@ const TITLE = 22;
 const GAP_X = 56;
 const GAP_Y = 36;
 const MARGIN = 24;
+/** Rough width of one character: 12px in a box, 11px in a group title, 10px on a connection. */
+const BOX_CHAR_W = 7;
+const TITLE_CHAR_W = 6.5;
+const LABEL_CHAR_W = 6;
+/** Distance between two connections that join the same two boxes. */
+const LANE = 14;
+const LANE_SPREAD = 36;
+const LOOP = 30;
+
+/** Order by code unit, not by locale: every reader gets the same picture. */
+function compareIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 function sizeOf(box: VisibleBox): { w: number; h: number } {
-  if (box.kind === "group" && box.closed) return { w: BOX_W, h: GROUP_BOX_H };
-  return { w: BOX_W, h: BOX_H };
+  const w = Math.min(BOX_MAX_W, Math.max(BOX_W, box.label.length * BOX_CHAR_W + 28));
+  if (box.kind === "group" && box.closed) return { w, h: GROUP_BOX_H };
+  return { w, h: BOX_H };
 }
 
 function childrenOfVisible(scene: VisibleScene, parent: string | null): VisibleBox[] {
-  return scene.boxes.filter((box) => box.parent === parent).sort((a, b) => a.id.localeCompare(b.id));
+  return scene.boxes.filter((box) => box.parent === parent).sort((a, b) => compareIds(a.id, b.id));
 }
 
+/**
+ * The column of each box: one past the furthest box that leads to it. Every box is walked
+ * once. A connection that leads back to a box still being walked closes a cycle, and is
+ * left out of the ranking, so a loop in the diagram ends. The walk starts at the boxes
+ * nothing leads to, then at the others in the order the connections name them, so a cycle
+ * is read from where the text starts it.
+ */
 function ranksOf(
   nodes: VisibleBox[],
   connections: VisibleConnection[],
 ): Map<string, number> {
-  const ids = new Set(nodes.map((node) => node.id));
-  const incoming = new Map<string, number>();
+  const ids = nodes.map((node) => node.id).sort(compareIds);
+  const known = new Set(ids);
   const outgoing = new Map<string, string[]>();
-  for (const id of ids) {
-    incoming.set(id, 0);
-    outgoing.set(id, []);
-  }
+  for (const id of ids) outgoing.set(id, []);
+  const led = new Set<string>();
+  const named: string[] = [];
   for (const edge of connections) {
-    if (!ids.has(edge.from) || !ids.has(edge.to) || edge.from === edge.to) continue;
-    outgoing.get(edge.from)!.push(edge.to);
-    incoming.set(edge.to, (incoming.get(edge.to) ?? 0) + 1);
+    if (!known.has(edge.from) || !known.has(edge.to) || edge.from === edge.to) continue;
+    const targets = outgoing.get(edge.from)!;
+    if (!targets.includes(edge.to)) targets.push(edge.to);
+    led.add(edge.to);
+    named.push(edge.from, edge.to);
   }
-  const rank = new Map<string, number>();
-  const queue = [...ids].filter((id) => (incoming.get(id) ?? 0) === 0).sort();
-  if (queue.length === 0) {
-    for (const id of [...ids].sort()) queue.push(id);
-  }
-  for (const id of queue) rank.set(id, 0);
-  const pending = new Map(incoming);
-  while (queue.length) {
-    const id = queue.shift()!;
-    const nextRank = (rank.get(id) ?? 0) + 1;
-    for (const to of (outgoing.get(id) ?? []).slice().sort()) {
-      rank.set(to, Math.max(rank.get(to) ?? 0, nextRank));
-      pending.set(to, (pending.get(to) ?? 1) - 1);
-      if ((pending.get(to) ?? 0) <= 0 && !queue.includes(to)) queue.push(to);
+  const starts = [...ids.filter((id) => !led.has(id)), ...named, ...ids];
+
+  const WALKING = 1;
+  const DONE = 2;
+  const state = new Map<string, number>();
+  const kept = new Map<string, string[]>();
+  for (const id of ids) kept.set(id, []);
+  const finished: string[] = [];
+  for (const start of starts) {
+    if (state.has(start)) continue;
+    state.set(start, WALKING);
+    const stack: { id: string; next: number }[] = [{ id: start, next: 0 }];
+    while (stack.length) {
+      const top = stack[stack.length - 1];
+      const targets = outgoing.get(top.id)!;
+      if (top.next >= targets.length) {
+        state.set(top.id, DONE);
+        finished.push(top.id);
+        stack.pop();
+        continue;
+      }
+      const to = targets[top.next++];
+      const seen = state.get(to);
+      if (seen === WALKING) continue;
+      kept.get(top.id)!.push(to);
+      if (seen === undefined) {
+        state.set(to, WALKING);
+        stack.push({ id: to, next: 0 });
+      }
     }
   }
-  for (const id of ids) if (!rank.has(id)) rank.set(id, 0);
+
+  // Last finished first is an order in which every kept connection points forward.
+  const rank = new Map<string, number>();
+  for (const id of ids) rank.set(id, 0);
+  for (let i = finished.length - 1; i >= 0; i--) {
+    const id = finished[i];
+    const next = rank.get(id)! + 1;
+    for (const to of kept.get(id)!) rank.set(to, Math.max(rank.get(to)!, next));
+  }
   return rank;
 }
 
@@ -92,12 +143,13 @@ interface Packed {
 function pack(
   scene: VisibleScene,
   parent: string | null,
-  horizontal: boolean,
+  direction: CanvasDiagram["direction"],
 ): Packed {
+  const horizontal = direction === "LR" || direction === "RL";
   const kids = childrenOfVisible(scene, parent);
   const inner: Record<string, Packed> = {};
   for (const kid of kids) {
-    if (kid.kind === "group" && !kid.closed) inner[kid.id] = pack(scene, kid.id, horizontal);
+    if (kid.kind === "group" && !kid.closed) inner[kid.id] = pack(scene, kid.id, direction);
   }
   const rank = ranksOf(kids, scene.connections);
   const columns = new Map<number, VisibleBox[]>();
@@ -107,90 +159,154 @@ function pack(
     list.push(kid);
     columns.set(r, list);
   }
+  // A label is drawn across the gap between two columns: the gap is as wide as the longest.
+  const here = new Set(kids.map((kid) => kid.id));
+  let longest = 0;
+  for (const edge of scene.connections) {
+    if (here.has(edge.from) && here.has(edge.to)) longest = Math.max(longest, edge.label.length);
+  }
+  const gapX = Math.max(GAP_X, longest ? longest * LABEL_CHAR_W + 24 : 0);
+  const gapAlong = horizontal ? GAP_Y : gapX;
+  const gapAcross = horizontal ? gapX : GAP_Y;
+
   const ranks = [...columns.keys()].sort((a, b) => a - b);
-  const placed: Record<string, LaidBox> = {};
+  const own: LaidBox[] = [];
   let cursor = 0;
   let cross = 0;
   for (const r of ranks) {
-    const column = columns.get(r)!.sort((a, b) => a.id.localeCompare(b.id));
+    const column = columns.get(r)!.sort((a, b) => compareIds(a.id, b.id));
     let along = 0;
     let thick = 0;
     for (const kid of column) {
       const packed = inner[kid.id];
-      const w = packed ? packed.w + PAD * 2 : sizeOf(kid).w;
+      const title = Math.min(BOX_MAX_W, kid.label.length * TITLE_CHAR_W + 20);
+      const w = packed ? Math.max(packed.w + PAD * 2, title) : sizeOf(kid).w;
       const h = packed ? packed.h + PAD * 2 + TITLE : sizeOf(kid).h;
-      const x = horizontal ? cursor : along;
-      const y = horizontal ? along : cursor;
-      placed[kid.id] = { id: kid.id, x, y, w, h };
-      if (packed) {
-        for (const [id, box] of Object.entries(packed.boxes)) {
-          placed[id] = {
-            id,
-            x: box.x + x + PAD,
-            y: box.y + y + PAD + TITLE,
-            w: box.w,
-            h: box.h,
-          };
-        }
-      }
-      along += (horizontal ? h : w) + (horizontal ? GAP_Y : GAP_X);
+      own.push({ id: kid.id, x: horizontal ? cursor : along, y: horizontal ? along : cursor, w, h });
+      along += (horizontal ? h : w) + gapAlong;
       thick = Math.max(thick, horizontal ? w : h);
     }
-    along = Math.max(0, along - (horizontal ? GAP_Y : GAP_X));
-    cross = Math.max(cross, along);
-    cursor += thick + (horizontal ? GAP_X : GAP_Y);
+    cross = Math.max(cross, along - gapAlong);
+    cursor += thick + gapAcross;
   }
-  cursor = Math.max(0, cursor - (ranks.length ? (horizontal ? GAP_X : GAP_Y) : 0));
-  return {
-    w: horizontal ? cursor : cross,
-    h: horizontal ? cross : cursor,
-    boxes: placed,
-  };
+  cursor = Math.max(0, cursor - (ranks.length ? gapAcross : 0));
+  const width = horizontal ? cursor : cross;
+  const height = horizontal ? cross : cursor;
+
+  // RL and BT read the other way: the first column is at the right, or at the bottom.
+  if (direction === "RL") for (const box of own) box.x = width - box.x - box.w;
+  if (direction === "BT") for (const box of own) box.y = height - box.y - box.h;
+
+  const placed: Record<string, LaidBox> = {};
+  for (const box of own) {
+    placed[box.id] = box;
+    const packed = inner[box.id];
+    if (!packed) continue;
+    for (const [id, within] of Object.entries(packed.boxes)) {
+      placed[id] = { id, x: within.x + box.x + PAD, y: within.y + box.y + PAD + TITLE, w: within.w, h: within.h };
+    }
+  }
+  return { w: width, h: height, boxes: placed };
 }
 
-function center(box: LaidBox): { x: number; y: number } {
+interface Point {
+  x: number;
+  y: number;
+}
+
+function center(box: LaidBox): Point {
   return { x: box.x + box.w / 2, y: box.y + box.h / 2 };
 }
 
-function edgePoint(from: LaidBox, to: LaidBox): { x1: number; y1: number; x2: number; y2: number } {
+/** Where a line that leaves `from`, a point inside `box`, toward (dx, dy) crosses its border. */
+function leave(box: LaidBox, from: Point, dx: number, dy: number): Point {
+  const sx = dx === 0 ? Infinity : (dx > 0 ? box.x + box.w - from.x : from.x - box.x) / Math.abs(dx);
+  const sy = dy === 0 ? Infinity : (dy > 0 ? box.y + box.h - from.y : from.y - box.y) / Math.abs(dy);
+  const s = Math.min(sx, sy);
+  if (!Number.isFinite(s)) return from;
+  return { x: from.x + dx * s, y: from.y + dy * s };
+}
+
+/** A straight line between two boxes, moved `shift` to the side of the line between their centers. */
+function straight(from: LaidBox, to: LaidBox, shift: number, flip: boolean): { start: Point; end: Point } {
   const a = center(from);
   const b = center(to);
   const dx = b.x - a.x;
   const dy = b.y - a.y;
-  const clip = (box: LaidBox, towardX: number, towardY: number) => {
-    const cx = box.x + box.w / 2;
-    const cy = box.y + box.h / 2;
-    const hw = box.w / 2;
-    const hh = box.h / 2;
-    const sx = towardX === 0 ? Infinity : hw / Math.abs(towardX);
-    const sy = towardY === 0 ? Infinity : hh / Math.abs(towardY);
-    const s = Math.min(sx, sy);
-    return { x: cx + towardX * s, y: cy + towardY * s };
-  };
-  const start = clip(from, dx, dy);
-  const end = clip(to, -dx, -dy);
-  return { x1: start.x, y1: start.y, x2: end.x, y2: end.y };
+  const length = Math.hypot(dx, dy);
+  if (length === 0) return { start: a, end: b };
+  // The side is measured the same way for a-->b and b-->a, so the two do not share a track.
+  const side = flip ? -1 : 1;
+  const nx = (-dy / length) * shift * side;
+  const ny = (dx / length) * shift * side;
+  const start = leave(from, { x: a.x + nx, y: a.y + ny }, dx, dy);
+  const end = leave(to, { x: b.x + nx, y: b.y + ny }, -dx, -dy);
+  return { start, end };
+}
+
+function round(n: number): number {
+  return Math.round(n * 100) / 100;
 }
 
 /** Lay out a visible scene. Direction comes from the diagram header. */
 export function layoutScene(diagram: CanvasDiagram, scene: VisibleScene): CanvasLayout {
-  const horizontal = diagram.direction === "LR" || diagram.direction === "RL";
-  const packed = pack(scene, null, horizontal);
+  const packed = pack(scene, null, diagram.direction);
   const boxes: Record<string, LaidBox> = {};
   for (const [id, box] of Object.entries(packed.boxes)) {
     boxes[id] = { ...box, x: box.x + MARGIN, y: box.y + MARGIN };
   }
+  let width = Math.max(320, packed.w + MARGIN * 2);
+  const height = Math.max(180, packed.h + MARGIN * 2);
+
+  // Connections that join the same two boxes, in either direction, each get a track.
+  const pairOf = (edge: VisibleConnection) =>
+    compareIds(edge.from, edge.to) <= 0 ? `${edge.from}\0${edge.to}` : `${edge.to}\0${edge.from}`;
+  const tracks = new Map<string, number>();
+  for (const edge of scene.connections) {
+    if (edge.from !== edge.to) tracks.set(pairOf(edge), (tracks.get(pairOf(edge)) ?? 0) + 1);
+  }
+  const used = new Map<string, number>();
+
   const connections: LaidConnection[] = [];
   for (const edge of scene.connections) {
     const from = boxes[edge.from];
     const to = boxes[edge.to];
     if (!from || !to) continue;
-    connections.push({ ...edge, ...edgePoint(from, to) });
+    if (edge.from === edge.to) {
+      const x = from.x + from.w;
+      const y = from.y + from.h / 2;
+      width = Math.max(width, x + LOOP + MARGIN);
+      connections.push({
+        ...edge,
+        x1: x,
+        y1: y - 8,
+        x2: x,
+        y2: y + 8,
+        d: `M ${round(x)} ${round(y - 8)} C ${round(x + LOOP)} ${round(y - 26)} ${round(x + LOOP)} ${round(y + 26)} ${round(x)} ${round(y + 8)}`,
+        labelX: x + LOOP,
+        labelY: y - 24,
+      });
+      continue;
+    }
+    const pair = pairOf(edge);
+    const count = tracks.get(pair) ?? 1;
+    const index = used.get(pair) ?? 0;
+    used.set(pair, index + 1);
+    const lane = count > 1 ? Math.min(LANE, LANE_SPREAD / (count - 1)) : 0;
+    const shift = (index - (count - 1) / 2) * lane;
+    const { start, end } = straight(from, to, shift, compareIds(edge.from, edge.to) > 0);
+    // Labels of connections on neighboring tracks sit at different points along the line.
+    const along = (index + 1) / (count + 1);
+    connections.push({
+      ...edge,
+      x1: start.x,
+      y1: start.y,
+      x2: end.x,
+      y2: end.y,
+      d: `M ${round(start.x)} ${round(start.y)} L ${round(end.x)} ${round(end.y)}`,
+      labelX: start.x + (end.x - start.x) * along,
+      labelY: start.y + (end.y - start.y) * along - 6,
+    });
   }
-  return {
-    width: Math.max(320, packed.w + MARGIN * 2),
-    height: Math.max(180, packed.h + MARGIN * 2),
-    boxes,
-    connections,
-  };
+  return { width, height, boxes, connections };
 }

@@ -71,26 +71,47 @@ function isDrawn(diagram: CanvasDiagram, id: string, closed: ReadonlySet<string>
   return representative(diagram, id, closed) === id;
 }
 
-/** Join connections that share a visible from-box and to-box. */
+/**
+ * The connections a reader sees. Those that end at a closed group join into one per
+ * neighbor, which keeps every label they carried. Between two boxes that are both drawn,
+ * each connection in the text stays its own, as Mermaid draws it.
+ */
 export function joinConnections(
   diagram: CanvasDiagram,
   closed: ReadonlySet<string>,
 ): VisibleConnection[] {
-  const joined = new Map<string, VisibleConnection>();
+  const out: VisibleConnection[] = [];
+  const joined = new Map<string, { connection: VisibleConnection; labels: string[] }>();
   for (const edge of diagram.connections) {
     const from = representative(diagram, edge.from, closed);
     const to = representative(diagram, edge.to, closed);
-    if (from === to) continue;
+    if (from === to) {
+      // Both ends are inside one closed group: nothing to draw. A box the text connects
+      // to itself is a loop on that box.
+      if (edge.from === edge.to && from === edge.from) {
+        out.push({ from, to, label: edge.label, joined: 1 });
+      }
+      continue;
+    }
+    if (!closed.has(from) && !closed.has(to)) {
+      out.push({ from, to, label: edge.label, joined: 1 });
+      continue;
+    }
     const key = `${from}\0${to}`;
     const existing = joined.get(key);
     if (existing) {
-      existing.joined += 1;
-      if (!existing.label && edge.label) existing.label = edge.label;
+      existing.connection.joined += 1;
+      if (edge.label && !existing.labels.includes(edge.label)) {
+        existing.labels.push(edge.label);
+        existing.connection.label = existing.labels.join(" / ");
+      }
       continue;
     }
-    joined.set(key, { from, to, label: edge.label, joined: 1 });
+    const connection = { from, to, label: edge.label, joined: 1 };
+    joined.set(key, { connection, labels: edge.label ? [edge.label] : [] });
+    out.push(connection);
   }
-  return [...joined.values()];
+  return out;
 }
 
 /** Boxes and connections a reader sees for this set of closed groups. */

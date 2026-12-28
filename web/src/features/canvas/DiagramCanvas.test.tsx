@@ -77,4 +77,43 @@ describe("GRPH-3238 canvas groups", () => {
     expect(connections()).toHaveLength(1);
     expect(connections()[0]).toHaveAttribute("data-joined", "2");
   });
+
+  it("draws a flow that loops back to its start, with every box and both labels", () => {
+    render(
+      <DiagramCanvas
+        source={[
+          "flowchart LR",
+          "  start[Sign in] --> check{Password ok?}",
+          "  check -->|no| start",
+          "  check -->|yes| home[Home]",
+        ].join("\n")}
+      />,
+    );
+    const canvas = screen.getByTestId("diagram-canvas");
+    expect([...canvas.querySelectorAll("[data-canvas-box]")].map((el) => el.textContent)).toEqual([
+      "Password ok?",
+      "Home",
+      "Sign in",
+    ]);
+    expect(connections().map((el) => `${el.dataset.from}>${el.dataset.to}:${el.textContent}`)).toEqual([
+      "start>check:",
+      "check>start:no",
+      "check>home:yes",
+    ]);
+  });
+
+  it("draws two connections between the same boxes, each with its own label", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<DiagramCanvas source={["flowchart LR", "  a -->|ok| b", "  a -->|fails| b", "  b --> a"].join("\n")} />);
+    expect(connections().map((el) => `${el.dataset.from}>${el.dataset.to}:${el.textContent}`)).toEqual([
+      "a>b:ok",
+      "a>b:fails",
+      "b>a:",
+    ]);
+    const lines = connections().map((el) => el.querySelector("path")!.getAttribute("d"));
+    expect(new Set(lines).size).toBe(3);
+    // React reports two children with one key through console.error.
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
+  });
 });

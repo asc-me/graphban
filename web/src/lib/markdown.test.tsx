@@ -1233,4 +1233,39 @@ describe("GRPH-3238 canvas groups", () => {
     fireEvent.click(closed!);
     expect(connections()).toHaveLength(3);
   });
+
+  it("draws a flowchart that loops back to its start and one with two connections between two boxes", async () => {
+    const source = [
+      "```mermaid",
+      "flowchart LR",
+      "  start[Sign in] --> check{Password ok?}",
+      "  check -->|no| start",
+      "  check -->|yes| home[Home]",
+      "```",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      "  web -->|asks| api",
+      "  api -->|answers| web",
+      "  web -->|retries| api",
+      "```",
+    ].join("\n");
+    render(<Markdown source={source} />);
+    const [flow, pair] = await screen.findAllByTestId("diagram-canvas", {}, { timeout: 15000 });
+    const read = (canvas: HTMLElement) => ({
+      boxes: [...canvas.querySelectorAll("[data-canvas-box]")].map((el) => el.getAttribute("data-canvas-box")),
+      connections: [...canvas.querySelectorAll("[data-canvas-connection]")].map(
+        (el) => `${el.getAttribute("data-from")}>${el.getAttribute("data-to")}:${el.textContent}`,
+      ),
+    });
+    expect(read(flow)).toEqual({
+      boxes: ["check", "home", "start"],
+      connections: ["start>check:", "check>start:no", "check>home:yes"],
+    });
+    expect(read(pair)).toEqual({
+      boxes: ["api", "web"],
+      connections: ["web>api:asks", "api>web:answers", "web>api:retries"],
+    });
+    expect(screen.queryByTestId("mermaid-diagram")).toBeNull();
+  });
 });
