@@ -505,7 +505,7 @@ read tools, and a write tool it calls gets the same refusal a read-only API key 
 | `scan_status` | `path`, `scanner_id`, `head_sha`, `project_id` | Code-health state for a path or every Stack deployable — `clean_at_sha` / `has_findings` / `never_scanned` / `stale`. Never a green default. With `path`, every row for it newest first: older rows are `current: false`, and a row with an earlier one of the same scanner carries `history` `{compared_to, compared_sha, cleared, new}` (advisory id when both carry one, else exact summary + path) (read-only) |
 | `scans_due` | `head_sha`, `project_id` | Due cells: `never_scanned`, `stale`, `tool_missing`, or `incomplete` for security/coverage/stub/deadcode/refactor/tests; `empty_reason` when none: `unmapped`, `has_findings`, `coverage_not_computable`, or `all_clean_or_not_applicable` (read-only, GRPH-1126) |
 | `put_document` | `kind`, `prd_id?`, `item_id?`, `body`, `title?`, `slug?` | Write the standing preamble (person only; cites the PRD baseline hash), a non-governing `reference` document (person or agent key; versioned by title), or a `system_spec` idea (person or agent key; no PRD; versioned by slug) |
-| `get_document` | `id` | One document row; `blob_key` omitted until stored |
+| `get_document` | `id?`, `slug?` | One document row by `id`; `slug=stack` returns the generated Stack map Markdown (unmapped or stale maps say so in the first lines). `put_document` refuses slug `stack`. `blob_key` omitted until stored |
 | `open_design` | `prd_id` | Open the PRD's design set (GRPH-1279); one open/accepted/stale set per PRD, refused on a closed PRD. Stores the preamble version and the PRD baseline hash (live body hash when unbaselined — draftable, never acceptable) |
 | `put_preamble` | `body`, `cites_prd_id?` | Person only. Writes the project preamble, citing the PRD's baseline hash when one is named (with none it is stored and never approved to build); a new version marks sets built on the old one `stale` |
 | `put_set_constraints` | `design_set_id`, `body`, `sections?`, `screens?` | Candidate set constraints, the PRD sections gated, and screens `[{screen, routes}]` (code-graph tier proposal stored as a suggestion). Does not accept; re-pins a stale set. A later put of the body clears `constraints_accepted` |
@@ -791,9 +791,10 @@ skips the brief, including the tier decider, and reports `skipped: true`.
 Exempt, and why:
 
 - **Identity reads** — `get_item_details`, `get_prd`, `grill_prd`, `related_work`,
-  `code_neighbors`, `get_document`, `get_design_set`. Each takes a required id that names
-  one subject, and the reply is that subject. There is no optional argument that narrows a
-  collection, so a dropped extra cannot turn "these rows matched" into the whole set.
+  `code_neighbors`, `get_document`, `get_design_set`. Each names one subject (`get_document`
+  by `id`, or by slug `stack` for the generated Stack map), and the reply is that subject.
+  There is no optional argument that narrows a collection, so a dropped extra cannot turn
+  "these rows matched" into the whole set.
 - **Writes** — `add_memory`, `answer_grill`, `answer_wait`, `assign_role`, `bounce`,
   `claim_cluster`, `claim_next`, `claim_review`, `close_prd`, `compile_prompts`,
   `confirm_tier`, `create_item`, `create_line`, `create_prd`, `create_project`,

@@ -295,3 +295,60 @@ def test_renaming_a_box_leaves_edge_text_labels_and_class_names_as_written():
 def test_rename_refuses_a_diagram_with_a_line_it_cannot_read():
     with pytest.raises(DiagramError, match="line 3 of the diagram cannot be read"):
         rename_box("flowchart LR\n  a --> b\n  a@{ shape: rect }", "a", "x")
+
+
+# ---- GRPH-3284: a subgraph that names a box later takes it, as Mermaid draws it ----
+def test_a_box_a_connection_names_first_joins_the_subgraph_that_lists_it_later():
+    d = read_diagram('flowchart LR\n  a --> n\n  b --> n\n  subgraph g["G"]\n    a\n    b\n  end\n')
+    assert d.unread == [] and d.problems == []
+    assert d.boxes["a"].group == "g" and d.boxes["b"].group == "g"
+    assert d.boxes["n"].group is None
+    assert d.groups["g"].members == ["a", "b"]
+
+
+def test_a_box_in_a_closed_subgraph_stays_when_a_later_subgraph_names_it():
+    d = read_diagram("\n".join([
+        "flowchart LR",
+        '  subgraph first["First"]',
+        "    a",
+        "  end",
+        '  subgraph second["Second"]',
+        "    a",
+        "    b",
+        "  end",
+    ]))
+    assert d.unread == [] and d.problems == []
+    assert d.boxes["a"].group == "first"
+    assert d.boxes["b"].group == "second"
+    assert d.groups["first"].members == ["a"]
+    assert d.groups["second"].members == ["b"]
+
+
+def test_a_box_moves_into_a_subgraph_still_open_around_the_one_that_names_it():
+    d = read_diagram("\n".join([
+        "flowchart LR",
+        '  subgraph outer["Outer"]',
+        "    a",
+        '    subgraph inner["Inner"]',
+        "      a",
+        "    end",
+        "  end",
+    ]))
+    assert d.unread == [] and d.problems == []
+    assert d.boxes["a"].group == "inner"
+    assert d.groups["outer"].members == ["inner"]
+    assert d.groups["inner"].members == ["a"]
+
+
+def test_a_comment_group_does_not_adopt_a_box_the_subgraph_holds():
+    d = read_diagram("\n".join([
+        "flowchart LR",
+        "  a --> n",
+        '  subgraph g["G"]',
+        "    a",
+        "  end",
+        "  %% group x: a",
+    ]))
+    assert d.unread == [] and d.problems == []
+    # The subgraph holds a, so the comment group must not take it as its own.
+    assert d.boxes["a"].group == "g"

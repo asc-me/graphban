@@ -20,6 +20,10 @@ the same title is a new version; older versions stay readable through `get_docum
 A `system_spec` with no PRD is an idea (GRPH-3257, P156). Anyone who can write to the project,
 person or agent, can create and change one. It governs nothing. Identity is the slug.
 
+The Stack map is a generated spec with the reserved slug `stack` (GRPH-3280, P156). Nobody
+edits it: `put_document` refuses that slug. `get_document` with slug `stack` returns the
+current Markdown export, including the gap lines an unmapped or stale map states at the top.
+
 Absence is never reported as clean: an empty default search says drafts were excluded.
 """
 from __future__ import annotations
@@ -58,6 +62,8 @@ REFERENCE = "reference"
 # A system spec (P156). With no PRD it is an idea: never governing, never handed to a builder.
 SYSTEM_SPEC = "system_spec"
 IDEA = "idea"
+# The generated Stack map. Reserved: never stored as an idea, never written by put_document.
+STACK_SLUG = "stack"
 # `auth-flow`: lowercase letters, digits, hyphens; no leading, trailing or doubled hyphen.
 _SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 # Rows whose chunks stay readable after `governing` is cleared, like a reference.
@@ -305,6 +311,7 @@ def put_idea(
         raise errors.Validation("an idea needs a writer")
     slug = (slug or "").strip()
     title = (title or "").strip()
+    _refuse_stack_slug(slug)
     if not slug or not _SLUG.match(slug):
         raise errors.Validation(
             f"slug is not a spec slug: {slug!r}",
@@ -354,7 +361,8 @@ def put_document(
 ) -> dict:
     """Write a preamble, reference, or system-spec idea. The reply carries `diagram_problems`
     and `unresolved_citations` for the body (GRPH-3011): always present, empty when the body
-    was checked and nothing was found, and never a reason to refuse the write."""
+    was checked and nothing was found, and never a reason to refuse the write.
+    The slug `stack` is reserved for the generated Stack map and is refused."""
     out = _put_document_row(db, project_id=project_id, kind=kind, body=body, prd_id=prd_id,
                             title=title, created_by=created_by, item_id=item_id, slug=slug)
     return out | citations_svc.write_feedback(db, project_id, body)
@@ -366,6 +374,7 @@ def _put_document_row(
 ) -> dict:
     if kind not in KINDS:
         raise errors.Validation(f"unknown kind {kind!r}", hint=f"one of {', '.join(KINDS)}")
+    _refuse_stack_slug(slug)
     if kind == REFERENCE:
         if not created_by:
             raise errors.Validation("a reference document needs a writer")
@@ -594,7 +603,49 @@ def resolve_citations(db: Session, project_id: str, tokens: list[str]) -> dict:
     return prd_svc.resolve_diagram_citations(db, project_id, list(tokens or []))
 
 
-def get_document(db: Session, project_id: str, doc_id: str) -> dict:
+def _refuse_stack_slug(slug: str) -> None:
+    if (slug or "").strip() == STACK_SLUG:
+        raise errors.Validation(
+            "the slug 'stack' is reserved for the generated Stack map",
+            hint="nobody edits the Stack map; read it with get_document slug=stack")
+
+
+def _generated_stack(db: Session, project_id: str) -> dict:
+    """The current Stack map as a generated spec. Not a stored row: nobody edits it."""
+    from app.services import stack as stack_svc
+
+    exported = stack_svc.export_map(db, project_id)
+    body = stack_svc.export_markdown(exported)
+    digest = content_hash(body)
+    cited = citations_svc.cited_by_state(db)
+    return {
+        "id": STACK_SLUG, "project_id": project_id, "kind": SYSTEM_SPEC,
+        "title": "Stack map", "slug": STACK_SLUG, "prd_id": None, "item_id": None,
+        "prd_hash": "", "set_id": "", "screen": STACK_SLUG, "version": 0,
+        "status": "generated", "content_hash": digest, "governing": False,
+        "accepted": False, "blob_status": "none", "generated": True,
+        "freshness": exported.get("freshness"), "commit": exported.get("commit"),
+        "gaps": list(exported.get("gaps") or []), "body": body,
+        "chunks": [{"heading": "", "text": body, "content_hash": digest,
+                    "extractor_version": EXTRACTOR_VERSION}],
+        "alignment": spec_alignment.assess(db, None, [body], project_id=project_id),
+        "cited_by": [] if cited == citations_svc.BUILT else None,
+        "cited_by_state": cited,
+    }
+
+
+def get_document(db: Session, project_id: str, doc_id: str = "", *, slug: str = "") -> dict:
+    slug = (slug or "").strip()
+    doc_id = (doc_id or "").strip()
+    if slug and slug != STACK_SLUG:
+        raise errors.Validation(
+            f"get_document reads slug {STACK_SLUG!r} only",
+            hint="pass id for a stored document; slug stack is the generated Stack map")
+    if slug == STACK_SLUG or (not slug and doc_id == STACK_SLUG):
+        return _generated_stack(db, project_id)
+    if not doc_id:
+        raise errors.Validation("id or slug is required",
+                                hint="id names a stored document; slug stack is the Stack map")
     doc = db.get(Document, doc_id)
     if doc is None or doc.project_id != project_id:
         raise errors.NotFound(f"document not found: {doc_id}")

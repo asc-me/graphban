@@ -371,8 +371,25 @@ def _add_box(d: DiagramText, nid: str, label: str | None, line: int, group: str 
         d.boxes[nid] = Box(id=nid, label=label if label is not None else nid, line=line, group=group)
         if group is not None:
             d.groups[group].members.append(nid)
-    elif label is not None and box.label == box.id:
+        return
+    if label is not None and box.label == box.id:
         box.label = label
+    if group is None or box.group == group:
+        return
+    # Mermaid moves a box into a subgraph that names it later, unless an earlier, closed
+    # subgraph holds it: the box joins only from the top level or from a subgraph still
+    # open around this one, which is one of `group`'s parents.
+    joins = box.group is None
+    g: str | None = group
+    while g is not None and not joins:
+        joins = g == box.group
+        g = d.groups[g].parent
+    if not joins:
+        return
+    if box.group is not None:
+        d.groups[box.group].members.remove(nid)
+    box.group = group
+    d.groups[group].members.append(nid)
 
 
 def _flow_line(d: DiagramText, cur: _Cursor, text: str, lineno: int) -> list[Span] | None:

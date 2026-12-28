@@ -708,3 +708,90 @@ def test_a_prd_can_cite_an_idea_and_the_citation_is_labeled(client, auth, db, pi
     stored = docs.get_document(db, pid, idea["id"])
     assert stored["governing"] is False and stored["status"] == "idea"
     assert prd.id
+
+
+# ---- GRPH-3280: the Stack map is a generated spec with reserved slug stack ----
+
+
+def test_put_document_refuses_the_reserved_stack_slug(db, pid):
+    """Acceptance: put_document with the slug stack is refused."""
+    with pytest.raises(errors.Validation, match="reserved"):
+        docs.put_document(db, project_id=pid, kind="system_spec", body="## Map\nno",
+                          title="Stack", slug="stack", prd_id=None, created_by=PERSON)
+    with pytest.raises(errors.Validation, match="reserved"):
+        docs.put_document(db, project_id=pid, kind="reference", body="notes",
+                          title="Stack notes", slug="stack", prd_id=None, created_by=PERSON)
+    stored = list(db.scalars(select(Document).where(
+        Document.project_id == pid, Document.slug == "stack")))
+    assert stored == []
+
+
+def test_get_document_slug_stack_returns_the_markdown_form(db, pid):
+    """Agents: get_document with the slug stack returns the Markdown form."""
+    from app.services import stack as stack_svc
+
+    got = docs.get_document(db, pid, slug="stack")
+    expected = stack_svc.export_markdown(stack_svc.export_map(db, pid))
+    assert got["slug"] == "stack" and got["generated"] is True
+    assert got["body"] == expected
+    assert got["chunks"][0]["text"] == expected
+    assert expected.startswith("# Stack map")
+    by_id = docs.get_document(db, pid, "stack")
+    assert by_id["body"] == expected
+
+
+def test_get_document_stack_says_unmapped_in_its_first_lines(db, pid):
+    """Acceptance: an export of an unmapped project says so in its first lines."""
+    body = docs.get_document(db, pid, slug="stack")["body"]
+    first = "\n".join(body.splitlines()[:6]).lower()
+    assert "unmapped" in first
+    assert docs.get_document(db, pid, slug="stack")["freshness"] == "unmapped"
+
+
+def test_get_document_stack_strips_a_secret_like_value(db, pid, monkeypatch):
+    """Acceptance: a topology with a secret-like value exports without it."""
+    from app.services import stack as stack_svc
+
+    real = stack_svc.topology
+
+    def leaky(session, project_id):
+        body = real(session, project_id)
+        if body.get("nodes"):
+            body["nodes"][0].setdefault("facts", []).append({
+                "key": "note",
+                "value": "sk-live-abcdefghijklmnopqrstuvwxyz",
+                "provenance": "model",
+            })
+        return body
+
+    def leaky_label(session, project_id):
+        body = leaky(session, project_id)
+        if body.get("nodes"):
+            # Markdown lists box labels, so an unscrubbed secret would show there.
+            body["nodes"][0]["label"] = "sk-live-abcdefghijklmnopqrstuvwxyz"
+        return body
+
+    monkeypatch.setattr(stack_svc, "topology", leaky_label)
+    got = docs.get_document(db, pid, slug="stack")
+    assert "sk-live-abcdefghijklmnopqrstuvwxyz" not in got["body"]
+    assert stack_svc._REDACTED in got["body"]
+
+
+def test_mcp_get_document_slug_stack_and_put_refuses_it(client, auth, pid):
+    key = client.post("/api/api-keys", json={"name": "stack-reader"},
+                      headers=auth).json()["plaintext"]
+    h = {"X-API-Key": key}
+
+    refused = _mcp(client, h, "put_document", {
+        "kind": "system_spec", "slug": "stack", "title": "Stack",
+        "body": "## Map\nedited", "project_id": pid}).json()
+    err = refused["result"]["structuredContent"]["error"]
+    assert err["code"] == "validation" and "reserved" in err["message"]
+
+    got = _mcp(client, h, "get_document", {"slug": "stack", "project_id": pid}, 2).json()
+    assert got["result"].get("isError") is not True, got
+    body = got["result"]["structuredContent"]
+    assert body["slug"] == "stack"
+    assert body["body"].startswith("# Stack map")
+    first = "\n".join(body["body"].splitlines()[:6]).lower()
+    assert "unmapped" in first
