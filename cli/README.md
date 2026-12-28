@@ -369,6 +369,15 @@ A real post needs a git commit (there is nothing to send for a repo with no HEAD
 
 The nightly (`full`) run also scans: after the code map and stack map steps it runs `gban scan` at the same target sha (never local HEAD). Hourly `since` runs never scan. The result is its own `scans` field in the run record and a `scans:` line in `service status` (`scans: ok, N recorded, M tool_missing at <sha>` or `scans: failed: <reason>`); a scan failure never changes the code map outcome.
 
+## `gban stack export`
+
+```bash
+gban --project <id> stack export
+gban --project <id> stack export --format json
+```
+
+Downloads the project's current Stack map from `GET /api/platform/stack/export`. Markdown (the default) includes a Mermaid diagram with a node for each box and an edge for each connection. JSON carries the same boxes and connections with provenance, how fresh the map is, and the one commit the map was generated from. Needs a project-read API key. An unmapped or stale map says so at the top. Env values and credentials are not in the file: a fact read from server settings or the platform configuration is listed by key and source, marked `withheld`, without its value.
+
 ## `gban scan`
 
 ```bash

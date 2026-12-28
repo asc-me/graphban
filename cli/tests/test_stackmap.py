@@ -440,6 +440,39 @@ def test_stack_without_map_refuses(isolated, capsys):
     assert "stack map" in capsys.readouterr().err
 
 
+def test_stack_export_prints_the_server_body(isolated, monkeypatch, capsys):
+    seen: list[tuple[str, str, str]] = []
+
+    def fake_fetch(url, api_key, project_id, fmt):
+        seen.append((url, project_id, fmt))
+        if fmt == "json":
+            return '{"commit": "abc", "boxes": [], "connections": []}\n'
+        return "# Stack map\n\n```mermaid\nflowchart LR\n```\n"
+
+    monkeypatch.setattr(stackmap, "fetch_export", fake_fetch)
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gb_sk_graphban")
+    assert main(["--server", "http://gb.invalid", "--project", "demo",
+                 "stack", "export"]) == 0
+    out = capsys.readouterr().out
+    assert "```mermaid" in out
+    assert seen == [("http://gb.invalid", "demo", "markdown")]
+
+    assert main(["--server", "http://gb.invalid", "--project", "demo",
+                 "stack", "export", "--format", "json"]) == 0
+    assert '"commit": "abc"' in capsys.readouterr().out
+    assert seen[-1] == ("http://gb.invalid", "demo", "json")
+
+
+def test_stack_export_without_a_key_refuses(isolated, monkeypatch, capsys):
+    monkeypatch.setattr(
+        stackmap, "fetch_export",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("fetched")))
+    monkeypatch.setattr("gban.doctor.resolve_supervisor_key", lambda *a, **k: "")
+    assert main(["--server", "http://gb.invalid", "--project", "demo",
+                 "stack", "export"]) == EXIT_REFUSED
+    assert "API key" in capsys.readouterr().err
+
+
 def test_this_repo_compose_maps_without_leaking_defaults():
     """The checkout this command will actually be run against."""
     record, _warnings, _coverage = stackmap.build_record(ROOT)

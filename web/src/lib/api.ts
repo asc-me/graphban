@@ -1791,6 +1791,9 @@ export const api = {
   /** Derived architecture map of the running system (GRPH-1034). */
   stack: (projectId: string) =>
     request<StackTopology>(`/platform/stack${projectQuery(projectId)}`),
+  /** Download the current Stack map as Markdown or JSON (GRPH-3277). */
+  downloadStackExport: (projectId: string, format: "markdown" | "json") =>
+    requestText(`/platform/stack/export${projectQuery(projectId)}&format=${encodeURIComponent(format)}`),
   /** The rule registry placed on the Rules map's fixed stages (GRPH-1156). */
   rulesFlow: (projectId: string) => request<RulesFlow>(`/rules/flow${projectQuery(projectId)}`),
   /** Every library rule's effective toggle, each value with its source and the org lock (GRPH-1262). */

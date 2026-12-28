@@ -2,7 +2,7 @@ import base64
 import os
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -17,7 +17,7 @@ from app.schemas import (
 )
 from app.providers import registry as provider_registry
 from app.security import authz
-from app.security.deps import get_agent_key, get_current_user
+from app.security.deps import get_agent_key, get_current_user, get_user_or_agent_key
 from app import errors
 from app.services import drive_sync
 from app.services import sync_storage as sync_storage_svc
@@ -603,6 +603,51 @@ def stack_topology(project_id: str = "core", db: Session = Depends(get_db),
     """
     authz.require_readable(db, user.id, project_id)
     return stack_svc.topology(db, project_id)
+
+
+def _require_stack_export_read(db: Session, who: User | ApiKey, project_id: str) -> None:
+    """A person or a project-read key. Existence-hiding 404, same as GET /stack."""
+    if isinstance(who, ApiKey):
+        if project_id not in authz.key_readable_ids(db, who):
+            raise HTTPException(404, "project not found")
+        return
+    authz.require_readable(db, who.id, project_id)
+
+
+@router.get("/stack/export")
+def stack_export(project_id: str = "core", format: str = "markdown",
+                 db: Session = Depends(get_db),
+                 who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Download the current Stack map as Markdown (Mermaid) or JSON (GRPH-3277).
+
+    JSON carries every box and connection with provenance, the freshness, and
+    the one commit the map was generated from. Markdown names the same commit
+    once. An unmapped or stale map says so in the first lines. Env values and
+    credentials are stripped. JWT or a project-read API key.
+    """
+    _require_stack_export_read(db, who, project_id)
+    fmt = (format or "markdown").strip().lower()
+    if fmt not in stack_svc.EXPORT_FORMATS:
+        raise HTTPException(422, "format must be markdown or json")
+    doc = stack_svc.export_map(db, project_id)
+    sha = (doc.get("commit") or "unmapped")
+    safe_sha = "".join(c for c in str(sha) if c.isalnum())[:12] or "unmapped"
+    safe_project = "".join(c for c in project_id if c.isalnum() or c in "-_") or "project"
+    if fmt == "json":
+        name = f"stack-{safe_project}-{safe_sha}.json"
+        return JSONResponse(doc, headers={
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Cache-Control": "no-store",
+        })
+    name = f"stack-{safe_project}-{safe_sha}.md"
+    return PlainTextResponse(
+        stack_svc.export_markdown(doc),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("/stack/health")

@@ -6,6 +6,8 @@ is an extension inside db when present.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from app.mcp_server import LIVE_TOOL_COUNT
@@ -350,3 +352,262 @@ def test_each_box_names_its_plane_and_the_map_says_who_writes_graphban(db, monke
     _clear_code_map(db)
     # No code map at all: nobody looked. Not "owned", and not a confident "not_owned".
     assert stack_svc.topology(db, "core")["graphban_source"] == stack_svc.OWNERSHIP_UNKNOWN
+
+
+# ── Export (GRPH-3277) ───────────────────────────────────────────────────────
+
+_EXPORT_SHA = "c" * 40
+_EXPORT_PROV = {"file": "compose.yml", "rule": "services.api", "line": 12}
+
+
+def _export_key(client, auth):
+    return client.post("/api/api-keys", json={"name": "stack-export"}, headers=auth).json()["plaintext"]
+
+
+def _post_export_map(client, key, sha=_EXPORT_SHA):
+    body = {
+        "project_id": "core",
+        "producer_id": "gban",
+        "producer_version": "0.4.0",
+        "mapped_sha": sha,
+        "components": [{
+            "id": "api", "dir": "backend", "label": "API",
+            "provenance": dict(_EXPORT_PROV),
+        }],
+        "infrastructure": [{
+            "id": "db", "label": "Postgres", "kind": "database",
+            "provenance": {"file": "compose.yml", "rule": "services.db", "line": 30},
+        }],
+        "external": [{
+            "id": "stripe", "label": "Stripe",
+            "provenance": {"file": "backend/app/config.py", "rule": "stripe_client", "line": 4},
+        }],
+        "edges": [
+            {
+                "from": "api", "to": "db", "protocol": "psycopg", "label": "SQL",
+                "provenance": {"file": "compose.yml", "rule": "services.api.depends_on", "line": 18},
+            },
+            {
+                "from": "api", "to": "stripe", "protocol": "HTTPS", "label": "charges",
+                "provenance": {"file": "backend/app/config.py", "rule": "stripe_client", "line": 9},
+            },
+        ],
+    }
+    r = client.post("/api/platform/stack/app", json=body, headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    return body
+
+
+def test_export_counts_match_the_topology(client, auth, monkeypatch):
+    from app.services import stack as stack_svc
+
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda db, project_id: _EXPORT_SHA)
+    key = _export_key(client, auth)
+    _post_export_map(client, key)
+    topo = client.get("/api/platform/stack?project_id=core", headers=auth).json()
+    md = client.get("/api/platform/stack/export?project_id=core&format=markdown", headers=auth)
+    assert md.status_code == 200, md.text
+    text = md.text
+    assert "```mermaid" in text
+    node_lines = [ln for ln in text.splitlines() if ln.strip().startswith("n_") and '["' in ln]
+    edge_lines = [ln for ln in text.splitlines() if "-->" in ln]
+    assert len(node_lines) == len(topo["nodes"])
+    assert len(edge_lines) == len(topo["edges"])
+
+    js = client.get("/api/platform/stack/export?project_id=core&format=json", headers=auth)
+    assert js.status_code == 200, js.text
+    doc = js.json()
+    assert len(doc["boxes"]) == len(topo["nodes"])
+    assert len(doc["connections"]) == len(topo["edges"])
+    assert all("provenance" in box for box in doc["boxes"])
+    assert all("provenance" in edge for edge in doc["connections"])
+    posted = next(b for b in doc["boxes"] if b["id"] == "app:backend")
+    assert posted["provenance"]["file"] == "compose.yml"
+
+
+def test_export_names_one_commit(client, auth, monkeypatch):
+    from app.services import stack as stack_svc
+
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda db, project_id: _EXPORT_SHA)
+    key = _export_key(client, auth)
+    _post_export_map(client, key)
+    # The live map does put the sha on each posted box, and the api and web
+    # boxes carry the sha of their own build. The export must not copy either.
+    topo = client.get("/api/platform/stack?project_id=core", headers=auth).json()
+    live_keys = {f["key"] for n in topo["nodes"] for f in n["facts"]}
+    assert {"mapped_sha", "git_sha", "bundle_sha"} <= live_keys
+    doc = client.get("/api/platform/stack/export?project_id=core&format=json", headers=auth).json()
+    assert doc["commit"] == _EXPORT_SHA
+    assert _EXPORT_SHA not in json.dumps(doc["boxes"] + doc["connections"])
+    # Once in the whole document: a current map's head is the same commit.
+    assert json.dumps(doc).count(_EXPORT_SHA) == 1
+    exported_keys = {f["key"] for b in doc["boxes"] for f in b["facts"]}
+    assert not exported_keys & {"mapped_sha", "git_sha", "bundle_sha", "commit"}
+    text = client.get("/api/platform/stack/export?project_id=core&format=markdown", headers=auth).text
+    assert text.count(_EXPORT_SHA) == 1
+    assert f"Commit: {_EXPORT_SHA}" in text.split("```mermaid")[0]
+
+
+def test_a_stale_export_names_the_head_it_is_behind_once(client, auth, monkeypatch):
+    from app.services import stack as stack_svc
+
+    head = "d" * 40
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda db, project_id: head)
+    key = _export_key(client, auth)
+    _post_export_map(client, key)
+    doc = client.get("/api/platform/stack/export?project_id=core&format=json", headers=auth).json()
+    assert doc["freshness"] == "stale"
+    assert doc["commit"] == _EXPORT_SHA
+    assert doc["mapping"]["head_sha"] == head
+    assert "mapped_sha" not in doc["mapping"]
+    dumped = json.dumps(doc["boxes"] + doc["connections"])
+    assert _EXPORT_SHA not in dumped and head not in dumped
+
+
+def test_export_withholds_settings_and_platform_configuration(client, auth, db, monkeypatch):
+    """Values the server read from its environment, or that only a signed-in
+    person can read on the platform page, are not in a file a project-read key
+    can download. The fact stays, by key and source, marked withheld."""
+    from app.config import settings
+    from app.services import platform as platform_svc
+    from app.services import stack as stack_svc
+
+    planted = {
+        "smtp_host": "smtp.planted-relay.example",
+        "smtp_from": "Planted <planted-sender@example.com>",
+        "account": "planted-drive@example.com",
+        "folder": "planted-drive-folder",
+        "local_base_url": "http://planted-ollama.internal:11434",
+        "local_model": "planted-local-model",
+        "base_url": "https://planted-gateway.internal/v1",
+    }
+    monkeypatch.setattr(settings, "smtp_host", planted["smtp_host"])
+    monkeypatch.setattr(settings, "smtp_from", planted["smtp_from"])
+    cfg = platform_svc.get_config(db, "core")
+    cfg.gdrive_connected = True
+    cfg.gdrive_account = planted["account"]
+    cfg.gdrive_folder = planted["folder"]
+    cfg.active_chat_provider = ""
+    cfg.llm_mode = "local"
+    cfg.local_base_url = planted["local_base_url"]
+    cfg.local_model = planted["local_model"]
+    db.commit()
+    key = _export_key(client, auth)
+
+    def exports():
+        js = client.get("/api/platform/stack/export?project_id=core&format=json",
+                        headers={"X-API-Key": key})
+        md = client.get("/api/platform/stack/export?project_id=core&format=markdown",
+                        headers={"X-API-Key": key})
+        assert js.status_code == 200 and md.status_code == 200, (js.text, md.text)
+        return js.json(), js.text + md.text
+
+    def live_values():
+        topo = client.get("/api/platform/stack?project_id=core", headers=auth).json()
+        return {f["value"] for n in topo["nodes"] for f in n["facts"]}
+
+    # No credential row: the legacy box carries the local endpoint.
+    monkeypatch.setattr(platform_svc, "list_credentials", lambda db, scope="": [])
+    live = live_values()
+    seen = {k for k in planted if planted[k] in live}
+    doc, text = exports()
+    # One wired credential: its box carries the credential's endpoint.
+    monkeypatch.setattr(platform_svc, "list_credentials", lambda db, scope="": [{
+        "id": "c1", "kind": "openai", "label": "Gateway", "model": "gpt-planted",
+        "base_url": planted["base_url"], "state": "valid", "serves": "chat",
+    }])
+    live = live_values()
+    seen |= {k for k in planted if planted[k] in live}
+    doc2, text2 = exports()
+
+    # The live map shows every planted value, so the export had them to leak.
+    assert seen == set(planted)
+    for name, value in planted.items():
+        assert value not in text + text2, name
+    facts = {(b["id"], f["key"]): f for d in (doc, doc2) for b in d["boxes"] for f in b["facts"]}
+    for box, fact_key in (("email", "smtp_host"), ("email", "smtp_from"),
+                          ("gdrive", "account"), ("ai:legacy:ollama", "local_base_url"),
+                          ("ai:c1", "base_url"), ("api", "embed_provider")):
+        fact = facts[(box, fact_key)]
+        assert fact["withheld"] is True and "value" not in fact, (box, fact_key)
+        assert fact["provenance"]
+    # A fact from an open source keeps its value.
+    assert facts[("api", "service")]["value"] == "graphban-api"
+    assert "withheld" not in facts[("api", "service")]
+
+
+def test_every_fact_source_is_open_or_named_as_withheld():
+    """A new `_fact(...)` source is withheld until somebody lists it. This pins
+    the list against the sources `topology()` writes, so a source that was
+    renamed does not silently lose its values, and names what is withheld."""
+    import ast
+    import inspect
+
+    from app.services import stack as stack_svc
+
+    tree = ast.parse(inspect.getsource(stack_svc))
+    written: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_fact" and len(node.args) > 2:
+            arg = node.args[2]
+            arms = [arg.body, arg.orelse] if isinstance(arg, ast.IfExp) else [arg]
+            written |= {a.value for a in arms if isinstance(a, ast.Constant)}
+        if isinstance(node, ast.Dict):
+            pairs = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
+            if "key" in pairs and isinstance(pairs.get("provenance"), ast.Constant):
+                written.add(pairs["provenance"].value)
+    withheld = written - stack_svc._EXPORT_OPEN_SOURCES
+    assert withheld == {
+        "settings.embed_provider", "settings.embed_provider != stub",
+        "settings.smtp_host", "settings.smtp_from",
+        "GET /api/platform", "GET /api/platform/credentials",
+        "/version.txt",
+    }
+    assert stack_svc._EXPORT_OPEN_SOURCES <= written
+
+
+def test_unmapped_export_says_so_in_its_first_lines(client, auth):
+    text = client.get("/api/platform/stack/export?project_id=core&format=markdown", headers=auth).text
+    first = "\n".join(text.splitlines()[:6]).lower()
+    assert "unmapped" in first
+    doc = client.get("/api/platform/stack/export?project_id=core&format=json", headers=auth).json()
+    assert doc["commit"] is None
+    assert doc["freshness"] == "unmapped"
+    assert any("unmapped" in g.lower() for g in doc["gaps"])
+
+
+def test_export_strips_a_secret_like_value(db, monkeypatch):
+    from app.services import stack as stack_svc
+
+    real = stack_svc.topology
+
+    def leaky(session, project_id):
+        body = real(session, project_id)
+        body["nodes"][0]["facts"].append({
+            "key": "note",
+            "value": "sk-live-abcdefghijklmnopqrstuvwxyz",
+            # An open source, so the value reaches the scrub at all.
+            "provenance": "model",
+        })
+        return body
+
+    monkeypatch.setattr(stack_svc, "topology", leaky)
+    doc = stack_svc.export_map(db, "core")
+    dumped = str(doc)
+    assert "sk-live-abcdefghijklmnopqrstuvwxyz" not in dumped
+    assert stack_svc._REDACTED in dumped
+    md = stack_svc.export_markdown(doc)
+    assert "sk-live-abcdefghijklmnopqrstuvwxyz" not in md
+
+
+def test_export_accepts_a_project_read_key(client, auth):
+    key = _export_key(client, auth)
+    r = client.get("/api/platform/stack/export?project_id=core&format=json",
+                   headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    assert "boxes" in r.json()
+
+
+def test_export_refuses_an_unknown_format(client, auth):
+    r = client.get("/api/platform/stack/export?project_id=core&format=pdf", headers=auth)
+    assert r.status_code == 422
