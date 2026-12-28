@@ -1701,17 +1701,37 @@ def _fetch_workflow_runs(owner: str, repo: str, sha: str,
 
 
 def _fetch_jobs(owner: str, repo: str, run_id, token: str) -> tuple[list | None, _Fetched | None]:
-    """One workflow run's jobs, or the fault that kept the whole list from being read."""
-    got, fault = _send(f"https://api.github.com/repos/{owner}/{repo}/actions/runs/{run_id}/jobs"
-                       f"?per_page={_PAGE_SIZE}", token)
-    if fault is not None:
-        return None, fault
-    body, _ = got
-    jobs = body.get("jobs")
-    if not isinstance(jobs, list):
-        return None, _Fetched(problem="the box could not read GitHub checks: bad response")
-    total = body.get("total_count")
-    if isinstance(total, int) and not isinstance(total, bool) and len(jobs) < total:
+    """One workflow run's jobs, every page of them, or the fault that kept the list from being read.
+
+    A run of more than a page of jobs is read page by page (GRPH-3231). Refusing it left an
+    older failed run of that size, and so the head, with no verdict; judging only its first
+    page could miss the job that failed."""
+    base = f"https://api.github.com/repos/{owner}/{repo}/actions/runs/{run_id}/jobs"
+    query = f"per_page={_PAGE_SIZE}"
+    jobs: list = []
+    total = None
+    url = f"{base}?{query}"
+    for page in range(2, MAX_PAGES + 2):
+        got, fault = _send(url, token)
+        if fault is not None:
+            return None, fault
+        body, _ = got
+        batch = body.get("jobs")
+        if not isinstance(batch, list):
+            return None, _Fetched(problem="the box could not read GitHub checks: bad response")
+        jobs.extend(batch)
+        total = body.get("total_count")
+        if not isinstance(total, int) or isinstance(total, bool):
+            total = None
+        if not batch or (total is not None and len(jobs) >= total) or (
+                total is None and len(batch) < _PAGE_SIZE):
+            break
+        url = f"{base}?{query}&page={page}"
+    else:
+        return None, _Fetched(
+            problem="the box could not read GitHub checks: the job list was truncated")
+    if total is not None and len(jobs) < total:
+        # An empty page before `total_count` was reached: the list is short, not whole.
         return None, _Fetched(
             problem="the box could not read GitHub checks: the job list was truncated")
     return jobs, None

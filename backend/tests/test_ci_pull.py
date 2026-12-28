@@ -11,6 +11,7 @@ import hashlib
 import inspect
 import pathlib
 from datetime import timedelta
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -849,7 +850,11 @@ def _owing(monkeypatch, *, checks=None, runs=(), jobs=None, required=("CI",), st
         if route == "statuses":
             return _Resp(200, {"state": "pending", "statuses": list(statuses)})
         if route == "jobs":
-            return _Resp(200, _jobs_body(*jobs[int(path.split("/")[-2])]))
+            # Paged as GitHub pages it: 100 a page, `total_count` the whole run (GRPH-3231).
+            listed = jobs[int(path.split("/")[-2])]
+            page = int(parse_qs(urlsplit(url).query).get("page", ["1"])[0])
+            return _Resp(200, _jobs_body(*listed[(page - 1) * 100:page * 100],
+                                         total=len(listed)))
         if route == "runs":
             return _Resp(200, _runs_body(*runs))
         if route == "pulls":
@@ -2999,6 +3004,30 @@ def test_an_older_runs_jobs_that_cannot_be_read(db, monkeypatch, status, verdict
     _twice(monkeypatch, "checks", _attempt(1, conclusion="failure"), _attempt(2),
            GATED["expanded"], [_job(2)], refuse=("jobs",), status=status)
     assert [pred["passed"] for pred in _pulled(db, item)] == verdict
+
+
+# ---- an older failed run of more than a page of jobs (GRPH-3231) ----------------------------
+
+
+def _big(conclusion, last):
+    """149 matrix jobs completed at 10:00:00..10:02:28, then `last` a minute after them."""
+    return [{**_job(1, conclusion=conclusion, name=f"Backend ({n}/149)"),
+             "completed_at": f"2026-12-27T10:{n // 60:02d}:{n % 60:02d}Z"}
+            for n in range(149)] + [{**last, "completed_at": "2026-12-27T10:59:00Z"}]
+
+
+@ROUTES
+@pytest.mark.parametrize("cancelled", [True, False], ids=["replaced", "really-failed"])
+def test_an_older_failed_run_of_more_than_a_page_of_jobs_gets_a_verdict(
+        db, monkeypatch, route, cancelled):
+    """Its jobs run past the first page: all of them are read, and the head is judged."""
+    item = _item(db, head=_sha(f"twice-big-{route}-{cancelled}"))
+    old_jobs = _big("cancelled" if cancelled else "success", _job(1, conclusion="failure"))
+    calls = _twice(monkeypatch, route, _attempt(1, conclusion="failure"), _attempt(2),
+                   old_jobs, [_job(2)])
+    assert [pred["passed"] for pred in _pulled(db, item)] == [cancelled]
+    assert any(call["url"].endswith("/actions/runs/1/jobs?per_page=100&page=2")
+               for call in calls)
 
 
 # ---- a real failure is not hidden by a cancel and a newer run that ran nothing (GRPH-3230) ----
