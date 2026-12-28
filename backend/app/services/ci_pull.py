@@ -1314,7 +1314,8 @@ class _Fetched:
         self.unlisted = unlisted
         #: The request budget ran out mid redirect chain: nothing was learned (GRPH-3083).
         self.spent_out = spent_out
-        #: The head's workflow runs when this route read them, so `_owed` need not again.
+        #: The head's workflow runs when this route read them, less the replaced ones
+        #: (GRPH-3227), so `_owed` need not again.
         self.workflows = workflows
         #: Set on a rate-limit answer: `{"limit", "reset"}` read off its headers.
         self.rate = rate
@@ -1379,28 +1380,73 @@ def _fetch(owner: str, repo: str, sha: str, token: str) -> _Fetched:
 # same workflow is what decides; a cancelled run with none newer is still a failure.
 
 
-def _replaced_runs(workflows: list) -> list[tuple[dict, dict]]:
-    """`(cancelled run, newest run of its workflow)` for each cancelled run a newer one replaced."""
+def _was_cancelled(jobs: list) -> bool:
+    """Whether a run GitHub concluded `failure` was in fact cancelled, by its jobs.
+
+    A gate job with `if: always()` still runs after a cancel and fails on what it finds, and
+    that may turn the run's own conclusion into `failure`. Two things say it was cancelled: a
+    cancelled job whose matrix name was never expanded, which only a cancelled run leaves; or
+    cancelled jobs with every failure after them. A failure that came first is a real one,
+    whose siblings fail-fast cancelled, and so is one whose time cannot be compared.
+    """
+    jobs = [job for job in jobs if isinstance(job, dict)]
+    stopped = [job for job in jobs if _conclusion(job) == "cancelled"]
+    if not stopped:
+        return False
+    if any("${{" in _name(job) for job in stopped):
+        return True
+    failed = [job for job in jobs
+              if _conclusion(job) in FAIL_CONCLUSIONS and _conclusion(job) != "cancelled"]
+    if not failed:
+        return True
+    ended = [_parse_time(job.get("completed_at")) for job in stopped]
+    broke = [_parse_time(job.get("completed_at")) for job in failed]
+    return None not in ended and None not in broke and min(broke) > max(ended)
+
+
+def _replaced_runs(owner: str, repo: str, workflows: list, token: str,
+                   jobs_read: dict | None = None) -> tuple[list[tuple[dict, dict]], _Fetched | None]:
+    """`(cancelled run, newest run of its workflow)` for each cancelled run a newer one replaced.
+
+    An older run concluded `failure` is decided by its own job list, on every route: a
+    commit's check-runs may no longer show the jobs a newer run repeated. Lists read are left
+    in `jobs_read` by run id. A list the token cannot read leaves that run a failure; any
+    other fault is returned.
+    """
     def order(run: dict) -> tuple[int, int]:
         return (_as_int(run.get("run_number")) or 0, _as_int(run.get("id")) or 0)
 
+    runs = [run for run in workflows
+            if isinstance(run, dict) and run.get("workflow_id") is not None]
     newest: dict = {}
-    for run in workflows:
-        if not isinstance(run, dict) or run.get("workflow_id") is None:
-            continue
+    for run in runs:
         held = newest.get(run["workflow_id"])
         if held is None or order(run) > order(held):
             newest[run["workflow_id"]] = run
-    return [(run, newest[run["workflow_id"]]) for run in workflows
-            if isinstance(run, dict) and run.get("workflow_id") is not None
-            and _conclusion(run) == "cancelled"
-            and order(newest[run["workflow_id"]]) > order(run)]
+    replaced: list[tuple[dict, dict]] = []
+    for run in runs:
+        newer = newest[run["workflow_id"]]
+        if order(newer) <= order(run) or not _settled(run):
+            continue
+        cancelled = _conclusion(run) == "cancelled"
+        if _conclusion(run) == "failure" and run.get("id") is not None:
+            jobs, fault = _fetch_jobs(owner, repo, run["id"], token)
+            if fault is not None:
+                if _cannot_read(fault):
+                    continue
+                return [], fault
+            if jobs_read is not None:
+                jobs_read[run["id"]] = jobs
+            cancelled = _was_cancelled(jobs or [])
+        if cancelled:
+            replaced.append((run, newer))
+    return replaced, None
 
 
-def _current_runs(workflows: list) -> list:
-    """The head's workflow runs without the cancelled ones a newer run replaced."""
-    gone = [old for old, _ in _replaced_runs(workflows)]
-    return [run for run in workflows if run not in gone]
+def _without(workflows: list, replaced: list[tuple[dict, dict]]) -> list:
+    """The head's workflow runs less the replaced ones."""
+    gone = {id(old) for old, _ in replaced}
+    return [run for run in workflows if id(run) not in gone]
 
 
 def _suite_of(entry) -> int | None:
@@ -1413,12 +1459,12 @@ def _checks_without_replaced(owner: str, repo: str, sha: str, token: str,
     """The check-runs answer without the jobs of replaced runs.
 
     A check-run names its check suite and not its workflow, so the head's workflow runs are
-    listed, and only when a cancelled entry makes it matter. A token that cannot list them
+    listed, and only when a failing entry makes it matter. A token that cannot list them
     cannot tell a replaced run from a cancelled one, so the entries stand. Any other fault
     is returned: a failure written on half an answer is not taken back.
     """
     if checks.problem or not any(
-            _conclusion(run) == "cancelled" and _suite_of(run) is not None
+            _conclusion(run) in FAIL_CONCLUSIONS and _suite_of(run) is not None
             for run in checks.runs or [] if isinstance(run, dict)):
         return checks
     if checks.backoff:
@@ -1428,8 +1474,10 @@ def _checks_without_replaced(owner: str, repo: str, sha: str, token: str,
     workflows, fault = _fetch_workflow_runs(owner, repo, sha, token)
     if fault is not None:
         return checks if _cannot_read(fault) else fault
-    checks.workflows = workflows
-    replaced = _replaced_runs(workflows)
+    replaced, fault = _replaced_runs(owner, repo, workflows, token)
+    if fault is not None:
+        return fault
+    checks.workflows = _without(workflows, replaced)
     gone = {_as_int(old.get("check_suite_id")) for old, _ in replaced} - {None}
     kept = [run for run in checks.runs if _suite_of(run) not in gone]
     # A newer run with no job yet has no check-run either: it stands for itself, as it
@@ -1632,6 +1680,23 @@ def _fetch_workflow_runs(owner: str, repo: str, sha: str,
     return runs, None
 
 
+def _fetch_jobs(owner: str, repo: str, run_id, token: str) -> tuple[list | None, _Fetched | None]:
+    """One workflow run's jobs, or the fault that kept the whole list from being read."""
+    got, fault = _send(f"https://api.github.com/repos/{owner}/{repo}/actions/runs/{run_id}/jobs"
+                       f"?per_page={_PAGE_SIZE}", token)
+    if fault is not None:
+        return None, fault
+    body, _ = got
+    jobs = body.get("jobs")
+    if not isinstance(jobs, list):
+        return None, _Fetched(problem="the box could not read GitHub checks: bad response")
+    total = body.get("total_count")
+    if isinstance(total, int) and not isinstance(total, bool) and len(jobs) < total:
+        return None, _Fetched(
+            problem="the box could not read GitHub checks: the job list was truncated")
+    return jobs, None
+
+
 def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
     """The Actions route: the head's workflow runs, then each run's jobs.
 
@@ -1639,7 +1704,6 @@ def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
     check-run does, so `judge` reads the two alike — `startup_failure` included,
     which GitHub uses for a job that died before it could report `failure`.
     """
-    base = f"https://api.github.com/repos/{owner}/{repo}/actions"
     runs, fault = _fetch_workflow_runs(owner, repo, sha, token)
     if fault is not None:
         fault.refused = _cannot_read(fault)
@@ -1651,26 +1715,23 @@ def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
 
     entries: list = []
     ref = ""
-    current = _current_runs(runs)
+    jobs_read: dict = {}
+    replaced, fault = _replaced_runs(owner, repo, runs, token, jobs_read)
+    if fault is not None:
+        return fault
+    current = _without(runs, replaced)
     for run in current:
         if not isinstance(run, dict):
             continue
         batch: list = []
         run_id = run.get("id")
         if run_id is not None:
-            got, fault = _send(f"{base}/runs/{run_id}/jobs?per_page={_PAGE_SIZE}", token)
-            if fault is not None:
-                return fault
-            body, _ = got
-            jobs = body.get("jobs")
-            if not isinstance(jobs, list):
-                return _Fetched(problem="the box could not read GitHub checks: bad response")
-            total_jobs = body.get("total_count")
-            if isinstance(total_jobs, int) and not isinstance(total_jobs, bool) \
-                    and len(jobs) < total_jobs:
-                return _Fetched(
-                    problem="the box could not read GitHub checks: the job list was truncated")
-            batch = jobs
+            jobs = jobs_read.get(run_id)
+            if jobs is None:
+                jobs, fault = _fetch_jobs(owner, repo, run_id, token)
+                if fault is not None:
+                    return fault
+            batch = jobs or []
         if not batch:
             # A run with no job yet — queued, or an id GitHub did not return — is
             # still running. Judging the run itself keeps the head from reading
@@ -1683,7 +1744,7 @@ def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
     if not ref:
         first = next((run for run in current if isinstance(run, dict)), {})
         ref = str(first.get("html_url") or "")
-    return _Fetched(runs=entries, noun="jobs", one="job", run_ref=ref, workflows=runs)
+    return _Fetched(runs=entries, noun="jobs", one="job", run_ref=ref, workflows=current)
 
 
 # ---- what a head still owes (GRPH-3031) ----------------------------------------------------
@@ -1715,8 +1776,12 @@ def _owed(db: Session, owner: str, repo: str, sha: str, token: str, fetched: _Fe
         workflows, fault = _fetch_workflow_runs(owner, repo, sha, token)
         if fault is not None and not _cannot_read(fault):
             return None, fault
-    current = _current_runs(workflows or [])
-    pending = [run for run in current if not _settled(run)]
+        if workflows is not None:
+            replaced, fault = _replaced_runs(owner, repo, workflows, token)
+            if fault is not None:
+                return None, fault
+            workflows = _without(workflows, replaced)
+    pending = [run for run in workflows or [] if not _settled(run)]
     if pending:
         names = ", ".join(dict.fromkeys(
             f"{_name(run, 'unnamed')} ({_status(run)})" for run in pending))
@@ -1750,7 +1815,7 @@ def _owed(db: Session, owner: str, repo: str, sha: str, token: str, fetched: _Fe
             problem=f"the box could not read what this head still owes: the token cannot read "
                     f"the head's workflow runs (Actions: Read) {other}", status=403)
 
-    red = [run for run in current if _conclusion(run) in FAIL_CONCLUSIONS]
+    red = [run for run in workflows or [] if _conclusion(run) in FAIL_CONCLUSIONS]
     if red:
         # A run can fail with every visible entry green: a workflow file GitHub could not
         # start has no job at all.
