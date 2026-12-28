@@ -207,6 +207,64 @@ describe("GRPH-3238 layout keeps what the text says", () => {
     }
   });
 
+  it("puts each label of two steep lines between the same boxes on the outer side of its own line", () => {
+    for (const lines of [
+      ["flowchart TD", "  a -->|ok| b", "  a -->|fails| b"],
+      ["flowchart TD", "  a -->|ask| b", "  b -->|answer| a"],
+    ]) {
+      const { scene, layout } = lay(lines);
+      expectPlaced(scene, layout);
+      const [left, right] = [...layout.connections].sort((p, q) => p.x1 - q.x1);
+      expect(left.x1).toBeLessThan(right.x1);
+      expect(left.labelAnchor).toBe("end");
+      expect(left.labelX).toBeLessThan(left.x1);
+      expect(right.labelAnchor).toBe("start");
+      expect(right.labelX).toBeGreaterThan(right.x1);
+    }
+  });
+
+  it("keeps the labels of three steep lines between the same boxes off each other", () => {
+    const { scene, layout } = lay(["flowchart TD", "  a -->|one| b", "  a -->|two| b", "  a -->|three| b"]);
+    expectPlaced(scene, layout);
+    const byX = [...layout.connections].sort((p, q) => p.x1 - q.x1);
+    expect(byX.map((edge) => edge.labelAnchor)).toEqual(["end", "start", "start"]);
+    // The two labels on the right start at different heights, a text line apart.
+    expect(Math.abs(byX[1].labelY - byX[2].labelY)).toBeGreaterThanOrEqual(12);
+  });
+
+  it("draws connections between two facing boxes of different widths straight, apart, each label beside its line", () => {
+    const { scene, layout } = lay([
+      "flowchart TD",
+      '  a["A box with a rather long name"] -->|ok| b[Home]',
+      "  a -->|fails| b",
+      "  b -->|again| a",
+    ]);
+    expectPlaced(scene, layout);
+    const byX = [...layout.connections].sort((p, q) => p.x1 - q.x1);
+    for (const edge of byX) {
+      // One stretch, straight down or up: no bend for a label to lie across.
+      expect(edge.d.match(/[ML]/g)).toEqual(["M", "L"]);
+      expect(edge.x1).toBe(edge.x2);
+      expect(edge.labelAnchor).not.toBe("middle");
+    }
+    expect(byX[1].x1 - byX[0].x1).toBeGreaterThanOrEqual(16);
+    expect(byX[2].x1 - byX[1].x1).toBeGreaterThanOrEqual(16);
+    // The line between the two has more room on its left here, so its label sits there.
+    expect(byX[1].x1 - byX[0].x1).toBeGreaterThan(byX[2].x1 - byX[1].x1);
+    expect(byX.map((edge) => edge.labelAnchor)).toEqual(["end", "end", "start"]);
+    // Two labels on one side sit at different heights.
+    expect(byX[0].labelY).not.toBe(byX[1].labelY);
+  });
+
+  it("makes room on the left for a label that sits left of its line", () => {
+    const label = "the password does not match the stored hash";
+    const { scene, layout } = lay(["flowchart TD", `  a -->|${label}| b`, "  a -->|ok| b"]);
+    expectPlaced(scene, layout);
+    const [edge] = layout.connections;
+    expect(edge.labelAnchor).toBe("end");
+    expect(edge.labelX - label.length * 6).toBeGreaterThanOrEqual(0);
+  });
+
   it("makes the picture wide enough for a label beside a steep line", () => {
     const label = "the password does not match the stored hash";
     const { scene, layout } = lay(["flowchart TD", `  a -->|${label}| b`]);
@@ -264,11 +322,81 @@ describe("GRPH-3238 layout keeps what the text says", () => {
     expect(bottom("g")).toBeLessThan(layout.boxes.a.y);
   });
 
-  it("orders boxes by their ids the same way in every locale", () => {
+  it("orders boxes by the text, the same way in every locale", () => {
     const { layout } = lay(["flowchart LR", "  b", "  a", "  B"]);
     const order = Object.values(layout.boxes)
       .sort((p, q) => p.y - q.y)
       .map((box) => box.id);
-    expect(order).toEqual(["B", "a", "b"]);
+    expect(order).toEqual(["b", "a", "B"]);
+  });
+});
+
+describe("GRPH-3244 small edits stay small", () => {
+  const along = (layout: CanvasLayout, ids: string[]) =>
+    ids
+      .slice()
+      .sort((p, q) => layout.boxes[p].y - layout.boxes[q].y || layout.boxes[p].x - layout.boxes[q].x);
+
+  it("renaming one box keeps every box in the same order", () => {
+    const before = lay([
+      "flowchart LR",
+      '  subgraph g["G"]',
+      "    b[Beta]",
+      "    a[Alpha]",
+      "    c[Gamma]",
+      "  end",
+      "  a --> b",
+      "  b --> c",
+      "  n[Neighbor]",
+      "  c --> n",
+    ]);
+    const after = lay([
+      "flowchart LR",
+      '  subgraph g["G"]',
+      "    bee[Beta]",
+      "    a[Alpha]",
+      "    c[Gamma]",
+      "  end",
+      "  a --> bee",
+      "  bee --> c",
+      "  n[Neighbor]",
+      "  c --> n",
+    ]);
+    expect(along(before.layout, ["b", "a", "c"]).map((id) => (id === "b" ? "bee" : id))).toEqual(
+      along(after.layout, ["bee", "a", "c"]),
+    );
+    expect(along(before.layout, ["g", "n"])).toEqual(along(after.layout, ["g", "n"]));
+  });
+
+  it("adding one unconnected box keeps the order of the others in their groups", () => {
+    const before = lay([
+      "flowchart LR",
+      '  subgraph g["G"]',
+      "    b[Beta]",
+      "    a[Alpha]",
+      "    c[Gamma]",
+      "  end",
+      '  subgraph h["H"]',
+      "    d[Delta]",
+      "    e[Epsilon]",
+      "  end",
+      "  a --> d",
+    ]);
+    const after = lay([
+      "flowchart LR",
+      '  subgraph g["G"]',
+      "    b[Beta]",
+      "    a[Alpha]",
+      "    extra[Extra]",
+      "    c[Gamma]",
+      "  end",
+      '  subgraph h["H"]',
+      "    d[Delta]",
+      "    e[Epsilon]",
+      "  end",
+      "  a --> d",
+    ]);
+    expect(along(after.layout, ["b", "a", "c"])).toEqual(along(before.layout, ["b", "a", "c"]));
+    expect(along(after.layout, ["d", "e"])).toEqual(along(before.layout, ["d", "e"]));
   });
 });

@@ -26,6 +26,16 @@ export {
 } from "./collapse";
 export { layoutScene, type CanvasLayout, type LaidBox, type LaidConnection } from "./layout";
 export {
+  SHARED_TRACK_COST,
+  TRACK,
+  anySharedTrack,
+  lineEntersBox,
+  boxesOfConnection,
+  lineCrossesBox,
+  pointsFromPath,
+  routeConnections,
+} from "./route";
+export {
   canvasUnchanged,
   compareCanvas,
   type CanvasChange,
