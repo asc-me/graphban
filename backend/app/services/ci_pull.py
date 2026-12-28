@@ -1384,28 +1384,50 @@ def _was_cancelled(jobs: list, run_cancelled: bool = False) -> bool:
     """Whether a run GitHub concluded `failure` was in fact cancelled, by its jobs.
 
     A gate job with `if: always()` still runs after a cancel and fails on what it finds, and
-    that may turn the run's own conclusion into `failure`. Two things say it was cancelled: a
-    cancelled job whose matrix name was never expanded, which only a cancelled run leaves; or
-    cancelled jobs with every failure after them. A failure that came first is a real one,
-    whose siblings fail-fast cancelled, and so is one whose time cannot be compared.
+    that may turn the run's own conclusion into `failure`. So a run with cancelled jobs was
+    cancelled when every failure in it ran after the last of them had ended. A failure that
+    came first, or was already running, is a real one whatever the other jobs are called
+    (GRPH-3232), and so is one whose time cannot be compared. Only when no job carries a time
+    does a name say it: see `_untimed_gate`, whose answer the newer run has to bear out.
 
     A run GitHub itself concluded `cancelled` (`run_cancelled`) is read the same way (GRPH-3230):
     a job that failed before the cancel is a real failure, and a cancel after it does not
     take that back.
     """
-    jobs = [job for job in jobs if isinstance(job, dict)]
-    stopped = [job for job in jobs if _conclusion(job) == "cancelled"]
-    failed = [job for job in jobs
-              if _conclusion(job) in FAIL_CONCLUSIONS and _conclusion(job) != "cancelled"]
+    stopped, failed = _stopped_and_failed(jobs)
     if not stopped:
         return run_cancelled and not failed
-    if any("${{" in _name(job) for job in stopped):
-        return True
-    if not failed:
+    if not failed or _untimed_gate(jobs) is not None:
         return True
     ended = [_parse_time(job.get("completed_at")) for job in stopped]
     broke = [_parse_time(job.get("completed_at")) for job in failed]
-    return None not in ended and None not in broke and min(broke) > max(ended)
+    if None in ended or None in broke or min(broke) <= max(ended):
+        return False
+    # A start time GitHub gave must agree: a job running when the cancel came may end after it.
+    began = [_parse_time(job.get("started_at")) for job in failed if job.get("started_at")]
+    return None not in began and (not began or min(began) >= max(ended))
+
+
+def _stopped_and_failed(jobs: list) -> tuple[list[dict], list[dict]]:
+    jobs = [job for job in jobs if isinstance(job, dict)]
+    return ([job for job in jobs if _conclusion(job) == "cancelled"],
+            [job for job in jobs
+             if _conclusion(job) in FAIL_CONCLUSIONS and _conclusion(job) != "cancelled"])
+
+
+def _untimed_gate(jobs: list) -> str | None:
+    """The one failed job of a cancelled run whose jobs carry no times, or None.
+
+    A matrix name never expanded is left only by a cancelled run, but it does not say that the
+    failed job came after the cancel. With no time to place it, the job is taken for the gate
+    only while the newer run goes on, or once the newer run ran a job of that name (GRPH-3232).
+    """
+    stopped, failed = _stopped_and_failed(jobs)
+    if (len(failed) != 1 or not any("${{" in _name(job) for job in stopped)
+            or any(job.get(key) for job in stopped + failed
+                   for key in ("started_at", "completed_at"))):
+        return None
+    return _name(failed[0])
 
 
 def _replaced_runs(owner: str, repo: str, workflows: list, token: str,
@@ -1428,7 +1450,7 @@ def _replaced_runs(owner: str, repo: str, workflows: list, token: str,
         if held is None or order(run) > order(held):
             newest[run["workflow_id"]] = run
     replaced: list[tuple[dict, dict]] = []
-    newer_ran: dict = {}
+    newer_ran: dict[object, set[str]] = {}
     for run in runs:
         newer = newest[run["workflow_id"]]
         if order(newer) <= order(run) or not _settled(run):
@@ -1445,19 +1467,20 @@ def _replaced_runs(owner: str, repo: str, workflows: list, token: str,
             cancelled = _was_cancelled(jobs or [], _conclusion(run) == "cancelled")
         if cancelled and _settled(newer):
             # A newer run that ran nothing (every job skipped) decides nothing (GRPH-3230).
-            stood = newer_ran.get(newer.get("id"))
-            if stood is None:
-                stood = False
+            ran = newer_ran.get(newer.get("id"))
+            if ran is None:
+                ran = set()
                 if _conclusion(newer) != "skipped" and newer.get("id") is not None:
                     njobs, fault = _fetch_jobs(owner, repo, newer["id"], token)
                     if fault is not None:
                         if not _cannot_read(fault):
                             return [], fault
                     else:
-                        stood = any(isinstance(j, dict) and _conclusion(j) != "skipped"
-                                    for j in njobs or [])
-                newer_ran[newer.get("id")] = stood
-            cancelled = stood
+                        ran = {_name(j) for j in njobs or []
+                               if isinstance(j, dict) and _conclusion(j) != "skipped"}
+                newer_ran[newer.get("id")] = ran
+            gate = _untimed_gate(jobs or [])
+            cancelled = bool(ran) and (gate is None or gate in ran)
         if cancelled:
             replaced.append((run, newer))
     return replaced, None

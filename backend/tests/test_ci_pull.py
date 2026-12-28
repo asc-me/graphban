@@ -3047,3 +3047,89 @@ def test_a_cancelled_run_whose_jobs_cannot_be_read_is_not_green(db, monkeypatch,
     _twice(monkeypatch, route, _attempt(1, conclusion="cancelled"), _attempt(2),
            [_job(1, conclusion="cancelled")], [_job(2)], refuse=("jobs",), status=403)
     assert True not in [pred["passed"] for pred in _pulled(db, item)]
+
+
+# ---- a failure is placed by its time before any job's name is read (GRPH-3232) ---------------
+
+#: The run of the incident, as (name, conclusion, started, ended), times in seconds after
+#: 02:44:00. All 15 cancelled jobs ended at :20 with no runner, some "started" a second later
+#: (which ones was not recorded). The names are ci.yml's, its 15 jobs besides the gate.
+INCIDENT = [
+    ("What changed", "cancelled", 20, 20),
+    ("Refusal ratchet", "cancelled", 21, 20),
+    ("Backend tests (SQLite) (${{ matrix.shard }}/3)", "cancelled", 21, 20),
+    ("Backend every-tool ratchet (SQLite shards merged)", "cancelled", 21, 20),
+    ("Backend tests (Postgres + pgvector) (${{ matrix.shard }}/3)", "cancelled", 21, 20),
+    ("Backend wheel installs (non-editable)", "cancelled", 21, 20),
+    ("Frontend tests + typecheck + build", "cancelled", 21, 20),
+    ("Fleet supervisor tests", "cancelled", 21, 20),
+    ("gbagent project instructions", "cancelled", 21, 20),
+    ("CLI tests", "cancelled", 21, 20),
+    ("Fleet tests (Windows) (${{ matrix.shard }}/3)", "cancelled", 21, 20),
+    ("CLI tests (Windows)", "cancelled", 21, 20),
+    ("Windows shards cover the whole fleet suite", "cancelled", 21, 20),
+    ("Fleet-only shadow selection (advisory)", "cancelled", 21, 20),
+    ("Security scans", "cancelled", 20, 20),
+    ("CI", "failure", 21, 128),
+]
+#: What the newer run rightly skipped: seven jobs by path filter, and the push-only shadow job.
+PATH_SKIPPED = ["Frontend tests + typecheck + build", "Fleet supervisor tests",
+                "gbagent project instructions", "CLI tests",
+                "Fleet tests (Windows) (${{ matrix.shard }}/3)", "CLI tests (Windows)",
+                "Windows shards cover the whole fleet suite",
+                "Fleet-only shadow selection (advisory)"]
+INCIDENT_RERUN = ["What changed", "Refusal ratchet", "Backend tests (SQLite) (1/3)",
+                  "Backend tests (Postgres + pgvector) (1/3)", "Security scans", "CI"]
+
+MATRIX = "Backend (${{ matrix.shard }}/3)"
+#: A real failure and a matrix that never expanded. None of these may read as green.
+UNIT_FAILED = {
+    "before the cancel": [("Unit", "failure", 1, 5), ("Lint", "cancelled", 1, 9),
+                          (MATRIX, "cancelled", 10, 9)],
+    "before, with a gate after": [("Unit", "failure", 1, 5), (MATRIX, "cancelled", 10, 9),
+                                  ("CI", "failure", 10, 12)],
+    "running when the cancel came": [("Unit", "failure", 1, 11), (MATRIX, "cancelled", 10, 9)],
+    "no times": [("Unit", "failure"), (MATRIX, "cancelled")],
+    "no times, with a gate": [("Unit", "failure"), (MATRIX, "cancelled"), ("CI", "failure")],
+    "cancel not timed": [("Unit", "failure", 1, 5), (MATRIX, "cancelled")],
+    "failure not timed": [("Unit", "failure"), (MATRIX, "cancelled", 10, 9)],
+}
+
+
+def _timed_jobs(run_id, rows):
+    out = []
+    for name, conclusion, *times in rows:
+        job = _job(run_id, conclusion=conclusion, name=name)
+        for key, at in zip(("started_at", "completed_at"), times):
+            job[key] = f"2026-12-28T02:{44 + at // 60}:{at % 60:02d}Z"
+        out.append(job)
+    return out
+
+
+@ROUTES
+@pytest.mark.parametrize("old_conclusion", ["cancelled", "failure"])
+@pytest.mark.parametrize("shape", list(UNIT_FAILED))
+def test_a_real_failure_beside_an_unexpanded_matrix_job_is_not_green(
+        db, monkeypatch, route, old_conclusion, shape):
+    item = _item(db, head=_sha(f"unexpanded-{route}-{old_conclusion}-{shape}"))
+    _twice(monkeypatch, route, _attempt(1, conclusion=old_conclusion), _attempt(2),
+           _timed_jobs(1, UNIT_FAILED[shape]), [_skipped("Unit"), _job(2, name="Lint"), _job(2)])
+    [pred] = _pulled(db, item)
+    assert pred["passed"] is False
+    assert "Unit (failure)" in pred["detail"]
+
+
+@ROUTES
+@pytest.mark.parametrize("old_conclusion", ["cancelled", "failure"])
+@pytest.mark.parametrize("newer", ["success", None], ids=["passed", "going"])
+def test_the_incident_waits_for_the_newer_run_and_is_green_when_it_passes(
+        db, monkeypatch, route, old_conclusion, newer):
+    item = _item(db, head=_sha(f"incident-{route}-{old_conclusion}-{newer}"))
+    status = "completed" if newer else "in_progress"
+    _twice(monkeypatch, route, _attempt(1, conclusion=old_conclusion),
+           _attempt(2, status=status, conclusion=newer), _timed_jobs(1, INCIDENT),
+           [_skipped(n) for n in PATH_SKIPPED] + [_job(2, name=n) for n in INCIDENT_RERUN[:-1]]
+           + [_job(2, status=status, conclusion=newer)])
+    assert [pred["passed"] for pred in _pulled(db, item)] == ([True] if newer else [])
+    if not newer:
+        assert "still running" in _refusal(db, item)

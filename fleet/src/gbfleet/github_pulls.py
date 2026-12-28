@@ -230,46 +230,66 @@ def _was_cancelled(wf_run: dict, checks: list[dict]) -> bool:
     that job ends, and a gate that ends `failure` may turn the conclusion into a failure. So
     the run's jobs are read too, whatever the run's status:
 
-    - a cancelled job still carrying its unexpanded matrix name: only a cancelled run stops a
-      matrix before it is expanded;
-    - cancelled jobs, and no job that failed before the cancel. A job that failed first is
-      fail-fast stopping its siblings, and that run failed. A failed job that started only
-      after the last cancelled job ended is the gate reading the cancel. A failed job with no
-      start time counts as having failed first. A job stopped by its own time limit reads the
-      same as a cancel here; the newer run of the workflow then decides, as a re-run does.
+    - cancelled jobs, and no job that failed before the cancel. A job that failed first is a
+      real failure whatever the other jobs are called (GRPH-3232), and that run failed. A
+      failed job that started only after the last cancelled job ended is the gate reading the
+      cancel. A failed job with a time missing counts as having failed first. A job stopped by
+      its own time limit reads the same as a cancel here; the newer run of the workflow then
+      decides, as a re-run does;
+    - when no job carries a time, a cancelled job still carrying its unexpanded matrix name:
+      see `_untimed_gate`, whose answer the newer run has to bear out.
     """
-    from . import propose
     run_cancelled = (str(wf_run.get("status") or "").lower() == "completed"
                      and str(wf_run.get("conclusion") or "").lower() == "cancelled")
-    cancelled = [c for c in checks if c["conclusion"] == "CANCELLED"]
-    settled = propose._PASSING | propose._RUNNING | {"CANCELLED"}
-    failed = [c for c in checks if propose._check_verdict(c) not in settled]
-    if any("${{" in c["name"] for c in cancelled):
-        return True
+    cancelled, failed = _cancelled_and_failed(checks)
     # GRPH-3230: a run concluded `cancelled` is read by its jobs too; a job that failed
     # before the cancel is a real failure the cancel does not take back.
     if not cancelled:
         return run_cancelled and not failed
-    if not failed:
+    if not failed or _untimed_gate(checks) is not None:
         return True
     ended = [_when(c.get("completedAt")) for c in cancelled]
     began = [_when(c.get("startedAt")) for c in failed]
-    if None in ended or None in began:
+    broke = [_when(c.get("completedAt")) for c in failed]
+    if None in ended or None in began or None in broke:
         return False
-    return min(began) >= max(ended)
+    return min(began) >= max(ended) and min(broke) > max(ended)
 
 
-def _newer_ran(last: dict, own: list[dict]) -> bool:
+def _cancelled_and_failed(checks: list[dict]) -> tuple[list[dict], list[dict]]:
+    from . import propose
+    settled = propose._PASSING | propose._RUNNING | {"CANCELLED"}
+    return ([c for c in checks if c["conclusion"] == "CANCELLED"],
+            [c for c in checks if propose._check_verdict(c) not in settled])
+
+
+def _untimed_gate(checks: list[dict]) -> str | None:
+    """The one failed job of a cancelled run whose jobs carry no times, or None.
+
+    A matrix name never expanded is left only by a cancelled run, but it does not say that the
+    failed job came after the cancel. With no time to place it, the job is taken for the gate
+    only while the newer run goes on, or once the newer run ran a job of that name (GRPH-3232).
+    """
+    cancelled, failed = _cancelled_and_failed(checks)
+    if (len(failed) != 1 or not any("${{" in c["name"] for c in cancelled)
+            or any(c.get(key) for c in cancelled + failed
+                   for key in ("startedAt", "completedAt"))):
+        return None
+    return failed[0]["name"]
+
+
+def _newer_ran(last: dict, own: list[dict], gate: str | None = None) -> bool:
     """False when the newer run is over and ran nothing: it cannot stand in for an older run.
 
     GRPH-3230: a run whose jobs were all skipped says nothing about the head. A run still
-    going stands in (the head is pending).
+    going stands in (the head is pending). `gate` is a job it must have run (GRPH-3232).
     """
     if str(last.get("status") or "").lower() != "completed":
         return True
     if str(last.get("conclusion") or "").lower() == "skipped":
         return False
-    return any(str(c.get("conclusion") or "").upper() != "SKIPPED" for c in own)
+    ran = {c["name"] for c in own if str(c.get("conclusion") or "").upper() != "SKIPPED"}
+    return bool(ran) and (gate is None or gate in ran)
 
 
 def _without_replaced_runs(checks: list[dict], wf_runs: list[dict]) -> list[dict]:
@@ -296,7 +316,8 @@ def _without_replaced_runs(checks: list[dict], wf_runs: list[dict]) -> list[dict
         last = newest[r.get("workflow_id")]
         if (r["id"] != last["id"] and r["id"] in by_run
                 and _was_cancelled(r, by_run[r["id"]])
-                and _newer_ran(last, by_run.get(last["id"], []))):
+                and _newer_ran(last, by_run.get(last["id"], []),
+                               _untimed_gate(by_run[r["id"]]))):
             replaced.add(r["id"])
             deciding[last["id"]] = last
     out = [c for c in checks if _run_id(c) not in replaced]
