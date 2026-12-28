@@ -912,3 +912,68 @@ def test_watch_starts_again_only_for_a_question_still_wanted_after_its_child_exi
 def test_watch_passes_search_from_the_standards_switch(tmp_path, standards, expected):
     calls = _watch_rulings(tmp_path, FakeServer(standards=standards))
     assert len(calls) == 1 and calls[0][1].get("search") is expected
+
+
+def test_the_ruling_watcher_command_starts_its_child_through_the_real_watch(tmp_path,
+                                                                           monkeypatch):
+    """GRPH-3222: nothing is stubbed between `gbfleet until --on ruling-wanted` and the child:
+    the real `watch()` calls the command's own `start`, and the project's standards switch
+    reaches the child's prompt. Sabotage: drop `**kw` from the lambda `watch()` wraps `start`
+    in and the command raises a TypeError; accept it there and do not pass it on, and the
+    child's prompt says nothing about searching.
+
+    No try is asserted: a child that has already exited when `watch()` first looks gets no
+    second turn, so whether this run records one is down to how fast the child exits."""
+    import functools
+
+    import httpx
+
+    from gbfleet import cli
+    from gbfleet import service as service_mod
+
+    started: list[str] = []
+    prompt = tmp_path / "prompt.txt"
+
+    def tool(payload: dict, id_: int) -> httpx.Response:
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": id_, "result": {
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+            "structuredContent": payload}})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content) if request.content else {}
+        if path == "/api/fleet/spend-limits":
+            return httpx.Response(200, json={"deployment": None, "org": None})
+        if path == "/api/fleet/watchers/paused":
+            return httpx.Response(200, json={"paused": []})
+        if path == "/api/fleet/keys":
+            started.append(body["question"])
+            return httpx.Response(201, json={
+                "plaintext": ARBITER_KEY, "role": "worker", "roles": [],
+                "arbiter_seat": body["arbiter_seat"], "question": body["question"]})
+        if path == "/api/projects/core/arbiter":
+            # Wanted until its key is minted, so only one child is ever started.
+            return httpx.Response(200, json={"on": True, "standards": True, "wanted": [
+                {"id": "GRPH-9", "question_version": "v1", "tries": []}] if not started else []})
+        if path == "/api/projects/core/arbiter/tries":
+            return httpx.Response(201, json={"wait": "GRPH-9", "try": body,
+                                             "left_to_person": None})
+        if body.get("method") == "tools/call":
+            if body["params"]["name"] == "register_agent":
+                return tool({"agent_id": "GRPH-A1", "tools_off_limits": []}, body["id"])
+            return tool({"enrolment_code": "SEAT-1", "seat_id": "s1"}, body["id"])
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
+
+    monkeypatch.setattr(cli, "Graphban", functools.partial(
+        client_mod.Graphban, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(watcher, "state_dir", lambda on: tmp_path / "state")
+    monkeypatch.setenv(watcher.WATCHER_KEY_ENV, WATCHER_KEY)
+    monkeypatch.setenv(service_mod.SERVICE_EVERY_ENV, "1")
+    child = "import sys; open(sys.argv[1], 'w', encoding='utf-8').write(sys.argv[2])"
+
+    rc = cli.main(["until", "--on", "ruling-wanted", "--project", "core", "--adapter",
+                   "claude:opus", "--server", "http://gb.invalid", "--repo", str(tmp_path),
+                   "--", sys.executable, "-c", child, str(prompt), "{prompt}"])
+
+    assert rc == 0 and started == ["GRPH-9"]
+    assert watcher.ARBITER_SEARCH_PROMPT in prompt.read_text(encoding="utf-8")
