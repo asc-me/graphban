@@ -1561,3 +1561,59 @@ def test_reference_view_carries_the_spec_lifecycle_state_and_number(db, pid):
     view = specs_svc.reference_view(db, pid, draft["id"])
     assert view["status"] == docs.DRAFT and view["spec_version"] == "1.1"
     assert view["prd_id"] == later.id
+
+
+def test_reapproval_after_rebaseline_without_relinking_leaves_the_locked_spec_alone(db, pid):
+    """A rebaseline that does not touch the spec re-approves. Leftover drafts from the
+    lock that produced 1.0 are history, not a stale base against that same 1.0."""
+    prd, locked = _locked_at_1_0(db, pid)
+    before = [(r.id, r.status, r.spec_major, r.spec_minor, r.content_hash, r.prd_id)
+              for r in _history(db, pid, "auth-flow")]
+    assert before[0][1] == docs.DRAFT
+    prd_svc.request_rebaseline(db, prd, reason_type="learning",
+                               reason="x", requested_by=PERSON)
+    approve(db, prd)
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    after = [(r.id, r.status, r.spec_major, r.spec_minor, r.content_hash, r.prd_id)
+             for r in _history(db, pid, "auth-flow")]
+    assert after == before
+    db.refresh(locked)
+    assert locked.status == docs.LOCKED and (locked.spec_major, locked.spec_minor) == (1, 0)
+
+
+def test_reapproval_after_locking_2_0_does_not_hold_the_draft_that_produced_it(db, pid):
+    """A PRD that went 1.0 -> 2.0 re-approves without relinking: its leftover 1.1 is
+    history against its own 2.0, not a stale draft of 1.0."""
+    _locked_at_1_0(db, pid)
+    prd = prd_svc.create_prd(db, title="Next change", project_id=pid, body=BODY)
+    draft = _save_draft(db, pid, prd, "## Flow\nchange one", base="1.0")
+    assert draft["spec_version"] == "1.1"
+    approve(db, prd)
+    newest = _history(db, pid, "auth-flow")[-1]
+    assert newest.status == docs.LOCKED and (newest.spec_major, newest.spec_minor) == (2, 0)
+    before = [(r.id, r.status, r.spec_major, r.spec_minor) for r in _history(db, pid, "auth-flow")]
+    prd_svc.request_rebaseline(db, prd, reason_type="learning",
+                               reason="x", requested_by=PERSON)
+    approve(db, prd)
+    assert prd_svc.get_prd(db, prd.id).status == "approved"
+    after = [(r.id, r.status, r.spec_major, r.spec_minor) for r in _history(db, pid, "auth-flow")]
+    assert after == before
+
+
+def test_closing_after_lock_does_not_turn_prelock_drafts_into_ideas(db, pid):
+    """Close releases live drafts only. Pre-lock leftover DRAFT rows stay DRAFT, so
+    locked history is not rewritten into ideas."""
+    prd, locked = _locked_at_1_0(db, pid)
+    before = [(r.id, r.status, r.prd_id, r.spec_major, r.spec_minor)
+              for r in _history(db, pid, "auth-flow")]
+    dropped = [{"section": t, "disposition": "deferred", "reason": "not built"}
+               for t in prd_svc.dropped_intent(db, prd)]
+    prd_svc.close_prd(db, prd, dispositions=dropped, closed_by=PERSON)
+    assert prd.status == "closed"
+    after = [(r.id, r.status, r.prd_id, r.spec_major, r.spec_minor)
+             for r in _history(db, pid, "auth-flow")]
+    assert after == before
+    db.refresh(locked)
+    assert locked.status == docs.LOCKED
+    leftover = _history(db, pid, "auth-flow")[0]
+    assert leftover.status == docs.DRAFT and leftover.prd_id == prd.id

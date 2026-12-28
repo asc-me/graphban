@@ -573,7 +573,7 @@ def link_spec(
     if not rows:
         raise errors.NotFound(f"system spec not found: {slug}")
     current = rows[-1]
-    own = [r for r in rows if r.status == DRAFT and r.prd_id == prd.id]
+    own = _own_live_drafts(rows, prd.id)
     locked = [r for r in rows if r.status == LOCKED]
     if own and (not locked
                 or _version_key(own[-1].spec_base) >= _version_key(spec_label(locked[-1]))):
@@ -604,8 +604,13 @@ def unlink_spec(db: Session, *, project_id: str, slug: str, commit: bool = True)
         raise errors.Validation(
             f"{slug} is locked at {spec_label(current)}",
             hint="a locked version stays; unlinking is for a draft")
+    newest_lock = next((r for r in reversed(rows) if r.status == LOCKED), None)
     for row in rows:
         if row.status == LOCKED:
+            continue
+        # Drafts older than a lock are history (GRPH-3261): lock_prd_drafts leaves
+        # them DRAFT, and rewriting them to IDEA would change a locked spec's past.
+        if newest_lock is not None and row.version <= newest_lock.version:
             continue
         row.prd_id = None
         row.status = IDEA
@@ -639,7 +644,7 @@ def put_draft(
             raise errors.Validation("body is empty", hint="a draft needs text")
     prd = _draft_prd(db, project_id, prd_id)
     current = rows[-1] if rows else None
-    own = [r for r in rows if r.status == DRAFT and r.prd_id == prd.id]
+    own = _own_live_drafts(rows, prd.id)
     own_latest = own[-1] if own else None
     locked_label = _approved_base(db, project_id, slug)
     if own_latest is not None and (not base or base == spec_label(own_latest)):
@@ -702,10 +707,26 @@ def put_draft(
     return to_dict(doc)
 
 
+def _own_live_drafts(rows: list[Document], prd_id: str) -> list[Document]:
+    """This PRD's drafts that its own lock has not superseded.
+
+    `lock_prd_drafts` writes a new LOCKED row and leaves the drafts it locked as DRAFT.
+    Those leftover rows are history: they are older than a LOCKED row this PRD produced.
+    A later draft this PRD opens after that lock is live.
+    """
+    drafts = [r for r in rows if r.status == DRAFT and r.prd_id == prd_id]
+    own_locks = [r for r in rows if r.status == LOCKED and r.prd_id == prd_id]
+    if not own_locks:
+        return drafts
+    return [r for r in drafts if r.version > own_locks[-1].version]
+
+
 def _owned_draft_slugs(db: Session, prd: Prd) -> list[str]:
-    return sorted({r.slug for r in db.scalars(select(Document).where(
+    slugs = sorted({r.slug for r in db.scalars(select(Document).where(
         Document.project_id == prd.project_id, Document.kind == SYSTEM_SPEC,
         Document.prd_id == prd.id, Document.status == DRAFT))})
+    return [slug for slug in slugs
+            if _own_live_drafts(_spec_rows(db, prd.project_id, slug), prd.id)]
 
 
 def unlockable_drafts(db: Session, prd: Prd | None) -> list[str]:
@@ -718,13 +739,20 @@ def unlockable_drafts(db: Session, prd: Prd | None) -> list[str]:
     holds on it and names it, because approving past it would leave the spec an unlocked
     draft. Another PRD's draft from the same approved base is legitimate: this PRD locks
     its own.
+
+    Drafts this PRD's own lock already superseded are history and are not held: a
+    rebaseline that leaves the spec alone re-approves, as it did when a newest LOCKED
+    row meant leftover drafts were skipped.
     """
     if prd is None:
         return []
     out = []
     for slug in _owned_draft_slugs(db, prd):
         rows = _spec_rows(db, prd.project_id, slug)
-        mine = [r for r in rows if r.status == DRAFT and r.prd_id == prd.id][-1]
+        live = _own_live_drafts(rows, prd.id)
+        if not live:
+            continue
+        mine = live[-1]
         locked = [r for r in rows if r.status == LOCKED]
         if locked and _version_key(mine.spec_base) < _version_key(spec_label(locked[-1])):
             newest = spec_label(locked[-1])
@@ -776,7 +804,10 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
     locked = []
     for slug in _owned_draft_slugs(db, prd):
         rows = _spec_rows(db, prd.project_id, slug)
-        current = [r for r in rows if r.status == DRAFT and r.prd_id == prd.id][-1]
+        live = _own_live_drafts(rows, prd.id)
+        if not live:
+            continue
+        current = live[-1]
         base_label = current.spec_base
         base_row = next(
             (r for r in rows if r.status == LOCKED and spec_label(r) == base_label), None)
@@ -839,11 +870,10 @@ def release_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> int:
     """
     n = 0
     for slug in _owned_draft_slugs(db, prd):
-        for row in _spec_rows(db, prd.project_id, slug):
-            if row.status == DRAFT and row.prd_id == prd.id:
-                row.prd_id = None
-                row.status = IDEA
-                row.spec_base = ""
+        for row in _own_live_drafts(_spec_rows(db, prd.project_id, slug), prd.id):
+            row.prd_id = None
+            row.status = IDEA
+            row.spec_base = ""
         n += 1
     _settle(db, commit)
     return n
