@@ -18,6 +18,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import logging
+import threading
 
 from sqlalchemy import delete, select, text as sql_text
 from sqlalchemy.orm import Session
@@ -107,6 +108,12 @@ def _inferred(db: Session, items: list[Item], project_id: str | None) -> dict[st
 
 _side_engine = None
 
+#: The most prediction stores one worker holds a side connection for at once (GRPH-3231). Each
+#: is a connection outside the pool, on top of the pooled one its caller holds, so unbounded a
+#: busy worker could double its connections and push Postgres past `max_connections`.
+MAX_STORES_AT_ONCE = 2
+_stores = threading.BoundedSemaphore(MAX_STORES_AT_ONCE)
+
 
 def _side_session() -> Session:
     """A session on a connection of its own, outside the app's pool (GRPH-3221).
@@ -133,7 +140,21 @@ def _remember(project_id: str, rows: list[dict]) -> None:
     Its own session because clustering is a read: committing the caller's would publish whatever
     it has half done and expire every item it loaded. Never raises and never waits long, for a
     lock or for a connection (`_side_session`): a prediction that was not stored is only
-    computed again."""
+    computed again. At most `MAX_STORES_AT_ONCE` run at once in one worker; one over that
+    bound is skipped at once."""
+    if not _stores.acquire(blocking=False):
+        # Skipped, not queued: the request does not wait on a cache write, and the
+        # prediction is only computed again on the next call.
+        logger.info("touch-area predictions not stored for %s: %d stores already open",
+                    project_id, MAX_STORES_AT_ONCE)
+        return
+    try:
+        _store(project_id, rows)
+    finally:
+        _stores.release()
+
+
+def _store(project_id: str, rows: list[dict]) -> None:
     if settings.is_sqlite:
         from sqlalchemy.dialects.sqlite import insert
     else:
