@@ -441,7 +441,7 @@ export function ReferenceReaderView() {
         <span data-testid="reference-note">
           {!spec ? "Read-only. A reference document is context for a spec and is never the spec."
             : state === "draft" ? `Draft${doc.prd_id ? ` of ${doc.prd_id}` : ""}. Locks when its PRD is approved.`
-            : locked ? "Locked. Describes the system as it is today; a later PRD opens a new draft from it."
+            : locked ? "Locked. Approved text that does not change; a later PRD opens a new draft from it."
             : "Idea. Agents never build from an idea."}
         </span>
         {newest && newest.id !== doc.id && (

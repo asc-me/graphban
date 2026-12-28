@@ -39,6 +39,12 @@ PRD's approval, naming both versions. A draft identical to its base locks no new
 the approval records the PRD as relying on the base (`prd_specs`, read by `specs_for_prd`).
 A cited idea is never linked, so citing neither locks it nor records reliance.
 
+Above an approved version each PRD has its own line of drafts, and a withdrawn PRD leaves
+its drafts as ideas. A write for one PRD never changes another PRD's rows or anything at or
+before a locked version: linking takes only the idea rows above the newest lock, unlinking
+names its PRD, and approval locks the PRD's own newest draft whatever else sits above it.
+A draft an approval already settled (it was locked, or it matched its base) is history.
+
 The Stack map is a generated spec with the reserved slug `stack` (GRPH-3280, P156). Nobody
 edits it: `put_document` refuses that slug. `get_document` with slug `stack` returns the
 current Markdown export, including the gap lines an unmapped or stale map states at the top.
@@ -343,14 +349,16 @@ def put_idea(
         raise errors.Validation("body is empty", hint="an idea needs text")
     digest = content_hash(body)
     identity = spec_text_hash(body)
-    rows = list(db.scalars(select(Document).where(
-        Document.project_id == project_id, Document.kind == SYSTEM_SPEC,
-        Document.slug == slug).order_by(Document.version)))
-    current = rows[-1] if rows else None
+    rows = _spec_rows(db, project_id, slug)
+    # The idea a save continues is the spec's newest idea above its newest locked
+    # version (GRPH-3261) — also when a PRD's draft of the same spec was saved after it.
+    ideas = _idea_rows(rows)
+    current = ideas[-1] if ideas else (rows[-1] if rows else None)
     if current is not None and current.prd_id:
         raise errors.Validation(
             f"{slug} is linked to a PRD",
-            hint="an idea has no PRD; unlink it before editing it as an idea")
+            hint=f"{spec_label(current)} is a draft of {current.prd_id}, not an idea; "
+                 "save it as that PRD's draft, or unlink it from the PRD first")
     if current is not None and current.status == LOCKED:
         raise errors.Validation(
             f"{slug} is locked at {spec_label(current)}",
@@ -363,10 +371,13 @@ def put_idea(
             current.title = title
             db.commit()
         return to_dict(current)
-    nxt = (current.version + 1) if current else 1
+    # The number continues the idea's own series (GRPH-3261): an idea left by a withdrawn
+    # 2.1 is edited as 2.2, never back at 0.x. Minors are never reused across the spec.
+    major = current.spec_major if current else 0
     doc = Document(
         id=new_id(), project_id=project_id, kind=SYSTEM_SPEC, title=title, slug=slug,
-        screen=slug, prd_id=None, version=nxt, spec_major=0, spec_minor=nxt,
+        screen=slug, prd_id=None, version=(rows[-1].version + 1) if rows else 1,
+        spec_major=major, spec_minor=_next_minor(rows, major),
         spec_base="", status=IDEA, content_hash=digest, spec_text_hash=identity,
         governing=False, created_by=created_by)
     _chunk(doc, body)
@@ -450,10 +461,32 @@ def _spec_rows(db: Session, project_id: str, slug: str) -> list[Document]:
         Document.slug == slug).order_by(Document.version)))
 
 
-def _approved_base(db: Session, project_id: str, slug: str) -> str:
-    """Newest locked `major.minor` of this slug, or empty when none is locked."""
-    locked = [r for r in _spec_rows(db, project_id, slug) if r.status == LOCKED]
-    return spec_label(locked[-1]) if locked else ""
+def _newest_lock(rows: list[Document]) -> Document | None:
+    """The newest locked version among a slug's rows, or None when none is locked."""
+    return next((r for r in reversed(rows) if r.status == LOCKED), None)
+
+
+def _idea_rows(rows: list[Document]) -> list[Document]:
+    """A spec's idea: its rows that are ideas now and are newer than the newest locked
+    version, oldest first. An idea at or before a lock is the locked spec's past."""
+    lock = _newest_lock(rows)
+    return [r for r in rows if r.status == IDEA and not r.prd_id
+            and (lock is None or r.version > lock.version)]
+
+
+def _stale(draft: Document, lock: Document | None) -> bool:
+    """A draft whose base is older than the newest approved version."""
+    return lock is not None and _version_key(draft.spec_base) < _version_key(spec_label(lock))
+
+
+def _is_prd(db: Session, project_id: str, ref: str | None, prd: Prd) -> bool:
+    """Whether `ref` names `prd` under any reference `get_prd` takes."""
+    if not ref:
+        return False
+    if ref == prd.id:
+        return True
+    other = prd_svc.get_prd(db, ref, project_ids=[project_id])
+    return other is not None and other.id == prd.id
 
 
 def _draft_prd(db: Session, project_id: str, prd_id: str) -> Prd:
@@ -480,32 +513,24 @@ def _draft_prd(db: Session, project_id: str, prd_id: str) -> Prd:
     return prd
 
 
-def _link_rows(db: Session, project_id: str, slug: str, prd: Prd) -> Document:
-    """Mark every unlocked version of `slug` as this PRD's draft. Does not commit."""
-    rows = _spec_rows(db, project_id, slug)
-    if not rows:
-        raise errors.NotFound(f"system spec not found: {slug}")
-    current = rows[-1]
-    if current.status == LOCKED:
-        raise errors.Validation(
-            f"{slug} is locked at {spec_label(current)}",
-            hint="a later PRD opens a new draft from the locked version")
-    if current.status not in (IDEA, DRAFT):
-        raise errors.Validation(f"{slug} is {current.status}, not an idea or a draft")
-    if current.prd_id and current.prd_id != prd.id:
-        raise errors.Validation(
-            f"{slug} belongs to {current.prd_id}",
-            hint="a draft belongs to one PRD at a time")
-    base = current.spec_base or _approved_base(db, project_id, slug)
-    for row in rows:
-        if row.status == LOCKED:
-            continue
+def _adopt_ideas(rows: list[Document], prd: Prd) -> Document:
+    """Link a spec's idea to this PRD: its idea rows become this PRD's drafts, with
+    text, number and history unchanged. Returns the newest. Does not commit.
+
+    Only `_idea_rows` (GRPH-3261): rows that are ideas now and are newer than the newest
+    locked version, which is the base the draft has from here on. A row another PRD owns
+    is that PRD's draft or its history, and a row at or before a lock is the locked
+    spec's past: neither is touched, whoever links.
+    """
+    lock = _newest_lock(rows)
+    ideas = _idea_rows(rows)
+    for row in ideas:
         row.prd_id = prd.id
         row.status = DRAFT
-        row.spec_base = base
+        row.spec_base = spec_label(lock) if lock is not None else ""
         if row.spec_minor == 0 and row.version:
             row.spec_major, row.spec_minor = 0, row.version
-    return current
+    return ideas[-1]
 
 
 def _settle(db: Session, commit: bool) -> None:
@@ -515,32 +540,38 @@ def _settle(db: Session, commit: bool) -> None:
         db.flush()
 
 
+def _draft_source(db: Session, prd: Prd, slug: str, rows: list[Document]) -> Document:
+    """The locked version a PRD with no draft to continue opens its draft from: the
+    newest one. With none locked, the spec is another PRD's first draft and is refused:
+    a draft belongs to one PRD at a time, and a second PRD drafts from an approved
+    version."""
+    top = rows[-1]
+    if top.status == DRAFT and top.prd_id != prd.id \
+            and _is_prd(db, prd.project_id, top.prd_id, prd):
+        raise errors.Validation(
+            f"{slug} belongs to {top.prd_id}",
+            hint="unlink the spec from this PRD, then link it to this PRD again")
+    lock = _newest_lock(rows)
+    if lock is None:
+        if top.status != DRAFT:
+            raise errors.Validation(f"{slug} is {top.status}, not an idea or a draft")
+        raise errors.Validation(
+            f"{slug} belongs to {top.prd_id}",
+            hint="a draft belongs to one PRD at a time; a second PRD drafts "
+                 "from an approved version")
+    return lock
+
+
 def _open_draft(
-    db: Session, prd: Prd, slug: str, rows: list[Document], *, source: Document | None,
+    db: Session, prd: Prd, slug: str, rows: list[Document], *, source: Document,
     body: str, title: str, created_by: str,
 ) -> Document:
-    """A new draft from the newest locked version (GRPH-3261): the next change on an
+    """A new draft from the locked version `source` (GRPH-3261): the next change on an
     approved spec, a second PRD drafting from the same base, or a stale draft brought up
-    to date. Never touches another PRD's rows. Does not commit.
+    to date. A new row: never touches another PRD's rows. Does not commit.
 
-    `source` is the locked version to draft from; None resolves it from the rows, and a
-    foreign draft with no approved base to draft from is refused. An empty body copies
-    the source's text (a link with no edit yet).
+    An empty body copies the source's text (a link with no edit yet).
     """
-    if source is None:
-        current = rows[-1]
-        other = prd_svc.get_prd(db, current.prd_id, project_ids=[prd.project_id]) \
-            if current.prd_id else None
-        if other is not None and other.id == prd.id:
-            raise errors.Validation(
-                f"{slug} belongs to {current.prd_id}",
-                hint="unlink the spec, then link it to this PRD again")
-        source = next((r for r in reversed(rows) if r.status == LOCKED), None)
-        if source is None:
-            raise errors.Validation(
-                f"{slug} belongs to {current.prd_id}",
-                hint="a draft belongs to one PRD at a time; a second PRD drafts "
-                     "from an approved version")
     text = body if (body or "").strip() else body_text(source)
     doc = Document(
         id=new_id(), project_id=prd.project_id, kind=SYSTEM_SPEC,
@@ -564,59 +595,65 @@ def link_spec(
 ) -> dict:
     """Link an idea to a PRD: it becomes a draft and keeps text, number and history.
 
-    A locked spec, or one another PRD is drafting, opens a new draft from the newest
-    approved version instead (GRPH-3261): the next change, or a second PRD's draft.
+    A PRD that already holds an up-to-date draft keeps it: an idea another PRD left is
+    not taken in its place. A spec with no idea — locked, or one another PRD is drafting
+    — opens a new draft from the newest approved version instead (GRPH-3261): the next
+    change, a second PRD's draft, or a stale draft brought up to date.
     """
     slug = _spec_slug(slug)
     prd = _draft_prd(db, project_id, prd_id)
     rows = _spec_rows(db, project_id, slug)
     if not rows:
         raise errors.NotFound(f"system spec not found: {slug}")
-    current = rows[-1]
-    own = _own_live_drafts(rows, prd.id)
-    locked = [r for r in rows if r.status == LOCKED]
-    if own and (not locked
-                or _version_key(own[-1].spec_base) >= _version_key(spec_label(locked[-1]))):
-        current = own[-1]
-    elif current.status == IDEA:
-        current = _link_rows(db, project_id, slug, prd)
-    elif current.status in (LOCKED, DRAFT):
-        current = _open_draft(
-            db, prd, slug, rows, source=current if current.status == LOCKED else None,
-            body="", title="", created_by=created_by)
+    live = _own_live_drafts(db, rows, prd)
+    if live and not _stale(live[-1], _newest_lock(rows)):
+        current = live[-1]
+    elif _idea_rows(rows):
+        current = _adopt_ideas(rows, prd)
     else:
-        raise errors.Validation(f"{slug} is {current.status}, not an idea or a draft")
+        current = _open_draft(
+            db, prd, slug, rows, source=_draft_source(db, prd, slug, rows),
+            body="", title="", created_by=created_by)
     _settle(db, commit)
     return to_dict(current)
 
 
-def unlink_spec(db: Session, *, project_id: str, slug: str, commit: bool = True) -> dict:
-    """Unlink a draft: it is an idea again, with text, number and history unchanged.
+def unlink_spec(
+    db: Session, *, project_id: str, slug: str, prd_id: str, commit: bool = True,
+) -> dict:
+    """Unlink one PRD's draft of a spec: it is an idea again, with text, number and
+    history unchanged.
 
-    `commit=False` flushes and leaves the transaction to the caller.
+    Only the named PRD's drafts (GRPH-3261): another PRD drafting the same spec keeps
+    its own. Drafts an approval already settled, and locked versions, are history and
+    stay as they are. `commit=False` flushes and leaves the transaction to the caller.
     """
     slug = (slug or "").strip()
     rows = _spec_rows(db, project_id, slug)
     if not rows:
         raise errors.NotFound(f"system spec not found: {slug}")
-    current = rows[-1]
-    if current.status == LOCKED:
+    if not prd_id:
         raise errors.Validation(
-            f"{slug} is locked at {spec_label(current)}",
-            hint="a locked version stays; unlinking is for a draft")
-    newest_lock = next((r for r in reversed(rows) if r.status == LOCKED), None)
-    for row in rows:
-        if row.status == LOCKED:
-            continue
-        # Drafts older than a lock are history (GRPH-3261): lock_prd_drafts leaves
-        # them DRAFT, and rewriting them to IDEA would change a locked spec's past.
-        if newest_lock is not None and row.version <= newest_lock.version:
-            continue
+            "unlinking names a PRD",
+            hint="a spec can hold drafts of several PRDs; pass the prd_id to unlink")
+    prd = prd_svc.get_prd(db, prd_id, project_ids=[project_id])
+    if prd is None or prd.project_id != project_id:
+        raise errors.NotFound(f"prd not found in this project: {prd_id}")
+    settled = _settled_through(db, rows, prd)
+    # A row stored under another reference to this PRD (its number, another casing) is
+    # this PRD's draft too, and unlinking is how it is put right.
+    mine = [r for r in rows if r.status == DRAFT and r.version > settled
+            and _is_prd(db, project_id, r.prd_id, prd)]
+    if not mine:
+        raise errors.Validation(
+            f"{slug} has no draft of {prd.id}",
+            hint="unlinking is for a draft the PRD holds; a locked version stays")
+    for row in mine:
         row.prd_id = None
         row.status = IDEA
         row.spec_base = ""
     _settle(db, commit)
-    return to_dict(current)
+    return to_dict(mine[-1])
 
 
 def put_draft(
@@ -627,9 +664,10 @@ def put_draft(
     or open a draft from the newest locked version (GRPH-3261).
 
     One transaction: the link and the new version land together or not at all. `base`
-    names the `major.minor` the save was edited from: this PRD's newest draft, or the
-    approved version a new draft opens from. A stale base is refused naming the newer
-    version, so a second editor never overwrites the first.
+    names the `major.minor` the save was edited from: this PRD's newest draft, the idea
+    it links, or the approved version a new draft opens from. A stale base is refused
+    naming the newer version, so a second editor never overwrites the first — whatever
+    another PRD has saved above this PRD's draft.
     """
     if not created_by:
         raise errors.Validation("a draft needs a writer")
@@ -643,40 +681,36 @@ def put_draft(
         if not (body or "").strip():
             raise errors.Validation("body is empty", hint="a draft needs text")
     prd = _draft_prd(db, project_id, prd_id)
-    current = rows[-1] if rows else None
-    own = _own_live_drafts(rows, prd.id)
-    own_latest = own[-1] if own else None
-    locked_label = _approved_base(db, project_id, slug)
-    if own_latest is not None and (not base or base == spec_label(own_latest)):
-        current = own_latest
-    elif base and base == locked_label and (
-            own_latest is None
-            or _version_key(own_latest.spec_base) < _version_key(locked_label)):
-        # Drafting from the approved base: the next change, a second PRD, or a stale
-        # draft brought up to date. A new row in the base's major series.
-        source = next(r for r in rows if r.status == LOCKED and spec_label(r) == locked_label)
+    live = _own_live_drafts(db, rows, prd)
+    lock = _newest_lock(rows)
+    lock_label = spec_label(lock) if lock is not None else ""
+    ideas = _idea_rows(rows)
+    current: Document | None = None
+    source: Document | None = None  # the locked version a new draft opens from
+    if live:
+        # This PRD's own line. Its newest draft is the version a save is based on, even
+        # when another PRD's draft or a leftover idea is the newest row of the spec.
+        current = live[-1]
+        if base and base == lock_label and _stale(current, lock):
+            source = lock  # a stale draft brought up to date on the newer approved version
+        else:
+            _check_base(slug, spec_label(current), base)
+    elif not rows:
+        _check_base(slug, "", base)
+    elif ideas and not (base and base == lock_label):
+        # The spec's idea becomes this PRD's draft. Naming the approved version as the
+        # base instead opens a fresh draft from it and leaves the idea an idea.
+        _check_base(slug, spec_label(ideas[-1]), base)
+        current = _adopt_ideas(rows, prd)
+    else:
+        # The next change on a locked spec, or a draft beside another PRD's.
+        source = _draft_source(db, prd, slug, rows)
+        _check_base(slug, spec_label(source), base)
+    if source is not None:
         doc = _open_draft(db, prd, slug, rows, source=source, body=body, title=title,
                           created_by=created_by)
         db.commit()
         return to_dict(doc)
-    elif current is not None and current.status == LOCKED:
-        _check_base(slug, spec_label(current), base)
-        doc = _open_draft(db, prd, slug, rows, source=current, body=body, title=title,
-                          created_by=created_by)
-        db.commit()
-        return to_dict(doc)
-    elif current is not None and current.status == DRAFT and current.prd_id != prd.id:
-        _check_base(slug, locked_label, base)
-        doc = _open_draft(db, prd, slug, rows, source=None, body=body, title=title,
-                          created_by=created_by)
-        db.commit()
-        return to_dict(doc)
-    else:
-        if current is not None:
-            _check_base(slug, spec_label(current), base)
-            current = _link_rows(db, project_id, slug, prd)
-        else:
-            _check_base(slug, "", base)
     identity = spec_text_hash(body)
     if current is not None:
         if not (body or "").strip():
@@ -707,18 +741,33 @@ def put_draft(
     return to_dict(doc)
 
 
-def _own_live_drafts(rows: list[Document], prd_id: str) -> list[Document]:
-    """This PRD's drafts that its own lock has not superseded.
+def _settled_through(db: Session, rows: list[Document], prd: Prd) -> int:
+    """The row counter of this slug up to which this PRD's drafts are history.
 
-    `lock_prd_drafts` writes a new LOCKED row and leaves the drafts it locked as DRAFT.
-    Those leftover rows are history: they are older than a LOCKED row this PRD produced.
-    A later draft this PRD opens after that lock is live.
+    Two things settle a draft. The PRD's approval locked it: `lock_prd_drafts` writes a
+    new LOCKED row and leaves the drafts it locked as DRAFT, older than that row. Or the
+    approval found it identical to its base and made no version: the `prd_specs` row it
+    wrote says how far it settled. 0: nothing of this PRD is settled.
     """
-    drafts = [r for r in rows if r.status == DRAFT and r.prd_id == prd_id]
-    own_locks = [r for r in rows if r.status == LOCKED and r.prd_id == prd_id]
-    if not own_locks:
-        return drafts
-    return [r for r in drafts if r.version > own_locks[-1].version]
+    if not rows:
+        return 0
+    own_locks = [r.version for r in rows if r.status == LOCKED and r.prd_id == prd.id]
+    recorded = [n for n in db.scalars(select(PrdSpec.settled_version).where(
+        PrdSpec.project_id == prd.project_id, PrdSpec.prd_id == prd.id,
+        PrdSpec.slug == rows[0].slug)) if n]
+    return max([0, *own_locks, *recorded])
+
+
+def _own_live_drafts(db: Session, rows: list[Document], prd: Prd) -> list[Document]:
+    """This PRD's drafts that no approval of it has settled, oldest first.
+
+    Settled drafts are history: a rebaseline that leaves the spec alone re-approves
+    without them, and neither close, withdraw nor unlink turns them back into ideas. A
+    draft this PRD opens after that approval is live.
+    """
+    settled = _settled_through(db, rows, prd)
+    return [r for r in rows
+            if r.status == DRAFT and r.prd_id == prd.id and r.version > settled]
 
 
 def _owned_draft_slugs(db: Session, prd: Prd) -> list[str]:
@@ -726,7 +775,33 @@ def _owned_draft_slugs(db: Session, prd: Prd) -> list[str]:
         Document.project_id == prd.project_id, Document.kind == SYSTEM_SPEC,
         Document.prd_id == prd.id, Document.status == DRAFT))})
     return [slug for slug in slugs
-            if _own_live_drafts(_spec_rows(db, prd.project_id, slug), prd.id)]
+            if _own_live_drafts(db, _spec_rows(db, prd.project_id, slug), prd)]
+
+
+def _passed_over(
+    db: Session, prd: Prd, rows: list[Document], mine: Document, lock: Document | None,
+) -> Document | None:
+    """A version above this PRD's newest draft that locking that draft would pass over.
+
+    Above an approved version each PRD has its own line: another PRD's draft from the
+    same base, and the idea a withdrawn PRD left, are not this PRD's and never hold it.
+    Two things are passed over. A draft stored under another reference to this same PRD
+    is its newer text under a name the lock does not match. And a spec with no approved
+    version has one line of versions, so an idea above this PRD's draft continues it.
+    """
+    for row in reversed(rows):
+        if row.version <= mine.version:
+            break
+        if row.status == LOCKED:
+            continue
+        if row.prd_id:
+            other = prd_svc.get_prd(db, row.prd_id, project_ids=[prd.project_id])
+            if other is not None and other.id != prd.id:
+                continue
+            return row
+        if lock is None:
+            return row
+    return None
 
 
 def unlockable_drafts(db: Session, prd: Prd | None) -> list[str]:
@@ -734,45 +809,40 @@ def unlockable_drafts(db: Session, prd: Prd | None) -> list[str]:
 
     Two holds (GRPH-3261). A draft whose base is older than the newest approved version
     cannot lock: the hold names both versions, and its author brings the draft up to
-    date as a new draft based on the newer one. And a newest version that is not this
-    PRD's own draft and not another PRD's concurrent draft is never passed over: approval
-    holds on it and names it, because approving past it would leave the spec an unlocked
-    draft. Another PRD's draft from the same approved base is legitimate: this PRD locks
-    its own.
+    date as a new draft based on the newer one. And a newer version that continues this
+    PRD's own line without being its draft (`_passed_over`) is never passed over:
+    approval holds on it and names it.
 
-    Drafts this PRD's own lock already superseded are history and are not held: a
-    rebaseline that leaves the spec alone re-approves, as it did when a newest LOCKED
-    row meant leftover drafts were skipped.
+    What another PRD does to the same spec never holds this one: its concurrent draft,
+    or the idea its withdrawal left on top. This PRD locks its own newest live draft.
+    Drafts an approval of this PRD already settled are history and are not held, so a
+    rebaseline that leaves the spec alone re-approves.
     """
     if prd is None:
         return []
     out = []
     for slug in _owned_draft_slugs(db, prd):
         rows = _spec_rows(db, prd.project_id, slug)
-        live = _own_live_drafts(rows, prd.id)
+        live = _own_live_drafts(db, rows, prd)
         if not live:
             continue
         mine = live[-1]
-        locked = [r for r in rows if r.status == LOCKED]
-        if locked and _version_key(mine.spec_base) < _version_key(spec_label(locked[-1])):
-            newest = spec_label(locked[-1])
+        lock = _newest_lock(rows)
+        if _stale(mine, lock):
+            newest = spec_label(lock)
             out.append(
                 f"spec {slug}: draft {spec_label(mine)} is based on "
                 f"{mine.spec_base or 'no approved version'}, but {newest} is approved. "
                 f"Save a new draft based on {newest}.")
             continue
-        current = rows[-1]
-        if current.status == LOCKED or current.id == mine.id:
+        stray = _passed_over(db, prd, rows, mine, lock)
+        if stray is None:
             continue
-        if current.status == DRAFT and current.prd_id:
-            other = prd_svc.get_prd(db, current.prd_id, project_ids=[prd.project_id])
-            if other is not None and other.id != prd.id:
-                continue
-        owner = f"owned by {current.prd_id}" if current.prd_id else "owned by no PRD"
+        owner = f"owned by {stray.prd_id}" if stray.prd_id else "owned by no PRD"
         out.append(
-            f"spec {slug} has drafts owned by {prd.id}, but its newest version "
-            f"{spec_label(current)} is {current.status}, {owner}. "
-            f"Unlink the spec, then link it to this PRD again.")
+            f"spec {slug} has drafts owned by {prd.id}, but its newer version "
+            f"{spec_label(stray)} is {stray.status}, {owner}. "
+            f"Unlink the spec from this PRD, then link it to this PRD again.")
     return out
 
 
@@ -788,11 +858,13 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
     """Lock each draft this PRD owns at the next major version (GRPH-3258).
 
     Called when the PRD is approved, in the approval's transaction. A draft it owns and
-    cannot lock refuses the whole call, so approval does not land without it.
+    cannot lock refuses the whole call, so approval does not land without it. The text
+    locked is this PRD's own newest live draft, whatever another PRD left above it.
 
     No change, no version (GRPH-3261, P156): a draft whose text is identical to its
     approved base locks nothing new — the PRD is recorded as relying on the base. Every
-    approval act writes a `prd_specs` reliance row: what it relied on, what it produced.
+    approval act writes a `prd_specs` reliance row: what it relied on, what it produced,
+    and how far it settled this PRD's drafts, which are history from then on.
     A cited idea is not a draft and is never locked or recorded here.
     """
     bad = unlockable_drafts(db, prd)
@@ -800,11 +872,11 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
         raise errors.Validation(
             "; ".join(bad),
             hint="save a new draft based on the newest approved version, or unlink "
-                 "the spec and link it to this PRD again")
+                 "the spec from this PRD and link it again")
     locked = []
     for slug in _owned_draft_slugs(db, prd):
         rows = _spec_rows(db, prd.project_id, slug)
-        live = _own_live_drafts(rows, prd.id)
+        live = _own_live_drafts(db, rows, prd)
         if not live:
             continue
         current = live[-1]
@@ -815,7 +887,8 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
                 and base_row.spec_text_hash == current.spec_text_hash):
             # The identity hashes prove sameness; an empty hash on either row is "not
             # comparable", never "unchanged", so a legacy row still takes a version.
-            _record_reliance(db, prd, slug, relies_on=base_label, produces="")
+            _record_reliance(db, prd, slug, relies_on=base_label, produces="",
+                             settled_version=current.version)
             continue
         nxt_major = current.spec_major + 1
         for row in rows:
@@ -834,17 +907,24 @@ def lock_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> list[dict]
         doc.content_hash = current.content_hash
         db.add(doc)
         citations_svc.record_document(db, doc)
-        _record_reliance(db, prd, slug, relies_on=base_label, produces=f"{nxt_major}.0")
+        _record_reliance(db, prd, slug, relies_on=base_label, produces=f"{nxt_major}.0",
+                         settled_version=doc.version)
         locked.append(doc)
     _settle(db, commit)
     return [to_dict(d) for d in locked]
 
 
-def _record_reliance(db: Session, prd: Prd, slug: str, *, relies_on: str, produces: str) -> None:
-    """One approval's reliance on a spec, in the approval's transaction. Does not commit."""
+def _record_reliance(
+    db: Session, prd: Prd, slug: str, *, relies_on: str, produces: str, settled_version: int,
+) -> None:
+    """One approval's reliance on a spec, in the approval's transaction. Does not commit.
+
+    `settled_version` is the slug's row counter this approval settled through: the new
+    locked row, or the draft that matched its base. This PRD's drafts at or below it are
+    history (`_settled_through`)."""
     db.add(PrdSpec(
         id=new_id(), project_id=prd.project_id, prd_id=prd.id, slug=slug,
-        relies_on=relies_on, produces=produces))
+        relies_on=relies_on, produces=produces, settled_version=settled_version))
 
 
 def specs_for_prd(db: Session, prd_id: str) -> list[dict]:
@@ -863,14 +943,15 @@ def specs_for_prd(db: Session, prd_id: str) -> list[dict]:
 
 
 def release_prd_drafts(db: Session, prd: Prd, *, commit: bool = True) -> int:
-    """Turn every draft this PRD owns back into an idea. Locked versions stay locked,
-    and another PRD's drafts of the same spec are untouched (GRPH-3261).
+    """Turn every live draft this PRD owns back into an idea. Locked versions stay
+    locked, drafts an approval settled stay history, and another PRD's drafts of the
+    same spec are untouched (GRPH-3261).
 
     `commit=False` flushes only: close and withdraw call it inside their own transaction.
     """
     n = 0
     for slug in _owned_draft_slugs(db, prd):
-        for row in _own_live_drafts(_spec_rows(db, prd.project_id, slug), prd.id):
+        for row in _own_live_drafts(db, _spec_rows(db, prd.project_id, slug), prd):
             row.prd_id = None
             row.status = IDEA
             row.spec_base = ""

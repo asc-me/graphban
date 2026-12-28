@@ -4,7 +4,8 @@ One row per approval act per slug: the approved version the PRD's draft relied o
 (`relies_on`) and the version the approval locked (`produces`). `produces` empty is
 "no change, no version" — the draft was identical to its base, so no new major exists
 and the PRD is recorded as relying on the base. A cited idea is never linked and never
-gets a row.
+gets a row. `settled_version` is the slug's row counter the approval settled through:
+the PRD's drafts at or below it are history.
 
 Revision ID: 0341
 Revises: 0340
@@ -29,6 +30,7 @@ def upgrade() -> None:
         sa.Column("slug", sa.String(), nullable=False, server_default=""),
         sa.Column("relies_on", sa.String(), nullable=False, server_default=""),
         sa.Column("produces", sa.String(), nullable=False, server_default=""),
+        sa.Column("settled_version", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=True),
     )
     op.create_index("ix_prd_specs_prd_id", "prd_specs", ["prd_id"])

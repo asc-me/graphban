@@ -5739,6 +5739,10 @@ class PrdSpec(Base):
     relies_on: Mapped[str] = mapped_column(String, default="", server_default="")
     # The `major.minor` the approval locked. Empty: the text was unchanged, no version made.
     produces: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The slug's row counter (`documents.version`) this approval settled through: the
+    # locked row it wrote, or the draft that matched its base. The PRD's drafts at or
+    # below it are history, never a live draft again. 0: not recorded.
+    settled_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

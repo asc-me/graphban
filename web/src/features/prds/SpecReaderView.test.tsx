@@ -208,14 +208,18 @@ describe("system spec lifecycle (GRPH-3261)", () => {
     expect(within(rows[1]).getByTestId("spec-history-state")).toHaveTextContent("locked");
   });
 
-  it("reads a locked version as locked and says it describes the system today", async () => {
+  it("reads a locked version as approved text that does not change, never as the system today", async () => {
     mocks.specDocument.mockResolvedValue(specDoc({ status: "approved", spec_version: "1.0", prd_id: "GRPH-P9" }));
     show("/prds/documents/DOC-2");
     await screen.findByTestId("reference-reader");
     expect(screen.getByTestId("spec-reader-kind")).toHaveTextContent("Spec");
     expect(screen.getByTestId("spec-lifecycle")).toHaveTextContent("locked");
     expect(screen.getByTestId("reference-version")).toHaveTextContent("1.0");
-    expect(screen.getByTestId("reference-note")).toHaveTextContent("Locked. Describes the system as it is today");
+    // Approved and live are separate (P156): a locked version may be superseded or not
+    // built yet, so the note says only that it is approved and does not change.
+    const note = screen.getByTestId("reference-note");
+    expect(note).toHaveTextContent("Locked. Approved text that does not change; a later PRD opens a new draft from it.");
+    expect(note).not.toHaveTextContent(/as it is today|describes the system/i);
   });
 
   it("a server that sends no lifecycle is read as an idea, never as a state it did not say", async () => {
