@@ -9,6 +9,7 @@ import {
   IDENTITY,
   MAX_ZOOM,
   MIN_ZOOM,
+  panToShow,
   zoomAbout,
 } from "@/lib/graph/useGraphViewport";
 
@@ -19,6 +20,43 @@ const H = 560;
 const project = (v: { k: number; x: number; y: number }, p: { x: number; y: number }) => ({
   x: v.x + p.x * v.k,
   y: v.y + p.y * v.k,
+});
+
+describe("panToShow", () => {
+  const inside = (v: { k: number; x: number; y: number }, box: { x: number; y: number; w: number; h: number }) => {
+    const a = project(v, { x: box.x, y: box.y });
+    const b = project(v, { x: box.x + box.w, y: box.y + box.h });
+    return a.x >= 0 && a.y >= 0 && b.x <= W && b.y <= H;
+  };
+
+  it("gives back the same viewport when the box is already shown", () => {
+    const v = { k: 2, x: -100, y: -50 };
+    expect(panToShow(v, { x: 100, y: 100, w: 80, h: 40 }, W, H)).toBe(v);
+  });
+
+  it("slides the view to a box that is off any side, and keeps the zoom", () => {
+    const v = { k: 2, x: -400, y: -300 };
+    for (const box of [
+      { x: 20, y: 20, w: 80, h: 40 },
+      { x: 800, y: 500, w: 80, h: 40 },
+      { x: 20, y: 500, w: 80, h: 40 },
+    ]) {
+      expect(inside(v, box)).toBe(false);
+      const next = panToShow(v, box, W, H);
+      expect(next.k).toBe(v.k);
+      expect(inside(next, box)).toBe(true);
+    }
+  });
+
+  it("shows a box larger than the view from its top-left corner", () => {
+    const v = { k: 4, x: -2000, y: -1500 };
+    const next = panToShow(v, { x: 100, y: 100, w: 600, h: 400 }, W, H);
+    const corner = project(next, { x: 100, y: 100 });
+    expect(corner.x).toBeGreaterThanOrEqual(0);
+    expect(corner.x).toBeLessThan(W / 4);
+    expect(corner.y).toBeGreaterThanOrEqual(0);
+    expect(corner.y).toBeLessThan(H / 4);
+  });
 });
 
 describe("zoomAbout", () => {

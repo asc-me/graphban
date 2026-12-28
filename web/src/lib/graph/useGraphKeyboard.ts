@@ -18,6 +18,18 @@ const PAN_STEP = 60;
  */
 export const NODE_TAB_INDEX = -1;
 
+const OWN_KEYS = "a[href], button, input, select, textarea, summary, [contenteditable='true']";
+
+/**
+ * True when the key was pressed on a link or control drawn inside the graph. Enter and
+ * Space belong to that element: the graph must not cancel them and select the node around it.
+ */
+function onOwnControl(target: EventTarget | null, svg: Element): boolean {
+  if (!(target instanceof Element) || target === svg) return false;
+  const control = target.closest(OWN_KEYS);
+  return control !== null && control !== svg && svg.contains(control);
+}
+
 export interface GraphKeyboard {
   /** The node that currently owns focus, or null when focus is on the canvas itself. */
   focusId: string | null;
@@ -109,7 +121,8 @@ export function useGraphKeyboard({
     const active = document.activeElement;
     const svg = el.ownerSVGElement;
     if (!svg || !(active === svg || svg.contains(active))) return;
-    if (active === el) return;
+    // Focus on a link inside the node is focus on the node: leave it where it is.
+    if (active === el || el.contains(active)) return;
     // `preventScroll`: focusing inside a transformed SVG otherwise makes the scroll
     // container jump, which reads as the graph lurching on every arrow press.
     el.focus({ preventScroll: true });
@@ -158,6 +171,7 @@ export function useGraphKeyboard({
         case "Enter":
         case " ":
           if (!focusId) return;
+          if (onOwnControl(e.target, e.currentTarget)) return;
           e.preventDefault();
           // Shift+Enter mirrors shift-click: select and widen by a ring in one gesture.
           onSelect(focusId);
