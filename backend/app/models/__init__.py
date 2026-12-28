@@ -3907,6 +3907,8 @@ class Delegation(Base):
     #: (gbfleet CI red, conflict with the base, no PR / no commits). NULL on a bounce
     #: is unread as delivery: `tier_for` escalates it, the same as a work bounce.
     #: Released and stale-base rows leave this NULL; those outcomes already keep the tier.
+    #: GRPH-3288. `dependency` is a block that wrote no commit while a dependency was
+    #: still open, stored when the block is written so a later commit cannot reclassify it.
     failure_class: Mapped[str | None] = mapped_column(String(16), nullable=True)
     #: The bounce reason copied at the outcome, so a later bounce cannot rewrite this
     #: attempt's listing (the S-attempt cap names each attempt's reason). Empty when

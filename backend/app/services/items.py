@@ -3897,22 +3897,6 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
             _refuse_backport_mark(db, submitted_by, actor_role)
     # GRPH-1961. Before anything is written: a refusal here leaves the row as it was.
     fields, cleared_blocker = reconcile_blocker_status(db, item, fields)
-    if fields.get("status") == "blocked" and prev_status != "blocked":
-        # PRD-35 D9: a linked delegation's attempt ended here.
-        # GRPH-2778: a block that says the drain handed over a stale base is not a
-        # failed attempt. Recording it as `blocked` escalates the next tier.
-        from app.services import delegation as delegation_svc
-        blocker_text = fields.get("blocker")
-        if blocker_text is None:
-            blocker_text = item.blocker or ""
-        outcome = (
-            delegation_svc.STALE_BASE_OUTCOME
-            if delegation_svc.stale_base_block(str(blocker_text))
-            else "blocked"
-        )
-        # GRPH-2824: a push hold is the drain's token, not the build. No outcome is written.
-        if not delegation_svc.push_hold_block(str(blocker_text)):
-            delegation_svc.on_outcome(db, item, outcome)
     # THE CALL (GRPH-636). Observe answers live on this write, not a helper the
     # handler might forget. Deleting this leaves PATCH 200 and siblings still waiting.
     from app.services import gitops as gitops_svc
@@ -4311,6 +4295,21 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # GRPH-2025: a red suite on the head that hold waited on is CI's answer — bounce it.
         bounced_on_red_hold = fleet_svc.bounce_on_red_hold(
             db, item, arrived, held_head=held_head)
+    if fields.get("status") == "blocked" and prev_status != "blocked":
+        # PRD-35 D9 / GRPH-3288. Close the attempt after applying this update's
+        # receipts and blocker links. The session disables autoflush, so the
+        # classifier's query needs pending link additions and removals flushed.
+        from app.services import delegation as delegation_svc
+
+        blocker_text = item.blocker or ""
+        # GRPH-2824: a push hold is the drain's token, not the build. No outcome is written.
+        if not delegation_svc.push_hold_block(blocker_text):
+            # GRPH-2778: a stale base keeps the tier.
+            outcome = (delegation_svc.STALE_BASE_OUTCOME
+                       if delegation_svc.stale_base_block(blocker_text) else "blocked")
+            if outcome == "blocked" and "blocker" in fields:
+                db.flush()
+            delegation_svc.on_outcome(db, item, outcome)
     if fields.get("ack_section_drift"):
         # "I have read what changed in the PRD and this item is right as it stands"
         # (GRPH-360). A FLAG, not a value: the caller cannot supply the hash, so it can only
