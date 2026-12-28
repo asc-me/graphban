@@ -1365,12 +1365,83 @@ def _fetch(owner: str, repo: str, sha: str, token: str) -> _Fetched:
     """
     checks = _fetch_check_runs(owner, repo, sha, token)
     if not checks.forbidden:
-        return checks
+        return _checks_without_replaced(owner, repo, sha, token, checks)
     actions = _fetch_actions(owner, repo, sha, token)
     if actions.problem:
         return _Fetched(problem=_BOTH_REFUSED if actions.forbidden else actions.problem,
                         backoff=actions.backoff, stop=actions.stop, refused=actions.refused)
     return actions
+
+
+# ---- a cancelled run that a newer one replaced (GRPH-3227) ---------------------------------
+# GitHub can start one workflow twice on one head and cancel the first. The commit keeps
+# both runs' jobs, so the cancelled ones would fail the head for good. A newer run of the
+# same workflow is what decides; a cancelled run with none newer is still a failure.
+
+
+def _replaced_runs(workflows: list) -> list[tuple[dict, dict]]:
+    """`(cancelled run, newest run of its workflow)` for each cancelled run a newer one replaced."""
+    def order(run: dict) -> tuple[int, int]:
+        return (_as_int(run.get("run_number")) or 0, _as_int(run.get("id")) or 0)
+
+    newest: dict = {}
+    for run in workflows:
+        if not isinstance(run, dict) or run.get("workflow_id") is None:
+            continue
+        held = newest.get(run["workflow_id"])
+        if held is None or order(run) > order(held):
+            newest[run["workflow_id"]] = run
+    return [(run, newest[run["workflow_id"]]) for run in workflows
+            if isinstance(run, dict) and run.get("workflow_id") is not None
+            and _conclusion(run) == "cancelled"
+            and order(newest[run["workflow_id"]]) > order(run)]
+
+
+def _current_runs(workflows: list) -> list:
+    """The head's workflow runs without the cancelled ones a newer run replaced."""
+    gone = [old for old, _ in _replaced_runs(workflows)]
+    return [run for run in workflows if run not in gone]
+
+
+def _suite_of(entry) -> int | None:
+    suite = entry.get("check_suite") if isinstance(entry, dict) else None
+    return _as_int(suite.get("id")) if isinstance(suite, dict) else None
+
+
+def _checks_without_replaced(owner: str, repo: str, sha: str, token: str,
+                             checks: _Fetched) -> _Fetched:
+    """The check-runs answer without the jobs of replaced runs.
+
+    A check-run names its check suite and not its workflow, so the head's workflow runs are
+    listed, and only when a cancelled entry makes it matter. A token that cannot list them
+    cannot tell a replaced run from a cancelled one, so the entries stand. Any other fault
+    is returned: a failure written on half an answer is not taken back.
+    """
+    if checks.problem or not any(
+            _conclusion(run) == "cancelled" and _suite_of(run) is not None
+            for run in checks.runs or [] if isinstance(run, dict)):
+        return checks
+    if checks.backoff:
+        return _Fetched(
+            problem="the box could not read GitHub checks: rate limited before the head's "
+                    "workflow runs were read", backoff=checks.backoff)
+    workflows, fault = _fetch_workflow_runs(owner, repo, sha, token)
+    if fault is not None:
+        return checks if _cannot_read(fault) else fault
+    checks.workflows = workflows
+    replaced = _replaced_runs(workflows)
+    gone = {_as_int(old.get("check_suite_id")) for old, _ in replaced} - {None}
+    kept = [run for run in checks.runs if _suite_of(run) not in gone]
+    # A newer run with no job yet has no check-run either: it stands for itself, as it
+    # does on the Actions route, or a head still running would read as one with nothing on it.
+    present = {_suite_of(run) for run in kept}
+    for _, newer in replaced:
+        suite = _as_int(newer.get("check_suite_id"))
+        if suite not in present:
+            present.add(suite)
+            kept.append(newer)
+    checks.runs = kept
+    return checks
 
 
 def _fetch_check_runs(owner: str, repo: str, sha: str, token: str) -> _Fetched:
@@ -1580,7 +1651,8 @@ def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
 
     entries: list = []
     ref = ""
-    for run in runs:
+    current = _current_runs(runs)
+    for run in current:
         if not isinstance(run, dict):
             continue
         batch: list = []
@@ -1609,7 +1681,7 @@ def _fetch_actions(owner: str, repo: str, sha: str, token: str) -> _Fetched:
         if not ref and any(_conclusion(job) in FAIL_CONCLUSIONS for job in batch):
             ref = str(run.get("html_url") or "")
     if not ref:
-        first = next((run for run in runs if isinstance(run, dict)), {})
+        first = next((run for run in current if isinstance(run, dict)), {})
         ref = str(first.get("html_url") or "")
     return _Fetched(runs=entries, noun="jobs", one="job", run_ref=ref, workflows=runs)
 
@@ -1643,7 +1715,8 @@ def _owed(db: Session, owner: str, repo: str, sha: str, token: str, fetched: _Fe
         workflows, fault = _fetch_workflow_runs(owner, repo, sha, token)
         if fault is not None and not _cannot_read(fault):
             return None, fault
-    pending = [run for run in workflows or [] if not _settled(run)]
+    current = _current_runs(workflows or [])
+    pending = [run for run in current if not _settled(run)]
     if pending:
         names = ", ".join(dict.fromkeys(
             f"{_name(run, 'unnamed')} ({_status(run)})" for run in pending))
@@ -1677,7 +1750,7 @@ def _owed(db: Session, owner: str, repo: str, sha: str, token: str, fetched: _Fe
             problem=f"the box could not read what this head still owes: the token cannot read "
                     f"the head's workflow runs (Actions: Read) {other}", status=403)
 
-    red = [run for run in workflows or [] if _conclusion(run) in FAIL_CONCLUSIONS]
+    red = [run for run in current if _conclusion(run) in FAIL_CONCLUSIONS]
     if red:
         # A run can fail with every visible entry green: a workflow file GitHub could not
         # start has no job at all.
