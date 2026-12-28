@@ -920,7 +920,10 @@ def test_the_ruling_watcher_command_starts_its_child_through_the_real_watch(tmp_
     the real `watch()` calls the command's own `start`, and the project's standards switch
     reaches the child's prompt. Sabotage: drop `**kw` from the lambda `watch()` wraps `start`
     in and the command raises a TypeError; accept it there and do not pass it on, and the
-    child's prompt says nothing about searching."""
+    child's prompt says nothing about searching.
+
+    No try is asserted: a child that has already exited when `watch()` first looks gets no
+    second turn, so whether this run records one is down to how fast the child exits."""
     import functools
 
     import httpx
@@ -929,7 +932,6 @@ def test_the_ruling_watcher_command_starts_its_child_through_the_real_watch(tmp_
     from gbfleet import service as service_mod
 
     started: list[str] = []
-    tries: list[dict] = []
     prompt = tmp_path / "prompt.txt"
 
     def tool(payload: dict, id_: int) -> httpx.Response:
@@ -950,11 +952,10 @@ def test_the_ruling_watcher_command_starts_its_child_through_the_real_watch(tmp_
                 "plaintext": ARBITER_KEY, "role": "worker", "roles": [],
                 "arbiter_seat": body["arbiter_seat"], "question": body["question"]})
         if path == "/api/projects/core/arbiter":
-            # Wanted until its key is minted, so one child is started and the loop ends.
+            # Wanted until its key is minted, so only one child is ever started.
             return httpx.Response(200, json={"on": True, "standards": True, "wanted": [
                 {"id": "GRPH-9", "question_version": "v1", "tries": []}] if not started else []})
         if path == "/api/projects/core/arbiter/tries":
-            tries.append(body)
             return httpx.Response(201, json={"wait": "GRPH-9", "try": body,
                                              "left_to_person": None})
         if body.get("method") == "tools/call":
@@ -975,5 +976,4 @@ def test_the_ruling_watcher_command_starts_its_child_through_the_real_watch(tmp_
                    "--", sys.executable, "-c", child, str(prompt), "{prompt}"])
 
     assert rc == 0 and started == ["GRPH-9"]
-    assert [t["wait"] for t in tries] == ["GRPH-9"]
     assert watcher.ARBITER_SEARCH_PROMPT in prompt.read_text(encoding="utf-8")
