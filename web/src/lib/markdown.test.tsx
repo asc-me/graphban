@@ -1171,3 +1171,33 @@ describe("GRPH-3237 a diagram the canvas cannot read", () => {
     expect(screen.queryByTestId("diagram-canvas-reason")).toBeNull();
   });
 });
+
+describe("GRPH-3238 canvas groups", () => {
+  it("closing a group with three connections to one neighbor draws one, and opening it draws three", async () => {
+    const source = [
+      "```mermaid",
+      "flowchart LR",
+      '  subgraph g["Group"]',
+      "    a[A]",
+      "    b[B]",
+      "    c[C]",
+      "  end",
+      "  n[Neighbor]",
+      "  a --> n",
+      "  b --> n",
+      "  c --> n",
+      "```",
+    ].join("\n");
+    render(<Markdown source={source} />);
+    const canvas = await screen.findByTestId("diagram-canvas", {}, { timeout: 15000 });
+    const connections = () => [...canvas.querySelectorAll("[data-canvas-connection]")];
+    expect(connections()).toHaveLength(3);
+    fireEvent.click(screen.getByText("Group"));
+    const closed = canvas.querySelector('[data-canvas-group="g"]');
+    expect(closed).toHaveAttribute("data-closed", "true");
+    expect(closed?.textContent).toContain("3 boxes");
+    expect(connections()).toHaveLength(1);
+    fireEvent.click(closed!);
+    expect(connections()).toHaveLength(3);
+  });
+});

@@ -70,4 +70,32 @@ describe("GRPH-3238 groups", () => {
     expect(joinConnections(diagram, new Set(["g"]))).toHaveLength(1);
     expect(joinConnections(diagram, new Set())).toHaveLength(3);
   });
+
+  it("%% group lines nest, and closing the outer group joins its connections", () => {
+    const diagram = readCanvasDiagram(
+      [
+        "flowchart TD",
+        '  %% group outer "Outer": inner, c',
+        '  %% group inner "Inner": a, b',
+        "  a[A]",
+        "  b[B]",
+        "  c[C]",
+        "  n[N]",
+        "  a --> n",
+        "  b --> n",
+        "  c --> n",
+      ].join("\n"),
+    )!;
+    const innerClosed = visibleScene(diagram, new Set(["inner"]));
+    expect(innerClosed.boxes.find((box) => box.id === "inner")?.count).toBe(2);
+    expect(innerClosed.boxes.some((box) => box.id === "a")).toBe(false);
+    const outerClosed = visibleScene(diagram, new Set(["outer"]));
+    expect(outerClosed.boxes.find((box) => box.id === "outer")?.count).toBe(3);
+    expect(outerClosed.boxes.some((box) => box.id === "inner")).toBe(false);
+    expect(outerClosed.connections).toEqual([
+      expect.objectContaining({ from: "outer", to: "n", joined: 3 }),
+    ]);
+    const opened = visibleScene(diagram, new Set());
+    expect(opened.connections.filter((edge) => edge.to === "n")).toHaveLength(3);
+  });
 });
