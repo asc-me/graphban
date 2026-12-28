@@ -421,7 +421,7 @@ function diagramBody(): string {
 }
 
 async function expectBothDiagrams(root: HTMLElement) {
-  const diagram = await within(root).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+  const diagram = await within(root).findByTestId("diagram-canvas", {}, { timeout: 15000 });
   expect(diagram.querySelector("svg")).not.toBeNull();
   const sketch = within(root).getByTestId("sketch-diagram");
   expect(sketch.tagName).toBe("svg");

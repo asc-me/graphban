@@ -29,6 +29,7 @@ import {
   type EditorEdge,
   type EditorNode,
 } from "@/lib/diagram-edit";
+import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
 import { useLocation } from "react-router-dom";
 
 import type { DiagramCitationBatch } from "@/lib/api";
@@ -46,8 +47,9 @@ import { lastProjectTag, projectPath, tagFromPath } from "@/lib/routes";
  *  A ```sketch fence is a freeform scene — shapes and arrows — drawn as SVG this module
  *  generates. The scene text is what is stored; raw SVG is not editable by those fields and
  *  is not safe to render as-is. A scene that does not parse is the source plus the reason,
- *  never a blank drawing. A ```mermaid fence is drawn by mermaid in strict security
- *  mode, and only when a fence is on the page. One that does not parse, is empty,
+ *  never a blank drawing. A ```mermaid fence the canvas can read as a flowchart is
+ *  drawn on the diagram canvas. Any other ```mermaid fence is drawn by mermaid in
+ *  strict security mode, and only when a fence is on the page. One that does not parse, is empty,
  *  or whose renderer fails to load shows its source and the reason — never a blank
  *  diagram. A node label in either kind, a paragraph, a list item and a heading
  *  may carry `@code:`, `@item:`, `@prd:<id>`, `@prd:<id>#<section>`, `@stack:`
@@ -1214,9 +1216,10 @@ function MermaidDiagram({
   const [svg, setSvg] = React.useState<string | null>(null);
   const [failure, setFailure] = React.useState<string | null>(null);
   const canvasReason = React.useMemo(() => canvasUnreadableReason(source), [source]);
+  const drawCanvas = canvasReason === null && diagramKind(source).family === "flowchart";
 
   React.useEffect(() => {
-    if (source.trim() === "") return;
+    if (source.trim() === "" || drawCanvas) return;
     let cancelled = false;
     const n = ++seq.current;
     const id = `gb-mmd-${reactId.replace(/[^A-Za-z0-9_-]/g, "")}-${n}`;
@@ -1255,9 +1258,21 @@ function MermaidDiagram({
     return () => {
       cancelled = true;
     };
-  }, [prepared.source, reactId, source]);
+  }, [drawCanvas, prepared.source, reactId, source]);
 
   const list = <CitationList citations={citations ?? []} />;
+  if (drawCanvas) {
+    return (
+      <>
+        {list}
+        <DiagramCanvas
+          source={source}
+          citationVerdicts={citationVerdicts}
+          header={<UnresolvedCitations labels={[mermaidProse(source)]} citationVerdicts={citationVerdicts} />}
+        />
+      </>
+    );
+  }
   if (source.trim() === "") {
     return (
       <>

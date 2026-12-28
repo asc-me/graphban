@@ -56,7 +56,7 @@ function diagramBody(): string {
 }
 
 async function expectBothDiagrams(root: HTMLElement) {
-  const diagram = await within(root).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+  const diagram = await within(root).findByTestId("diagram-canvas", {}, { timeout: 15000 });
   expect(diagram.querySelector("svg")).not.toBeNull();
   const sketch = within(root).getByTestId("sketch-diagram");
   expect(sketch.tagName).toBe("svg");
@@ -427,9 +427,8 @@ describe("GRPH-2706 mermaid failure and security", () => {
     const spy = vi.spyOn(mermaid, "initialize");
     const source = [
       "```mermaid",
-      "flowchart LR",
-      '  A["<b>Hi</b><script>alert(1)</script>"]',
-      "  click A callback",
+      "sequenceDiagram",
+      "  Alice->>Bob: <b>Hi</b>",
       "```",
     ].join("\n");
     const { container } = render(<Markdown source={source} />);
@@ -445,6 +444,39 @@ describe("GRPH-2706 mermaid failure and security", () => {
     expect(callback).not.toHaveBeenCalled();
     expect(container.querySelector("script")).toBeNull();
     spy.mockRestore();
+    delete (window as unknown as { callback?: unknown }).callback;
+  });
+
+  it("draws a flowchart on the canvas with no HTML label, click callback or script tag", async () => {
+    // GRPH-3238: a flowchart is drawn on the canvas, not by Mermaid, so the canvas holds the same line.
+    const callback = vi.fn();
+    (window as unknown as { callback: () => void }).callback = callback;
+    const source = [
+      "```mermaid",
+      "flowchart LR",
+      '  A["<b>Hi</b><script>alert(1)</script>"]',
+      "  click A callback",
+      "```",
+    ].join("\n");
+    const { container } = render(<Markdown source={source} />);
+    const diagram = await screen.findByTestId("diagram-canvas", {}, { timeout: 15000 });
+    expect(diagram.querySelector("svg")).not.toBeNull();
+    expect(screen.queryByTestId("mermaid-diagram")).toBeNull();
+    const box = diagram.querySelector('[data-canvas-box="A"]');
+    expect(box).not.toBeNull();
+    // The label is drawn as text: the markup in it is never an element.
+    expect(box!.textContent).toBe("<b>Hi</b><script>alert(1)</script>");
+    expect(diagram.querySelector("script")).toBeNull();
+    expect(diagram.querySelector("b")).toBeNull();
+    expect(diagram.innerHTML).not.toContain("<script");
+    expect(diagram.innerHTML).not.toContain("<b>");
+    expect(diagram.innerHTML.toLowerCase()).not.toContain("onclick");
+    expect(diagram.innerHTML.toLowerCase()).not.toContain("javascript:");
+    fireEvent.click(box!);
+    fireEvent.click(box!.querySelector("text")!);
+    expect(callback).not.toHaveBeenCalled();
+    expect(container.querySelector("script")).toBeNull();
+    expect(container.querySelector("b")).toBeNull();
     delete (window as unknown as { callback?: unknown }).callback;
   });
 
@@ -592,7 +624,7 @@ describe("GRPH-2704 diagram citations", () => {
       "```",
     ].join("\n");
     const { container } = render(<Markdown source={source} citationVerdicts={CITATION_VERDICTS} />);
-    const diagram = await within(container).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    const diagram = await within(container).findByTestId("diagram-canvas", {}, { timeout: 15000 });
     expect(diagram.querySelector("svg")).not.toBeNull();
     expectCitationLink(diagram, RESOLVED, "/code?sel=web%2Fsrc%2FApp.tsx", "resolved");
     expectCitationLink(diagram, RESOLVED_ITEM, "/tracker?select=GRPH-1", "resolved");
@@ -1028,7 +1060,7 @@ describe("GRPH-3003 citations in every body", () => {
   it("renders every kind in a mermaid node label as a link to its route", async () => {
     const source = ["```mermaid", "flowchart LR", ...KINDS.map(([raw], i) => `  N${i}["${raw}"]`), "```"].join("\n");
     const { container } = render(<Markdown source={source} citationVerdicts={ALL_RESOLVED} />);
-    const diagram = await within(container).findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    const diagram = await within(container).findByTestId("diagram-canvas", {}, { timeout: 15000 });
     for (const [raw, href] of KINDS) expectCitationLink(diagram, raw, href, "resolved");
   });
 
@@ -1167,7 +1199,73 @@ describe("GRPH-3237 a diagram the canvas cannot read", () => {
       "```",
     ].join("\n");
     render(<Markdown source={readable} />);
-    await screen.findByTestId("mermaid-diagram", {}, { timeout: 15000 });
+    await screen.findByTestId("diagram-canvas", {}, { timeout: 15000 });
+    expect(screen.queryByTestId("mermaid-diagram")).toBeNull();
     expect(screen.queryByTestId("diagram-canvas-reason")).toBeNull();
+  });
+});
+
+describe("GRPH-3238 canvas groups", () => {
+  it("closing a group with three connections to one neighbor draws one, and opening it draws three", async () => {
+    const source = [
+      "```mermaid",
+      "flowchart LR",
+      '  subgraph g["Group"]',
+      "    a[A]",
+      "    b[B]",
+      "    c[C]",
+      "  end",
+      "  n[Neighbor]",
+      "  a --> n",
+      "  b --> n",
+      "  c --> n",
+      "```",
+    ].join("\n");
+    render(<Markdown source={source} />);
+    const canvas = await screen.findByTestId("diagram-canvas", {}, { timeout: 15000 });
+    const connections = () => [...canvas.querySelectorAll("[data-canvas-connection]")];
+    expect(connections()).toHaveLength(3);
+    fireEvent.click(screen.getByText("Group"));
+    const closed = canvas.querySelector('[data-canvas-group="g"]');
+    expect(closed).toHaveAttribute("data-closed", "true");
+    expect(closed?.textContent).toContain("3 boxes");
+    expect(connections()).toHaveLength(1);
+    fireEvent.click(closed!);
+    expect(connections()).toHaveLength(3);
+  });
+
+  it("draws a flowchart that loops back to its start and one with two connections between two boxes", async () => {
+    const source = [
+      "```mermaid",
+      "flowchart LR",
+      "  start[Sign in] --> check{Password ok?}",
+      "  check -->|no| start",
+      "  check -->|yes| home[Home]",
+      "```",
+      "",
+      "```mermaid",
+      "flowchart LR",
+      "  web -->|asks| api",
+      "  api -->|answers| web",
+      "  web -->|retries| api",
+      "```",
+    ].join("\n");
+    render(<Markdown source={source} />);
+    const [flow, pair] = await screen.findAllByTestId("diagram-canvas", {}, { timeout: 15000 });
+    const read = (canvas: HTMLElement) => ({
+      boxes: [...canvas.querySelectorAll("[data-canvas-box]")].map((el) => el.getAttribute("data-canvas-box")),
+      connections: [...canvas.querySelectorAll("[data-canvas-connection]")].map(
+        (el) => `${el.getAttribute("data-from")}>${el.getAttribute("data-to")}:${el.textContent}`,
+      ),
+    });
+    expect(read(flow)).toEqual({
+      boxes: ["check", "home", "start"],
+      connections: ["start>check:", "check>start:no", "check>home:yes"],
+    });
+    expect(read(pair)).toEqual({
+      boxes: ["api", "web"],
+      connections: ["web>api:asks", "api>web:answers", "web>api:retries"],
+    });
+    expect(screen.queryByTestId("mermaid-diagram")).toBeNull();
   });
 });

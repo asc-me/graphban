@@ -1,0 +1,274 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  layoutScene,
+  readCanvasDiagram,
+  visibleScene,
+  type CanvasLayout,
+  type VisibleScene,
+} from "@/lib/canvas";
+
+function lay(lines: string[], closed: string[] = []): { scene: VisibleScene; layout: CanvasLayout } {
+  const diagram = readCanvasDiagram(lines.join("\n"));
+  expect(diagram).not.toBeNull();
+  const scene = visibleScene(diagram!, new Set(closed));
+  return { scene, layout: layoutScene(diagram!, scene) };
+}
+
+/** Every box a reader sees has a place, and no two boxes side by side in one group overlap. */
+function expectPlaced(scene: VisibleScene, layout: CanvasLayout): void {
+  for (const box of scene.boxes) {
+    const laid = layout.boxes[box.id];
+    expect(laid, `box ${box.id} has a place`).toBeDefined();
+    for (const n of [laid.x, laid.y, laid.w, laid.h]) expect(Number.isFinite(n)).toBe(true);
+    expect(laid.w).toBeGreaterThan(0);
+    expect(laid.h).toBeGreaterThan(0);
+    expect(laid.x).toBeGreaterThanOrEqual(0);
+    expect(laid.y).toBeGreaterThanOrEqual(0);
+    expect(laid.x + laid.w).toBeLessThanOrEqual(layout.width);
+    expect(laid.y + laid.h).toBeLessThanOrEqual(layout.height);
+    if (box.parent !== null) {
+      const frame = layout.boxes[box.parent];
+      expect(laid.x).toBeGreaterThan(frame.x);
+      expect(laid.y).toBeGreaterThan(frame.y);
+      expect(laid.x + laid.w).toBeLessThan(frame.x + frame.w);
+      expect(laid.y + laid.h).toBeLessThan(frame.y + frame.h);
+    }
+  }
+  for (const a of scene.boxes) {
+    for (const b of scene.boxes) {
+      if (a.id >= b.id || a.parent !== b.parent) continue;
+      const p = layout.boxes[a.id];
+      const q = layout.boxes[b.id];
+      const apart = p.x + p.w <= q.x || q.x + q.w <= p.x || p.y + p.h <= q.y || q.y + q.h <= p.y;
+      expect(apart, `${a.id} and ${b.id} do not overlap`).toBe(true);
+    }
+  }
+  expect(layout.connections).toHaveLength(scene.connections.length);
+  for (const edge of layout.connections) {
+    for (const n of [edge.x1, edge.y1, edge.x2, edge.y2, edge.labelX, edge.labelY]) {
+      expect(Number.isFinite(n)).toBe(true);
+    }
+    expect(edge.d).not.toContain("NaN");
+  }
+}
+
+describe("GRPH-3238 layout ends on a diagram with a cycle", () => {
+  it("lays out a flow that loops back to its start, in the order the text reads", () => {
+    const { scene, layout } = lay([
+      "flowchart LR",
+      "  start[Sign in] --> check{Password ok?}",
+      "  check -->|no| start",
+      "  check -->|yes| home[Home]",
+    ]);
+    expectPlaced(scene, layout);
+    expect(Object.keys(layout.boxes).sort()).toEqual(["check", "home", "start"]);
+    expect(layout.boxes.start.x).toBeLessThan(layout.boxes.check.x);
+    expect(layout.boxes.check.x).toBeLessThan(layout.boxes.home.x);
+    expect(layout.connections.map((edge) => [edge.from, edge.to, edge.label])).toEqual([
+      ["start", "check", ""],
+      ["check", "start", "no"],
+      ["check", "home", "yes"],
+    ]);
+  });
+
+  it("lays out two boxes that connect to each other, each connection on its own track", () => {
+    const { scene, layout } = lay(["flowchart LR", "  web --> api", "  api --> web"]);
+    expectPlaced(scene, layout);
+    expect(Object.keys(layout.boxes).sort()).toEqual(["api", "web"]);
+    expect(layout.boxes.web.x).toBeLessThan(layout.boxes.api.x);
+    const [there, back] = layout.connections;
+    expect([there.from, there.to, back.from, back.to]).toEqual(["web", "api", "api", "web"]);
+    expect(there.d).not.toBe(back.d);
+    expect(Math.abs(there.y1 - back.y1)).toBeGreaterThanOrEqual(10);
+    // Each ends on the border of the box it points at.
+    expect(there.x2).toBe(layout.boxes.api.x);
+    expect(back.x2).toBe(layout.boxes.web.x + layout.boxes.web.w);
+  });
+
+  it("lays out a cycle that only closing a group makes", () => {
+    const lines = [
+      "flowchart LR",
+      '  subgraph g["G"]',
+      "    a",
+      "    b",
+      "  end",
+      "  a --> n",
+      "  n --> b",
+    ];
+    const open = lay(lines);
+    expectPlaced(open.scene, open.layout);
+    expect(Object.keys(open.layout.boxes).sort()).toEqual(["a", "b", "g", "n"]);
+    const closed = lay(lines, ["g"]);
+    expectPlaced(closed.scene, closed.layout);
+    expect(Object.keys(closed.layout.boxes).sort()).toEqual(["g", "n"]);
+    expect(closed.layout.connections.map((edge) => [edge.from, edge.to])).toEqual([
+      ["g", "n"],
+      ["n", "g"],
+    ]);
+    expect(closed.layout.boxes.g.x).toBeLessThan(closed.layout.boxes.n.x);
+  });
+
+  it("lays out a cycle reached from outside, a longer cycle and a box connected to itself", () => {
+    const entered = lay(["flowchart TD", "  in --> a", "  a --> b", "  b --> c", "  c --> a", "  c --> out"]);
+    expectPlaced(entered.scene, entered.layout);
+    const y = (id: string) => entered.layout.boxes[id].y;
+    expect([y("in"), y("a"), y("b"), y("c"), y("out")]).toEqual(
+      [y("in"), y("a"), y("b"), y("c"), y("out")].slice().sort((p, q) => p - q),
+    );
+    expect(new Set([y("in"), y("a"), y("b"), y("c"), y("out")]).size).toBe(5);
+
+    const ring = lay(["flowchart LR", "  a --> b", "  b --> c", "  c --> a"]);
+    expectPlaced(ring.scene, ring.layout);
+
+    const self = lay(["flowchart LR", "  retry -->|again| retry", "  retry --> done"]);
+    expectPlaced(self.scene, self.layout);
+    const loop = self.layout.connections[0];
+    expect([loop.from, loop.to, loop.label]).toEqual(["retry", "retry", "again"]);
+    expect(loop.d).toContain("C");
+    expect(self.layout.width).toBeGreaterThan(loop.labelX);
+  });
+
+  it("gives every box a place for many diagrams with cycles, groups and closed groups", () => {
+    // A small fixed-seed generator: the same diagrams on every run.
+    let seed = 20261228;
+    const random = (below: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return Math.floor((seed / 2147483648) * below);
+    };
+    for (let round = 0; round < 300; round++) {
+      const groups = random(5);
+      const boxes = 2 + random(11);
+      const parentOf: (number | null)[] = [];
+      for (let g = 0; g < groups; g++) parentOf.push(g > 0 && random(2) ? random(g) : null);
+      const homeOf: (number | null)[] = [];
+      for (let b = 0; b < boxes; b++) homeOf.push(groups > 0 && random(3) ? random(groups) : null);
+      const lines = [`flowchart ${["LR", "RL", "TD", "BT"][random(4)]}`];
+      const write = (group: number | null, indent: string) => {
+        for (let b = 0; b < boxes; b++) if (homeOf[b] === group) lines.push(`${indent}b${b}[Box ${b}]`);
+        for (let g = 0; g < groups; g++) {
+          if (parentOf[g] !== group) continue;
+          lines.push(`${indent}subgraph g${g}["Group ${g}"]`);
+          write(g, `${indent}  `);
+          lines.push(`${indent}end`);
+        }
+      };
+      write(null, "  ");
+      const ends = [
+        ...Array.from({ length: boxes }, (_, b) => `b${b}`),
+        ...Array.from({ length: groups }, (_, g) => `g${g}`),
+      ];
+      for (let e = random(boxes * 3); e > 0; e--) {
+        const label = random(3) ? "" : `|label ${e}|`;
+        lines.push(`  ${ends[random(ends.length)]} -->${label} ${ends[random(ends.length)]}`);
+      }
+      const closed = Array.from({ length: groups }, (_, g) => `g${g}`).filter(() => random(2) === 1);
+      const { scene, layout } = lay(lines, closed);
+      expectPlaced(scene, layout);
+      expect(lay(lines, closed).layout).toEqual(layout);
+    }
+  });
+
+  it("lays out 150 boxes and 300 connections, cycles included, in under a second", () => {
+    const lines = ["flowchart LR"];
+    for (let g = 0; g < 10; g++) {
+      lines.push(`  subgraph g${g}["Group ${g}"]`);
+      for (let b = 0; b < 15; b++) lines.push(`    b${g * 15 + b}[Box ${g * 15 + b}]`);
+      lines.push("  end");
+    }
+    for (let e = 0; e < 300; e++) lines.push(`  b${(e * 7) % 150} --> b${(e * 13 + 5) % 150}`);
+    const diagram = readCanvasDiagram(lines.join("\n"))!;
+    expect(Object.keys(diagram.boxes)).toHaveLength(150);
+    expect(diagram.connections).toHaveLength(300);
+    for (const closed of [[], ["g1", "g4", "g7"]]) {
+      const started = performance.now();
+      const scene = visibleScene(diagram, new Set(closed));
+      const layout = layoutScene(diagram, scene);
+      expect(performance.now() - started).toBeLessThan(1000);
+      expectPlaced(scene, layout);
+    }
+  });
+});
+
+describe("GRPH-3238 layout keeps what the text says", () => {
+  it("draws two connections between the same boxes on separate tracks, each with its label apart", () => {
+    for (const direction of ["LR", "TD"]) {
+      const { scene, layout } = lay([`flowchart ${direction}`, "  a -->|ok| b", "  a -->|fails| b"]);
+      expectPlaced(scene, layout);
+      const [ok, fails] = layout.connections;
+      expect([ok.label, fails.label]).toEqual(["ok", "fails"]);
+      expect(ok.d).not.toBe(fails.d);
+      const apart = Math.hypot(ok.labelX - fails.labelX, ok.labelY - fails.labelY);
+      expect(apart).toBeGreaterThanOrEqual(14);
+      // Across a flat line a label sits above it; beside a steep one, each on its outer side.
+      expect([ok.labelAnchor, fails.labelAnchor].sort()).toEqual(
+        direction === "LR" ? ["middle", "middle"] : ["end", "start"],
+      );
+    }
+  });
+
+  it("makes the picture wide enough for a label beside a steep line", () => {
+    const label = "the password does not match the stored hash";
+    const { scene, layout } = lay(["flowchart TD", `  a -->|${label}| b`]);
+    expectPlaced(scene, layout);
+    const [edge] = layout.connections;
+    expect(edge.labelAnchor).toBe("start");
+    expect(layout.width).toBeGreaterThanOrEqual(edge.labelX + label.length * 6);
+  });
+
+  it("reads RL and BT from the other side", () => {
+    const x = (direction: string, id: string) => lay([`flowchart ${direction}`, "  a --> b"]).layout.boxes[id];
+    expect(x("LR", "a").x).toBeLessThan(x("LR", "b").x);
+    expect(x("RL", "a").x).toBeGreaterThan(x("RL", "b").x);
+    expect(x("TD", "a").y).toBeLessThan(x("TD", "b").y);
+    expect(x("BT", "a").y).toBeGreaterThan(x("BT", "b").y);
+    for (const direction of ["RL", "BT"]) {
+      const { scene, layout } = lay([
+        `flowchart ${direction}`,
+        '  subgraph g["G"]',
+        "    a --> b",
+        "  end",
+        "  b --> n",
+      ]);
+      expectPlaced(scene, layout);
+    }
+  });
+
+  it("makes a box as wide as its label, and the gap as wide as the label drawn across it", () => {
+    const { scene, layout } = lay([
+      "flowchart LR",
+      "  a[Check the password against the stored hash] -->|the password does not match| b[No]",
+    ]);
+    expectPlaced(scene, layout);
+    expect(layout.boxes.a.w).toBeGreaterThan(layout.boxes.b.w);
+    expect(layout.boxes.a.w).toBeGreaterThanOrEqual("Check the password against the stored hash".length * 7);
+    const gap = layout.boxes.b.x - (layout.boxes.a.x + layout.boxes.a.w);
+    expect(gap).toBeGreaterThanOrEqual("the password does not match".length * 6);
+  });
+
+  it("puts a group after a box that connects into it, and before one it connects out to", () => {
+    const { scene, layout } = lay([
+      "flowchart TD",
+      "  z --> b",
+      '  subgraph g["G"]',
+      '    subgraph inner["Inner"]',
+      "      b",
+      "    end",
+      "    c",
+      "  end",
+      "  c --> a",
+    ]);
+    expectPlaced(scene, layout);
+    const bottom = (id: string) => layout.boxes[id].y + layout.boxes[id].h;
+    expect(bottom("z")).toBeLessThan(layout.boxes.g.y);
+    expect(bottom("g")).toBeLessThan(layout.boxes.a.y);
+  });
+
+  it("orders boxes by their ids the same way in every locale", () => {
+    const { layout } = lay(["flowchart LR", "  b", "  a", "  B"]);
+    const order = Object.values(layout.boxes)
+      .sort((p, q) => p.y - q.y)
+      .map((box) => box.id);
+    expect(order).toEqual(["B", "a", "b"]);
+  });
+});
