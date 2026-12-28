@@ -1106,3 +1106,80 @@ def test_mcp_get_document_slug_stack_and_put_refuses_it(client, auth, pid):
     assert body["body"].startswith("# Stack map")
     first = "\n".join(body["body"].splitlines()[:6]).lower()
     assert "unmapped" in first
+
+
+# ---- GRPH-3259: numbering — 0.1, next minor on change, no version on the same text ----
+
+
+def test_a_new_spec_is_0_1_a_changed_save_is_0_2_and_the_same_text_stores_no_version(db, pid):
+    """Acceptance: a new spec is version 0.1, a save with changed text is 0.2, and a
+    save with the same text stores no version."""
+    first = _idea(db, pid, "## Flow\nv1")
+    assert first["version"] == 1 and first["spec_version"] == "0.1"
+    changed = _idea(db, pid, "## Flow\nv2")
+    assert changed["version"] == 2 and changed["spec_version"] == "0.2"
+    assert changed["id"] != first["id"]
+    same = _idea(db, pid, "## Flow\nv2")
+    assert same["id"] == changed["id"] and same["version"] == 2
+    assert same["spec_version"] == "0.2"
+    assert len(_history(db, pid, "auth-flow")) == 2
+
+
+def test_trailing_spaces_and_line_endings_are_not_a_change_but_reordered_text_is(db, pid):
+    """The one identity rule: trailing spaces on a line and the line-ending style are
+    ignored; the text is otherwise compared as written, so re-ordered nodes are a change
+    even when the picture looks the same."""
+    first = _idea(db, pid, "## Flow\nv1\nmore")
+    again = _idea(db, pid, "## Flow  \nv1\t\nmore\r\n")
+    assert again["id"] == first["id"] and again["version"] == 1
+    assert len(_history(db, pid, "auth-flow")) == 1
+    changed = _idea(db, pid, "## Flow\r\nmore\r\nv1\r\n")
+    assert changed["version"] == 2 and changed["spec_version"] == "0.2"
+    assert docs.spec_text_hash("a \nb\r\n") == docs.spec_text_hash("a\nb\n")
+    assert docs.spec_text_hash("a\nb") != docs.spec_text_hash("b\na")
+
+
+def test_a_save_stores_the_identity_hash_so_a_later_normalized_save_is_the_same_version(db, pid):
+    """The identity hash is stored with the row: a later save whose text differs only in
+    trailing spaces matches it. Without the stored hash the raw digest would differ and
+    the same text would take a new minor."""
+    first = _idea(db, pid, "## Flow\nv1  \nmore")
+    row = _history(db, pid, "auth-flow")[-1]
+    assert row.spec_text_hash == docs.spec_text_hash("## Flow\nv1  \nmore")
+    assert row.spec_text_hash != row.content_hash
+    again = _idea(db, pid, "## Flow\nv1\nmore")
+    assert again["id"] == first["id"] and len(_history(db, pid, "auth-flow")) == 1
+
+
+def test_a_draft_save_with_the_same_text_modulo_spaces_and_line_endings_stores_no_version(db, pid):
+    """The draft path numbers by the same rule, and the lock carries the identity hash."""
+    prd = prd_svc.create_prd(db, title="Auth numbering", project_id=pid, body=BODY)
+    first = _draft(db, pid, "## Flow\nv1", prd.id)
+    assert first["spec_version"] == "0.1"
+    same = _draft(db, pid, "## Flow  \r\nv1\r\n", prd.id)
+    assert same["id"] == first["id"] and same["spec_version"] == "0.1"
+    changed = _draft(db, pid, "## Flow\nv2", prd.id)
+    assert changed["spec_version"] == "0.2" and changed["id"] != first["id"]
+    assert len(_history(db, pid, "auth-flow")) == 2
+    approve(db, prd)
+    rows = _history(db, pid, "auth-flow")
+    assert rows[-1].status == "approved" and (rows[-1].spec_major, rows[-1].spec_minor) == (1, 0)
+    assert rows[-1].spec_text_hash == rows[-2].spec_text_hash != ""
+
+
+def test_a_row_written_before_the_rule_never_invents_sameness(db, pid):
+    """A legacy row holds no identity hash: its raw digest can still prove sameness for
+    text already in normalized shape, but never claims it for text it cannot compare."""
+    first = _idea(db, pid, "## Flow\nv1")
+    legacy = _history(db, pid, "auth-flow")[-1]
+    legacy.spec_text_hash = ""
+    db.commit()
+    assert _idea(db, pid, "## Flow\nv1")["id"] == first["id"]
+    assert len(_history(db, pid, "auth-flow")) == 1
+
+    spaced = _idea(db, pid, "## Flow\nv1  \nmore", slug="billing-flow", title="Billing")
+    row = _history(db, pid, "billing-flow")[-1]
+    row.spec_text_hash = ""
+    db.commit()
+    again = _idea(db, pid, "## Flow\nv1\nmore", slug="billing-flow", title="Billing")
+    assert again["id"] != spaced["id"] and again["spec_version"] == "0.2"

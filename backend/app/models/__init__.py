@@ -5647,6 +5647,10 @@ class Document(Base):
     # The approved `major.minor` this draft started from. Empty: started from an idea,
     # which is not the same as having looked and found a base.
     spec_base: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The body's identity hash under the spec text rule (GRPH-3259): trailing spaces on a
+    # line and the line-ending style are ignored. Empty on other kinds and on rows written
+    # before the rule — empty means "not comparable", never "unchanged".
+    spec_text_hash: Mapped[str] = mapped_column(String, default="", server_default="")
     # The PRD that owns the design set (or, for a preamble, the visual system).
     # Null on a `system_spec` idea: it is not linked to a PRD. Set while it is a draft.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
