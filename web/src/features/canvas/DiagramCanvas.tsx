@@ -36,6 +36,11 @@ function findText(diagram: CanvasDiagram | null, id: string): string {
   return `${id} ${box?.label ?? group?.label ?? ""}`;
 }
 
+/** True when a label draws a citation as a link. */
+function hasLink(label: string): boolean {
+  return splitLabel(label).some((part) => part.token);
+}
+
 /** True when the viewport does not hold the whole laid-out map. */
 function onlyPartVisible(viewport: Viewport, width: number, height: number): boolean {
   const left = (0 - viewport.x) / viewport.k;
@@ -203,11 +208,16 @@ export function DiagramCanvas({
       return next;
     });
   }, []);
+  // The group Enter or Space just closed or opened. Its node is drawn again, so focus has
+  // to be put back on it. A group toggled with the mouse never sets this.
+  const refocus = React.useRef<string | null>(null);
   const kb = useGraphKeyboard({
     order: tabOrder,
     onSelect: (id) => {
-      if (diagram?.groups[id]) toggle(id);
-      else setSelected(id);
+      if (diagram?.groups[id]) {
+        refocus.current = id;
+        toggle(id);
+      } else setSelected(id);
     },
     onClear: () => setSelected(null),
     onExpand: () => {},
@@ -224,27 +234,18 @@ export function DiagramCanvas({
     setRevealId(null);
   }, [revealId, layout, view.fitTo]);
 
-  // Closing or opening a group remounts that group's node. Put focus back on it so
-  // the next Enter still reaches the same group.
+  // Closing or opening a group from the keyboard remounts that group's node. Put focus back
+  // on it so the next Enter still reaches the same group. Nothing else moves focus here:
+  // a group toggled with the mouse leaves focus where the reader put it.
   React.useEffect(() => {
-    const id = kb.focusId;
+    const id = refocus.current;
+    refocus.current = null;
     if (!id) return;
-    const svg = view.svgRef.current;
-    if (!svg) return;
-    const active = document.activeElement;
-    const ours =
-      active === svg ||
-      svg.contains(active) ||
-      active === document.body ||
-      active === document.documentElement;
-    if (!ours) return;
-    const el = [...svg.querySelectorAll("[data-canvas-id]")].find(
+    const el = [...(view.svgRef.current?.querySelectorAll("[data-canvas-id]") ?? [])].find(
       (node) => node.getAttribute("data-canvas-id") === id,
     );
-    if (el instanceof SVGElement && document.activeElement !== el) {
-      el.focus({ preventScroll: true });
-    }
-  }, [closed, kb.focusId, view.svgRef]);
+    if (el instanceof SVGElement) el.focus({ preventScroll: true });
+  }, [closed, view.svgRef]);
 
   if (!diagram || !scene || !layout) return null;
 
@@ -435,7 +436,13 @@ export function DiagramCanvas({
             : "block h-[min(420px,70vh)] w-full max-w-full touch-none"
         }
         {...view.svgHandlers}
-        onKeyDown={kb.onKeyDown}
+        onKeyDown={(event) => {
+          // Enter and Space act on the box that holds focus. With focus on the canvas itself
+          // no box holds it, so the box the arrows last reached is not opened behind the reader.
+          const opens = event.key === "Enter" || event.key === " ";
+          if (opens && event.target === event.currentTarget) return;
+          kb.onKeyDown(event);
+        }}
       >
         <g transform={view.transform}>
           {scene.boxes
@@ -452,6 +459,7 @@ export function DiagramCanvas({
                   role="button"
                   aria-label={`${box.label}, group, open`}
                   aria-expanded={true}
+                  onFocus={() => kb.setFocusId(box.id)}
                   data-canvas-id={box.id}
                   data-canvas-group={box.id}
                   data-closed="false"
@@ -548,14 +556,20 @@ export function DiagramCanvas({
               const highlighted = closedGroup && insideGroup === box.id;
               const stepNumbers = numbers(box.id);
               const onCurrent = Boolean(currentEnds?.has(box.id));
+              // A button's children are hidden from assistive technology, so a box whose
+              // label holds a link is a group: the link inside it stays a link.
+              const holdsLink = hasLink(box.label);
               return (
                 <g
                   key={box.id}
                   ref={kb.registerNode(box.id)}
                   tabIndex={NODE_TAB_INDEX}
-                  role="button"
+                  role={holdsLink ? "group" : "button"}
+                  aria-roledescription={holdsLink && !closedGroup ? "box" : undefined}
                   aria-label={closedGroup ? `${box.label}, group, closed` : box.label}
-                  aria-expanded={closedGroup ? false : undefined}
+                  aria-expanded={closedGroup && !holdsLink ? false : undefined}
+                  // Focus on the box, or on a link inside it, makes it the box the keys act on.
+                  onFocus={() => kb.setFocusId(box.id)}
                   data-canvas-id={box.id}
                   data-canvas-box={box.kind === "box" ? box.id : undefined}
                   data-canvas-group={closedGroup ? box.id : undefined}
