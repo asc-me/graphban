@@ -33,7 +33,6 @@ from app.models import Credential, DeploymentConfig, LlmCallSpan, Organization, 
 from app.services import insights as insights_svc
 from app.services import memory as mem_svc
 from app.services import platform as platform_svc
-from app.services import setup as setup_svc
 from tests import attest
 from tests.stubserver import StubServer
 
@@ -505,24 +504,40 @@ def test_extraction_uses_the_scope_default_when_the_project_has_no_credential(cl
     assert spans[0].feature == "lessons.extract"
 
 
-def test_offline_project_closes_on_the_stub_even_with_an_openai_default(client, auth, db):
-    pid = _proj(client, auth, "ExtractExplicitOffline")
-    httpd, hd = _openai_endpoint()
+def test_a_recorded_offline_choice_sends_lessons_where_it_sends_chat(client, auth, db):
+    """Setup's `offline` decision is a record of what the person picked in the wizard. It is
+    set once and nothing clears it, and `resolve_chat` does not read it: a project that
+    stayed Offline and later inherited a scope default has its chat answered by that default.
+
+    Extraction has no rule of its own for that flag. It goes where `resolve_chat` goes, so
+    one project never runs two providers. The assertion is the agreement, not which side
+    wins: whether Offline should outrank an inherited default is GRPH-3320, and it would be
+    decided in `resolve_chat`, for chat and lessons together."""
+    pid = _proj(client, auth, "ExtractRecordedOffline")
+    httpd, hd = _ollama_endpoint()
     try:
         url = f"http://127.0.0.1:{httpd.server_address[1]}"
-        db.add(Credential(id="cred_3309_openai", kind="openai", base_url=url,
-                          model="gpt-4.1", label="default", state="valid"))
-        db.add(DeploymentConfig(scope="", default_credential_id="cred_3309_openai"))
-        setup_svc.confirm(db, pid, "offline")
+        db.add(Credential(id="cred_3309_offline_default", kind="ollama", base_url=url,
+                          model="mistral-small3.1:24b", label="default", state="valid"))
+        db.add(DeploymentConfig(scope="", default_credential_id="cred_3309_offline_default"))
+        db.commit()
+        client.post(f"/api/projects/{pid}/setup/confirm", headers=auth,
+                    json={"decision": "offline"}).raise_for_status()
 
         _close_item(client, auth, pid)
-
-        assert hd.requests == []
+        requests = list(hd.requests)
     finally:
         httpd.server_close()
 
-    assert platform_svc.resolve_chat(db, pid).provider_id == "stub"
-    assert [span.provider for span in _extract_spans(pid)] == ["stub"]
+    db.expire_all()
+    assert db.get(Project, pid).setup_decisions["offline"] is True
+    chat = platform_svc.resolve_chat(db, pid)
+    spans = _extract_spans(pid)
+    assert len(spans) == 1
+    assert (spans[0].provider, spans[0].model) == (chat.provider_id, chat.model), (
+        "lesson extraction and chat resolved differently for one project")
+    assert bool(requests) == (chat.provider_id != "stub")
+    assert all(body["model"] == chat.model for _path, body in requests)
 
 
 def test_a_project_with_nothing_configured_stays_on_the_stub(client, auth, db):
