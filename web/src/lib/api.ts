@@ -1629,6 +1629,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ project_id: projectId, ...body }),
     }),
+  /** Save a system-spec idea as the signed-in person (GRPH-3256). `base` is the
+   *  `spec_version` the edit was made from; a stale one is refused naming the newer
+   *  version. A changed save is a new row, so the reply's `id` opens what was stored. */
+  putIdea: (projectId: string, body: { slug: string; title: string; body: string; base: string }) =>
+    request<SpecIdeaWrite>("/specs/ideas", {
+      method: "PUT",
+      body: JSON.stringify({ project_id: projectId, ...body }),
+    }),
   /** The contract on one project link, as `get_contract` returns it. Either end may read it. */
   linkContract: (linkId: string) =>
     request<SpecContract>(`/project-links/${encodeURIComponent(linkId)}/contract`),
@@ -2421,6 +2429,8 @@ export interface SpecIdeaWrite {
   governing: boolean;
   version: number;
   content_hash: string;
+  /** The stored row's `major.minor` (GRPH-3261); older servers leave it out. */
+  spec_version?: string;
   chunks: { heading: string; text: string }[];
 }
 

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   linkContract: vi.fn(),
   putLinkContract: vi.fn(),
   startFlow: vi.fn(),
+  putIdea: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -353,4 +354,167 @@ describe("contract", () => {
     expect(await screen.findByRole("button", { name: "Write contract" })).toBeInTheDocument();
     expect(screen.getByTestId("contract-absent")).toBeInTheDocument();
   });
+});
+
+describe("idea board positions (GRPH-3256)", () => {
+  const SKETCH = {
+    shapes: [
+      { id: "n1", kind: "text", x: 20, y: 20, w: 80, h: 20, label: "Welcome", style: {} },
+      { id: "n2", kind: "text", x: 200, y: 40, w: 80, h: 20, label: "Later", style: {} },
+    ],
+    arrows: [],
+  };
+  const IDEA_BODY = ["# Board", "", "Intro prose.", "", "```sketch", JSON.stringify(SKETCH), "```", "", "After prose."].join("\n");
+
+  function ideaDoc(over: Record<string, unknown> = {}) {
+    return reference({
+      kind: "system_spec", slug: "board-idea", title: "Board idea",
+      status: "idea", spec_version: "0.2", prd_id: null,
+      body: IDEA_BODY, sections: [],
+      history: [
+        { id: "DOC-1", version: 1, content_hash: H("a"), created_by: "key:Dana", current: false, status: "idea", spec_version: "0.1" },
+        { id: "DOC-2", version: 2, content_hash: H("b"), created_by: "key:Dana", current: true, status: "idea", spec_version: "0.2" },
+      ],
+      ...over,
+    });
+  }
+
+  function savedRow() {
+    return {
+      id: "DOC-3", slug: "board-idea", title: "Board idea", status: "idea", prd_id: null,
+      governing: false, version: 3, content_hash: H("c"), spec_version: "0.3", chunks: [],
+    };
+  }
+
+  const drag = (el: Element, dx = 25, dy = 4) => {
+    fireEvent.pointerDown(el, { clientX: 0, clientY: 0, pointerId: 1 });
+    fireEvent.pointerMove(el, { clientX: dx, clientY: dy, pointerId: 1 });
+    fireEvent.pointerUp(el, { clientX: dx, clientY: dy, pointerId: 1 });
+  };
+
+  const fenceScene = (body: string) => JSON.parse(body.split("```sketch\n")[1].split("\n```")[0]);
+
+  it("drag, save, reload: the note is where it was left and the rest of the body is as written", async () => {
+    let savedBody = "";
+    mocks.putIdea.mockImplementation(async (_pid: string, req: { body: string }) => {
+      savedBody = req.body;
+      return savedRow();
+    });
+    mocks.specDocument.mockImplementation(async (_pid: string, id: string) =>
+      id === "DOC-3"
+        ? ideaDoc({
+            id: "DOC-3", version: 3, spec_version: "0.3", content_hash: H("c"), body: savedBody,
+            history: [
+              { id: "DOC-2", version: 2, content_hash: H("b"), created_by: "key:Dana", current: false, status: "idea", spec_version: "0.2" },
+              { id: "DOC-3", version: 3, content_hash: H("c"), created_by: "key:Dana", current: true, status: "idea", spec_version: "0.3" },
+            ],
+          })
+        : ideaDoc());
+    show("/prds/documents/DOC-2");
+    const board = await screen.findByTestId("board-reader");
+    expect(board.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("60");
+    drag(board.querySelector('[data-shape-id="n1"]')!);
+    expect(board.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("85");
+    // A drag never writes on its own: every changed save is a new version.
+    expect(mocks.putIdea).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByTestId("save-positions"));
+    await waitFor(() => expect(mocks.putIdea).toHaveBeenCalledTimes(1));
+    const req = mocks.putIdea.mock.calls[0][1];
+    expect(req.base).toBe("0.2");
+    expect(req.slug).toBe("board-idea");
+    expect(req.title).toBe("Board idea");
+    expect(savedBody.startsWith("# Board\n\nIntro prose.")).toBe(true);
+    expect(savedBody.endsWith("After prose.")).toBe(true);
+    // The reload draws the saved body: the note is where it was left, the other untouched.
+    await waitFor(() => expect(screen.getByTestId("reference-version")).toHaveTextContent("0.3"), { timeout: 5000 });
+    const reloaded = await screen.findByTestId("board-reader");
+    expect(reloaded.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("85");
+    expect(reloaded.querySelector('[data-shape-id="n1"] text')!.getAttribute("y")).toBe("34");
+    expect(reloaded.querySelector('[data-shape-id="n2"] text')!.getAttribute("x")).toBe("240");
+  }, 20000);
+
+  it("two drags and one save make one write with the right base, and only the sketch fence changes", async () => {
+    mocks.putIdea.mockResolvedValue(savedRow());
+    mocks.specDocument.mockResolvedValue(ideaDoc());
+    show("/prds/documents/DOC-2");
+    const board = await screen.findByTestId("board-reader");
+    drag(board.querySelector('[data-shape-id="n1"]')!);
+    drag(board.querySelector('[data-shape-id="n2"]')!, 10, 0);
+    expect(mocks.putIdea).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByTestId("save-positions"));
+    await waitFor(() => expect(mocks.putIdea).toHaveBeenCalledTimes(1));
+    const req = mocks.putIdea.mock.calls[0][1];
+    expect(req.base).toBe("0.2");
+    const scene = fenceScene(req.body);
+    expect(scene.shapes.find((s: { id: string }) => s.id === "n1")).toMatchObject({ x: 45, y: 24 });
+    expect(scene.shapes.find((s: { id: string }) => s.id === "n2")).toMatchObject({ x: 210, y: 40 });
+    expect(req.body.startsWith("# Board\n\nIntro prose.")).toBe(true);
+    expect(req.body.endsWith("After prose.")).toBe(true);
+  }, 20000);
+
+  it("a stale base shows the refusal and keeps the moves for a save against the newer version", async () => {
+    mocks.putIdea.mockRejectedValueOnce(new Error(JSON.stringify({ detail: "board-idea is at 0.3, not 0.2" })));
+    mocks.specDocument.mockResolvedValue(ideaDoc());
+    show("/prds/documents/DOC-2");
+    const board = await screen.findByTestId("board-reader");
+    drag(board.querySelector('[data-shape-id="n1"]')!);
+    await userEvent.click(screen.getByTestId("save-positions"));
+    expect(await screen.findByTestId("spec-error")).toHaveTextContent("board-idea is at 0.3, not 0.2");
+    // The moves are kept: the note is still where it was dragged, and the action is still offered.
+    expect(board.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("85");
+    expect(screen.getByTestId("save-positions")).toBeInTheDocument();
+    mocks.putIdea.mockResolvedValue(savedRow());
+    await userEvent.click(screen.getByTestId("save-positions"));
+    await waitFor(() => expect(mocks.putIdea).toHaveBeenCalledTimes(2));
+    const scene = fenceScene(mocks.putIdea.mock.calls[1][1].body);
+    expect(scene.shapes.find((s: { id: string }) => s.id === "n1")).toMatchObject({ x: 45, y: 24 });
+  }, 20000);
+
+  it("an older version offers no drag and makes no write", async () => {
+    mocks.specDocument.mockResolvedValue(ideaDoc({ id: "DOC-1", version: 1, spec_version: "0.1", content_hash: H("a") }));
+    show("/prds/documents/DOC-1");
+    const board = await screen.findByTestId("board-reader");
+    drag(board.querySelector('[data-shape-id="n1"]')!);
+    expect(board.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("60");
+    expect(screen.queryByTestId("save-positions")).not.toBeInTheDocument();
+    expect(mocks.putIdea).not.toHaveBeenCalled();
+    expect(screen.getByTestId("reference-older")).toBeInTheDocument();
+  }, 20000);
+
+  it("a locked version offers no drag and makes no write", async () => {
+    mocks.specDocument.mockResolvedValue(ideaDoc({ status: "approved", spec_version: "1.0", prd_id: "GRPH-P9" }));
+    show("/prds/documents/DOC-2");
+    const board = await screen.findByTestId("board-reader");
+    drag(board.querySelector('[data-shape-id="n1"]')!);
+    expect(board.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("60");
+    expect(screen.queryByTestId("save-positions")).not.toBeInTheDocument();
+    expect(mocks.putIdea).not.toHaveBeenCalled();
+  }, 20000);
+
+  it("a PRD's draft, a reference document and an unreadable body offer no drag", async () => {
+    mocks.specDocument.mockResolvedValue(ideaDoc({ status: "draft", spec_version: "1.1", prd_id: "GRPH-P9" }));
+    show("/prds/documents/DOC-2");
+    let board = await screen.findByTestId("board-reader");
+    drag(board.querySelector('[data-shape-id="n1"]')!);
+    expect(board.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("60");
+    expect(screen.queryByTestId("save-positions")).not.toBeInTheDocument();
+    cleanup();
+
+    mocks.specDocument.mockResolvedValue(reference({ body: IDEA_BODY, sections: [] }));
+    show("/prds/documents/DOC-2");
+    board = await screen.findByTestId("board-reader");
+    drag(board.querySelector('[data-shape-id="n1"]')!);
+    expect(board.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("60");
+    cleanup();
+
+    // A body that is not stored: the sections are drawn, and they do not drag either.
+    mocks.specDocument.mockResolvedValue(reference({
+      body_state: "unreadable", body: null, sections: [{ heading: "", text: IDEA_BODY }],
+    }));
+    show("/prds/documents/DOC-2");
+    board = await within(await screen.findByTestId("body-sections")).findByTestId("board-reader");
+    drag(board.querySelector('[data-shape-id="n1"]')!);
+    expect(board.querySelector('[data-shape-id="n1"] text')!.getAttribute("x")).toBe("60");
+    expect(mocks.putIdea).not.toHaveBeenCalled();
+  }, 20000);
 });

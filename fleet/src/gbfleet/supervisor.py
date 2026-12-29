@@ -4151,7 +4151,7 @@ def latest_head(repo: Path, orphan, row: dict | None):
         wt_mod._ensure_local_branch(repo, branch)
     except wt_mod.ResumeFailed:
         return orphan
-    if wt_mod.is_ancestor(repo, orphan.commit, branch):
+    if wt_mod.is_ancestor(repo, orphan.commit, wt_mod.branch_rev(repo, branch)):
         return replace(orphan, branch=branch)
     return orphan
 
