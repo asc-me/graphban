@@ -385,7 +385,9 @@ def test_the_reading_names_the_fallback_when_the_default_is_unusable(client, aut
 # ---- what Offline does NOT cover -----------------------------------------------------------
 
 
-def test_embeddings_and_the_decider_are_unchanged(db, project):
+def test_embeddings_are_unchanged_but_the_decider_stops(db, project):
+    """GRPH-3336 supersedes GRPH-3320's decider carve-out: Offline now stops the decider
+    models too. Embeddings stay the deploy-time setting, exactly as before."""
     from app.services import embedder as embedder_svc
 
     embed = _credential(db, "cred_embed", kind="ollama", model="nomic-embed-text", key="")
@@ -403,5 +405,286 @@ def test_embeddings_and_the_decider_are_unchanged(db, project):
     after_embed = embedder_svc.resolve_embedder(db, "")
     after_decider = platform_svc.resolve_decider(db, "p1")
     assert type(after_embed) is type(before_embed)
-    assert after_decider.credential_id == "cred_decider"
-    assert after_decider.decider is not None
+    assert after_decider.decider is None
+    assert after_decider.source == "offline"
+    assert after_decider.credential_id == ""
+
+
+# ---- the decider stops under Offline (GRPH-3336) -----------------------------------------
+
+
+def _decider_default(db, cid="cred_dec", model="head-1"):
+    decider = _credential(db, cid, kind="systemone", model=model)
+    db.add(DeploymentConfig(scope="", decider_credential_id=decider.id))
+    db.commit()
+    return decider
+
+
+def test_offline_stops_the_deployment_default_decider(db, project):
+    _decider_default(db)
+    assert platform_svc.resolve_decider(db, "p1").credential_id == "cred_dec"
+
+    _choose_offline(db)
+
+    resolved = platform_svc.resolve_decider(db, "p1")
+    assert resolved.decider is None
+    assert resolved.source == "offline"
+    assert resolved.credential_id == ""
+
+
+def test_offline_stops_a_project_decider_pointer(db, project):
+    _decider_default(db)
+    own = _credential(db, "cred_own_dec", kind="systemone", model="head-own")
+    own.state = "valid"
+    db.commit()
+    platform_svc.set_project_decider(db, "p1", decider_credential_id=own.id)
+    assert platform_svc.resolve_decider(db, "p1").credential_id == own.id
+
+    _choose_offline(db)
+
+    resolved = platform_svc.resolve_decider(db, "p1")
+    assert resolved.decider is None and resolved.source == "offline"
+
+
+def test_offline_stops_grill_classify_and_a_model_tier_decider(db, project):
+    decider = _credential(db, "cred_dec", kind="systemone", model="head-1")
+    platform_svc.set_project_decider_roles(db, "p1", {
+        "grill.classify": {"credential_id": decider.id, "gate_passed": True,
+                           "calibrated_head": "head-1"},
+        "delegation.tier": {"credential_id": decider.id, "gate_passed": True,
+                            "calibrated_head": "head-1"},
+    })
+    for role in ("grill.classify", "delegation.tier"):
+        assert platform_svc.resolve_decider(db, "p1", role).credential_id == decider.id
+
+    _choose_offline(db)
+
+    for role in ("grill.classify", "delegation.tier"):
+        resolved = platform_svc.resolve_decider(db, "p1", role)
+        assert resolved.decider is None, f"{role} still resolved a model decider"
+        assert resolved.source == "offline" and resolved.credential_id == ""
+
+
+def test_a_bare_offline_flag_keeps_todays_decider(db, project):
+    _decider_default(db)
+    _bare_flag(db, project)
+
+    resolved = platform_svc.resolve_decider(db, "p1")
+    assert resolved.credential_id == "cred_dec"
+    assert resolved.decider is not None
+
+
+def test_turning_offline_off_restores_the_decider(db, project):
+    _decider_default(db)
+    _choose_offline(db)
+    assert platform_svc.resolve_decider(db, "p1").decider is None
+
+    chat = _credential(db, "cred_chat")
+    platform_svc.set_project_credential(db, "p1", credential_id=chat.id)  # turns Offline off
+
+    restored = platform_svc.resolve_decider(db, "p1")
+    assert restored.credential_id == "cred_dec"
+    assert restored.decider is not None
+
+
+def test_tier_scorer_keeps_working_under_offline(db, project):
+    from app.models import Item, TierScorer
+    from app.providers.decide import noul
+    from app.services import delegation as dsvc
+
+    name = "tier-scorer-20261130-cafebabe"
+    db.add(TierScorer(name=name, feature_names=["touchpoint_count"],
+                      means={"touchpoint_count": 2.0}, scales={"touchpoint_count": 2.0},
+                      coefficients={"touchpoint_count": 1.0}, intercept=0.5,
+                      cheap_model="claude:haiku"))
+    db.commit()
+    cred = platform_svc.create_credential(db, "", kind="tier_scorer", model=name)
+    platform_svc.set_project_decider_roles(db, "p1", {"delegation.tier": {
+        "credential_id": cred.id, "thresholds": {"accept": 0.7, "reject": 0.3},
+        "abstain_band": [0.3, 0.7], "gate_passed": True, "calibrated_head": name,
+        "cheap_model": "claude:haiku"}})
+
+    _choose_offline(db)
+
+    resolved = platform_svc.resolve_decider(db, "p1", "delegation.tier")
+    assert resolved.decider is not None
+    assert resolved.provider_id == "tier_scorer"
+    assert resolved.credential_id == cred.id
+    # It actually scores: arithmetic inside the server, no text leaves.
+    item = Item(id="i1", project_id="p1", number=1, title="t", status="next",
+                touchpoints=["a/b.py", "c/d.py", "e/f.py", "g/h.py"])
+    db.add(item)
+    db.commit()
+    state = dsvc._tier_state(db, item, scorer_cheap_model="claude:haiku")
+    decision = resolved.decider.decide(state=state, questions=[noul("q", "x")])
+    assert "q" in decision.answers
+
+
+class _RecordingDecider:
+    """The decider a model credential would build. Counts builds and calls, so a job that
+    reaches a model under Offline is caught even if it never gets a usable answer."""
+
+    model = "recording-head"
+
+    def __init__(self):
+        self.built = 0
+        self.calls = 0
+
+    def decide(self, *, state, questions):
+        self.calls += 1
+        from app.providers.decide import Answer, Decision
+        answers = {}
+        for q in questions:
+            key = q.key if hasattr(q, "key") else q
+            answers[key] = Answer(value=0.9, confidence=1.0)
+        return Decision(answers=answers, model=self.model)
+
+
+def _install_recording_decider(monkeypatch):
+    from app import providers
+
+    fake = _RecordingDecider()
+
+    def build(kind, *a, **k):
+        fake.built += 1
+        return fake
+
+    monkeypatch.setattr(providers, "build_decider", build)
+    return fake
+
+
+def test_offline_project_makes_no_decider_call(db, project, monkeypatch):
+    """Sabotage the CALL, not just resolution: drive the memory judge, the grill classifier
+    and the tier decider through their real entry points with a recording fake installed as
+    the decider every model credential would build. Offline must call none of them."""
+    from app.models import Item, MemoryShard, Prd
+    from app.services import delegation as dsvc
+    from app.services import memory as mem_svc
+    from app.services import prds as prds_svc
+
+    fake = _install_recording_decider(monkeypatch)
+    decider = _decider_default(db, model="recording-head")
+    platform_svc.set_project_decider_roles(db, "p1", {
+        "memory.decide": {"credential_id": decider.id},
+        "grill.classify": {"credential_id": decider.id, "gate_passed": True,
+                           "calibrated_head": "recording-head"},
+        "delegation.tier": {"credential_id": decider.id, "gate_passed": True,
+                            "calibrated_head": "recording-head", "cheap_model": "claude:haiku",
+                            "thresholds": {"accept": 0.7, "reject": 0.3},
+                            "abstain_band": [0.3, 0.7]},
+    })
+    # Control: before Offline the pointer really resolves to the fake, so the wiring is live.
+    assert platform_svc.resolve_decider(db, "p1").decider is fake
+    fake.built = 0
+    fake.calls = 0
+
+    _choose_offline(db)
+
+    shard = MemoryShard(id="sh1", project_id="p1", text="a durable fact worth keeping")
+    prd = Prd(id="PRD-1", project_id="p1", number=1, title="T", body="b")
+    item = Item(id="i1", project_id="p1", number=1, title="t", status="next",
+                touchpoints=["a/b.py"])
+    db.add_all([shard, prd, item])
+    db.commit()
+    monkeypatch.setattr(dsvc, "_cheap_models", lambda d, pid: {"claude:haiku"})
+
+    verdict, cause = mem_svc.judge_verdict(db, shard)
+    assert cause == "no_provider"  # the offline stub, not a decider
+    assert prds_svc._decider_grill_verdicts(db, prd, ["a"]) is None
+    assert dsvc.tier_for(None, db=db, item=item)["basis"] == "none"  # today's rule
+
+    assert fake.calls == 0, "Offline called a decider model"
+    assert fake.built == 0, "Offline even built a model decider"
+
+
+# ---- setting a model while Offline is not silently ignored (GRPH-3336) -------------------
+
+
+def test_setting_a_task_model_while_offline_is_refused(db, project):
+    _choose_offline(db)
+    cred = _credential(db, "cred_role")
+
+    with pytest.raises(ValueError, match="Offline"):
+        platform_svc.set_project_roles(db, "p1", {"memory.judge": {"credential_id": cred.id}})
+
+    assert (db.get(Project, "p1").chat_roles or {}) == {}
+
+
+def test_setting_a_task_model_while_offline_is_refused_over_rest(client, auth, db):
+    """The refusal reaches the API boundary as a 422 naming Offline, not a silent save."""
+    pid = client.post("/api/projects", json={"name": "OfflineRoles"}, headers=auth).json()["id"]
+    project = db.get(Project, pid)
+    assert client.post(f"/api/projects/{pid}/setup/confirm",
+                       json={"decision": "offline"}, headers=auth).status_code == 200
+    cred = Credential(id="cred_rest_role", kind="anthropic", model="claude-x",
+                      api_key=secrets.encrypt("sk-live"), label="role", org_id=project.org_id)
+    db.add(cred)
+    db.commit()
+
+    r = client.put(f"/api/platform/credentials/roles?project_id={pid}",
+                   json={"roles": {"memory.judge": {"credential_id": cred.id}}}, headers=auth)
+
+    assert r.status_code == 422
+    assert "Offline" in r.json()["detail"]
+    assert (db.get(Project, pid).chat_roles or {}) == {}
+
+
+def test_setting_a_decider_model_while_offline_is_refused(db, project):
+    _choose_offline(db)
+    decider = _credential(db, "cred_dec", kind="systemone", model="head-1")
+    decider.state = "valid"
+    db.commit()
+
+    with pytest.raises(ValueError, match="Offline"):
+        platform_svc.set_project_decider_roles(
+            db, "p1", {"memory.decide": {"credential_id": decider.id}})
+    with pytest.raises(ValueError, match="Offline"):
+        platform_svc.set_project_decider(db, "p1", decider_credential_id=decider.id)
+
+    assert (db.get(Project, "p1").decider_roles or {}) == {}
+    assert db.get(Project, "p1").decider_credential_id is None
+
+
+def test_an_unchanged_pointer_carried_while_offline_is_allowed(db, project):
+    cred = _credential(db, "cred_role")
+    platform_svc.set_project_roles(db, "p1", {"memory.judge": {"credential_id": cred.id}})
+    _choose_offline(db)
+
+    # The Settings UI sends the full map; carrying the same pointer is not a new choice.
+    platform_svc.set_project_roles(db, "p1", {"memory.judge": {"credential_id": cred.id}})
+
+    assert db.get(Project, "p1").chat_roles["memory.judge"]["credential_id"] == cred.id
+
+
+def test_clearing_a_role_while_offline_is_allowed(db, project):
+    cred = _credential(db, "cred_role")
+    platform_svc.set_project_roles(db, "p1", {"memory.judge": {"credential_id": cred.id}})
+    _choose_offline(db)
+
+    platform_svc.set_project_roles(db, "p1", {})
+
+    assert (db.get(Project, "p1").chat_roles or {}) == {}
+
+
+def test_pointing_a_tier_scorer_while_offline_is_allowed(db, project):
+    from app.models import TierScorer
+
+    name = "tier-scorer-20261130-0badc0de"
+    db.add(TierScorer(name=name, feature_names=["touchpoint_count"],
+                      means={"touchpoint_count": 2.0}, scales={"touchpoint_count": 2.0},
+                      coefficients={"touchpoint_count": 1.0}, intercept=0.5,
+                      cheap_model="claude:haiku",
+                      s0={"pass": True, "accept_threshold": 0.66, "reject_threshold": 0.21,
+                          "abstain_band": [0.21, 0.66], "cheap_adapter_model": "claude:haiku"}))
+    # A model decider pointer stored BEFORE Offline, carried by use_tier_scorer's full map.
+    decider = _credential(db, "cred_dec", kind="systemone", model="head-1")
+    platform_svc.set_project_decider_roles(
+        db, "p1", {"memory.decide": {"credential_id": decider.id}})
+    db.commit()
+
+    _choose_offline(db)
+    project = platform_svc.use_tier_scorer(db, "p1", name)
+
+    assert project.decider_roles["delegation.tier"]["credential_id"]
+    resolved = platform_svc.resolve_decider(db, "p1", "delegation.tier")
+    assert resolved.provider_id == "tier_scorer" and resolved.decider is not None

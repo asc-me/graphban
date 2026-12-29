@@ -646,6 +646,10 @@ def set_project_roles(db: Session, project_id: str, roles: dict) -> Project:
 
     Sending `{}` clears every override (inherit). Sending `{role: {}}` or `{role: null}`
     clears that one role. A credential_id must be in the project's scope.
+
+    While Offline is in effect a NEW per-task model is refused with a message naming
+    Offline (GRPH-3336) — it would be stored and silently never called. Clearing a role,
+    `none`, and an unchanged pointer carried in the map are all still allowed.
     """
     project = db.get(Project, project_id)
     if project is None:
@@ -654,6 +658,8 @@ def set_project_roles(db: Session, project_id: str, roles: dict) -> Project:
         raise ValueError("chat_roles must be an object")
     cleaned: dict = {}
     scope = scope_for(db, project_id)
+    offline = setup_svc.offline_in_effect(project.setup_decisions)
+    stored = project.chat_roles or {}
     known = set(CHAT_ROLES) | set(DECIDER_ROLES)
     for name, spec in roles.items():
         if name not in known:
@@ -687,6 +693,16 @@ def set_project_roles(db: Session, project_id: str, roles: dict) -> Project:
             entry["credential_id"] = cred_id
         if model_over:
             entry["model_override"] = str(model_over)
+        if offline:
+            # A NEW model pointer would be stored and silently never called (GRPH-3336).
+            # An unchanged pointer carried in the full map is not a new choice, so it passes.
+            prior = stored.get(name) or {}
+            if (entry.get("credential_id") != prior.get("credential_id")
+                    or entry.get("model_override", "") != (prior.get("model_override") or "")):
+                raise ValueError(
+                    f"Offline is in effect for this project; the {name} model would not be "
+                    "called. Choose a model in Setup to turn Offline off first."
+                )
         cleaned[name] = entry
     project.chat_roles = cleaned
     db.commit()
@@ -741,9 +757,12 @@ def _no_decider(source: str = "none", fell_back_from: str = "") -> Resolved:
 
 
 def _resolve_role_spec(db: Session, spec: dict, scope: str, source: str,
-                       project_id: str) -> Resolved | None:
+                       project_id: str, *, offline: bool = False) -> Resolved | None:
     """One role pointer. None when the spec names nothing (keep looking); otherwise the
-    answer: `none` disables, a usable decider credential wins, an unusable one is named."""
+    answer: `none` disables, a usable decider credential wins, an unusable one is named.
+
+    Under Offline a model credential is not called (GRPH-3336); a `tier_scorer` is
+    arithmetic inside the server, sends no text anywhere, and still resolves."""
     cred_id = (spec.get("credential_id") or "") or None
     if not cred_id:
         return None
@@ -751,6 +770,8 @@ def _resolve_role_spec(db: Session, spec: dict, scope: str, source: str,
         return _no_decider()
     cred = credential_in_scope(db, cred_id, scope)
     if usable(cred) and provider_registry.serves_decide(cred.kind):
+        if offline and cred.kind != "tier_scorer":
+            return _no_decider("offline")
         return _from_decider_credential(cred, source, project_id=project_id,
                                         role_config=_role_config(spec),
                                         head=str(spec.get("head") or ""), db=db)
@@ -771,13 +792,21 @@ def resolve_decider(db: Session, project_id: str, role: str = MEMORY_DECIDE) -> 
 
     Each role resolves independently; a role with no pointer has no decider. Unlike chat,
     there is no stub fallback. The caller checks `resolved.decider`.
+
+    Offline outranks every pointer for `memory.decide` and `grill.classify` (GRPH-3336):
+    they take the no-decider path. `delegation.tier` still resolves a `tier_scorer` — that
+    is arithmetic inside the server — but not a model credential.
     """
     if role not in DECIDER_JOBS:
         raise ValueError(f"unknown decider role {role!r}; known: {', '.join(DECIDER_JOBS)}")
     scope = scope_for(db, project_id)
     project = db.get(Project, project_id)
+    offline = setup_svc.offline_in_effect(project.setup_decisions if project is not None else None)
+    if offline and role != TIER_JOB:
+        return _no_decider("offline")
 
-    hit = _resolve_role_spec(db, _decider_role_spec(project, role), scope, "role", project_id)
+    hit = _resolve_role_spec(db, _decider_role_spec(project, role), scope, "role", project_id,
+                             offline=offline)
     if hit is not None:
         return hit
 
@@ -801,7 +830,7 @@ def resolve_decider(db: Session, project_id: str, role: str = MEMORY_DECIDE) -> 
     row = db.get(DeploymentConfig, scope)
     hit = _resolve_role_spec(
         db, ((getattr(row, "decider_roles", None) or {}).get(role) or {}) if row else {},
-        scope, "org" if scope else "platform", project_id)
+        scope, "org" if scope else "platform", project_id, offline=offline)
     if hit is not None:
         return hit
 
@@ -819,7 +848,7 @@ def resolve_decider(db: Session, project_id: str, role: str = MEMORY_DECIDE) -> 
         plat = db.get(DeploymentConfig, "")
         hit = _resolve_role_spec(
             db, ((getattr(plat, "decider_roles", None) or {}).get(role) or {}) if plat else {},
-            "", "platform", project_id)
+            "", "platform", project_id, offline=offline)
         if hit is not None:
             return hit
 
@@ -895,11 +924,32 @@ def _clean_decider_roles(db: Session, scope: str, roles: dict) -> dict:
 
 
 def set_project_decider_roles(db: Session, project_id: str, roles: dict) -> Project:
-    """Replace the project's per-job decider pointers. `{}` clears them (inherit)."""
+    """Replace the project's per-job decider pointers. `{}` clears them (inherit).
+
+    While Offline is in effect a NEW model pointer is refused with a message naming
+    Offline (GRPH-3336) — it would be stored and silently never called. A `tier_scorer`
+    pointer is arithmetic inside the server and stays allowed, and a pointer already
+    stored is carried, not re-chosen (so pointing a scorer keeps the other roles)."""
     project = db.get(Project, project_id)
     if project is None:
         raise LookupError(project_id)
-    project.decider_roles = _clean_decider_roles(db, scope_for(db, project_id), roles)
+    scope = scope_for(db, project_id)
+    cleaned = _clean_decider_roles(db, scope, roles)
+    if setup_svc.offline_in_effect(project.setup_decisions):
+        stored = getattr(project, "decider_roles", None) or {}
+        for role, entry in cleaned.items():
+            cred_id = entry.get("credential_id") or ""
+            if not cred_id or cred_id == DECIDER_ROLE_NONE:
+                continue
+            if (stored.get(role) or {}).get("credential_id") == cred_id:
+                continue
+            cred = credential_in_scope(db, cred_id, scope)
+            if cred is not None and cred.kind != "tier_scorer":
+                raise ValueError(
+                    f"Offline is in effect for this project; the {role} decider model would "
+                    "not be called. Choose a model in Setup to turn Offline off first."
+                )
+    project.decider_roles = cleaned
     db.commit()
     db.refresh(project)
     return project
@@ -1085,7 +1135,8 @@ def set_project_decider(db: Session, project_id: str, *,
     """Point one project at a decider credential.
 
     The credential must belong to the project's own scope AND must serve the decider role.
-    An UNPROVEN credential is refused (same gate as set_scope_defaults).
+    An UNPROVEN credential is refused (same gate as set_scope_defaults). While Offline is
+    in effect a NEW decider model is refused naming Offline (GRPH-3336); clearing is allowed.
     """
     project = db.get(Project, project_id)
     if project is None:
@@ -1106,6 +1157,12 @@ def set_project_decider(db: Session, project_id: str, *,
             raise ValueError(
                 f"{decider_credential_id} has never been validated, so it cannot be the "
                 "decider. Use Test connection, or correct and resave it, first."
+            )
+        if (setup_svc.offline_in_effect(project.setup_decisions)
+                and project.decider_credential_id != decider_credential_id):
+            raise ValueError(
+                "Offline is in effect for this project; the memory.decide decider model "
+                "would not be called. Choose a model in Setup to turn Offline off first."
             )
         project.decider_credential_id = decider_credential_id
     db.commit()
