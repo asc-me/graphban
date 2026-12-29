@@ -859,9 +859,9 @@ function removeBoxFromLine(line: string, box: string): LeftOver[] {
 }
 
 /**
- * Remove a box and the connections that touch it. Every other box stays, with its label
- * and shape, and every other connection stays as written. linkStyle numbers follow the
- * connections that are left; a style for a removed connection goes with it.
+ * Remove a box and the connections that touch it. Every other box stays, with its label,
+ * shape and group, and every other connection stays as written. linkStyle numbers follow
+ * the connections that are left; a style for a removed connection goes with it.
  */
 export function canvasRemoveBox(body: string, id: string): string {
   const diagram = readCanvasDiagram(body);
@@ -869,31 +869,43 @@ export function canvasRemoveBox(body: string, id: string): string {
   const lines = body.split("\n");
   const scanned = blankFrontMatter(body).split("\n");
   const flow = new Set(flowLineIndexes(scanned));
+  const { inner } = readBlocks(scanned);
   const styleOrClick = new RegExp(`^(?:style|click)\\s+${escapeRe(id)}(?![\\w-])`);
   // The connections in the order Mermaid numbers them, and whether each one stays.
   const stays: boolean[] = [];
-  const kept: (LeftOver & { flow: boolean })[] = [];
+  const kept: (LeftOver & { flow: boolean; block: number })[] = [];
   lines.forEach((line, i) => {
     const text = scanned[i].trim();
     if (flow.has(i)) {
       for (const edge of scanFlowLine(scanned[i])?.edges ?? []) stays.push(edge.from !== id && edge.to !== id);
-      for (const left of removeBoxFromLine(line, id)) kept.push({ ...left, flow: true });
+      for (const left of removeBoxFromLine(line, id)) kept.push({ ...left, flow: true, block: inner[i] });
       return;
     }
     if (/^%%\s*(?:group|lane)\b/.test(text) || /^class\s+/.test(text)) {
       const stripped = stripMember(line, id);
-      if (stripped !== null) kept.push({ text: stripped, bare: null, flow: false });
+      if (stripped !== null) kept.push({ text: stripped, bare: null, flow: false, block: -1 });
       return;
     }
     if (styleOrClick.test(text)) return;
-    kept.push({ text: line, bare: null, flow: false });
+    kept.push({ text: line, bare: null, flow: false, block: -1 });
   });
 
   // A box that only this line named stays as a line of its own; one named elsewhere does not.
   const named = new Set<string>();
+  // A bare line inside a subgraph is what holds its box there: it stays when no other line
+  // in that subgraph names the box, even one the diagram names elsewhere.
+  const inBlock = new Map<number, Set<string>>();
+  const nameIn = (block: number, nid: string) => {
+    const ids = inBlock.get(block) ?? new Set<string>();
+    ids.add(nid);
+    inBlock.set(block, ids);
+  };
   for (const line of kept) {
     if (!line.flow || line.bare !== null) continue;
-    for (const node of scanFlowLine(line.text)?.nodes ?? []) named.add(node.id);
+    for (const node of scanFlowLine(line.text)?.nodes ?? []) {
+      named.add(node.id);
+      nameIn(line.block, node.id);
+    }
   }
   const numbers: number[] = [];
   let next = 0;
@@ -901,8 +913,9 @@ export function canvasRemoveBox(body: string, id: string): string {
   const out: string[] = [];
   for (const line of kept) {
     if (line.bare !== null) {
-      if (named.has(line.bare)) continue;
+      if (named.has(line.bare) && (line.block < 0 || inBlock.get(line.block)?.has(line.bare))) continue;
       named.add(line.bare);
+      nameIn(line.block, line.bare);
     }
     const match = line.flow ? null : LINK_STYLE.exec(line.text);
     if (!match) {
@@ -1086,6 +1099,13 @@ function moveBoxToGroup(body: string, diagram: CanvasDiagram, id: string, group:
     }
   }
 
+  // The target already names the box on another line: the definition goes in first, so the
+  // shape written first — the label the reader reports — stays the one it was.
+  let insertAt = targetEnd;
+  if (moved >= 0 && mentions.some((i) => i !== moved && inner[i] === target)) {
+    insertAt = blocks[target].open + 1;
+  }
+
   // The lines that would hold the box where it was: a group closed before the target's
   // definition is read takes the box first, as Mermaid does.
   const hoisted = mentions.filter((i) => i !== moved && !allowed.has(inner[i]) && i < targetEnd);
@@ -1123,7 +1143,7 @@ function moveBoxToGroup(body: string, diagram: CanvasDiagram, id: string, group:
 
   let out: { text: string; src: number | null }[] = [];
   for (let i = 0; i < lines.length; i++) {
-    if (i === targetEnd && defText !== null) {
+    if (i === insertAt && defText !== null) {
       out.push({ text: blockIndent(lines, blocks[target]) + defText, src: null });
     }
     if (replaced.has(i)) for (const stub of replaced.get(i)!) out.push({ text: stub, src: null });
