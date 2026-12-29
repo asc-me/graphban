@@ -21,6 +21,7 @@ import base64
 import hashlib
 import os
 import re
+import signal
 import subprocess
 import time
 import uuid
@@ -2171,10 +2172,12 @@ def push_branch(repo: Path | str, branch: str, base: str) -> Pushed:
 class WorktreeSweep:
     """What became of the processes still working inside a worktree at reap (GRPH-3289).
 
-    `stopped` are the pids signalled because their working directory was inside the tree.
-    `uncertain` are processes left running and named because their location or ownership
-    could not be established. `skipped` means the platform cannot read working directories
-    or the roster is unreadable, so the sweep sent no signals.
+    `stopped` are the pids signalled because they were proven to come from the ended
+    child: working directory inside the tree AND the child's marker in their environment
+    (GRPH-3294). `uncertain` are processes left running and named because their location
+    or ownership could not be established. `skipped` means the sweep stopped on a
+    failed prerequisite or lookup. If a start-time recheck failed after a signal,
+    `stopped` records the pids already signalled and no further signals are sent.
     """
 
     stopped: tuple[int, ...] = ()
@@ -2188,30 +2191,84 @@ class WorktreeSweep:
 #: real wait for it to land, bounded so one stuck pid cannot hang the reap.
 SWEEP_EXIT_WAIT = 5.0
 
+#: How long the sweep waits after SIGTERM before SIGKILLing what is still running
+#: (GRPH-3294). Bounded so one process that ignores TERM cannot hang the reap.
+SWEEP_TERM_WAIT = 2.0
+
+#: Events name at most this many processes, with the full count beside the list
+#: (GRPH-3294). One failed `lsof` named about 520 processes with full command lines
+#: in a single 155 KB event.
+SWEEP_EVENT_LIMIT = 20
+
+
+def worktree_is_locked(path: Path | str) -> bool | None:
+    """Whether git has this worktree under `git worktree lock` (GRPH-3294).
+
+    None when git could not be asked. A path that is not a repository at all cannot
+    be a locked worktree, so that answer is False rather than None — the sweep's
+    other gates still apply to it.
+    """
+    target = Path(path).resolve()
+    try:
+        out = _git(Path(path), "worktree", "list", "--porcelain")
+    except GitError as exc:
+        if "not a git repository" in str(exc):
+            return False
+        return None
+    current: Path | None = None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            current = Path(line[len("worktree "):]).resolve()
+        elif line.startswith("locked") and current == target:
+            return True
+    return False
+
+
+def _sweep_still_running(pid: int) -> bool | None:
+    """None means the PID still exists but its state could not be read."""
+    if not hostos.pid_is_alive(pid):
+        return False
+    zombie = hostos.pid_zombie_status(pid)
+    if zombie is not None:
+        return not zombie
+    # The parent may have reaped the process between kill(pid, 0) and ps.
+    return None if hostos.pid_is_alive(pid) else False
+
 
 def sweep_worktree_processes(
-    path: Path | str, *, keep_pids: Iterable[int] | None = None
+    path: Path | str, *, keep_pids: Iterable[int] | None = None,
+    marker: str | None = None,
 ) -> WorktreeSweep:
     """Report processes working inside `path` before the worktree is removed.
 
-    By default, report a skipped sweep and leave every process running. Pass the
-    live children's pids to enable signalling, including an empty collection when
-    the caller knows there are no live children.
+    A process is stopped only when it is PROVEN to come from the ended child
+    (GRPH-3294): its working directory is inside the tree AND its environment carries
+    that child's `marker` — the random value `spawn` put there, which every process the
+    child starts inherits, even into a new session. A working directory alone does not
+    show who started a process: a person's shell, an editor or a live sibling's detached
+    helper can all work inside the tree. No recorded marker (a child that predates this
+    change), no marker in the environment, or an environment that cannot be read all
+    mean not proven, and the process is left running.
 
-    A child that started a dev server in the background and exited leaves it running in
-    its own session, out of reach of the group signal, still writing into the tree. Its
-    working directory is the one thing that identifies that leak. It is not enough on its
-    own: a live sibling can have a helper whose cwd is inside this tree while the helper
-    still belongs to the sibling. This stops every process whose cwd is inside `path` —
-    and never one outside it, one belonging to another live child (`keep_pids`, and every
-    descendant of those pids), or this supervisor. A process whose cwd cannot be read is
-    left running and named in an event rather than killed on a guess. So is one whose
-    parent chain cannot be read while a live child is being kept: "I could not tell who
-    it belongs to" is not "it is the leak".
+    By default (`keep_pids` None), report a skipped sweep and leave every process
+    running. Pass the live children's pids to enable signalling, including an empty
+    collection when the caller knows there are no live children; those pids and their
+    descendants are never signalled, nor are the sweeper itself and its ancestors.
+
+    A locked worktree (`git worktree lock`) is not swept at all, on any pass: the record
+    stays, so a sweep that signalled inside it would kill again on every later pass.
+    Every `ps`/`lsof` ask is bounded; a timeout or failure signals nothing and is
+    reported as skipped with a reason. An unreadable live process environment or a
+    failed initial start-time lookup skips the sweep before any candidate is signalled,
+    including one whose marker was already proven. A proven process's start time is
+    read again just before each signal, so a reused pid is not hit. SIGTERM goes first;
+    SIGKILL only to what is still running after `SWEEP_TERM_WAIT`.
+
+    Events name processes by pid and program name only — never arguments or
+    environment — and list at most `SWEEP_EVENT_LIMIT` with the full count.
 
     Runs for a child stopped at its wall-clock limit and one that exits on its own alike:
-    both end in `reap`, which calls this. Where a process works decides the leak. Who it
-    belongs to decides the exception.
+    both end in `reap`, which calls this.
     """
     from . import observe
 
@@ -2221,20 +2278,81 @@ def sweep_worktree_processes(
         observe.emit("worktree_sweep_skipped", worktree=str(root), reason=reason)
         return WorktreeSweep(skipped=True, reason=reason)
 
-    # The sweeper's own pid is never signalled. Its descendants are not kept for
-    # that reason: the leak this sweep exists to stop is often still a child of
-    # this process (a test starts it here; a server this supervisor launched was
-    # never the ended child's). Keeping every descendant of the sweeper would
-    # leave that leak running. The exception is the live children named in
-    # `keep_pids` and the processes that descend from them — a helper whose cwd
-    # is inside the tree being removed still belongs to the sibling.
+    locked = worktree_is_locked(root)
+    if locked is not False:
+        reason = (
+            "the worktree is locked (git worktree lock): nothing in it is signalled"
+            if locked else
+            "could not ask git whether the worktree is locked: nothing is signalled"
+        )
+        observe.emit("worktree_sweep_skipped", worktree=str(root), reason=reason)
+        return WorktreeSweep(skipped=True, reason=reason)
+
+    stopped: list[int] = []
+
+    def _skip(reason: str, uncertain: list[int] | None = None) -> WorktreeSweep:
+        fields: dict = {"worktree": str(root), "reason": reason}
+        if stopped:
+            fields["stopped"] = stopped[:SWEEP_EVENT_LIMIT]
+            fields["stopped_count"] = len(stopped)
+        if uncertain is not None:
+            fields["uncertain"] = _named_processes(uncertain)
+            fields["uncertain_count"] = len(uncertain)
+        observe.emit("worktree_sweep_skipped", **fields)
+        return WorktreeSweep(stopped=tuple(stopped), uncertain=tuple(uncertain or ()),
+                             skipped=True, reason=reason)
+
+    def _lookup_failed(pid: int, field: str) -> WorktreeSweep:
+        # A recheck can fail after earlier signals. Report those and stop immediately.
+        outcome = "no further signals sent" if stopped else "nothing was signalled"
+        return _skip(f"the process {field} lookup (ps) failed or timed out: {outcome}", [pid])
+
+    def _wait_for_exit(seconds: float) -> WorktreeSweep | None:
+        deadline = time.monotonic() + seconds
+        pending = stopped
+        while pending and time.monotonic() < deadline:
+            running = []
+            for pid in pending:
+                alive = _sweep_still_running(pid)
+                if alive is None:
+                    return _lookup_failed(pid, "state")
+                if alive:
+                    running.append(pid)
+            pending = running
+            if pending:
+                time.sleep(0.05)
+        return None
+
+    parents = hostos.process_parents()
+    if parents is None:
+        return _skip("the process parent listing (ps) failed or timed out: nothing was signalled")
+
+    # The sweeper's own pid and its ancestors are never signalled: the shell that ran
+    # the sweep from inside the tree used to die with it, because only os.getpid() was
+    # kept. The sweeper's DESCENDANTS are not kept for that reason: the leak this sweep
+    # exists to stop is often still a child of this process (a test starts it here).
     keep = {os.getpid(), *(int(p) for p in (keep_pids or ()) if int(p) > 0)}
     roots = {p for p in keep if p != os.getpid()}
-    parents = hostos.process_parents() if roots else {}
-    candidates = [p for p in hostos.own_live_pids() if p not in keep]
+    ancestor = os.getpid()
+    for _ in range(64):
+        ancestor = parents.get(ancestor, 0)
+        if ancestor <= 1:
+            break
+        keep.add(ancestor)
+
+    listed = hostos.own_live_pids()
+    if listed is None:
+        return _skip("the process listing (ps) failed or timed out: nothing was signalled")
+    candidates = [p for p in listed if p not in keep]
     cwds = hostos.process_cwds(candidates)
-    stopped: list[int] = []
+    if cwds is None:
+        return _skip(
+            "the working-directory listing (lsof) failed or timed out: nothing was signalled")
     uncertain: list[int] = []
+    # Finish the ownership and start-time checks for all candidates before signalling
+    # any of them. A failed lookup must also protect earlier candidates (GRPH-3294).
+    unreadable: list[int] = []
+    proven: list[tuple[int, str]] = []
     for pid in candidates:
         cwd = cwds.get(pid)
         if cwd is None:
@@ -2257,38 +2375,102 @@ def sweep_worktree_processes(
                 continue
             if owned:
                 continue
-        hostos.end_pid(pid)
+        if not marker:
+            uncertain.append(pid)
+            continue
+        carries = hostos.process_env_marker(pid)
+        if carries is None:
+            alive = _sweep_still_running(pid)
+            if alive is None:
+                return _lookup_failed(pid, "state")
+            if alive:
+                unreadable.append(pid)
+            continue
+        if carries != marker:
+            continue  # proven NOT the ended child's: left running, not named
+        token = hostos.process_start_token(pid)
+        if token is None:
+            return _lookup_failed(pid, "start-time")
+        proven.append((pid, token))
+
+    if unreadable:
+        return _skip(
+            "a process environment could not be read: nothing was signalled",
+            unreadable,
+        )
+
+    for pid, token in proven:
+        # Read the start time again just before the signal: a pid reused between the
+        # proof and the kill is a different process and is not signalled.
+        current = hostos.process_start_token(pid)
+        if current is None:
+            return _lookup_failed(pid, "start-time")
+        if current != token:
+            uncertain.append(pid)
+            continue
+        hostos.end_pid(pid, signal.SIGTERM)
         stopped.append(pid)
 
     if stopped:
-        deadline = time.monotonic() + SWEEP_EXIT_WAIT
-        while time.monotonic() < deadline and any(
-            hostos.pid_is_alive(p) for p in stopped
-        ):
-            time.sleep(0.05)
+        failure = _wait_for_exit(SWEEP_TERM_WAIT)
+        if failure:
+            return failure
+        signalled = set(stopped)
+        for pid, token in proven:
+            if pid not in signalled:
+                continue
+            alive = _sweep_still_running(pid)
+            if alive is None:
+                return _lookup_failed(pid, "state")
+            if not alive:
+                continue
+            current = hostos.process_start_token(pid)
+            if current is None:
+                return _lookup_failed(pid, "start-time")
+            if current != token:
+                continue
+            hostos.end_pid(pid)  # SIGKILL, only to what outlived SIGTERM
+        failure = _wait_for_exit(SWEEP_EXIT_WAIT)
+        if failure:
+            return failure
 
     # A pid whose cwd could not be read may simply have exited between the enumeration
     # and the read. Only name one that is still running: "left running and uncertain" is
     # not true of a process that is already gone — and a zombie answers `kill(pid, 0)`
     # while being exactly that, so it is excluded too rather than named on every sweep.
-    uncertain = [
-        p for p in uncertain
-        if hostos.pid_is_alive(p) and not hostos.pid_is_zombie(p)
-    ]
+    still_uncertain = []
+    for pid in uncertain:
+        alive = _sweep_still_running(pid)
+        if alive is None:
+            return _lookup_failed(pid, "state")
+        if alive:
+            still_uncertain.append(pid)
+    uncertain = still_uncertain
 
     if keep_pids is None:
-        reason = "no live child roster supplied: cannot distinguish live children from leaks"
-        observe.emit(
-            "worktree_sweep_skipped", worktree=str(root), reason=reason,
-            uncertain=[{"pid": p, "command": hostos.process_command(p)} for p in uncertain],
-        )
-        return WorktreeSweep(uncertain=tuple(uncertain), skipped=True, reason=reason)
+        return _skip(
+            "no live child roster supplied: cannot distinguish live children from leaks",
+            uncertain)
+    if not marker:
+        return _skip(
+            "the ended child has no recorded marker: cannot prove which processes it "
+            "started, so nothing was signalled", uncertain)
     if stopped or uncertain:
         observe.emit(
-            "worktree_sweep", worktree=str(root), stopped=stopped,
-            uncertain=[{"pid": p, "command": hostos.process_command(p)} for p in uncertain],
+            "worktree_sweep", worktree=str(root),
+            stopped=stopped[:SWEEP_EVENT_LIMIT], stopped_count=len(stopped),
+            uncertain=_named_processes(uncertain), uncertain_count=len(uncertain),
         )
     return WorktreeSweep(stopped=tuple(stopped), uncertain=tuple(uncertain))
+
+
+def _named_processes(pids: list[int]) -> list[dict]:
+    """Pid and program name only, at most `SWEEP_EVENT_LIMIT` (GRPH-3294).
+
+    Never arguments or environment: both can hold secrets, and the count beside the
+    list is what keeps a truncated list from reading as the whole of it.
+    """
+    return [{"pid": p, "name": hostos.process_name(p)} for p in pids[:SWEEP_EVENT_LIMIT]]
 
 
 def _belongs_to_kept(pid: int, roots: set[int], parents: dict[int, int]) -> bool | None:
@@ -2317,7 +2499,8 @@ def _belongs_to_kept(pid: int, roots: set[int], parents: dict[int, int]) -> bool
 
 
 def reap(
-    wt: Worktree, message: str | None = None, *, keep_pids: Iterable[int] | None = None
+    wt: Worktree, message: str | None = None, *, keep_pids: Iterable[int] | None = None,
+    marker: str | None = None,
 ) -> Reaped:
     """Classify, salvage if there is anything to save, then remove the worktree.
 
@@ -2335,9 +2518,11 @@ def reap(
     would keep writing into — and so keep alive — the folder this is about to remove.
     `keep_pids` names the live children that must never be signalled, nor any
     process that descends from them. The default None reports potential leaks
-    without signalling any process.
+    without signalling any process. `marker` is the ended child's recorded environment
+    marker (GRPH-3294): only processes proven to carry it are stopped, and a child with
+    no recorded marker leaves everything running.
     """
-    sweep_worktree_processes(wt.path, keep_pids=keep_pids)
+    sweep_worktree_processes(wt.path, keep_pids=keep_pids, marker=marker)
 
     result: Salvage | None = None
     disposition = Disposition.CLEAN
@@ -2779,7 +2964,7 @@ def push_commit(repo: Path | str, sha: str, branch: str) -> Pushed:
 
 def reap_held(
     wt: Worktree, adapter: str, items: list[str] | tuple[str, ...] = (),
-    *, keep_pids: Iterable[int] | None = None,
+    *, keep_pids: Iterable[int] | None = None, marker: str | None = None,
 ) -> Reaped:
     """`reap`, writing one salvage commit per held item and never one naming several (GRPH-948).
 
@@ -2804,14 +2989,16 @@ def reap_held(
         # reported as it is; the later item is returned as a sibling for the caller to
         # publish and receipt. Named for the first item, this was a salvage for one item
         # sitting on another item's branch, with a receipt pointing at a branch without it.
-        reaped = reap(wt, message=salvage_message(adapter, [later]), keep_pids=keep_pids)
+        reaped = reap(wt, message=salvage_message(adapter, [later]), keep_pids=keep_pids,
+                      marker=marker)
         if not (reaped.salvage and reaped.salvage.committed):
             return reaped
         return replace(
             reaped, salvage=None, siblings=((later, on),),
             disposition=(Disposition.CLEAN if reaped.disposition is Disposition.SALVAGED
                          else reaped.disposition))
-    reaped = reap(wt, message=salvage_message(adapter, held[:1]), keep_pids=keep_pids)
+    reaped = reap(wt, message=salvage_message(adapter, held[:1]), keep_pids=keep_pids,
+                  marker=marker)
     commit = reaped.salvage.commit if reaped.salvage and reaped.salvage.committed else None
     if not commit or len(held) < 2:
         return reaped

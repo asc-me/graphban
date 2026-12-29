@@ -837,3 +837,84 @@ def test_process_parents_reads_this_processs_parent():
 def test_process_parents_is_empty_on_windows(monkeypatch):
     monkeypatch.setattr(hostos, "WINDOWS", True)
     assert hostos.process_parents() == {}
+
+
+# --- the marker and the program name (GRPH-3294) ------------------------------------
+
+
+@posix_only
+def test_process_env_marker_reads_the_marker_and_separates_absent_from_unreadable():
+    marker = "hostos-test-marker-0123456789"
+    marked = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        env={**os.environ, hostos.CHILD_MARKER_ENV: marker},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    unmarked_env = {k: v for k, v in os.environ.items() if k != hostos.CHILD_MARKER_ENV}
+    plain = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        env=unmarked_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert hostos.process_env_marker(marked.pid) == marker
+        # Readable and carries no marker: "" — distinct from None, "could not look".
+        assert hostos.process_env_marker(plain.pid) == ""
+        ghost = 2**22 + 12345
+        assert hostos.process_env_marker(ghost) is None
+    finally:
+        for proc in (marked, plain):
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="KERN_PROCARGS2 is macOS only")
+def test_process_env_marker_counts_empty_arguments_before_the_environment():
+    marker = "a" * 32
+    token = f"{hostos.CHILD_MARKER_ENV}={marker}"
+    proc = subprocess.Popen(
+        ["", "-c", "import time; time.sleep(30)", "", token],
+        executable=sys.executable, env={"EXAMPLE": f"text {token}"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert hostos.process_env_marker(proc.pid) == ""
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@posix_only
+def test_process_name_is_the_program_and_never_the_arguments():
+    secret = "FAKE-SECRET-in-argv-9d2c"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", secret],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        name = hostos.process_name(proc.pid)
+        assert name, "the program name of a live own process must be readable"
+        assert secret not in name
+        assert "-c" not in name and "sleep" not in name
+        ghost = 2**22 + 12345
+        assert hostos.process_name(ghost) is None
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def test_hostos_imports_where_signal_has_no_sigkill():
+    """Windows' signal module has no SIGKILL. A default argument naming it is
+    evaluated at import, so every fleet test module that imports hostos failed
+    collection on the Windows CI legs (GRPH-3294: all three shards exit 2, the
+    error hidden in the redirected collect-only output). Import in a subprocess
+    with SIGKILL absent — on Windows it already is."""
+    code = (
+        "import signal\n"
+        "if hasattr(signal, 'SIGKILL'):\n"
+        "    del signal.SIGKILL\n"
+        "import gbfleet.hostos\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr

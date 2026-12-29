@@ -488,6 +488,66 @@ def test_canvas_edits_refuse_a_non_flowchart_and_an_unreadable_line():
         move_to_group(SIMPLE, "a", "nope")
 
 
+# ---- GRPH-3252: `%% lane` is read with the same checks as `%% group`, marked a lane ----
+def test_a_lane_line_reads_as_a_group_marked_a_lane():
+    d = read_diagram("\n".join([
+        "flowchart TD",
+        "  a[A] --> b[B]",
+        '  %% lane one "One": a, b',
+        '  %% group two "Two": b',
+    ]))
+    assert d.unread == [] and d.problems == []
+    assert d.groups["one"].lane is True
+    assert d.groups["one"].label == "One"
+    assert d.groups["one"].members == ["a", "b"]
+    assert d.boxes["a"].group == "one" and d.boxes["b"].group == "one"
+    assert d.groups["two"].lane is False
+
+
+def test_a_bad_lane_line_is_reported_by_body_line_like_a_group():
+    body = "\n".join([
+        "```mermaid",
+        "flowchart TD",
+        "  a[A] --> b[B]",
+        '  %% lane one "One": a, nope',
+        '  %% lane two "Two": two, b',
+        "```",
+    ])
+    assert [(p["block"], p["line"], p["reason"]) for p in diagram_problems(body)] == [
+        (1, 4, 'lane "one" names "nope", which does not exist'),
+        (1, 5, 'lane "two" contains itself'),
+    ]
+    grouped = diagram_problems(body.replace("%% lane", "%% group"))
+    assert [(p["line"], p["reason"]) for p in grouped] == [
+        (4, 'group "one" names "nope", which does not exist'),
+        (5, 'group "two" contains itself'),
+    ]
+
+
+def test_a_lane_line_it_cannot_read_is_a_problem_not_a_skip():
+    d = read_diagram("flowchart TD\n  a --> b\n  %% lane x")
+    assert d.problems == [{"line": 3, "reason": "could not read the line: %% lane x"}]
+
+
+def test_renaming_a_box_rewrites_the_lane_line_that_names_it():
+    source = "\n".join([
+        "flowchart TD",
+        "  a[A] --> b[B]",
+        '  %% lane one "One": a, b',
+    ])
+    assert rename_box(source, "a", "start").split("\n") == [
+        "flowchart TD",
+        "  start[A] --> b[B]",
+        '  %% lane one "One": start, b',
+    ]
+    # The lane's own name is renamed where the lane line opens it; the label stays.
+    assert rename_box(source, "one", "first").split("\n") == [
+        "flowchart TD",
+        "  a[A] --> b[B]",
+        '  %% lane first "One": a, b',
+    ]
+
+
 # ---- GRPH-3292: one long line of unclosed link openers must not be quadratic ----
 import time  # noqa: E402
 

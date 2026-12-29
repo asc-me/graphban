@@ -23,11 +23,14 @@ viewers ignore:
     %%   2. (screen) web > browser: Shows the form
     %% base: @spec:stack@3.0
     %% group edge "Edge": browser, cdn
+    %% lane person "Person signing up": browser, web
 
 A step names two boxes and must follow a connection that exists, in either direction.
 A step kind, in brackets after the number, is one of `STEP_KINDS`. A `%% group` names a
-group and its members, for a type with no `subgraph`. A bad line is reported by
-`diagram_problems` with its line number in the body; it never refuses the write.
+group and its members, for a type with no `subgraph`. A `%% lane` is read the same way
+and marks the group a lane: the canvas draws it as one role's band in a logic flow. A
+bad line is reported by `diagram_problems` with its line number in the body; it never
+refuses the write.
 
 Boxes and connections are read for flowcharts, state diagrams and ER diagrams, without
 the full Mermaid grammar. A line of one of these that is not read here is listed in
@@ -110,8 +113,8 @@ _FLOW_LINE = re.compile(r'^flow\s+"([^"]+)"\s*$')
 _STEP_LINE = re.compile(
     rf"^(\d+)\.\s*(?:\((\w+)\)\s*)?({_NAME})\s*>\s*({_NAME})\s*:\s*(\S.*)$")
 _BASE_LINE = re.compile(r"^base\s*:\s*(\S.*?)\s*$")
-_GROUP_LINE = re.compile(rf'^group\s+({_NAME})\s*(?:"([^"]*)")?\s*:\s*(.*)$')
-_KEYWORD = re.compile(r"^(?:flow|base|group)\b|^\d+\.")
+_GROUP_LINE = re.compile(rf'^(group|lane)\s+({_NAME})\s*(?:"([^"]*)")?\s*:\s*(.*)$')
+_KEYWORD = re.compile(r"^(?:flow|base|group|lane)\b|^\d+\.")
 _STATE_END = rf"(\[\*\]|{_NAME})(?::::{_NAME})?"
 _STATE_EDGE = re.compile(rf"^{_STATE_END}\s*-->\s*{_STATE_END}\s*(?::.*)?$")
 _STATE_ALIAS = re.compile(rf'^state\s+"[^"]*"\s+as\s+({_NAME})\s*\{{?$')
@@ -148,6 +151,7 @@ class Group:
     line: int
     parent: str | None = None
     members: list[str] = field(default_factory=list)
+    lane: bool = False
 
 
 @dataclass
@@ -569,28 +573,30 @@ def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]]) -> None
             continue
         m = _GROUP_LINE.match(text)
         if m:
-            gid = m.group(1)
-            members = [x.strip() for x in m.group(3).split(",") if x.strip()]
+            word = m.group(1)
+            gid = m.group(2)
+            members = [x.strip() for x in m.group(4).split(",") if x.strip()]
             bad = [x for x in members if not _NAME_RE.fullmatch(x)]
             if bad or not members:
-                d.problem(lineno, f'could not read the members of group "{gid}"')
+                d.problem(lineno, f'could not read the members of {word} "{gid}"')
                 continue
-            at = m.start(3) + off
+            at = m.start(4) + off
             d.names.setdefault(lineno, []).extend(
-                [(m.start(1) + off, m.end(1) + off)]
-                + [(at + x.start(), at + x.end()) for x in _NAME_RE.finditer(m.group(3))])
+                [(m.start(2) + off, m.end(2) + off)]
+                + [(at + x.start(), at + x.end()) for x in _NAME_RE.finditer(m.group(4))])
             if gid in d.groups or gid in d.boxes:
                 d.problem(lineno, f'"{gid}" is already a name in this diagram')
                 continue
-            group = Group(id=gid, label=m.group(2) or gid, line=lineno)
+            group = Group(id=gid, label=m.group(3) or gid, line=lineno, lane=word == "lane")
             d.groups[gid] = group
             declared.append((group, members))
             continue
         d.problem(lineno, f"could not read the line: %% {text}")
     for group, members in declared:
+        word = "lane" if group.lane else "group"
         for member in members:
             if d.names_known and member not in d.boxes and member not in d.groups:
-                d.problem(group.line, f'group "{group.id}" names "{member}", which does not exist')
+                d.problem(group.line, f'{word} "{group.id}" names "{member}", which does not exist')
                 continue
             group.members.append(member)
             if member in d.groups and d.groups[member].parent is None and member != group.id:
@@ -599,7 +605,8 @@ def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]]) -> None
                 d.boxes[member].group = group.id
     for group, _members in declared:
         if _contains_itself(d, group.id):
-            d.problem(group.line, f'group "{group.id}" contains itself')
+            word = "lane" if group.lane else "group"
+            d.problem(group.line, f'{word} "{group.id}" contains itself')
     if not d.names_known:
         return
     linked = {(c.source, c.target) for c in d.connections}

@@ -139,7 +139,14 @@ def test_a_child_left_without_a_reap_is_named_in_the_summary(
 def test_failed_launch_reaps_its_tree_without_signalling_a_live_siblings_helper(
     git_repo: Path, tmp_path: Path, monkeypatch,
 ):
-    """The second seat fails before registration while the first has a helper in its tree."""
+    """The second seat fails before registration while the first has a helper in its tree.
+
+    Nothing ever ran in the failed seat's tree, so no child marker is recorded for it
+    and the sweep can prove nothing: it signals nothing at all (GRPH-3294). The helper
+    and the cwd-only 'leak' are both left running — the live sibling's helper because
+    it belongs to the live child, the leak because no marker proves it is the ended
+    child's.
+    """
     workspace = tmp_path / "ws"
     wave = Wave()
     live, helper, leak = 6601, 6602, 6603
@@ -171,7 +178,7 @@ def test_failed_launch_reaps_its_tree_without_signalling_a_live_siblings_helper(
 
     assert len(wave.spawned) == 1 and wave.spawned[0].running
     assert len(wave.reaped) == 1 and wave.reaped[0].removed
-    assert signalled == [leak]
+    assert signalled == []
 
 
 @posix_only
@@ -206,9 +213,13 @@ def test_straggler_reap_does_not_kill_a_live_siblings_helper(
         cwd=str(wt_b.path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         **hostos.spawn_kwargs(),
     )
+    # The leak carries the exited child's marker (GRPH-3294): the proof the sweep
+    # stops it on. The live sibling's helper carries no such marker and is left running.
+    dead_marker = "exited-childs-marker"
     leak = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(300)"],
         cwd=str(wt_a.path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env={**os.environ, hostos.CHILD_MARKER_ENV: dead_marker},
         **hostos.spawn_kwargs(),
     )
     try:
@@ -223,6 +234,7 @@ def test_straggler_reap_does_not_kill_a_live_siblings_helper(
         assert Path(cwds[helper]).resolve() == wt_a.path.resolve()
 
         exited = _child(wt_a, workspace, 6601, "GRPH-DEAD")
+        exited.marker = dead_marker
         live = _child(wt_b, workspace, child.pid, "GRPH-LIVE", code=None)
         wave = Wave()
         wave.spawned.extend([exited, live])
