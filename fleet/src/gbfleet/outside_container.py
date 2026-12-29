@@ -53,6 +53,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
+from .seat import LAUNCH_RECORDED_ENV
 from .outside_proxy import (  # noqa: F401 - the proxy's rules, re-exported for callers
     PROXY_PORT,
     is_local_address,
@@ -305,6 +306,9 @@ def reviewer_argv(docker: str, *, name: str, net: str, proxy: str, checkout: Pat
             "-e", f"HTTPS_PROXY={proxy_url}", "-e", f"HTTP_PROXY={proxy_url}",
             "-e", f"https_proxy={proxy_url}", "-e", f"http_proxy={proxy_url}",
             "-e", "NO_PROXY=", "-e", TOKEN_ENV, "-e", KEY_ENV,
+            # GRPH-3348: the watcher recorded this seat's launch and its own machine with
+            # the minter's key. The container's `up` must not ask the launch route.
+            "-e", f"{LAUNCH_RECORDED_ENV}=1",
             "-v", f"{checkout}:/work:rw",
             "-v", f"{workspace}:{WORKSPACE_MOUNT}:rw",
             "-v", f"{seat_file}:/run/gbfleet/seat:ro",

@@ -46,6 +46,13 @@ from .hostos import restrict_to_owner
 #: writes it, and `INSTRUCTION` below tells the child not to either.
 FORBIDDEN_KEYS = frozenset({"parent_agent_id", "parentAgentId", "parent"})
 
+#: Set by a program that starts `gbfleet up` after it recorded the seat's launch itself, on a
+#: key `up` does not hold (GRPH-3348). The outside reviewer's container is the case: the
+#: watcher on the host posts the model and the host with the key that minted the seat, and
+#: the container's key reaches three routes, none of them the launch route. `up` then posts
+#: no launch: the container's hostname is not the machine, and the post would be refused.
+LAUNCH_RECORDED_ENV = "GBFLEET_LAUNCH_RECORDED"
+
 
 def codes_from_text(text: str) -> list[str]:
     """Enrolment codes in a seats file.
