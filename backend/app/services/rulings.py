@@ -591,29 +591,26 @@ def arbiter_state(db: Session, project, *, can_change: bool) -> dict:
             "max_tries": MAX_TRIES, "wanted": wanted(db, project.id) if on else []}
 
 
-def _arbiter_agents_for(db: Session, wait: Item) -> set[str]:
-    """Agents that registered on an arbiter key bound to this question: the children the
-    watcher launched for it. A version match alone is not authorship."""
-    key_ids = list(db.scalars(select(ApiKey.id).where(
-        ApiKey.arbiter_question_id == wait.id)).all())
-    if not key_ids:
-        return set()
-    return set(db.scalars(select(Agent.id).where(Agent.api_key_id.in_(key_ids))).all())
-
-
-def _try_owns_ruling(db: Session, wait: Item, row: Ruling, agent_id: str) -> bool:
+def _try_owns_ruling(db: Session, wait: Item, row: Ruling, agent_id: str, seat: str) -> bool:
     """Whether this try may fill `row`'s empty model/harness (GRPH-3347 bounce).
 
-    The launched child is named by `agent_id` when the caller knows it, else inferred as an
-    agent registered on an arbiter key for this question. An unrelated recommendation keeps
-    its unknowns: the question version identifies the question, not the author."""
+    The watcher names a launch by seat. Two children can run on the same question version,
+    so a late ending must match the author's key even after the working status has cleared.
+    Older callers can name the agent directly or omit both when there is only one child."""
     author = (row.agent_id or "").strip()
     if not author:
         return False
     named = (agent_id or "").strip()
     if named:
-        return author == named
-    return author in _arbiter_agents_for(db, wait)
+        if author != named:
+            return False
+        if not seat:
+            return True
+    agents = select(Agent.id).join(ApiKey, Agent.api_key_id == ApiKey.id).where(
+        ApiKey.arbiter_question_id == wait.id)
+    if seat:
+        return db.scalar(agents.where(Agent.id == author, ApiKey.arbiter_seat_id == seat)) == author
+    return set(db.scalars(agents)) == {author}
 
 
 def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended: str,
@@ -640,7 +637,8 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
     `seat` is the id of the seat the watcher minted for that one child — an id, never the seat's
     code. The start stores it, and it is what binds "writing" to this attempt: only the agent
     registered on the key limited to that seat and this question turns the status to writing
-    (`_arbiter_writing`). An ending that names a seat ends only the status its own child started.
+    (`_arbiter_writing`). An ending that names a seat ends only the status its own child started
+    and fills only a ruling by an agent registered on that seat's key.
 
     The try counts on `question_version`, the version the child was started for, so an edit
     while it ran neither costs the new version a try nor turns a recommendation made on the old
@@ -665,6 +663,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
         raise ArbiterTryRefused(f"{found.key} is not a decision wait")
     model = (model or "").strip()
     harness = (harness or "").strip()
+    seat = (seat or "").strip()[:64]
     detail = (detail or "").strip()[:500]
     asker = _asker_model(found)
     asker_harness = _asker_harness(found)
@@ -687,7 +686,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
                            "model": model, "harness": detail, "limit_seconds": WORKING_SECONDS}
                 # The seat stays server-side: reads carry the phase it decides, never the id.
                 d = dict(_decision(wait))
-                d["arbiter_working"] = {**working, "seat": (seat or "").strip()[:64]}
+                d["arbiter_working"] = {**working, "seat": seat}
                 wait.decision = d
                 flag_modified(wait, "decision")
             db.commit()
@@ -699,7 +698,7 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
         # A ruling by another agent on this version is not this try's to rewrite.
         row = db.scalars(select(Ruling).where(Ruling.item_id == wait.id,
                                               Ruling.question_version == version)).first()
-        if row is not None and _try_owns_ruling(db, wait, row, agent_id):
+        if row is not None and _try_owns_ruling(db, wait, row, agent_id, seat):
             if model and not row.model:
                 row.model = model
             if harness and not row.harness:
@@ -711,9 +710,8 @@ def record_try(db: Session, project_id: str, wait_ref: str, *, model: str, ended
         # status stored for that seat. An ending with no seat (an older watcher) ends the
         # version's status, as does one on a start that stored none.
         working = d.get("arbiter_working")
-        ended_seat = (seat or "").strip()[:64]
         if isinstance(working, dict) and working.get("question_version") == version and (
-                not ended_seat or not working.get("seat") or working["seat"] == ended_seat):
+                not seat or not working.get("seat") or working["seat"] == seat):
             d.pop("arbiter_working", None)
         tries = list(d.get("arbiter_tries") or [])
         entry = {"n": len(_tries(wait, version)) + 1, "question_version": version,

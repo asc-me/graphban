@@ -353,12 +353,12 @@ class ArbiterTryIn(BaseModel):
     #: The version of the question the child ran on, from `wanted` (bounce of GRPH-3110).
     #: Absent (an older watcher): the version the question has when the try is recorded.
     question_version: str = ""
-    #: GRPH-3347 bounce: the launched child's agent id, when the watcher knows it. Absent:
-    #: the server infers the child as an agent registered on this question's arbiter key.
+    #: GRPH-3347: the launched child's agent id, when known. With neither agent nor seat,
+    #: only a sole registered arbiter on this question can be identified.
     agent_id: str = ""
     #: The id of the seat the watcher minted for this one child (GRPH-3351), never its code. A
-    #: start stores it so that only that child's agent turns the status to writing. Absent: the
-    #: start reads as looking for its whole run, and an ending ends the version's status.
+    #: start stores it so that only that child's agent turns the status to writing. An ending
+    #: uses it to match the ruling's author before filling a missing model or harness.
     seat: str = ""
 
 

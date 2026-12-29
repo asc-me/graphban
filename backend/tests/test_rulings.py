@@ -1643,7 +1643,7 @@ def test_the_status_never_reveals_a_held_back_recommendation(client, auth, db):
     assert _working_row(client, auth, wait) is None
 
 
-def _real_children(client, wkey):
+def _real_children(client, wkey, *, capabilities=None):
     """`child(wait)` mints one arbiter child the way the watcher does — the real gbfleet client
     and `Minter` against this app: a seat, the key limited to that seat and the question, and an
     agent registered on it through the real MCP dispatcher. Returns `(seat_id, key, agent_id)`.
@@ -1673,11 +1673,14 @@ def _real_children(client, wkey):
                   allowed=watcher.WATCHER_TOOLS, project_id="core", transport=_Bridge())
     minter = watcher.Minter(gb, label="gbfleet until --on ruling-wanted")
 
+    if capabilities is None:
+        capabilities = {"vendor": "anthropic", "model": "opus"}
+
     def child(wait):
         code, seat_id, akey = minter.arbiter_credentials(wait.key, project="core")
         me = _rpc(client, akey, "register_agent", {
             "label": "arbiter", "enrolment_code": code,
-            "capabilities": {"vendor": "anthropic", "model": "opus"}})["structuredContent"]
+            "capabilities": capabilities})["structuredContent"]
         return seat_id, akey, me["agent_id"]
 
     def started(wait, seat):
@@ -1686,6 +1689,47 @@ def _real_children(client, wkey):
             question_version=rulings.question_version(wait), seat=seat)
         assert got["try"] is None and got["working"], got
     return child, started
+
+
+def test_only_the_authors_seat_fills_a_ruling_after_another_child_times_out(
+        client, auth, db, monkeypatch):
+    wkey = _key(client, auth, scopes=("read", "write", "gate"))
+    headers = {"X-API-Key": wkey}
+    _, wait = _pair(db)
+    waits.hand_to_person(db, wait)
+    _arbiter_on(client, auth)
+    child, _ = _real_children(client, wkey, capabilities={})
+    version = rulings.question_version(wait)
+    seat_a, _, _ = child(wait)
+    _start(client, headers, wait, seat=seat_a, version=version)
+    seat_b, key_b, b = child(wait)
+    _start(client, headers, wait, seat=seat_b, version=version,
+           model="sonnet", harness="codex")
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: False)
+    rec = _rpc(client, key_b, "recommend_ruling", {
+        "wait": wait.key, "agent_id": b, "option": "postgres",
+        "reason": "r", "nothing_recorded": True})
+    assert not rec.get("isError"), rec
+
+    def end_and_read(seat, ended, model, harness):
+        response = client.post("/api/projects/core/arbiter/tries", headers=headers, json={
+            "wait": wait.key, "question_version": version, "seat": seat,
+            "ended": ended, "model": model, "harness": harness})
+        assert response.status_code == 201, response.text
+        decision = client.get(f"/api/items/{wait.key}", headers=auth).json()["decision"]
+        [ruling] = decision["rulings"]
+        assert ruling["agent_id"] == b
+        return ruling
+
+    after_a = end_and_read(seat_a, "timed_out", "opus", "claude")
+    assert (after_a["model"], after_a["harness"]) == (None, None)
+    assert after_a["identity_note"] == "the model and harness were not recorded"
+    # An older watcher with no seat cannot distinguish the two children either.
+    unnamed = end_and_read("", "timed_out", "opus", "claude")
+    assert (unnamed["model"], unnamed["harness"]) == (None, None)
+    after_b = end_and_read(seat_b, "exited", "sonnet", "codex")
+    assert (after_b["model"], after_b["harness"], after_b["identity_note"]) == (
+        "sonnet", "codex", "")
 
 
 def _writing(client, akey, agent_id):
