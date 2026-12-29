@@ -299,6 +299,18 @@ def test_the_assistant_role_is_never_offered_the_harness(db, harness_project):
     assert provider == "stub"
 
 
+def test_a_harness_refused_role_stays_unusable_even_with_a_default(db, harness_project):
+    """The D7 refusal is a configuration mistake, not an unresponsive model, so the
+    GRPH-3326 default-then-fallback chain does not apply to it."""
+    from app.models import DeploymentConfig
+
+    db.add(DeploymentConfig(scope="", default_credential_id="cred_an"))
+    harness_project.chat_roles = {"assistant": {"credential_id": "cred_lh"}}
+    db.commit()
+    r = platform_svc.resolve_role(db, "plh", "assistant")
+    assert r.provider_id == "stub" and r.source == "role_unusable"
+
+
 # --------------------------------------------------------------- validation (GRPH-2064)
 
 class CliSourceUnreadable(Exception):

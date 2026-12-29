@@ -1,6 +1,6 @@
 """GRPH-2987 (P146 "Agent and command line access", remainder): `get_flow` for 3,000 items
-does work linear in the items (cost relative to a same-process baseline, GRPH-3225), and the
-statements it runs do not grow with the item count.
+does work linear in the items (cost relative to a same-process baseline, GRPH-3225),
+and the statements it runs do not grow with the item count.
 
 Counts are asserted as "does not grow", never as a number: the absolute count varies by
 engine, the shape does not — the rule `tests/test_me_alerts_perf.py` pins. The seed is bulk
@@ -121,12 +121,13 @@ def test_the_summary_for_3000_items_grows_linearly_and_its_statements_do_not_gro
     # Items start at `_h(i % 120)`; a window ending at hour 60 holds the first half of them.
     half_end = _h(60)
     with _serving_calls(client) as half_calls:
-        half = _call(client, key, end=half_end)
+        _, half = _counted(db, lambda: _call(client, key, end=half_end))
     assert BIG * 0.45 <= half["item_count"] <= BIG * 0.55, half["item_count"]
 
     # A call count is the request's own work, identical on every host: no scheduler delay,
     # neighbour thread or hypervisor preemption can move it (GRPH-2230). One read each —
-    # there is no noise to reject with a fastest-of-five.
+    # there is no noise to reject with a fastest-of-five. Both windows run under _counted
+    # so the SQL hook's own calls weigh the same on each side of the ratio.
     ratio = full_calls[0] / half_calls[0]
     assert ratio < 2.5, (
         f"get_flow over {BIG} items made {ratio:.2f}x the calls over {half['item_count']} "
