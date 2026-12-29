@@ -1432,13 +1432,41 @@ export interface DuplicateHint {
 }
 
 /** One row of the unified triage feed (GRPH-1135). `kind` picks the shape of the rest. */
-export type TriageTab = "all" | "bugs" | "requests" | "blockers" | "collisions";
+/** The approved Triage design's views (GRPH-3344): the page opens on Needs you. */
+export type TriageView = "needs_you" | "waiting" | "no_reason" | "all";
+/** A row's own class. `receipt` is an answered decision: listed under All, counted in no view. */
+export type TriageRowView = "needs_you" | "waiting" | "no_reason" | "receipt";
+/** Needs-you groups, in rank order: holding up a drain, other work, other questions, the rest. */
+export type TriageGroup = "drain" | "blocks" | "questions" | "other";
+export type TriageWork = "feature" | "maintenance" | "not_filed";
 
 interface TriageFeedBase {
   id: string;
   title: string;
   age_seconds: number;
   paths: string[];
+  /** The view this row belongs to; All lists every row (GRPH-3344). */
+  view: TriageRowView;
+  /** The needs-you group, on a needs-you row only. */
+  group?: TriageGroup;
+  /** Why the row is ranked where it is, in words ("blocks 1 ticket"). */
+  rank_reason?: string;
+  /** The one next step, in words; "Not recorded" when the server has none. */
+  next_step?: string;
+  /** What is wrong; the question's issue text or the description's first paragraph. */
+  issue?: string;
+  /** Type of work: on a PRD, on a maintenance line, or not filed. */
+  work?: TriageWork;
+  /** The PRD this row is part of; null when it is not on one. */
+  prd?: { id: string; title: string | null } | null;
+  /** Recorded links to another PRD's tickets; absent when there are none. */
+  affects?: { id: string; title: string; prd: string | null }[];
+  /** The tickets this row holds up, with their status. */
+  holds_up?: { id: string; title: string; status: string }[];
+  /** The host the agent ran on: "Host not recorded" / "No agent has worked on this" when unknown. */
+  outpost?: string;
+  /** The asking agent (a question) or the last builder. No recorded model means no bot. */
+  agent?: { id: string; vendor: string; model: string } | null;
 }
 
 export interface TriageRequestRow extends TriageFeedBase {
@@ -1579,7 +1607,7 @@ export type TriageFeedRow =
 
 export interface TriageFeed {
   rows: TriageFeedRow[];
-  counts: Record<TriageTab, number>;
+  counts: Record<TriageView, number>;
   /** Sources that did not answer; their kinds are missing from `rows`, not clear. */
   failed_sources: string[];
   /** Rows in Response Needed only; Checking context is not waiting on a person (GRPH-P75 D1). */

@@ -721,26 +721,27 @@ def clear_settled_stall(db: Session, prd_id: str | None) -> int:
 _LIGHT = (defer(Item.evidence), defer(Item.description), defer(Item.bounce_reason))
 
 
-def _askers(db: Session, wait_ids: list[str]) -> dict[str, Item]:
-    """The asker of each wait: the first item it depends on that still exists.
+def unfinished_dependants(db: Session, wait_ids: list[str]) -> dict[str, list[Item]]:
+    """The tickets each wait still holds up, once per ticket in link order.
 
-    One rule, read for a whole list — the links and the items they name in two statements
-    rather than two per wait. Ordered by link id so "first" is the same link on both
-    engines instead of whichever one the scan happened to return.
+    The bell uses the first link for the asker. Triage sorts the same tickets by key.
+    A finished ticket can keep its dependency link but no longer counts towards impact.
     """
-    pairs = db.execute(select(Link.b, Link.a)
-                       .where(Link.type == "dependency", Link.b.in_(wait_ids))
-                       .order_by(Link.id)).all()
-    deps = {i.id: i for i in db.scalars(select(Item).options(*_LIGHT).where(
-        Item.id.in_({a for _, a in pairs})))}
-    askers: dict[str, Item] = {}
-    for wait_id, dep_id in pairs:
-        if wait_id in askers:
-            continue
-        dep = deps.get(dep_id)
-        if dep is not None:
-            askers[wait_id] = dep
-    return askers
+    if not wait_ids:
+        return {}
+    pairs = db.execute(
+        select(Link.b, Item).join(Item, Item.id == Link.a).options(*_LIGHT)
+        .where(Link.type == "dependency", Link.b.in_(wait_ids), Item.status != "done")
+        .order_by(Link.id)
+    ).unique()
+    dependants: dict[str, list[Item]] = {}
+    for wait_id, ticket in pairs:
+        dependants.setdefault(wait_id, []).append(ticket)
+    return dependants
+
+
+def _askers(db: Session, wait_ids: list[str]) -> dict[str, Item]:
+    return {wait_id: tickets[0] for wait_id, tickets in unfinished_dependants(db, wait_ids).items()}
 
 
 def _asker(db: Session, wait: Item) -> Item | None:
@@ -838,6 +839,15 @@ def _run_for_drain(db: Session, row: Alert, *, lookup: _Lookup | None = None) ->
     return runs[0].id if runs else None
 
 
+def impact_of(drain: str, blocks_ticket: bool) -> str:
+    """The ONE priority rule (GRPH-1607, GRPH-3344): a live or scheduled drain waiting on
+    this PRD, else a ticket blocked on the wait, else a plain question. The bell and Triage
+    both rank by this — never a second rule. An `unknown` drain read claims nothing."""
+    if drain in ("live", "scheduled"):
+        return "drain_waiting"
+    return "blocks" if blocks_ticket else "question"
+
+
 def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dict:
     """One alert as the bell renders it. `lookup` carries a list's shared reads; without it
     this row's own are made here."""
@@ -902,7 +912,7 @@ def alert_dict(db: Session, row: Alert, *, lookup: _Lookup | None = None) -> dic
     drain = "unknown"
     if wait is not None:
         drain = seen.drain(wait.project_id, holder.prd_id if holder is not None else None)
-    impact = "drain_waiting" if drain in ("live", "scheduled") else "blocks" if ticket is not None else "question"
+    impact = impact_of(drain, ticket is not None)
     project = seen.projects.get(row.project_id)
     return {
         "id": row.id, "kind": row.kind, "project": row.project_id,
