@@ -46,7 +46,7 @@ from app.config import settings
 from app.version import __version__
 from app.db import get_db
 from app.models import (Agent, ApiKey, ArtifactRecommendation, Item, Link, MemoryShard,
-                        Prd, Project, User)
+                        Prd, PrdLink, Project, User)
 from app.security import authz
 from app.security.deps import get_mcp_key
 from app.services import alerts as alerts_svc
@@ -3642,12 +3642,27 @@ class ToolCall:
 
 
 #: Tools whose named row IS the call's target (GRPH-3305): the handler resolves that row
-#: and acts in ITS project, so the id decides the project and nothing is guessed. Tools
-#: that merely REFERENCE a row while creating one of their own (`create_item`, `add_memory`,
-#: `put_document`, `open_design`) are absent on purpose — the new row lands in the resolved
-#: project, and redirecting that would move the write, not just correct the note.
-#: `learning_loop`/`review_recommendation` take an artifact id, `set_entitlement` an
-#: entitlement id, `get_document` a document id: not items, so not here either.
+#: and acts in ITS project, so the id decides the project and nothing is guessed.
+#:
+#: kind is how the id is stored:
+#:   prd / item / agent — `keys.find` (a rendered key or a stored id)
+#:   shard — `MemoryShard` primary key. `reject_memory` and `publish_memory` load it in
+#:     `_adjudicable_shard` and never read `call.pid`.
+#:   artifact — `ArtifactRecommendation` integer id. `review_recommendation` always;
+#:     `learning_loop` only for `view=artifact` (the other views read `call.pid`).
+#:   prd_link_b — `PrdLink` id. `decide_prd_link` writes the receiving side (`project_b_id`).
+#:
+#: Audited and left out, because the id does not by itself choose the project:
+#:   `create_item`, `add_memory`, `put_document`, `open_design`, `link_code` reference a
+#:     row while creating one of their own in the resolved project.
+#:   `get_document`, the design-set tools, `set_entitlement`, `record_scan`, and the
+#:     search and claim tools look the id up inside the resolved project. A foreign id
+#:     is a miss there, not a redirect.
+#:   `get_lessons(shard_id=…)` loads the shard, then filters it through
+#:     `viewer_project_id=call.pid`. Retargeting would change which lesson comes back.
+#:   `post_comment`, `list_threads` and `file_suggested_item` name a two-project link.
+#:     The side written is the caller's side, or the receiver of one message, not one
+#:     `row.project_id`.
 _TARGET_ROW_ARG: dict[str, tuple[str, str]] = {
     "get_prd": ("prd_id", "prd"),
     "update_prd": ("prd_id", "prd"),
@@ -3671,7 +3686,43 @@ _TARGET_ROW_ARG: dict[str, tuple[str, str]] = {
     "answer_wait": ("wait", "item"),
     "recommend_ruling": ("wait", "item"),
     "mint_enrolment": ("item", "item"),
+    "link_items": ("a", "item"),
+    "unlink_items": ("a", "item"),
+    "request_prd_link": ("prd", "prd"),
+    "decide_prd_link": ("link", "prd_link_b"),
+    "assign_role": ("target_agent_id", "agent"),
+    "reject_memory": ("shard_id", "shard"),
+    "publish_memory": ("shard_id", "shard"),
+    "review_recommendation": ("id", "artifact"),
+    "learning_loop": ("id", "artifact"),
 }
+
+
+def _project_named_by(db: Session, ref: Any, kind: str) -> str | None:
+    """The project of the row `ref` names, or None when it names nothing."""
+    if kind in ("prd", "item", "agent"):
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        row = keys.find(db, ref, kind)
+        return row.project_id if row is not None else None
+    if kind == "shard":
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        row = db.get(MemoryShard, ref.strip())
+        return row.project_id if row is not None else None
+    if kind == "artifact":
+        try:
+            pk = int(ref)
+        except (TypeError, ValueError):
+            return None
+        row = db.get(ArtifactRecommendation, pk)
+        return row.project_id if row is not None else None
+    if kind == "prd_link_b":
+        if not isinstance(ref, str) or not ref.strip():
+            return None
+        row = db.get(PrdLink, ref.strip())
+        return row.project_b_id if row is not None else None
+    return None
 
 
 def _resolve_call_project(db: Session, name: str, args: dict[str, Any], key: ApiKey,
@@ -3697,14 +3748,15 @@ def _resolve_call_project(db: Session, name: str, args: dict[str, Any], key: Api
         # a link keeps the handler's own boundary. An ambiguous ref resolves to no row
         # (`keys.find`), which is not a decision either.
         target = _TARGET_ROW_ARG.get(name)
+        # `learning_loop` carries an artifact id only for `view=artifact`. The other
+        # views read the resolved project; an id riding along must not move them.
+        if name == "learning_loop" and args.get("view") != "artifact":
+            target = None
         if target is not None:
-            arg, kind = target
-            ref = args.get(arg)
-            if isinstance(ref, str) and ref.strip():
-                row = keys.find(db, ref, kind)
-                if row is not None and row.project_id in allowed:
-                    pid = row.project_id
-                    decided = True
+            project_id = _project_named_by(db, args.get(target[0]), target[1])
+            if project_id is not None and project_id in allowed:
+                pid = project_id
+                decided = True
     if name == "register_agent" and not requested and args.get("enrolment_code"):
         # The seat names its project. A spawned child holds a code and a credential, not a
         # project id, and on a key spanning several projects the guess below would land it

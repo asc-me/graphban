@@ -11,6 +11,10 @@ decided. These tests pin the three surfaces (reply note, audit row, and the boun
 against tools that merely reference a row while creating one of their own), each from a
 PRD/item in the project that sorts LAST, so the sort-order guess can never coincide with
 the right answer.
+
+A shard id, an artifact id and the source item of a link decide the same way. The first
+fix covered rendered item and PRD keys only, so `reject_memory(shard_id=…)` still audited
+the sort-order project while the shard it rejected lived in the last one.
 """
 from __future__ import annotations
 
@@ -170,3 +174,153 @@ def test_add_memory_with_an_item_ref_still_lands_in_the_resolved_project(
                 {"text": "a candidate shard", "item_id": item["id"]})
     assert out["project_id"] == guess
     assert out["resolved_project"] == guess
+
+
+def _allow_adjudication(client, auth, project_id):
+    r = client.patch(f"/api/projects/{project_id}",
+                     json={"agent_adjudication": True}, headers=auth)
+    assert r.status_code == 200, r.text
+
+
+def _last_audit(db, tool, project_id):
+    rows = _audit_rows(db, tool)
+    assert rows, f"no audit row for {tool}"
+    assert rows[-1].project_id == project_id, (
+        f"{tool} acted on a row in {project_id} but was audited against "
+        f"{rows[-1].project_id}")
+
+
+# ── a shard id decides, the same way an item id does ──────────────────────────
+
+def test_reject_memory_by_shard_id_names_the_shards_project(
+        client, auth, spanning_key, last_project, db):
+    """The bounce: add a candidate in the last project, then reject it by shard id
+    alone. The shard comes back in that project; the audit row must name it too."""
+    _allow_adjudication(client, auth, last_project)
+    shard = _call(client, spanning_key, "add_memory",
+                  {"project_id": last_project, "text": "noise to discard"})
+    assert shard["project_id"] == last_project
+    out = _call(client, spanning_key, "reject_memory",
+                {"shard_id": shard["id"], "reason": "noise"})
+    assert out["project_id"] == last_project
+    assert out["status"] == "rejected"
+    assert "resolved_project_note" not in out
+    _last_audit(db, "reject_memory", last_project)
+
+
+def test_publish_memory_by_shard_id_names_the_shards_project(
+        client, auth, spanning_key, last_project, db, monkeypatch):
+    """`publish_memory` loads the same shard. The judge's verdict does not choose
+    the project; the shard id already did."""
+    from app.services import memory as mem_svc
+
+    _allow_adjudication(client, auth, last_project)
+    shard = _call(client, spanning_key, "add_memory",
+                  {"project_id": last_project, "text": "a candidate to submit"})
+    monkeypatch.setattr(
+        mem_svc, "judge_verdict",
+        lambda db, shard: ({"keep": False, "quality": 0.1, "reason": "thin"}, "ok"))
+    out = _call(client, spanning_key, "publish_memory", {"shard_id": shard["id"]})
+    assert out["shard"]["project_id"] == last_project
+    assert "resolved_project_note" not in out
+    _last_audit(db, "publish_memory", last_project)
+
+
+# ── other rows the handler loads by id, ignoring the guessed project ──────────
+
+def test_link_items_is_audited_against_the_source_item(
+        client, spanning_key, item, last_project, db):
+    """The link is stored in `a`'s project, not whichever project sorts first."""
+    other = _call(client, spanning_key, "create_item",
+                  {"project_id": last_project, "title": "the other end", "status": "next"})
+    out = _call(client, spanning_key, "link_items",
+                {"a": item["id"], "b": other["id"], "type": "semantic"})
+    assert "resolved_project_note" not in out
+    _last_audit(db, "link_items", last_project)
+    gone = _call(client, spanning_key, "unlink_items",
+                 {"a": item["id"], "b": other["id"], "type": "semantic"})
+    assert gone["removed"] >= 1
+    assert "resolved_project_note" not in gone
+    _last_audit(db, "unlink_items", last_project)
+
+
+def test_review_recommendation_by_id_names_the_artifacts_project(
+        client, spanning_key, last_project, db):
+    from app.models import ArtifactRecommendation
+
+    rec = ArtifactRecommendation(
+        project_id=last_project, tier="skill", scope="id-decided", title="id-decided",
+        status="queued", draft="# x", draft_path="p/x", install_class="file_additive",
+        lesson_ids=[])
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    out = _call(client, spanning_key, "review_recommendation",
+                {"id": rec.id, "decision": "reject"})
+    assert out["status"] == "rejected"
+    assert "resolved_project_note" not in out
+    _last_audit(db, "review_recommendation", last_project)
+
+
+def test_learning_loop_artifact_view_names_the_artifacts_project(
+        client, spanning_key, last_project, db):
+    """Only `view=artifact` is decided by the id. A usage read still says it guessed."""
+    from app.models import ArtifactRecommendation
+
+    rec = ArtifactRecommendation(
+        project_id=last_project, tier="skill", scope="id-decided-read",
+        title="id-decided-read", status="queued", draft="# x", draft_path="p/y",
+        install_class="file_additive", lesson_ids=[])
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    out = _call(client, spanning_key, "learning_loop",
+                {"view": "artifact", "id": rec.id})
+    assert "resolved_project_note" not in out
+    _last_audit(db, "learning_loop", last_project)
+    usage = _call(client, spanning_key, "learning_loop", {"view": "usage"})
+    assert usage["resolved_project"] != last_project
+    assert "project_id" in usage["resolved_project_note"]
+
+
+def test_assign_role_names_the_target_agents_project(
+        client, spanning_key, last_project, db):
+    """The role change is on the named agent, which outranks the caller. The caller
+    is registered in the sort-order project; only the target lives in the last one."""
+    caller = _call(client, spanning_key, "register_agent", {"label": "first-sorted"})
+    target = _call(client, spanning_key, "register_agent",
+                   {"label": "lives-in-last", "project_id": last_project})
+    assert caller["project_id"] != last_project
+    assert target["project_id"] == last_project
+    _rpc(client, spanning_key, "assign_role",
+         {"target_agent_id": target["agent_id"], "role": "planner",
+          "agent_id": caller["agent_id"]})
+    _last_audit(db, "assign_role", last_project)
+
+
+def test_request_prd_link_names_the_requesting_prd(
+        client, spanning_key, prd, last_project, db):
+    guess = _call(client, spanning_key, "get_backlog")["resolved_project"]
+    assert guess != last_project
+    other = _call(client, spanning_key, "create_prd",
+                  {"project_id": guess, "title": "the other side"})
+    requested = _call(client, spanning_key, "request_prd_link",
+                      {"prd": prd["id"], "other_prd": other["id"],
+                       "reason": "share the spec"})
+    assert "resolved_project_note" not in requested
+    _last_audit(db, "request_prd_link", last_project)
+
+
+def test_decide_prd_link_names_the_receiving_side(
+        client, spanning_key, prd, last_project, db):
+    """The decision is written on the receiving project, which here sorts last —
+    so a sort-order guess cannot pass for the right answer."""
+    guess = _call(client, spanning_key, "get_backlog")["resolved_project"]
+    home = _call(client, spanning_key, "create_prd",
+                 {"project_id": guess, "title": "the requesting side"})
+    requested = _call(client, spanning_key, "request_prd_link",
+                      {"prd": home["id"], "other_prd": prd["id"],
+                       "reason": "share the spec"})
+    _rpc(client, spanning_key, "decide_prd_link",
+         {"link": requested["id"], "decision": "decline", "reason": "not yet"})
+    _last_audit(db, "decide_prd_link", last_project)

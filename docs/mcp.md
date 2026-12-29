@@ -270,11 +270,12 @@ key with its own default had that chosen by whoever minted it. A note on every r
 how a field that matters gets skimmed past.
 
 **An id that decides the project is not a guess** (GRPH-3305). A call whose target row is
-named by id — `get_prd(prd_id=…)`, `update_item(id=…)`, `sign_off`, `bounce`, `heartbeat`
-and the other tools that act on one row — resolves to that row's project, ahead of the
-key's default and the agent's registration. The note stays quiet for it, and the audit row
-and metering name the row's project. Tools that merely reference a row while creating one
-of their own (`create_item`, `add_memory`, `put_document`, `open_design`) still resolve as
+named by id — `get_prd(prd_id=…)`, `update_item(id=…)`, `reject_memory(shard_id=…)`,
+`publish_memory`, `review_recommendation`, `sign_off`, `bounce`, `link_items` and the
+other tools that act on one row — resolves to that row's project, ahead of the key's
+default and the agent's registration. The note stays quiet for it, and the audit row and
+metering name the row's project. Tools that merely reference a row while creating one of
+their own (`create_item`, `add_memory`, `put_document`, `open_design`) still resolve as
 above: the new row lands in the resolved project, so for them the guess is real.
 
 **The call is not refused**, and that is deliberate. Refusing would break every existing
