@@ -3462,6 +3462,85 @@ def prior_branch_of(repo: Path | str, row: dict | None, base: str, item: str = "
     return prior_resume(repo, row, base, item).branch
 
 
+def _fetch_branch(repo: Path, remote: str, branch: str) -> subprocess.CompletedProcess:
+    """One branch, into its own tracking ref, leaving the configured refspec unchanged."""
+    return _bounded_git(
+        ["git", "fetch", "--quiet", remote,
+         f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"], repo)
+
+
+def _tracking_ref_appeared(repo: Path, remote: str, branch: str) -> bool:
+    return bool(_git(repo, "rev-parse", "--verify", "--quiet",
+                     f"refs/remotes/{remote}/{branch}", check=False).strip())
+
+
+def _ref_collision(low: str) -> bool:
+    """A tracking ref at a parent path blocks the destination's creation (GRPH-3339).
+
+    `refs/remotes/origin/gb` left over from a deleted branch makes the fetch of `gb/x`
+    fail with this, every pass, until the stale ref is gone. The quiet form is what
+    `--quiet` prints; the lock form is the same failure without it.
+    """
+    return ("some local refs could not be updated" in low
+            or ("cannot lock ref" in low and "exists; cannot create" in low))
+
+
+def _blocking_tracking_ref(repo: Path, remote: str, branch: str) -> str | None:
+    """The ref at a parent path of `refs/remotes/<remote>/<branch>`, when one exists."""
+    parts = branch.split("/")
+    for i in range(1, len(parts)):
+        parent = f"refs/remotes/{remote}/" + "/".join(parts[:i])
+        if _git(repo, "rev-parse", "--verify", "--quiet", parent, check=False).strip():
+            return parent
+    return None
+
+
+def _clear_ref_collision(repo: Path, remote: str, branch: str) -> bool:
+    """Remove the stale tracking ref a fetch collided with. True when it is gone.
+
+    `git remote prune` is git's own fix and clears a full clone. A single-branch clone's
+    refspec covers only the default branch, so prune does not see the conflicting ref
+    there (GRPH-3339): the blocking parent ref is found by name and deleted. A collision
+    only happens once the fetch resolved the branch's SOURCE on the remote, so a ref at a
+    parent path cannot be a live remote branch (the remote could not carry both it and
+    this branch) — it is stale. The remote is still asked before deleting, so a ref it
+    somehow still carries, or one it cannot be asked about, is left alone: False keeps
+    the failure temporary rather than guessing a deletion.
+    """
+    _bounded_git(["git", "remote", "prune", remote], repo)
+    blocker = _blocking_tracking_ref(repo, remote, branch)
+    if blocker is None:
+        return True
+    name = blocker[len(f"refs/remotes/{remote}/"):]
+    probe = _bounded_git(
+        ["git", "ls-remote", "--heads", remote, f"refs/heads/{name}"], repo)
+    if probe.returncode != 0 or probe.stdout.strip():
+        return False
+    _git(repo, "update-ref", "-d", blocker)
+    return True
+
+
+def _fast_forward_from_remote(repo: Path, branch: str, remote: str) -> None:
+    """Move a local branch strictly behind the remote forward to the remote's tip.
+
+    GRPH-3339. A resume used the local branch without looking at the remote, so a branch
+    one commit behind started the agent on old work and the later push was rejected.
+    Best effort: a fetch that failed leaves the local branch as it is — usable work, not
+    a reason to block on a network blip. A branch with commits the remote lacks (ahead
+    or diverged) is never moved, and one checked out in a worktree is left to the flow
+    that holds it: moving the ref under a checkout is not this function's to do.
+    """
+    if worktree_holding(repo, branch) is not None:
+        return
+    proc = _fetch_branch(repo, remote, branch)
+    if proc.returncode != 0 or not _tracking_ref_appeared(repo, remote, branch):
+        return
+    local = _commit_sha(repo, branch)
+    tip = _commit_sha(repo, f"refs/remotes/{remote}/{branch}")
+    if local and tip and local != tip and is_ancestor(repo, local, tip):
+        _git(repo, "branch", "-f", branch, f"{remote}/{branch}")
+
+
 def _ensure_local_branch(repo: Path, branch: str) -> None:
     """Make `branch` a local ref, fetching from the remote when that is where it lives.
 
@@ -3470,32 +3549,51 @@ def _ensure_local_branch(repo: Path, branch: str) -> None:
     <branch>` there writes FETCH_HEAD and no tracking ref, and the resume read the branch
     as deleted. The one-shot refspec leaves the clone's configured refspec unchanged.
     A fetch that failed or timed out is reported as that, not as a branch that is gone.
+
+    GRPH-3339. Errors that never clear by themselves are not temporary: an invalid
+    branch name is refused with what to fix, and a stale tracking ref that conflicts
+    with the destination is cleared and the fetch retried. The "gone" match reads the
+    WHOLE stderr — an SSH banner can push the fatal line past any truncation. A local
+    branch strictly behind the remote is fast-forwarded before the agent starts; one
+    with commits the remote lacks is never reset.
     """
     if branch_exists(repo, branch):
+        remote = remote_for(repo)
+        if remote:
+            _fast_forward_from_remote(repo, branch, remote)
         return
+    proc = _bounded_git(["git", "check-ref-format", "--branch", branch], repo)
+    if proc.returncode != 0:
+        raise ResumeFailed(
+            f"{branch} is not a valid git branch name; fix the recorded branch "
+            "(or clear it) before this item can resume; not resuming"
+        )
     remote = remote_for(repo)
-    if remote:
-        proc = _bounded_git(
-            ["git", "fetch", "--quiet", remote,
-             f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"], repo)
-        tracking = f"refs/remotes/{remote}/{branch}"
-        if proc.returncode == 0 and _git(
-                repo, "rev-parse", "--verify", "--quiet", tracking, check=False).strip():
+    if not remote:
+        raise ResumeFailed(
+            f"{branch} is gone locally and not on the remote; not resuming"
+        )
+    cleared = False
+    while True:
+        proc = _fetch_branch(repo, remote, branch)
+        if proc.returncode == 0 and _tracking_ref_appeared(repo, remote, branch):
             _git(repo, "branch", branch, f"{remote}/{branch}")
             return
-        detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:200]
-        if proc.returncode != 0 and "couldn't find remote ref" in detail.lower():
+        full = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")
+        low = full.lower()
+        if proc.returncode != 0 and not cleared and _ref_collision(low):
+            cleared = True
+            if _clear_ref_collision(repo, remote, branch):
+                continue
+        if proc.returncode != 0 and "couldn't find remote ref" in low:
             raise ResumeFailed(
                 f"{branch} is gone locally and not on the remote; not resuming"
             )
         raise ResumeFailed(
             f"{branch} could not be fetched from {remote} "
-            f"({detail or 'the tracking ref did not appear'}); not resuming",
+            f"({full[:200] or 'the tracking ref did not appear'}); not resuming",
             fetch_failed=True,
         )
-    raise ResumeFailed(
-        f"{branch} is gone locally and not on the remote; not resuming"
-    )
 
 
 def path_matches(path: str, patterns: tuple[str, ...] | list[str]) -> bool:
