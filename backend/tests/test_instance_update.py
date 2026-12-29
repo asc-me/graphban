@@ -765,7 +765,6 @@ def test_running_tag_404_does_not_become_the_latest_reason(monkeypatch):
 def test_feed_reason_is_per_call_not_shared(monkeypatch):
     """An abandoned fetch thread from an earlier call that finishes late must not
     rewrite a later call's reason."""
-    monkeypatch.setattr(svc, "CHECK_DEADLINE", 0.2)
     release = _threading.Event()
     calls = {"n": 0}
 
@@ -778,10 +777,22 @@ def test_feed_reason_is_per_call_not_shared(monkeypatch):
 
     monkeypatch.setattr(svc.httpx, "get", fake_get)
     run = {"version": "0.1.0", "git_sha": "x"}  # placeholder: no running-tag fetch
-    first = svc.check(run=run, hosted=False)
+    # Only the first call runs under the short deadline, so it is the one that times
+    # out. The second call keeps the production deadline: its 403 must not depend on
+    # answering within a sub-second window on a busy host (GRPH-3356).
+    before = set(_threading.enumerate())
+    with monkeypatch.context() as m:
+        m.setattr(svc, "CHECK_DEADLINE", 0.2)
+        first = svc.check(run=run, hosted=False)
     assert "did not answer" in first["feed_error"]
+    spawned = [t for t in _threading.enumerate() if t not in before]
     release.set()
-    _time.sleep(0.05)  # let the abandoned thread record its 500
+    # Join the abandoned thread rather than sleeping a fixed interval: its 500 has to
+    # be recorded before the second call, or a shared reason would slip past unchecked.
+    for t in spawned:
+        t.join(10)
+    assert spawned, "the abandoned fetch thread was not visible to join"
+    assert not [t.name for t in spawned if t.is_alive()]
     second = svc.check(run=run, hosted=False)
     assert "403" in second["feed_error"]
     assert "500" not in second["feed_error"]
