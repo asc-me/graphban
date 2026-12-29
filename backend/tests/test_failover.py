@@ -21,6 +21,8 @@ that stops answering must not skip the deployment default the operator designate
 """
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
@@ -557,3 +559,112 @@ def test_the_default_is_not_a_second_rung_when_it_is_the_project_credential(db, 
     assert resolved.chat.primary_id == "cred_a"
     assert resolved.chat.default_id == "", "the primary was repeated as the default rung"
     assert resolved.chat.fallback_id == "cred_b"
+
+
+# ---- a real streaming adapter against a stub endpoint (GRPH-3341) --------------------------
+#
+# Every test above builds its error through `provider_errors` on a fully-read response, or
+# substitutes the adapter — so the streaming HTTP-error path was never exercised end to end.
+# On a streaming response the body is unread when `raise_for_status()` raises, `.text` raised
+# ResponseNotRead before the verdict was attached, and a 429 from ollama escaped untagged and
+# terminal. These drive the REAL OllamaChat against a local stub answering an error status.
+
+
+def _ollama_stub(status: int, body: bytes = b"upstream said no"):
+    """A stub endpoint answering every POST with `status`, counting hits so 'was not
+    called' is a measurement. StubServer, not HTTPServer: server_close() must end the
+    serve loop (GRPH-2333)."""
+    from http.server import BaseHTTPRequestHandler
+
+    from tests.stubserver import StubServer
+
+    class Handler(BaseHTTPRequestHandler):
+        hits = 0
+
+        def do_POST(self):
+            type(self).hits += 1
+            n = int(self.headers.get("content-length") or 0)
+            self.rfile.read(n)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    httpd = StubServer(("127.0.0.1", 0), Handler).start()
+    return httpd, Handler
+
+
+def _ollama_url(httpd) -> str:
+    return f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
+def _ollama_answer(text: str) -> bytes:
+    return (json.dumps({"message": {"content": text}, "done": True}) + "\n").encode()
+
+
+def test_a_streaming_429_fails_over_to_the_default_then_the_fallback():
+    from app.providers.ollama import OllamaChat
+
+    primary_httpd, primary_h = _ollama_stub(429)
+    default_httpd, default_h = _ollama_stub(503)
+    fb_httpd, fb_h = _ollama_stub(200, _ollama_answer("from the fallback"))
+    try:
+        chain = FailoverChat(
+            primary=OllamaChat(_ollama_url(primary_httpd), "m"), primary_id="cred_a",
+            default=OllamaChat(_ollama_url(default_httpd), "m"), default_id="cred_d",
+            fallback=OllamaChat(_ollama_url(fb_httpd), "m"), fallback_id="cred_b")
+
+        assert chain.chat(system="s", context="c", question="q") == "from the fallback"
+        assert chain.answered_by == "cred_b" and chain.failed_over is True
+        assert (primary_h.hits, default_h.hits, fb_h.hits) == (1, 1, 1), (
+            "the chain did not walk primary -> default -> fallback exactly once each"
+        )
+    finally:
+        for httpd in (primary_httpd, default_httpd, fb_httpd):
+            httpd.server_close()
+
+
+def test_a_streaming_401_is_terminal_and_tries_nothing_else():
+    from app.providers.ollama import OllamaChat
+
+    primary_httpd, primary_h = _ollama_stub(401)
+    default_httpd, default_h = _ollama_stub(200, _ollama_answer("should not be reached"))
+    fb_httpd, fb_h = _ollama_stub(200, _ollama_answer("should not be reached"))
+    try:
+        chain = FailoverChat(
+            primary=OllamaChat(_ollama_url(primary_httpd), "m"), primary_id="cred_a",
+            default=OllamaChat(_ollama_url(default_httpd), "m"), default_id="cred_d",
+            fallback=OllamaChat(_ollama_url(fb_httpd), "m"), fallback_id="cred_b")
+
+        with pytest.raises(Unavailable) as caught:
+            chain.chat(system="s", context="c", question="q")
+
+        assert caught.value.status == 401
+        assert caught.value.retryable is False
+        assert (primary_h.hits, default_h.hits, fb_h.hits) == (1, 0, 0)
+        assert chain.answered_by == "" and chain.failed_over is False
+    finally:
+        for httpd in (primary_httpd, default_httpd, fb_httpd):
+            httpd.server_close()
+
+
+def test_a_streaming_429_during_extraction_is_tagged_retryable():
+    """The GRPH-3337 reproduction: an Ollama stub answering 429 produced
+    `llm ollama … extract ERR ResponseNotRead` and no failover. The extractor rides the
+    same streaming chat, so its error must carry the verdict too."""
+    from app.providers.ollama import OllamaExtractor
+
+    httpd, handler = _ollama_stub(429)
+    try:
+        ext = OllamaExtractor(_ollama_url(httpd), "m")
+        with pytest.raises(Unavailable) as caught:
+            ext.extract(title="t", description="d")
+
+        assert is_retryable(caught.value) is True
+        assert handler.hits == 1
+    finally:
+        httpd.server_close()
