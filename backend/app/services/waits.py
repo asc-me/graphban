@@ -119,6 +119,8 @@ def _state_with_deps(item: Item, deps) -> str | None:
 #: as long as it is set — a write inside that window would not be seen — which is why only
 #: `batched` sets it, and only for the length of one render.
 _PRECOMPUTED_STATES = "waits.question_states"
+#: Same window: every wait's Ruling rows, so `decision_read` does not query per list row.
+_PRECOMPUTED_RULINGS = "waits.ruling_rows"
 
 
 def question_state(db: Session, item: Item) -> str | None:
@@ -186,17 +188,25 @@ def question_states(db: Session, items: list[Item]) -> dict[str, str | None]:
 
 @contextmanager
 def batched(db: Session, items: list[Item]):
-    """Answer `question_state` from a warmed map for the length of this block (GRPH-1898).
+    """Answer `question_state` and a wait's ruling rows from warmed maps for this block.
 
-    The map is dropped on exit, so no later read can be served a state computed from rows
+    GRPH-1898 warmed question states; GRPH-3347 does the same for `decision_read`, which
+    otherwise queries Ruling once per decision wait on a list page.
+
+    The maps are dropped on exit, so no later read can be served a state computed from rows
     that have since changed. A caller that WRITES inside the block would not see its own
     write here — only a read path may open one.
     """
     db.info[_PRECOMPUTED_STATES] = question_states(db, items)
+    from app.services import rulings as rulings_svc
+
+    db.info[_PRECOMPUTED_RULINGS] = rulings_svc.rows_for(
+        db, [it for it in items if it.decision])
     try:
         yield db.info[_PRECOMPUTED_STATES]
     finally:
         db.info.pop(_PRECOMPUTED_STATES, None)
+        db.info.pop(_PRECOMPUTED_RULINGS, None)
 
 
 def waiting(db: Session, project_id: str | None = None) -> list[Item]:
@@ -417,7 +427,9 @@ def decision_read(item: Item) -> dict | None:
     if db is not None:
         from app.services import rulings as rulings_svc
 
-        out.update(rulings_svc.current_for_person(db, item))
+        warmed = db.info.get(_PRECOMPUTED_RULINGS)
+        rows = warmed.get(item.id) if warmed is not None else None
+        out.update(rulings_svc.current_for_person(db, item, rows))
     return out
 
 

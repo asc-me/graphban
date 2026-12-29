@@ -756,10 +756,10 @@ def list_items_done_light(db: Session, project_id: str | None = None) -> list[It
 def batched_row_lookups(db: Session, items: list[Item]):
     """Hold what a rendered row looks up, for the length of the render (GRPH-1898).
 
-    A list row renders `prd_id` as the PRD's key and `question_state` from the row's
-    dependency waits. Read a row at a time, each costs statements of its own: a 400-row
-    project measured 135 of them for one page — 80 PRD lookups and 51 link queries — against
-    the 7 a flat read needs.
+    A list row renders `prd_id` as the PRD's key, `question_state` from the row's
+    dependency waits, and a decision wait's ruling identity. Read a row at a time, each
+    costs statements of its own: a 400-row project measured 135 of them for one page —
+    80 PRD lookups and 51 link queries — against the 7 a flat read needs.
 
     Yields the referenced PRDs, and holding them IS the fix rather than a formality: the
     identity map keeps objects weakly, so a PRD nothing else references is collected the
