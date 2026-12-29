@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DiagramCanvas, leave, specHrefWithBack } from "@/features/canvas/DiagramCanvas";
+import { readCanvasDiagram } from "@/lib/canvas/read";
 import { useGraphFind } from "@/lib/graph/useGraphFind";
 
 const SOURCE = [
@@ -662,5 +663,56 @@ describe("GRPH-3243 size", () => {
     const canvas = screen.getByTestId("diagram-canvas");
     expect(canvas.querySelectorAll("[data-canvas-box]")).toHaveLength(150);
     expect(connections()).toHaveLength(300);
+  });
+});
+
+describe("GRPH-3250 editing on the canvas", () => {
+  const EDIT = ["flowchart LR", '  a["A"]', '  b["B"]', "  a --> b"].join("\n");
+  const GROUPED = ["flowchart LR", '  subgraph g["G"]', '    a["A"]', "  end", '  b["B"]'].join("\n");
+
+  function select(id: string) {
+    fireEvent.click(screen.getByTestId("diagram-canvas").querySelector(`[data-canvas-box="${id}"]`)!);
+  }
+
+  it("add, rename, connect, move and remove each write text that reads back", () => {
+    const writes: string[] = [];
+    const { unmount } = render(<DiagramCanvas source={EDIT} onSource={(next) => writes.push(next)} />);
+    fireEvent.click(screen.getByTestId("canvas-add-box"));
+    expect(readCanvasDiagram(writes.at(-1)!)!.boxes.N1).toMatchObject({ label: "New" });
+    select("b");
+    fireEvent.change(screen.getByTestId("canvas-rename"), { target: { value: "Bee" } });
+    expect(readCanvasDiagram(writes.at(-1)!)!.boxes.b.label).toBe("Bee");
+    fireEvent.click(screen.getByTestId("canvas-connect"));
+    expect(readCanvasDiagram(writes.at(-1)!)!.connections.map((c) => [c.from, c.to])).toContainEqual(["b", "a"]);
+    fireEvent.click(screen.getByTestId("canvas-remove"));
+    const removed = readCanvasDiagram(writes.at(-1)!)!;
+    expect(Object.keys(removed.boxes)).toEqual(["a"]);
+    expect(removed.connections).toEqual([]);
+    unmount();
+
+    const moves: string[] = [];
+    render(<DiagramCanvas source={GROUPED} onSource={(next) => moves.push(next)} />);
+    select("b");
+    fireEvent.change(screen.getByTestId("canvas-move-to"), { target: { value: "g" } });
+    expect(readCanvasDiagram(moves.at(-1)!)!.boxes.b.group).toBe("g");
+    fireEvent.click(screen.getByTestId("canvas-add-group"));
+    expect(readCanvasDiagram(moves.at(-1)!)!.groups.G1).toMatchObject({ label: "New group" });
+  });
+
+  it("a locked version and the Stack map show no editing controls and refuse the write", () => {
+    const writes: string[] = [];
+    render(<DiagramCanvas source={EDIT} onSource={(next) => writes.push(next)} locked />);
+    expect(screen.queryByTestId("canvas-edit-bar")).toBeNull();
+    select("b");
+    expect(screen.getByTestId("canvas-inspector")).toBeTruthy();
+    expect(screen.queryByTestId("canvas-box-edit")).toBeNull();
+    expect(writes).toEqual([]);
+  });
+
+  it("a read-only canvas shows no editing controls", () => {
+    render(<DiagramCanvas source={EDIT} />);
+    expect(screen.queryByTestId("canvas-edit-bar")).toBeNull();
+    select("b");
+    expect(screen.queryByTestId("canvas-box-edit")).toBeNull();
   });
 });

@@ -1269,3 +1269,26 @@ describe("GRPH-3238 canvas groups", () => {
     expect(screen.queryByTestId("mermaid-diagram")).toBeNull();
   });
 });
+
+describe("GRPH-3250 editing on the canvas", () => {
+  const flowDoc = ["Intro.", "", "```mermaid", "flowchart TD", "    A[Start]", "```", "", "After."].join("\n");
+
+  it("offers the canvas on a draft and writes an add into that fence only", () => {
+    render(<EditorHarness initial={flowDoc} />);
+    fireEvent.click(screen.getByTestId("diagram-mode-canvas"));
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("canvas");
+    fireEvent.click(screen.getByTestId("canvas-add-box"));
+    expect(editedBody()).toBe(flowDoc.replace("    A[Start]", '    A[Start]\n    N1["New"]'));
+  });
+
+  it("a locked PRD's canvas shows no editing controls", () => {
+    render(
+      <MemoryRouter>
+        <Markdown source={flowDoc} onChange={() => {}} diagramLocked={{ prdId: "GRPH-P2" }} />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByTestId("diagram-mode-canvas"));
+    expect(screen.getByTestId("diagram-block").getAttribute("data-diagram-mode")).toBe("canvas");
+    expect(screen.queryByTestId("canvas-edit-bar")).toBeNull();
+  });
+});
