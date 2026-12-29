@@ -9,14 +9,19 @@ import {
   groupsAround,
   layoutScene,
   numbersOnDrawn,
+  outlineOf,
+  pathMeetingShapes,
   readCanvasDiagram,
   representative,
+  SHAPE_WORDS,
   visibleScene,
   type CanvasChange,
   type CanvasDiagram,
   type CanvasLayout,
+  type CanvasShape,
   type ChangedBox,
   type ChangedConnection,
+  type LaidBox,
 } from "@/lib/canvas";
 import { useGraphFind } from "@/lib/graph/useGraphFind";
 import { NODE_TAB_INDEX, useGraphKeyboard } from "@/lib/graph/useGraphKeyboard";
@@ -270,6 +275,55 @@ function BoxLabel({
         );
       })}
     </text>
+  );
+}
+
+/**
+ * The box's painted shape. When the outline is not a rectangle, an unpainted rect keeps
+ * the box's laid-out geometry readable (lane containment and overview read it), while the
+ * outline inside it is what the reader sees.
+ */
+function BoxShape({
+  shape,
+  laid,
+  className,
+  strokeWidth,
+  fill,
+  fillOpacity,
+}: {
+  shape: CanvasShape;
+  laid: LaidBox;
+  className: string;
+  strokeWidth: number;
+  fill?: string;
+  fillOpacity?: number;
+}) {
+  const outline = outlineOf(shape, laid);
+  const paint = { className, strokeWidth, fill, fillOpacity };
+  if (outline.tag === "rect") {
+    return (
+      <>
+        <rect x={laid.x} y={laid.y} width={laid.w} height={laid.h} rx={outline.rx} {...paint} />
+        {outline.inset ? (
+          <>
+            <line x1={laid.x + outline.inset} y1={laid.y} x2={laid.x + outline.inset} y2={laid.y + laid.h} className={className} />
+            <line x1={laid.x + laid.w - outline.inset} y1={laid.y} x2={laid.x + laid.w - outline.inset} y2={laid.y + laid.h} className={className} />
+          </>
+        ) : null}
+      </>
+    );
+  }
+  return (
+    <>
+      <rect x={laid.x} y={laid.y} width={laid.w} height={laid.h} fill="none" stroke="none" />
+      {outline.tag === "polygon" ? (
+        <polygon points={outline.points} {...paint} />
+      ) : outline.tag === "ellipse" ? (
+        <ellipse cx={outline.cx} cy={outline.cy} rx={outline.rx} ry={outline.ry} {...paint} />
+      ) : (
+        <path d={outline.d} {...paint} />
+      )}
+    </>
   );
 }
 
@@ -897,6 +951,14 @@ export function DiagramCanvas({
               );
             })}
           {layout.connections.map((edge, i) => {
+            const fromBox = diagram.boxes[edge.from];
+            const toBox = diagram.boxes[edge.to];
+            // The route ends at the boxes' rectangles; the drawn line ends at their shapes.
+            const d = pathMeetingShapes(
+              edge.d,
+              fromBox ? { shape: fromBox.shape, box: layout.boxes[edge.from] } : null,
+              toBox ? { shape: toBox.shape, box: layout.boxes[edge.to] } : null,
+            );
             const faded = Boolean(inFlow && (dimmed(edge.from) || dimmed(edge.to)));
             const onStep = Boolean(
               step &&
@@ -918,7 +980,7 @@ export function DiagramCanvas({
               opacity={faded ? 0.28 : 1}
             >
               <path
-                d={edge.d}
+                d={d}
                 fill="none"
                 className="stroke-fg-2"
                 strokeWidth={1.5}
@@ -956,6 +1018,7 @@ export function DiagramCanvas({
               const laid = layout.boxes[box.id];
               if (!laid) return null;
               const closedGroup = box.kind === "group" && box.closed;
+              const shape: CanvasShape = closedGroup ? "rectangle" : diagram.boxes[box.id]?.shape ?? "rectangle";
               const faded = dimmed(box.id);
               const word = showWord(box.id);
               const highlighted = closedGroup && insideGroup === box.id;
@@ -971,12 +1034,19 @@ export function DiagramCanvas({
                   tabIndex={NODE_TAB_INDEX}
                   role={holdsLink ? "group" : "button"}
                   aria-roledescription={holdsLink && !closedGroup ? "box" : undefined}
-                  aria-label={closedGroup ? `${box.label}, group, closed` : box.label}
+                  aria-label={
+                    closedGroup
+                      ? `${box.label}, group, closed`
+                      : shape === "rectangle"
+                        ? box.label
+                        : `${box.label}, ${SHAPE_WORDS[shape]}`
+                  }
                   aria-expanded={closedGroup && !holdsLink ? false : undefined}
                   // Focus on the box, or on a link inside it, makes it the box the keys act on.
                   onFocus={() => kb.setFocusId(box.id)}
                   data-canvas-id={box.id}
                   data-canvas-box={box.kind === "box" ? box.id : undefined}
+                  data-shape={box.kind === "box" ? shape : undefined}
                   data-canvas-group={closedGroup ? box.id : undefined}
                   data-lane={closedGroup && box.lane ? box.id : undefined}
                   data-closed={closedGroup ? "true" : undefined}
@@ -995,12 +1065,9 @@ export function DiagramCanvas({
                     else setSelected(box.id);
                   }}
                 >
-                  <rect
-                    x={laid.x}
-                    y={laid.y}
-                    width={laid.w}
-                    height={laid.h}
-                    rx={6}
+                  <BoxShape
+                    shape={shape}
+                    laid={laid}
                     className={
                       highlighted || onCurrent || closedGroup || selected === box.id
                         ? "fill-surface-2 stroke-accent"

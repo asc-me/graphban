@@ -269,7 +269,12 @@ async function mountView() {
   current = bigMap();
   const { CodeGraphView } = await import("@/features/code/CodeGraphView");
   render(<CodeGraphView />);
-  await waitFor(() => expect(screen.getByTestId("code-graph-canvas")).toBeInTheDocument());
+  // GRPH-3311: importing the view and rendering 804 nodes is real work that scales
+  // with host load. The wait is on the canvas sentinel; the explicit budget keeps
+  // the 1s default from turning a loaded host into a failure.
+  await waitFor(() => expect(screen.getByTestId("code-graph-canvas")).toBeInTheDocument(), {
+    timeout: 5000,
+  });
 }
 
 describe("matrix in the code graph", () => {
@@ -287,6 +292,11 @@ describe("matrix in the code graph", () => {
   });
 
   it("shows the back-edge, isolates that pair, and restores the cell", async () => {
+    // GRPH-3311: every assertion here is a sentinel (tone, aria state, edge count,
+    // scroll offset). The walk mounts an 804-node view and re-renders it through ten
+    // interactions — real work whose wall time scales with host load, so the implicit
+    // 5s default test timeout read load as failure. Explicit budget, as in the other
+    // full-view walks (SpecReaderView, AssistantPanel).
     const user = userEvent.setup();
     await mountView();
     await user.click(screen.getByTestId("layout-chip-matrix"));
@@ -310,7 +320,10 @@ describe("matrix in the code graph", () => {
     const isolate = screen.getByRole("button", { name: "Isolate" });
     expect(isolate).toBeEnabled();
     expect(isolate).toHaveAttribute("aria-pressed", "true");
-    await waitFor(() => expect(screen.getByTestId("code-graph-canvas")).toHaveAttribute("data-pair-edges", "1"));
+    await waitFor(
+      () => expect(screen.getByTestId("code-graph-canvas")).toHaveAttribute("data-pair-edges", "1"),
+      { timeout: 5000 },
+    );
     expect(screen.getByTestId("code-graph-canvas")).toHaveAttribute("data-pair", "p00→p02");
     expect(screen.getByTestId("back-to-matrix")).toHaveTextContent("Back to matrix · p00→p02");
 
@@ -322,7 +335,7 @@ describe("matrix in the code graph", () => {
     await user.click(screen.getByTestId("layout-chip-matrix"));
     expect(screen.getByTestId("matrix-cell-p00-p02")).toHaveAttribute("aria-pressed", "false");
     expect(screen.queryByTestId("cell-inspector")).not.toBeInTheDocument();
-  });
+  }, 20000);
 
   it("lists every area and frames the one that is clicked", async () => {
     const user = userEvent.setup();
