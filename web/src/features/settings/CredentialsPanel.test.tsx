@@ -1036,6 +1036,22 @@ describe("what answers this project (GRPH-3320)", () => {
     expect(reading).not.toHaveTextContent("Answers for this project");
   });
 
+  it("lists what Offline stops and what it does not (GRPH-3336)", async () => {
+    state.credentials = [cred({ is_default: true })];
+    setupOffline = true;
+    show();
+    const reading = await screen.findByTestId("project-model-reading");
+    expect(reading).toHaveTextContent(/offline is in effect/i);
+    // It stops the decider models too, not just chat.
+    expect(reading).toHaveTextContent(/decider models/i);
+    expect(reading).toHaveTextContent("memory.decide");
+    expect(reading).toHaveTextContent("grill.classify");
+    expect(reading).toHaveTextContent("delegation.tier");
+    // It does not stop embeddings or the in-server tier scorer.
+    expect(reading).toHaveTextContent(/embeddings/i);
+    expect(reading).toHaveTextContent(/tier scorer still run/i);
+  });
+
   it("names the project's own credential over the default when it has one", async () => {
     state.credentials = [cred({ is_default: true }),
                          cred({ id: "cred_own", label: "Own key", model: "claude-own" })];
