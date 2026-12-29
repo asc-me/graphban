@@ -96,10 +96,13 @@ def test_the_summary_for_3000_items_grows_linearly_and_its_statements_do_not_gro
     (a per-item `db.get` or lazy load in `flow.period`) and the big count outgrows the small
     one; make the summary quadratic in items and the cost ratio fails.
 
-    Compare calls made by the threads serving each request (GRPH-3330). Even the fastest
-    of five elapsed times at each size picked up different runner delays. The same-process
-    baseline still holds half the items. Linear work with fixed overhead costs at most twice
-    its half, while quadratic work approaches four. Count SQL separately to catch N+1 reads."""
+    Cost is the work of the request, counted as the function calls the threads serving it
+    make (`_serving_calls`, GRPH-3330) — the same number on every host. GRPH-3225's relative
+    elapsed-time budget still failed at 2.82x on a shared SQLite shard: even the fastest of
+    five windows picked up different runner delays. The baseline is the same read over a
+    window holding half the items. A linear read costs at most twice its half (its fixed
+    cost keeps it under); a quadratic one approaches four, so 2.5 leaves room for noise and
+    none for n squared. SQL is counted separately, to catch an N+1 read."""
     key = _key(client, auth)
     _seed(db, 30)
     _call(client, key)  # warm: first-call imports and caches are not the read's cost
@@ -121,6 +124,10 @@ def test_the_summary_for_3000_items_grows_linearly_and_its_statements_do_not_gro
         _, half = _counted(db, lambda: _call(client, key, end=half_end))
     assert BIG * 0.45 <= half["item_count"] <= BIG * 0.55, half["item_count"]
 
+    # A call count is the request's own work, identical on every host: no scheduler delay,
+    # neighbour thread or hypervisor preemption can move it (GRPH-2230). One read each —
+    # there is no noise to reject with a fastest-of-five. Both windows run under _counted
+    # so the SQL hook's own calls weigh the same on each side of the ratio.
     ratio = full_calls[0] / half_calls[0]
     assert ratio < 2.5, (
         f"get_flow over {BIG} items made {ratio:.2f}x the calls over {half['item_count']} "
