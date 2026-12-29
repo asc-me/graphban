@@ -24,6 +24,7 @@ from app.services import fleet as fleet_svc
 from app.services import instance_update
 from app.services import linear as linear_svc
 from app.services import platform as platform_svc
+from app.services import projects as projects_svc
 from app.services.memory import judge_status
 from app.version import __version__
 
@@ -479,15 +480,12 @@ def topology(db: Session, project_id: str) -> dict[str, Any]:
     online = int((roster or {}).get("online") or 0)
     total = int((roster or {}).get("total") or 0)
     agents = list((roster or {}).get("agents") or [])
-    # Outposts: group by capabilities.host the way OutpostsView does.
+    # Outposts: group by the same rule the Outposts badge and page use (GRPH-3355) —
+    # a worktree name in the label is not a host, and only `outpost_host` knows that.
     hosts: dict[str, list[dict]] = {}
     for a in agents:
         caps = a.get("capabilities") or {}
-        host = (caps.get("host") or "").strip()
-        if not host:
-            label = a.get("label") or ""
-            if " @" in label:
-                host = label.rsplit(" @", 1)[-1].strip()
+        host = projects_svc.outpost_host(caps.get("host"), a.get("label"), a.get("worktree"))
         key = host or "(unspecified)"
         hosts.setdefault(key, []).append(a)
 
@@ -495,7 +493,7 @@ def topology(db: Session, project_id: str) -> dict[str, Any]:
         _fact("online", online, "GET /api/fleet"),
         _fact("agents_total", total, "GET /api/fleet"),
         _fact("posture", (roster or {}).get("posture"), "GET /api/fleet"),
-        _fact("outpost_hosts", len(hosts), "fleet agents grouped by capabilities.host"),
+        _fact("outpost_hosts", len(hosts), "fleet agents grouped by projects.outpost_host"),
         _ownership_fact("fleet", owner["fleet"]),
     ]
     if roster is None:
@@ -1918,7 +1916,7 @@ _EXPORT_OPEN_SOURCES = frozenset({
     "GET /api/fleet",
     "GET /api/fleet (capabilities.vendor == gbagent)",
     "GET /api/fleet (capabilities.vendor != gbagent)",
-    "fleet agents grouped by capabilities.host",
+    "fleet agents grouped by projects.outpost_host",
     "GET /api/linear/status",
     "GET /api/platform/model-loads",
     "platform.decider_health + memory.judge_status",

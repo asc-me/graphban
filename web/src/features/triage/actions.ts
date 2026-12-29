@@ -1,5 +1,5 @@
 import { api, refusalRule, type AnswerWaitResult } from "@/lib/api";
-import type { DrainNote as DrainNoteData, MaintenanceLine, TriageFeedRow, TriageTab } from "@/lib/types";
+import type { DrainNote as DrainNoteData, MaintenanceLine, TriageFeedRow, TriageView } from "@/lib/types";
 
 /** Reverses one action. Resolves once the server has restored the row. */
 export type Undo = () => Promise<unknown>;
@@ -14,6 +14,8 @@ export interface TriageAction {
   option?: boolean;
   /** Answers a decision wait (an option or own words): the row comes back as its answered receipt, so it stays selected. */
   answers?: boolean;
+  /** The arbiter recommendation's own Accept: drawn in its section, never the general toolbar (GRPH-3343). */
+  acceptsRuling?: boolean;
   /** Override, Merge and a PRD-link decision: the actions Undo does not reverse cleanly ask first. */
   confirm?: string;
   /** The confirm dialog also asks for a reason, required, and passes it to `run`. */
@@ -27,22 +29,87 @@ export interface TriageAction {
 export const UNREADY_COPY =
   "It needs an acceptance clause and a touchpoint before a drain can claim it.";
 
-export const TABS: { id: TriageTab; label: string; key: string; dot: string | null }[] = [
-  { id: "all", label: "All", key: "1", dot: null },
-  { id: "bugs", label: "Bugs", key: "2", dot: "#ff8f8f" },
-  { id: "requests", label: "Requests", key: "3", dot: "#c6f24e" },
-  { id: "blockers", label: "Blockers", key: "4", dot: "#ff6b6b" },
-  { id: "collisions", label: "Collisions", key: "5", dot: "#e0b34a" },
+/** The approved design's views (GRPH-3344), in order; the page opens on Needs you. */
+export const VIEWS: { id: TriageView; label: string; key: string }[] = [
+  { id: "needs_you", label: "Needs you", key: "1" },
+  { id: "waiting", label: "Waiting on other work", key: "2" },
+  { id: "no_reason", label: "No reason recorded", key: "3" },
+  { id: "all", label: "All", key: "4" },
 ];
 
-/** Same split the server counts with (`services/triage.py:_tab_of`); feedback is in All only. */
-export function inTab(row: TriageFeedRow, tab: TriageTab): boolean {
-  if (tab === "all") return true;
-  if (tab === "bugs") return row.kind === "bug";
-  if (tab === "requests")
-    return row.kind === "feature" || row.kind === "enhancement" || row.kind === "prd_link";
-  if (tab === "blockers") return row.kind === "blocker" || row.kind === "answered";
-  return row.kind === "collision";
+/** Same membership the server counts with (`services/triage.py`): a row carries its own view. */
+export function inView(row: TriageFeedRow, view: TriageView): boolean {
+  return view === "all" || row.view === view;
+}
+
+export const NEEDS_YOU_GROUP_LABEL: Record<string, string> = {
+  drain: "Holding up a drain",
+  blocks: "Holding up other work",
+  questions: "Other questions",
+  other: "Everything else for you",
+};
+
+export const WORK_WORD: Record<string, string> = {
+  feature: "Feature", maintenance: "Maintenance", not_filed: "Not filed",
+};
+
+/** The detail's Type of work, spelled out (the approved design); the list row uses the short WORK_WORD. */
+export const WORK_WORD_DETAIL: Record<string, string> = {
+  feature: "Feature", maintenance: "Maintenance", not_filed: "Not filed under a PRD or maintenance",
+};
+
+/** The detail's state word (the approved design): what this row is to the person, not its feed kind. */
+export function stateWord(row: TriageFeedRow): string {
+  switch (row.kind) {
+    case "blocker": return row.decision ? "Question for you" : "Blocked";
+    case "collision": return "Collision";
+    case "answered": return "Answered";
+    case "prd_link": return "PRD link";
+    case "bug": return "Bug";
+    default: return "Your step"; // feature / enhancement / feedback: the person's to triage
+  }
+}
+
+/** Part of: the PRD, the maintenance line, or a recorded absence — the page never guesses one. */
+export function partOfCopy(row: TriageFeedRow): string {
+  if (row.prd) return row.prd.title ? `${row.prd.id} — ${row.prd.title}` : row.prd.id;
+  if (row.work === "maintenance") return "Maintenance line, no PRD";
+  if (row.work === "not_filed") return "Not filed";
+  return "Not recorded";
+}
+
+/** The list filters (the approved design): search, Kind, Work, Waiting, Has a recommendation. */
+export interface TriageFilters {
+  text: string;
+  kind: string;
+  work: string;
+  age: string;
+  rec: boolean;
+}
+
+export const NO_FILTERS: TriageFilters = { text: "", kind: "any", work: "any", age: "any", rec: false };
+
+export function filtersActive(f: TriageFilters): boolean {
+  return f.text.trim() !== "" || f.kind !== "any" || f.work !== "any" || f.age !== "any" || f.rec;
+}
+
+export function matchesFilters(row: TriageFeedRow, f: TriageFilters): boolean {
+  if (f.kind !== "any" && row.kind !== f.kind) return false;
+  if (f.work !== "any" && (row.work ?? "not_filed") !== f.work) return false;
+  if (f.age === "7d" && row.age_seconds <= 7 * 86400) return false;
+  if (f.age === "30d" && row.age_seconds <= 30 * 86400) return false;
+  if (f.rec && !acceptableRuling(row)) return false;
+  const q = f.text.trim().toLowerCase();
+  if (q) {
+    const hay = [
+      row.id, row.title, row.issue ?? "", row.next_step ?? "",
+      row.kind === "blocker" ? row.reason : "",
+      row.kind === "blocker" ? row.decision?.question ?? "" : "",
+      row.kind === "prd_link" ? row.reason : "",
+    ].join(" ").toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
 }
 
 export function formatAge(seconds: number): string {
@@ -203,7 +270,7 @@ export function actionsFor(
       const rec = acceptableRuling(row);
       // Never primary: ↵ must not answer a human decision, and Accept is the person's own press.
       const accept: TriageAction[] = rec ? [{
-        key: "r", label: "Accept recommendation", answers: true,
+        key: "r", label: "Accept recommendation", answers: true, acceptsRuling: true,
         run: answerRun(row, (who) => `Accepted the recommendation — ${who} resumed`,
           () => api.acceptRuling(row.id, rec.id, row.decision?.question_version)),
       }] : [];

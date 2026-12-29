@@ -41,7 +41,7 @@ from contextlib import contextmanager
 
 from sqlalchemy.orm import Session
 
-from app.models import Item
+from app.models import Agent, Item
 from app.services import alerts as alerts_svc
 
 WAIT_KINDS = ("merge", "decision", "secret", "access", "deploy")
@@ -119,6 +119,8 @@ def _state_with_deps(item: Item, deps) -> str | None:
 #: as long as it is set — a write inside that window would not be seen — which is why only
 #: `batched` sets it, and only for the length of one render.
 _PRECOMPUTED_STATES = "waits.question_states"
+#: Same window: every wait's Ruling rows, so `decision_read` does not query per list row.
+_PRECOMPUTED_RULINGS = "waits.ruling_rows"
 
 
 def question_state(db: Session, item: Item) -> str | None:
@@ -186,17 +188,25 @@ def question_states(db: Session, items: list[Item]) -> dict[str, str | None]:
 
 @contextmanager
 def batched(db: Session, items: list[Item]):
-    """Answer `question_state` from a warmed map for the length of this block (GRPH-1898).
+    """Answer `question_state` and a wait's ruling rows from warmed maps for this block.
 
-    The map is dropped on exit, so no later read can be served a state computed from rows
+    GRPH-1898 warmed question states; GRPH-3347 does the same for `decision_read`, which
+    otherwise queries Ruling once per decision wait on a list page.
+
+    The maps are dropped on exit, so no later read can be served a state computed from rows
     that have since changed. A caller that WRITES inside the block would not see its own
     write here — only a read path may open one.
     """
     db.info[_PRECOMPUTED_STATES] = question_states(db, items)
+    from app.services import rulings as rulings_svc
+
+    db.info[_PRECOMPUTED_RULINGS] = rulings_svc.rows_for(
+        db, [it for it in items if it.decision])
     try:
         yield db.info[_PRECOMPUTED_STATES]
     finally:
         db.info.pop(_PRECOMPUTED_STATES, None)
+        db.info.pop(_PRECOMPUTED_RULINGS, None)
 
 
 def waiting(db: Session, project_id: str | None = None) -> list[Item]:
@@ -334,11 +344,62 @@ def _get(db: Session, item_id: str) -> Item:
     return item
 
 
+#: What a read says about a model or harness nobody recorded (GRPH-3347). An absence says so;
+#: it never reads as a blank value or a guess, and never as "different" from a recorded one.
+NOT_RECORDED = "not recorded"
+
+
+def not_recorded_note(labels: dict) -> str:
+    """`labels` maps a spoken field name to its recorded value. Returns a sentence naming the
+    ones that were not recorded, "" when every one was. GRPH-3347: the quiet reading of an
+    absence is the reassuring one, so a read names what is missing instead of leaving it blank.
+    """
+    missing = [name for name, value in labels.items() if not str(value or "").strip()]
+    if not missing:
+        return ""
+    were = "was" if len(missing) == 1 else "were"
+    return f"the {' and '.join(missing)} {were} {NOT_RECORDED}"
+
+
+def asker_facts(db: Session, agent_id: str | None) -> dict:
+    """The asking agent's `model` and `harness` as its registration declared them, each "" when
+    the agent is unknown or declared neither (GRPH-3347). `harness` is the adapter/CLI the agent
+    runs on, read from the `harness` capability; a registration that names only a vendor has not
+    named a harness, and that reads as not recorded rather than as the vendor standing in for one.
+    """
+    agent = db.get(Agent, agent_id) if agent_id else None
+    caps = (agent.capabilities or {}) if agent is not None else {}
+    if not isinstance(caps, dict):
+        caps = {}
+    return {"model": str(caps.get("model") or "").strip(),
+            "harness": str(caps.get("harness") or "").strip()}
+
+
+def asker_read(d: dict) -> dict:
+    """The asker's identity and what it ran on, as every item read returns them (GRPH-3347):
+    `asked_by`, `asker_model`, `asker_harness` (each None when not recorded) and `asker_note`
+    saying in words which were not. Shared by `decision_dict` (agent reads, Triage) and the
+    web item serializer, so the two surfaces never disagree. A question filed before these were
+    stored, or by a credential rather than a registered agent, reads as not recorded — never as
+    a blank or a guess.
+    """
+    asked_by = str(d.get("asked_by") or "").strip()
+    asker_model = str(d.get("asker_model") or "").strip()
+    asker_harness = str(d.get("asker_harness") or "").strip()
+    return {"asked_by": asked_by or None,
+            "asker_model": asker_model or None,
+            "asker_harness": asker_harness or None,
+            "asker_note": ("the asking agent was " + NOT_RECORDED if not asked_by
+                           else not_recorded_note({"asker's model": asker_model,
+                                                   "asker's harness": asker_harness}))}
+
+
 def decision_dict(item: Item) -> dict | None:
     """The question/options/answer an item read carries. None when it is not a decision.
 
     `question_kind` is always there: a question filed before kinds existed, or with none, is
-    `other` (GRPH-3108). `subject` only when one was filed.
+    `other` (GRPH-3108). `subject` only when one was filed. The asker's identity and what it ran
+    on ride `asker_read` (GRPH-3347).
     """
     d = item.decision
     if not d:
@@ -349,6 +410,7 @@ def decision_dict(item: Item) -> dict | None:
         out["subject"] = d["subject"]
     if d.get("answer"):
         out["answer"] = d["answer"]
+    out.update(asker_read(d))
     # GRPH-3351. The arbiter's live status on this question, derived on the read (version-current,
     # unexpired, no saved recommendation): present only while an arbiter is working on it. The
     # stored start lives in `decision`, which this shape otherwise keeps server-side.
@@ -359,6 +421,29 @@ def decision_dict(item: Item) -> dict | None:
     working = rulings_svc.working_state(object_session(item), item)
     if working:
         out["arbiter_working"] = working
+    return out
+
+
+def decision_read(item: Item) -> dict | None:
+    """The public item-read of a decision wait (GRPH-3347): `decision_dict` plus this version's
+    recommendation and the arbiter's tries, the same facts the Triage row already returns.
+    A detached item (no session) keeps the asker slice; serialization must not raise."""
+    out = decision_dict(item)
+    if out is None:
+        return None
+    from sqlalchemy.orm import object_session
+
+    db = object_session(item)
+    if db is not None:
+        from app.services import rulings as rulings_svc
+
+        warmed = db.info.get(_PRECOMPUTED_RULINGS)
+        rows = warmed.get(item.id) if warmed is not None else None
+        out.update(rulings_svc.current_for_person(db, item, rows))
+        # current_for_person always names arbiter_working; the public read omits it when
+        # nobody is working, matching GRPH-3351's decision_dict.
+        if not out.get("arbiter_working"):
+            out.pop("arbiter_working", None)
     return out
 
 
@@ -445,13 +530,16 @@ def earlier_answer(item: Item) -> dict:
 
 def set_decision(item: Item, question: str | None, options: list | None, *,
                  question_kind: str | None = None, subject: str | None = None,
-                 asked_by: str | None = None) -> None:
+                 asked_by: str | None = None, asker_model: str | None = None,
+                 asker_harness: str | None = None) -> None:
     """Attach a question/options to a freshly filed wait. Tags it `wait:decision`.
 
     `question_kind` and `subject` are checked and stored by `create_item` first; here they ride
     the same dict. A kind or subject with no question is refused: they describe a question.
-    `asked_by` is the agent that filed it (GRPH-3109): stored for `rulings.parties`, and not
-    part of what `decision_dict` returns.
+    `asked_by` is the agent that filed it (GRPH-3109): stored for `rulings.parties`.
+    `asker_model` and `asker_harness` (GRPH-3347) snapshot what that agent ran on, as known at
+    filing; each is stored only when an asker is recorded and the value is non-empty, so a read
+    can say "not recorded" rather than guess. All three are returned by `decision_dict`.
     """
     question = (question or "").strip()
     opts = [str(o).strip() for o in (options or []) if str(o).strip()]
@@ -470,6 +558,10 @@ def set_decision(item: Item, question: str | None, options: list | None, *,
         item.decision["subject"] = subject
     if (asked_by or "").strip():
         item.decision["asked_by"] = asked_by.strip()
+        if (asker_model or "").strip():
+            item.decision["asker_model"] = asker_model.strip()
+        if (asker_harness or "").strip():
+            item.decision["asker_harness"] = asker_harness.strip()
     tags = list(item.tags or [])
     if "wait:decision" not in {str(t).lower() for t in tags}:
         tags.append("wait:decision")

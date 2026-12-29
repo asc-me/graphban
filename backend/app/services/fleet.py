@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import NoReturn
 from datetime import datetime, timedelta, timezone
 
@@ -435,15 +435,13 @@ def drain_record(agent: Agent) -> dict | None:
             "stopped": raw.get("stopped") is True}
 
 
-def _scheduled_service(db: Session, project_id: str, prd_id: str | None,
-                       now: datetime) -> bool:
-    """Is a recorded service drain for this PRD between cycles (GRPH-1649)?
+def _scheduled_records(db: Session, project_id: str, now: datetime) -> list[dict]:
+    """Active service-drain records for the project, newest per service name (GRPH-1649).
 
     Per service name only its NEWEST registration counts: a later record supersedes an
     earlier one, so a service whose last word was `stopped` is stopped. A record counts while
     the supervisor was last seen within its own `every` plus the margin — the interval the
-    operator installed, never a constant. A drain scoped to another PRD does not count; an
-    unscoped one drains the whole project and does.
+    operator installed, never a constant.
     """
     rows = db.execute(
         select(Agent).where(Agent.project_id == project_id,
@@ -456,6 +454,7 @@ def _scheduled_service(db: Session, project_id: str, prd_id: str | None,
         if record is None or record["service"] in latest:
             continue
         latest[record["service"]] = (agent, record)
+    active = []
     for agent, record in latest.values():
         if record["stopped"] or agent.state == "quarantined":
             continue
@@ -463,12 +462,65 @@ def _scheduled_service(db: Session, project_id: str, prd_id: str | None,
         window = timedelta(seconds=record["every"] + DRAIN_RESTART_MARGIN_SECONDS)
         if seen is None or now - seen > window:
             continue
+        active.append(record)
+    return active
+
+
+def _scheduled_covers(prd_id: str | None, records: list[dict],
+                      resolved: dict[str, str | None]) -> bool:
+    """Does any active service drain cover this PRD?
+
+    A drain scoped to another PRD does not count; an unscoped one drains the whole project
+    and does. A ticket with no PRD uses the project-wide state.
+    """
+    for record in records:
         scope = record["prd"]
-        if prd_id is not None and scope is not None and scope != prd_id \
-                and keys_svc.resolve_prd(db, scope) != prd_id:
-            continue
-        return True
+        if prd_id is None or scope is None or scope == prd_id:
+            return True
+        if resolved.get(scope) == prd_id:
+            return True
     return False
+
+
+def drain_status_many(db: Session, project_id: str, prd_ids: Iterable[str | None], *,
+                      lease_seconds: int = DEFAULT_LEASE_SECONDS,
+                      now: datetime | None = None) -> dict[str | None, str]:
+    """`drain_status` for every PRD named, from one project agent read and one service read.
+
+    The feed asks about every distinct PRD a Needs-you row holds. Asking `drain_status` once
+    per PRD repeats those two project-wide reads, so the statement count grew with the PRDs
+    (GRPH-3344). A failed read is `unknown` for every named PRD, never `not_live`.
+    """
+    wanted = list(dict.fromkeys(prd_ids))
+    if not wanted:
+        return {}
+    now = now or datetime.now(timezone.utc)
+    try:
+        rows = db.execute(
+            select(Agent, Enrolment.prd_id).join(Enrolment, Agent.enrolment_id == Enrolment.id)
+            .where(Agent.project_id == project_id)).all()
+        live_seats = [
+            seat_prd for agent, seat_prd in rows
+            if presence_state(agent, lease_seconds=lease_seconds, now=now) in (
+                "idle", "working", "reviewing")]
+        records = _scheduled_records(db, project_id, now)
+        resolved = {scope: keys_svc.resolve_prd(db, scope)
+                    for scope in {r["prd"] for r in records if r["prd"]}}
+        out: dict[str | None, str] = {}
+        for prd_id in wanted:
+            if prd_id is None:
+                live = bool(live_seats)
+            else:
+                live = any(seat in (None, prd_id) for seat in live_seats)
+            if live:
+                out[prd_id] = "live"
+            elif _scheduled_covers(prd_id, records, resolved):
+                out[prd_id] = "scheduled"
+            else:
+                out[prd_id] = "not_live"
+        return out
+    except Exception:  # noqa: BLE001 — any failed read is "unknown", by contract
+        return {prd_id: "unknown" for prd_id in wanted}
 
 
 def drain_status(db: Session, project_id: str, prd_id: str | None, *,
@@ -486,22 +538,8 @@ def drain_status(db: Session, project_id: str, prd_id: str | None, *,
     margin, and it will pick the ticket up on its next run. A one-off `until` that exited, a
     finished child, or a service past its window or recorded as stopped is `not_live`.
     """
-    now = now or datetime.now(timezone.utc)
-    try:
-        rows = db.execute(
-            select(Agent, Enrolment.prd_id).join(Enrolment, Agent.enrolment_id == Enrolment.id)
-            .where(Agent.project_id == project_id)).all()
-        for agent, seat_prd in rows:
-            if prd_id is not None and seat_prd not in (None, prd_id):
-                continue
-            if presence_state(agent, lease_seconds=lease_seconds, now=now) in (
-                    "idle", "working", "reviewing"):
-                return "live"
-        if _scheduled_service(db, project_id, prd_id, now):
-            return "scheduled"
-        return "not_live"
-    except Exception:  # noqa: BLE001 — any failed read is "unknown", by contract
-        return "unknown"
+    return drain_status_many(
+        db, project_id, [prd_id], lease_seconds=lease_seconds, now=now)[prd_id]
 
 
 def held_review(db: Session, agent_id: str, *,

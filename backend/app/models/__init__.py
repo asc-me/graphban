@@ -1107,10 +1107,14 @@ class Item(Base):
 
     @property
     def decision_public(self) -> dict | None:
-        """The same decision read as MCP, with live status derived from the current question."""
+        """What GET /api/items returns for a decision wait (GRPH-3347, GRPH-3351): asker
+        identity, this version's ruling and arbiter tries, and live arbiter status.
+        `waits.decision_read` decides."""
+        if not self.decision:
+            return None
         from app.services import waits
 
-        return waits.decision_dict(self)
+        return waits.decision_read(self)
 
     @property
     def question_state(self) -> str | None:
@@ -6369,6 +6373,9 @@ class Ruling(Base):
     nothing_recorded: Mapped[str] = mapped_column(Text, default="", server_default="")
     agent_id: Mapped[str] = mapped_column(String, default="", server_default="")
     model: Mapped[str] = mapped_column(String, default="", server_default="")
+    # GRPH-3347: the harness (adapter/CLI) the arbiter ran on. Empty = not recorded; the
+    # watcher fills it from what it launched when the child registered without capabilities.
+    harness: Mapped[str] = mapped_column(String, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     # GRPH-3111: chosen at random when recorded; the text is read by nobody until the question
     # is answered. `outcome` is accepted | answered_differently | passed_on once it is.

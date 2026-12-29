@@ -3,6 +3,37 @@
 **Triage** answers two questions: what came in that nobody has dealt with, and what a new claim
 would collide with. Open it from the nav under Triage. It reasons over the current project only.
 
+## Views and filters
+
+The page opens on **Needs you** — the rows a person can act on now: questions handed to a
+person, `wait:` tickets naming a person's step (merge, secret, access, deploy), untriaged
+requests, collisions and PRD link requests. A ticket blocked on other work, or with only a
+written reason, is not yours to act on: it is in **Waiting on other work**. A blocked ticket
+with no recorded blocker, wait tag or unfinished dependency is in **No reason recorded**.
+**All** lists every row, including the answered decisions of the last day (receipts, counted
+in no view). Each view shows its count.
+
+Needs you is grouped, highest priority first: **Holding up a drain**, **Holding up other
+work** (most tickets first), **Other questions**, **Everything else for you**. Oldest first
+within a group. The bell and Triage use the same priority rule. A question holding up a live
+or scheduled drain comes first. A person's step such as a merge ranks by how many tickets
+it blocks, even on a PRD with a drain. Only unfinished tickets count towards priority or
+appear in the list of tickets held up. Each row says its next step in words ("You choose
+an answer", "Waiting on GRPH-219, which is also blocked") and why it is ranked there
+("blocks 1 ticket").
+
+Each row carries its type of work (Feature, Maintenance, Not filed), its PRD, what it affects
+(only recorded links to another PRD's tickets), the issue, the tickets it holds up with their
+status, and its outpost — the host the agent ran on, the asking agent's for a question,
+otherwise the last builder's. A fact the server does not have reads as not recorded; the page
+never fills a gap with a guess.
+
+Filters: search (id, title, text), Kind, Work (Feature, Maintenance, Not filed), Waiting (any
+time, over 7 days, over 30 days) and Has a recommendation. **Clear filters** shows only while
+one is on, and clears them together. A view emptied by a filter says so. An alert link with
+`?item=` opens its row whatever view or filter is on. The waiting number on the page, on Home
+and on the sidebar badge is the same Needs-you count.
+
 ## What the page is for
 
 - The **incoming queue** holds untriaged requests, and items where an agent is waiting on an

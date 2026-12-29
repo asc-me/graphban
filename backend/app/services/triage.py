@@ -14,12 +14,14 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from functools import partial
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, defer
 
 from app.models import Item, Request, User, utcnow
+from app.services import alerts as alerts_svc
 from app.services import collision as collision_svc
 from app.services import duplicates as dup_svc
 from app.services import items as items_svc
@@ -40,7 +42,161 @@ from app.services import waits as waits_svc
 
 logger = logging.getLogger("graphban.triage")
 
-TABS = ("all", "bugs", "requests", "blockers", "collisions")
+# The approved Triage design (GRPH-3344, DOC-358ca66147): the page opens on what a person
+# can act on now, and the other views say why the rest is not that. `receipt` is the answered
+# decision's own class — listed under All, counted in no view.
+VIEWS = ("needs_you", "waiting", "no_reason", "all")
+ROW_VIEWS = ("needs_you", "waiting", "no_reason", "receipt")
+NEEDS_YOU_GROUPS = ("drain", "blocks", "questions", "other")
+_GROUP_ORDER = {g: i for i, g in enumerate(NEEDS_YOU_GROUPS)}
+
+#: A fact the server does not have is returned as not recorded — never a guess.
+NOT_RECORDED = "Not recorded"
+NO_AGENT = "No agent has worked on this"
+NO_HOST = "Host not recorded"
+
+#: The person's step a gate wait names (every `wait:` kind except decision, which is a question).
+WAIT_STEP_WORDS = {"merge": "You do the merge",
+                   "secret": "You provide the secret",  # nosec B105 — UI copy, not a credential
+                   "access": "You grant the access", "deploy": "You do the deploy"}
+
+#: Link types that record one ticket touching another. `code` and `tag` links name a code
+#: node or a tag, not a ticket, so they are not "affects".
+_AFFECT_LINK_TYPES = ("dependency", "semantic", "found_during", "fixes")
+
+
+def _first_paragraph(text: object) -> str:
+    for para in str(text or "").split("\n\n"):
+        stripped = para.strip()
+        if stripped:
+            return stripped
+    return ""
+
+
+def _work_of(item: Item) -> str:
+    """Type of work: on a PRD is feature, on a maintenance line is maintenance, else not filed."""
+    if item.prd_id:
+        return "feature"
+    if item.line_id:
+        return "maintenance"
+    return "not_filed"
+
+
+def _chain_end(ctx, item: Item):
+    """The last unfinished ticket in the dependency chain below `item`, or None.
+
+    At each hop the lowest-numbered unfinished dependency is named (the sort `_blocks_many`
+    uses), so the answer does not depend on the order a link scan returned. A loop stops at
+    the ticket it would revisit — the page never hangs on one (GRPH-3344)."""
+    from app.services import prioritization as prio
+
+    def first(ids):
+        its = [i for i in (ctx.item(d) for d in ids) if i is not None]
+        its.sort(key=lambda d: (d.number or 0, d.key))
+        return its[0] if its else None
+
+    cur = first(prio.blocked_by(ctx, item))
+    seen = {item.id}
+    while cur is not None:
+        if cur.id in seen:
+            break
+        seen.add(cur.id)
+        nxt = first(prio.blocked_by(ctx, cur))
+        if nxt is None or nxt.id in seen:
+            break  # a loop stops at the ticket before the revisit, never hangs
+        cur = nxt
+    return cur
+
+
+def _outpost_of(agent, agent_id: str | None) -> tuple[str, dict | None]:
+    """The outpost (the host the agent ran on) and the bot facts a row carries.
+
+    The asking agent's for a question, otherwise the last builder's; it stays after the agent
+    stops. No agent reads `No agent has worked on this`; an agent with no host reads
+    `Host not recorded` (the approved design). `outpost_host` is the Outposts page's own rule."""
+    from app.services import projects as projects_svc
+
+    if not agent_id:
+        return NO_AGENT, None
+    caps = (agent.capabilities or {}) if agent is not None else {}
+    host = projects_svc.outpost_host(caps.get("host"), agent.label if agent is not None else "")
+    return (host or NO_HOST), {"id": agent_id, "vendor": str(caps.get("vendor") or ""),
+                               "model": str(caps.get("model") or "")}
+
+
+def _agents_many(db: Session, ids) -> dict:
+    from app.models import Agent
+
+    wanted = {i for i in ids if i}
+    if not wanted:
+        return {}
+    return {a.id: a for a in db.scalars(select(Agent).where(Agent.id.in_(wanted)))}
+
+
+def _affects_many(db: Session, items: list[Item]) -> dict[str, list[Item]]:
+    """The tickets each item is linked to by a recorded item-to-item link, in two statements.
+
+    Only the other ends are read here; whether one is another PRD's ticket is judged at render
+    against the row's own PRD. Ends that are no item (a code node, a tag, a deleted row) drop
+    out. Sorted the way every other named list in the feed is, so a scan order cannot change
+    what a row says."""
+    from sqlalchemy import or_
+
+    from app.models import Link
+
+    ids = [it.id for it in items]
+    if not ids:
+        return {}
+    idset = set(ids)
+    ends: dict[str, set[str]] = {i: set() for i in ids}
+    for a, b in db.execute(select(Link.a, Link.b).where(
+            Link.type.in_(_AFFECT_LINK_TYPES),
+            or_(Link.a.in_(ids), Link.b.in_(ids)))).all():
+        if a in idset:
+            ends[a].add(b)
+        if b in idset:
+            ends[b].add(a)
+    by_id = {it.id: it for it in items}
+    wanted = {e for s in ends.values() for e in s} - idset
+    if wanted:
+        from sqlalchemy.orm import selectinload
+
+        by_id.update((it.id, it) for it in db.scalars(
+            select(Item).options(selectinload(Item.project)).where(Item.id.in_(wanted))))
+    out: dict[str, list[Item]] = {}
+    for iid in ids:
+        mine = [by_id[e] for e in ends[iid] if e in by_id and e != iid]
+        if mine:
+            mine.sort(key=lambda t: (t.number or 0, t.key))
+            out[iid] = mine
+    return out
+
+
+@contextmanager
+def _holding_prds(db: Session, prd_ids):
+    """Let `get(Prd, id)` answer from the PRDs read here while the rows render — the
+    registration `items.batched_row_lookups` makes, so a rendered `prd_key` is not a query
+    per row. A stored PRD id may be shared by two projects, so the whole set per id is held."""
+    from app.models import Prd
+
+    prd_ids = {p for p in prd_ids if p}
+    rows: dict[str, list] = {p: [] for p in prd_ids}
+    if prd_ids:
+        for prd in db.scalars(select(Prd).where(Prd.id.in_(prd_ids))):
+            rows[prd.id].append(prd)
+    complete = db.info.setdefault("gb_complete_ids", {})
+    before = complete.get(Prd)
+    merged = dict(before) if isinstance(before, dict) else {}
+    merged.update(rows)
+    if before is None or isinstance(before, dict):
+        complete[Prd] = merged
+    try:
+        yield rows
+    finally:
+        if before is None:
+            complete.pop(Prd, None)
+        else:
+            complete[Prd] = before
 
 # GRPH-1529 (P75 D5): an answered decision stays on the feed this long, saying who answered
 # and whether a drain will pick its ticket up. After that it is history, in the tracker.
@@ -92,6 +248,13 @@ def _request_rows(db: Session, project_id: str, now) -> list[dict]:
             "age_seconds": _age(req.created_at, now),
             "by": req.by, "votes": req.votes, "source": _source(req), "body": req.detail,
             "paths": [], "duplicate": duplicate,
+            # An untriaged request is a person's to act on (GRPH-3344). It is not filed work
+            # yet, and no agent has worked on it.
+            "view": "needs_you", "group": "other", "rank_reason": "needs triage",
+            "next_step": "You accept or decline this request",
+            "issue": _first_paragraph(req.detail) or NOT_RECORDED,
+            "work": "not_filed", "prd": None, "affects": [], "holds_up": [],
+            "outpost": NO_AGENT, "agent": None,
         }
         # Omitted rather than null when nothing fits (or the embedder is down): the field is
         # advisory and its absence must not read as a verdict.
@@ -151,42 +314,28 @@ def _is_open_question(dep: Item) -> bool:
 
 def _blocks(db: Session, wait: Item) -> dict:
     """The ticket that depends on this wait (GRPH-1571): first by key, plus how many more."""
-    return _blocks_many(db, [wait]).get(wait.id) or {}
+    return _blocks_many(db, [wait])[0].get(wait.id) or {}
 
 
-def _blocks_many(db: Session, waits: list[Item]) -> dict[str, dict]:
-    """`_blocks` for a whole list, in two statements whatever its length (GRPH-1901).
+def _blocks_many(db: Session, waits: list[Item]) -> tuple[dict[str, dict], dict[str, Item]]:
+    """`_blocks` for a whole list, keyed by wait id (GRPH-1901).
 
-    One query for the dependant edges of every wait, one for the tickets. Keyed by wait id; a
-    wait nothing depends on is absent rather than mapped to `{}`, so `.get(id) or {}` is the
-    single-wait answer and a missing key cannot read as "blocks nothing" by accident.
+    Each entry carries `holds_up` — every unfinished dependant with its status (GRPH-3344).
+    The second map names the first such Item for the holder rule: a question with no PRD
+    of its own is about the asking ticket's. Waits with no unfinished dependants are absent.
     """
-    from sqlalchemy import select
-
-    from app.models import Link
-
-    ids = [w.id for w in waits]
-    if not ids:
-        return {}
-    dependants: dict[str, list[str]] = {i: [] for i in ids}
-    for b, a in db.execute(select(Link.b, Link.a).where(
-            Link.type == "dependency", Link.b.in_(ids))).all():
-        if a not in dependants[b]:
-            dependants[b].append(a)
-    wanted = {a for ticket_ids in dependants.values() for a in ticket_ids}
-    tickets = ({t.id: t for t in db.scalars(select(Item).where(Item.id.in_(wanted)))}
-               if wanted else {})
+    dependants = alerts_svc.unfinished_dependants(db, [w.id for w in waits])
     out: dict[str, dict] = {}
-    for wid in ids:
-        mine = [t for t in (tickets.get(a) for a in dependants[wid]) if t is not None]
-        if not mine:
-            continue
+    firsts: dict[str, Item] = {}
+    for wid, mine in dependants.items():
         mine.sort(key=lambda t: (t.number or 0, t.key))
-        row = {"blocks": {"id": mine[0].key, "title": mine[0].title}}
+        row = {"blocks": {"id": mine[0].key, "title": mine[0].title},
+               "holds_up": [{"id": t.key, "title": t.title, "status": t.status} for t in mine]}
         if len(mine) > 1:
             row["blocks_more"] = len(mine) - 1
         out[wid] = row
-    return out
+        firsts[wid] = mine[0]
+    return out, firsts
 
 
 def _blocker_rows(db: Session, project_id: str, now) -> list[dict]:
@@ -203,66 +352,198 @@ def _blocker_rows(db: Session, project_id: str, now) -> list[dict]:
     found = [(b, by_key[b["id"]]) for b in waits_svc.triage_blockers(
         db, project_id, include_open_questions=True) if b["id"] in by_key]
     items = [it for _, it in found]
-    # The three lookups a blocked row used to make on its own — its wait state, whether anyone
-    # was alerted, and what it blocks — are read once for the whole list inside the batch, so the
-    # statement count is what the shortest feed costs and not what the longest one does.
+    # The lookups a blocked row used to make on its own — its wait state, whether anyone was
+    # alerted, what it blocks and holds up, what it affects, its PRD and its agent — are read
+    # once for the whole list inside the batch, so the statement count is what the shortest feed
+    # costs and not what the longest one does (GRPH-1901, GRPH-3344).
     with waits_svc.batched(db, items):
         states = {it.id: waits_svc.question_state(db, it) for it in items}
         alerted = _nobody_alerted_many(db, [it for it in items if states[it.id]])
-        blocks = _blocks_many(db, [it for b, it in found if b.get("decision")])
+        blocks, first_dep = _blocks_many(db, items)
         ruling_rows = rulings_svc.rows_for(db, [it for b, it in found if b.get("decision")])
-        rows = []
+        affects = _affects_many(db, items)
+        # A wait with no PRD or line of its own is about the asking ticket's work (the holder
+        # rule `alerts.alert_dict` uses); a plain ticket is its own holder.
+        holders: dict[str, Item] = {}
         for b, item in found:
-            # One row per question: a ticket held only by decision waits is represented by the
-            # wait's row, which names it. One that also waits on something else keeps its row.
-            questions: list[Item] = []
-            others = 0
-            if not b.get("decision"):
-                for d in (ctx.item(i) for i in prio.blocked_by(ctx, item)):
-                    if d is None:
+            is_wait = bool(b.get("decision")) or bool(waits_svc.wait_tags_on(item))
+            holders[item.id] = item if (item.prd_id or item.line_id or not is_wait) \
+                else (first_dep.get(item.id) or item)
+        agent_ids = []
+        for b, item in found:
+            asker = first_dep.get(item.id) if b.get("decision") else None
+            agent_ids.append((asker.claimed_by or asker.built_by) if asker is not None
+                             else (item.claimed_by or item.built_by))
+        agents = _agents_many(db, agent_ids)
+        prd_ids = {h.prd_id for h in holders.values()} | {
+            o.prd_id for ends in affects.values() for o in ends}
+        # One drain read for the project, never one per distinct PRD (GRPH-3344).
+        # `drain_status` itself re-reads the project's agents and scheduled services, so a
+        # cache keyed by PRD still grew two statements for every PRD a Needs-you row named.
+        from app.services import fleet as fleet_svc
+
+        drain_cache = fleet_svc.drain_status_many(
+            db, project_id, {h.prd_id for h in holders.values()})
+
+        def drain_of(prd_id: str | None) -> str:
+            if prd_id not in drain_cache:
+                drain_cache.update(
+                    fleet_svc.drain_status_many(db, project_id, [prd_id]))
+            return drain_cache[prd_id]
+
+        with _holding_prds(db, prd_ids):
+            rows = []
+            for (b, item), agent_id in zip(found, agent_ids):
+                # One row per question: a ticket held only by decision waits is represented by
+                # the wait's row, which names it. One that also waits on something else keeps
+                # its row.
+                questions: list[Item] = []
+                others = 0
+                if not b.get("decision"):
+                    for d in (ctx.item(i) for i in prio.blocked_by(ctx, item)):
+                        if d is None:
+                            continue
+                        if _is_open_question(d):
+                            questions.append(d)
+                        else:
+                            others += 1
+                    if questions and not others:
                         continue
-                    if _is_open_question(d):
-                        questions.append(d)
-                    else:
-                        others += 1
-                if questions and not others:
-                    continue
-            row = {
-                "id": item.key, "kind": "blocker", "title": item.title,
-                "age_seconds": _age(item.created_at, now),
-                "owner": item.claimed_by, "blocked_seconds": _age(item.updated_at, now),
-                "reason": item.blocker or "", "paths": list(item.touchpoints or []),
-            }
-            qs = states[item.id]
-            if qs:
-                row["question_state"] = qs
-            if qs and item.id in alerted:
-                row["nobody_alerted"] = True
-            if questions:
-                questions.sort(key=lambda q: (q.number or 0, q.key))
-                row["also_questions"] = [
-                    {"id": q.key, "question": (q.decision or {}).get("question") or q.title}
-                    for q in questions]
-            if b.get("decision"):
-                row["decision"] = {"question": b["decision"]["question"],
-                                   "options": b["decision"]["options"]}
-                # GRPH-3111: this version's recommendation (a bare stub while it is to be
-                # answered first), the arbiter's tries and why it left the question to a person.
-                row["decision"].update(rulings_svc.current_for_person(db, item, ruling_rows.get(item.id)))
-                row.update(blocks.get(item.id) or {})
-            else:
-                deps = [d for d in (ctx.item(i) for i in prio.blocked_by(ctx, item)) if d]
-                if deps:
-                    # `ctx.deps` is appended in the order an unsorted Link scan returns, so
-                    # "the first dependency" was whichever row the engine happened to hand
-                    # back: the same graph could name a different one under another plan, on
-                    # another server, or after a restored dump. Sorted the way `_blocks_many`
-                    # and `questions` here already are (GRPH-1923).
-                    deps.sort(key=lambda d: (d.number or 0, d.key))
-                    row["waiting_on"] = {"id": deps[0].key, "title": deps[0].title,
-                                         "status": deps[0].status}
-            rows.append(row)
+                row = {
+                    "id": item.key, "kind": "blocker", "title": item.title,
+                    "age_seconds": _age(item.created_at, now),
+                    "owner": item.claimed_by, "blocked_seconds": _age(item.updated_at, now),
+                    "reason": item.blocker or "", "paths": list(item.touchpoints or []),
+                }
+                qs = states[item.id]
+                if qs:
+                    row["question_state"] = qs
+                if qs and item.id in alerted:
+                    row["nobody_alerted"] = True
+                if questions:
+                    questions.sort(key=lambda q: (q.number or 0, q.key))
+                    row["also_questions"] = [
+                        {"id": q.key, "question": (q.decision or {}).get("question") or q.title}
+                        for q in questions]
+                held = blocks.get(item.id) or {}
+                row["holds_up"] = held.get("holds_up") or []
+                if b.get("decision"):
+                    row["decision"] = {"question": b["decision"]["question"],
+                                       "options": b["decision"]["options"]}
+                    # GRPH-3347: who asked and what they ran on, the same read the item gives, so
+                    # the row can say "not recorded" rather than leave the asker blank.
+                    row["decision"].update(waits_svc.asker_read(item.decision or {}))
+                    # GRPH-3111: this version's recommendation (a bare stub while it is to be
+                    # answered first), the arbiter's tries and why it left the question to a
+                    # person.
+                    row["decision"].update(rulings_svc.current_for_person(db, item, ruling_rows.get(item.id)))
+                    row.update({k: v for k, v in held.items() if k != "holds_up"})
+                else:
+                    deps = [d for d in (ctx.item(i) for i in prio.blocked_by(ctx, item)) if d]
+                    if deps:
+                        # `ctx.deps` is appended in the order an unsorted Link scan returns, so
+                        # "the first dependency" was whichever row the engine happened to hand
+                        # back: the same graph could name a different one under another plan, on
+                        # another server, or after a restored dump. Sorted the way `_blocks_many`
+                        # and `questions` here already are (GRPH-1923).
+                        deps.sort(key=lambda d: (d.number or 0, d.key))
+                        row["waiting_on"] = {"id": deps[0].key, "title": deps[0].title,
+                                             "status": deps[0].status}
+                row.update(_blocker_facts(
+                    db, ctx, item, b, qs, holders[item.id], first_dep.get(item.id),
+                    row["holds_up"], affects.get(item.id) or [], agents, agent_id, drain_of))
+                rows.append(row)
     return rows
+
+
+def _blocker_facts(db, ctx, item: Item, b: dict, qs: str | None, holder: Item,
+                   asker: Item | None, holds_up: list[dict], linked: list[Item],
+                   agents: dict, agent_id: str | None, drain_of) -> dict:
+    """The approved design's facts for one blocked row: its view, group, rank reason, next
+    step, type of work, PRD, affects, issue and outpost (GRPH-3344).
+
+    Needs-you membership is the ONE rule the handoff names: a question handed to a person
+    (`response_needed`), a `wait:` gate naming a person's step, and nothing else — a ticket
+    blocked on other work or with only a written reason is not a person's to act on. The
+    priority group is `alerts.impact_of`, the bell's own rule, never a second one."""
+    is_decision = bool(b.get("decision"))
+    human_step = waits_svc.is_human_wait(item) and not waits_svc.is_decision_wait(item)
+    # A ticket whose state comes from a question it DEPENDS ON is blocked on other work: the
+    # question's own row is the person's. Only the row's own handed question is needs-you.
+    own_question = waits_svc.is_decision_wait(item) and qs == waits_svc.RESPONSE_NEEDED
+    needs_you = own_question or human_step
+    group = None
+    if needs_you:
+        view = "needs_you"
+        if is_decision or human_step:
+            # Only a question can hold up a drain. A person's step ranks by the tickets it blocks.
+            drain = drain_of(holder.prd_id) if own_question else "unknown"
+            impact = alerts_svc.impact_of(drain, bool(holds_up))
+            group = {"drain_waiting": "drain", "blocks": "blocks"}.get(impact) \
+                or ("questions" if is_decision else "other")
+        else:
+            group = "other"
+        if is_decision:
+            next_step = "You choose an answer"
+        elif human_step:
+            kinds = {t.split(":", 1)[1] for t in waits_svc.wait_tags_on(item)}
+            next_step = next((WAIT_STEP_WORDS[k] for k in WAIT_STEP_WORDS if k in kinds),
+                             "Your step")
+        else:
+            next_step = NOT_RECORDED
+    elif item.status == "blocked":
+        has_reason = (bool(item.blocker) or bool(waits_svc.wait_tags_on(item))
+                      or bool(prio.blocked_by(ctx, item)) or qs == waits_svc.CHECKING)
+        view = "waiting" if has_reason else "no_reason"
+        end = _chain_end(ctx, item)
+        if end is not None:
+            next_step = f"Waiting on {end.key}" + (
+                ", which is also blocked" if end.status == "blocked" else "")
+        elif qs == waits_svc.CHECKING:
+            next_step = "An agent is checking context"
+        else:
+            next_step = NOT_RECORDED
+    else:
+        # An open decision on an unblocked item, still Checking context: an agent is looking.
+        view, next_step = "waiting", "An agent is checking context"
+    if needs_you:
+        if group == "drain":
+            rank_reason = "holds up a drain"
+        elif group == "blocks":
+            n = len(holds_up)
+            rank_reason = f"blocks {n} ticket{'s' if n != 1 else ''}"
+        elif group == "questions":
+            rank_reason = "a question for you"
+        else:
+            rank_reason = "your step" if human_step else NOT_RECORDED
+    else:
+        rank_reason = "waiting on other work" if view == "waiting" else "no reason recorded"
+    if is_decision:
+        issue = str((item.decision or {}).get("issue") or "").strip()
+        if not issue:
+            issue = _first_paragraph((asker or item).description)
+    else:
+        issue = _first_paragraph(item.description)
+    prd = None
+    if holder.prd_id:
+        from app.models import Prd
+
+        complete = db.info.get("gb_complete_ids", {}).get(Prd) or {}
+        candidates = complete.get(holder.prd_id) or []
+        same = [p for p in candidates if p.project_id == holder.project_id]
+        p = (same or candidates or [None])[0]
+        prd = {"id": holder.prd_key, "title": p.title if p is not None else None}
+    affects = [{"id": o.key, "title": o.title, "prd": o.prd_key}
+               for o in linked if o.prd_id and o.prd_id != holder.prd_id]
+    outpost, agent = _outpost_of(agents.get(agent_id), agent_id)
+    out = {"view": view, "rank_reason": rank_reason, "next_step": next_step,
+           "issue": issue or NOT_RECORDED, "work": _work_of(holder), "prd": prd,
+           "outpost": outpost, "agent": agent}
+    if group is not None:
+        out["group"] = group
+    if affects:
+        out["affects"] = affects
+    return out
 
 
 def _answered_rows(db: Session, project_id: str, now) -> list[dict]:
@@ -273,10 +554,12 @@ def _answered_rows(db: Session, project_id: str, now) -> list[dict]:
     from sqlalchemy import select
 
     since = now - timedelta(seconds=ANSWERED_WINDOW_SECONDS)
+    waits = list(db.scalars(select(Item).where(
+        Item.project_id == project_id, Item.status == "done",
+        Item.decision.is_not(None)).order_by(Item.done_at.desc()).limit(200)))
+    agents = _agents_many(db, [(w.claimed_by or w.built_by) for w in waits])
     rows = []
-    for wait in db.scalars(select(Item).where(
-            Item.project_id == project_id, Item.status == "done",
-            Item.decision.is_not(None)).order_by(Item.done_at.desc()).limit(200)):
+    for wait in waits:
         answer = (wait.decision or {}).get("answer")
         if not answer:
             continue
@@ -285,6 +568,14 @@ def _answered_rows(db: Session, project_id: str, now) -> list[dict]:
             continue
         src = answer.get("source") or None
         by = answer.get("by") or {}
+        aid = wait.claimed_by or wait.built_by
+        outpost, agent = _outpost_of(agents.get(aid), aid)
+        prd = None
+        if wait.prd_id:
+            from app.models import Prd
+
+            p = db.get(Prd, wait.prd_id)
+            prd = {"id": wait.prd_key, "title": p.title if p is not None else None}
         rows.append({
             "id": wait.key, "kind": "answered", "title": wait.title,
             "age_seconds": _age(at, now), "paths": [],
@@ -297,6 +588,11 @@ def _answered_rows(db: Session, project_id: str, now) -> list[dict]:
             "drain": waits_svc.drain_note(db, wait),
             # GRPH-3111: the recommendation, shown now the question is answered.
             "rulings": rulings_svc.for_answered(db, wait),
+            # A receipt, not work (GRPH-3344): listed under All, counted in no view.
+            "view": "receipt", "rank_reason": "answered", "next_step": "Answered",
+            "issue": (wait.decision or {}).get("question") or wait.title,
+            "work": _work_of(wait), "prd": prd,
+            "affects": [], "outpost": outpost, "agent": agent,
             **_blocks(db, wait),
         })
     return rows
@@ -320,15 +616,18 @@ def _collision_rows(db: Session, project_id: str, now) -> list[dict]:
         if rest:
             by_id.update((it.id, it) for it in db.scalars(select(Item).options(*light).where(
                 Item.project_id == project_id, Item.id.in_(rest))))
+    clusters = [(c, sorted((by_id[i] for i in c["items"] if i in by_id),
+                           key=lambda it: (it.sort_order, it.number or 0))) for c in clusters]
+    clusters = [(c, m) for c, m in clusters if len(m) >= 2]
+    agents = _agents_many(db, [(m[0].claimed_by or m[0].built_by) for _, m in clusters])
     rows = []
-    for c in clusters:
-        members = sorted((by_id[i] for i in c["items"] if i in by_id),
-                         key=lambda it: (it.sort_order, it.number or 0))
-        if len(members) < 2:
-            continue
+    for c, members in clusters:
         # `blocked`: someone already holds a member, so the rest cannot simply be reordered.
         held = any(m.status in ("in_progress", "review") for m in members)
         risk = "blocked" if held else "serialize"
+        outpost, agent = _outpost_of(
+            agents.get(members[0].claimed_by or members[0].built_by),
+            members[0].claimed_by or members[0].built_by)
         rows.append({
             # Stable while the member set is unchanged; frozen ids, so a retag keeps it.
             "id": "col:" + collision_svc.member_key(c["items"]),
@@ -340,6 +639,14 @@ def _collision_rows(db: Session, project_id: str, now) -> list[dict]:
                          "status": m.status} for m in members],
             "paths": c["areas"],
             "recommendation": _COLLISION_BLOCKED if held else _COLLISION_SERIALIZE,
+            # A collision is a person's to decide (GRPH-3344); the cluster itself is not
+            # filed work. Its outpost is the first member's agent's host.
+            "view": "needs_you", "group": "other",
+            "rank_reason": "needs a decision on the overlap",
+            "next_step": "You decide how these run",
+            "issue": f"{len(members)} items touch the same code",
+            "work": "not_filed", "prd": None, "affects": [], "holds_up": [],
+            "outpost": outpost, "agent": agent,
         })
     return rows
 
@@ -360,9 +667,14 @@ def _prd_link_rows(db: Session, project_id: str, now, user: User | None = None) 
         .order_by(PrdLink.created_at, PrdLink.id)).all()
     can_decide = bool(links) and user is not None \
         and project_id in oversight_svc.caller_for(db, user).writable
+    agents = _agents_many(db, [link.requested_by for link in links])
     rows = []
     for link in links:
         pa, pb = db.get(Prd, link.prd_a_id), db.get(Prd, link.prd_b_id)
+        # `requested_by` may be a person's handle, not an agent id: only a recorded agent
+        # gives an outpost; a person's request reads "No agent has worked on this".
+        aid = link.requested_by if link.requested_by in agents else None
+        outpost, agent = _outpost_of(agents.get(aid), aid)
         rows.append({
             "id": link.id, "kind": "prd_link",
             "title": f"PRD link request: {link.reason}",
@@ -374,6 +686,15 @@ def _prd_link_rows(db: Session, project_id: str, now, user: User | None = None) 
             "to": {"id": pb.key if pb is not None else link.prd_b_id,
                    "title": pb.title if pb is not None else None},
             "can_decide": can_decide,
+            # A link request is a person's to decide (GRPH-3344).
+            "view": "needs_you", "group": "other", "rank_reason": "a link to decide",
+            "next_step": "You accept or decline the link",
+            "issue": link.reason or NOT_RECORDED,
+            "work": "not_filed",
+            "prd": {"id": pb.key if pb is not None else link.prd_b_id,
+                    "title": pb.title if pb is not None else None},
+            "affects": [], "holds_up": [],
+            "outpost": outpost, "agent": agent,
         })
     return rows
 
@@ -386,19 +707,20 @@ def _pending_link_count(db: Session, project_id: str) -> int:
         PrdLink.project_b_id == project_id, PrdLink.status == "pending")) or 0
 
 
-def _tab_of(row: dict) -> set[str]:
-    kind = row["kind"]
-    if kind == "bug":
-        return {"all", "bugs"}
-    if kind in ("feature", "enhancement", "prd_link"):
-        return {"all", "requests"}
-    if kind == "blocker":
-        return {"all", "blockers"}
-    if kind == "collision":
-        return {"all", "collisions"}
-    if kind == "answered":
-        return {"all", "blockers"}
-    return {"all"}  # feedback: in the inbox, in no typed tab
+def _row_order(r: dict) -> tuple:
+    """The approved design's order (GRPH-3344): Needs you first, grouped HOLDING UP A DRAIN,
+    HOLDING UP OTHER WORK (most tickets first), OTHER QUESTIONS, EVERYTHING ELSE FOR YOU,
+    oldest first within a group; then Waiting on other work (longest blocked first), then
+    No reason recorded (oldest first); answered receipts last, newest first."""
+    view = r.get("view")
+    if view == "needs_you":
+        g = _GROUP_ORDER.get(r.get("group"), len(NEEDS_YOU_GROUPS))
+        return (0, g, -len(r.get("holds_up") or []) if g == 1 else 0, -r["age_seconds"])
+    if view == "waiting":
+        return (1, 0, 0, -r.get("blocked_seconds", r["age_seconds"]))
+    if view == "no_reason":
+        return (2, 0, 0, -r["age_seconds"])
+    return (3, 0, 0, r["age_seconds"])
 
 
 def feed(db: Session, project_id: str, user: User | None = None) -> dict:
@@ -415,38 +737,41 @@ def feed(db: Session, project_id: str, user: User | None = None) -> dict:
             logger.warning("triage source %s failed", name, exc_info=True)
             db.rollback()
             failed.append(name)
-    # Blockers first (longest blocked first), then everything else oldest first; answered
-    # decisions last, newest first — they are a receipt, not work.
-    rows.sort(key=lambda r: (0, -r["blocked_seconds"]) if r["kind"] == "blocker"
-              else (2, r["age_seconds"]) if r["kind"] == "answered"
-              else (1, -r["age_seconds"]))
-    counts = {t: 0 for t in TABS}
+    rows.sort(key=_row_order)
+    counts = {v: 0 for v in VIEWS}
     for r in rows:
-        if r["kind"] == "answered":
-            continue  # a receipt, listed but not waiting: it adds to no tab's count
-        for t in _tab_of(r):
-            counts[t] += 1
+        view = r.get("view")
+        if view == "receipt":
+            continue  # a receipt, listed under All but counted in no view
+        counts[view] += 1
+        counts["all"] += 1
     # Only Response Needed is waiting on a person; Checking context is an agent still looking.
     on_person = sum(r.get("question_state") == waits_svc.RESPONSE_NEEDED for r in rows)
     return {"rows": rows, "counts": counts, "failed_sources": failed,
             "waiting_on_person": on_person}
 
 
-def waiting_count(db: Session, project_id: str) -> int | None:
-    """The Triage page's "waiting" number without building its rows (GRPH-2143).
+def _needs_you_count(db: Session, project_id: str, now) -> int:
+    """The Needs-you count: every untriaged request, collision and pending link request (each
+    one is a person's to act on), plus the blocked rows that are — a question handed to a
+    person or a `wait:` gate naming a person's step. A ticket blocked on other work or with
+    only a written reason is not (GRPH-3344, the approved design)."""
+    return (req_svc.untriaged_count(db, project_id)
+            + sum(1 for r in _blocker_rows(db, project_id, now) if r["view"] == "needs_you")
+            + len(_collision_rows(db, project_id, now))
+            + _pending_link_count(db, project_id))
 
-    The same sources `feed` counts under `all` — untriaged requests, blockers, collisions and
-    pending PRD-link requests; answered receipts are listed but not waiting. Requests and link
-    requests are one COUNT each rather than their row builders: every untriaged request and
-    every pending link is one row there, so the count is the same. None when a source fails: a
+
+def waiting_count(db: Session, project_id: str) -> int | None:
+    """The Triage page's "waiting" number without building its rows (GRPH-2143, GRPH-3344).
+
+    The same set `feed` counts under `needs_you` — the rows a person can act on now. The page,
+    Home's tile and the sidebar badge all read this one number. None when a source fails: a
     number that left one source out would read as a smaller queue, not as an unread one.
     """
     now = utcnow()
     try:
-        return (req_svc.untriaged_count(db, project_id)
-                + len(_blocker_rows(db, project_id, now))
-                + len(_collision_rows(db, project_id, now))
-                + _pending_link_count(db, project_id))
+        return _needs_you_count(db, project_id, now)
     except Exception:  # noqa: BLE001 — unknown, never a short count
         logger.warning("triage waiting count failed", exc_info=True)
         db.rollback()
@@ -518,7 +843,8 @@ def held_waiting_count(db: Session, project_id: str) -> int | None:
         return requests + held[2]
     now = utcnow()
     try:
-        rest = (len(_blocker_rows(db, project_id, now)) + len(_collision_rows(db, project_id, now))
+        rest = (sum(1 for r in _blocker_rows(db, project_id, now) if r["view"] == "needs_you")
+                + len(_collision_rows(db, project_id, now))
                 + _pending_link_count(db, project_id))
     except Exception:  # noqa: BLE001
         logger.warning("triage waiting count failed", exc_info=True)
