@@ -1,6 +1,6 @@
 """GRPH-2987 (P146 "Agent and command line access", remainder): `get_flow` for 3,000 items
-answers in time linear in the items (cost relative to a same-process baseline, GRPH-3225 —
-never a wall-clock budget), and the statements it runs do not grow with the item count.
+does work linear in the items (cost relative to a same-process baseline, GRPH-3225),
+and the statements it runs do not grow with the item count.
 
 Counts are asserted as "does not grow", never as a number: the absolute count varies by
 engine, the shape does not — the rule `tests/test_me_alerts_perf.py` pins. The seed is bulk
@@ -9,7 +9,6 @@ so a per-item `db.get` cannot hide behind the session's identity map.
 """
 from __future__ import annotations
 
-import time
 from datetime import timedelta
 
 from sqlalchemy import event, func, select
@@ -18,6 +17,7 @@ from app.models import Event, FlowCiJob, FlowStage, Item, Prd
 from app.services import flow_stages as fs
 from tests.test_flow_api import END, START, _h, db  # noqa: F401  (db is a fixture)
 from tests.test_flow_tool import _key, _mcp
+from tests.test_route_latency import _serving_calls
 
 BIG = 3000
 KINDS = ("feature", "fix", "chore", "")
@@ -82,12 +82,6 @@ def _counted(db, fn):
     return [s for s in seen if s.lstrip().upper().startswith("SELECT")], out
 
 
-def _timed(fn) -> float:
-    t = time.perf_counter()
-    fn()
-    return time.perf_counter() - t
-
-
 def _call(client, key, end=END):
     out = _mcp(client, key, {"project_id": "core", "start": START.isoformat(),
                              "end": end.isoformat(), "compare": "previous"})
@@ -102,12 +96,10 @@ def test_the_summary_for_3000_items_grows_linearly_and_its_statements_do_not_gro
     (a per-item `db.get` or lazy load in `flow.period`) and the big count outgrows the small
     one; make the summary quadratic in items and the cost ratio fails.
 
-    Cost is asserted relative to a baseline measured in the same process (GRPH-3225), never
-    as a wall-clock budget: a one-second budget failed at 1.03 s on a shared Postgres runner
-    for a read that takes 0.2 s on an idle box. The baseline is the same read over a window
-    holding half the items, timed interleaved with the full read so host load lands on both
-    sides alike. A linear read costs at most twice its half (its fixed cost keeps it under);
-    a quadratic one approaches four, so 2.5 leaves room for noise and none for n squared."""
+    Compare calls made by the threads serving each request (GRPH-3330). Even the fastest
+    of five elapsed times at each size picked up different runner delays. The same-process
+    baseline still holds half the items. Linear work with fixed overhead costs at most twice
+    its half, while quadratic work approaches four. Count SQL separately to catch N+1 reads."""
     key = _key(client, auth)
     _seed(db, 30)
     _call(client, key)  # warm: first-call imports and caches are not the read's cost
@@ -116,7 +108,8 @@ def test_the_summary_for_3000_items_grows_linearly_and_its_statements_do_not_gro
 
     _seed(db, BIG - 30, start=30)
     _call(client, key)
-    big, body = _counted(db, lambda: _call(client, key))
+    with _serving_calls(client) as full_calls:
+        big, body = _counted(db, lambda: _call(client, key))
     assert body["item_count"] == BIG, "the fixture must reach the size the acceptance names"
     assert body["headline"]["items_merged"] == BIG * 3 // 4
     assert len(body["available_filters"]["prds"]) == BIG // 10
@@ -124,16 +117,11 @@ def test_the_summary_for_3000_items_grows_linearly_and_its_statements_do_not_gro
 
     # Items start at `_h(i % 120)`; a window ending at hour 60 holds the first half of them.
     half_end = _h(60)
-    half = _call(client, key, end=half_end)
+    with _serving_calls(client) as half_calls:
+        _, half = _counted(db, lambda: _call(client, key, end=half_end))
     assert BIG * 0.45 <= half["item_count"] <= BIG * 0.55, half["item_count"]
 
-    # Interleaved, fastest of five each: load only ever ADDS time, so the minimum is the
-    # read's own cost, and alternating the two reads keeps a slow stretch from landing on one.
-    full_t, half_t = [], []
-    for _ in range(5):
-        full_t.append(_timed(lambda: _call(client, key)))
-        half_t.append(_timed(lambda: _call(client, key, end=half_end)))
-    ratio = min(full_t) / min(half_t)
+    ratio = full_calls[0] / half_calls[0]
     assert ratio < 2.5, (
-        f"get_flow over {BIG} items cost {ratio:.2f}x the read over {half['item_count']} "
-        f"({min(full_t):.3f}s vs {min(half_t):.3f}s): a linear read is at most 2x")
+        f"get_flow over {BIG} items made {ratio:.2f}x the calls over {half['item_count']} "
+        f"({full_calls[0]} vs {half_calls[0]}): a linear read is at most 2x")
