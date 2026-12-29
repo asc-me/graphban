@@ -21,7 +21,10 @@ GRPH-3333: "red again" is only the rerun's own attempt, finished. Sabotage: drop
 `now <= set(rerun_ids.values())` wait in `_rerun_killed_jobs` and
 `test_the_old_attempt_still_listed_after_the_rerun_waits` fails; drop the ` jobs {...}` suffix
 from `_note_killed_rerun` and the restarted-drain wait test fails; make the wait unconditional
-(ignore the job ids) and `test_the_reruns_own_attempt_killed_again_bounces` fails.
+(ignore the job ids) and `test_the_reruns_own_attempt_killed_again_bounces` fails; drop the
+`_recorded_rerun_still_open` wait in the `if not jobs` branch and
+`test_an_unreadable_log_on_the_recorded_job_waits` plus
+`test_a_running_rerun_waits_while_the_old_gate_is_red` fail.
 """
 from __future__ import annotations
 
@@ -493,6 +496,62 @@ def test_a_pre_fix_record_without_job_ids_still_bounces_not_wedges(monkeypatch):
                          "The job was stopped before it finished and its log names no failed test."})
     assert box.drain()() == BOUNCED
     assert box.reruns == []  # the head already had its one rerun; no second is asked
+
+
+def _real_rollup(monkeypatch, **logs):
+    """`_Box` with `ci_verdict` restored to `propose.ci_rollup`, the path a drain actually reads.
+
+    The box's own stub always says red. The bounce is the real rollup: a 404 or a running
+    rerun beside a still-red gate, with `headRefOid` set so the rollup names this head.
+    """
+    box = _Box(monkeypatch, **logs)
+    monkeypatch.setattr(until_merge, "ci_verdict", propose.ci_rollup)
+    monkeypatch.setattr(propose, "find", lambda: "gh")
+    inner = box.gh
+
+    def gh(repo, *args, **kw):
+        done = inner(repo, *args, **kw)
+        if args and args[0] == "pr" and done.returncode == 0:
+            data = json.loads(done.stdout or "{}")
+            data["headRefOid"] = HEAD
+            data["baseRefName"] = "main"
+            return _cp(json.dumps(data))
+        return done
+
+    monkeypatch.setattr(propose, "_gh", gh)
+    return box
+
+
+def test_an_unreadable_log_on_the_recorded_job_waits(monkeypatch):
+    """The old attempt's id is still listed, and its log 404s. That is not a second red."""
+    box = _real_rollup(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    read = box.drain()
+    assert read() == WAITS
+    box.unreadable = {"tests"}
+    assert read() == WAITS
+    assert not box.bounces
+    assert box.reruns == ["tests"]
+    assert box.drain()() == WAITS  # a restarted drain reads the same ids off the item
+    assert not box.bounces
+
+
+def test_a_running_rerun_waits_while_the_old_gate_is_red(monkeypatch):
+    """The rerun's job is in progress under a new id; the gate from the attempt it replaced is
+    still red. Wait. When that attempt then finishes red, go back once with its log."""
+    box = _real_rollup(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+    read = box.drain()
+    assert read() == WAITS
+    box.job_ids["tests"] = "77"
+    box.jobs["tests"][0] = ""
+    assert read() == WAITS
+    assert not box.bounces
+    assert box.reruns == ["tests"]
+    box.jobs["tests"] = ["FAILURE", REAL]
+    assert read() == BOUNCED
+    assert len(box.bounces) == 1
+    assert "already rerun once" in box.bounces[0]
+    assert "head is red again" in box.bounces[0]
+    assert "tests/x.py::t1" in box.bounces[0]
 
 
 # GRPH-3213: an item its builder blocked on missing local CI takes the same one rerun.
