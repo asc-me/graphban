@@ -55,13 +55,31 @@ Two independent selectors:
   provider that cannot be asked saves as `pending_validation` and is retried in the
   background).
 - **Set default** on a credential makes it the scope's default: a project with no credential
-  of its own resolves to it (an unreachable default is still returned, never skipped). The New
+  of its own resolves to it. If the default is missing or unreachable, resolution uses a
+  usable marked fallback (GRPH-3326). With no usable fallback, an unreachable default
+  stays visible. The New
   project wizard and Quick start Model steps read it through
   `GET /api/platform/credentials/scope-default` and offer it FIRST, preselected, as
   "Deployment default · <label>" — choosing it stores nothing on the project and records no
   `offline` decision. With no default set, Offline is preselected as before (GRPH-2119).
 - **`EMBED_PROVIDER`** — `stub | ollama | openai`. Drives memory embedding + search and
   duplicate detection. This is a **deploy-time** setting.
+
+### Failover order (GRPH-3326)
+
+When a chat call fails **retryably** (throttling, upstream faults, timeouts, blank answers),
+the next credential in the chain answers, in this order:
+
+1. the chosen model — the project's credential, or a role's pointer,
+2. the scope's **default** credential,
+3. the scope's marked **fallback**.
+
+A credential that appears twice in the chain is called once; an unusable default or fallback
+is skipped without a call. A terminal failure (a bad key, an unknown status) surfaces
+unchanged and tries nothing else. `answered_by` and `failed_over` name the credential that
+really answered. A role pointing at an unreachable credential walks the same chain and
+reports `fell_back_from`; a role pointing at a credential that does not exist in scope is a
+configuration mistake and stays `role_unusable`.
 
 ### Why embeddings are deploy-time
 
