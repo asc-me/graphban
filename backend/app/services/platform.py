@@ -1041,9 +1041,9 @@ def extractor_for(db: Session, project_id: str) -> Extractor:
     This used to build from the legacy per-project blob through `_chat_params`, so a
     project whose model lives on a credential had its lessons written by whatever that
     blob held — the deployment default — while every other call ran on the credential.
-    Two large models resident at once on a host that could only hold one. The credential
-    is the authority now: the project's pointer, else the scope default, else the stub,
-    with the same scope check and the same model override `resolve_chat` applies.
+    Two large models resident at once on a host that could only hold one. Use the
+    credential and model selected by `resolve_chat`. A stub result ends resolution
+    even when a default exists. GRPH-3320 owns how Offline choices affect that result.
     """
     resolved = resolve_chat(db, project_id)
     cred = (credential_in_scope(db, resolved.credential_id, scope_for(db, project_id))

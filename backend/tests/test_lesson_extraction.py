@@ -30,6 +30,7 @@ import pytest
 from sqlalchemy import select
 
 from app.models import Credential, DeploymentConfig, LlmCallSpan, Organization, Project
+from app.security import secrets
 from app.services import insights as insights_svc
 from app.services import memory as mem_svc
 from app.services import platform as platform_svc
@@ -346,11 +347,13 @@ def _openai_endpoint():
 
     class Handler(BaseHTTPRequestHandler):
         requests: list = []
+        authorizations: list = []
 
         def do_POST(self):
             n = int(self.headers.get("content-length") or 0)
             body = json.loads(self.rfile.read(n) or b"{}")
             type(self).requests.append((self.path, body))
+            type(self).authorizations.append(self.headers.get("Authorization"))
             raw = "\n".join([
                 'data: {"choices":[{"delta":{"content":"a durable lesson"}}]}',
                 "",
@@ -436,7 +439,8 @@ def test_closing_an_item_extracts_on_the_projects_credential_not_the_default(cli
         url_d = f"http://127.0.0.1:{httpd_d.server_address[1]}"
         db.add_all([
             Credential(id="cred_3309_proj", kind="openai", base_url=url_p,
-                       model=project_model, label="proj", state="valid"),
+                       api_key=secrets.encrypt("project-test-key"), model=project_model,
+                       label="proj", state="valid"),
             Credential(id="cred_3309_default", kind="ollama", base_url=url_d,
                        model="mistral-small3.1:24b", label="default", state="valid"),
         ])
@@ -456,6 +460,7 @@ def test_closing_an_item_extracts_on_the_projects_credential_not_the_default(cli
             f"extraction did not speak the credential's provider (openai); "
             f"posted {path} — Ollama's /api/chat is the deployment default")
         assert body["model"] == project_model
+        assert hp.authorizations == ["Bearer project-test-key"]
         assert body.get("stream") is True and "stream_options" in body, body
         assert "think" not in body, "Ollama's think flag on an OpenAI credential's call"
         assert hd.requests == [], (
@@ -504,40 +509,44 @@ def test_extraction_uses_the_scope_default_when_the_project_has_no_credential(cl
     assert spans[0].feature == "lessons.extract"
 
 
-def test_a_recorded_offline_choice_sends_lessons_where_it_sends_chat(client, auth, db):
-    """Setup's `offline` decision is a record of what the person picked in the wizard. It is
-    set once and nothing clears it, and `resolve_chat` does not read it: a project that
-    stayed Offline and later inherited a scope default has its chat answered by that default.
-
-    Extraction has no rule of its own for that flag. It goes where `resolve_chat` goes, so
-    one project never runs two providers. The assertion is the agreement, not which side
-    wins: whether Offline should outrank an inherited default is GRPH-3320, and it would be
-    decided in `resolve_chat`, for chat and lessons together."""
+@pytest.mark.parametrize("force_stub", [False, True], ids=["recorded-choice", "stub-result"])
+def test_a_recorded_offline_choice_sends_lessons_where_it_sends_chat(
+        client, auth, db, monkeypatch, force_stub):
+    """Exercise the recorded choice through setup and the real close path. GRPH-3320
+    owns when Offline wins. Here we also exercise the stub result with a reachable
+    external default so a second lookup of that default would leak the lesson."""
     pid = _proj(client, auth, "ExtractRecordedOffline")
-    httpd, hd = _ollama_endpoint()
+    stub = platform_svc.resolve_chat(db, pid)
+    assert stub.provider_id == "stub"
+    httpd, hd = _openai_endpoint()
     try:
         url = f"http://127.0.0.1:{httpd.server_address[1]}"
-        db.add(Credential(id="cred_3309_offline_default", kind="ollama", base_url=url,
-                          model="mistral-small3.1:24b", label="default", state="valid"))
+        db.add(Credential(id="cred_3309_offline_default", kind="openai", base_url=url,
+                          model="gpt-4.1-default", label="default", state="valid"))
         db.add(DeploymentConfig(scope="", default_credential_id="cred_3309_offline_default"))
         db.commit()
         client.post(f"/api/projects/{pid}/setup/confirm", headers=auth,
                     json={"decision": "offline"}).raise_for_status()
 
+        if force_stub:
+            monkeypatch.setattr(platform_svc, "resolve_chat", lambda db, project_id: stub)
+        db.expire_all()
+        chat = platform_svc.resolve_chat(db, pid)
         _close_item(client, auth, pid)
-        requests = list(hd.requests)
     finally:
         httpd.server_close()
 
-    db.expire_all()
-    assert db.get(Project, pid).setup_decisions["offline"] is True
-    chat = platform_svc.resolve_chat(db, pid)
+    if chat.provider_id == "stub":
+        assert hd.requests == [], "extraction sent lessons to the default despite stub chat"
+    else:
+        assert chat.provider_id == "openai"
+        [(path, body)] = hd.requests
+        assert path == "/chat/completions"
+        assert body["model"] == chat.model
     spans = _extract_spans(pid)
     assert len(spans) == 1
     assert (spans[0].provider, spans[0].model) == (chat.provider_id, chat.model), (
         "lesson extraction and chat resolved differently for one project")
-    assert bool(requests) == (chat.provider_id != "stub")
-    assert all(body["model"] == chat.model for _path, body in requests)
 
 
 def test_a_project_with_nothing_configured_stays_on_the_stub(client, auth, db):
