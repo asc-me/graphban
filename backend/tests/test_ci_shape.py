@@ -426,7 +426,10 @@ PNPM_SETUP = "pnpm/action-setup"
 # runner.temp, store under the runner's own tool cache. A second legitimate form is an edit
 # here, where it is visible.
 PNPM_DEST = "${{ runner.temp }}/setup-pnpm"
-PNPM_STORE = "${{ runner.tool_cache }}/pnpm-store"
+# The store is exported from a step, never job-level env: the runner context is not
+# available in jobs.<job_id>.env, and GitHub rejects the whole workflow for it — run
+# 52472422284 failed with no job started and no failed check in the rollup.
+PNPM_STORE_EXPORT = 'echo "NPM_CONFIG_STORE_DIR=$RUNNER_TOOL_CACHE/pnpm-store" >> "$GITHUB_ENV"'
 
 
 def _pnpm_setup_steps() -> list[tuple[str, str, dict, dict]]:
@@ -446,10 +449,14 @@ def _pnpm_setup_problem(job: dict, step: dict) -> str | None:
     dest = (step.get("with") or {}).get("dest")
     if dest != PNPM_DEST:
         return f"`dest: {dest}` is not `{PNPM_DEST}`"
-    store = (job.get("env") or {}).get("NPM_CONFIG_STORE_DIR")
-    if store != PNPM_STORE:
-        return f"`NPM_CONFIG_STORE_DIR: {store}` is not `{PNPM_STORE}`"
-    return None
+    if "NPM_CONFIG_STORE_DIR" in (job.get("env") or {}):
+        return ("NPM_CONFIG_STORE_DIR in job-level env: the runner context is unavailable "
+                "there, so GitHub rejects the whole workflow (run 52472422284)")
+    steps = job.get("steps") or []
+    for earlier in steps[:steps.index(step)]:
+        if PNPM_STORE_EXPORT in (earlier.get("run") or ""):
+            return None
+    return f"no step before the setup runs `{PNPM_STORE_EXPORT}`"
 
 
 def test_every_pnpm_setup_installs_into_a_folder_only_its_job_uses():
@@ -465,10 +472,15 @@ def test_every_pnpm_setup_installs_into_a_folder_only_its_job_uses():
 
     dest must be under runner.temp, which belongs to one job; the store must be under
     runner.tool_cache, which belongs to one runner and outlives the job — outside dest, so
-    no setup deletes it, and one per runner rather than shared across the host.
+    no setup deletes it, and one per runner rather than shared across the host. The store
+    is exported by a step before the setup ($RUNNER_TOOL_CACHE is a default env var):
+    job-level env cannot use the runner context at all — GitHub rejects the whole workflow
+    file, no job starts, and no check names a test. That is how this item's first attempt
+    reddened CI (run 52472422284).
 
     Sabotage: remove `dest` from either pnpm/action-setup step in ci.yml, point it back at
-    ~/setup-pnpm, or drop NPM_CONFIG_STORE_DIR from either job.
+    ~/setup-pnpm, delete the store-export step from either job, or move NPM_CONFIG_STORE_DIR
+    back into job-level env.
     """
     steps = _pnpm_setup_steps()
     assert steps, f"no `{PNPM_SETUP}` step in any workflow — this guard read nothing"
@@ -477,33 +489,85 @@ def test_every_pnpm_setup_installs_into_a_folder_only_its_job_uses():
     assert not offenders, (
         f"pnpm setup step(s) {offenders}: the default dest ~/setup-pnpm is shared by every "
         f"runner on the host and each setup deletes it, and the default store lives inside "
-        f"it (GRPH-3313). Use `dest: {PNPM_DEST}` and `NPM_CONFIG_STORE_DIR: {PNPM_STORE}`."
+        f"it (GRPH-3313). Use `dest: {PNPM_DEST}` and a step before it running "
+        f"`{PNPM_STORE_EXPORT}`."
     )
 
 
+def _store_export_step(run: str = PNPM_STORE_EXPORT) -> dict:
+    return {"name": "Per-runner pnpm store", "run": run}
+
+
 @pytest.mark.parametrize(
-    ("with_", "env", "refused"),
+    ("with_", "before", "after", "env", "refused"),
     [
-        ({"dest": PNPM_DEST}, {"NPM_CONFIG_STORE_DIR": PNPM_STORE}, False),
-        ({}, {"NPM_CONFIG_STORE_DIR": PNPM_STORE}, True),
-        ({"dest": "~/setup-pnpm"}, {"NPM_CONFIG_STORE_DIR": PNPM_STORE}, True),
-        ({"dest": "${{ runner.temp }}"}, {"NPM_CONFIG_STORE_DIR": PNPM_STORE}, True),
-        ({"dest": "${{ runner.tool_cache }}/setup-pnpm"}, {"NPM_CONFIG_STORE_DIR": PNPM_STORE}, True),
-        ({"dest": PNPM_DEST}, {}, True),
-        ({"dest": PNPM_DEST}, {"NPM_CONFIG_STORE_DIR": "${{ runner.temp }}/pnpm-store"}, True),
-        ({"dest": PNPM_DEST}, {"NPM_CONFIG_STORE_DIR": "~/setup-pnpm/store"}, True),
+        # The one accepted shape: per-job dest, store exported before the setup.
+        ({"dest": PNPM_DEST}, [_store_export_step()], [], {}, False),
+        # dest: absent, the shared default, runner.temp itself (the action would delete the
+        # job's whole temp dir), the persistent tool cache.
+        ({}, [_store_export_step()], [], {}, True),
+        ({"dest": "~/setup-pnpm"}, [_store_export_step()], [], {}, True),
+        ({"dest": "${{ runner.temp }}"}, [_store_export_step()], [], {}, True),
+        ({"dest": "${{ runner.tool_cache }}/setup-pnpm"}, [_store_export_step()], [], {}, True),
+        # store: no export at all, an export only after the setup, a store in the per-job
+        # temp dir (wiped every job, so never warm), the old store inside the shared folder,
+        # and an export into GITHUB_PATH (PATH, not env — pnpm never reads it).
+        ({"dest": PNPM_DEST}, [], [], {}, True),
+        ({"dest": PNPM_DEST}, [], [_store_export_step()], {}, True),
+        ({"dest": PNPM_DEST},
+         [_store_export_step('echo "NPM_CONFIG_STORE_DIR=$RUNNER_TEMP/pnpm-store" >> "$GITHUB_ENV"')],
+         [], {}, True),
+        ({"dest": PNPM_DEST},
+         [_store_export_step('echo "NPM_CONFIG_STORE_DIR=$HOME/setup-pnpm/store" >> "$GITHUB_ENV"')],
+         [], {}, True),
+        ({"dest": PNPM_DEST},
+         [_store_export_step('echo "NPM_CONFIG_STORE_DIR=$RUNNER_TOOL_CACHE/pnpm-store" >> "$GITHUB_PATH"')],
+         [], {}, True),
+        # job-level env: the shape that reddened CI, refused even with the export present.
+        ({"dest": PNPM_DEST}, [_store_export_step()], [],
+         {"NPM_CONFIG_STORE_DIR": "${{ runner.tool_cache }}/pnpm-store"}, True),
     ],
 )
-def test_the_pnpm_setup_guard_tells_a_private_folder_from_a_shared_one(with_, env, refused):
+def test_the_pnpm_setup_guard_tells_a_private_folder_from_a_shared_one(with_, before, after, env, refused):
     """The workflows have one honest shape today, so every other shape is pinned here rather
-    than by editing ci.yml: no dest, the shared default, dest at runner.temp itself (the
-    action would delete the job's whole temp dir), dest in the persistent tool cache, no
-    store, a store in the per-job temp dir (wiped every job, so never warm), and the old
-    store inside the shared folder are all refused; the one accepted pair is not.
+    than by editing ci.yml: a wrong or absent dest, a missing or late store export, a store
+    that is per-job or shared, an export to the wrong file, and the job-level env that
+    GitHub rejects outright are all refused; the one accepted shape is not.
     """
     step = {"uses": f"{PNPM_SETUP}@v4", "with": with_}
-    job = {"env": env}
+    job = {"env": env, "steps": [*before, step, *after]}
     assert bool(_pnpm_setup_problem(job, step)) is refused, _pnpm_setup_problem(job, step)
+
+
+def test_no_job_level_env_uses_the_runner_context():
+    """GitHub rejects a workflow whose job-level env references the runner context.
+
+    jobs.<job_id>.env allows github, needs, strategy, matrix, vars, secrets, inputs — not
+    runner (docs.github.com, 'Context availability'); workflow-level env allows even less.
+    The rejection is of the whole workflow file: no job starts, the run's conclusion is
+    failure, and the checks rollup holds no failed check to name a test from. That is
+    exactly how GRPH-3313's first attempt reddened CI (run 52472422284):
+    `NPM_CONFIG_STORE_DIR: ${{ runner.tool_cache }}/pnpm-store` in two jobs' env. Step-level
+    env may use runner, and a step can export from the default RUNNER_* env vars via
+    GITHUB_ENV — which is what the pnpm store now does.
+
+    Sabotage: add `FOO: ${{ runner.os }}` to any job's env in any workflow file.
+    """
+    offenders = []
+    for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        scopes = [("<workflow>", doc.get("env") or {})]
+        scopes += [(name, job.get("env") or {}) for name, job in (doc.get("jobs") or {}).items()]
+        for where, env in scopes:
+            for key, value in env.items():
+                if isinstance(value, str) and re.search(r"\$\{\{[^}]*\brunner\.", value):
+                    offenders.append((path.name, where, key, value))
+    assert not offenders, (
+        f"job/workflow-level env using the runner context: {offenders}. GitHub rejects the "
+        f"whole workflow for it — no job runs and no check names a test (run 52472422284). "
+        f"Move the value into step-level env, or export it from a step via $RUNNER_* and "
+        f"GITHUB_ENV."
+    )
 
 
 def _runs_pytest(run: str) -> bool:
