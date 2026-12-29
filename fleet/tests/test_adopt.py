@@ -16,6 +16,7 @@ from gbfleet import adopt, hostos, observe
 from gbfleet.adopt import Snapshot, UnadoptableFile, classify, load, save
 from gbfleet.hostos import spawn_kwargs
 from gbfleet.lock import RepoLocked, hold
+from gbfleet.spawn import Child
 from gbfleet.supervisor import Limits, up, watch_tick
 from gbfleet.worktree import create, registered_worktrees
 
@@ -1070,12 +1071,14 @@ def test_reaping_a_dead_record_protects_a_later_live_siblings_helper(
     live = create(git_repo, workspace / "wave-2", "wave", "2")
     child, helper = _sibling_waiting(
         dead.path, live.path, tmp_path / "helper.pid", tmp_path / "helper-exit")
-    leak = _detached_server(dead.path)
+    dead_marker = "ended-childs-marker"
+    leak = _detached_server(dead.path, marker=dead_marker)
     try:
         assert hostos.process_parents()[helper] == child.pid
         assert Path(hostos.process_cwds([helper])[helper]).resolve() == dead.path.resolve()
         ended = _snap(dead, _dead_pid())
         ended.held_items = ["GRPH-1"]
+        ended.marker = dead_marker
         sibling = _snap(live, child.pid, slot="2")
         sibling.start_token = hostos.process_start_token(child.pid)
         save(adopt.children_path(git_repo, state), [ended, sibling])
@@ -1093,6 +1096,85 @@ def test_reaping_a_dead_record_protects_a_later_live_siblings_helper(
         assert not _running(leak.pid)
     finally:
         _stop_leftovers(child, helper, leak)
+
+
+@posix_only
+def test_the_marker_survives_the_roster_round_trip_and_attach(tmp_path: Path):
+    """GRPH-3294: a takeover must keep the proof of which processes are the child's."""
+    tree = tmp_path / "wt"
+    tree.mkdir()
+    server = _detached_server(tree, marker="round-trip-marker")
+    try:
+        child = Child(
+            adapter="fake", worktree=tree, branch="gb/w-1", base="",
+            seat_path=tree / ".seat", process=server,
+            started_at=time.monotonic(), log_dir=tmp_path / "logs",
+            marker="round-trip-marker",
+        )
+        snap = adopt.snapshot_of(child)
+        assert snap.marker == "round-trip-marker"
+        path = tmp_path / "children.json"
+        save(path, [snap])
+        loaded = load(path)
+        assert not isinstance(loaded, UnadoptableFile)
+        assert loaded[0].marker == "round-trip-marker"
+        attached = adopt.attach(loaded[0])
+        assert attached.marker == "round-trip-marker"
+    finally:
+        _stop_leftovers(server)
+
+
+def test_a_record_without_a_marker_parses_as_no_marker(tmp_path: Path):
+    """An older supervisor's file has no marker key: that child's tree is not swept."""
+    path = tmp_path / "children.json"
+    row = {"pid": 123, "worktree": "/wt", "branch": "gb/w-1", "adapter": "fake"}
+    path.write_text(json.dumps({"generation": 1, "children": [row]}), encoding="utf-8")
+    loaded = load(path)
+    assert not isinstance(loaded, UnadoptableFile)
+    assert loaded[0].marker == ""
+
+
+@posix_only
+def test_a_recorded_child_with_no_marker_leaves_its_tree_unswept(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    leak = _detached_server(tree.path, marker="a-marker-nobody-recorded")
+    try:
+        save(adopt.children_path(git_repo, state), [_snap(tree, _dead_pid())])
+        swept = adopt.sweep(state)
+        assert _running(leak.pid), "a child with no recorded marker had its tree swept"
+        assert swept.removed == 1, swept.lines  # the tree itself is still reaped
+    finally:
+        _stop_leftovers(leak)
+
+
+@posix_only
+def test_a_locked_recorded_tree_is_not_swept_on_repeated_gc_passes(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    """The record stays after a locked tree's refused removal, so every later pass
+    sweeps again — and must signal nothing each time (GRPH-3294)."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    leak = _detached_server(tree.path, marker="locked-tree-marker")
+    snap = _snap(tree, _dead_pid())
+    snap.marker = "locked-tree-marker"
+    roster = adopt.children_path(git_repo, state)
+    save(roster, [snap])
+    _lock_worktree(git_repo, tree)
+    try:
+        for _ in range(2):
+            swept = adopt.sweep(state)
+            assert _running(leak.pid), "a process inside a locked worktree was signalled"
+            assert swept.left_dirty == 1, swept.lines
+        assert len(load(roster)) == 1, "the locked tree's record was dropped"
+    finally:
+        _unlock_worktree(git_repo, tree)
+        _stop_leftovers(leak)
 
 
 def _lock_worktree(repo: Path, tree) -> None:
