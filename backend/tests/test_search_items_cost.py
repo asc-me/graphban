@@ -6,6 +6,7 @@ from sqlalchemy import event
 
 from app import mcp_server
 from app.db import SessionLocal, engine
+from app.services import agent_calls
 from app.models import Item, Line, Link, Prd
 from app.security import apikey
 from tests.test_lean_projection import _call, key  # noqa: F401 — `key` is a fixture
@@ -99,6 +100,15 @@ def test_one_row_costs_one_row(client, key, monkeypatch):  # noqa: F811
     assert rendered == ["s7"]
     assert with_evidence <= {"s7"}
     assert page["results"][0]["evidence"] == _BLOB
+
+
+def test_a_previous_test_leaves_the_sweep_boundary_two_calls_away():
+    """GRPH-3335: stand in for the earlier test in the same worker that left `_inserts` at
+    SWEEP_EVERY - 2, so the NEXT test's second measured call would be the 200th and carry one
+    extra DELETE. Defined immediately before the comparison below; the autouse conftest reset
+    must zero the counter. Sabotage: remove `_reset_agent_call_counter` — a serial run fails
+    the first parameter with exactly [20, 21]."""
+    agent_calls._inserts = agent_calls.SWEEP_EVERY - 2
 
 
 @pytest.mark.parametrize("args", [
