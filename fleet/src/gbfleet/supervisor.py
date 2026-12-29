@@ -1547,19 +1547,26 @@ class ResumeBlocked(Exception):
     """The item's branch could not be checked out, so no child is started.
 
     `worktree` is the checkout that holds the branch, or "" when resume failed
-    without naming one. The drain emits `resume_blocked` and withdraws the
-    delegation. Starting on any other branch is the defect this exists to close
-    (GRPH-1785).
+    without naming one; `reason` is what failed then (GRPH-3329) — a fetch that
+    could not reach the remote is not a checkout holding the branch. The drain
+    emits `resume_blocked` and withdraws the delegation. Starting on any other
+    branch is the defect this exists to close (GRPH-1785).
     """
 
-    def __init__(self, item: str, branch: str, worktree: str = "") -> None:
+    def __init__(self, item: str, branch: str, worktree: str = "",
+                 reason: str = "") -> None:
         self.item = item
         self.branch = branch
         self.worktree = worktree
-        where = worktree or "an unknown checkout"
-        super().__init__(
-            f"{item}: {branch} is held by {where}; not starting on another branch"
-        )
+        self.reason = reason
+        super().__init__(f"{item}: {self.said}; not starting on another branch")
+
+    @property
+    def said(self) -> str:
+        """The branch and what blocked it, for the drain's event and exit line."""
+        if self.worktree:
+            return f"{self.branch} is held by {self.worktree}"
+        return self.reason or f"{self.branch} is held by an unknown checkout"
 
 
 def _child_is_running(child: Child) -> bool:
@@ -1896,7 +1903,11 @@ def _start(
                 wave.resume_misses.append(
                     f"{conflict_branch}: stable is not in this clone; not cutting from main"
                 )
-                raise ResumeBlocked(seat.item or "", conflict_branch, "")
+                raise ResumeBlocked(
+                    seat.item or "", conflict_branch, "",
+                    reason=f"{conflict_branch}: stable is not in this clone; "
+                           "not cutting from main",
+                )
             if conflict_branch:
                 bounced = conflict_branch
                 resume_base = conflict_base
@@ -1908,7 +1919,23 @@ def _start(
                     # from that attempt is the head the salvage was published on. Resuming
                     # the attested ref drops it. A divert that does not descend is named,
                     # with both tips, and the recorded branch is what continues.
-                    choice = wt_mod.prior_resume(repo, row, base, seat.item or "")
+                    # GRPH-3329. A released item has no bounce, so this is the only
+                    # resume. A fetch that failed is not "no prior work": falling
+                    # through cuts gb/<wave>-* from the base and leaves the remote
+                    # commits unreviewed. A branch that is really absent still
+                    # returns no branch, and the fresh cut below is the first spawn.
+                    recorded = str((row or {}).get("branch") or "").strip()
+                    try:
+                        choice = wt_mod.prior_resume(repo, row, base, seat.item or "")
+                    except wt_mod.ResumeFailed as exc:
+                        wave.resume_misses.append(str(exc))
+                        observe.emit(
+                            "resume_miss", detail=str(exc), branch=recorded,
+                            item=seat.item or "",
+                        )
+                        raise ResumeBlocked(
+                            seat.item or "", recorded, "", reason=str(exc),
+                        )
                     bounced = choice.branch
                     if bounced and choice.why:
                         observe.emit(
@@ -1955,8 +1982,12 @@ def _start(
                 # branch has no PR, and the item would go to review naming it, refused to
                 # every reviewer as publish-pending. The item waits for its own branch.
                 holder = wt_mod.worktree_holding(repo, bounced)
-                raise ResumeBlocked(seat.item or "", bounced,
-                                    "" if holder is None else str(holder))
+                raise ResumeBlocked(
+                    seat.item or "", bounced,
+                    "" if holder is None else str(holder),
+                    reason="" if holder is not None
+                    else f"{bounced} is already being built in this wave",
+                )
             if bounced:
                 # The slot is the branch the divert was cut from. The divert's
                 # own last segment is `late` (or a sha) for every item, so two
@@ -1979,6 +2010,7 @@ def _start(
                     )
                     holder = None
                 blocking = "" if holder is None else str(holder)
+                reason = "" if holder is None else f"already used by worktree at {holder}"
                 if holder is not None:
                     # Still checked out, and not ours to take. Do not add a second
                     # worktree for it — git will refuse — and do not start elsewhere.
@@ -2004,12 +2036,13 @@ def _start(
                             item=seat.item or "",
                         )
                         blocking = blocking or _worktree_in_resume_error(str(exc))
+                        reason = str(exc)
                 if tree is None:
                     # GRPH-1785. The item's branch was not checked out. Do not fall
                     # through to a salvage or a fresh gb/<wave>-* cut: that is how a
                     # bounced item was built on an unrelated branch. The drain emits
                     # resume_blocked and leaves the item claimable.
-                    raise ResumeBlocked(seat.item or "", bounced, blocking)
+                    raise ResumeBlocked(seat.item or "", bounced, blocking, reason=reason)
             if tree is None:
                 # Bound seats resume only the salvage that names their item. An unbound
                 # seat still walks the list, skipping branches this wave already took.
@@ -2211,6 +2244,7 @@ def _start(
                 "item": blocked.item,
                 "branch": blocked.branch,
                 "worktree": blocked.worktree,
+                "reason": blocked.reason,
             })
             _note_unredeemed(wave, seat, str(blocked))
             continue

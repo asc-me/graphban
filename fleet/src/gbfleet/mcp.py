@@ -707,8 +707,19 @@ def call_tool(fleet: Fleet, name: str, args: dict) -> dict:
             if fleet.base.ref:
                 fetched = wt_mod.refresh_ref(
                     fleet.repo, wt_mod.remote_for(fleet.repo), fleet.base.ref)
-            bounced = wt_mod.bounce_branch_of(row) or wt_mod.prior_resume(
-                fleet.repo, row, merge_ref, item).branch
+            bounced = wt_mod.bounce_branch_of(row)
+            if not bounced:
+                # GRPH-3329. Same contract as `supervisor._start`: a fetch that
+                # failed is not "no prior work", and this spawn must not cut from
+                # the base over a branch the remote may still hold.
+                try:
+                    bounced = wt_mod.prior_resume(
+                        fleet.repo, row, merge_ref, item).branch
+                except wt_mod.ResumeFailed as exc:
+                    recorded = str(row.get("branch") or "").strip()
+                    raise ValueError(
+                        f"{item} has branch {recorded}, which could not be "
+                        f"resumed: {exc}") from exc
         if bounced:
             # GRPH-3283. The same `<wave>-<slot>-bounce` the drain uses. A
             # directory that is already there belongs to another resume; the

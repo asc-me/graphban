@@ -2200,17 +2200,20 @@ def _loop(
                     # branch. Withdraw the delegation opened this pass so the item
                     # stays claimable. Cooling only skips it for this pass, so the
                     # loop does not spin on the same checkout.
+                    # GRPH-3329. The reason rides on the event (so `ready_item_left`
+                    # carries it) and on the exit line: a fetch that failed is not
+                    # "held by an unknown checkout".
                     observe.emit(
                         "resume_blocked",
                         item=blocked.item or seed,
                         worktree=blocked.worktree,
                         branch=blocked.branch,
+                        detail=blocked.said,
                     )
                     # GRPH-2031. On the spawn_failed record too, so a cycle that ends
                     # on it names the item and the holder, not a bare "spawn_failed".
                     blocked_line = (
-                        f"{blocked.item or seed}: resume_blocked: {blocked.branch} is held "
-                        f"by {blocked.worktree or 'an unknown checkout'}"
+                        f"{blocked.item or seed}: resume_blocked: {blocked.said}"
                     )
                     if blocked_line in wave.spawn_failed:
                         wave.spawn_failed.remove(blocked_line)
