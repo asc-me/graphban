@@ -113,4 +113,27 @@ describe("GRPH-3255: the fence reaches the reader", () => {
     render(<Markdown source={"```mermaid\nmindmap\n```"} />);
     expect(screen.getByTestId("mindmap-empty")).toBeTruthy();
   });
+
+  it("mermaid's own example does not draw ::icon as a branch", () => {
+    const src = [
+      "```mermaid",
+      "mindmap",
+      "  root((mindmap))",
+      "    Origins",
+      "      Long history",
+      "      ::icon(fa fa-book)",
+      "      Popularisation",
+      "```",
+    ].join("\n");
+    render(<Markdown source={src} />);
+    expect(screen.getByTestId("mindmap-reader")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Long history" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "::icon(fa fa-book)" })).toBeNull();
+  });
+
+  it("a map the reader cannot draw falls back to Mermaid, not wrong branches", () => {
+    render(<Markdown source={"```mermaid\nmindmap\n  root\n    A #nosuch; B\n```"} />);
+    expect(screen.queryByTestId("mindmap-reader")).toBeNull();
+    expect(screen.queryByRole("button", { name: "A #nosuch; B" })).toBeNull();
+  });
 });

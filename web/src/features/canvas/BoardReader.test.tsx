@@ -24,6 +24,7 @@ const SCENE: SketchScene = {
     { id: "sec", kind: "rectangle", x: 10, y: 10, w: 200, h: 100, label: "Onboarding", style: {} },
     { id: "t1", kind: "text", x: 20, y: 20, w: 80, h: 20, label: "Welcome", style: {} },
     { id: "t2", kind: "text", x: 250, y: 20, w: 80, h: 20, label: "Loose", style: {} },
+    { id: "e1", kind: "ellipse", x: 250, y: 80, w: 40, h: 30, label: "", style: {} },
     { id: "f1", kind: "freehand", x: 0, y: 0, w: 5, h: 5, label: "", style: {} },
   ],
   arrows: [],
@@ -37,14 +38,14 @@ function drawnIds(): string[] {
 describe("GRPH-3255: a board's sections and notes", () => {
   it("a section opens to fill the view with only what it holds; Back restores the board", () => {
     render(<BoardReader scene={SCENE} />);
-    expect(drawnIds().sort()).toEqual(["big", "f1", "sec", "t1", "t2"]);
+    expect(drawnIds().sort()).toEqual(["big", "e1", "f1", "sec", "t1", "t2"]);
 
     fireEvent.click(screen.getByRole("button", { name: "Open Onboarding" }));
     expect(screen.getByTestId("board-open-name").textContent).toBe("Onboarding");
     expect(drawnIds().sort()).toEqual(["sec", "t1"]);
 
     fireEvent.click(screen.getByTestId("board-back"));
-    expect(drawnIds().sort()).toEqual(["big", "f1", "sec", "t1", "t2"]);
+    expect(drawnIds().sort()).toEqual(["big", "e1", "f1", "sec", "t1", "t2"]);
   });
 
   it("a note drag moves it in the reader without writing the text", () => {
@@ -64,6 +65,41 @@ describe("GRPH-3255: a board's sections and notes", () => {
     expect(SCENE.shapes.find((s) => s.id === "t1")).toMatchObject({ x: 20, y: 20 });
   });
 
+  it("the reader draws no resize handle on any shape", () => {
+    render(<BoardReader scene={SCENE} />);
+    expect(screen.queryAllByTestId("sketch-resize")).toEqual([]);
+  });
+
+  it("only notes drag; a section, an ellipse and drawing stay put", () => {
+    const { container } = render(<BoardReader scene={SCENE} />);
+    const drag = (id: string) => {
+      const el = container.querySelector(`[data-shape-id="${id}"]`)!;
+      fireEvent.pointerDown(el, { clientX: 0, clientY: 0, pointerId: 1 });
+      fireEvent.pointerMove(el, { clientX: 25, clientY: 4, pointerId: 1 });
+      fireEvent.pointerUp(el, { clientX: 25, clientY: 4, pointerId: 1 });
+    };
+    const section = container.querySelector('[data-shape-id="sec"] rect')!;
+    const ellipse = container.querySelector('[data-shape-id="e1"] ellipse')!;
+    const drawing = container.querySelector('[data-shape-id="f1"] path')!;
+    const note = container.querySelector('[data-shape-id="t1"] text')!;
+    expect(section.getAttribute("x")).toBe("10");
+    expect(ellipse.getAttribute("cx")).toBe("270"); // 250 + 40/2
+    expect(drawing.getAttribute("d")!.startsWith("M 0.4 ")).toBe(true);
+    expect(note.getAttribute("x")).toBe("60");
+
+    drag("sec");
+    drag("e1");
+    drag("f1");
+    expect(container.querySelector('[data-shape-id="sec"] rect')!.getAttribute("x")).toBe("10");
+    expect(container.querySelector('[data-shape-id="e1"] ellipse')!.getAttribute("cx")).toBe("270");
+    expect(container.querySelector('[data-shape-id="f1"] path')!.getAttribute("d")!.startsWith("M 0.4 ")).toBe(true);
+    // The note that sat in the section is still where it was written.
+    expect(container.querySelector('[data-shape-id="t1"] text')!.getAttribute("x")).toBe("60");
+
+    drag("t1");
+    expect(container.querySelector('[data-shape-id="t1"] text')!.getAttribute("x")).toBe("85");
+  });
+
   it("an open section offers to start a flow when the reader knows its document", () => {
     const { unmount } = render(<BoardReader scene={SCENE} flowSource={{ projectId: "P1", docId: "DOC-1" }} />);
     expect(screen.queryByTestId("start-flow")).toBeNull();
@@ -78,7 +114,7 @@ describe("GRPH-3255: a board's sections and notes", () => {
   });
 
   it("a board with no named sections still draws its shapes", () => {
-    const scene: SketchScene = { shapes: [SCENE.shapes[4]], arrows: [] };
+    const scene: SketchScene = { shapes: [SCENE.shapes.find((s) => s.id === "f1")!], arrows: [] };
     render(<BoardReader scene={scene} />);
     expect(screen.queryByTestId("board-sections")).toBeNull();
     expect(drawnIds()).toEqual(["f1"]);

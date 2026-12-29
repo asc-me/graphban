@@ -12,6 +12,8 @@ import {
   subtreeIds,
 } from "@/lib/canvas";
 
+import fixtures from "./mindmap.fixtures.json";
+
 const MAP = [
   "mindmap",
   "  root((Product))",
@@ -45,7 +47,7 @@ describe("readMindMap", () => {
     expect(map.byId[idOf(map, "Billing")].parent).toBe("n2");
   });
 
-  it("unwraps shapes after an id and keeps plain words plain", () => {
+  it("unwraps shapes after an id; mermaid 13 reads a space before ( as a shape", () => {
     const map = readMindMap([
       "mindmap",
       "  root((Product))",
@@ -58,9 +60,29 @@ describe("readMindMap", () => {
       "    Two<br/>lines",
     ].join("\n"))!;
     expect(map.nodes.map((n) => n.label)).toEqual([
-      "Product", "Square", "Bang", "Hex", "Round", "Quoted words",
-      "Research (on effectiveness)", "Two lines",
+      "Product", "Square", "Bang", "Hex", "Round", '"Quoted words"',
+      "on effectiveness", "Two lines",
     ]);
+  });
+
+  it("reads the shared mermaid-13 sources the same way the server does", () => {
+    for (const c of fixtures.cases) {
+      const map = readMindMap(c.source);
+      if (c.labels === null) {
+        expect(map, c.name).toBeNull();
+      } else {
+        expect(map, c.name).not.toBeNull();
+        expect(map!.nodes.map((n) => n.label), c.name).toEqual(c.labels);
+      }
+    }
+  });
+
+  it("a line the reader cannot draw is unreadable, so Mermaid draws the map", () => {
+    const src = "mindmap\n  root\n    A #nosuch; B";
+    expect(readMindMap(src)).toBeNull();
+    expect(mindMapUnreadableReason(src)).toBe(
+      "the mind map has lines this reader cannot draw; Mermaid draws it instead",
+    );
   });
 
   it("skips frontmatter and comment lines before and inside the map", () => {

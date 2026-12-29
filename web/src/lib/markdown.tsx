@@ -1070,6 +1070,8 @@ export function SketchDrawing({
 
   function begin(event: React.PointerEvent, shape: SketchShape, mode: "move" | "resize") {
     if (!onCommit) return;
+    if (mode === "resize" && draggable !== "all") return;
+    if (mode === "move" && draggable === "notes" && shape.kind !== "text") return;
     event.stopPropagation();
     drag.current = {
       id: shape.id,
@@ -1148,8 +1150,10 @@ export function SketchDrawing({
             key={s.id}
             shape={s}
             citationVerdicts={citationVerdicts}
-            onPointerDown={onCommit ? (event) => begin(event, s, "move") : undefined}
-            onResizeDown={onCommit ? (event) => begin(event, s, "resize") : undefined}
+            onPointerDown={onCommit && (draggable === "all" || s.kind === "text")
+              ? (event) => begin(event, s, "move") : undefined}
+            onResizeDown={onCommit && draggable === "all"
+              ? (event) => begin(event, s, "resize") : undefined}
           />
         ))}
         {scene.arrows.map((a, i) => {

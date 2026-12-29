@@ -1167,7 +1167,7 @@ FLOW_KINDS = frozenset({"user-flow", "logic-flow", "architecture"})
 # markdown, may span lines. Entities decode as the browser draws them. A line this
 # reader cannot faithfully read makes the whole map None: start_flow never seeds from
 # a map it cannot read.
-_ID_STOP = frozenset("([){}")
+_ID_STOP = frozenset("([)]{}")
 _OPENERS = (("{{", "}}"), ("((", "))"), ("))", "(("), ("(-", ")"),
             ("(", ")"), (")", "("), ("[", "]"))
 _TEXT_STOP = frozenset(")]}(")
@@ -1236,8 +1236,10 @@ def _mindmap_statement(lines: list[str], start: int) -> tuple[str, int] | None:
     if opener is None:
         return None
     open_, close = opener
+    # `j` is an index on the trimmed line; the buffer keeps the original indent.
+    indent = len(lines[start]) - len(lines[start].lstrip())
     buf = "\n".join(lines[start:])
-    p = j + len(open_)
+    p = indent + j + len(open_)
     if buf[p:p + 1] == '"':
         md = buf[p + 1:p + 2] == "`"
         end_token = '`"' if md else '"'

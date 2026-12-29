@@ -27,7 +27,7 @@ export interface MindMap {
 // A shape's text, quoted or markdown, may span lines. Entities decode as the browser
 // draws them. A line this reader cannot read faithfully makes the whole map null:
 // Mermaid draws it instead, never wrong branches.
-const ID_STOP = new Set(["(", "[", ")", "{", "}"]);
+const ID_STOP = new Set(["(", "[", ")", "]", "{", "}"]);
 const OPENERS: ReadonlyArray<readonly [string, string]> = [
   ["((", "))"], ["))", "(("], ["{{", "}}"], ["(-", ")"],
   ["(", ")"], [")", "("], ["[", "]"],
@@ -97,8 +97,10 @@ function nodeStatement(lines: string[], start: number): { label: string; consume
   const opener = OPENERS.find(([o]) => rest.startsWith(o));
   if (!opener) return null;
   const [open, close] = opener;
+  // `j` is an index on the trimmed line; the buffer keeps the original indent.
+  const indent = lines[start].length - lines[start].trimStart().length;
   const buf = lines.slice(start).join("\n");
-  let p = j + open.length;
+  let p = indent + j + open.length;
   let inner: string;
   if (buf[p] === '"') {
     const md = buf[p + 1] === "`";

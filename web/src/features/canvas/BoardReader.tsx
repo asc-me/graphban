@@ -70,6 +70,7 @@ export function BoardReader({
         scene={shown}
         citationVerdicts={citationVerdicts}
         citations={citations}
+        draggable="notes"
         onCommit={(id, patch) => {
           if (patch.x === undefined || patch.y === undefined) return;
           setMoved((prev) => ({ ...prev, [id]: { x: patch.x as number, y: patch.y as number } }));

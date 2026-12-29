@@ -2653,6 +2653,42 @@ def test_a_second_start_is_a_new_idea_not_a_new_version(db, pid):
     assert second["slug"] == "sign-in-user-flow-2" and second["version"] == 1
 
 
+def test_mindmap_parsers_read_the_shared_mermaid_sources():
+    """One set of sources, expected labels from mermaid 13.0.0: web and server alike."""
+    from pathlib import Path
+
+    fixtures = json.loads(
+        (Path(__file__).resolve().parents[2] / "web/src/lib/canvas/mindmap.fixtures.json").read_text()
+    )
+    for case in fixtures["cases"]:
+        nodes = diagram_edit.read_mindmap(case["source"])
+        got = None if nodes is None else [n["label"] for n in nodes]
+        assert got == case["labels"], case["name"]
+
+
+def test_start_flow_from_a_branch_holding_an_icon_line_adds_no_box_for_it(db, pid):
+    body = (
+        "A map.\n\n```mermaid\n"
+        "mindmap\n"
+        "  root((mindmap))\n"
+        "    Origins\n"
+        "      Long history\n"
+        "      ::icon(fa fa-book)\n"
+        "      Popularisation\n"
+        "```"
+    )
+    idea = _idea(db, pid, body, slug="origins-map", title="Origins map")
+    created = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Origins",
+                                      kind="user-flow", created_by=PERSON)
+    text = _text_of(db, created["id"])
+    assert 'n1["Origins"]' in text
+    assert 'n2["Long history"]' in text and 'n3["Popularisation"]' in text
+    assert "::icon" not in text
+    db.expire_all()
+    after = _history(db, pid, "origins-map")[-1]
+    assert after.id == idea["id"] and after.content_hash == idea["content_hash"]
+
+
 def test_rest_start_flow_round_trip(client, auth, db, pid):
     idea = _map_idea(db, pid)
     res = client.post("/api/specs/ideas/start-flow", headers=auth, json={
