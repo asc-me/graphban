@@ -2181,8 +2181,12 @@ RERUN_WAITS = "waits"
 _STEP_STOPPED_LINE = re.compile(r"##\[error\]The action '.*' has timed out after \d+ minutes?")
 _STEP_EXIT_LINE = re.compile(r"##\[error\]Process completed with exit code [1-9]")
 #: The rerun record on the item. The server keeps evidence, so a restarted drain reads it back.
+#: The optional ` jobs {name: id}` suffix (GRPH-3333) names the job executions the rerun asked
+#: for, so a later pass can tell the old attempt still listed from the rerun's own attempt.
+#: Notes written before that suffix carry names only and still match.
 _KILLED_RERUN_NOTE = re.compile(
-    r"^gbfleet: killed CI job rerun (\d+) (asked|refused) at ([0-9a-f]+): (\[.*\])$", re.M)
+    r"^gbfleet: killed CI job rerun (\d+) (asked|refused) at ([0-9a-f]+): (\[.*\])"
+    r"(?: jobs (\{.*\}))?$", re.M)
 
 
 def _was_killed(log: str, verdict: str) -> bool:
@@ -2244,8 +2248,12 @@ def killed_red_jobs(repo: Path, branch: str, logs: dict | None = None) -> dict[s
 
 
 def _killed_rerun_record(planner: Graphban, item: str, head: str,
-                         logged: set) -> tuple[int, set[str], set[str]] | None:
-    """(asks so far, checks rerun, checks GitHub refused) at `head`, or None if unreadable."""
+                         logged: set) -> tuple[int, set[str], set[str], dict[str, str]] | None:
+    """(asks so far, checks rerun, checks GitHub refused, {check: job id rerun}) at `head`.
+
+    None if unreadable. The job ids are the executions the rerun asked for and GitHub took;
+    a note without them (written before GRPH-3333) leaves its checks out of the map.
+    """
     try:
         details = planner.call("get_item_details", id=item)
     except (ToolFailed, NotPermitted, ServerUnreachable):
@@ -2255,13 +2263,16 @@ def _killed_rerun_record(planner: Graphban, item: str, head: str,
     asks = 0
     taken: set[str] = set()
     refused: set[str] = set()
+    rerun_ids: dict[str, str] = {}
     for ev in details.get("evidence") or []:
         m = _KILLED_RERUN_NOTE.search(str(ev.get("detail") or "")) if isinstance(ev, dict) else None
         if not m or m.group(3) != head:
             continue
         try:
             names = {str(n) for n in json.loads(m.group(4))}
-        except ValueError:
+            ids = ({str(k): str(v) for k, v in json.loads(m.group(5)).items()}
+                   if m.group(5) else {})
+        except (ValueError, AttributeError):
             continue
         if m.group(2) == "asked":
             asks = max(asks, int(m.group(1)))
@@ -2270,17 +2281,26 @@ def _killed_rerun_record(planner: Graphban, item: str, head: str,
                     if ("ci_killed_refused", item, head, int(m.group(1)), n) in logged}
             taken |= names - lost
             refused = (refused - names) | lost
+            for n in names - lost:
+                if n in ids:
+                    rerun_ids[n] = ids[n]
+            for n in lost:
+                rerun_ids.pop(n, None)
         else:
             taken -= names
             refused |= names
-    return asks, taken, refused
+            for n in names:
+                rerun_ids.pop(n, None)
+    return asks, taken, refused, rerun_ids
 
 
 def _note_killed_rerun(planner: Graphban, item: str, head: str, n: int, what: str,
-                       names: list[str], prose: str, agent_id: str) -> None:
-    args: dict = {"id": item, "evidence": [{"kind": "note", "detail": (
-        f"gbfleet: killed CI job rerun {n} {what} at {head}: {json.dumps(sorted(names))}\n"
-        f"{prose}")}]}
+                       names: list[str], prose: str, agent_id: str,
+                       ids: dict[str, str] | None = None) -> None:
+    line = f"gbfleet: killed CI job rerun {n} {what} at {head}: {json.dumps(sorted(names))}"
+    if ids:
+        line += f" jobs {json.dumps(ids, sort_keys=True)}"
+    args: dict = {"id": item, "evidence": [{"kind": "note", "detail": f"{line}\n{prose}"}]}
     if agent_id:
         args["agent_id"] = agent_id
     planner.call("update_item", **args)
@@ -2295,6 +2315,8 @@ def _rerun_killed_jobs(planner: Graphban, repo: Path, branch: str, item: str, he
 
     The rerun is recorded on the item BEFORE GitHub is asked, so a drain that restarts between
     the two does not ask again. A job GitHub refused was not rerun and is asked again later.
+    While the check list still shows the job ids the rerun asked for, the head waits: that is
+    the old attempt, not a second red (GRPH-3333).
     """
     if not branch:
         return ""
@@ -2307,14 +2329,27 @@ def _rerun_killed_jobs(planner: Graphban, repo: Path, branch: str, item: str, he
                   f"{item}: CI was stopped at {head[:12]} and the item's record could not be "
                   "read, so whether it was already rerun is unknown; asked again on a later pass")
         return RERUN_WAITS
-    asks, taken, refused = record
+    asks, taken, refused, rerun_ids = record
     names = set(jobs.values())
     if not taken and jobs:
         # The transport rerun of this same head was its one rerun.
         taken = {k[3] for k in logged if k[:3] == ("ci_flake_taken", item, head)}
     spent = (f"The failed CI job was already rerun once at this head ({', '.join(sorted(taken))}), "
              "and the head is red again.") if taken else ""
-    if not jobs or (taken and not names <= refused):
+    if not jobs:
+        return spent
+    if taken and not names <= refused:
+        # GRPH-3333: "red again" is only the rerun's OWN attempt, finished. For some seconds
+        # after a rerun is accepted the check list still shows the job it reran, under the
+        # same job id; reading that old attempt again is not a second red, so the head waits.
+        # A red job id the rerun did not ask for is the new attempt, and its red is the bounce.
+        now = {jid for jid, n in jobs.items() if n in taken}
+        if now and now <= set(rerun_ids.values()):
+            _say_once(logged, "review_ci_killed_waits", item, head,
+                      f"{item}: the rerun asked at {head[:12]} has not reported yet; the check "
+                      f"list still shows the job it reran ({', '.join(sorted(jobs[j] for j in now))}), "
+                      "so the head waits")
+            return RERUN_WAITS
         return spent
     if _refused_reruns(logged, item, head) >= RERUN_REFUSED_LIMIT:
         return spent
@@ -2330,7 +2365,7 @@ def _rerun_killed_jobs(planner: Graphban, repo: Path, branch: str, item: str, he
         _note_killed_rerun(planner, item, head, n, "asked", list(names),
                            "The job was stopped before it finished and its log names no failed "
                            "test. Rerun once; red again, the item goes back to its author.",
-                           agent_id)
+                           agent_id, ids={name: jid for jid, name in jobs.items()})
     except ServerUnreachable:
         return RERUN_WAITS
     except (ToolFailed, NotPermitted) as exc:
@@ -2344,7 +2379,7 @@ def _rerun_killed_jobs(planner: Graphban, repo: Path, branch: str, item: str, he
         try:
             _note_killed_rerun(planner, item, head, n, "refused", [jobs[j] for j in left],
                                f"GitHub did not take this rerun: {refusal}. Not counted as one.",
-                               agent_id)
+                               agent_id, ids={jobs[j]: j for j in left})
         except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
             observe.emit("review_ci_killed_unrecorded", item=item, detail=str(exc))
     if not took:
