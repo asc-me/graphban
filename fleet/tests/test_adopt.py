@@ -1038,11 +1038,6 @@ def test_corrupt_roster_leaves_live_workspace_process_running_and_names_it(
         _stop_leftovers(child)
 
 
-def _head(path: Path) -> str:
-    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(path),
-                          capture_output=True, text=True, check=True).stdout.strip()
-
-
 def test_corrupt_roster_never_commits_a_locked_worktrees_edits(
     git_repo: Path, tmp_path: Path, state: Path,
 ):
@@ -1064,11 +1059,12 @@ def test_corrupt_roster_never_commits_a_locked_worktrees_edits(
     path = adopt.children_path(git_repo, state)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{not json", encoding="utf-8")
-    head = _head(locked.path)
+    head = _head(git_repo, locked.branch)
     try:
         for pass_no in range(2):
             recovered = adopt.recover(git_repo, workspace, state)
-            assert _head(locked.path) == head, "recovery committed inside a locked worktree"
+            assert _head(git_repo, locked.branch) == head, \
+                "recovery committed inside a locked worktree"
             assert (locked.path / "wip.py").read_text(encoding="utf-8") == "work in progress\n"
             status = subprocess.run(["git", "status", "--porcelain"], cwd=str(locked.path),
                                     capture_output=True, text=True, check=True).stdout
@@ -1100,12 +1096,12 @@ def test_corrupt_roster_skips_salvage_when_the_lock_state_cannot_be_read(
     path = adopt.children_path(git_repo, state)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("{not json", encoding="utf-8")
-    head = _head(tree.path)
+    head = _head(git_repo, tree.branch)
     monkeypatch.setattr(adopt, "worktree_is_locked", lambda path: None)
 
     recovered = adopt.recover(git_repo, workspace, state)
 
-    assert _head(tree.path) == head
+    assert _head(git_repo, tree.branch) == head
     assert (tree.path / "wip.py").read_text(encoding="utf-8") == "work in progress\n"
     mine = [n for n in recovered.notes if str(tree.path) in n]
     assert mine and "could not ask git" in mine[0], recovered.notes
