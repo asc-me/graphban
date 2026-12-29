@@ -1289,16 +1289,16 @@ def test_a_draft_save_with_the_same_text_and_a_new_title_keeps_the_version(db, p
 
 
 def test_a_locked_version_does_not_take_a_rename(db, pid):
-    """A locked version does not change: a same-text save with a new title is refused
-    and the stored title stays."""
+    """A locked version does not change: a same-text save with a new title returns the lock
+    unchanged — no rename, no new version — and the stored title stays (GRPH-3270)."""
     first = _idea(db, pid, "## Flow\nv1", title="T")
     prd = prd_svc.create_prd(db, title="Auth lock rename", project_id=pid, body=BODY)
     docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
     approve(db, prd)
     locked = _history(db, pid, "auth-flow")[-1]
     assert locked.status == "approved" and locked.title == "T"
-    with pytest.raises(errors.Validation, match="linked to a PRD|locked"):
-        _idea(db, pid, "## Flow\nv1", title="Renamed")
+    same = _idea(db, pid, "## Flow\nv1", title="Renamed")
+    assert same["id"] == locked.id and same["title"] == "T"
     with pytest.raises(errors.Validation, match="already approved|locked"):
         _draft(db, pid, "## Flow\nv1", prd.id, title="Renamed")
     db.refresh(locked)

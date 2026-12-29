@@ -347,7 +347,9 @@ def put_idea(
 
     A changed save above a locked version starts a correction idea (GRPH-3270, P156): a
     new row continuing the lock's major (1.0 -> 1.1), never an edit of the lock, which a
-    person can then accept as built at the next major (2.0). The locked row itself never
+    person can then accept as built at the next major (2.0). This holds whether the lock
+    came from a PRD approval or from accepting an idea as built — a live spec that turned
+    out to be wrong is corrected the same way (P156 Risks). The locked row itself never
     changes — not even its title — so a same-text save returns it as it is.
 
     `base` names the `major.minor` the save was edited from (GRPH-3261). When it is not
@@ -373,7 +375,7 @@ def put_idea(
     # version (GRPH-3261) — also when a PRD's draft of the same spec was saved after it.
     ideas = _idea_rows(rows)
     current = ideas[-1] if ideas else (rows[-1] if rows else None)
-    if current is not None and current.prd_id:
+    if current is not None and current.prd_id and current.status != LOCKED:
         raise errors.Validation(
             f"{slug} is linked to a PRD",
             hint=f"{spec_label(current)} is a draft of {current.prd_id}, not an idea; "
