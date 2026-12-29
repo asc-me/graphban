@@ -1864,6 +1864,7 @@ function MarkdownBody({
   byToken,
   onChange,
   diagramLocked,
+  flowSource,
 }: {
   source: string;
   /** Keyed by the token as written. Omitted tokens are links that are not yet checked. */
@@ -1873,6 +1874,9 @@ function MarkdownBody({
   onChange?: (next: string) => void;
   /** An approved PRD: the visual editor names the rebaseline action and does not write. */
   diagramLocked?: { prdId: string };
+  /** The document this body is shown in: a mind map branch or a board section can start a
+   *  flow from it (GRPH-3255). Absent: the readers draw without the start control. */
+  flowSource?: FlowSource;
 }) {
   const nodes: React.ReactNode[] = [];
   let key = 0;
@@ -1904,7 +1908,7 @@ function MarkdownBody({
         place(writeBody ? (
           <MermaidBlock body={body} onBody={writeBody} locked={Boolean(diagramLocked)} citationVerdicts={citationVerdicts} citations={fenceCitations} />
         ) : (
-          <MermaidDiagram source={body} citationVerdicts={citationVerdicts} citations={fenceCitations} />
+          <MermaidDiagram source={body} citationVerdicts={citationVerdicts} citations={fenceCitations} flowSource={flowSource} />
         ));
         continue;
       }
@@ -1914,7 +1918,7 @@ function MarkdownBody({
         } else {
           const parsed = parseSketch(body);
           place(parsed.ok ? (
-            <SketchDrawing scene={parsed.scene} citationVerdicts={citationVerdicts} citations={fenceCitations} />
+            <BoardReader scene={parsed.scene} flowSource={flowSource} citationVerdicts={citationVerdicts} citations={fenceCitations} />
           ) : (
             <SketchUnrendered source={body} reason={parsed.reason} />
           ));
@@ -2058,11 +2062,13 @@ function MarkdownResolving({
   tokens,
   onChange,
   diagramLocked,
+  flowSource,
 }: {
   source: string;
   tokens: readonly string[];
   onChange?: (next: string) => void;
   diagramLocked?: { prdId: string };
+  flowSource?: FlowSource;
 }) {
   const { projectId, pending } = useCitationProjectId();
   const query = useDiagramCitations(projectId, tokens);
@@ -2077,6 +2083,7 @@ function MarkdownResolving({
       byToken={byToken}
       onChange={onChange}
       diagramLocked={diagramLocked}
+      flowSource={flowSource}
     />
   );
 }
@@ -2086,6 +2093,7 @@ export function Markdown({
   citationVerdicts,
   onChange,
   diagramLocked,
+  flowSource,
 }: {
   source: string;
   /** Keyed by the token as written. When set, the caller already checked; no request is made. */
@@ -2093,6 +2101,9 @@ export function Markdown({
   onChange?: (next: string) => void;
   /** An approved PRD: the visual editor names the rebaseline action and does not write. */
   diagramLocked?: { prdId: string };
+  /** The document this body is shown in (GRPH-3255): mind map branches and board sections
+   *  offer to start a flow from it. Absent: the readers draw without the start control. */
+  flowSource?: FlowSource;
 }) {
   const tokens = React.useMemo(() => documentCitationTokens(source), [source]);
   // A caller that already holds verdicts, or a document with nothing to check, draws
@@ -2104,6 +2115,7 @@ export function Markdown({
         citationVerdicts={citationVerdicts}
         onChange={onChange}
         diagramLocked={diagramLocked}
+        flowSource={flowSource}
       />
     );
   }
@@ -2113,6 +2125,7 @@ export function Markdown({
       tokens={tokens}
       onChange={onChange}
       diagramLocked={diagramLocked}
+      flowSource={flowSource}
     />
   );
 }

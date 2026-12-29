@@ -696,6 +696,19 @@ export function useSpecDocument(projectId: string, docId: string) {
   });
 }
 
+/** Start a flow from a mind map branch or a board section (GRPH-3255). The new idea
+ *  refreshes the Specs list; the source document is not written, so its read stays. */
+export function useStartFlow(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { doc_id: string; branch: string; kind: string }) =>
+      api.startFlow(projectId, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.specLibrary(projectId) });
+    },
+  });
+}
+
 /** The contract on one project link (GRPH-2998). Keyed on the project the reader is in: the
  *  same link reads from either end, and each end has its own cache. */
 export function useLinkContract(projectId: string, linkId: string) {

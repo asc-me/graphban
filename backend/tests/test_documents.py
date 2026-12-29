@@ -2289,6 +2289,10 @@ def test_changing_the_mind_map_afterwards_leaves_the_new_diagram_s_text_unchange
     idea = _map_idea(db, pid)
     created = diagram_edit.start_flow(db, project_id=pid, doc_id=idea["id"], branch="Sign in",
                                       kind="user-flow", created_by=PERSON)
+    # A new idea, not the source or one of its versions: an old version's text is also
+    # "unchanged", and would pass this test while no new diagram exists at all.
+    assert created["id"] != idea["id"]
+    assert f"@doc:{idea['id']}" in _text_of(db, created["id"])
     before = _text_of(db, created["id"])
     edited = _idea(db, pid, MINDMAP_BODY.replace("Email", "Email and password"),
                    slug="product-map", title="Product map")
