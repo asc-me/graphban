@@ -299,7 +299,7 @@ function SequencePicture({
               className="fill-surface stroke-line-2"
               strokeWidth={1}
             />
-            <text x={x} y={28} textAnchor="middle" className="fill-fg text-[11px]">
+            <text x={x} y={28} textAnchor="middle" className="fill-fg text-small">
               {p.label}
             </text>
             <line
@@ -348,7 +348,7 @@ function SequencePicture({
                   className="fill-surface stroke-line-2"
                   strokeWidth={1}
                 />
-                <text x={PAD + 8} y={row.y + 24} className="fill-muted text-[11px] italic">
+                <text x={PAD + 8} y={row.y + 24} className="fill-muted text-small italic">
                   Note {row.note!.place}: {row.note!.text}
                 </text>
               </g>
@@ -366,13 +366,13 @@ function SequencePicture({
             className="fill-none stroke-line-2"
             strokeWidth={1}
           />
-          <text x={BOX_PAD + 8} y={box.y + 16} className="fill-muted text-[11px]">
+          <text x={BOX_PAD + 8} y={box.y + 16} className="fill-muted text-small">
             {box.label}
           </text>
         </g>
       ))}
       {branches.map((row) => (
-        <text key={row.key} x={PAD + 8} y={row.y + 14} className="fill-muted text-[11px]">
+        <text key={row.key} x={PAD + 8} y={row.y + 14} className="fill-muted text-small">
           {row.branchLabel}
         </text>
       ))}
@@ -444,7 +444,7 @@ function MessageArrow({
           <line x1={-5} y1={5} x2={5} y2={-5} className="stroke-fg" strokeWidth={1.5} />
         </g>
       ) : null}
-      <text x={(x1 + x2) / 2} y={row.y + 14} textAnchor="middle" className="fill-fg text-[11px]">
+      <text x={(x1 + x2) / 2} y={row.y + 14} textAnchor="middle" className="fill-fg text-small">
         {row.number != null ? `${row.number}. ` : ""}
         {participantName(participants, message.from)} {arrowGlyph(kind)} {participantName(participants, message.to)}{" "}
         {message.text.replace(/\n/g, " ")}
