@@ -17,6 +17,7 @@ import pytest
 from app.models import Credential, DeploymentConfig, Organization, Project
 from app.security import secrets
 from app.services import platform as platform_svc
+from app.services import setup as setup_svc
 
 
 @pytest.fixture()
@@ -116,6 +117,25 @@ def test_the_project_pointer_wins_when_no_legacy_blob_exists(db, project):
     assert resolved.source == "project"
     assert resolved.credential_id == "cred_p"
     assert resolved.model == "claude-project"
+
+
+def test_offline_overrides_an_existing_pointer_until_the_next_credential_choice(db, project):
+    cred = _credential(db, "cred_p")
+    platform_svc.set_project_credential(db, project.id, credential_id=cred.id)
+    setup_svc.confirm(db, project.id, "workspace")
+    setup_svc.confirm(db, project.id, "offline")
+
+    resolved = platform_svc.resolve_chat(db, project.id)
+    assert (resolved.source, resolved.provider_id) == ("offline", "stub")
+    assert not resolved.credential_id
+
+    platform_svc.set_project_credential(db, project.id, model_override="claude-project")
+    assert platform_svc.resolve_chat(db, project.id).source == "offline"
+
+    platform_svc.set_project_credential(db, project.id, credential_id=cred.id)
+    assert platform_svc.resolve_chat(db, project.id).credential_id == cred.id
+    assert project.setup_decisions["workspace_confirmed_at"]
+    assert not project.setup_decisions["offline"]
 
 
 def test_the_deployment_default_catches_a_project_with_no_pointer(db, project):

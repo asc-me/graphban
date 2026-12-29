@@ -33,6 +33,7 @@ from app.models import Credential, DeploymentConfig, LlmCallSpan, Organization, 
 from app.services import insights as insights_svc
 from app.services import memory as mem_svc
 from app.services import platform as platform_svc
+from app.services import setup as setup_svc
 from tests import attest
 from tests.stubserver import StubServer
 
@@ -502,6 +503,26 @@ def test_extraction_uses_the_scope_default_when_the_project_has_no_credential(cl
     assert len(spans) == 1
     assert (spans[0].provider, spans[0].model) == ("ollama", "mistral-small3.1:24b")
     assert spans[0].feature == "lessons.extract"
+
+
+def test_offline_project_closes_on_the_stub_even_with_an_openai_default(client, auth, db):
+    pid = _proj(client, auth, "ExtractExplicitOffline")
+    httpd, hd = _openai_endpoint()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        db.add(Credential(id="cred_3309_openai", kind="openai", base_url=url,
+                          model="gpt-4.1", label="default", state="valid"))
+        db.add(DeploymentConfig(scope="", default_credential_id="cred_3309_openai"))
+        setup_svc.confirm(db, pid, "offline")
+
+        _close_item(client, auth, pid)
+
+        assert hd.requests == []
+    finally:
+        httpd.server_close()
+
+    assert platform_svc.resolve_chat(db, pid).provider_id == "stub"
+    assert [span.provider for span in _extract_spans(pid)] == ["stub"]
 
 
 def test_a_project_with_nothing_configured_stays_on_the_stub(client, auth, db):
