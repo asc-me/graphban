@@ -40,7 +40,6 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, graphban-ci]
     outputs:
-      pnpm_probe_start: ${{ steps.pnpm_probe.outputs.start }}
       backend: ${{ steps.filter.outputs.backend }}
       frontend: ${{ steps.filter.outputs.frontend }}
       fleet: ${{ steps.filter.outputs.fleet }}
@@ -187,9 +186,6 @@ jobs:
               - '.claude/skills/**'
               - '.grok/skills/**'
               - '.agents/skills/**'
-      - id: pnpm_probe
-        if: github.event_name == 'pull_request' && github.head_ref == 'gb/line-ef4a71665dd1c9af50f0df496cc867e8-17'
-        run: echo "start=$(($(date +%s) + 30))" >> "$GITHUB_OUTPUT"
 
   # Both refusal counts must not go up (GRPH-1158). Pure AST scan, no install needed.
   refusal-ratchet:
@@ -1196,38 +1192,6 @@ jobs:
             --title "$PR_TITLE" \
             --body "$PR_BODY"
 
-  # GRPH-3313 acceptance only. Four jobs across three CI hosts give two runners on
-  # one host. Start the same setup step together, then check pnpm and its store.
-  pnpm-probe:
-    name: pnpm setup overlap (${{ matrix.slot }})
-    needs: changes
-    if: github.event_name == 'pull_request' && github.head_ref == 'gb/line-ef4a71665dd1c9af50f0df496cc867e8-17' && needs.changes.outputs.pnpm_probe_start != ''
-    runs-on: [self-hosted, graphban-ci]
-    timeout-minutes: 3
-    strategy:
-      fail-fast: false
-      matrix:
-        slot: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Per-runner pnpm store
-        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TOOL_CACHE/pnpm-store" >> "$GITHUB_ENV"
-      - name: Align the setup starts
-        env:
-          START: ${{ needs.changes.outputs.pnpm_probe_start }}
-        run: |
-          echo "Runner $RUNNER_NAME on $(hostname)"
-          delay=$((START - $(date +%s)))
-          if (( delay > 0 )); then sleep "$delay"; fi
-      - uses: pnpm/action-setup@v4
-        with:
-          package_json_file: web/package.json
-          dest: ${{ runner.temp }}/setup-pnpm
-      - name: Check pnpm after both setups
-        run: |
-          pnpm --version
-          test "$(pnpm config get store-dir)" = "$RUNNER_TOOL_CACHE/pnpm-store"
-
   # A single required check, so branch protection has one name to point at whatever the
   # filters decided to run. Without it a skipped job reads as "pending" forever on a
   # protected branch — the filter would look like it had wedged CI rather than saved time.
@@ -1240,7 +1204,7 @@ jobs:
     # Every job defined above must appear here. A job that runs but is not needed by this
     # gate is worse than no job: it burns the minutes and reports nowhere.
     # `test_ci_gate_covers_every_job` in the backend suite is what enforces that.
-    needs: [changes, refusal-ratchet, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, frontend, fleet, fleet-instructions, cli-tests, windows-fleet, windows-cli, windows-shard-check, pnpm-probe]
+    needs: [changes, refusal-ratchet, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, frontend, fleet, fleet-instructions, cli-tests, windows-fleet, windows-cli, windows-shard-check]
     # `always()` so a failed/skipped suite still runs the gate (otherwise a broken
     # filter looks like a green PR). Fork PRs are excluded: this job talks to the
     # LAN ledger on ubuntu-srv, and a public repo must not run untrusted checkout
