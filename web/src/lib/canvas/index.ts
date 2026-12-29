@@ -43,10 +43,12 @@ export {
   type ChangedConnection,
 } from "./compare";
 export {
+  decodeSequenceText,
   readSequenceDiagram,
   sequenceFailures,
   sequenceUnreadableReason,
   visibleSequence,
+  type SequenceAutonumber,
   type SequenceBlock,
   type SequenceBranch,
   type SequenceDiagram,

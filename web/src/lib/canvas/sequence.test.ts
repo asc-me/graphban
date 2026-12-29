@@ -138,6 +138,58 @@ describe("GRPH-3254 read a sequence diagram", () => {
     const unknown = ["sequenceDiagram", "  A->>B: hi", "  magic off"].join("\n");
     expect(sequenceUnreadableReason(unknown)).toBe("the canvas cannot read line 3: magic off");
     expect(sequenceUnreadableReason(AUTH)).toBeNull();
+    const unquoted = ["sequenceDiagram", "  A->>B: hi", "  %% section Sign in"].join("\n");
+    expect(readSequenceDiagram(unquoted)).toBeNull();
+    expect(sequenceUnreadableReason(unquoted)).toBe(
+      "line 3: could not read the line: %% section Sign in",
+    );
+    const nested = [
+      "sequenceDiagram",
+      "  alt ok",
+      '    %% section "Inside"',
+      "    A->>B: hi",
+      "  end",
+    ].join("\n");
+    expect(sequenceUnreadableReason(nested)).toBe("line 3: a %% section line sits inside a block");
+  });
+
+  it("decodes breaks and entity codes, and reads title and autonumber", () => {
+    const diagram = readSequenceDiagram(
+      [
+        "sequenceDiagram",
+        "  title Sign in",
+        "  autonumber 10 5",
+        "  A->>B: hello<br/>#35;1",
+      ].join("\n"),
+    )!;
+    expect(diagram.title).toBe("Sign in");
+    expect(diagram.autonumber).toEqual({ start: 10, step: 5 });
+    const message = diagram.sections[0].items[0];
+    expect(message.kind).toBe("message");
+    if (message.kind !== "message") return;
+    expect(message.text).toBe("hello\n#1");
+  });
+
+  it("gives distinct names when two alts share a label and an else label", () => {
+    const diagram = readSequenceDiagram(
+      [
+        "sequenceDiagram",
+        "  A->>B: one",
+        "  alt a",
+        "    B-->>A: ok",
+        "  else no",
+        "    B-->>A: denied",
+        "  end",
+        "  alt a",
+        "    B-->>A: ok",
+        "  else no",
+        "    B-->>A: denied",
+        "  end",
+      ].join("\n"),
+    )!;
+    const names = sequenceFailures(diagram).map((f) => f.name);
+    expect(names).toHaveLength(2);
+    expect(names[0]).not.toBe(names[1]);
   });
 
   it("blanks front matter and keeps line numbers", () => {

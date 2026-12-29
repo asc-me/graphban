@@ -93,14 +93,16 @@ describe("GRPH-3254 sections that fold", () => {
     const section = screen.getByTestId("sequence-section-s0");
     fireEvent.click(screen.getByTestId("sequence-fold-s0"));
     expect(section.textContent).not.toContain("POST /login");
+    expect(screen.getByTestId("sequence-reader").textContent).not.toContain("POST /login");
     expect(screen.getByTestId("sequence-fold-s0")).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(screen.getByTestId("sequence-fold-s0"));
     expect(section.textContent).toContain("POST /login");
 
     fireEvent.click(screen.getByTestId("sequence-fold-b1"));
-    expect(screen.getByTestId("sequence-block-b1").textContent).not.toContain("POST /refresh");
+    expect(screen.getByTestId("sequence-reader").textContent).not.toContain("POST /refresh");
+    expect(screen.getByTestId("sequence-fold-b1")).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(screen.getByTestId("sequence-fold-b1"));
-    expect(screen.getByTestId("sequence-block-b1").textContent).toContain("POST /refresh");
+    expect(screen.getByTestId("sequence-reader").textContent).toContain("POST /refresh");
   });
 
   it("starts again at every path when the diagram changes", () => {
@@ -140,5 +142,93 @@ describe("GRPH-3254 reading surface", () => {
     )!;
     render(<SequenceReader diagram={diagram} />);
     expect(screen.getByTestId("sequence-note").textContent).toContain("Checks the password");
+  });
+});
+
+describe("GRPH-3254 bounce: the drawing keeps the picture and the meaning", () => {
+  it("draws lifelines and arrows, and tells a reply, a lost message and a two-way message apart", () => {
+    const diagram = readSequenceDiagram(
+      [
+        "sequenceDiagram",
+        "  participant B as Browser",
+        "  participant API",
+        "  B->>API: POST /login",
+        "  API-->>B: 200 session",
+        "  API-xB: lost",
+        "  B<<->>API: ping",
+      ].join("\n"),
+    )!;
+    render(<SequenceReader diagram={diagram} />);
+    expect(screen.getByTestId("sequence-picture")).toBeTruthy();
+    expect(screen.getAllByTestId("sequence-lifeline")).toHaveLength(2);
+    expect(screen.getAllByTestId("sequence-arrow").length).toBeGreaterThanOrEqual(4);
+    const kinds = [...screen.getByTestId("sequence-picture").querySelectorAll("[data-testid='sequence-message']")].map(
+      (el) => el.getAttribute("data-arrow-kind"),
+    );
+    expect(kinds).toEqual(["request", "reply", "lost", "two-way"]);
+    expect(screen.getByTestId("sequence-lost")).toBeTruthy();
+    const twoWay = screen.getByTestId("sequence-picture").querySelector("[data-arrow-kind='two-way'] line")!;
+    expect(twoWay.getAttribute("marker-start") || twoWay.getAttribute("markerStart")).toBeTruthy();
+  });
+
+  it("shows participant names, decoded breaks and entity codes, and draws title and autonumber", () => {
+    const diagram = readSequenceDiagram(
+      [
+        "sequenceDiagram",
+        "  title Sign in",
+        "  autonumber",
+        "  participant B as Browser",
+        "  participant API",
+        "  B->>API: POST /login<br/>#35;1",
+      ].join("\n"),
+    )!;
+    render(<SequenceReader diagram={diagram} />);
+    expect(screen.getByTestId("sequence-title").textContent).toBe("Sign in");
+    expect(screen.getAllByTestId("sequence-participant").map((el) => el.getAttribute("data-label"))).toEqual([
+      "Browser",
+      "API",
+    ]);
+    const message = screen.getByTestId("sequence-message");
+    expect(message.textContent).toContain("Browser");
+    expect(message.textContent).toContain("API");
+    expect(message.textContent).toContain("POST /login");
+    expect(message.textContent).toContain("#1");
+    expect(message.textContent).not.toContain("#35;");
+    expect(message.textContent).not.toContain("<br/>");
+    expect(message.textContent).toContain("1.");
+  });
+
+  it("gives distinct Show names when two alts share a label and an else label", () => {
+    const diagram = readSequenceDiagram(
+      [
+        "sequenceDiagram",
+        "  A->>B: one",
+        "  alt a",
+        "    B-->>A: ok",
+        "  else no",
+        "    B-->>A: denied",
+        "  end",
+        "  alt a",
+        "    B-->>A: ok",
+        "  else no",
+        "    B-->>A: denied",
+        "  end",
+      ].join("\n"),
+    )!;
+    render(<SequenceReader diagram={diagram} />);
+    const select = screen.getByLabelText("Show") as HTMLSelectElement;
+    const names = [...select.options].map((o) => o.textContent).slice(2);
+    expect(names).toHaveLength(2);
+    expect(names[0]).not.toBe(names[1]);
+  });
+
+  it("keeps folds reachable by keyboard and does not grow a sideways page scroll", () => {
+    render(<SequenceReader diagram={readSequenceDiagram(AUTH)!} />);
+    const fold = screen.getByTestId("sequence-fold-s0");
+    fold.focus();
+    expect(document.activeElement).toBe(fold);
+    const root = screen.getByTestId("sequence-reader");
+    expect(root.className).toContain("min-w-0");
+    expect(root.className).toContain("overflow-x-hidden");
   });
 });

@@ -50,9 +50,16 @@ export interface SequenceSection {
   items: SequenceItem[];
 }
 
+export interface SequenceAutonumber {
+  start: number;
+  step: number;
+}
+
 export interface SequenceDiagram {
   participants: SequenceParticipant[];
   sections: SequenceSection[];
+  title: string | null;
+  autonumber: SequenceAutonumber | null;
 }
 
 export interface SequenceFailure {
@@ -71,6 +78,8 @@ export type SequenceShow =
 export interface VisibleSequence {
   participants: SequenceParticipant[];
   sections: SequenceSection[];
+  title: string | null;
+  autonumber: SequenceAutonumber | null;
   /** True when a failure was chosen: the request stops at the end of its branch. */
   stops: boolean;
 }
@@ -81,8 +90,26 @@ const PARTICIPANT = /^(participant|actor)\s+([A-Za-z_][\w-]*)(?:\s+as\s+(\S.*))?
 const MESSAGE =
   /^([A-Za-z_][\w-]*?)\s*(<<-->>|<<->>|-->>|->>|-->|->|--x|-x|--\)|-\))\s*[+-]?([A-Za-z_][\w-]*)\s*:\s*(.*)$/;
 const NOTE = /^Note\s+(over\s+[^:]+|left of\s+[^:]+|right of\s+[^:]+)\s*:\s*(.*)$/i;
-const SKIP = /^(?:autonumber|activate|deactivate|title|accTitle|accDescr|links)\b/;
+const TITLE = /^title\s*:?\s+(\S.*)$/;
+const AUTONUMBER = /^autonumber(?:\s+(\d+)(?:\s+(\d+))?)?\s*$/;
+const SKIP = /^(?:activate|deactivate|accTitle|accDescr|links)\b/;
 const BLOCK_OPEN = /^(alt|opt|loop)\s+(.+)$/;
+const SECTION_WORD = /^section\b/;
+
+/** Mermaid writes `#35;` for `#` and `<br/>` for a line break. Show the character, not the code. */
+export function decodeSequenceText(text: string): string {
+  return text
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n)));
+}
+
+function stripQuotes(label: string): string {
+  const trimmed = label.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
 const ELSE_LINE = /^else\s*(.*)$/;
 const UNSUPPORTED_BLOCK = /^(par|and|critical|option|break|rect|box)\b/;
 
@@ -106,6 +133,8 @@ function parseSequence(source: string): ParsedSequence {
   let blockCount = 0;
   const stack: SequenceBlock[] = [];
   let problem: string | null = null;
+  let title: string | null = null;
+  let autonumber: SequenceAutonumber | null = null;
 
   const participant = (id: string, label: string | null, actor: boolean): void => {
     const existing = participants.find((p) => p.id === id);
@@ -135,17 +164,26 @@ function parseSequence(source: string): ParsedSequence {
     const text = lines[n].trim();
     if (text === "") continue;
     if (text.startsWith("%%")) {
-      const named = SECTION_LINE.exec(text.slice(2).trim());
-      // A section names a stretch of the top level; inside a block the line stays a comment.
-      if (named && stack.length === 0) {
-        section = { id: `s${sectionCount++}`, name: named[1], items: [] };
+      const rest = text.slice(2).trim();
+      if (SECTION_WORD.test(rest)) {
+        const named = SECTION_LINE.exec(rest);
+        if (!named) {
+          fail(`line ${n + 1}: could not read the line: ${text}`);
+          continue;
+        }
+        if (stack.length > 0) {
+          fail(`line ${n + 1}: a %% section line sits inside a block`);
+          continue;
+        }
+        section = { id: `s${sectionCount++}`, name: decodeSequenceText(named[1]), items: [] };
         sections.push(section);
       }
       continue;
     }
     const declared = PARTICIPANT.exec(text);
     if (declared) {
-      participant(declared[2], declared[3]?.trim() ?? null, declared[1] === "actor");
+      const raw = declared[3] ? decodeSequenceText(stripQuotes(declared[3])) : null;
+      participant(declared[2], raw, declared[1] === "actor");
       continue;
     }
     const message = MESSAGE.exec(text);
@@ -157,20 +195,33 @@ function parseSequence(source: string): ParsedSequence {
         from: message[1],
         to: message[3],
         arrow: message[2],
-        text: message[4].trim(),
+        text: decodeSequenceText(message[4].trim()),
       });
       continue;
     }
     const note = NOTE.exec(text);
     if (note) {
-      here().push({ kind: "note", place: note[1].trim(), text: note[2].trim() });
+      here().push({ kind: "note", place: note[1].trim(), text: decodeSequenceText(note[2].trim()) });
+      continue;
+    }
+    const titled = TITLE.exec(text);
+    if (titled) {
+      title = decodeSequenceText(titled[1].trim());
+      continue;
+    }
+    const numbered = AUTONUMBER.exec(text);
+    if (numbered) {
+      autonumber = {
+        start: numbered[1] ? Number(numbered[1]) : 1,
+        step: numbered[2] ? Number(numbered[2]) : 1,
+      };
       continue;
     }
     if (SKIP.test(text)) continue;
     const opened = BLOCK_OPEN.exec(text);
     if (opened) {
       const blockKind = opened[1] as "alt" | "opt" | "loop";
-      const label = opened[2].trim();
+      const label = decodeSequenceText(opened[2].trim());
       const block: SequenceBlock = {
         kind: "block",
         id: `b${blockCount++}`,
@@ -189,7 +240,7 @@ function parseSequence(source: string): ParsedSequence {
         fail(`line ${n + 1}: else outside an alt block`);
         continue;
       }
-      top.branches.push({ label: otherwise[1].trim(), items: [] });
+      top.branches.push({ label: decodeSequenceText(otherwise[1].trim()), items: [] });
       continue;
     }
     if (text === "end") {
@@ -206,7 +257,7 @@ function parseSequence(source: string): ParsedSequence {
   }
   if (problem === null && stack.length > 0) problem = "a block is not closed with end";
   if (problem !== null) return { isSequence: true, diagram: null, problem };
-  return { isSequence: true, diagram: { participants, sections }, problem: null };
+  return { isSequence: true, diagram: { participants, sections, title, autonumber }, problem: null };
 }
 
 /** Parse a sequenceDiagram body. Returns null when the text is not one, or cannot be read yet. */
@@ -233,7 +284,7 @@ function walkBlocks(items: SequenceItem[], visit: (block: SequenceBlock) => void
 
 /** Every else branch of every alt, in the order the text writes them, with a unique name. */
 export function sequenceFailures(diagram: SequenceDiagram): SequenceFailure[] {
-  const out: (SequenceFailure & { blockLabel: string })[] = [];
+  const out: (SequenceFailure & { blockLabel: string; sectionName: string | null })[] = [];
   for (const section of diagram.sections) {
     walkBlocks(section.items, (block) => {
       if (block.blockKind !== "alt") return;
@@ -244,17 +295,40 @@ export function sequenceFailures(diagram: SequenceDiagram): SequenceFailure[] {
           branchIndex: i,
           name: block.branches[i].label || `else ${i}`,
           blockLabel: block.label,
+          sectionName: section.name,
         });
       }
     });
   }
-  const counts = new Map<string, number>();
-  for (const failure of out) counts.set(failure.name, (counts.get(failure.name) ?? 0) + 1);
-  return out.map(({ blockLabel, ...failure }) => {
-    if ((counts.get(failure.name) ?? 0) <= 1) return failure;
-    const qualified = blockLabel ? `${blockLabel} — ${failure.name}` : `${failure.name} (${failure.blockId})`;
-    return { ...failure, name: qualified };
-  });
+  const colliding = (names: string[]): boolean => new Set(names).size !== names.length;
+  let names = out.map((failure) => failure.name);
+  if (colliding(names)) {
+    names = out.map((failure) =>
+      failure.blockLabel ? `${failure.blockLabel} — ${failure.name}` : `${failure.name} (${failure.blockId})`,
+    );
+  }
+  if (colliding(names)) {
+    names = out.map((failure, i) =>
+      failure.sectionName ? `${failure.sectionName} — ${names[i]}` : names[i],
+    );
+  }
+  if (colliding(names)) {
+    const seen = new Map<string, number>();
+    const total = new Map<string, number>();
+    for (const name of names) total.set(name, (total.get(name) ?? 0) + 1);
+    names = names.map((name) => {
+      if ((total.get(name) ?? 0) <= 1) return name;
+      const n = (seen.get(name) ?? 0) + 1;
+      seen.set(name, n);
+      return `${name} (${n})`;
+    });
+  }
+  return out.map((failure, i) => ({
+    id: failure.id,
+    blockId: failure.blockId,
+    branchIndex: failure.branchIndex,
+    name: names[i],
+  }));
 }
 
 function containsBlock(items: SequenceItem[], id: string): boolean {
@@ -286,12 +360,17 @@ function blockParents(diagram: SequenceDiagram): Map<string, string | null> {
  * step after the failure branch are hidden.
  */
 export function visibleSequence(diagram: SequenceDiagram, show: SequenceShow): VisibleSequence {
+  const shown = {
+    participants: diagram.participants,
+    title: diagram.title,
+    autonumber: diagram.autonumber,
+  };
   if (show.kind === "all") {
-    return { participants: diagram.participants, sections: diagram.sections, stops: false };
+    return { ...shown, sections: diagram.sections, stops: false };
   }
   const failure = show.kind === "failure" ? sequenceFailures(diagram).find((f) => f.id === show.id) : undefined;
   if (show.kind === "failure" && !failure) {
-    return { participants: diagram.participants, sections: diagram.sections, stops: false };
+    return { ...shown, sections: diagram.sections, stops: false };
   }
   const parents = blockParents(diagram);
   const isAncestor = (ancestor: string, id: string): boolean => {
@@ -346,5 +425,5 @@ export function visibleSequence(diagram: SequenceDiagram, show: SequenceShow): V
     if (state.stopped) break;
     sections.push({ ...section, items: filterItems(section.items, failure ? "failure" : "working") });
   }
-  return { participants: diagram.participants, sections, stops: state.stopped };
+  return { ...shown, sections, stops: state.stopped };
 }
