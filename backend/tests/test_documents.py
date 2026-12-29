@@ -1863,6 +1863,106 @@ def test_an_idea_under_another_prd_s_newer_draft_is_still_edited_and_linked_as_t
         _idea(db, pid, "## Flow\nno idea here")
 
 
+# ---- GRPH-3262 (PRD-156): the type tag must fit the drawing to link as a spec ----
+
+
+def _mm(inner):
+    return "```mermaid\n" + inner + "```\n"
+
+
+_FLOW = "flowchart LR\n  A-->B\n"
+_MINDMAP = "mindmap\n  root((x))\n"
+
+
+def test_a_mixed_document_is_refused_a_link_and_links_once_the_mind_map_is_removed(db, pid):
+    """Acceptance: a flowchart tagged User flow plus a mind map is refused a link; the
+    flowchart alone links once the mind map is moved out."""
+    mixed = "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW) + _mm(_MINDMAP)
+    _idea(db, pid, mixed)
+    prd = prd_svc.create_prd(db, title="Mixed spec", project_id=pid, body=BODY)
+    with pytest.raises(errors.Validation, match="mind map"):
+        docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    # The refusal left the idea an idea: nothing was adopted.
+    assert all(r.status == docs.IDEA for r in _history(db, pid, "auth-flow"))
+
+    _idea(db, pid, "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW))
+    linked = docs.link_spec(db, project_id=pid, slug="auth-flow", prd_id=prd.id)
+    assert linked["status"] == docs.DRAFT and linked["prd_id"] == prd.id
+
+
+def test_the_same_flowchart_links_only_with_a_spec_type_tag(db, pid):
+    """Acceptance: no tag, Freeform and an unknown tag are each refused a link; User flow
+    is accepted. A missing tag is never a spec type."""
+    prd = prd_svc.create_prd(db, title="Tag gate", project_id=pid, body=BODY)
+    for inner in (_FLOW, "%% type: freeform\n" + _FLOW, "%% type: bogus\n" + _FLOW):
+        _idea(db, pid, "## Flow\n" + _mm(inner), slug="gate")
+        with pytest.raises(errors.Validation):
+            docs.link_spec(db, project_id=pid, slug="gate", prd_id=prd.id)
+    _idea(db, pid, "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW), slug="gate")
+    linked = docs.link_spec(db, project_id=pid, slug="gate", prd_id=prd.id)
+    assert linked["status"] == docs.DRAFT and linked["prd_id"] == prd.id
+
+
+def test_put_draft_refuses_an_idea_only_body(db, pid):
+    """The draft write is gated too: a mind-map body cannot start a spec from a PRD."""
+    prd = prd_svc.create_prd(db, title="Draft gate", project_id=pid, body=BODY)
+    with pytest.raises(errors.Validation, match="mind map"):
+        docs.put_document(db, project_id=pid, kind="system_spec",
+                          body="## Flow\n" + _mm(_MINDMAP), title="Mind", slug="draft-gate",
+                          prd_id=prd.id, created_by=PERSON)
+    ok = docs.put_document(db, project_id=pid, kind="system_spec",
+                           body="## Flow\n" + _mm("%% type: user-flow\n" + _FLOW),
+                           title="Flow", slug="draft-gate", prd_id=prd.id, created_by=PERSON)
+    assert ok["status"] == docs.DRAFT
+
+
+def test_a_linked_draft_saved_with_a_mind_map_is_stored_and_stays_a_draft(db, pid):
+    """P156: a mind map added to a linked draft holds the grill until it is removed —
+    the save is stored as the next minor version, not refused. So is a tag changed to
+    Freeform until it is changed back."""
+    prd = prd_svc.create_prd(db, title="Linked saves", project_id=pid, body=BODY)
+    flow = "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW)
+    linked = docs.put_document(db, project_id=pid, kind="system_spec", body=flow,
+                               title="Flow", slug="linked-saves", prd_id=prd.id,
+                               created_by=PERSON)
+    assert linked["status"] == docs.DRAFT and linked["spec_version"] == "0.1"
+    saved = docs.put_document(db, project_id=pid, kind="system_spec",
+                              body=flow + _mm(_MINDMAP), title="Flow", slug="linked-saves",
+                              prd_id=prd.id, created_by=PERSON, base=linked["spec_version"])
+    assert saved["status"] == docs.DRAFT and saved["prd_id"] == prd.id
+    assert saved["spec_version"] == "0.2" and saved["version"] == linked["version"] + 1
+    assert "mindmap" in docs.body_text(_history(db, pid, "linked-saves")[-1])
+    retagged = docs.put_document(db, project_id=pid, kind="system_spec",
+                                 body="## Flow\n" + _mm("%% type: freeform\n" + _FLOW),
+                                 title="Flow", slug="linked-saves", prd_id=prd.id,
+                                 created_by=PERSON, base=saved["spec_version"])
+    assert retagged["status"] == docs.DRAFT and retagged["spec_version"] == "0.3"
+
+
+def test_one_call_links_a_spec_when_the_save_removes_the_idea_only_block(db, pid):
+    """The gate checks the text that will become the draft, not the idea's old text:
+    an idea holding a mind map links in the same call that saves a body without it."""
+    prd = prd_svc.create_prd(db, title="One call", project_id=pid, body=BODY)
+    mixed = "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW) + _mm(_MINDMAP)
+    idea = _idea(db, pid, mixed, slug="one-call")
+    clean = "## Flow\n" + _mm("%% type: user-flow\n" + _FLOW)
+    linked = docs.put_document(db, project_id=pid, kind="system_spec", body=clean,
+                               title="Auth flow", slug="one-call", prd_id=prd.id,
+                               created_by=PERSON, base=idea["spec_version"])
+    assert linked["status"] == docs.DRAFT and linked["prd_id"] == prd.id
+    rows = _history(db, pid, "one-call")
+    assert all(r.status == docs.DRAFT and r.prd_id == prd.id for r in rows)
+    assert "mindmap" not in docs.body_text(rows[-1])
+    # The same call with the mind map still in the body is refused: the gate reads the
+    # text being saved, and nothing is adopted.
+    _idea(db, pid, mixed, slug="one-call-bad")
+    with pytest.raises(errors.Validation, match="mind map"):
+        docs.put_document(db, project_id=pid, kind="system_spec", body=mixed,
+                          title="Auth flow", slug="one-call-bad", prd_id=prd.id,
+                          created_by=PERSON)
+    assert all(r.status == docs.IDEA for r in _history(db, pid, "one-call-bad"))
+
+
 # ---- GRPH-3293: unlink is reachable — a REST route and put_document unlink=true ----
 
 
