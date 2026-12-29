@@ -4,6 +4,7 @@ import {
   canvasUnchanged,
   closedGroupOfStep,
   compareCanvas,
+  connectionInFlow,
   drawnInFlow,
   flowIds,
   groupsAround,
@@ -897,7 +898,7 @@ export function DiagramCanvas({
               );
             })}
           {layout.connections.map((edge, i) => {
-            const faded = Boolean(inFlow && (dimmed(edge.from) || dimmed(edge.to)));
+            const faded = Boolean(flow && !connectionInFlow(diagram, flow, edge.from, edge.to, closed));
             const onStep = Boolean(
               step &&
                 ((representative(diagram, step.from, closed) === edge.from &&

@@ -165,6 +165,94 @@ describe("GRPH-3239 follow a flow", () => {
   });
 });
 
+describe("GRPH-3308 connections a flow does not use", () => {
+  const REPORTED = [
+    "flowchart LR",
+    "  run[Run]",
+    "  line[Line]",
+    "  build[Build]",
+    "  product[Product]",
+    "  checker[Checker]",
+    "  run --> line",
+    "  build --> line",
+    "  build --> product",
+    "  checker --> product",
+    "  checker -->|expectations and results| run",
+    '  %% flow "A difference that needs code"',
+    "  %%   1. run > line: Run to line",
+    "  %%   2. build > line: Build to line",
+    "  %%   3. build > product: Build to product",
+    "  %%   4. checker > product: Checker to product",
+  ].join("\n");
+
+  const connection = (from: string, to: string) =>
+    screen
+      .getByTestId("diagram-canvas")
+      .querySelector(`[data-canvas-connection][data-from="${from}"][data-to="${to}"]`);
+
+  it("dims a connection no step uses even when both its boxes are in the flow", () => {
+    render(<DiagramCanvas source={REPORTED} />);
+    fireEvent.change(screen.getByLabelText("Follow a flow"), {
+      target: { value: "A difference that needs code" },
+    });
+    const canvas = screen.getByTestId("diagram-canvas");
+    expect(canvas.querySelector('[data-canvas-box="checker"]')).not.toHaveAttribute("data-dimmed");
+    expect(canvas.querySelector('[data-canvas-box="run"]')).not.toHaveAttribute("data-dimmed");
+    expect(connection("checker", "run")).toHaveAttribute("data-dimmed", "true");
+    for (const [from, to] of [
+      ["run", "line"],
+      ["build", "line"],
+      ["build", "product"],
+      ["checker", "product"],
+    ]) {
+      expect(connection(from, to)).not.toHaveAttribute("data-dimmed");
+    }
+  });
+
+  it("keeps only the direction a step uses bright when two boxes point at each other", () => {
+    render(
+      <DiagramCanvas
+        source={["flowchart LR", "  a --> b", "  b --> a", '  %% flow "One way"', "  %%   1. a > b: Forward"].join("\n")}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Follow a flow"), { target: { value: "One way" } });
+    expect(connection("a", "b")).not.toHaveAttribute("data-dimmed");
+    expect(connection("b", "a")).toHaveAttribute("data-dimmed", "true");
+  });
+
+  it("keeps the joined connection bright for a step whose ends sit in closed groups", () => {
+    render(
+      <DiagramCanvas
+        source={[
+          "flowchart LR",
+          '  subgraph one["One"]',
+          "    a1[A1]",
+          "    a2[A2]",
+          "  end",
+          '  subgraph two["Two"]',
+          "    b1[B1]",
+          "    b2[B2]",
+          "  end",
+          "  a1 --> b1",
+          "  a2 --> b2",
+          '  %% flow "Cross"',
+          "  %%   1. a1 > b1: Used",
+        ].join("\n")}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Follow a flow"), { target: { value: "Cross" } });
+    expect(connection("a1", "b1")).not.toHaveAttribute("data-dimmed");
+    expect(connection("a2", "b2")).toHaveAttribute("data-dimmed", "true");
+    fireEvent.click(screen.getByText("One"));
+    expect(connection("one", "b1")).not.toHaveAttribute("data-dimmed");
+    expect(connection("one", "b2")).toHaveAttribute("data-dimmed", "true");
+    fireEvent.click(screen.getByText("Two"));
+    const joined = connection("one", "two");
+    expect(joined).toHaveAttribute("data-joined", "2");
+    expect(joined).not.toHaveAttribute("data-dimmed");
+  });
+});
+
 const NESTED = [
   "flowchart TD",
   '  subgraph outer["Outer"]',

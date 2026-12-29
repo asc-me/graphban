@@ -11,6 +11,7 @@ export {
 } from "./read";
 export {
   closedGroupOfStep,
+  connectionInFlow,
   drawnInFlow,
   flowIds,
   numbersOnDrawn,
