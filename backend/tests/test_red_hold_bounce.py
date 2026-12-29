@@ -136,12 +136,21 @@ class _Box:
         self.review, self.merge = until_review, until_merge
         self.client, self.key, self.repo = client, key, repo
         self.reruns: list = []
+        # Job ids are stable within an attempt; a rerun GitHub took opens a new attempt
+        # that lists the job under a fresh id (GRPH-3333). new_attempt() models that
+        # finished rerun, so its red is "red again", not the old attempt still listed.
+        self.job_id = 7
         monkeypatch.setattr(propose, "_gh", self._gh)
-        monkeypatch.setattr(propose, "_pr_view", lambda *a, **k: self._done(json.dumps({
-            "statusCheckRollup": [{
-                "name": "backend", "workflowName": "CI", "conclusion": "CANCELLED",
-                "detailsUrl": "https://github.com/o/r/actions/runs/9/job/7"}]})))
+        monkeypatch.setattr(propose, "_pr_view", self._pr_view)
         monkeypatch.setattr(until_merge, "ci_verdict", lambda *a: ("red", NEW, "backend"))
+
+    def new_attempt(self):
+        self.job_id += 1
+
+    def _pr_view(self, *a, **k):
+        return self._done(json.dumps({"statusCheckRollup": [{
+            "name": "backend", "workflowName": "CI", "conclusion": "CANCELLED",
+            "detailsUrl": f"https://github.com/o/r/actions/runs/9/job/{self.job_id}"}]}))
 
     @staticmethod
     def _done(out: str) -> subprocess.CompletedProcess:
@@ -190,7 +199,15 @@ def test_a_held_head_whose_jobs_were_only_killed_gets_its_one_rerun_then_goes_ba
     assert box.review.review_held_for_rerun(box.row(item))  # the rerun's note does not lose it
     assert not _ok(_mcp(client, key, "claim_review", {"agent_id": r3}))["claimed"]
 
-    # Red again at the same head: back to its author, and not rerun a second time.
+    # GRPH-3333: a pass that still reads the old attempt's killed job (the same job id the
+    # rerun asked for) waits — it is not a second red, and it does not rerun again.
+    assert box.drain(item, planner) == ([], [item], [])
+    assert len(box.reruns) == 1
+    assert _stored(db, item).status == "review"
+
+    # The rerun's own attempt finished red under a new job id: back to its author,
+    # and not rerun a second time.
+    box.new_attempt()
     _red_with(client, key, item, NEW, KILLED)
     assert box.drain(item, planner) == ([], [], [item])
     assert len(box.reruns) == 1
@@ -237,6 +254,13 @@ def test_a_saved_pass_whose_ci_was_only_killed_gets_its_one_rerun_then_goes_back
     assert box.drain(item, planner) == ([], [item], [])
     assert len(box.reruns) == 1
 
+    # GRPH-3333: while the check list still shows the job id the rerun asked for, that is
+    # the old attempt — the head waits, it is not a second red.
+    assert box.drain(item, planner) == ([], [item], [])
+    assert len(box.reruns) == 1
+
+    # The rerun's own attempt finished red under a new job id.
+    box.new_attempt()
     _red_with(client, key, item, NEW, KILLED)
     assert box.drain(item, planner) == ([], [], [item])
     assert len(box.reruns) == 1
