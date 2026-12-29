@@ -2134,3 +2134,66 @@ def test_unknown_identity_keeps_the_tree_and_record_and_says_why(
             recovered.notes
     finally:
         _stop_leftovers(child, helper)
+
+
+@posix_only
+def test_a_timezone_change_does_not_read_a_live_rc23_child_as_a_reused_pid(
+    git_repo: Path, tmp_path: Path, state: Path, monkeypatch,
+):
+    """GRPH-3302 bounce. An rc23 roster has an untagged start time and no marker. `ps lstart`
+    renders in the reader's timezone, so the same live child reads as a different token when
+    TZ changes between the roster write and recover. An empty environment is also expected:
+    rc23 never wrote a marker. Neither is proof the pid was reused. The tree and the record
+    stay, nothing is signalled, and a later pass salvages the work after the child exits.
+
+    Sabotage: make `_live_pid_reuse_proven` treat a readable empty environment as proof when
+    the roster recorded no marker. This child is then salvaged while it is still running.
+    """
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    (tree.path / "wip.py").write_text("x = 1\n", encoding="utf-8")
+    child = _detached_server(tree.path)  # rc23 children carried no marker
+    try:
+        monkeypatch.setenv("TZ", "America/New_York")
+        token = hostos.legacy_start_token(child.pid)
+        assert token and not token.startswith(("utc:", "proc:")), token
+        monkeypatch.setenv("TZ", "UTC")
+        reread = hostos.legacy_start_token(child.pid)
+        assert reread and reread != token, (token, reread)
+        assert hostos.process_env_marker(child.pid) == ""
+        assert hostos.process_identity_match(
+            child.pid, token, hostos.process_start_token(child.pid), "", read_legacy=True,
+        ) is False
+
+        row = {
+            "pid": child.pid, "start_token": token, "worktree": str(tree.path),
+            "branch": tree.branch, "adapter": "fake", "slot": "1", "base": tree.base,
+            "started_wall": time.time(),
+        }
+        assert "marker" not in row
+        path = adopt.children_path(git_repo, state)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"generation": 1, "children": [row]}), encoding="utf-8")
+
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert child.poll() is None, "the live child was signalled"
+        assert tree.path.exists(), f"the live child's tree was removed: {recovered.notes}"
+        assert not recovered.children, recovered.notes
+        assert not any("pid was reused" in note or "salvaged" in note for note in recovered.notes), \
+            recovered.notes
+        assert any("alive" in note and "nothing signalled" in note for note in recovered.notes), \
+            recovered.notes
+        kept = load(path)
+        assert not isinstance(kept, UnadoptableFile)
+        assert [s.pid for s in kept] == [child.pid], "the uncertain child's record was dropped"
+
+        child.kill()
+        child.wait(timeout=10)
+        again = adopt.recover(git_repo, workspace, state)
+        assert not tree.path.exists(), f"the exited child's folder stayed: {again.notes}"
+        assert any("salvaged" in note for note in again.notes), again.notes
+        assert _committed(git_repo, tree.branch, "wip.py") == "x = 1\n"
+    finally:
+        _stop_leftovers(child)

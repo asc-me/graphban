@@ -19,8 +19,8 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .hostos import (WINDOWS, pid_is_alive, pid_is_zombie, process_env_marker,
-                     process_identity_match, process_start_token, restrict_to_owner)
+from .hostos import (WINDOWS, pid_is_alive, pid_is_zombie, process_identity_match,
+                     process_start_token, restrict_to_owner)
 from .lock import LockState, sweep_hold
 from .observe import emit
 from .progress import Output
@@ -217,22 +217,22 @@ def _kept_live(path: Path, children: list[Child]) -> list[Snapshot]:
 def _live_pid_reuse_proven(snap: Snapshot) -> bool:
     """Whether a token mismatch on a LIVE pid is proof the pid was reused (GRPH-3302).
 
-    A mismatch alone is not proof: GRPH-3298 keeps a live child's tree whichever way the
-    token check comes out, because the reading can be stale. The environment is the second
-    witness. With a recorded marker, `process_identity_match` already read it and found a
-    different (or absent) one — that is proof. With no recorded marker (an rc23 record), a
-    process carrying ANY fleet marker may be the child itself or another fleet child, so
-    only a process with no marker at all is proven a stranger. An unreadable environment,
-    or Windows (no reader), leaves identity unknown.
+    A mismatch alone is not proof. GRPH-3298 keeps a live child's tree whichever way the
+    token check comes out, because the reading can be stale: an untagged rc23 start time
+    renders as a different string when the reader's timezone changes, for the same instant.
+
+    The environment is the second witness, and only a marker the roster recorded can be
+    one. `process_identity_match` already read it and returned False, so the live process
+    does not carry that marker — the pid belongs to someone else.
+
+    An rc23 record has no marker. An empty environment is then expected (rc23 never wrote
+    one), and a changed local rendering of the start time is also expected. Neither proves
+    the pid was reused. Identity stays unknown: the tree and the record are kept. Windows
+    has no environment reader, so a mismatch there is unknown for the same reason.
     """
-    if WINDOWS:
+    if WINDOWS or not snap.marker:
         return False
-    if snap.marker:
-        return True
-    carries = process_env_marker(snap.pid)
-    if carries is None:
-        return False
-    return carries == ""
+    return True
 
 
 def classify(snap: Snapshot) -> Verdict:
@@ -245,9 +245,10 @@ def classify(snap: Snapshot) -> Verdict:
     per child and everything it starts inherits it — so it attaches even when the token
     cannot vouch for it, and the token is refreshed to the current reading.
 
-    A token mismatch only reads as "pid was reused" when the environment confirms it
-    (`_live_pid_reuse_proven`); otherwise identity stays unknown and the live child keeps
-    its tree and its record.
+    A token mismatch only reads as "pid was reused" when the roster recorded a marker and
+    the environment confirms the live process does not carry it (`_live_pid_reuse_proven`).
+    An empty environment on a record that never had a marker is not that confirmation:
+    identity stays unknown and the live child keeps its tree and its record.
     """
     if not pid_is_alive(snap.pid):
         return Verdict(snap, "gone", "pid is not running")
