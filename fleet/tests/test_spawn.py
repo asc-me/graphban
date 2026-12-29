@@ -600,19 +600,24 @@ def test_attached_process_does_not_read_an_unknown_token_as_exit(case, monkeypat
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        real = hostos.process_start_token(proc.pid)
-        assert real
-        if case == "no_token":
-            adopted = AttachedProcess(proc.pid, None)
-        elif case == "unreadable":
-            monkeypatch.setattr("gbfleet.spawn.process_start_token", lambda pid: None)
-            adopted = AttachedProcess(proc.pid, real)
-        elif case == "legacy":
-            adopted = AttachedProcess(proc.pid, "Mon Dec 28 10:00:00 2026")
-        else:  # tz_change
-            adopted = AttachedProcess(proc.pid, real)
+        # Windows can lack WMIC. Exercise each isolated comparison even when
+        # the host cannot supply a token, keeping the real read for the TZ case.
+        token = "utc:Tue Dec 29 04:45:06 2026"
+        if case == "tz_change":
+            token = hostos.process_start_token(proc.pid)
+            if not hostos.WINDOWS:
+                assert token
             monkeypatch.setenv("TZ", "Pacific/Kiritimati")
             monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")
+        else:
+            current = None if case == "unreadable" else token
+            monkeypatch.setattr("gbfleet.spawn.process_start_token", lambda pid: current)
+        if case == "no_token":
+            adopted = AttachedProcess(proc.pid, None)
+        elif case == "legacy":
+            adopted = AttachedProcess(proc.pid, "Mon Dec 28 10:00:00 2026")
+        else:
+            adopted = AttachedProcess(proc.pid, token)
         assert adopted.poll() is None, "an unknown or changed-format token read as exit"
         assert proc.poll() is None
     finally:
