@@ -85,6 +85,66 @@ def test_a_404_that_is_not_about_the_model_is_not_mislabelled(client):
     assert "ollama pull" not in (e.value.hint or "")
 
 
+# ---- streaming responses: the body is unread when the status raises (GRPH-3341) --------
+def _streaming_error(status: int, body: bytes = b"", *, closed: bool = False) -> httpx.HTTPStatusError:
+    """An HTTPStatusError on a STREAMING response, as ollama's `httpx.stream` leaves it:
+    `raise_for_status()` fires before any of the body is read. `closed=True` is what
+    `provider_errors` actually sees — the `httpx.stream` context closes the response on
+    its way out, before the outer `provider_errors` context handles the error."""
+    request = httpx.Request("POST", "http://ms-s1-ubt:11434/api/chat")
+
+    class _Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield body
+
+    response = httpx.Response(status, stream=_Stream(), request=request)
+    if closed:
+        response.close()
+    return httpx.HTTPStatusError("boom", request=request, response=response)
+
+
+def test_an_unread_streaming_error_is_tagged_not_responsenotread(client):
+    """Reading `.text` on an unread streaming response raises ResponseNotRead BEFORE the
+    verdict is attached; the untagged escape reads as terminal and a 429 never fails over.
+    With the stream still open the snippet is read, not lost."""
+    with pytest.raises(errors.Unavailable) as e:
+        _raise(_streaming_error(429, b"slow down"))
+
+    assert e.value.status == 429
+    assert e.value.retryable is True
+    assert "429" in str(e.value)
+    assert "slow down" in str(e.value)
+
+
+def test_a_closed_streaming_error_is_tagged_without_a_snippet(client):
+    """The production shape: the stream is closed before `provider_errors` sees the error.
+    No snippet is available then — that may cost the message detail, never the verdict."""
+    with pytest.raises(errors.Unavailable) as e:
+        _raise(_streaming_error(503, b"upstream busy", closed=True))
+
+    assert e.value.status == 503
+    assert e.value.retryable is True
+    assert "503" in str(e.value)
+
+
+def test_a_terminal_streaming_status_stays_terminal(client):
+    with pytest.raises(errors.Unavailable) as e:
+        _raise(_streaming_error(401, b"bad key", closed=True))
+
+    assert e.value.status == 401
+    assert e.value.retryable is False
+
+
+def test_a_streaming_404_naming_the_model_still_says_pull_it(client):
+    """The 404-model branch reads the same body; on an open stream it must still see the
+    model name rather than raising on the unread content."""
+    with pytest.raises(errors.Unavailable) as e:
+        _raise(_streaming_error(404, b'{"error":"model mistral-small3.1:24b not found"}'))
+
+    assert "ollama pull" in e.value.hint
+    assert e.value.retryable is False
+
+
 def test_success_passes_through_untouched(client):
     with provider_errors("ollama", model="m", endpoint="http://x"):
         result = "fine"
