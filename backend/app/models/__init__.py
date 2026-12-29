@@ -5655,6 +5655,11 @@ class Document(Base):
     # line and the line-ending style are ignored. Empty on other kinds and on rows written
     # before the rule — empty means "not comparable", never "unchanged".
     spec_text_hash: Mapped[str] = mapped_column(String, default="", server_default="")
+    # The person who accepted this system-spec idea as built and the commit the spec was
+    # written against (GRPH-3269, P156). Empty on every other row: a version locked by a
+    # PRD's approval was grilled, not accepted as built.
+    accepted_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    accepted_commit: Mapped[str] = mapped_column(String, default="", server_default="")
     # The PRD that owns the design set (or, for a preamble, the visual system).
     # Null on a `system_spec` idea: it is not linked to a PRD. Set while it is a draft.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)

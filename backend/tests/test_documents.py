@@ -2113,3 +2113,155 @@ def test_every_unlink_advice_names_a_call_that_exists(db, pid):
             assert tool in TOOL_HANDLERS, f"{tool} has no handler"
             assert "unlink" in entry["inputSchema"]["properties"], \
                 f"{tool} does not take unlink"
+
+
+# ---- GRPH-3269 (PRD-156): accepting an idea as built records the person and the commit ----
+
+ACCEPT_COMMIT = "73108480f86c522c5d06e0de990b8c91b1254804"
+
+
+def _accept(db, pid, *, slug="auth-flow", by=PERSON, commit=ACCEPT_COMMIT, actor=PERSON):
+    return docs.accept_spec(db, project_id=pid, slug=slug, accepted_by=by,
+                            at_commit=commit, actor=actor)
+
+
+def test_accepting_an_idea_as_built_locks_the_next_major_live_with_person_and_commit(db, pid):
+    """Acceptance: a person accepting an idea as built makes it the next major version,
+    locked and live, with their identity and the commit recorded."""
+    idea = _idea(db, pid, "## Flow\nalready built")
+    out = _accept(db, pid)
+    assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
+    assert out["governing"] is True and out["prd_id"] is None
+    assert out["accepted_by"] == PERSON and out["accepted_commit"] == ACCEPT_COMMIT
+    db.expire_all()
+    rows = _history(db, pid, "auth-flow")
+    assert rows[-1].id == out["id"]
+    # Live: the accepted row governs and the idea's history stops governing, unchanged.
+    assert [r.governing for r in rows] == [False, True]
+    assert rows[0].id == idea["id"] and rows[0].status == docs.IDEA
+    assert docs.body_text(rows[-1]) == "## Flow\nalready built"
+    # An unaccepted row omits the fields: absent is not "nobody accepted".
+    assert "accepted_by" not in docs.to_dict(rows[0])
+
+
+def test_accept_refuses_an_agent_key_with_no_person(client, auth, db, pid):
+    """Acceptance: the same call made with an agent key and no person is refused, and
+    nothing locks."""
+    _idea(db, pid, "## Flow\nagent wrote this")
+    key = client.post("/api/api-keys", json={"name": "accept-agent"},
+                      headers=auth).json()["plaintext"]
+    res = _mcp(client, {"X-API-Key": key}, "put_document", {
+        "kind": "system_spec", "slug": "auth-flow", "accept": True,
+        "commit": ACCEPT_COMMIT, "project_id": pid})
+    body = res.json()
+    assert "error" in body or body["result"].get("isError"), res.text
+    assert "person" in res.text
+    db.expire_all()
+    rows = _history(db, pid, "auth-flow")
+    assert [r.status for r in rows] == [docs.IDEA] and not rows[0].governing
+
+
+def test_accept_refuses_a_named_agent_or_credential_as_the_person(client, auth, db, pid):
+    """The person named cannot be a credential or a registered agent: an agent cannot
+    accept by naming itself."""
+    import json
+
+    _idea(db, pid, "## Flow\nagent wrote this")
+    key = client.post("/api/api-keys", json={"name": "accept-self"},
+                      headers=auth).json()["plaintext"]
+    init = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                         "params": {}}, headers={"X-API-Key": key})
+    h = {"X-API-Key": key, "Mcp-Session-Id": init.headers["mcp-session-id"]}
+    reg = _mcp(client, h, "register_agent", {"label": "A"})
+    aid = json.loads(reg.json()["result"]["content"][0]["text"])["agent_id"]
+    for who in (f"key:{key[:8]}", aid, f"agent:{aid}"):
+        res = _mcp(client, h, "put_document", {
+            "kind": "system_spec", "slug": "auth-flow", "accept": True,
+            "accepted_by": who, "commit": ACCEPT_COMMIT, "project_id": pid}, 2)
+        body = res.json()
+        assert "error" in body or body["result"].get("isError"), res.text
+        assert "agent or a credential" in res.text
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "auth-flow")] == [docs.IDEA]
+
+
+def test_mcp_accept_relays_a_named_person_and_records_the_commit(client, auth, db, pid):
+    """An agent key may relay a named person's acceptance: the lock records the person
+    and the commit, and get_document reads them back."""
+    _idea(db, pid, "## Flow\nagent drafted, person accepts")
+    key = client.post("/api/api-keys", json={"name": "accept-relay"},
+                      headers=auth).json()["plaintext"]
+    h = {"X-API-Key": key}
+    res = _mcp(client, h, "put_document", {
+        "kind": "system_spec", "slug": "auth-flow", "accept": True,
+        "accepted_by": "dana", "commit": ACCEPT_COMMIT, "project_id": pid})
+    assert "error" not in res.json(), res.text
+    out = res.json()["result"]["structuredContent"]
+    assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
+    assert out["accepted_by"] == "dana" and out["accepted_commit"] == ACCEPT_COMMIT
+    got = _mcp(client, h, "get_document", {"id": out["id"], "project_id": pid}, 2)
+    back = got.json()["result"]["structuredContent"]
+    assert back["accepted_by"] == "dana" and back["accepted_commit"] == ACCEPT_COMMIT
+    assert back["governing"] is True
+
+
+def test_rest_accept_route_records_the_signed_in_person(client, auth, db, pid):
+    """POST /api/specs/accept is the person's form: the session's own identity is recorded,
+    an empty commit is refused, and a signed-in stranger without write changes nothing."""
+    from app.models import User
+
+    _idea(db, pid, "## Flow\nbuilt")
+    empty = client.post("/api/specs/accept", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "commit": ""})
+    assert empty.status_code == 422 and "commit" in empty.json()["detail"]
+
+    res = client.post("/api/specs/accept", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "commit": ACCEPT_COMMIT})
+    assert res.status_code == 200, res.text
+    out = res.json()
+    uid = db.scalars(select(User).where(User.email == "alex@ascme-labs.com")).first().id
+    assert out["accepted_by"] == f"user:{uid}"
+    assert out["accepted_commit"] == ACCEPT_COMMIT
+    assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
+    assert out["governing"] is True
+
+    assert client.post("/api/auth/register", json={
+        "name": "No Seat", "handle": "noseat", "email": "noseat@example.com",
+        "password": "sup3rsecret", "accept_license": True}).status_code == 201
+    login = client.post("/api/auth/login", json={"email": "noseat@example.com",
+                                                 "password": "sup3rsecret"})
+    stranger = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    _idea(db, pid, "## Flow\nanother", slug="other-system")
+    refused = client.post("/api/specs/accept", headers=stranger, json={
+        "project_id": pid, "slug": "other-system", "commit": ACCEPT_COMMIT})
+    assert refused.status_code in (403, 404), refused.text
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "other-system")] == [docs.IDEA]
+
+
+def test_accept_refuses_what_is_not_an_idea(db, pid):
+    """An unknown slug is 404; a locked spec and a PRD's draft have no idea to accept."""
+    with pytest.raises(errors.NotFound, match="not found"):
+        _accept(db, pid, slug="no-such-spec")
+    _idea(db, pid, "## Flow\nv1")
+    _accept(db, pid)
+    with pytest.raises(errors.Validation, match="no idea to accept"):
+        _accept(db, pid)
+    prd = prd_svc.create_prd(db, title="Drafting", project_id=pid, body=BODY)
+    _idea(db, pid, "## Flow\nv1", slug="drafted")
+    docs.link_spec(db, project_id=pid, slug="drafted", prd_id=prd.id)
+    with pytest.raises(errors.Validation, match="no idea to accept"):
+        _accept(db, pid, slug="drafted")
+
+
+def test_accept_needs_the_commit_and_refuses_an_idea_only_diagram(db, pid):
+    """The commit the spec was written against is required; a mind map in the idea holds
+    the acceptance the way it holds a link, naming the block."""
+    _idea(db, pid, "## Flow\nv1", slug="needs-commit")
+    with pytest.raises(errors.Validation, match="commit"):
+        _accept(db, pid, slug="needs-commit", commit="")
+    _idea(db, pid, "## Flow\n" + _mm(_MINDMAP), slug="mind")
+    with pytest.raises(errors.Validation, match="mind map"):
+        _accept(db, pid, slug="mind")
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "mind")] == [docs.IDEA]

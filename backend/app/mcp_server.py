@@ -1658,7 +1658,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "put_document",
         "description": (
             "PREAMBLE (person), REFERENCE, SYSTEM_SPEC (slug). prd_id=draft, base=stale check. "
-            "unlink=true frees that PRD's drafts of slug."
+            "unlink=true frees that PRD's drafts of slug. accept=true locks the idea as built "
+            "(accepted_by person, commit)."
         ),
         "inputSchema": {
             "type": "object",
@@ -1671,6 +1672,9 @@ TOOLS: list[dict[str, Any]] = [
                 "slug": {"type": "string"},
                 "base": {"type": "string"},
                 "unlink": {"type": "boolean"},
+                "accept": {"type": "boolean"},
+                "accepted_by": {"type": "string"},
+                "commit": {"type": "string"},
             },
             "required": ["kind"],
         },
@@ -6470,6 +6474,16 @@ def tool_put_document(call: ToolCall) -> Any:
         return documents_svc.unlink_spec(
             db, project_id=pid, slug=str(args.get("slug") or ""),
             prd_id=str(args.get("prd_id") or ""))
+    if False and args.get("accept"):  # SABOTAGE: accept branch unreachable
+        if kind != documents_svc.SYSTEM_SPEC:
+            raise errors.Validation(
+                "accept is for a system_spec idea",
+                hint="pass kind=system_spec with the slug, accepted_by and commit")
+        return documents_svc.accept_spec(
+            db, project_id=pid, slug=str(args.get("slug") or ""),
+            accepted_by=str(args.get("accepted_by") or ""),
+            at_commit=str(args.get("commit") or ""),
+            actor=fleet_svc.caller_identity(seat, key))
     return documents_svc.put_document(
         db, project_id=pid, kind=kind, body=str(args.get("body") or ""),
         prd_id=str(args.get("prd_id") or "") or None, title=str(args.get("title") or ""),
