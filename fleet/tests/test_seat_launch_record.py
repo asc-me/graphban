@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -128,19 +129,24 @@ def test_the_client_records_this_machine_even_with_nothing_else_known(monkeypatc
     assert seen == [(SEAT_LAUNCHES_PATH, {"enrolment_code": "W-1", "host": "box-7"})]
 
 
-def test_an_unreadable_hostname_is_left_out_not_guessed(monkeypatch):
+@pytest.mark.parametrize("lookup", [
+    pytest.param(lambda: "   ", id="blank"),
+    pytest.param(Mock(side_effect=OSError("hostname unavailable")), id="lookup-failed"),
+])
+def test_an_unreadable_hostname_is_left_out_not_guessed(monkeypatch, lookup):
     """GRPH-3348: a host that cannot be read is not recorded — never a placeholder."""
     import socket
 
     from gbfleet.client import Graphban
 
-    monkeypatch.setattr(socket, "gethostname", lambda: "   ")
+    monkeypatch.setattr(socket, "gethostname", lookup)
     seen: list[dict] = []
     client = Graphban(base_url="http://gb.invalid", api_key="k")
     monkeypatch.setattr(client, "_post",
                         lambda path, payload, **kw: seen.append((path, dict(payload))) or {})
-    client.post_seat_launch("W-1", {"vendor": "anthropic"})
-    assert seen == [(SEAT_LAUNCHES_PATH, {"enrolment_code": "W-1", "vendor": "anthropic"})]
+    declaration = {"vendor": "anthropic", "model": "opus", "tier": "s"}
+    client.post_seat_launch("W-1", declaration)
+    assert seen == [(SEAT_LAUNCHES_PATH, {"enrolment_code": "W-1", **declaration})]
 
 
 def test_up_with_a_worker_seat_and_a_literal_command_posts_the_host(

@@ -971,7 +971,10 @@ class Graphban:
         and records it here — every launch post carries this host, whatever the caller knew
         about the child. A hostname that cannot be read is left out, not guessed.
         """
-        host = socket.gethostname().strip().replace("\n", "").replace("\r", "")[:128]
+        try:
+            host = socket.gethostname().strip().replace("\n", "").replace("\r", "")[:128]
+        except OSError:
+            host = ""
         payload = {"enrolment_code": code, **launched}
         if host and "host" not in payload:
             payload["host"] = host
