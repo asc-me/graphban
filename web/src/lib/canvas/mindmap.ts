@@ -19,28 +19,114 @@ export interface MindMap {
   byId: Record<string, MindMapNode>;
 }
 
-// A node is its words, optionally wrapped in a shape, optionally after an id:
-// `root((mindmap))`, `id1[Square]`, `))Bang((`, or plain `Origins`. A space before the
-// wrapper is not an id — `Research (on effectiveness)` is one plain node.
-const NODE = /^(?:[A-Za-z_][\w-]*)?(\(\(.*\)\)|\)\).*\(\(|\{\{.*\}\}|\[.*\]|\(.*\)|\).*\()$/;
+// Mermaid 13's mind map grammar, as its own parser reads it (probed from the
+// diagram-mindmap chunk in web/node_modules/mermaid): an id is any run of characters
+// up to a shape opener — spaces, dots and a leading digit included — and the shape's
+// words are the label (`Research (on effectiveness)` labels "on effectiveness").
+// `::icon(…)` and `:::class` lines decorate the node above them and are not branches.
+// A shape's text, quoted or markdown, may span lines. Entities decode as the browser
+// draws them. A line this reader cannot read faithfully makes the whole map null:
+// Mermaid draws it instead, never wrong branches.
+const ID_STOP = new Set(["(", "[", ")", "{", "}"]);
+const OPENERS: ReadonlyArray<readonly [string, string]> = [
+  ["((", "))"], ["))", "(("], ["{{", "}}"], ["(-", ")"],
+  ["(", ")"], [")", "("], ["[", "]"],
+];
+const TEXT_STOP = new Set([")", "]", "(", "}"]);
 
-function labelOf(text: string): string {
-  const m = NODE.exec(text);
-  let t = text;
-  if (m) {
-    const wrapped = m[1];
-    t = ["((", "))", "{{"].includes(wrapped.slice(0, 2))
-      ? wrapped.slice(2, -2)
-      : wrapped.slice(1, -1);
+// The named entities this reader decodes. Any other `#…;` or `&…;` makes the map
+// unreadable, so Mermaid draws it rather than the reader showing a code mermaid renders.
+const NAMED: Record<string, string> = {
+  quot: '"', amp: "&", lt: "<", gt: ">", apos: "'", nbsp: "\u00a0",
+  copy: "©", reg: "®", trade: "™", hellip: "…", mdash: "—", ndash: "–",
+  lsquo: "\u2018", rsquo: "\u2019", ldquo: "\u201c", rdquo: "\u201d",
+  laquo: "«", raquo: "»", deg: "°", plusmn: "±", frac12: "½", frac14: "¼", frac34: "¾",
+  sup1: "¹", sup2: "²", sup3: "³", micro: "µ", para: "¶", middot: "·",
+  times: "×", divide: "÷", ne: "≠", le: "≤", ge: "≥", infin: "∞",
+  larr: "←", rarr: "→", bull: "•", dagger: "†", permil: "‰", prime: "′",
+  euro: "€", pound: "£", yen: "¥", cent: "¢", sect: "§", not: "¬",
+  uml: "¨", macr: "¯", acute: "´", cedil: "¸", ordm: "º", ordf: "ª",
+  aring: "å", eacute: "é", egrave: "è", ecirc: "ê", auml: "ä", ouml: "ö", uuml: "ü", szlig: "ß",
+};
+
+/** Entity-decoded text, or null when an entity cannot be decoded. */
+function cook(text: string): string | null {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "#" || c === "&") {
+      const m = /^[#&](\d+|[A-Za-z][A-Za-z0-9]*);/.exec(text.slice(i));
+      if (m) {
+        const name = m[1];
+        let ch: string | undefined;
+        if (/^\d+$/.test(name)) {
+          const code = Number.parseInt(name, 10);
+          ch = code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)
+            ? String.fromCodePoint(code) : "\ufffd";
+        } else {
+          ch = NAMED[name];
+        }
+        if (ch === undefined) return null;
+        out += ch;
+        i += m[0].length;
+        continue;
+      }
+    }
+    out += c;
+    i += 1;
   }
-  t = t.trim();
-  if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) t = t.slice(1, -1);
-  return t.replace(/\s*<br\s*\/?>\s*/gi, " ").trim();
+  return out;
 }
 
-/** Parse a mermaid mind map. Null when the text is not one; an empty mind map is a
- *  map with no nodes, which is not the same thing. */
-export function readMindMap(source: string): MindMap | null {
+function normalizeLabel(text: string): string {
+  return text.replace(/<br\s*\/?>/gi, " ").replace(/\s+/g, " ").trim();
+}
+
+/** One node statement at `start`: its label and the lines it spans, or null when the
+ *  lines are not a node this reader can faithfully read. */
+function nodeStatement(lines: string[], start: number): { label: string; consumed: number } | null {
+  const first = lines[start].trim();
+  let j = 0;
+  while (j < first.length && !ID_STOP.has(first[j])) j += 1;
+  const rest = first.slice(j);
+  if (rest === "") {
+    const label = cook(first);
+    return label === null ? null : { label: normalizeLabel(label), consumed: 1 };
+  }
+  const opener = OPENERS.find(([o]) => rest.startsWith(o));
+  if (!opener) return null;
+  const [open, close] = opener;
+  const buf = lines.slice(start).join("\n");
+  let p = j + open.length;
+  let inner: string;
+  if (buf[p] === '"') {
+    const md = buf[p + 1] === "`";
+    const endToken = md ? '`"' : '"';
+    const e = buf.indexOf(endToken, p + 1);
+    if (e < 0) return null;
+    inner = md ? buf.slice(p + 2, e) : buf.slice(p + 1, e);
+    p = e + endToken.length;
+  } else {
+    let e = p;
+    while (e < buf.length && !TEXT_STOP.has(buf[e])) e += 1;
+    if (e >= buf.length) return null;
+    inner = buf.slice(p, e);
+    p = e;
+  }
+  if (!buf.startsWith(close, p)) return null;
+  p += close.length;
+  const nl = buf.indexOf("\n", p);
+  const tail = (nl < 0 ? buf.slice(p) : buf.slice(p, nl)).trim();
+  if (tail !== "" && !tail.startsWith("%%")) return null;
+  const label = cook(inner);
+  if (label === null) return null;
+  return { label: normalizeLabel(label), consumed: buf.slice(0, p).split("\n").length };
+}
+
+/** The lines and the first statement's index, past frontmatter and comments; null when
+ *  there is no statement. */
+function firstStatement(source: string): { lines: string[]; header: number } | null {
   const lines = (source ?? "").split("\n");
   const first = lines.findIndex((ln) => ln.trim() !== "");
   if (first < 0) return null;
@@ -50,30 +136,58 @@ export function readMindMap(source: string): MindMap | null {
     if (close < 0) return null;
     start = close + 1;
   }
-  let header = -1;
   for (let i = start; i < lines.length; i++) {
     const t = lines[i].trim();
-    if (t !== "" && !t.startsWith("%%")) {
-      header = i;
-      break;
-    }
+    if (t !== "" && !t.startsWith("%%")) return { lines, header: i };
   }
-  if (header < 0 || lines[header].trim().split(/\s+/)[0].toLowerCase() !== "mindmap") return null;
+  return null;
+}
+
+/** Parse a mermaid mind map. Null when the text is not one or holds a line this reader
+ *  cannot faithfully draw (Mermaid draws it instead); an empty mind map is a map with
+ *  no nodes, which is not the same thing. */
+export function readMindMap(source: string): MindMap | null {
+  const fs = firstStatement(source);
+  if (!fs) return null;
+  const { lines, header } = fs;
+  if (lines[header].trim().split(/\s+/)[0].toLowerCase() !== "mindmap") return null;
 
   const nodes: MindMapNode[] = [];
   const byId: Record<string, MindMapNode> = {};
   const roots: string[] = [];
   const stack: { indent: number; node: MindMapNode }[] = [];
-  for (let i = header + 1; i < lines.length; i++) {
+  let base: number | null = null;
+  let i = header + 1;
+  while (i < lines.length) {
     const raw = lines[i];
     const text = raw.trim();
-    if (text === "" || text.startsWith("%%")) continue;
+    if (text === "" || text.startsWith("%%")) {
+      i += 1;
+      continue;
+    }
+    if (text.startsWith("::icon(")) {
+      if (nodes.length === 0) return null;
+      const buf = lines.slice(i).join("\n");
+      const e = buf.indexOf(")", "::icon(".length);
+      if (e < 0) return null;
+      i += buf.slice(0, e + 1).split("\n").length;
+      continue;
+    }
+    if (text.startsWith(":::")) {
+      if (nodes.length === 0 || text.slice(3).trim() === "") return null;
+      i += 1;
+      continue;
+    }
     const indent = raw.length - raw.trimStart().length;
+    if (base === null) base = indent;
+    else if (indent <= base) return null;
+    const stmt = nodeStatement(lines, i);
+    if (stmt === null) return null;
     while (stack.length > 0 && stack[stack.length - 1].indent >= indent) stack.pop();
     const parent = stack.length > 0 ? stack[stack.length - 1].node : null;
     const node: MindMapNode = {
       id: `n${i + 1}`,
-      label: labelOf(text),
+      label: stmt.label,
       depth: stack.length,
       line: i + 1,
       parent: parent ? parent.id : null,
@@ -84,14 +198,20 @@ export function readMindMap(source: string): MindMap | null {
     nodes.push(node);
     byId[node.id] = node;
     stack.push({ indent, node });
+    i += stmt.consumed;
   }
   return { nodes, roots, byId };
 }
 
-/** Why the mind map cannot be read, or null when it can. An empty map says so. */
+/** Why the mind map cannot be read, or null when it can. An empty map says so, and a
+ *  map with lines the reader cannot draw says that — not "not a mind map". */
 export function mindMapUnreadableReason(source: string): string | null {
+  const fs = firstStatement(source);
+  if (!fs || fs.lines[fs.header].trim().split(/\s+/)[0].toLowerCase() !== "mindmap") {
+    return "not a mind map";
+  }
   const map = readMindMap(source);
-  if (map === null) return "not a mind map";
+  if (map === null) return "the mind map has lines this reader cannot draw; Mermaid draws it instead";
   if (map.nodes.length === 0) return "the mind map has no branches";
   return null;
 }

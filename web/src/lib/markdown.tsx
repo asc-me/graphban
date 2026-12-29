@@ -1021,11 +1021,16 @@ export function SketchDrawing({
   citationVerdicts,
   onCommit,
   citations,
+  draggable = "all",
 }: {
   scene: SketchScene;
   citationVerdicts?: Readonly<Record<string, CitationVerdict>>;
   onCommit?: (id: string, patch: Partial<Pick<SketchShape, "x" | "y" | "w" | "h">>) => void;
   citations?: CitationView[];
+  /** "all": every shape moves and resizes (the editor). "notes": only text shapes
+   *  move and nothing resizes (the board reader, GRPH-3255 — a section dragged would
+   *  leave its notes behind, and a resize handle the reader ignores is a lie). */
+  draggable?: "all" | "notes";
 }) {
   const svgRef = React.useRef<SVGSVGElement>(null);
   const drag = React.useRef<null | {

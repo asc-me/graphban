@@ -1158,28 +1158,119 @@ def canvas_edit(source: str, op: str, args: dict | None = None, *, locked: str |
 #: The diagram kinds a branch or a section can start. Each is a spec type tag (PRD-156).
 FLOW_KINDS = frozenset({"user-flow", "logic-flow", "architecture"})
 
-# A mind map node is its words, optionally wrapped in a shape, optionally after an id:
-# `root((mindmap))`, `id1[Square]`, `))Bang((`, or plain `Origins`. The id is not the
-# label; the words inside the shape are. A space before the wrapper is not an id —
-# `Research (on effectiveness)` is one plain node.
-_MINDMAP_NODE = re.compile(
-    r"^(?:[A-Za-z_][\w-]*)?(\(\(.*\)\)|\)\).*\(\(|\{\{.*\}\}|\[.*\]|\(.*\)|\).*\()$")
-_BR = re.compile(r"\s*<br\s*/?>\s*", re.IGNORECASE)
+# Mermaid 13's mind map grammar, read as its own parser reads it (probed from the
+# diagram-mindmap chunk in web/node_modules/mermaid) and as the web reader reads it
+# (web/src/lib/canvas/mindmap.ts): an id is any run of characters up to a shape opener —
+# spaces, dots and a leading digit included — and the shape's words are the label
+# (`Research (on effectiveness)` labels "on effectiveness"). `::icon(…)` and `:::class`
+# lines decorate the node above them and are not branches. A shape's text, quoted or
+# markdown, may span lines. Entities decode as the browser draws them. A line this
+# reader cannot faithfully read makes the whole map None: start_flow never seeds from
+# a map it cannot read.
+_ID_STOP = frozenset("([){}")
+_OPENERS = (("{{", "}}"), ("((", "))"), ("))", "(("), ("(-", ")"),
+            ("(", ")"), (")", "("), ("[", "]"))
+_TEXT_STOP = frozenset(")]}(")
+_BR = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_ENTITY = re.compile(r"[#&]([0-9]+|[A-Za-z][A-Za-z0-9]*);")
+
+# The named entities this reader decodes. Any other `#…;` or `&…;` makes the map
+# unreadable, so it never shows a code mermaid renders.
+_NAMED_ENTITIES = {
+    "quot": '"', "amp": "&", "lt": "<", "gt": ">", "apos": "'", "nbsp": "\u00a0",
+    "copy": "©", "reg": "®", "trade": "™", "hellip": "…", "mdash": "—", "ndash": "–",
+    "lsquo": "\u2018", "rsquo": "\u2019", "ldquo": "\u201c", "rdquo": "\u201d",
+    "laquo": "«", "raquo": "»", "deg": "°", "plusmn": "±", "frac12": "½", "frac14": "¼",
+    "frac34": "¾", "sup1": "¹", "sup2": "²", "sup3": "³", "micro": "µ", "para": "¶",
+    "middot": "·", "times": "×", "divide": "÷", "ne": "≠", "le": "≤", "ge": "≥",
+    "infin": "∞", "larr": "←", "rarr": "→", "bull": "•", "dagger": "†", "permil": "‰",
+    "prime": "′", "euro": "€", "pound": "£", "yen": "¥", "cent": "¢", "sect": "§",
+    "not": "¬", "uml": "¨", "macr": "¯", "acute": "´", "cedil": "¸", "ordm": "º",
+    "ordf": "ª", "aring": "å", "eacute": "é", "egrave": "è", "ecirc": "ê", "auml": "ä",
+    "ouml": "ö", "uuml": "ü", "szlig": "ß",
+}
+
+
+def _mindmap_cook(text: str) -> str | None:
+    """Entity-decoded text, or None when an entity cannot be decoded."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c in "#&":
+            m = _ENTITY.match(text, i)
+            if m:
+                name = m.group(1)
+                if name.isdigit():
+                    code = int(name)
+                    ch = (chr(code) if 0 < code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF
+                          else "\ufffd")
+                else:
+                    ch = _NAMED_ENTITIES.get(name)
+                if ch is None:
+                    return None
+                out.append(ch)
+                i = m.end()
+                continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def _mindmap_label(text: str) -> str:
-    m = _MINDMAP_NODE.match(text)
-    if m:
-        wrapped = m.group(1)
-        text = wrapped[2:-2] if wrapped[:2] in ("((", "))", "{{") else wrapped[1:-1]
-    text = text.strip()
-    if len(text) >= 2 and text.startswith('"') and text.endswith('"'):
-        text = text[1:-1]
-    return _BR.sub(" ", text).strip()
+    return re.sub(r"\s+", " ", _BR.sub(" ", text)).strip()
+
+
+def _mindmap_statement(lines: list[str], start: int) -> tuple[str, int] | None:
+    """One node statement at `start`: its label and the lines it spans, or None when
+    the lines are not a node this reader can faithfully read."""
+    first = lines[start].strip()
+    j = 0
+    while j < len(first) and first[j] not in _ID_STOP:
+        j += 1
+    rest = first[j:]
+    if rest == "":
+        label = _mindmap_cook(first)
+        return None if label is None else (_mindmap_label(label), 1)
+    opener = next(((o, c) for o, c in _OPENERS if rest.startswith(o)), None)
+    if opener is None:
+        return None
+    open_, close = opener
+    buf = "\n".join(lines[start:])
+    p = j + len(open_)
+    if buf[p:p + 1] == '"':
+        md = buf[p + 1:p + 2] == "`"
+        end_token = '`"' if md else '"'
+        e = buf.find(end_token, p + 1)
+        if e < 0:
+            return None
+        inner = buf[p + 2:e] if md else buf[p + 1:e]
+        p = e + len(end_token)
+    else:
+        e = p
+        while e < len(buf) and buf[e] not in _TEXT_STOP:
+            e += 1
+        if e >= len(buf):
+            return None
+        inner = buf[p:e]
+        p = e
+    if not buf.startswith(close, p):
+        return None
+    p += len(close)
+    nl = buf.find("\n", p)
+    tail = (buf[p:] if nl < 0 else buf[p:nl]).strip()
+    if tail != "" and not tail.startswith("%%"):
+        return None
+    label = _mindmap_cook(inner)
+    if label is None:
+        return None
+    return _mindmap_label(label), buf[:p].count("\n") + 1
 
 
 def read_mindmap(source: str) -> list[dict] | None:
-    """The nodes of a mermaid mind map, in text order, or None when it is not one.
+    """The nodes of a mermaid mind map, in text order, or None when it is not one or
+    holds a line this reader cannot faithfully read (the web reader lets Mermaid draw
+    such a map; start_flow seeds from none of it).
 
     Each node is `{id, label, depth, line, parent, children}`; `id` is `n<line>`, the
     line it is written on (1-based in the fence), so the reader and this service name
@@ -1202,21 +1293,47 @@ def read_mindmap(source: str) -> list[dict] | None:
         return None
     nodes: list[dict] = []
     stack: list[tuple[int, dict]] = []
-    for i in range(header + 1, len(lines)):
+    base: int | None = None
+    i = header + 1
+    while i < len(lines):
         raw = lines[i]
         text = raw.strip()
         if text == "" or text.startswith("%%"):
+            i += 1
+            continue
+        if text.startswith("::icon("):
+            if not nodes:
+                return None
+            buf = "\n".join(lines[i:])
+            e = buf.find(")", len("::icon("))
+            if e < 0:
+                return None
+            i += buf[:e + 1].count("\n") + 1
+            continue
+        if text.startswith(":::"):
+            if not nodes or text[3:].strip() == "":
+                return None
+            i += 1
             continue
         indent = len(raw) - len(raw.lstrip())
+        if base is None:
+            base = indent
+        elif indent <= base:
+            return None
+        stmt = _mindmap_statement(lines, i)
+        if stmt is None:
+            return None
+        label, consumed = stmt
         while stack and stack[-1][0] >= indent:
             stack.pop()
         parent = stack[-1][1] if stack else None
-        node = {"id": f"n{i + 1}", "label": _mindmap_label(text), "depth": len(stack),
+        node = {"id": f"n{i + 1}", "label": label, "depth": len(stack),
                 "line": i + 1, "parent": parent["id"] if parent else None, "children": []}
         if parent is not None:
             parent["children"].append(node["id"])
         nodes.append(node)
         stack.append((indent, node))
+        i += consumed
     return nodes
 
 
