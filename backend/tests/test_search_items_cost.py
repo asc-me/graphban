@@ -46,19 +46,35 @@ def statements():
 #: the page render does, so the count excludes it by name; `_age_key_stamp` moves the throttle
 #: past its window before the second measured call so every run exercises the boundary.
 _KEY_STAMP = "UPDATE api_keys SET last_used"
+#: GRPH-3333: the call feed amortises a retention sweep onto every SWEEP_EVERY-th insert
+#: (agent_calls.record). Whether it lands in a measured block depends on the process-global
+#: insert count — how many authenticated calls ran before in this worker — not on the page.
+#: The count excludes it by name too, and `_arm_sweep` makes the second measured call the one
+#: that sweeps, so the exclusion is exercised on every run rather than only on a shared host.
+_SWEEP = "DELETE FROM agent_calls"
 
 
 def _is_key_stamp(statement: str) -> bool:
     return " ".join(statement.split()).startswith(_KEY_STAMP)
 
 
-def _without_key_stamp(seen: list[str]) -> list[str]:
-    return [s for s in seen if not _is_key_stamp(s)]
+def _is_sweep(statement: str) -> bool:
+    return " ".join(statement.split()).startswith(_SWEEP)
+
+
+def _without_overhead(seen: list[str]) -> list[str]:
+    return [s for s in seen if not _is_key_stamp(s) and not _is_sweep(s)]
 
 
 def _age_key_stamp() -> None:
     for kid in apikey._last_stamped:
         apikey._last_stamped[kid] -= apikey.LAST_USED_THROTTLE_SECONDS + 1
+
+
+def _arm_sweep() -> None:
+    from app.services import agent_calls
+
+    agent_calls._inserts = agent_calls.SWEEP_EVERY - 1
 
 
 def test_one_row_costs_one_row(client, key, monkeypatch):  # noqa: F811
@@ -90,19 +106,24 @@ def test_one_row_costs_one_row(client, key, monkeypatch):  # noqa: F811
     ids=["full", "lean", "hold", "waits"])
 @pytest.mark.parametrize("status", ["blocked", "done"])
 def test_statements_do_not_grow_with_the_page(client, key, statements, args, status):  # noqa: F811
+    from app.services import agent_calls
+
+    agent_calls._inserts = 0  # the first measured call is not the one that sweeps
     counts = []
     for first, n in ((0, 5), (5, 60)):
         _seed(n, status=status, prds=5, first=first)
         if counts:  # second measured call: move the throttle past its window (GRPH-3322)
             _age_key_stamp()
+            _arm_sweep()  # ...and make it the insert that sweeps (GRPH-3333)
         statements.clear()
         page = _call(client, key, "search_items",
                      {"query": "seek", "status": status, "limit": 1000, **args})
         assert len(page["results"]) == first + n
         if counts:
-            # The boundary ran: the second call re-stamped `last_used` exactly once.
+            # The boundaries ran: the second call re-stamped `last_used` and swept, once each.
             assert sum(_is_key_stamp(s) for s in statements) == 1, counts
-        counts.append(len(_without_key_stamp(statements)))
+            assert sum(_is_sweep(s) for s in statements) == 1, counts
+        counts.append(len(_without_overhead(statements)))
     assert counts[1] <= counts[0], counts
 
 
