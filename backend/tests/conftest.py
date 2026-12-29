@@ -306,6 +306,19 @@ def _reset_rate_limit():
 
 
 @pytest.fixture(autouse=True)
+def _reset_agent_call_counter():
+    # GRPH-3335: `agent_calls._inserts` counts recorded calls per PROCESS, and every
+    # SWEEP_EVERY-th one runs a DELETE inside the call being measured. Shared across tests,
+    # the boundary lands on whichever test happens to be 200th and a statement-count
+    # comparison reads [20, 21] at random. Each test starts its own count; production
+    # behaviour is unchanged.
+    from app.services import agent_calls
+
+    agent_calls._inserts = 0
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _recommendations_shown_first(monkeypatch):
     # GRPH-3111: one recommendation in five is hidden until the person answers, drawn at random
     # when it is recorded. Tests that read the text must not flake on that draw; the ones that
