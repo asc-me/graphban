@@ -592,6 +592,19 @@ def _salvage_workspace(repo: Path, workspace: Path, notes: list[str]) -> None:
         return
     for path in workspace.iterdir():
         if path.is_dir() and path.name != "logs":
+            # GRPH-3319: `reap` salvages (commits) BEFORE it asks about the lock, so
+            # the lock has to be consulted here or a corrupt roster commits edits a
+            # human locked away. An unknown answer counts as locked, like the sweep.
+            locked = worktree_is_locked(path)
+            if locked is not False:
+                why = (
+                    "the worktree is locked (git worktree lock)"
+                    if locked else
+                    "could not ask git whether the worktree is locked"
+                )
+                notes.append(
+                    f"{path.name}: LEFT at {path} — {why}; uncommitted edits untouched")
+                continue
             try:
                 # With no readable roster, every process here could be a live child.
                 tree = Worktree(path=path, branch="", repo=Path(repo), base="")
