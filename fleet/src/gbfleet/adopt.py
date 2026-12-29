@@ -269,20 +269,22 @@ def recover(
         _salvage_workspace(repo, workspace, notes)
         return Recovered(attached, occupied, notes, salvaged)
 
-    for snap in loaded:
+    # Classify the whole roster before the first sweep. A later sibling can have
+    # a helper in the first tree, and an unknown start token never proves a pid dead.
+    verdicts = [classify(snap) for snap in loaded]
+    keep_pids = {v.snapshot.pid for v in verdicts if v.fate != "gone"}
+    for verdict in verdicts:
+        snap = verdict.snapshot
         occupied.add(snap.branch)
-        verdict = classify(snap)
         if verdict.fate == "attached":
             try:
                 attached.append(attach(snap))
+                continue
             except OSError as exc:
                 notes.append(f"{snap.branch}: attach failed ({exc}); treating as unadoptable")
-                _salvage_snapshot(repo, snap, notes, salvaged)
-        elif verdict.fate == "gone":
-            _salvage_snapshot(repo, snap, notes, salvaged)
-        else:
+        elif verdict.fate == "unadoptable":
             notes.append(f"{snap.branch}: unadoptable ({verdict.why})")
-            _salvage_snapshot(repo, snap, notes, salvaged)
+        _salvage_snapshot(repo, snap, notes, salvaged, keep_pids=keep_pids)
 
     persist(path, attached)
     return Recovered(attached, occupied, notes, salvaged)
@@ -420,7 +422,7 @@ def _existing_gb_branches(repo: Path) -> set[str]:
 
 
 def _salvage_snapshot(repo: Path, snap: Snapshot, notes: list[str],
-                      salvaged: list[Salvaged] | None = None) -> None:
+                      salvaged: list[Salvaged] | None = None, *, keep_pids: set[int]) -> None:
     """Commit what a dead child left, and REMEMBER that it was real work (GRPH-830).
 
     The commit is local. That was the whole of the previous behaviour and it recovered and
@@ -442,7 +444,10 @@ def _salvage_snapshot(repo: Path, snap: Snapshot, notes: list[str],
         # One commit per held item, so the receipt names that item's branch and no
         # other item's. An empty list stays one nameless salvage: inventing an item
         # the record never carried is the other way to attach work to the wrong row.
-        reaped = reap_held(tree, snap.adapter or "gbfleet", items) if items else reap_tree(tree)
+        if items:
+            reaped = reap_held(tree, snap.adapter or "gbfleet", items, keep_pids=keep_pids)
+        else:
+            reaped = reap_tree(tree, keep_pids=keep_pids)
         notes.append(f"{snap.branch}: salvaged ({reaped.disposition.value})")
         if salvaged is None or reaped.disposition is not Disposition.SALVAGED:
             return
@@ -470,9 +475,9 @@ def _salvage_workspace(repo: Path, workspace: Path, notes: list[str]) -> None:
     for path in workspace.iterdir():
         if path.is_dir() and path.name != "logs":
             try:
-                reaped = reap_tree(Worktree(
-                    path=path, branch="", repo=Path(repo), base="",
-                ))
+                # With no readable roster, every process here could be a live child.
+                tree = Worktree(path=path, branch="", repo=Path(repo), base="")
+                reaped = reap_tree(tree, keep_pids=None)
                 notes.append(f"{path.name}: salvaged unadoptable tree ({reaped.disposition.value})")
             except Exception as exc:  # noqa: BLE001
                 notes.append(f"{path.name}: salvage failed ({exc})")
@@ -658,6 +663,9 @@ def _sweep_records(
             if guard not in answers:
                 answers[guard] = stack.enter_context(sweep_hold(guard))
 
+        # A live child can have a helper in another recorded tree, even when
+        # its own tree was skipped or belongs to another repository.
+        keep_pids = {snap.pid for snap in loaded if pid_is_alive(snap.pid)}
         for repo in sorted(by_repo, key=str):
             snaps = by_repo[repo]
             answer = answers[lock_path(repo, state)]
@@ -690,7 +698,7 @@ def _sweep_records(
                     out.lines.append(
                         f"{snap.branch}: {snap.worktree} — {what}; left in the record")
                     continue
-                (removed if _reap_one(repo, snap, out) else kept).append(snap)
+                (removed if _reap_one(repo, snap, out, keep_pids=keep_pids) else kept).append(snap)
 
         # After the whole roster is decided, because a log directory is only safe to remove
         # once every record that might name it has been kept or dropped.
@@ -708,9 +716,9 @@ def _sweep_records(
             save(roster, kept)
 
 
-def _reap_one(repo: Path, snap: Snapshot, out: Sweep) -> bool:
+def _reap_one(repo: Path, snap: Snapshot, out: Sweep, *, keep_pids: set[int]) -> bool:
     """One recorded worktree. True when it went away and the record may drop it."""
-    if pid_is_alive(snap.pid):
+    if snap.pid in keep_pids:
         # Children outlive their supervisor (`JOB_LIMIT_FLAGS = 0`), so an unheld lock is
         # NOT evidence that nothing is running here. A live pid keeps its tree whichever
         # way the start-token check comes out: a reused pid is still a live process, and
@@ -719,8 +727,8 @@ def _reap_one(repo: Path, snap: Snapshot, out: Sweep) -> bool:
         out.lines.append(f"{snap.branch}: pid {snap.pid} is still running; left")
         return False
     try:
-        reaped = reap_tree(Worktree(
-            path=Path(snap.worktree), branch=snap.branch, repo=repo, base=snap.base))
+        tree = Worktree(path=Path(snap.worktree), branch=snap.branch, repo=repo, base=snap.base)
+        reaped = reap_tree(tree, keep_pids=keep_pids)
     except Exception as exc:  # noqa: BLE001 — one tree must not end the pass
         out.unreadable += 1
         out.lines.append(f"{snap.branch}: reap raised ({exc}); left in the record")

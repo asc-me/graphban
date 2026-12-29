@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from gbfleet import adopt
+from gbfleet import adopt, hostos, observe
 from gbfleet.adopt import Snapshot, UnadoptableFile, classify, load, save
 from gbfleet.hostos import spawn_kwargs
 from gbfleet.lock import RepoLocked, hold
@@ -20,6 +20,9 @@ from gbfleet.supervisor import Limits, up, watch_tick
 from gbfleet.worktree import create, registered_worktrees
 
 from tests.test_supervisor import _factory, _seats, _server
+from tests.test_worktree import (
+    _detached_server, _running, _sibling_waiting, _stop_leftovers, posix_only,
+)
 
 
 def test_a_missing_file_is_empty_and_a_corrupt_file_is_not(tmp_path: Path):
@@ -1005,6 +1008,91 @@ def _snap(tree, pid: int, slot: str = "1", log_dir: str = "") -> Snapshot:
         pid=pid, worktree=str(tree.path), branch=tree.branch, adapter="fake",
         slot=slot, base=tree.base, log_dir=log_dir, started_wall=time.time(),
     )
+
+
+@posix_only
+def test_corrupt_roster_leaves_live_workspace_process_running_and_names_it(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    path = adopt.children_path(git_repo, state)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    child = _detached_server(tree.path)
+    try:
+        heard = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            recovered = adopt.recover(git_repo, workspace, state)
+
+        assert child.poll() is None
+        assert tree.branch in recovered.occupied
+        assert any("salvaged unadoptable tree" in note for note in recovered.notes)
+        skipped = [f for e, f in heard if e == "worktree_sweep_skipped"]
+        assert "roster" in skipped[0]["reason"]
+        assert any(p["pid"] == child.pid for p in skipped[0]["uncertain"])
+    finally:
+        _stop_leftovers(child)
+
+
+@posix_only
+def test_recover_does_not_signal_a_live_child_with_no_start_token(
+    git_repo: Path, tmp_path: Path, state: Path,
+):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    child = _detached_server(tree.path)
+    try:
+        snap = _snap(tree, child.pid)
+        assert classify(snap).fate == "unadoptable"
+        save(adopt.children_path(git_repo, state), [snap])
+
+        recovered = adopt.recover(git_repo, workspace, state)
+
+        assert not recovered.children
+        assert any("unadoptable" in note for note in recovered.notes)
+        assert child.poll() is None
+    finally:
+        _stop_leftovers(child)
+
+
+@posix_only
+@pytest.mark.parametrize("takeover", [True, False], ids=["recover", "gc"])
+def test_reaping_a_dead_record_protects_a_later_live_siblings_helper(
+    git_repo: Path, tmp_path: Path, state: Path, takeover: bool,
+):
+    """The dead tree comes first. Both the live sibling's helper and a leak work there."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    dead = create(git_repo, workspace / "wave-1", "wave", "1")
+    live = create(git_repo, workspace / "wave-2", "wave", "2")
+    child, helper = _sibling_waiting(
+        dead.path, live.path, tmp_path / "helper.pid", tmp_path / "helper-exit")
+    leak = _detached_server(dead.path)
+    try:
+        assert hostos.process_parents()[helper] == child.pid
+        assert Path(hostos.process_cwds([helper])[helper]).resolve() == dead.path.resolve()
+        ended = _snap(dead, _dead_pid())
+        ended.held_items = ["GRPH-1"]
+        sibling = _snap(live, child.pid, slot="2")
+        sibling.start_token = hostos.process_start_token(child.pid)
+        save(adopt.children_path(git_repo, state), [ended, sibling])
+
+        if takeover:
+            recovered = adopt.recover(git_repo, workspace, state)
+            assert [c.pid for c in recovered.children] == [child.pid]
+        else:
+            swept = adopt.sweep(state)
+            assert (swept.live, swept.removed) == (1, 1), swept.lines
+
+        assert not dead.path.exists() and live.path.exists()
+        assert _running(helper)
+        assert child.poll() is None
+        assert not _running(leak.pid)
+    finally:
+        _stop_leftovers(child, helper, leak)
 
 
 def _lock_worktree(repo: Path, tree) -> None:
