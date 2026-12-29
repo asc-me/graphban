@@ -2115,6 +2115,285 @@ def test_every_unlink_advice_names_a_call_that_exists(db, pid):
                 f"{tool} does not take unlink"
 
 
+# ---- GRPH-3269 (PRD-156): accepting an idea as built records the person and the commit ----
+
+ACCEPT_COMMIT = "73108480f86c522c5d06e0de990b8c91b1254804"
+
+
+def _accept(db, pid, *, slug="auth-flow", by="user:u1", commit=ACCEPT_COMMIT, actor="user:u1"):
+    # u1 (Alex) is a seeded member with write on the first project; the accepting person
+    # must resolve to a real user, so the default cannot be an invented name.
+    return docs.accept_spec(db, project_id=pid, slug=slug, accepted_by=by,
+                            at_commit=commit, actor=actor)
+
+
+def test_accepting_an_idea_as_built_locks_the_next_major_live_with_person_and_commit(db, pid):
+    """Acceptance: a person accepting an idea as built makes it the next major version,
+    locked and live, with their identity and the commit recorded."""
+    idea = _idea(db, pid, "## Flow\nalready built")
+    out = _accept(db, pid)
+    assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
+    assert out["governing"] is True and out["prd_id"] is None
+    assert out["accepted_by"] == "user:u1" and out["accepted_commit"] == ACCEPT_COMMIT
+    assert "relayed_by" not in out  # signed-in form: no relay happened
+    db.expire_all()
+    rows = _history(db, pid, "auth-flow")
+    assert rows[-1].id == out["id"]
+    # Live: the accepted row governs and the idea's history stops governing, unchanged.
+    assert [r.governing for r in rows] == [False, True]
+    assert rows[0].id == idea["id"] and rows[0].status == docs.IDEA
+    assert docs.body_text(rows[-1]) == "## Flow\nalready built"
+    # An unaccepted row omits the fields: absent is not "nobody accepted".
+    assert "accepted_by" not in docs.to_dict(rows[0])
+
+
+def test_accept_refuses_an_agent_key_with_no_person(client, auth, db, pid):
+    """Acceptance: the same call made with an agent key and no person is refused, and
+    nothing locks."""
+    _idea(db, pid, "## Flow\nagent wrote this")
+    key = client.post("/api/api-keys", json={"name": "accept-agent"},
+                      headers=auth).json()["plaintext"]
+    res = _mcp(client, {"X-API-Key": key}, "put_document", {
+        "kind": "system_spec", "slug": "auth-flow", "accept": True,
+        "commit": ACCEPT_COMMIT, "project_id": pid})
+    body = res.json()
+    assert "error" in body or body["result"].get("isError"), res.text
+    assert "person" in res.text
+    db.expire_all()
+    rows = _history(db, pid, "auth-flow")
+    assert [r.status for r in rows] == [docs.IDEA] and not rows[0].governing
+
+
+def test_accept_refuses_a_named_agent_or_credential_as_the_person(client, auth, db, pid):
+    """The person named cannot be a credential or a registered agent: an agent cannot
+    accept by naming itself."""
+    import json
+
+    _idea(db, pid, "## Flow\nagent wrote this")
+    key = client.post("/api/api-keys", json={"name": "accept-self"},
+                      headers=auth).json()["plaintext"]
+    init = client.post("/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                         "params": {}}, headers={"X-API-Key": key})
+    h = {"X-API-Key": key, "Mcp-Session-Id": init.headers["mcp-session-id"]}
+    reg = _mcp(client, h, "register_agent", {"label": "A"})
+    aid = json.loads(reg.json()["result"]["content"][0]["text"])["agent_id"]
+    for who in (f"key:{key[:8]}", aid, f"agent:{aid}"):
+        res = _mcp(client, h, "put_document", {
+            "kind": "system_spec", "slug": "auth-flow", "accept": True,
+            "accepted_by": who, "commit": ACCEPT_COMMIT, "project_id": pid}, 2)
+        body = res.json()
+        assert "error" in body or body["result"].get("isError"), res.text
+        assert "agent or a credential" in res.text
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "auth-flow")] == [docs.IDEA]
+
+
+def test_mcp_accept_relays_a_named_person_and_records_the_commit(client, auth, db, pid):
+    """An agent key may relay a real member's acceptance: the lock records the person as
+    user:<id>, the relaying key, and the commit, and get_document reads them back."""
+    _idea(db, pid, "## Flow\nagent drafted, person accepts")
+    key = client.post("/api/api-keys", json={"name": "accept-relay"},
+                      headers=auth).json()["plaintext"]
+    h = {"X-API-Key": key}
+    res = _mcp(client, h, "put_document", {
+        "kind": "system_spec", "slug": "auth-flow", "accept": True,
+        "accepted_by": "dev_ren", "commit": ACCEPT_COMMIT, "project_id": pid})
+    assert "error" not in res.json(), res.text
+    out = res.json()["result"]["structuredContent"]
+    assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
+    assert out["accepted_by"] == "user:u2" and out["accepted_commit"] == ACCEPT_COMMIT
+    assert out["relayed_by"] == "key:accept-relay"
+    got = _mcp(client, h, "get_document", {"id": out["id"], "project_id": pid}, 2)
+    back = got.json()["result"]["structuredContent"]
+    assert back["accepted_by"] == "user:u2" and back["accepted_commit"] == ACCEPT_COMMIT
+    assert back["relayed_by"] == "key:accept-relay"
+    assert back["governing"] is True
+
+
+def test_rest_accept_route_records_the_signed_in_person(client, auth, db, pid):
+    """POST /api/specs/accept is the person's form: the session's own identity is recorded,
+    an empty commit is refused, and a signed-in stranger without write changes nothing."""
+    from app.models import User
+
+    idea = _idea(db, pid, "## Flow\nbuilt")
+    # Before acceptance the person's reader omits the fields: absent is not "nobody accepted".
+    pre = client.get(f"/api/specs/documents/{idea['id']}",
+                     params={"project_id": pid}, headers=auth)
+    assert pre.status_code == 200, pre.text
+    assert "accepted_by" not in pre.json() and "accepted_commit" not in pre.json()
+    empty = client.post("/api/specs/accept", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "commit": ""})
+    assert empty.status_code == 422 and "commit" in empty.json()["detail"]
+
+    res = client.post("/api/specs/accept", headers=auth, json={
+        "project_id": pid, "slug": "auth-flow", "commit": ACCEPT_COMMIT})
+    assert res.status_code == 200, res.text
+    out = res.json()
+    uid = db.scalars(select(User).where(User.email == "alex@ascme-labs.com")).first().id
+    assert out["accepted_by"] == f"user:{uid}"
+    assert out["accepted_commit"] == ACCEPT_COMMIT
+    assert "relayed_by" not in out  # the person accepted signed in: no relay to record
+    assert out["status"] == docs.LOCKED and out["spec_version"] == "1.0"
+    assert out["governing"] is True
+    # The person's reader shows the acceptance (GRPH-3269): the record is visible where a
+    # person reads the spec, not only on the agent's get_document.
+    read = client.get(f"/api/specs/documents/{out['id']}",
+                      params={"project_id": pid}, headers=auth)
+    assert read.status_code == 200, read.text
+    view = read.json()
+    assert view["accepted_by"] == f"user:{uid}" and view["accepted_commit"] == ACCEPT_COMMIT
+    assert "relayed_by" not in view
+
+    assert client.post("/api/auth/register", json={
+        "name": "No Seat", "handle": "noseat", "email": "noseat@example.com",
+        "password": "sup3rsecret", "accept_license": True}).status_code == 201
+    login = client.post("/api/auth/login", json={"email": "noseat@example.com",
+                                                 "password": "sup3rsecret"})
+    stranger = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    _idea(db, pid, "## Flow\nanother", slug="other-system")
+    refused = client.post("/api/specs/accept", headers=stranger, json={
+        "project_id": pid, "slug": "other-system", "commit": ACCEPT_COMMIT})
+    assert refused.status_code in (403, 404), refused.text
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "other-system")] == [docs.IDEA]
+
+
+def test_accept_refuses_what_is_not_an_idea(db, pid):
+    """An unknown slug is 404; a locked spec and a PRD's draft have no idea to accept."""
+    with pytest.raises(errors.NotFound, match="not found"):
+        _accept(db, pid, slug="no-such-spec")
+    _idea(db, pid, "## Flow\nv1")
+    _accept(db, pid)
+    with pytest.raises(errors.Validation, match="no idea to accept"):
+        _accept(db, pid)
+    prd = prd_svc.create_prd(db, title="Drafting", project_id=pid, body=BODY)
+    _idea(db, pid, "## Flow\nv1", slug="drafted")
+    docs.link_spec(db, project_id=pid, slug="drafted", prd_id=prd.id)
+    with pytest.raises(errors.Validation, match="no idea to accept"):
+        _accept(db, pid, slug="drafted")
+
+
+def test_accept_needs_the_commit_and_refuses_an_idea_only_diagram(db, pid):
+    """The commit the spec was written against is required; a mind map in the idea holds
+    the acceptance the way it holds a link, naming the block."""
+    _idea(db, pid, "## Flow\nv1", slug="needs-commit")
+    with pytest.raises(errors.Validation, match="commit"):
+        _accept(db, pid, slug="needs-commit", commit="")
+    _idea(db, pid, "## Flow\n" + _mm(_MINDMAP), slug="mind")
+    with pytest.raises(errors.Validation, match="mind map"):
+        _accept(db, pid, slug="mind")
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "mind")] == [docs.IDEA]
+
+
+def test_accept_refuses_an_invented_person(db, pid):
+    """A name that resolves to no user locks nothing: an agent cannot make up a person,
+    and `user:<unknown id>` cannot wear the form a signed-in acceptance stores."""
+    _idea(db, pid, "## Flow\nagent wrote this")
+    for who in ("Nobody Atall", "claude", "admin", "user:does-not-exist"):
+        with pytest.raises(errors.Validation, match="not a person with write"):
+            _accept(db, pid, by=who, actor="key:agent")
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "auth-flow")] == [docs.IDEA]
+
+
+def test_accept_refuses_a_real_member_without_write(db, pid):
+    """A real user who cannot write this project is not an accepting person: u4 (Kate)
+    has read on the first project, by handle, id or email alike."""
+    _idea(db, pid, "## Flow\nagent wrote this")
+    for who in ("a11y_kate", "user:u4", "kate@ascme-labs.com"):
+        with pytest.raises(errors.Validation, match="not a person with write"):
+            _accept(db, pid, by=who, actor="key:agent")
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "auth-flow")] == [docs.IDEA]
+
+
+def test_accept_records_the_relay_and_omits_it_when_signed_in(db, pid):
+    """A relayed acceptance shows the person and the credential that passed it on, in
+    to_dict and in the reader; a signed-in acceptance has no relay in either."""
+    _idea(db, pid, "## Flow\nagent drafted, member accepts")
+    out = _accept(db, pid, by="dev_ren", actor="key:relay")
+    assert out["accepted_by"] == "user:u2" and out["relayed_by"] == "key:relay"
+    view = specs_svc.reference_view(db, pid, out["id"])
+    assert view["accepted_by"] == "user:u2" and view["relayed_by"] == "key:relay"
+    _idea(db, pid, "## Flow\nbuilt", slug="signed")
+    mine = _accept(db, pid, slug="signed")
+    assert "relayed_by" not in mine
+    assert "relayed_by" not in specs_svc.reference_view(db, pid, mine["id"])
+
+
+def _spec_org_project(db):
+    """A project in an org with two writers whose seat handles differ from their account
+    handles: u_a goes by 'seat-a' there (account 'shared-name'), u_b goes by 'shared-name'
+    there (account 'other-b'). Returns the project id."""
+    from app.models import Membership, OrgMembership, Organization, Project, User
+    db.add_all([
+        Organization(id="org_spec", name="Spec Org"),
+        Project(id="p_spec", name="Spec", tag="SPC", org_id="org_spec"),
+        User(id="u_a", name="", handle="shared-name", email="a@spec.test", password_hash="x"),
+        User(id="u_b", name="", handle="other-b", email="b@spec.test", password_hash="x"),
+    ])
+    db.flush()
+    db.add_all([
+        OrgMembership(org_id="org_spec", user_id="u_a", role="member", handle="seat-a"),
+        OrgMembership(org_id="org_spec", user_id="u_b", role="member", handle="shared-name"),
+        Membership(user_id="u_a", project_id="p_spec", role="member", access="write"),
+        Membership(user_id="u_b", project_id="p_spec", role="member", access="write"),
+    ])
+    db.commit()
+    return "p_spec"
+
+
+def test_accept_resolves_the_org_seat_handle_and_not_the_account_handle(db):
+    """In an org project the accepting person is found by the handle they go by THERE:
+    'seat-a' locks as user:u_a; the name 'shared-name' is u_b's seat handle here, so it
+    picks u_b and never u_a (whose account handle that is); an account handle that is no
+    seat handle here resolves to nobody (GRPH-3269 handle-read regression)."""
+    pid = _spec_org_project(db)
+    _idea(db, pid, "## Flow\nbuilt", by="user:u_a")
+    out = docs.accept_spec(db, project_id=pid, slug="auth-flow", accepted_by="seat-a",
+                           at_commit=ACCEPT_COMMIT, actor="key:relay")
+    assert out["accepted_by"] == "user:u_a" and out["status"] == docs.LOCKED
+    # 'shared-name' is u_a's account handle but u_b's seat handle in this org: it picks u_b.
+    _idea(db, pid, "## Flow\nbuilt again", slug="second", by="user:u_a")
+    out2 = docs.accept_spec(db, project_id=pid, slug="second", accepted_by="shared-name",
+                            at_commit=ACCEPT_COMMIT, actor="key:relay")
+    assert out2["accepted_by"] == "user:u_b"
+    # 'other-b' is u_b's account handle, not a seat handle here: it locks nothing.
+    _idea(db, pid, "## Flow\nthird", slug="third", by="user:u_a")
+    with pytest.raises(errors.Validation, match="not a person with write"):
+        docs.accept_spec(db, project_id=pid, slug="third", accepted_by="other-b",
+                         at_commit=ACCEPT_COMMIT, actor="key:relay")
+    db.expire_all()
+    assert [r.status for r in _history(db, pid, "third")] == [docs.IDEA]
+
+
+def test_accept_refuses_an_ambiguous_name_and_locks_nothing(db):
+    """A name that identifies two writers (one by handle, one by email) is refused asking
+    for the id; nothing locks until the id disambiguates."""
+    from app.models import Membership, Project, User
+    db.add_all([
+        Project(id="p_amb", name="Amb", tag="AMB"),
+        User(id="u_p", name="", handle="dup-name", email="p@amb.test", password_hash="x"),
+        User(id="u_q", name="", handle="q-handle", email="dup-name", password_hash="x"),
+    ])
+    db.flush()
+    db.add_all([
+        Membership(user_id="u_p", project_id="p_amb", role="member", access="write"),
+        Membership(user_id="u_q", project_id="p_amb", role="member", access="write"),
+    ])
+    db.commit()
+    _idea(db, "p_amb", "## Flow\nbuilt", by="user:u_p")
+    with pytest.raises(errors.Validation, match="more than one person"):
+        docs.accept_spec(db, project_id="p_amb", slug="auth-flow", accepted_by="dup-name",
+                         at_commit=ACCEPT_COMMIT, actor="key:relay")
+    db.expire_all()
+    assert [r.status for r in _history(db, "p_amb", "auth-flow")] == [docs.IDEA]
+    out = docs.accept_spec(db, project_id="p_amb", slug="auth-flow", accepted_by="user:u_p",
+                           at_commit=ACCEPT_COMMIT, actor="key:relay")
+    assert out["accepted_by"] == "user:u_p" and out["status"] == docs.LOCKED
+
+
 # ---- GRPH-3299: a draft save needs a body; unlink takes none ----
 
 
