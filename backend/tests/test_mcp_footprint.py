@@ -322,14 +322,16 @@ CEILING = 21248
 # was already one line, so there was nothing left to trim there without losing the
 # lifecycle contract; the whole bill lands in the opt-in `prd` tier
 # (TIER_TOKENS["prd"] 3890 -> 3907) and CORE_TOKENS does not move. Headroom 12.
-# 21195 -> 21236, and CEILING 21207 -> 21248 with it (GRPH-3269): `put_document` gains
-# `accept`, `accepted_by` and `commit` — accepting a system-spec idea as built, a person's
-# act an agent may relay only with a named person. Three properties and one clause are the
-# whole bill: removing them measures 21195 again, under the old ceiling, so the raise is the
+# 21195 -> 21236 on the first cut, and CEILING 21207 -> 21248 with it (GRPH-3269); merged
+# onto GRPH-3299's 21206 the same bill measures 21247. `put_document` gains `accept`,
+# `accepted_by` and `commit` — accepting a system-spec idea as built, a person's act an
+# agent may relay only with a named person. Three properties and one clause are the whole
+# bill: removing them measures 21206 again, under the old ceiling, so the raise is the
 # CONTRACT (an agent cannot pass what it cannot see), not verbosity. The description was
 # already one line; the clause is as short as the act. The whole bill lands in the opt-in
-# `prd` tier (TIER_TOKENS["prd"] 3907 -> 3948) and CORE_TOKENS does not move. Headroom 12.
-MEASURED_TOKENS = 21236  # GRPH-3269: +41, put_document gains `accept`, `accepted_by` and `commit`; was 21195. GRPH-3293: +17, put_document gains `unlink` and `body` leaves required; was 21178. GRPH-3261: +6, put_document gains `base` (schema and prose) and the system-spec lifecycle description; was 21172. GRPH-3280: get_document gains slug stack, paid by trimming its description; was 21171. GRPH-3257: put_document gains system_spec and slug, paid by trimming its description; was 21177. GRPH-3159: +8, record_scan category enum gains secrets/inventory/config/branch_protection, paid partly by trimming its description; was 21169. GRPH-3156: +1, recommend_ruling gains `purpose_conflict`, paid by trimming its own description; was 21168. GRPH-3113: -5, search_items also matches a question subject; its description trimmed; was 21173. GRPH-3123: +10, report_graphban_issue gains `component` (grph/gbc/gbr) paid partly by trimming its own description and `detail`; was 21163. GRPH-3108: -5, create_item question_kind + subject paid by trimming setup_project; was 21168. P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
+# `prd` tier (TIER_TOKENS["prd"] 3919 -> 3959) and CORE_TOKENS does not move. Headroom 1 —
+# the same headroom GRPH-3299 itself landed with on main; the next addition does the arithmetic.
+MEASURED_TOKENS = 21247  # GRPH-3269: +41, put_document gains `accept`, `accepted_by` and `commit`; was 21206. GRPH-3299: +11, put_document says body is required, the no-edit link path (send current text) and that unlink takes no body, paid by trimming its own description; was 21195. GRPH-3293: +17, put_document gains `unlink` and `body` leaves required; was 21178. GRPH-3261: +6, put_document gains `base` (schema and prose) and the system-spec lifecycle description; was 21172. GRPH-3280: get_document gains slug stack, paid by trimming its description; was 21171. GRPH-3257: put_document gains system_spec and slug, paid by trimming its description; was 21177. GRPH-3159: +8, record_scan category enum gains secrets/inventory/config/branch_protection, paid partly by trimming its description; was 21169. GRPH-3156: +1, recommend_ruling gains `purpose_conflict`, paid by trimming its own description; was 21168. GRPH-3113: -5, search_items also matches a question subject; its description trimmed; was 21173. GRPH-3123: +10, report_graphban_issue gains `component` (grph/gbc/gbr) paid partly by trimming its own description and `detail`; was 21163. GRPH-3108: -5, create_item question_kind + subject paid by trimming setup_project; was 21168. P75 S1: +170 for answer_wait (ceiling 17775). GRPH-1650's
 # create_item `agent_id` is fleet-only (_FLEET_ONLY_ARGS), so it costs this manifest nothing.
 # 14187 -> 14199. `heartbeat` gains `status` and `files` (PRD-34 D5) — every agent reports what
 # it is doing, so this is core by nature and cannot be gated to a key class. Paid by trimming

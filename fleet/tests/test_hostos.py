@@ -801,6 +801,70 @@ def test_process_cwds_reads_this_processs_working_directory():
 
 
 @posix_only
+def test_process_cwds_reads_a_non_ascii_working_directory(tmp_path):
+    """macOS `lsof` under LC_ALL=C writes non-ASCII path bytes as ``\\xNN``. A
+    worktree on such a path would not match, and its leftovers would not be swept
+    (GRPH-3298). The C locale belongs on `ps lstart` only.
+
+    Sabotage: pass TZ=UTC/LC_ALL=C from every `_proc_tool` call and, on macOS,
+    this path no longer matches.
+    """
+    folder = tmp_path / "work-日本語"
+    folder.mkdir()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        cwd=str(folder),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        got = hostos.process_cwds([proc.pid])
+        assert proc.pid in got, "the cwd was unreadable"
+        assert Path(got[proc.pid]).resolve() == folder.resolve()
+        assert "\\x" not in got[proc.pid]
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@posix_only
+def test_the_utc_c_locale_is_only_on_the_lstart_call(monkeypatch):
+    """`process_cwds` and the other listings inherit the process locale.
+    `process_start_token` is the one call that forces TZ=UTC and LC_ALL=C.
+
+    Sabotage: set that env on every `_proc_tool` call and a non-lstart ask
+    carries it too.
+    """
+    seen: list[tuple[list[str], dict | None]] = []
+    real = hostos.subprocess.run
+
+    def run(argv, *args, **kwargs):
+        seen.append((list(argv), kwargs.get("env")))
+        return real(argv, *args, **kwargs)
+
+    monkeypatch.setattr(hostos.subprocess, "run", run)
+    token = hostos.process_start_token(os.getpid())
+    assert token and token.startswith("utc:")
+    assert hostos.process_command(os.getpid())
+    hostos.process_cwds([os.getpid()])
+
+    def _is_lstart(argv: list[str]) -> bool:
+        return len(argv) >= 3 and argv[0] == "ps" and argv[2] == "lstart="
+
+    lstart = [env for argv, env in seen if _is_lstart(argv)]
+    others = [(argv, env) for argv, env in seen if not _is_lstart(argv)]
+    assert lstart and all(
+        env is not None and env.get("TZ") == "UTC" and env.get("LC_ALL") == "C"
+        for env in lstart
+    )
+    assert others, "no non-lstart tool call was observed"
+    leaked = [
+        (argv, None if env is None else {"TZ": env.get("TZ"), "LC_ALL": env.get("LC_ALL")})
+        for argv, env in others
+    ]
+    assert all(env is None for _argv, env in others), leaked
+
+
+@posix_only
 def test_own_live_pids_includes_self_and_excludes_other_users():
     pids = hostos.own_live_pids()
     assert os.getpid() in pids
@@ -918,3 +982,190 @@ def test_hostos_imports_where_signal_has_no_sigkill():
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+# --- GRPH-3298: a name that is not valid UTF-8, and a start time that moves with TZ -----
+
+
+class _FakeProcPath(type(Path())):
+    """Redirect `/proc` (and everything under it) at a fixture directory, so the Linux
+    branch runs on macOS too and a stat entry can hold bytes a real host would."""
+
+    proc_dir: Path | None = None
+
+    def __new__(cls, *args, **kwargs):
+        if args:
+            text = str(args[0])
+            if text == "/proc":
+                return Path(cls.proc_dir)
+            if text.startswith("/proc/"):
+                return Path(cls.proc_dir) / text[len("/proc/"):]
+        return Path(*args, **kwargs)
+
+
+@posix_only
+def test_process_parents_and_name_read_a_stat_cut_inside_a_character(tmp_path, monkeypatch):
+    """A comm with spaces, a closing parenthesis and bytes cut inside a multi-byte
+    character must not raise out of the host-wide listing (GRPH-3298 defect 1)."""
+    proc_dir = tmp_path / "proc"
+    proc_dir.mkdir()
+    # "a b) " then the first two bytes of 日 (e6 97 a5) — cut inside the character.
+    cut = b"a b) \xe6\x97"
+    tricky = proc_dir / "101"
+    tricky.mkdir()
+    (tricky / "stat").write_bytes(b"101 (" + cut + b") S 42 101 101 0 -1 0\n")
+    (tricky / "comm").write_bytes(cut + b"\n")
+    normal = proc_dir / "202"
+    normal.mkdir()
+    (normal / "stat").write_bytes(b"202 (python) S 1 202 202 0 -1 0\n")
+    (normal / "comm").write_bytes(b"python\n")
+
+    monkeypatch.setattr(hostos, "Path", _FakeProcPath)
+    monkeypatch.setattr(_FakeProcPath, "proc_dir", proc_dir)
+
+    parents = hostos.process_parents()
+    assert parents is not None
+    assert parents[101] == 42, "the cut name broke the ppid parse or the whole listing"
+    assert parents[202] == 1
+    name = hostos.process_name(101)
+    assert name and name.startswith("a b)"), name
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="prctl PR_SET_NAME is Linux")
+def test_a_real_process_with_a_cut_cjk_name_does_not_break_the_listing():
+    """The kernel cuts comm at 15 bytes; 'xx日本語サーバー' is cut inside a character.
+    Reproduced with a real process, the way the defect was found (GRPH-3298)."""
+    code = (
+        "import ctypes, time\n"
+        "libc = ctypes.CDLL(None)\n"
+        "libc.prctl(15, 'xx日本語サーバー'.encode('utf-8'), 0, 0, 0)\n"
+        "time.sleep(300)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        parents = hostos.process_parents()
+        assert parents is not None and proc.pid in parents
+        assert hostos.process_name(proc.pid), "the cut name read as nothing or raised"
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@posix_only
+def test_start_token_does_not_change_with_timezone_or_locale(monkeypatch):
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        first = hostos.process_start_token(proc.pid)
+        assert first and first.startswith("utc:")
+        monkeypatch.setenv("TZ", "Pacific/Kiritimati")
+        monkeypatch.setenv("LC_ALL", "fr_FR.UTF-8")
+        assert hostos.process_start_token(proc.pid) == first
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("recorded,current,expected", [
+    (None, "utc:x", None),
+    ("utc:x", None, None),
+    ("", "utc:x", None),
+    ("utc:x", "utc:x", True),
+    ("utc:x", "utc:y", False),
+    ("proc:1", "proc:1", True),
+    ("proc:1", "proc:2", False),
+    # An older supervisor's untagged lstart text cannot be compared with a tagged read.
+    ("Mon Dec 28 10:00:00 2026", "utc:Mon Dec 28 10:00:00 2026", None),
+    ("Mon Dec 28 10:00:00 2026", "proc:123", None),
+    ("utc:x", "proc:x", None),
+    # Two untagged tokens (Windows wmic CreationDate) compare by equality.
+    ("20261228100000.000000+000", "20261228100000.000000+000", True),
+])
+def test_start_tokens_match(recorded, current, expected):
+    assert hostos.start_tokens_match(recorded, current) is expected
+
+
+def _pty_child(cwd: Path, marker: str | None = None):
+    """A session leader that HAS a controlling terminal (a person's shell, modelled).
+
+    With `marker`, it carries the child's environment marker — the case where a
+    person's shell inherited the marker through a tmux server the child started.
+
+    Returns only after the child has called TIOCSCTTY and written one byte on a
+    pipe. Returning at Popen races the caller: `/proc/<pid>/stat` tty_nr (and a
+    fast `ps`) still says there is no terminal, and a sweep then signals the
+    shell (GRPH-3298).
+    """
+    import pty
+    import select
+
+    master, slave = pty.openpty()
+    ready_r, ready_w = os.pipe()
+    code = (
+        "import fcntl, os, sys, termios, time\n"
+        "os.setsid()\n"
+        "fcntl.ioctl(int(sys.argv[1]), termios.TIOCSCTTY, 0)\n"
+        "os.write(int(sys.argv[2]), b'1')\n"
+        "time.sleep(300)\n"
+    )
+    env = None if marker is None else {**os.environ, hostos.CHILD_MARKER_ENV: marker}
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code, str(slave), str(ready_w)],
+            cwd=str(cwd), env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            pass_fds=(slave, ready_w),
+        )
+    except Exception:
+        os.close(master)
+        os.close(slave)
+        os.close(ready_r)
+        os.close(ready_w)
+        raise
+    os.close(slave)
+    os.close(ready_w)
+    try:
+        ready, _, _ = select.select([ready_r], [], [], 5)
+        got = os.read(ready_r, 1) if ready else b""
+    finally:
+        os.close(ready_r)
+    if got != b"1":
+        proc.kill()
+        proc.wait(timeout=5)
+        os.close(master)
+        raise RuntimeError("pty child exited before taking a controlling terminal")
+    return proc, master
+
+
+@posix_only
+def test_a_process_with_a_controlling_terminal_is_detected(tmp_path):
+    """Sabotage: return from `_pty_child` before reading the readiness byte and
+    this is False — the child has not called TIOCSCTTY yet."""
+    proc, master = _pty_child(tmp_path)
+    try:
+        assert hostos.process_has_controlling_tty(proc.pid) is True
+    finally:
+        os.close(master)
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@posix_only
+def test_a_session_leader_without_a_terminal_has_no_controlling_terminal(tmp_path):
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"], cwd=str(tmp_path),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **spawn_kwargs(),
+    )
+    try:
+        assert hostos.process_has_controlling_tty(proc.pid) is False
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def test_a_dead_pid_has_no_readable_controlling_terminal():
+    assert hostos.process_has_controlling_tty(999_999_999) is None

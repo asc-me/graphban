@@ -135,6 +135,33 @@ def test_a_child_left_without_a_reap_is_named_in_the_summary(
     assert "never reaped" in payload["unreaped"][REUSED]
 
 
+def test_one_childs_reap_raising_does_not_strand_the_next(
+    git_repo: Path, tmp_path: Path, published: list[str], monkeypatch
+):
+    """GRPH-3298: `_reap_all` had no guard, so one child's reap raising ended the loop
+    and stranded every later child's work. The failure is reported and the next child
+    is still reaped and proposed, the same guard `_reap_exited` already has.
+
+    Sabotage: drop the try/except around `reap_held` in `_reap_all` and this raises.
+    """
+    wave, fresh, reused = _pass(git_repo, tmp_path / "ws")
+    real = sup.wt_mod.reap_held
+    calls: list[str] = []
+
+    def flaky(tree, *args, **kwargs):
+        calls.append(tree.branch)
+        if len(calls) == 1:
+            raise RuntimeError("the reap blew up")
+        return real(tree, *args, **kwargs)
+
+    monkeypatch.setattr(sup.wt_mod, "reap_held", flaky)
+    _reap_all(wave, [fresh, reused])
+
+    assert any("reap failed" in f and fresh.branch in f for f in wave.failures), wave.failures
+    assert [r.branch for r in wave.reaped] == [reused.branch]
+    assert published == [reused.branch]
+
+
 @posix_only
 def test_failed_launch_reaps_its_tree_without_signalling_a_live_siblings_helper(
     git_repo: Path, tmp_path: Path, monkeypatch,

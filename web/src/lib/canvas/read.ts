@@ -73,13 +73,12 @@ function plainLabel(label: string): string {
 
 function stripQuotes(label: string): string {
   const text = label.trim();
-  if (
+  const unquoted =
     (text.startsWith('"') && text.endsWith('"')) ||
     (text.startsWith("'") && text.endsWith("'"))
-  ) {
-    return plainLabel(text.slice(1, -1));
-  }
-  return plainLabel(text);
+      ? text.slice(1, -1)
+      : text;
+  return plainLabel(unquoted).replace(/#quot;/g, '"');
 }
 
 function readId(line: string, i: number): { id: string; end: number } | null {
@@ -91,7 +90,13 @@ function readId(line: string, i: number): { id: string; end: number } | null {
 function parseShapeAt(line: string, i: number): { label: string; end: number } | null {
   for (const [open, close] of SHAPE_OPENERS) {
     if (!line.startsWith(open, i)) continue;
-    const end = line.indexOf(close, i + open.length);
+    let start = i + open.length;
+    if (line[start] === '"') {
+      const quote = line.indexOf('"', start + 1);
+      if (quote < 0) return null;
+      start = quote + 1;
+    }
+    const end = line.indexOf(close, start);
     if (end < 0) return null;
     return { label: stripQuotes(line.slice(i + open.length, end)), end: end + close.length };
   }

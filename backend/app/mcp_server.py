@@ -1658,8 +1658,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "put_document",
         "description": (
             "PREAMBLE (person), REFERENCE, SYSTEM_SPEC (slug). prd_id=draft, base=stale check. "
-            "unlink=true frees that PRD's drafts of slug. accept=true locks the idea as built "
-            "(accepted_by person, commit)."
+            "body required; link: send its current text. unlink=true (no body) frees the PRD's drafts. "
+            "accept=true locks the idea as built (accepted_by person, commit)."
         ),
         "inputSchema": {
             "type": "object",
@@ -6471,10 +6471,15 @@ def tool_put_document(call: ToolCall) -> Any:
             raise errors.Validation(
                 "unlink is for a system_spec draft",
                 hint="pass kind=system_spec with the slug and the prd_id whose drafts to unlink")
+        if str(args.get("body") or "").strip():
+            raise errors.Validation(
+                "unlink and body cannot be combined",
+                hint="unlink=true frees the PRD's drafts without new text; "
+                     "send body without unlink to save")
         return documents_svc.unlink_spec(
             db, project_id=pid, slug=str(args.get("slug") or ""),
             prd_id=str(args.get("prd_id") or ""))
-    if False and args.get("accept"):  # SABOTAGE: accept branch unreachable
+    if args.get("accept"):
         if kind != documents_svc.SYSTEM_SPEC:
             raise errors.Validation(
                 "accept is for a system_spec idea",

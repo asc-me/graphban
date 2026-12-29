@@ -224,8 +224,9 @@ class _Cursor:
     until: str | None = None
 
 
-def _read_shape(line: str, i: int) -> tuple[str, int] | None:
-    """The label of the shape that opens at `i` and where it ends, or None."""
+def _shape_at(line: str, i: int) -> tuple[int, int, int] | None:
+    """The shape that opens at `i`: where its closer starts, and the lengths of its opener
+    and closer. None when no shape opens there."""
     best: tuple[int, int, int] | None = None  # (where it closes, opener length, closer length)
     for open_, close in _SHAPES:
         if not line.startswith(open_, i):
@@ -242,13 +243,19 @@ def _read_shape(line: str, i: int) -> tuple[str, int] | None:
         end = line.find(close, start)
         if end >= 0 and (best is None or end < best[0]):
             best = (end, len(open_), len(close))
+    return best
+
+
+def _read_shape(line: str, i: int) -> tuple[str, int] | None:
+    """The label of the shape that opens at `i` and where it ends, or None."""
+    best = _shape_at(line, i)
     if best is None:
         return None
     end, opened, closed = best
     label = line[i + opened:end].strip()
     if len(label) >= 2 and label[0] == '"' and label[-1] == '"':
         label = label[1:-1]
-    return label, end + closed
+    return label.replace("#quot;", '"'), end + closed
 
 
 def _flow_tokens(line: str) -> list[tuple[str, int, int, str | None, str | None]]:

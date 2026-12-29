@@ -759,9 +759,18 @@ def put_draft(
     it links, or the approved version a new draft opens from. A stale base is refused
     naming the newer version, so a second editor never overwrites the first — whatever
     another PRD has saved above this PRD's draft.
+
+    A save needs text (GRPH-3299): an empty body is refused, never a silent no-op or a
+    draft copied from the locked version. Linking without new text sends the current
+    text as body; `link_spec` is the no-text link.
     """
     if not created_by:
         raise errors.Validation("a draft needs a writer")
+    if not (body or "").strip():
+        raise errors.Validation(
+            "body is empty",
+            hint="a draft save needs text; to link a spec to a PRD without editing, "
+                 "send its current text as body (get_document returns it)")
     slug = _spec_slug(slug)
     title = (title or "").strip()
     rows = _spec_rows(db, project_id, slug)
@@ -769,8 +778,6 @@ def put_draft(
         # A spec started from a PRD, with no prior idea: first draft is 0.1.
         if not title:
             raise errors.Validation("title is empty", hint="a draft is listed by title")
-        if not (body or "").strip():
-            raise errors.Validation("body is empty", hint="a draft needs text")
     prd = _draft_prd(db, project_id, prd_id)
     live = _own_live_drafts(db, rows, prd)
     lock = _newest_lock(rows)
@@ -804,9 +811,6 @@ def put_draft(
         return to_dict(doc)
     identity = spec_text_hash(body)
     if current is not None:
-        if not (body or "").strip():
-            db.commit()
-            return to_dict(current)
         if _same_spec_text(current, identity):
             # Same rule as an idea: the text decides the version. A new non-empty
             # title is written on this unlocked row so the rename is not lost.
