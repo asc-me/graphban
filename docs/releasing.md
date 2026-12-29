@@ -120,10 +120,15 @@ yourself). A supervisor records each child's start time in the roster, and the f
 that token changed: since 0.18.78rc24 it is a `utc:`-tagged reading taken under `TZ=UTC`
 and `LC_ALL=C`, where 0.18.78rc23 and earlier wrote the untagged `ps lstart` text in the
 reader's own timezone and locale. The newer fleet reads both forms (GRPH-3302), but rc23
-cannot read the new tagged token — it compares the two as different strings, concludes the
-pid was reused, and drops the child from the roster without salvaging its work. So a
-downgrade while children are running strands them: nothing applies their time limit,
-renews their lease or collects their work. Drain first, then downgrade.
+and earlier cannot read the new tagged token — they compare the two as different strings
+and conclude the pid was reused. The child is then treated as exited: its work present at
+that moment is committed once as a salvage, its worktree folder is removed while the child
+is still running in it, and it is dropped from the roster (GRPH-3317). The process is not
+killed, but nothing supervises it afterwards — no time limit, no lease renewal — and
+whatever it does after that one commit can be lost with the folder. A child that has
+already finished is salvaged correctly.
+
+A downgrade with no child running is safe. Drain first, then downgrade.
 
 ## Major versions and their release notes
 
