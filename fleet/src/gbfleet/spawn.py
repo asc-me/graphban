@@ -109,6 +109,16 @@ class AttachedProcess:
         self._not_ours = False
         self._zombie_checked = float("-inf")
 
+    def identity_match(self) -> bool | None:
+        """A fresh identity reading, for `stop` just before it would signal (GRPH-3302).
+
+        True only on a positive match — the start token (an rc23 record's untagged
+        token is compared in rc23's own form) or the recorded marker. None when the
+        host cannot tell, False when the pid is proven somebody else's.
+        """
+        now = process_start_token(self.pid)
+        return process_identity_match(self.pid, self._token, now, self._marker)
+
     def poll(self) -> int | None:
         if self.returncode is not None:
             return self.returncode
@@ -1027,10 +1037,27 @@ def stop(child: Child, reason: Reason, grace: float = TERM_GRACE) -> Stopped:
     **Cleans up nothing.** No seat file removed, no worktree touched, no branch deleted.
     Every path into here is a path where something already went wrong, and tidying at
     that moment is how uncommitted work disappears. Salvage happens at reap.
+
+    An ADOPTED child is signalled only on a positive identity match — its start token
+    (an rc23 record's untagged token is compared in rc23's own form) or its recorded
+    marker (GRPH-3302). The original Popen is gone, so the pid alone is not proof:
+    a reused pid whose environment cannot be read once took a SIGTERM aimed at the
+    dead child's process group. Unknown identity sends nothing and is reported.
     """
     child.stopped_because = reason
     if not child.running:
         return Stopped(reason=reason, escalated=False, exit_code=child.process.returncode)
+
+    if child.attached and isinstance(child.process, AttachedProcess):
+        match = child.process.identity_match()
+        if match is not True:
+            observe.emit(
+                "stop_skipped_unknown_identity", pid=child.process.pid, branch=child.branch,
+                reason=("the pid is proven somebody else's" if match is False else
+                        "the adopted pid's identity cannot be proven"),
+                detail="nothing was signalled",
+            )
+            return Stopped(reason=reason, escalated=False, exit_code=None)
 
     tree = child.tree or ProcessTree(child.process, attached=child.attached)
     tree.terminate()

@@ -802,8 +802,9 @@ def process_start_token(pid: int) -> str | None:
     `ps` and `lsof` calls do not — macOS `lsof` in the C locale escapes non-ASCII
     paths, and a cwd would then miss its worktree. A token in a format the reader
     cannot compare counts as unknown, not as a reused pid. Roster files written by
-    older supervisors carry untagged `lstart` text; `start_tokens_match` reads them
-    and answers unknown rather than guessing.
+    0.18.78rc23 carry untagged `lstart` text; `legacy_start_token` reads the start time
+    the same way and `process_identity_match` compares in that form, so a match still
+    adopts the child (GRPH-3302).
     """
     if WINDOWS:
         try:
@@ -828,6 +829,24 @@ def process_start_token(pid: int) -> str | None:
     return "utc:" + token if token else None
 
 
+def legacy_start_token(pid: int) -> str | None:
+    """The start time read the way 0.18.78rc23 read it: `ps -o lstart=` in the
+    INHERITED environment, untagged (GRPH-3302). None when the host cannot tell.
+
+    rc23 rosters carry this text and no child marker, so an upgrade can only adopt
+    those children by comparing in the same form. The rendering moves with the
+    reader's timezone and locale, so a MATCH proves identity but a mismatch does not
+    prove reuse — the environment may have changed, not the process (GRPH-3298).
+    Windows' wmic CreationDate is the same untagged reading in both versions.
+    """
+    if WINDOWS:
+        return process_start_token(pid)
+    listed = _proc_tool(["ps", "-o", "lstart=", "-p", str(pid)])
+    if listed is None:
+        return None
+    return listed.stdout.strip() or None
+
+
 def _start_token_format(token: str) -> str:
     for tag in ("proc:", "utc:"):
         if token.startswith(tag):
@@ -842,6 +861,8 @@ def start_tokens_match(recorded: str | None, current: str | None) -> bool | None
     different formats (an older supervisor's untagged `lstart` text against a
     tagged reading), is unknown — and a caller that would signal or drop a live
     pid on a mismatch must treat unknown as "do not" (GRPH-3298).
+    `process_identity_match` is the caller that also reads the untagged form and
+    compares rc23 records in it (GRPH-3302); this function stays a pure comparison.
     """
     if not recorded or not current:
         return None
@@ -859,8 +880,22 @@ def process_identity_match(
     can still prove identity. If the environment is temporarily unreadable, leave
     identity unknown rather than treating a changed reading as proof of reuse.
     Windows has no environment reader and uses the creation token alone.
+
+    A recorded token in 0.18.78rc23's untagged form is also compared against a fresh
+    reading in that same form (GRPH-3302): a match adopts the child. A mismatch in
+    that form alone proves nothing — the old rendering moved with the reader's
+    timezone and locale — so it stays unknown unless the marker check resolves it:
+    an environment readable WITHOUT the recorded marker proves the pid was reused.
     """
     match = start_tokens_match(recorded, current)
+    if match is None and recorded and _start_token_format(recorded) == "legacy":
+        legacy = start_tokens_match(recorded, legacy_start_token(pid))
+        if legacy is True:
+            match = True
+        elif legacy is False and marker:
+            # Let the marker check below confirm reuse; without a recorded marker
+            # there is nothing to confirm it with, and the answer stays unknown.
+            match = False
     if match is True or not marker or WINDOWS:
         return match
     carries = process_env_marker(pid)

@@ -1443,7 +1443,9 @@ def cycle_waits(view: WaitView, *, directory: Path, start: Callable[[str], objec
 
 #: A running arbiter child's record: `{pid, token, started, n, model, question_version,
 #: stopped}`. `token` is `hostos.process_start_token(pid)` at spawn: a live pid whose token is
-#: missing or different is not our child (a reboot, a reused pid) and is never signalled. It is
+#: missing or unknown is not our child (a reboot, a reused pid) and is never signalled. A
+#: record written by 0.18.78rc23 carries untagged `lstart` text; `_ours` compares it in that
+#: same form, so the child is still recognised after an upgrade (GRPH-3302). It is
 #: null for a child that had already exited when it was read (GRPH-3146): the next cycle records
 #: that try as ended.
 ARBITER = ".arbiter"
@@ -1597,9 +1599,15 @@ def _start_token(pid: int) -> str | None:
 
 
 def _ours(pid: int, token: str | None) -> bool:
-    """Is `pid` still the arbiter child we started? Only when it is alive AND its start token
-    equals the one recorded at spawn: a missing or different token is somebody else's process."""
-    return bool(token) and _alive(pid) and _start_token(pid) == token
+    """Is `pid` still the arbiter child we started? Only when it is alive AND its start
+    token positively matches the one recorded at spawn, compared with the same helper
+    adoption uses — so an arbiter recorded by 0.18.78rc23 (untagged `lstart` text) is
+    still recognised after an upgrade (GRPH-3302). A missing or unknown token is
+    somebody else's process."""
+    from . import hostos
+
+    return (bool(token) and _alive(pid)
+            and hostos.process_identity_match(pid, token, _start_token(pid), "") is True)
 
 
 def stop_arbiter(pid: int, token: str | None) -> None:

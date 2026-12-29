@@ -1089,6 +1089,57 @@ def test_start_tokens_match(recorded, current, expected):
     assert hostos.start_tokens_match(recorded, current) is expected
 
 
+@posix_only
+def test_an_untagged_rc23_token_is_compared_in_the_form_rc23_read_it():
+    """GRPH-3302: rc23 recorded untagged lstart text. The upgrade reads the start time
+    the same way (inherited environment, no TZ/LC_ALL override) and a match proves
+    identity. Sabotage: drop the legacy fallback in `process_identity_match` and the
+    answer is None — the child an rc23 roster names is unadoptable."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        legacy = hostos.legacy_start_token(proc.pid)
+        assert legacy and not legacy.startswith(("utc:", "proc:"))
+        current = hostos.process_start_token(proc.pid)
+        assert current and current.startswith("utc:")
+        # The pure comparison cannot bridge the two formats; the identity check can.
+        assert hostos.start_tokens_match(legacy, current) is None
+        assert hostos.process_identity_match(proc.pid, legacy, current, "") is True
+        # A mismatch in the old form alone proves nothing: the rendering moves with
+        # the reader's TZ/locale (GRPH-3298), so without a marker it stays unknown.
+        assert hostos.process_identity_match(
+            proc.pid, "Mon Dec 28 10:00:00 2026", current, "") is None
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+@posix_only
+def test_a_legacy_mismatch_with_a_recorded_marker_is_resolved_by_the_environment(monkeypatch):
+    """GRPH-3302: with a recorded marker, the environment decides a legacy mismatch —
+    readable WITH the marker is still that child; readable WITHOUT it proves the pid
+    was reused; unreadable stays unknown."""
+    env = {**os.environ, hostos.CHILD_MARKER_ENV: "the-childs-marker"}
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+    )
+    try:
+        current = hostos.process_start_token(proc.pid)
+        wrong = "Mon Dec 28 10:00:00 2026"
+        assert hostos.process_identity_match(proc.pid, wrong, current, "the-childs-marker") is True
+        assert hostos.process_identity_match(
+            proc.pid, wrong, current, "another-childs-marker") is False
+        monkeypatch.setattr(hostos, "process_env_marker", lambda pid: None)
+        assert hostos.process_identity_match(
+            proc.pid, wrong, current, "another-childs-marker") is None
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 def _pty_child(cwd: Path, marker: str | None = None):
     """A session leader that HAS a controlling terminal (a person's shell, modelled).
 

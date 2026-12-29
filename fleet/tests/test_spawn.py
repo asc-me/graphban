@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from gbfleet import hostos
 from gbfleet import seat as seat_mod
 from gbfleet.seat import INSTRUCTION, Seat, WouldDeclareParentage, instruction_for
 from gbfleet.spawn import (
@@ -639,6 +640,69 @@ def test_attached_process_still_exits_on_a_reused_pid(monkeypatch, marker):
         monkeypatch.setattr("gbfleet.hostos.process_env_marker", lambda pid: "another-child")
         adopted = AttachedProcess(proc.pid, "utc:recorded", marker=marker)
         assert adopted.poll() == 0
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+# --- GRPH-3302: stop() signals an adopted child only on a positive identity match ---
+
+
+@pytest.mark.skipif(hostos.WINDOWS, reason="the POSIX identity gate; Windows stop is covered above")
+@pytest.mark.parametrize("case", ["match", "unknown", "unreadable_env", "reused"])
+def test_stop_signals_an_adopted_child_only_on_a_positive_identity_match(
+    case, monkeypatch, tmp_path,
+):
+    """GRPH-3302: the original Popen is gone, so the pid alone is not proof. On macOS,
+    stop() of an adopted child whose pid had been reused by a program with an UNREADABLE
+    environment sent SIGTERM to that program's process group. Unknown identity sends
+    nothing and is reported; a proven match stops the child as before.
+
+    Sabotage: drop the identity gate in `stop` and the unknown / unreadable_env cases
+    signal the live process.
+    """
+    from gbfleet import observe
+    from gbfleet.spawn import AttachedProcess
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        **spawn_kwargs(),
+    )
+    try:
+        marker = ""
+        if case == "match":
+            recorded = hostos.process_start_token(proc.pid)
+            assert recorded, "this host cannot read a start token"
+        elif case == "unknown":
+            recorded = "utc:recorded"
+            monkeypatch.setattr("gbfleet.spawn.process_start_token", lambda pid: None)
+        else:
+            recorded = "utc:recorded"
+            marker = "the-childs-marker"
+            monkeypatch.setattr("gbfleet.spawn.process_start_token", lambda pid: "utc:different")
+            if case == "unreadable_env":
+                monkeypatch.setattr(hostos, "process_env_marker", lambda pid: None)
+        adopted = AttachedProcess(proc.pid, recorded, marker=marker)
+        child = Child(
+            adapter="fake", worktree=tmp_path, branch="gb/w-1", base="main",
+            seat_path=tmp_path / ".gbfleet-seat", process=adopted,
+            started_at=time.monotonic(), log_dir=tmp_path, attached=True, marker=marker,
+        )
+        heard: list = []
+        with observe.listening(lambda e, f: heard.append((e, f))):
+            result = stop(child, Reason.SHUTDOWN, grace=5)
+        if case == "match":
+            assert proc.poll() is not None, "a proven adopted child was not stopped"
+            assert result.reason is Reason.SHUTDOWN
+        else:
+            assert proc.poll() is None, "an unproven adopted pid was signalled"
+        if case in ("unknown", "unreadable_env"):
+            assert result.exit_code is None
+            assert any(e == "stop_skipped_unknown_identity" for e, _ in heard), heard
+        if case == "reused":
+            # poll reads the proven reuse as exit; stop sends nothing either way.
+            assert result.exit_code == 0
     finally:
         proc.kill()
         proc.wait(timeout=5)

@@ -108,6 +108,15 @@ last line.
    is one host to pin back to the previous version (`pip install graphban-fleet==<previous>`)
    and a fix to tag, not a fleet to recover.
 
+**Before going BACK to an older fleet version, let every running child finish.** Children
+outlive their supervisor, and the roster is how the next one adopts them. 0.18.78rc23 and
+earlier read the start token as untagged `ps lstart` text and cannot compare the `utc:`-tagged
+token a newer fleet records: to rc23 a live child's token looks like a stranger's, so it drops
+the child from the roster, never applies its time limit or renews its lease, and never salvages
+its work when it exits (GRPH-3302). The newer fleet reads rc23's untagged records and adopts
+those children; the reverse does not hold. Stop the drain, wait for the children to exit and
+be reaped, and only then install the older version.
+
 Why: gbfleet 0.18.75 was tagged and installed on every drain host on both machines in one
 step. Its new cross-project wait pass killed every `--line` and `--drain` run for hours
 (GRPH-2614). One `--line` cycle on one host would have shown `stall … last action: start`

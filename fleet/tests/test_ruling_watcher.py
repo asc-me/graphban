@@ -456,6 +456,34 @@ def test_a_bystander_on_a_reused_pid_is_never_signalled(tmp_path):
         bystander.wait()
 
 
+@pytest.mark.skipif(hostos.WINDOWS, reason="rc23's untagged ps lstart token is POSIX")
+def test_an_arbiter_recorded_by_rc23_is_recognised_after_the_upgrade():
+    """GRPH-3302: rc23 wrote the arbiter's start token as untagged lstart text. `_ours`
+    compares with the same helper adoption uses, so the child is still recognised —
+    and stopped at its time limit — after the upgrade. A wrong untagged token is still
+    a stranger's process.
+
+    Sabotage: restore the exact `_start_token(pid) == token` comparison in `_ours` and
+    the rc23 record is not recognised.
+    """
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    try:
+        listed = subprocess.run(["ps", "-o", "lstart=", "-p", str(proc.pid)],
+                                capture_output=True, text=True, check=True)
+        rc23_token = listed.stdout.strip()
+        assert rc23_token and not rc23_token.startswith("utc:")
+        assert watcher._ours(proc.pid, rc23_token), "an rc23 arbiter record was not recognised"
+        assert not watcher._ours(proc.pid, "Thu Jan  1 00:00:00 1970")
+        watcher.stop_arbiter(proc.pid, rc23_token)
+        proc.wait(timeout=10)
+        assert proc.poll() is not None, "the recognised rc23 arbiter was not stopped"
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 def test_a_record_without_a_token_never_signals_any_pid(tmp_path, monkeypatch):
     """GRPH-3146 keeps records without a token. Even past the time limit, with the pid alive and
     a host that reads no token for it either (nothing equals nothing), no signal is sent."""

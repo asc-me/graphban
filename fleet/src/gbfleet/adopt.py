@@ -81,7 +81,7 @@ class Verdict:
     """What to do with one record."""
 
     snapshot: Snapshot
-    #: attached | gone | unadoptable
+    #: attached | gone | unadoptable | reused
     fate: str
     why: str = ""
 
@@ -166,14 +166,30 @@ def snapshot_of(child: Child, slot: str = "") -> Snapshot:
 
 
 def persist(path: Path, children: list[Child]) -> None:
-    """Running children only. A reaped child is gone from the file so the next
-    takeover does not salvage a tree that is already gone.
+    """Running children only, plus the records of children this supervisor does not
+    know about. A reaped child is gone from the file so the next takeover does not
+    salvage a tree that is already gone.
+
+    The records `recover` kept for live children it could not adopt are not this
+    supervisor's children: rewriting the file without them is how an upgrade dropped
+    a still-running rc23 child from the roster, after which nothing applied its time
+    limit, renewed its lease or salvaged its work (GRPH-3302). They stay until a
+    `recover` attaches or salvages them — a pid this supervisor knows, running or
+    exited, is replaced or dropped as before.
 
     The roster is a convenience for re-adoption: a failed write (a full /tmp) is
     logged once per errno and retried on the next tick, never raised into the loop."""
+    known = {c.pid for c in children}
+    fresh = [snapshot_of(c) for c in children if c.running]
+    prior = load(path)
+    kept = [] if isinstance(prior, UnadoptableFile) else [s for s in prior if s.pid not in known]
+    _write_roster(path, fresh + kept)
+
+
+def _write_roster(path: Path, snapshots: list[Snapshot]) -> None:
     key = str(path)
     try:
-        save(path, [snapshot_of(c) for c in children if c.running])
+        save(path, snapshots)
     except OSError as exc:
         errno_ = exc.errno
         if _persist_failed.get(key, "unset") != errno_:
@@ -195,7 +211,15 @@ def classify(snap: Snapshot) -> Verdict:
     unknown, not a reused pid (GRPH-3298). A live pid that still carries the
     recorded marker IS that child — the marker is random per child and everything
     it starts inherits it — so it attaches even when the token cannot vouch for it,
-    and the token is refreshed to the current reading (or to unknown).
+    and the token is refreshed to the current reading (or to unknown). An rc23
+    record's untagged token is compared in rc23's own form, so a match adopts it
+    (GRPH-3302).
+
+    `reused` is the one proven answer: the token differs AND the live process's
+    environment is readable without the recorded marker, so the child is dead and
+    the pid belongs to somebody else. Its work is salvaged and nothing is signalled
+    (GRPH-3302). A differing token with no recorded marker proves nothing — the
+    alive guard keeps that tree and record.
     """
     if not pid_is_alive(snap.pid):
         return Verdict(snap, "gone", "pid is not running")
@@ -205,7 +229,15 @@ def classify(snap: Snapshot) -> Verdict:
         snap.start_token = now
         return Verdict(snap, "attached")
     if match is False:
-        return Verdict(snap, "unadoptable", "pid was reused")
+        if snap.marker:
+            return Verdict(
+                snap, "reused",
+                "pid was reused: the live process does not carry the child's marker",
+            )
+        return Verdict(
+            snap, "unadoptable",
+            "start token differs and no marker was recorded to prove reuse",
+        )
     return Verdict(
         snap, "unadoptable",
         "cannot tell this live pid from a reused one",
@@ -288,6 +320,7 @@ def recover(
     # a helper in the first tree, and an unknown start token never proves a pid dead.
     verdicts = [classify(snap) for snap in loaded]
     keep_pids = {v.snapshot.pid for v in verdicts if v.fate != "gone"}
+    kept: list[Snapshot] = []
     for verdict in verdicts:
         snap = verdict.snapshot
         occupied.add(snap.branch)
@@ -297,6 +330,14 @@ def recover(
                 continue
             except OSError as exc:
                 notes.append(f"{snap.branch}: attach failed ({exc}); treating as unadoptable")
+        elif verdict.fate == "reused":
+            # GRPH-3302: the child is dead and the pid belongs to somebody else —
+            # proven by a readable environment without the recorded marker. Salvage
+            # the work the dead child left and remove its folder; keep_pids shields
+            # the process now holding the pid (and its descendants) from the sweep.
+            notes.append(f"{snap.branch}: {verdict.why}; salvaging the dead child's work")
+            _salvage_snapshot(repo, snap, notes, salvaged, keep_pids=keep_pids)
+            continue
         elif verdict.fate == "unadoptable":
             notes.append(f"{snap.branch}: unadoptable ({verdict.why})")
         if pid_is_alive(snap.pid) and not pid_is_zombie(snap.pid):
@@ -305,13 +346,17 @@ def recover(
             # so the keep-list walk does not protect them) and removed the tree. A
             # live pid keeps its tree whichever way the token check comes out; the
             # cost is disk, and a reused pid is somebody else's process to decide about.
+            # GRPH-3302: it keeps its RECORD too — dropping it is how an upgrade lost
+            # a still-running rc23 child, and a later pass can only finish what the
+            # roster still names.
             notes.append(
                 f"{snap.branch}: pid {snap.pid} is alive; tree left in place, nothing signalled"
             )
+            kept.append(snap)
             continue
         _salvage_snapshot(repo, snap, notes, salvaged, keep_pids=keep_pids)
 
-    persist(path, attached)
+    _write_roster(path, [snapshot_of(c) for c in attached] + kept)
     return Recovered(attached, occupied, notes, salvaged)
 
 
