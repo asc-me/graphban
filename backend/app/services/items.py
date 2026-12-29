@@ -270,10 +270,12 @@ _BLOCKER_KEY = re.compile(
 _PERSON_OR_DECISION = re.compile(r"\b(?:person|human|decision)\b", re.IGNORECASE)
 
 #: Words that say a ticket waits without saying what moves it forward (GRPH-3352). A
-#: blocker naming a person or a decision must carry at least one word outside this set:
-#: "waiting on a person" names no step, "a person installs 2026.12.88, then the drain
-#: continues" does. Item-key tokens count as content, so a person wait naming a ticket
-#: keeps its release path.
+#: blocker naming a person or a decision must carry at least one word outside this set
+#: and outside `_BLOCKER_NON_STEPS`: "waiting on a person" names no step, and neither
+#: does "still waiting on a person here". "a person installs 2026.12.88, then the drain
+#: continues" does, and so does a noun that names the work ("rotate the token",
+#: "about the schema"). Item-key tokens count as content, so a person wait naming a
+#: ticket keeps its release path.
 _BLOCKER_WAIT_WORDS = frozenset("""
 a an the on for to of by from with and or is are was were be been being it its this that
 these those now currently still some any no not but at in out outside external graphban
@@ -285,10 +287,25 @@ thing things input again more us we you your they them their he she his her will
 can could should shall may might must do does did done doing has have had having
 """.split())
 
+#: Closed-class leftovers that name neither an act nor the work. Any token outside
+#: `_BLOCKER_WAIT_WORDS` used to count as a step, so "here" alone passed. These do not.
+_BLOCKER_NON_STEPS = frozenset("""
+here there where somewhere anywhere everywhere
+please just only also too very really actually simply
+soon later eventually asap meanwhile
+ok okay yeah yep
+then about
+""".split())
+
 
 def _blocker_states_a_step(text: str) -> bool:
-    """Whether a person/decision blocker says what happens next, beyond the waiting words."""
-    return any(tok not in _BLOCKER_WAIT_WORDS and len(tok) >= 2
+    """Whether a person/decision blocker says what happens next.
+
+    A token counts when it names an act or the work: not a waiting word, and not a
+    closed-class leftover such as "here", "please" or "soon".
+    """
+    return any(tok not in _BLOCKER_WAIT_WORDS and tok not in _BLOCKER_NON_STEPS
+               and len(tok) >= 2
                for tok in re.findall(r"[a-z0-9]+", text.lower()))
 
 #: The three exits an agent that finds a defect has. Every fix refusal quotes them.

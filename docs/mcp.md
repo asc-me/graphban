@@ -765,7 +765,8 @@ blocked keeps its status and stays editable. `update_item(blocker=...)`, over MC
 `PATCH /api/items/{id}`, accepts a blocker that names at least one existing item key (each
 becomes a `dependency` link with reason `blocker`, and the blocker clears when they are all
 done), names a person or a decision **and the step they take** ("waiting on a person" alone
-is refused; "a person installs 2026.12.88, then the drain continues" is accepted), sits on a
+is refused, and so is "still waiting on a person here" — "here" names no act and no work;
+"a person installs 2026.12.88, then the drain continues" is accepted), sits on a
 typed wait (a `wait:*` tag on the item as the call leaves it), is a blocking-fix filing, or
 carries a hold mark gbfleet writes and lifts itself
 (`[gbfleet dependency hold]`, `[gbfleet external check hold]`). The item's own key does not count.

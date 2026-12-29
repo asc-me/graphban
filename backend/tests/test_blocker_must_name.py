@@ -267,6 +267,11 @@ def test_a_question_filed_blocked_is_accepted(client, auth, key):
     "Waiting on a person.",
     "needs a human",
     "waiting on a decision",
+    # A leftover word that names no act and no work is not a step (GRPH-3352 bounce).
+    "still waiting on a person here",
+    "waiting on a person there",
+    "waiting on a decision please",
+    "needs a human soon",
 ])
 def test_a_person_with_no_step_is_refused(client, auth, key, db, text):
     it = _item(client, auth)
@@ -294,6 +299,41 @@ def test_a_person_with_a_step_is_accepted(client, auth, key, db):
     db.expire_all()
     row = db.get(Item, it["id"])
     assert row.status == "blocked" and row.blocker == text
+
+
+def test_here_alone_does_not_mark_blocked(client, auth, key, db):
+    """The bounce repro: MCP update_item status=blocked, blocker='still waiting on a person here'.
+
+    'here' states no action. The same text over REST is the page. A real step that also
+    says 'here' still blocks.
+    """
+    text = "still waiting on a person here"
+    it = _item(client, auth)
+    e = _err(_mcp(client, key, "update_item",
+                  {"id": it["id"], "status": "blocked", "blocker": text}))
+    assert e["code"] == "conflict"
+    assert e.get("rule_id") == RULE
+    assert "step" in e["message"]
+    db.expire_all()
+    row = db.get(Item, it["id"])
+    assert row.status != "blocked" and (row.blocker or "") == ""
+
+    other = _item(client, auth, "rest here")
+    r = client.patch(f"/api/items/{other['id']}",
+                     json={"status": "blocked", "blocker": text}, headers=auth)
+    assert r.status_code == 409, r.text
+    body = r.json()
+    assert body["rule_id"] == RULE and "step" in body["detail"]
+    db.expire_all()
+    row = db.get(Item, other["id"])
+    assert row.status != "blocked" and (row.blocker or "") == ""
+
+    kept = "a person installs the release here, then the drain continues"
+    _ok(_mcp(client, key, "update_item",
+             {"id": it["id"], "status": "blocked", "blocker": kept}))
+    db.expire_all()
+    row = db.get(Item, it["id"])
+    assert row.status == "blocked" and row.blocker == kept
 
 
 def test_an_already_blocked_ticket_stays_editable_without_a_reason(client, auth, key, db):
