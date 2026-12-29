@@ -16431,7 +16431,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
 # Boxes `stack.topology` always draws, even when nothing has posted an app record.
 _STACK_INSTANCE = frozenset({"api", "web", "db", "fleet", "gbagent", "cli", "email"})
 
-_CITATION_KINDS = frozenset({"code", "item", "prd", "stack", "doc"})
+_CITATION_KINDS = frozenset({"code", "item", "prd", "stack", "doc", "spec"})
 
 
 def parse_diagram_citation(token: str) -> tuple[str, str, str] | None:
@@ -16520,6 +16520,52 @@ def _resolve_doc(db: Session, project_id: str, doc_id: str) -> tuple[str, str, s
         return "unresolved", "no such document", ""
     label = "idea" if doc.kind == "system_spec" else ""
     return "resolved", "", label
+
+
+def _project_by_tag(db: Session, tag: str) -> str | None:
+    """The project a bare tag names (current or former), or None. The cross-project
+    `@spec:<tag>/<slug>` form names its home project this way (GRPH-3264)."""
+    from app import tagging
+    from app.models import Project, ProjectTagHistory
+
+    norm = tagging.normalize(tag)
+    project = db.scalar(select(Project).where(Project.tag == norm))
+    if project is not None:
+        return project.id
+    history = db.get(ProjectTagHistory, norm)
+    return history.project_id if history is not None else None
+
+
+def _resolve_spec(db: Session, project_id: str, ref: str) -> tuple[str, str, str]:
+    """Resolve `@spec:[<project>/]<slug>[@<version>]` (GRPH-3264, P156).
+
+    A locked version is a link to that version. A version that does not exist, a spec
+    with no locked version, or an unknown slug is unresolved with its reason. A
+    cross-project citation needs a live link to the spec's home project; without one it
+    is unresolved `no link to that project`, as other cross-project citations are. A
+    versionless token means the live (newest locked) version."""
+    from app.services import citations as citations_svc
+    from app.services import documents as documents_svc
+
+    project_tag, slug, version = citations_svc.parse_spec_token(f"@spec:{ref}")
+    target = project_id
+    if project_tag:
+        home = _project_by_tag(db, project_tag)
+        if home is None or (home != project_id and not _live_link(db, project_id, home)):
+            return "unresolved", "no link to that project", ""
+        target = home
+    rows = documents_svc._spec_rows(db, target, slug)
+    if not rows:
+        return "unresolved", "no such spec", ""
+    if version:
+        hit = next((r for r in rows if r.status == documents_svc.LOCKED
+                    and documents_svc.spec_label(r) == version), None)
+        if hit is None:
+            return "unresolved", "no such version", ""
+        return "resolved", "", ""
+    if documents_svc._newest_lock(rows) is None:
+        return "unresolved", "no locked version", ""
+    return "resolved", "", ""
 
 
 def _resolve_prd(db: Session, project_id: str, prd_id: str, heading: str) -> tuple[str, str]:
@@ -16616,6 +16662,8 @@ def resolve_diagram_citations(db: Session, project_id: str, tokens: list[str]) -
                 status, reason = _resolve_prd(db, project_id, ref, heading)
             elif kind == "doc":
                 status, reason, label = _resolve_doc(db, project_id, ref)
+            elif kind == "spec":
+                status, reason, label = _resolve_spec(db, project_id, ref)
             else:
                 status, reason = _resolve_stack(db, project_id, ref)
         cache[token] = (status, reason, label)

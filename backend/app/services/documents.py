@@ -68,6 +68,14 @@ is; those move when a later version locks, while the pinned versions move only t
 a rebaseline.
 A cited idea is never linked, so citing neither locks it nor records reliance.
 
+A PRD can rely on a spec in another project reached by a live link (GRPH-3264), cited
+`@spec:<project>/<slug>@<version>` where `<project>` is the home project's tag. Approval
+pins that version like a local one and records the home project (`prd_specs.spec_project`),
+so `specs_for_prd` reads its live version and behind flag from there. With no live link the
+citation is unresolved `no link to that project` and pins nothing. A spec in another project
+is never drafted or owned here: a `<project>/<slug>` slug is refused, and a change is a PRD
+in the project that owns it.
+
 Above an approved version each PRD has its own line of drafts, and a withdrawn PRD leaves
 its drafts as ideas. A write for one PRD never changes another PRD's rows or anything at or
 before a locked version: linking takes only the idea rows above the newest lock, unlinking
@@ -123,6 +131,9 @@ LOCKED = "approved"
 STACK_SLUG = "stack"
 # `auth-flow`: lowercase letters, digits, hyphens; no leading, trailing or doubled hyphen.
 _SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+# `<project>/auth-flow`: the cross-project citation form (GRPH-3264). A spec in another
+# project is relied on, never drafted here, so a write naming this shape is refused.
+_CROSS_PROJECT_SLUG = re.compile(r"^[A-Za-z][A-Za-z0-9]{1,3}/")
 # Rows whose chunks stay readable after `governing` is cleared, like a reference.
 _KEPT_TEXT = (REFERENCE, SYSTEM_SPEC)
 BLOB_STATUSES = ("none", "pending", "stored")
@@ -540,10 +551,16 @@ def _spec_slug(slug: str | None) -> str:
     """The slug of a system spec, checked. Every write that stores one calls this.
 
     A slug becomes a file path (`specs/<slug>/<version>.md`), so nothing but the
-    `auth-flow` shape is ever stored.
+    `auth-flow` shape is ever stored. A `<project>/<slug>` slug names a spec in another
+    project (GRPH-3264): it is relied on through a citation, never drafted or owned here.
     """
     slug = (slug or "").strip()
     _refuse_stack_slug(slug)
+    if _CROSS_PROJECT_SLUG.match(slug):
+        raise errors.Validation(
+            f"{slug} is a spec in another project",
+            hint="a spec in a linked project is read-only here; a change is a PRD in the "
+                 "project that owns it. Rely on it with @spec:<project>/<slug>@<version>")
     if not slug or not _SLUG.match(slug):
         raise errors.Validation(
             f"slug is not a spec slug: {slug!r}",
@@ -1193,16 +1210,29 @@ def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]]) -> No
     reliance and is recorded, as is a citation of a spec this PRD produced on an
     earlier approval. A PRD is (project_id, id) (GRPH-2537): only this project's rows
     of the stored id are rewritten, never another project's PRD that shares it.
+
+    A cross-project citation `@spec:<project>/<slug>@<version>` (GRPH-3264) pins the
+    locked version of the spec in its home project, reached by a live link; the pin
+    records that home project (`spec_project`). With no live link, or no locked version
+    there, it pins nothing — the citation is unresolved, not a reliance. A PRD never
+    locks or drafts another project's spec: a change is a PRD in the project that owns it.
     Does not commit."""
     db.execute(delete(PrdSpec).where(
         PrdSpec.project_id == prd.project_id, PrdSpec.prd_id == prd.id,
         PrdSpec.settled_version == 0, PrdSpec.produces == ""))
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
     for token in citations_svc.spec_tokens(prd.body):
-        slug, _, version = token[len("@spec:"):].partition("@")
-        if slug in acted and (not version or version in acted[slug]):
+        project_tag, slug, version = citations_svc.parse_spec_token(token)
+        home = prd.project_id
+        if project_tag:
+            target = prd_svc._project_by_tag(db, project_tag)
+            if target is None or (target != prd.project_id
+                                  and not prd_svc._live_link(db, prd.project_id, target)):
+                continue
+            home = target
+        if home == prd.project_id and slug in acted and (not version or version in acted[slug]):
             continue
-        rows = _spec_rows(db, prd.project_id, slug)
+        rows = _spec_rows(db, home, slug)
         if version:
             if not any(r.status == LOCKED and spec_label(r) == version for r in rows):
                 continue
@@ -1212,32 +1242,39 @@ def _record_cited_specs(db: Session, prd: Prd, acted: dict[str, set[str]]) -> No
             if lock is None:
                 continue
             label = spec_label(lock)
-        if (slug, label) in seen:
+        if (home, slug, label) in seen:
             continue
-        seen.add((slug, label))
-        _record_reliance(db, prd, slug, relies_on=label, produces="", settled_version=0)
+        seen.add((home, slug, label))
+        _record_reliance(db, prd, slug, relies_on=label, produces="", settled_version=0,
+                         spec_project="" if home == prd.project_id else home)
 
 
 def _record_reliance(
     db: Session, prd: Prd, slug: str, *, relies_on: str, produces: str, settled_version: int,
+    spec_project: str = "",
 ) -> None:
     """One approval's reliance on a spec, in the approval's transaction. Does not commit.
 
     `settled_version` is the slug's row counter this approval settled through: the new
     locked row, or the draft that matched its base. This PRD's drafts at or below it are
-    history (`_settled_through`)."""
+    history (`_settled_through`). `spec_project` names the home project of a cross-project
+    citation pin (GRPH-3264); empty is the PRD's own project, which every lock row is."""
     db.add(PrdSpec(
         id=new_id(), project_id=prd.project_id, prd_id=prd.id, slug=slug,
-        relies_on=relies_on, produces=produces, settled_version=settled_version))
+        relies_on=relies_on, produces=produces, settled_version=settled_version,
+        spec_project=spec_project))
 
 
 def _spec_entry(db: Session, r: PrdSpec) -> dict:
-    lock = _newest_lock(_spec_rows(db, r.project_id, r.slug))
+    # A cross-project pin reads its live version and behind flag from the spec's home
+    # project (GRPH-3264); a local row's home is the PRD's own project.
+    home = r.spec_project or r.project_id
+    lock = _newest_lock(_spec_rows(db, home, r.slug))
     live = spec_label(lock) if lock is not None else None
     version = r.produces or r.relies_on or None
     behind = (max(0, _version_key(live)[0] - _version_key(version)[0])
               if live is not None and version is not None else 0)
-    return {"project": r.project_id, "slug": r.slug,
+    return {"project": home, "slug": r.slug,
             "relation": "changes" if r.produces else "relies",
             "base": (r.relies_on or None) if r.produces else None,
             "version": version, "live_version": live, "behind": behind}
@@ -1272,19 +1309,23 @@ def specs_for_prd(db: Session, prd_id: str, project_id: str) -> list[dict]:
             settled[r.slug] = r
         else:
             cited.append(r)
-    covered: set[tuple[str, str]] = set()
+    # Keyed by home project too (GRPH-3264): a cross-project pin of a slug this PRD also
+    # changes locally is a distinct reliance, and two projects' same-slug specs stay apart.
+    covered: set[tuple[str, str, str]] = set()
     out = []
     for r in settled.values():
         out.append(_spec_entry(db, r))
+        home = r.spec_project or r.project_id
         if r.produces:
-            covered.add((r.slug, r.produces))
+            covered.add((home, r.slug, r.produces))
         if r.relies_on:
-            covered.add((r.slug, r.relies_on))
+            covered.add((home, r.slug, r.relies_on))
     for r in cited:
         label = r.relies_on or ""
-        if (r.slug, label) in covered:
+        home = r.spec_project or r.project_id
+        if (home, r.slug, label) in covered:
             continue
-        covered.add((r.slug, label))
+        covered.add((home, r.slug, label))
         out.append(_spec_entry(db, r))
     return out
 

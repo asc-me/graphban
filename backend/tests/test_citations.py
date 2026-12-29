@@ -673,11 +673,10 @@ def test_a_reapproval_drops_a_removed_citation_and_keeps_a_produced_version(
     "@spec:auth-flow@1.0.3",
     "@spec:auth-flow@1.0x",
     "@spec:auth_flow",
-    "@spec:auth/auth-flow@1.0",
 ])
-def test_a_malformed_or_cross_project_citation_records_nothing(client, mcp_key, db, token):
+def test_a_malformed_citation_records_nothing(client, mcp_key, db, token):
     """The whole token is read; a partial match must not pin a prefix the author
-    did not write. The other-project form records nothing until GRPH-3264."""
+    did not write. The well-formed cross-project form is GRPH-3264's own tests."""
     from app.services.citations import spec_tokens
     from tests.prd_approve import approve
 
@@ -882,3 +881,129 @@ def test_a_prd_that_changes_a_spec_and_cites_an_older_version_returns_both(
                                 reason="approve the same body again", requested_by=PERSON)
     approve(db, changer)
     assert _specs_list(client, mcp_key, changer.id) == want
+
+
+# ---- GRPH-3264: a spec citation resolves to its version; specs in another project ----
+
+
+def test_a_spec_citation_in_prose_and_a_diagram_label_resolves_to_its_version(client, auth, db):
+    """Acceptance: `@spec:auth-flow@1.0` in prose and in a diagram label is a link to that
+    version; a version that does not exist is unresolved with its reason."""
+    _lock_spec(db, "auth-flow", "## Flow\nv1")  # locks 1.0
+    sketch = ('{"shapes": [{"id": "s1", "kind": "rectangle", "x": 0, "y": 0, "w": 10, '
+              '"h": 10, "label": "@spec:auth-flow@1.0", "style": {}}], "arrows": []}')
+    body = ("## Flow\nRely on @spec:auth-flow@1.0.\n\n"
+            "```mermaid\nflowchart LR\n  A[\"@spec:auth-flow@1.0\"] --> B\n```\n\n"
+            f"```sketch\n{sketch}\n```\n")
+    # The token is read from prose, the mermaid node label and the sketch shape label alike.
+    assert citation_tokens(body).count("@spec:auth-flow@1.0") == 1
+    assert "@spec:auth-flow@1.0" in citation_tokens(body)
+
+    rows = prds_svc.resolve_diagram_citations(db, "core", ["@spec:auth-flow@1.0"])["citations"]
+    assert rows[0]["status"] == "resolved", rows
+    # The one batch the reader sends answers the same.
+    res = client.post("/api/documents/citations/resolve", headers=auth,
+                      json={"project_id": "core", "citations": ["@spec:auth-flow@1.0"]})
+    assert res.status_code == 200, res.text
+    assert res.json()["citations"][0]["status"] == "resolved"
+
+    missing = prds_svc.resolve_diagram_citations(db, "core", ["@spec:auth-flow@9.9"])["citations"]
+    assert missing[0]["status"] == "unresolved" and missing[0]["reason"] == "no such version"
+    unknown = prds_svc.resolve_diagram_citations(db, "core", ["@spec:no-such@1.0"])["citations"]
+    assert unknown[0]["status"] == "unresolved" and unknown[0]["reason"] == "no such spec"
+
+
+def test_a_versionless_spec_citation_means_the_live_version_and_an_idea_is_not_one(db):
+    """A versionless token resolves to the newest locked version; a spec with only an
+    idea has no live version, so the citation is unresolved rather than a link."""
+    _lock_spec(db, "auth-flow", "## Flow\nv1")
+    _lock_spec(db, "auth-flow", "## Flow\nv2", base="1.0")
+    live = prds_svc.resolve_diagram_citations(db, "core", ["@spec:auth-flow"])["citations"]
+    assert live[0]["status"] == "resolved", live
+
+    documents_svc.put_document(db, project_id="core", kind="system_spec", slug="sketchpad",
+                               title="sketchpad", body="## Flow\nan idea", prd_id=None,
+                               created_by=PERSON)
+    idea = prds_svc.resolve_diagram_citations(db, "core", ["@spec:sketchpad"])["citations"]
+    assert idea[0]["status"] == "unresolved" and idea[0]["reason"] == "no locked version"
+
+
+def _link_core_to_web(db):
+    from app.services import project_links
+
+    project_links.create(db, from_project_id="core", to_project_id="web", user_id="u1")
+
+
+def test_a_prd_relies_on_a_spec_in_a_linked_project(client, mcp_key, db):
+    """Acceptance: a PRD can rely on a spec in a linked project. Approval records the
+    exact version, and the entry names the home project with its live version."""
+    from tests.prd_approve import approve
+
+    _lock_spec_in(db, "web", "auth-flow", "## Flow\nweb v1")  # web's auth-flow 1.0
+    _link_core_to_web(db)
+    reader = prds_svc.create_prd(
+        db, title="Reader", project_id="core",
+        body="## Flow\nRely on @spec:WA/auth-flow@1.0.\n\n"
+             "### Acceptance\n- the flow follows web's 1.0\n")
+    approve(db, reader)
+    assert _specs_list(client, mcp_key, reader.id) == [
+        {"project": "web", "slug": "auth-flow", "relation": "relies", "base": None,
+         "version": "1.0", "live_version": "1.0", "behind": 0}]
+    # The citation itself resolves through the live link.
+    rows = prds_svc.resolve_diagram_citations(db, "core", ["@spec:WA/auth-flow@1.0"])["citations"]
+    assert rows[0]["status"] == "resolved", rows
+    # A later web lock moves only live_version and behind, as a local one does.
+    _lock_spec_in(db, "web", "auth-flow", "## Flow\nweb v2", base="1.0")
+    assert _specs_list(client, mcp_key, reader.id) == [
+        {"project": "web", "slug": "auth-flow", "relation": "relies", "base": None,
+         "version": "1.0", "live_version": "2.0", "behind": 1}]
+
+
+def test_a_prd_cannot_own_a_draft_of_another_projects_spec(db):
+    """Acceptance: a PRD cannot own a draft of a spec in another project. A write naming
+    the cross-project slug is refused, and relying on it leaves no spec of it here."""
+    from app import errors
+    from tests.prd_approve import approve
+
+    _lock_spec_in(db, "web", "auth-flow", "## Flow\nweb v1")
+    _link_core_to_web(db)
+    prd = prds_svc.create_prd(db, title="Reader", project_id="core",
+                              body="## Flow\nx\n\n### Acceptance\n- x\n")
+    with pytest.raises(errors.Validation, match="another project"):
+        documents_svc.link_spec(db, project_id="core", slug="WA/auth-flow",
+                                prd_id=prd.id, created_by=PERSON)
+    with pytest.raises(errors.Validation, match="another project"):
+        documents_svc.put_document(db, project_id="core", kind="system_spec",
+                                   slug="WA/auth-flow", title="auth-flow",
+                                   body="## Flow\nmine", prd_id=prd.id, created_by=PERSON)
+    # Approving a PRD that cites web's spec records a reliance, never a core draft or lock.
+    prd.body = ("## Flow\nRely on @spec:WA/auth-flow@1.0.\n\n"
+                "### Acceptance\n- the flow follows web\n")
+    db.commit()
+    approve(db, prd)
+    assert documents_svc._spec_rows(db, "core", "auth-flow") == []
+
+
+def test_with_the_link_removed_the_cross_project_citation_is_unresolved(client, mcp_key, db):
+    """Acceptance: with the link removed the citation is unresolved `no link to that
+    project`, and a fresh approval pins nothing for it."""
+    from app.services import project_links
+    from tests.prd_approve import approve
+
+    _lock_spec_in(db, "web", "auth-flow", "## Flow\nweb v1")
+    _link_core_to_web(db)
+    body = ("## Flow\nRely on @spec:WA/auth-flow@1.0.\n\n"
+            "### Acceptance\n- the flow follows web\n")
+    reader = prds_svc.create_prd(db, title="Reader", project_id="core", body=body)
+    approve(db, reader)
+    assert _specs_list(client, mcp_key, reader.id) != []  # pinned while the link is live
+
+    project_links.remove(db, from_project_id="core", to_project_id="web", user_id="u1")
+    rows = prds_svc.resolve_diagram_citations(db, "core", ["@spec:WA/auth-flow@1.0"])["citations"]
+    assert rows[0]["status"] == "unresolved", rows
+    assert rows[0]["reason"] == "no link to that project"
+    # A rebaseline with the link gone rewrites the pins from the body: nothing to pin now.
+    prds_svc.request_rebaseline(db, reader, reason_type="learning",
+                                reason="the link is gone", requested_by=PERSON)
+    approve(db, reader)
+    assert _specs_list(client, mcp_key, reader.id) == []
