@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { ItemDetailPanel } from "@/features/tracker/ItemDetailPanel";
+import { Markdown } from "@/lib/markdown";
 import type { HarnessCell, HarnessReport, Item } from "@/lib/types";
 import "@/index.css";
 
@@ -126,8 +127,24 @@ function harnessReport(): HarnessReport {
 
 const view = new URLSearchParams(location.search).get("view");
 
+/**
+ * `?view=markdown-table` (GRPH-3303): a table wider than a 375px phone, with a citation
+ * in a cell. markdown-table.play.ts measures that the table's own box scrolls and the
+ * page does not. Verdicts are supplied, so no request is made.
+ */
+const WIDE_TABLE = [
+  "| Stage | Owner | Input | Output | Tooling | Notes |",
+  "| --- | --- | --- | --- | --- | --- |",
+  "| Specification drafts | @item:GRPH-1 | a long input description | a long output description | graphban canvas editor | keeps every citation resolvable |",
+  "| Acceptance walk | reviewer | the built slices | a signed verdict | the tracker and the PRD reader | runs last, on real data |",
+].join("\n");
+
 createRoot(document.getElementById("root")!).render(
-  view === "harness-grid" ? (
+  view === "markdown-table" ? (
+    <main className="p-4">
+      <Markdown source={WIDE_TABLE} citationVerdicts={{ "@item:GRPH-1": { resolved: true } }} />
+    </main>
+  ) : view === "harness-grid" ? (
     // The grid reads the recommendation cards for its Recommendations button and cell panel
     // (GRPH-1422), so it needs a query client like every other mount of it.
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
