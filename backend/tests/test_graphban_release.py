@@ -2147,3 +2147,19 @@ def test_the_package_runbook_says_tag_the_reviewed_bump_head_and_why():
     assert "--pr" in text and "instead of cutting another CalVer" in text
     promo = text.split("Promotion is the final tag", 1)[1].split("\n\n", 1)[0]
     assert "reviewed bump head" in promo
+
+
+def test_the_package_runbook_says_a_downgrade_commits_then_removes_a_running_childs_folder():
+    """GRPH-3317: rc23 misreads the tagged token, treats the live child as exited,
+    commits its work once and removes its folder while it still runs in it. The old
+    'without salvaging its work' wording understated that and must not come back."""
+    text = (REPO / "docs/releasing.md").read_text(encoding="utf-8")
+    section = text.split("## Downgrading:", 1)[1].split("\n## ", 1)[0]
+    flat = " ".join(section.split())
+    assert "rc23 and earlier" in flat
+    assert "committed once as a salvage" in flat
+    assert "folder is removed while the child is still running in it" in flat
+    assert "whatever it does after that one commit can be lost" in flat
+    assert "without salvaging its work" not in flat
+    assert "A downgrade with no child running is safe" in flat
+    assert "Drain first, then downgrade" in flat

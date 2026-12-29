@@ -2178,6 +2178,8 @@ class WorktreeSweep:
     or ownership could not be established. `skipped` means the sweep stopped on a
     failed prerequisite or lookup. If a start-time recheck failed after a signal,
     `stopped` records the pids already signalled and no further signals are sent.
+    `reason` also explains, on a sweep that was NOT skipped, why a named process
+    was left running — an environment that could not be read (GRPH-3318).
     """
 
     stopped: tuple[int, ...] = ()
@@ -2260,11 +2262,15 @@ def sweep_worktree_processes(
     A locked worktree (`git worktree lock`) is not swept at all, on any pass: the record
     stays, so a sweep that signalled inside it would kill again on every later pass.
     Every `ps`/`lsof` ask is bounded; a timeout or failure signals nothing and is
-    reported as skipped with a reason. An unreadable live process environment or a
-    failed initial start-time lookup skips the sweep before any candidate is signalled,
-    including one whose marker was already proven. A proven process's start time is
-    read again just before each signal, so a reused pid is not hit. SIGTERM goes first;
-    SIGKILL only to what is still running after `SWEEP_TERM_WAIT`.
+    reported as skipped with a reason. A failed initial start-time lookup skips the
+    sweep before any candidate is signalled. An unreadable live process environment
+    demotes only that process (GRPH-3318): it is not proven, so it is left running
+    and named with the reason, while processes individually proven are still
+    stopped. macOS hides the environment of its own protected programs (`/bin/sh`,
+    `/bin/sleep`), and one of them in the folder must not disarm the cleanup of the
+    rest. A proven process's start time is read again just before each signal, so a
+    reused pid is not hit. SIGTERM goes first; SIGKILL only to what is still running
+    after `SWEEP_TERM_WAIT`.
 
     Events name processes by pid and program name only — never arguments or
     environment — and list at most `SWEEP_EVENT_LIMIT` with the full count.
@@ -2386,7 +2392,10 @@ def sweep_worktree_processes(
             if alive is None:
                 return _lookup_failed(pid, "state")
             if alive:
+                # Not proven is about THIS process only: it is left running and
+                # named, and the proven candidates are still stopped (GRPH-3318).
                 unreadable.append(pid)
+                uncertain.append(pid)
             continue
         if carries != marker:
             continue  # proven NOT the ended child's: left running, not named
@@ -2403,12 +2412,6 @@ def sweep_worktree_processes(
         if token is None:
             return _lookup_failed(pid, "start-time")
         proven.append((pid, token))
-
-    if unreadable:
-        return _skip(
-            "a process environment could not be read: nothing was signalled",
-            unreadable,
-        )
 
     for pid, token in proven:
         # Read the start time again just before the signal: a pid reused between the
@@ -2466,13 +2469,20 @@ def sweep_worktree_processes(
         return _skip(
             "the ended child has no recorded marker: cannot prove which processes it "
             "started, so nothing was signalled", uncertain)
+    reason = ""
+    if any(pid in uncertain for pid in unreadable):
+        reason = ("a process environment could not be read: that process is not proven "
+                  "and was left running")
     if stopped or uncertain:
-        observe.emit(
-            "worktree_sweep", worktree=str(root),
-            stopped=stopped[:SWEEP_EVENT_LIMIT], stopped_count=len(stopped),
-            uncertain=_named_processes(uncertain), uncertain_count=len(uncertain),
-        )
-    return WorktreeSweep(stopped=tuple(stopped), uncertain=tuple(uncertain))
+        fields: dict = {
+            "worktree": str(root),
+            "stopped": stopped[:SWEEP_EVENT_LIMIT], "stopped_count": len(stopped),
+            "uncertain": _named_processes(uncertain), "uncertain_count": len(uncertain),
+        }
+        if reason:
+            fields["reason"] = reason
+        observe.emit("worktree_sweep", **fields)
+    return WorktreeSweep(stopped=tuple(stopped), uncertain=tuple(uncertain), reason=reason)
 
 
 def _named_processes(pids: list[int]) -> list[dict]:
