@@ -165,6 +165,84 @@ def test_a_prd_still_names_ordinary_blockers_alongside_a_linked_decision():
     assert {row["item"] for row in report.stuck} == {"GRPH-3310", "GRPH-3311"}
 
 
+# ---- GRPH-3325: a decision wait outside the PRD still parks its dependent -------------------
+
+def test_a_prd_item_blocked_on_a_decision_outside_the_prd_ends_idle_with_waits():
+    """The wait has no prd_id, so the listing is only the dependent. `_finish` already
+    holds the wait id."""
+    row = _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3320")
+    server = FakeServer([row], {
+        "GRPH-3309": row,
+        "GRPH-3320": _item("GRPH-3320", "blocked", tags=["wait:decision"]),
+    })
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-3320"])
+
+    assert report.reason == "idle-with-waits" and report.exit == 0 and report.ok is True
+    assert report.stuck is None
+    assert "GRPH-3320" in report.waits
+
+
+def test_a_stale_refusal_on_an_outside_decision_names_the_wait_and_is_not_stuck():
+    row = _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3320")
+    server = FakeServer([row], {
+        "GRPH-3309": row,
+        "GRPH-3320": _item("GRPH-3320", "blocked", tags=["wait:decision"]),
+    })
+    wave = _wave_refused("GRPH-3309", "delegate_refused: moved")
+    report = _exit(server, wave, prd=PRD, waits=[])
+
+    assert report.reason == "idle-with-waits" and report.exit == 0 and report.ok is True
+    assert report.stuck is None
+    assert any(w.startswith("GRPH-3320") for w in report.waits)
+    body = report.as_json()
+    assert body["refused"] == []
+    assert body["past_refused"] == [{"item": "GRPH-3309", "reason": "delegate_refused: moved"}]
+
+
+def test_a_prd_item_blocked_on_a_non_wait_item_stays_stuck():
+    rows = {
+        "GRPH-3309": _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3311"),
+        "GRPH-3311": _item("GRPH-3311", "blocked", prd_id=PRD, blocker="waiting on CI"),
+    }
+    server = FakeServer(list(rows.values()), rows)
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-3320"])
+
+    assert report.reason == "stuck" and report.exit == 1
+    assert {row["item"] for row in report.stuck} == {"GRPH-3309", "GRPH-3311"}
+
+
+def test_a_prd_item_with_a_free_text_blocker_stays_stuck():
+    row = _item("GRPH-3309", "blocked", prd_id=PRD, blocker="waiting on CI")
+    server = FakeServer([row], {"GRPH-3309": row})
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-3320"])
+
+    assert report.reason == "stuck" and report.exit == 1
+    assert report.stuck == [
+        {"item": "GRPH-3309", "reason": "not ready: blocked: waiting on CI"}]
+
+
+def test_a_review_wait_line_does_not_park_the_item_it_names():
+    row = _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-3311")
+    server = FakeServer([row], {"GRPH-3309": row})
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD,
+                   waits=["GRPH-3311: review waits on CI"])
+
+    assert report.reason == "stuck" and report.exit == 1
+    assert report.stuck[0]["item"] == "GRPH-3309"
+
+
+def test_a_listed_merge_wait_id_does_not_park_its_dependent():
+    rows = {
+        "GRPH-3309": _item("GRPH-3309", "blocked", prd_id=PRD, blocker="GRPH-W1"),
+        "GRPH-W1": _item("GRPH-W1", "blocked", prd_id=PRD, tags=["wait:merge"]),
+    }
+    server = FakeServer(list(rows.values()), rows)
+    report = _exit(server, Wave(), reason="idle-with-waits", prd=PRD, waits=["GRPH-W1"])
+
+    assert report.reason == "stuck" and report.exit == 1
+    assert "GRPH-3309" in {row["item"] for row in report.stuck}
+
+
 def test_a_listed_decision_needs_no_second_lookup_or_duplicate_entry():
     server = FakeServer([], details={
         "GRPH-3309": _item("GRPH-3309", "blocked", blocker="GRPH-3320"),

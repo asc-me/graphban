@@ -8,6 +8,7 @@ still open. Nothing in this module imports a sibling `until_*` module: the other
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -692,12 +693,18 @@ def _merge_pending(merger, wave: Wave) -> list[str]:
 
 def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None, *,
                     ledger: "ledger_mod.CycleLedger | None" = None,
+                    open_waits: list[str] | None = None,
                     ) -> list[outcome_mod.OpenItem]:
     """The PRD's items as the classifier needs them. Raises when the listing is unread.
 
     `ledger` is told which reads got no answer, and which items are ready (GRPH-2816). A
     dependency that timed out leaves its item `ready` here, as it always has: the caller that
     decides an exit asks the ledger whether that was read or assumed.
+
+    `open_waits` is the project's open wait ids `_finish` already holds (GRPH-3325). A
+    blocker that names one is parked even when that wait has no `prd_id` and is absent
+    from this listing. None means the caller did not bring them; an empty list means it
+    looked and found none.
     """
     try:
         got = planner.call("search_items", prd_id=prd, fields="full", limit=10_000)
@@ -710,11 +717,22 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
         raise ToolFailed("search_items", "error", "PRD listing carried no results list")
     # attach_to_claim parks the work on a separate decision item. Index the open
     # person waits first so the dependent can precede its blocker in the listing.
-    person_wait_ids = {
-        str(row["id"]) for row in rows
-        if isinstance(row, dict) and row.get("id") and row.get("status") == "blocked"
-        and watcher_mod.person_wait(row) in PERSON_WAIT_TAGS
-    }
+    # GRPH-3325. The wait's prd_id is whatever its filer passed, so it is often
+    # missing from this listing and the dependent stayed unfinished. Union the
+    # open wait ids the caller already holds. A listed row that is not a person
+    # wait (a wait:merge, a build item) is not promoted by that union.
+    listed_ids: set[str] = set()
+    person_wait_ids: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        item_id = str(row["id"])
+        listed_ids.add(item_id)
+        if (row.get("status") == "blocked"
+                and watcher_mod.person_wait(row) in PERSON_WAIT_TAGS):
+            person_wait_ids.add(item_id)
+    outside = _person_ids_in_open_waits(open_waits or [])
+    person_wait_ids |= outside - listed_ids
     items = []
     unread: list[dict] = []
     for row in rows:
@@ -758,6 +776,32 @@ def _prd_open_items(planner: Graphban, prd: str, holds: list[dict] | None = None
 #: not a person, and is not here.
 PERSON_WAIT_TAGS = frozenset(
     f"wait:{kind}" for kind in wait_mod.WAIT_KINDS if kind != "merge")
+
+#: An item key, as `until_merge._ITEM_KEY` matches one. Kept here so this module
+#: does not import a sibling `until_*` module.
+_ITEM_ID = re.compile(r"[A-Za-z][A-Za-z0-9]*-\d+")
+
+
+def _person_ids_in_open_waits(lines: list[str]) -> set[str]:
+    """Item ids in the open-wait lines `_finish` already holds (GRPH-3325).
+
+    `wait_mod.ids` contributes a bare id. A refusal that found the wait after the
+    listing contributes `GRPH-1: wait:decision …`. A review-wait line names no
+    person-wait tag, and a `wait:merge` line is a merge, so neither parks a dependent.
+    """
+    found: set[str] = set()
+    for line in lines:
+        text = str(line or "").strip()
+        if not text or "wait:merge" in text:
+            continue
+        if _ITEM_ID.fullmatch(text):
+            found.add(text)
+            continue
+        head, _, rest = text.partition(":")
+        head = head.strip()
+        if _ITEM_ID.fullmatch(head) and any(tag in rest for tag in PERSON_WAIT_TAGS):
+            found.add(head)
+    return found
 
 
 def _missing_for_build(row: dict) -> tuple[str, ...]:
