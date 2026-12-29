@@ -35,8 +35,10 @@ relays a real member's acceptance, `relayed_by` records the credential that pass
 Accepting requires a Rules section (`_refuse_no_rules`, GRPH-3270): an idea with none is
 refused naming it. The same act corrects a live spec that turned out to be wrong: a changed
 idea save above the lock starts a correction idea (GRPH-3270, P156) — a new row, never an
-edit of the lock — and accepting it supersedes the wrong version, which stays in the history
-unchanged while a PRD draft based on it is left stale.
+edit of the lock — whether that lock came from a PRD approval or from accepting an idea as
+built. Accepting the correction supersedes the wrong version, which stays in the history
+unchanged while a PRD draft based on it is left stale. An idea whose text matches the live
+lock is refused: a new major version always means something changed.
 
 Whether a save changed the text is one comparison, `spec_text_hash` (GRPH-3259): trailing
 spaces on a line and the line-ending style are ignored, and nothing else is. An idea or a
@@ -732,7 +734,8 @@ def accept_spec(
 
     Only an idea above the newest locked version is accepted, every diagram in it must be
     a type that can be a spec (`_refuse_idea_only`), and it must carry a Rules section
-    (`_refuse_no_rules`, GRPH-3270). The idea rows stay as history below the lock; nothing
+    (`_refuse_no_rules`, GRPH-3270). An idea whose text matches the live lock is refused
+    (P156: no change, no version). The idea rows stay as history below the lock; nothing
     of another PRD's is touched. This is also how a live spec that turned out to be wrong
     is corrected (GRPH-3270, P156): a correction idea saved from the live version is
     accepted at the next major, the wrong lock stops governing and stays in the history
@@ -767,12 +770,18 @@ def accept_spec(
     _refuse_idea_only(slug, body_text(current))
     _refuse_no_rules(slug, body_text(current))
     lock = _newest_lock(rows)
+    body = body_text(current)
+    identity = current.spec_text_hash or spec_text_hash(body)
+    if lock is not None and _same_spec_text(lock, identity):
+        raise errors.Validation(
+            f"{slug} is unchanged from {spec_label(lock)}",
+            hint="a new major version always means something changed; "
+                 "edit the correction idea before accepting it")
     nxt_major = current.spec_major + 1
     for row in rows:
         row.governing = False
         for c in row.chunks:
             c.governing = False
-    body = body_text(current)
     doc = Document(
         id=new_id(), project_id=project_id, kind=SYSTEM_SPEC,
         title=current.title, slug=slug, screen=slug, prd_id=None,

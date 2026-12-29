@@ -1378,17 +1378,20 @@ def test_citing_an_idea_does_not_lock_it_and_specs_does_not_list_it_as_relied_on
 
 
 def test_a_write_to_a_locked_version_is_refused_and_its_content_hash_is_unchanged(db, pid):
-    """Acceptance: a write to a locked version is refused, and its content hash is
-    unchanged. Drafting FROM the locked version is a new row, never a write to it."""
+    """Acceptance: a write that would edit a locked version is refused, and its content
+    hash is unchanged. A changed idea save above a PRD-approved lock is a correction —
+    a new 1.1 row — never a write to the lock (GRPH-3270). Drafting FROM the locked
+    version is a new row, never a write to it."""
     prd, locked = _locked_at_1_0(db, pid)
     before = (locked.content_hash, locked.spec_text_hash, locked.title)
-    with pytest.raises(errors.Validation, match="linked to a PRD|locked"):
-        _idea(db, pid, "## Flow\nedit the locked text")
+    fix = _idea(db, pid, "## Flow\nedit the locked text")
+    assert fix["status"] == docs.IDEA and fix["spec_version"] == "1.1"
+    assert fix["id"] != locked.id and fix["prd_id"] is None
     with pytest.raises(errors.Validation, match="already approved|locked"):
         _save_draft(db, pid, prd, "## Flow\nedit the locked text")
     later = prd_svc.create_prd(db, title="Later change", project_id=pid, body=BODY)
     draft = _save_draft(db, pid, later, "## Flow\na new draft", base="1.0")
-    assert draft["spec_version"] == "1.1" and draft["status"] == docs.DRAFT
+    assert draft["spec_version"] == "1.2" and draft["status"] == docs.DRAFT
     db.refresh(locked)
     assert (locked.content_hash, locked.spec_text_hash, locked.title) == before
     assert locked.status == docs.LOCKED
@@ -2501,6 +2504,57 @@ def test_accepting_a_correction_leaves_a_prds_draft_from_the_same_base_stale(db,
     # The draft is stale against the new live version, and the hold names both versions.
     held = docs.unlockable_drafts(db, prd)
     assert any("auth-flow" in s and "1.0" in s and "2.0" in s for s in held)
+
+
+def test_a_correction_from_a_prd_approved_live_version_accepts_at_2_0(db, pid):
+    """Part 4 for a PRD-produced lock (P156 Risks): a person starts an idea from the live
+    1.0, changes it, and accepts it as built. The result is 2.0 and live; the PRD's 1.0
+    no longer governs and its text is unchanged in the history."""
+    original = "## Flow\nthe PRD flow\n\n## Rules\nmust hold"
+    prd, locked = _locked_at_1_0(db, pid, body=original)
+    before = (locked.content_hash, locked.spec_text_hash, locked.title)
+    assert locked.prd_id == prd.id and locked.governing is True
+    same = _idea(db, pid, original, title="Renamed")
+    assert same["id"] == locked.id and same["title"] == before[2]
+    fix = _idea(db, pid, "## Flow\nthe corrected flow\n\n## Rules\nmust hold", base="1.0")
+    assert fix["status"] == docs.IDEA and fix["spec_version"] == "1.1"
+    assert fix["id"] != locked.id and fix["prd_id"] is None
+    db.refresh(locked)
+    assert (locked.content_hash, locked.spec_text_hash, locked.title) == before
+    out = _accept(db, pid)
+    assert out["spec_version"] == "2.0" and out["status"] == docs.LOCKED
+    assert out["governing"] is True and out["spec_base"] == "1.0"
+    db.expire_all()
+    rows = _history(db, pid, "auth-flow")
+    old = next(r for r in rows if r.id == locked.id)
+    assert old.status == docs.LOCKED and not old.governing
+    assert (old.content_hash, old.spec_text_hash, old.title) == before
+    assert "the PRD flow" in docs.body_text(old)
+    assert "the corrected flow" in docs.body_text(rows[-1])
+    assert rows[-1].governing is True
+
+
+def test_accepting_an_unchanged_correction_is_refused_and_1_0_still_governs(db, pid):
+    """No change, no version (P156): accept 1.0, save a changed idea (1.1), save the
+    original text again (1.2), then accept — refused, nothing locks, 1.0 still governs.
+    put_idea compares only with the newest idea, so accept_spec compares with the lock."""
+    original = "## Flow\nlive\n\n## Rules\nmust hold"
+    _idea(db, pid, original)
+    live = _accept(db, pid)
+    assert live["spec_version"] == "1.0" and live["governing"] is True
+    locked = _history(db, pid, "auth-flow")[-1]
+    changed = _idea(db, pid, "## Flow\nchanged\n\n## Rules\nmust hold", base="1.0")
+    assert changed["spec_version"] == "1.1"
+    back = _idea(db, pid, original, base="1.1")
+    assert back["spec_version"] == "1.2" and back["status"] == docs.IDEA
+    with pytest.raises(errors.Validation, match="unchanged"):
+        _accept(db, pid)
+    db.expire_all()
+    rows = _history(db, pid, "auth-flow")
+    assert all(r.status != docs.LOCKED or r.id == locked.id for r in rows)
+    live_row = next(r for r in rows if r.id == locked.id)
+    assert live_row.governing is True and live_row.spec_major == 1
+    assert not any(r.spec_major == 2 for r in rows)
 
 
 # ---- GRPH-3299: a draft save needs a body; unlink takes none ----
