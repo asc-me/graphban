@@ -707,9 +707,28 @@ def test_the_appear_window_defaults_and_overrides(monkeypatch):
     assert until_merge.killed_rerun_appear_after() == 15 * 60
     monkeypatch.setenv(until_merge.KILLED_RERUN_APPEAR_AFTER_ENV, "120")
     assert until_merge.killed_rerun_appear_after() == 120
-    for bad in ("nope", "0", "-5"):
+    # `1e999` and `inf` become infinity. A positive check accepts that, then the wait notice
+    # crashes: `int(inf // 60)` is `int(nan)`. Non-finite values keep the 15 min default.
+    for bad in ("nope", "0", "-5", "1e999", "inf", "+inf", "-inf", "Infinity", "nan"):
         monkeypatch.setenv(until_merge.KILLED_RERUN_APPEAR_AFTER_ENV, bad)
         assert until_merge.killed_rerun_appear_after() == 15 * 60
+
+
+def test_a_nonfinite_window_recovers_the_killed_rerun_instead_of_crashing(monkeypatch):
+    """The bounce's reproduction: `GBFLEET_KILLED_RERUN_APPEAR_AFTER=1e999` (also `inf`), the
+    drain dies between the note and the ask, a day passes, and the restart recovers. Before
+    the finite check this raised ValueError at `int(window // 60)`."""
+    for raw in ("1e999", "inf"):
+        monkeypatch.setenv(until_merge.KILLED_RERUN_APPEAR_AFTER_ENV, raw)
+        box = _Box(monkeypatch, tests=STEP_STOPPED, CI=GATE)
+        clock = _clock(monkeypatch)
+        _crash_before_ask(monkeypatch)
+        with pytest.raises(RuntimeError):
+            box.drain()()
+        clock["now"] += 86400
+        assert box.drain()() == WAITS
+        assert box.reruns == ["tests"]
+        assert not box.bounces
 
 
 def test_a_drain_dying_before_the_ask_is_recovered_after_the_window(monkeypatch):

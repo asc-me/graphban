@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import json
+import math
 import time
 from pathlib import Path
 from typing import Callable
@@ -2188,8 +2189,10 @@ RERUN_WAITS = "waits"
 #: How long a recorded killed-job rerun may leave the OLD attempt's job ids listed, with no
 #: Actions job running, before the drain acts (GRPH-3340). The note is written before GitHub is
 #: asked, so a drain that died between the two would otherwise wait for ever. Override with
-#: `GBFLEET_KILLED_RERUN_APPEAR_AFTER` (seconds); a non-positive or unreadable value keeps the
-#: default, so a bad setting cannot bounce every row on the first pass.
+#: `GBFLEET_KILLED_RERUN_APPEAR_AFTER` (seconds); a non-positive, non-finite (`inf`, `nan`,
+#: `1e999`) or unreadable value keeps the default. `inf > 0` is true, and `int(inf // 60)`
+#: raises ValueError on the wait notice (`inf // 60` is NaN), which crashes the restarted
+#: drain instead of recovering. A bad setting must not wait for ever or bounce on the first pass.
 KILLED_RERUN_APPEAR_AFTER = 15 * 60
 KILLED_RERUN_APPEAR_AFTER_ENV = "GBFLEET_KILLED_RERUN_APPEAR_AFTER"
 
@@ -2199,9 +2202,12 @@ def killed_rerun_appear_after() -> float:
     raw = os.environ.get(KILLED_RERUN_APPEAR_AFTER_ENV, "").strip()
     try:
         value = float(raw) if raw else 0.0
-    except ValueError:
+    except (ValueError, OverflowError):
         value = 0.0
-    return value if value > 0 else float(KILLED_RERUN_APPEAR_AFTER)
+    # `inf > 0` is true. Reject it here so the wait notice's `int(window // 60)` stays finite.
+    if not math.isfinite(value) or value <= 0:
+        return float(KILLED_RERUN_APPEAR_AFTER)
+    return value
 _STEP_STOPPED_LINE = re.compile(r"##\[error\]The action '.*' has timed out after \d+ minutes?")
 _STEP_EXIT_LINE = re.compile(r"##\[error\]Process completed with exit code [1-9]")
 #: The rerun record on the item. The server keeps evidence, so a restarted drain reads it back.
