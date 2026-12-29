@@ -76,9 +76,10 @@ def _launch(model=""):
     # The caller's choice carries the tier it asked for, and is sent whole.
     ({"vendor": "anthropic", "model": "opus", "tier": "s", "effort": "high"}, "opus",
      {"vendor": "anthropic", "model": "opus", "tier": "s", "effort": "high"}),
-    # Nothing known: nothing recorded, so the server keeps `undeclared`. A seat merely
-    # redeemed here (no declaration) is not a launch this supervisor records (GRPH-3348).
-    (None, "", None),
+    # No model and no declaration. Still a launch: an empty body is a host-only post.
+    # The real client adds this machine; this fake records the call. The server keeps a
+    # model already stored rather than replacing it (GRPH-3348).
+    (None, "", {}),
 ])
 def test_what_is_recorded(declare, model, want):
     seen = []
@@ -117,6 +118,27 @@ def test_an_unreadable_hostname_is_left_out_not_guessed(monkeypatch):
                         lambda path, payload, **kw: seen.append((path, dict(payload))) or {})
     client.post_seat_launch("W-1", {"vendor": "anthropic"})
     assert seen == [(SEAT_LAUNCHES_PATH, {"enrolment_code": "W-1", "vendor": "anthropic"})]
+
+
+def test_up_with_a_worker_seat_and_a_literal_command_posts_the_host(
+        tmp_path: Path, launches):
+    """`gbfleet up` with a worker seat and a literal command is a launch (GRPH-3348).
+
+    The supervisor holds the minter key. `read_seats` leaves the declaration empty and
+    the literal command names no model. The host is still posted, and nothing else is,
+    so a model already stored is not replaced. Sabotage: restore `if seat.code and
+    launched` and this sees zero posts.
+    """
+    seats_file = tmp_path / "seats"
+    seats_file.write_text("WORKER-AAAAAA\n")
+    seat = cli.read_seats(str(seats_file), "http://gb.invalid", "k")[0]
+    assert seat.declare is None
+    factory = cli.make_launch_factory("claude", ["true"])
+    launch = factory(seat, SimpleNamespace(path=tmp_path, branch="gb/x"), tmp_path / "instruction")
+    assert launch.model == ""
+    client = Graphban(base_url="http://gb.invalid", api_key="k")
+    supervisor._record_seat_launch(client, seat, launch)
+    assert launches == [{"enrolment_code": "WORKER-AAAAAA", "host": "test-host"}]
 
 
 def test_up_declares_the_model_it_was_given(git_repo: Path, tmp_path: Path, monkeypatch):

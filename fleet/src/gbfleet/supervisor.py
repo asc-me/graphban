@@ -1492,16 +1492,19 @@ def _record_seat_launch(client: Graphban, seat: Seat, launch: Launch) -> None:
 
     The instruction asks the child to repeat it, and a child that does not left its sign-offs
     reading `model undeclared`. `seat.declare` is what the caller chose, tier included; a
-    seat without one is read off the launch when that names a model. With neither, nothing is
-    known here and nothing is recorded. The host rides along on every post (GRPH-3348): the
-    client adds this machine, so a launched child carries it even when it declares none. A
-    seat merely REDEEMED here (an outside reviewer's `gbfleet up`, no declaration) posts
-    nothing — its launch was recorded by the minter, and its seat key cannot reach this route.
+    seat without one is read off the launch when that names a model.
+
+    With neither, this is still a launch (GRPH-3348). `gbfleet up` with a worker seat and a
+    literal command names no model, and the supervisor that holds the minter key can record
+    the host. An empty body is that host-only post: the client adds this machine. The server
+    merges the host into a model already stored and does not replace it. An outside
+    reviewer's seat key cannot reach the route; `post_seat_launch` swallows that and leaves
+    the minter's record as it was.
     """
     launched = dict(seat.declare or {})
     if launch.model and launched.get("model") != launch.model:
         launched = matrix_mod.declaration(launch.adapter, launch.model)
-    if seat.code and launched:
+    if seat.code:
         client.post_seat_launch(seat.code, launched)
 
 

@@ -97,6 +97,24 @@ def test_only_the_minters_key_may_record_a_launch(client, wave):
     assert _caps(client, wave["setup"], kid["agent_id"]) == {}
 
 
+def test_a_host_only_post_keeps_a_model_already_recorded(client, wave):
+    """GRPH-3348: a literal-command launch posts only the host. That fills the machine
+    in and leaves the vendor, model, tier and effort the minter already stored."""
+    code = wave["mint"]()
+    assert _launch(client, wave["setup"], code, **LAUNCHED, effort="high").status_code == 200
+    got = _launch(client, wave["setup"], code, host="box-9")
+    assert got.status_code == 200
+    assert got.json()["launched"] == {**LAUNCHED, "effort": "high", "host": "box-9"}
+    again = _launch(client, wave["setup"], code, host="box-10")
+    assert again.json()["launched"] == {**LAUNCHED, "effort": "high", "host": "box-10"}
+    # An empty body is not a way to clear the record.
+    empty = _launch(client, wave["setup"], code)
+    assert empty.json()["launched"] == {**LAUNCHED, "effort": "high", "host": "box-10"}
+    kid = _ok(client, wave["setup"], "register_agent", {"enrolment_code": code})
+    assert _caps(client, wave["setup"], kid["agent_id"]) == {
+        **LAUNCHED, "effort": "high", "host": "box-10"}
+
+
 def test_a_failover_replaces_the_record_and_registration_closes_it(client, wave):
     code = wave["mint"]()
     _launch(client, wave["setup"], code, **LAUNCHED, effort="high")

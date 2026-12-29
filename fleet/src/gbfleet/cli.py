@@ -3679,6 +3679,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         shared = _shared_servers(args)
         # GRPH-3117: a named model is declared, as `until` and `spawn` declare theirs.
+        # A literal command names no model, so the declaration stays empty. That is still
+        # a launch: the supervisor posts an empty body and the client records this machine
+        # (GRPH-3348). Inventing a model here would replace one already stored.
         declare = (matrix_mod.declaration(args.adapter, args.model)
                    if args.model and not template else None)
         seats = [replace(s, shared=shared, declare=declare) for s in

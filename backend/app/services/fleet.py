@@ -8072,9 +8072,11 @@ def record_seat_launch(db: Session, api_key, *, code: str, launched: dict) -> di
     """Record what the supervisor is about to start on this seat (GRPH-3117).
 
     Kept on the SEAT because no agent row exists yet; `register_agent` lays it over what the
-    child declares. A second record before registration replaces the first: a failover starts
-    the same seat on another model. After registration it is refused, so a run's identity
-    cannot be rewritten once work is attributed to it.
+    child declares. A second record that names a vendor, model, tier or effort replaces the
+    first: a failover starts the same seat on another model. A host-only record, or an empty
+    one, fills in the machine and leaves a model already stored (GRPH-3348). After
+    registration it is refused, so a run's identity cannot be rewritten once work is
+    attributed to it.
 
     An unknown code and somebody else's seat are the same 404: a refusal must not confirm
     that a seat exists.
@@ -8091,9 +8093,18 @@ def record_seat_launch(db: Session, api_key, *, code: str, launched: dict) -> di
         value = str(launched.get(field) or "").strip()
         if value and value.lower() != UNDECLARED:
             kept[field] = value
-    seat.launched = kept or None
+    prior = dict(seat.launched) if isinstance(seat.launched, dict) else {}
+    # A named model replaces the record (failover). Host alone must not: `gbfleet up`
+    # with a literal command posts only the machine, and a model already stored stays.
+    if any(field in kept for field in ("vendor", "model", "tier", "effort")):
+        stored = kept
+    elif "host" in kept:
+        stored = {**prior, "host": kept["host"]}
+    else:
+        stored = prior
+    seat.launched = stored or None
     db.flush()
-    return {"seat_id": seat.id, "launched": kept}
+    return {"seat_id": seat.id, "launched": stored}
 
 
 def list_enrolments(db: Session, project_id: str | None = None,
