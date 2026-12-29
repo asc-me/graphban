@@ -107,6 +107,12 @@ refused and the page shows the new version. For one question in five, chosen at 
 answer before you see the recommendation; the page says one exists and shows it afterwards.
 An answer an agent passes on from a chat session counts as passed on, not as accepted.
 
+**In chat.** A session watching the work may show you the recommendation in chat as a
+follow-up: it asks you at once when it files the question, and adds the arbiter's suggestion
+when it is ready — one follow-up for each version of the question, none once it is answered,
+and a hidden one reported only as existing. The recommendation is still never the answer.
+Accept stays on the Triage page; an answer you give in chat is recorded as passed on.
+
 **Reading the numbers.** The arbiter's numbers on this page give, for each kind of question,
 how many recommendations were made and how many were accepted, answered differently, passed
 on, declined and still open, with the middle time from question to answer. Passed-on answers
