@@ -259,7 +259,9 @@ def seat_rows(repo: Path | str, base: str, rows: dict | None,
                 and not wt_mod.carried_for_others(repo, recorded, since, item)):
             return rows
         found = _readable_head(Path(repo), since, recorded, rework.heads)
-    except (OSError, wt_mod.GitError):
+    except (OSError, wt_mod.GitError, wt_mod.ResumeFailed):
+        # A fetch that failed is not "this branch holds nothing" (GRPH-3329).
+        # Leave the recorded name: `_start` refuses it instead of an earlier head.
         return rows
     if found:
         name, sha = found

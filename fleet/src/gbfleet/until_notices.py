@@ -338,7 +338,8 @@ def _prd_stuck(planner: Graphban, prd: str, wave: Wave, waits: list[str],
     """
     holds: list[dict] = []
     try:
-        items = _prd_open_items(planner, prd, holds, ledger=ledger_mod.of(wave))
+        items = _prd_open_items(planner, prd, holds, ledger=ledger_mod.of(wave),
+                                open_waits=list(waits))
     except (NotPermitted, ToolFailed, ServerUnreachable):
         return None
     stuck = outcome_mod.unfinished(

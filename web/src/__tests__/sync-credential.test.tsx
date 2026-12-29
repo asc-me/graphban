@@ -37,6 +37,9 @@ vi.mock("@/lib/queries", () => ({
   // The panel's model-load reading. Undefined data renders nothing, which is what a
   // test about credentials wants — the reading has its own tests.
   useModelLoads: (_projectId: string) => ({ data: undefined }),
+  // The panel's "what answers this project" reading (GRPH-3320). Undefined data renders
+  // nothing — the reading has its own tests in CredentialsPanel.test.tsx.
+  useProjectSetup: (_projectId: string) => ({ data: undefined }),
   // The credentials panel colours each project tag with that project's accent (PRD-25 S5).
   useProjects: () => ({ data: [] }),
   // The panel's decider pointers (GRPH-P105 S1). No roles renders nothing — the pointers

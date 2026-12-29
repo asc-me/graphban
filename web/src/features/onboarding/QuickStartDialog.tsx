@@ -54,7 +54,7 @@ import {
   useOrgs,
   useProjectSetup,
 } from "@/lib/queries";
-import type { Credential, SetupStatus } from "@/lib/types";
+import type { Credential, ProjectSetup, SetupStatus } from "@/lib/types";
 
 import {
   STEP_META,
@@ -75,7 +75,7 @@ import {
 type Where = "this_computer" | "dedicated_server";
 /** The three base choices, plus one per harness this server detects (GRPH-2096), plus the
  *  scope's default credential first when one is set (GRPH-2119). */
-type ModelChoice = "offline" | "ollama" | "claude" | HarnessId | DefaultId;
+type ModelChoice = "current" | "offline" | "ollama" | "claude" | HarnessId | DefaultId;
 type Screen = QsStep | "finish" | "welcome" | "sections" | "concepts" | "prompts";
 
 /** Guides Help can open the dialog on directly (GRPH-1512). */
@@ -312,6 +312,7 @@ export function QuickStartDialog({
             <ModelStep
               projectId={projectId}
               offline={!!qs.setup?.offline}
+              chat={qs.setup?.chat}
               credentials={qs.credentials}
               where={pendingWhere?.where ?? storedWhere(qs.setup?.steps.find((s) => s.step === 0)) ?? "this_computer"}
               hosted={hosted}
@@ -1299,6 +1300,7 @@ function HarnessReturn({ modelDone, onModel }: { modelDone: boolean; onModel: ()
 function ModelStep({
   projectId,
   offline,
+  chat,
   credentials,
   where,
   hosted,
@@ -1310,6 +1312,7 @@ function ModelStep({
 }: {
   projectId: string;
   offline: boolean;
+  chat: ProjectSetup["chat"];
   credentials: Credential[];
   where: Where;
   hosted: boolean;
@@ -1323,7 +1326,8 @@ function ModelStep({
 }) {
   const qc = useQueryClient();
   const confirm = useConfirmSetup();
-  const serving = servingChat(credentials, projectId);
+  // While Offline, a saved harness can still be selected again without storing another key.
+  const serving = chat ?? (offline || chat === undefined ? servingChat(credentials, projectId) : undefined);
   const posture = useInstancePosture();
   // Harnesses this server detects on its own host; a failed read offers none (P106 D1).
   const harnessOffer = useHarnessOffer(true);
@@ -1339,14 +1343,17 @@ function ModelStep({
   const defaultChoice = React.useMemo(() => deploymentDefaultChoice(dflt), [dflt]);
   const servingChoice: ModelChoice | null =
     serving?.kind === "ollama" ? "ollama" : serving?.kind === "anthropic" ? "claude" : servingHarness;
-  const ownPointer = !!serving?.used_by.includes(projectId);
-  // A harness is never preselected unless it is already what serves this project. A recorded
-  // "offline" and the project's own credential both outrank the default it would inherit.
-  const initial: ModelChoice = offline
-    ? "offline"
-    : defaultChoice && !ownPointer
-      ? DEFAULT_CHOICE
-      : (servingChoice ?? "offline");
+  const ownPointer = chat ? chat.source === "project" : credentials.some((c) => c.used_by.includes(projectId));
+  // A fallback is already answering, and some saved providers have no setup form here.
+  // In either case Next can keep the current model without changing the project's choices.
+  const inheritDefault = defaultChoice && !ownPointer && chat?.source !== "fallback";
+  const missingHarness = servingHarness && !harnesses.some((h) => h.id === servingHarness);
+  const keepCurrent = chat && !offline && !inheritDefault &&
+    (chat.source === "fallback" || !servingChoice || missingHarness);
+  let initial: ModelChoice = servingChoice ?? "offline";
+  if (offline) initial = "offline";
+  else if (inheritDefault) initial = DEFAULT_CHOICE;
+  else if (keepCurrent) initial = "current";
   // `null` until the person picks: the scope default loads after the step mounts.
   const [picked, setChoice] = React.useState<ModelChoice | null>(null);
   const choice: ModelChoice = picked ?? initial;
@@ -1360,15 +1367,24 @@ function ModelStep({
 
   React.useEffect(() => {
     const first: ModelChoice[] = defaultChoice ? [DEFAULT_CHOICE] : [];
+    if (keepCurrent) first.push("current");
     const ids: ModelChoice[] = [...first, "offline", "ollama", "claude", ...harnesses.map((h) => h.id)];
-    const labels = [...(defaultChoice ? ["DEFAULT"] : []), ...MODEL_BRANCHES, ...harnesses.map((h) => h.sub.toUpperCase())];
+    const labels = [...first.map((id) => id.toUpperCase()), ...MODEL_BRANCHES, ...harnesses.map((h) => h.sub.toUpperCase())];
     onPick?.({ labels, sel: Math.max(0, ids.indexOf(choice)) });
-  }, [choice, defaultChoice, harnesses, onPick]);
+  }, [choice, defaultChoice, keepCurrent, harnesses, onPick]);
 
   function pick(v: string) {
     setChoice(v as ModelChoice);
     setResult(null);
     setError("");
+  }
+
+  async function refreshModel() {
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ["credentials", projectId] }),
+      qc.invalidateQueries({ queryKey: keys.projects }),
+      qc.invalidateQueries({ queryKey: keys.setup(projectId) }),
+    ]);
   }
 
   /** Save the credential, point this project at it, and report what the server answered. */
@@ -1378,7 +1394,7 @@ function ModelStep({
     setResult({ status: "pending", text: kind === "ollama" ? "Probing…" : "Testing…" });
     try {
       const created = await saveModelCredential(projectId, kind, body);
-      await qc.invalidateQueries({ queryKey: ["credentials", projectId] });
+      await refreshModel();
       if (created.state === "valid") {
         setResult({ status: "done", text: "Answered. Saved and set for this project." });
       } else if (kind === "anthropic") {
@@ -1415,7 +1431,7 @@ function ModelStep({
       setBusy(true);
       try {
         await storeLocalHarness(projectId, choice, harnessOffer.data, bridgeToken);
-        await qc.invalidateQueries({ queryKey: ["credentials", projectId] });
+        await refreshModel();
       } catch (e) {
         setError(`Could not store ${picked.sub}: ${errText(e)}`);
         return;
@@ -1433,6 +1449,22 @@ function ModelStep({
         setError(`Could not record "stay offline": ${errText(e)}`);
         return;
       }
+    } else if (choice === DEFAULT_CHOICE && (offline || picked === DEFAULT_CHOICE)) {
+      try {
+        await confirm.mutateAsync({ projectId, body: { decision: "model", use_default: true } });
+        await qc.invalidateQueries({ queryKey: ["credentials", projectId] });
+        await qc.invalidateQueries({ queryKey: keys.projects });
+      } catch (e) {
+        setError(`Could not select the deployment default: ${errText(e)}`);
+        return;
+      }
+    } else if (offline && choice !== "offline") {
+      try {
+        await confirm.mutateAsync({ projectId, body: { decision: "model" } });
+      } catch (e) {
+        setError(`Could not turn Offline off: ${errText(e)}`);
+        return;
+      }
     }
     onDone();
   }
@@ -1442,6 +1474,13 @@ function ModelStep({
       <h2 id="qs-model-h" className="text-[16px] font-semibold">
         Pick a model
       </h2>
+      {chat && !offline && (
+        <p className="mt-1 text-[12px] text-muted" data-testid="qs-current-model">
+          Current model: {chat.model || chat.label || chat.kind}
+          {chat.source === "deployment" && " (deployment default)"}
+          {chat.source === "fallback" && " (fallback)"}
+        </p>
+      )}
       <fieldset className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
         <legend className="sr-only">Model</legend>
         {defaultChoice && (
@@ -1462,6 +1501,16 @@ function ModelStep({
               </span>
             )}
           </Choice>
+        )}
+        {keepCurrent && (
+          <Choice
+            name="qs-model"
+            value="current"
+            checked={choice === "current"}
+            onChange={pick}
+            title="Keep current model"
+            sub={chat.model || chat.label || chat.kind}
+          />
         )}
         <Choice name="qs-model" value="offline" checked={choice === "offline"} onChange={pick} title="Offline" sub="Stub">
           <span className="mt-1 block text-[11.5px] text-faint">Runs as is. Chat is canned and nothing gets graded.</span>
