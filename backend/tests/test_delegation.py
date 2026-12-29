@@ -630,7 +630,7 @@ def test_bounce_release_and_block_finish_the_attempt(client, key, db):
 
     item, did, child = _linked(client, key, db, planner, "blocked")
     _ok(_mcp(client, key, "update_item", {"id": item, "status": "blocked", "agent_id": child,
-                                           "blocker": "needs a decision"}))
+                                           "blocker": "needs a decision on the approach"}))
     row = db.get(Delegation, did); db.refresh(row)
     assert row.outcome == "blocked"
 

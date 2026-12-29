@@ -87,6 +87,10 @@ def create_item(
     pid = body.project_id or (writable[0] if writable else None)
     authz.require_writable(db, user.id, pid)
     projects_svc.refuse_if_archived(db, pid, "creating an item")  # GRPH-1955
+    if body.status == "blocked":
+        # GRPH-3352. A ticket born blocked needs a reason; a question carries its own.
+        items_svc.refuse_blocked_without_reason(db, None, status="blocked",
+                                                tags=body.tags, question=body.question)
     if (body.subject or "").strip() and not body.project_id and len(writable) > 1:
         # GRPH-3108: a subject belongs to one project; with several, the caller names it.
         raise HTTPException(422, "a question with a subject names its project: send project_id")
@@ -286,6 +290,12 @@ def update_item(
         # GRPH-1960. A blocker names what it waits on, or it is refused before any write.
         items_svc.refuse_unnamed_blocker(db, existing, changes["blocker"],
                                          tags=changes.get("tags"))
+    if changes.get("status") == "blocked":
+        # GRPH-3352. Marking blocked needs a reason — the same rule and the same words
+        # the agent path gets, so the page can say what to add.
+        items_svc.refuse_blocked_without_reason(db, existing, status="blocked",
+                                                blocker=changes.get("blocker"),
+                                                tags=changes.get("tags"))
     try:
         if declared_reach is not None:
             items_svc.set_reach(db, existing, declared_reach)

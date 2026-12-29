@@ -757,11 +757,17 @@ blocked item, and `get_backlog` ranks **ready-first**, then by a composite score
 linked item, effort, and staleness. Each `get_backlog` row carries `ready`, `blocked_by`,
 `unblocks`, `votes`, and `score`, so an agent can plan against the real graph.
 
-**A blocker names what it waits on (GRPH-1960).** `update_item(blocker=...)`, over MCP and
+**A blocker names what it waits on (GRPH-1960, GRPH-3352).** Marking a ticket blocked —
+`update_item(status="blocked")`, `create_item(status="blocked")` or the REST routes — needs a
+reason: a blocker text, an unfinished dependency, or a `wait:*` tag. A question filed with
+`question` and options carries its own (its next step is answering it). A ticket already
+blocked keeps its status and stays editable. `update_item(blocker=...)`, over MCP and
 `PATCH /api/items/{id}`, accepts a blocker that names at least one existing item key (each
 becomes a `dependency` link with reason `blocker`, and the blocker clears when they are all
-done), names a person or a decision, sits on a typed wait (a `wait:*` tag on the item as the
-call leaves it), is a blocking-fix filing, or carries a hold mark gbfleet writes and lifts itself
+done), names a person or a decision **and the step they take** ("waiting on a person" alone
+is refused; "a person installs 2026.12.88, then the drain continues" is accepted), sits on a
+typed wait (a `wait:*` tag on the item as the call leaves it), is a blocking-fix filing, or
+carries a hold mark gbfleet writes and lifts itself
 (`[gbfleet dependency hold]`, `[gbfleet external check hold]`). The item's own key does not count.
 Anything else — "Needs the import command, which
 is not in this branch" — is refused `conflict` with rule `build.blocker_names_what_it_waits_on`
