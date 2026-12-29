@@ -893,6 +893,14 @@ def _body_reads(seen: list[str]) -> list[str]:
             and s.startswith("SELECT") and "items.id IN" not in s]
 
 
+def _without_key_stamp(seen: list[str]) -> list[str]:
+    """GRPH-3321: the auth layer's throttled `last_used` stamp is not the tool's work. It
+    fires at most once a minute per key (`apikey._touch_last_used`), so a host that leaves a
+    minute between the two measured calls adds one to the second. It is counted out by name,
+    not by loosening the comparison to "at most one more" — that would hide a real extra query."""
+    return [s for s in seen if not s.startswith("UPDATE api_keys SET last_used")]
+
+
 @pytest.mark.parametrize("args", [{}, {"repo": _REPO}, {"holds": True}])
 def test_the_tool_call_query_count_does_not_grow_with_open_items(client, auth, db, monkeypatch,
                                                                  args):
@@ -900,9 +908,14 @@ def test_the_tool_call_query_count_does_not_grow_with_open_items(client, auth, d
     each member's key with `db.get(Item, i).key`, a whole-row select per item with its
     description and evidence, and `repo=` read the project row once per item.
 
+    GRPH-3321: the throttle's clock is moved past its 60 s window just before the second
+    measured call, so every run exercises the re-stamp a slow host causes between the calls;
+    the stamp is counted out by name (`_without_key_stamp`) and the comparison stays exact.
+
     Sabotage: render the keys with `db.get(Item, i).key` again in `tool_collision_clusters`
     (every case fails), or call `builds_in` without the repos read once (`repo` case fails)."""
     from app.models import TouchPrediction
+    from app.security import apikey
 
     _no_code_hits(monkeypatch)
     key = _tool_key(client, auth)
@@ -920,8 +933,12 @@ def test_the_tool_call_query_count_does_not_grow_with_open_items(client, auth, d
     db.query(TouchPrediction).delete()
     db.commit()
     db.close()
+    real_monotonic = apikey.time.monotonic
+    monkeypatch.setattr(apikey, "time", types.SimpleNamespace(
+        monotonic=lambda: real_monotonic() + apikey.LAST_USED_THROTTLE_SECONDS + 49))
     with _statements(db) as large:
         many = _tool(client, key, args)
+    small, large = _without_key_stamp(small), _without_key_stamp(large)
     n_few = sum(len(c["items"]) for c in few["clusters"])
     assert sum(len(c["items"]) for c in many["clusters"]) > n_few > 0
     assert len(large) == len(small), (len(small), len(large))
