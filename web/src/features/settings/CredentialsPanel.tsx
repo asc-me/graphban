@@ -722,15 +722,11 @@ export function CredentialsPanel() {
     return m;
   }, [projects]);
 
-  // **Both queries, because this panel reads both.** The credential cards come from
-  // `useCredentials` and the override rules from `useProjects`, and a write touches both: a
-  // pointer change alters a credential's `used_by` AND the project's own `credential_id`.
-  //
-  // Invalidating only the first is what made "Remove" delete the tag on the card above while
-  // leaving the rule in the list — the same write, half-rendered.
+  // A pointer change updates the credential tags, override rules and the model in setup.
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["credentials", projectId] });
     qc.invalidateQueries({ queryKey: keys.projects });
+    qc.invalidateQueries({ queryKey: keys.setup(projectId) });
   };
   const onError = (e: Error) => setFailure(e.message);
 
@@ -784,8 +780,7 @@ export function CredentialsPanel() {
           </div>
         </header>
 
-        <ProjectModelReading projectId={projectId} credentials={credentials}
-          projects={(projects ?? []) as Project[]} />
+        <ProjectModelReading projectId={projectId} />
         <ReindexBanner projectId={projectId} />
         {embedError && (
           <div className="rounded border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-[12px]" role="alert" data-testid="embed-error">
@@ -900,16 +895,7 @@ export function CredentialsPanel() {
 }
 
 
-/** What answers this project's chat (GRPH-3320).
- *
- *  Offline is shown only when IN EFFECT: the checklist's `offline` is the server's
- *  resolution-side answer, not the bare recorded flag — a project that carries a
- *  pre-GRPH-3320 flag and runs on the default must not read as Offline here. Otherwise
- *  the row names the credential that answers: the project's own pointer, else the
- *  deployment default, else the stub. */
-function ProjectModelReading({ projectId, credentials, projects }: {
-  projectId: string; credentials: Credential[]; projects: Project[];
-}) {
+function ProjectModelReading({ projectId }: { projectId: string }) {
   const { data: setup } = useProjectSetup(projectId);
   if (!setup) return null;
   if (setup.offline) {
@@ -920,18 +906,17 @@ function ProjectModelReading({ projectId, credentials, projects }: {
       </p>
     );
   }
-  const own = projects.find((p) => p.id === projectId)?.credential_id;
-  const answering = credentials.find((c) => c.id === own) ?? credentials.find((c) => c.is_default);
+  const answering = setup.chat;
   return (
     <p className="text-[12px] text-muted" data-testid="project-model-reading">
       {answering ? (
         <>
           Answers for this project: <span className="text-fg">{answering.label || answering.id}</span>{" "}
           <span className="font-mono text-[10.5px]">{answering.model}</span>
-          {!own && " (deployment default)"}.
+          {answering.source === "deployment" && " (deployment default)"}.
         </>
       ) : (
-        "No credential is configured — the offline stub answers this project."
+        "No chat model is selected. The offline stub answers this project."
       )}
     </p>
   );

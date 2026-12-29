@@ -45,6 +45,7 @@ const srv = vi.hoisted(() => ({
   details: {} as Record<number, string>,
   reasons: {} as Record<number, string>,
   offline: false,
+  chat: null as ProjectSetup["chat"],
   // When true, confirm stores nothing: proves the rail reads the server, not the click.
   confirmIsNoop: false,
   confirms: [] as unknown[],
@@ -75,6 +76,7 @@ function setupBody(projectId: string): ProjectSetup {
   return {
     project_id: projectId,
     offline: srv.offline,
+    chat: srv.offline ? null : srv.chat,
     onboarding: srv.onboarding,
     steps: [0, 1, 2, 3, 4, 5].map((n) => ({
       step: n,
@@ -108,12 +110,16 @@ vi.mock("@/lib/api", () => ({
       srv.minted.push(origin);
       return { id: "k1", name: "k", prefix: "gb_sk_ab12", plaintext: "gb_sk_secret", scopes: [], revoked: false };
     }),
-    confirmSetup: vi.fn(async (id: string, body: { decision: string; where?: string; address?: string }) => {
+    confirmSetup: vi.fn(async (id: string, body: { decision: string; where?: string; address?: string; use_default?: boolean }) => {
       srv.confirms.push(body);
       if (!srv.confirmIsNoop) {
         if (body.decision === "workspace") srv.statuses[1] = "done";
         if (body.decision === "offline") srv.offline = true;
         if (body.decision === "model") srv.offline = false;
+        if (body.use_default) {
+          srv.credentials = [];
+          srv.chat = { ...srv.scopeDefault, source: "deployment" } as ProjectSetup["chat"];
+        }
         if (body.decision === "server") {
           srv.statuses[0] = "done";
           srv.details[0] = body.where === "dedicated_server" ? `dedicated_server at ${body.address}` : "this_computer";
@@ -216,6 +222,7 @@ beforeEach(() => {
   srv.details = {};
   srv.reasons = {};
   srv.offline = false;
+  srv.chat = null;
   srv.confirmIsNoop = false;
   srv.confirms = [];
   srv.marks = [];
@@ -1447,8 +1454,10 @@ describe("② Model offers the scope's default credential first (GRPH-2119)", ()
     expect(screen.getByTestId("qs-model-default")).toHaveTextContent("unreachable");
   });
 
-  it("with Offline in effect, picking the deployment default and Next clears the choice", async () => {
+  it("picking the deployment default replaces the saved pointer and clears Offline", async () => {
     srv.offline = true;
+    srv.credentials = [harnessCredential("core", "claude")];
+    srv.chat = { ...harnessCredential("core", "claude"), source: "project" };
     srv.scopeDefault = { id: "cred_team", kind: "anthropic", label: "Team Claude", model: "claude-x", state: "valid" };
     const { api } = await import("@/lib/api");
     vi.mocked(api.createCredential).mockClear();
@@ -1459,10 +1468,22 @@ describe("② Model offers the scope's default credential first (GRPH-2119)", ()
     expect(screen.getByRole("radio", { name: /Offline/ })).toBeChecked();
     await user.click(screen.getByTestId("qs-model-default").querySelector("input")!);
     await user.click(screen.getByRole("button", { name: "Next →" }));
-    await waitFor(() => expect(srv.confirms).toContainEqual({ decision: "model" }));
+    await waitFor(() => expect(srv.confirms).toContainEqual({ decision: "model", use_default: true }));
+    expect(srv.chat).toMatchObject({ source: "deployment", model: "claude-x" });
+    expect(srv.offline).toBe(false);
     expect(srv.confirms).not.toContainEqual({ decision: "offline" });
     expect(api.createCredential).not.toHaveBeenCalled();
     expect(api.setProjectCredential).not.toHaveBeenCalled();
+  });
+
+  it("names the answering project model even when its credential has a different base model", async () => {
+    srv.chat = { id: "own", kind: "ollama", label: "Local", model: "custom", source: "project" };
+    srv.scopeDefault = { id: "cred_team", kind: "anthropic", label: "Team Claude", model: "claude-x", state: "valid" };
+    const user = userEvent.setup();
+    await openModel(user);
+    expect(await screen.findByTestId("qs-current-model")).toHaveTextContent("custom");
+    expect(screen.getByRole("radio", { name: /Ollama/ })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /Offline/ })).not.toBeChecked();
   });
 
   it("with no default, Offline is checked and the base three are all there is", async () => {

@@ -58,8 +58,8 @@ Two independent selectors:
   of its own resolves to it (an unreachable default is still returned, never skipped). The New
   project wizard and Quick start Model steps read it through
   `GET /api/platform/credentials/scope-default` and offer it FIRST, preselected, as
-  "Deployment default · <label>" — choosing it stores nothing on the project and records no
-  `offline` decision. With no default set, Offline is preselected as before (GRPH-2119).
+  "Deployment default · <label>" for a new project. Quick start shows the project's current
+  model when it has one. With no model set, Offline is preselected as before (GRPH-2119).
 - **`EMBED_PROVIDER`** — `stub | ollama | openai`. Drives memory embedding + search and
   duplicate detection. This is a **deploy-time** setting.
 
@@ -73,11 +73,11 @@ and a per-task model pointer set before Offline was chosen is not called either.
 
 Choosing a credential later — through Quick start, Settings, or `set_project_credential`
 (`PUT /api/platform/credentials/project`) — turns Offline off, and the project uses that
-credential. Picking the deployment default in Quick start, or the harness already pointed
-at the project, does the same without storing a credential: Next sends
-`{decision: model}` to `POST /api/projects/{id}/setup/confirm`, which clears the stamp, and
-the project then uses the scope default or that harness. Clearing the pointer back to
-inheritance is not choosing a model, so it leaves Offline in effect.
+credential. Choosing **Deployment default** in Quick start sends
+`{decision: model, use_default: true}` to `POST /api/projects/{id}/setup/confirm`. This clears
+Offline, the project's credential pointer and its model override together. Choosing the
+saved harness sends `{decision: model}` and keeps the pointer. Removing a rule in Settings
+leaves an existing Offline choice in effect.
 
 **Projects marked Offline before this release need to choose it again.** The old
 `setup_decisions.offline` flag was set once and never cleared, so projects that clicked
@@ -86,7 +86,9 @@ carry it. A bare flag is ignored: those projects keep the model they use today (
 credential, else the scope default) until someone chooses Offline again. A choice made under
 the new semantics records `offline_chosen_at` beside the flag, and only a stamped choice is
 in effect. Quick start and Settings show Offline only when it is in effect, and otherwise
-show the model that answers.
+show the primary chat model from `GET /api/projects/{id}/setup`. This includes the project's
+model override when its credential is usable, or the scope default when the project
+credential is unreachable.
 
 Offline does **not** cover embeddings or the decider: embedding stays the deploy-time
 `EMBED_PROVIDER` setting (its dimension is fixed in the schema), and decider resolution is

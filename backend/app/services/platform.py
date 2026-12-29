@@ -461,83 +461,59 @@ MEMORY_DECIDE = "memory.decide"
 DECIDER_ROLE_NONE = "none"
 
 
-def resolve_chat(db: Session, project_id: str) -> Resolved:
-    """Which chat provider a project gets, in the transitional order of PRD-25 S1.
+@dataclass(frozen=True)
+class _ChatTarget:
+    source: str
+    credential: Credential | None = None
+    model: str = ""
+    fell_back_from: str = ""
 
-    ```
-    ✗. Offline in effect (GRPH-3320)             ← the stub, before any pointer is read
-    0. the project's legacy `providers` blob     ← S1-S5 ONLY, removed by S6
-    1. the project's `credential_id`             ← nothing sets this yet
-    2. the scope's default credential            ← nothing sets this yet
-    3. the stub
-    ```
 
-    **Step 0 is what makes "S1 changes no behaviour" true rather than hoped.** Every project
-    that has configured its own provider today is holding it in that blob, and if the new
-    pointers were consulted first they would all be unset — so every one of those projects
-    would silently drop to a deployment default nobody has configured, which is the stub. A
-    slice advertised as additive would have turned off everyone's LLM.
-
-    Steps 1 and 2 read storage that no product code writes yet. They are implemented here, and
-    tested, because a branch that ships unexercised is a branch nobody has checked: S2 adds the
-    surface that sets these pointers, and finds the ordering already proven rather than
-    discovering it against live data.
-    """
-    # STEP 0 IS GONE (PRD-25 S6). The project's legacy `providers` blob used to be consulted
-    # first, so that S1-S5 could ship without moving anyone's configuration. GRPH-512 migrated
-    # every entry into a credential row, and the step died with the data it read: a resolution
-    # branch that outlives its data is a branch nothing exercises.
-    #
-    # The blob itself is still on disk, deliberately. The grill amended "delete it in the same
-    # transaction" to "leave it as a read-only vestige", because deleting the only copy of the
-    # old configuration in the same breath as writing the new one is what makes a bad migration
-    # unrecoverable. Resolution never reads it; the boot migration still does — guarded by
-    # `credential_migrated` so a pointer an operator cleared is not re-pointed from here.
+def _chat_target(db: Session, project_id: str) -> _ChatTarget:
+    """Select the primary model without decrypting keys or constructing adapters on reads."""
     project = db.get(Project, project_id)
     if setup_svc.offline_in_effect(project.setup_decisions if project is not None else None):
-        # Offline outranks every pointer — the project's own, the scope default and the
-        # failover fallback. Returning before `_from_credential` means no FailoverChat is
-        # built, so a failing model can never route an Offline project onto another one.
-        return Resolved(provider_id="stub", source="offline",
-                        chat=providers.build_chat("stub", project_id=project_id))
+        return _ChatTarget("offline")
 
     scope = scope_for(db, project_id)
-    pointer = getattr(project, "credential_id", None) if project is not None else None
-
+    pointer = project.credential_id if project is not None else None
     cred = credential_in_scope(db, pointer, scope)
     if usable(cred):
-        return _from_credential(cred, "project",
-                                getattr(project, "model_override", "") or "",
-                                db=db, scope=scope, project_id=project_id)
+        return _ChatTarget("project", cred, project.model_override or cred.model)
 
-    # The project asked for something it is not getting. `fell_back_from` carries that the
-    # whole way down, so every outcome below reports the substitution rather than looking
-    # like an ordinary resolution (GRPH-525).
-    wanted = pointer or ""
-    if wanted:
-        why = ("is unreachable" if cred is not None
-               else "does not resolve in this scope")
-        logger.warning(
-            "project %s asked for credential %s, which %s; falling back",
-            project_id, wanted, why,
-        )
-
+    # An unreachable default is still returned. Skipping it would hide a broken default
+    # behind the stub. Only project pointers fall through on an unreachable credential.
     row = db.get(DeploymentConfig, scope)
     default = credential_in_scope(db, row.default_credential_id if row else None, scope)
     if default is not None:
-        # **An unreachable DEFAULT is still returned** — deliberately asymmetric with the
-        # project credential above. There is nothing below the default but the stub, so
-        # routing around it would hide a broken default forever; a project credential has
-        # somewhere to fall to, so it falls.
-        return _from_credential(default, "deployment", fell_back_from=wanted,
-                                db=db, scope=scope, project_id=project_id)
+        return _ChatTarget("deployment", default, default.model, pointer or "")
+    return _ChatTarget("dangling" if pointer else "stub", fell_back_from=pointer or "")
 
-    # Nothing resolved. `dangling` when a pointer was SET and did not survive — the operator
-    # has something to fix, and it is not the same situation as never having configured one.
-    return Resolved(provider_id="stub",
-                    chat=providers.build_chat("stub", project_id=project_id),
-                    source="dangling" if pointer else "stub",
-                    fell_back_from=wanted)
+
+def chat_reading(db: Session, project_id: str) -> dict | None:
+    """The primary chat model for Settings and Quick start, with no credential secrets."""
+    target = _chat_target(db, project_id)
+    cred = target.credential
+    if cred is None:
+        return None
+    return {"source": target.source, "id": cred.id, "label": cred.label or "",
+            "kind": cred.kind, "model": target.model}
+
+
+def resolve_chat(db: Session, project_id: str) -> Resolved:
+    """Offline outranks every pointer. Otherwise use the project, scope default or stub."""
+    target = _chat_target(db, project_id)
+    if target.fell_back_from:
+        logger.warning("project %s asked for unavailable credential %s; falling back",
+                       project_id, target.fell_back_from)
+    if target.credential is None:
+        # Return before building a FailoverChat, even when the scope has a fallback.
+        return Resolved(provider_id="stub", source=target.source,
+                        chat=providers.build_chat("stub", project_id=project_id),
+                        fell_back_from=target.fell_back_from)
+    return _from_credential(target.credential, target.source, target.model,
+                            fell_back_from=target.fell_back_from, db=db,
+                            scope=scope_for(db, project_id), project_id=project_id)
 
 
 def resolve_role(db: Session, project_id: str, role: str) -> Resolved:
@@ -1668,6 +1644,15 @@ def set_scope_defaults(db: Session, scope: str, *, default_credential_id: str | 
     db.commit()
     db.refresh(row)
     return row
+
+
+def use_scope_default(db: Session, project: Project) -> None:
+    """Choose inheritance in the same transaction as the Quick start decision."""
+    if scope_default_credential(db, project.org_id or "") is None:
+        raise ValueError("No deployment default is configured")
+    project.credential_id = None
+    project.model_override = ""
+    project.credential_migrated = True
 
 
 def set_project_credential(db: Session, project_id: str, *,

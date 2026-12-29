@@ -65,18 +65,19 @@ def _decisions(db: Session, project_id: str) -> dict:
 
 
 def confirm(db: Session, project_id: str, decision: str, *, where: str | None = None,
-            address: str = "") -> dict:
+            address: str = "", use_default: bool = False) -> dict:
     """Store ONE human decision. Only `workspace`, `offline`, `server` and `model` exist;
     anything else is refused here, not by the caller, so every surface shares the same boundary.
 
-    `model` is the inverse of `offline`: choosing a model, including the deployment default
-    or a harness already pointed at the project, turns Offline off (GRPH-3320). It stores
-    no credential. A no-op when Offline is not in effect, so a bare pre-change flag stays.
+    `model` turns Offline off (GRPH-3320). Explicitly picking the deployment default
+    also clears the project override. Resuming the saved model keeps its pointer.
     """
     project = db.get(Project, project_id)
     if project is None:
         raise ValueError("project not found")
     d = dict(project.setup_decisions or {})
+    if use_default and decision != "model":
+        raise ValueError("use_default requires decision=model")
     if decision == "workspace":
         if d.get("workspace_confirmed_at"):
             return d  # already confirmed: re-confirming is a no-op
@@ -87,7 +88,11 @@ def confirm(db: Session, project_id: str, decision: str, *, where: str | None = 
         # recorded before it are ignored by `offline_in_effect`.
         d["offline_chosen_at"] = datetime.now(timezone.utc).isoformat()
     elif decision == "model":
-        if not offline_in_effect(d):
+        if use_default:
+            from app.services import platform
+
+            platform.use_scope_default(db, project)
+        elif not offline_in_effect(d):
             return d  # nothing in effect to clear: a bare flag is not this choice
         d = without_offline(d)
     elif decision == "server":

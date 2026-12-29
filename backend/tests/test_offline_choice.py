@@ -243,11 +243,29 @@ def test_confirm_over_rest_stamps_the_choice_and_the_checklist_shows_it(client, 
     assert platform_svc.resolve_chat(db, pid).source == "offline"
 
 
-def test_confirm_model_clears_offline_so_the_scope_default_answers(client, auth, db):
-    """Quick start's deployment-default card stores no credential. `{decision: model}`
-    is the write that turns Offline off, and the project then uses the scope default."""
-    from app.models import DeploymentConfig
+def test_resuming_a_saved_model_keeps_the_pointer_and_override(db, project):
+    _scope_default_and_fallback(db)
+    own = _credential(db, "cred_saved")
+    platform_svc.set_project_credential(db, project.id, credential_id=own.id, model_override="custom")
+    _choose_offline(db)
+    setup_svc.confirm(db, project.id, "model")
+    resolved = platform_svc.resolve_chat(db, project.id)
+    assert (resolved.credential_id, resolved.model) == (own.id, "custom")
 
+
+def test_missing_default_leaves_offline_and_the_saved_pointer_intact(db, project):
+    own = _credential(db, "cred_saved")
+    platform_svc.set_project_credential(db, project.id, credential_id=own.id)
+    _choose_offline(db)
+    with pytest.raises(ValueError, match="No deployment default"):
+        setup_svc.confirm(db, project.id, "model", use_default=True)
+    assert project.credential_id == own.id
+    assert platform_svc.resolve_chat(db, project.id).source == "offline"
+
+
+@pytest.mark.parametrize("existing_pointer", [False, True])
+def test_confirm_model_clears_offline_so_the_scope_default_answers(client, auth, db, existing_pointer):
+    """The explicit default choice replaces any project pointer in the same write as Offline."""
     proj = client.post("/api/projects", json={"name": "ModelClears"}, headers=auth).json()
     pid = proj["id"]
     project = db.get(Project, pid)
@@ -262,21 +280,41 @@ def test_confirm_model_clears_offline_so_the_scope_default_answers(client, auth,
     else:
         row.default_credential_id = default.id
     db.commit()
+    if existing_pointer:
+        own = Credential(id="cred_qs_own", kind="anthropic", model="claude-own",
+                         api_key=secrets.encrypt("sk-live"), label="own", org_id=project.org_id)
+        db.add(own)
+        db.commit()
+        platform_svc.set_project_credential(db, pid, credential_id=own.id, model_override="custom")
+        reading = client.get(f"/api/projects/{pid}/setup", headers=auth).json()["chat"]
+        assert reading["model"] == platform_svc.resolve_chat(db, pid).model == "custom"
+        assert reading["source"] == "project"
+        own.state = "unreachable"
+        db.commit()
+        reading = client.get(f"/api/projects/{pid}/setup", headers=auth).json()["chat"]
+        assert reading["model"] == platform_svc.resolve_chat(db, pid).model == default.model
+        assert reading["source"] == "deployment"
+        own.state = "valid"
+        db.commit()
 
     stamped = client.post(f"/api/projects/{pid}/setup/confirm",
                           json={"decision": "offline"}, headers=auth)
     assert stamped.status_code == 200 and stamped.json()["offline"] is True
+    assert stamped.json()["chat"] is None
     db.expire_all()
     assert platform_svc.resolve_chat(db, pid).source == "offline"
 
     cleared = client.post(f"/api/projects/{pid}/setup/confirm",
-                          json={"decision": "model"}, headers=auth)
+                          json={"decision": "model", "use_default": True}, headers=auth)
     assert cleared.status_code == 200
     assert cleared.json()["offline"] is False
     db.expire_all()
     resolved = platform_svc.resolve_chat(db, pid)
     assert resolved.source == "deployment"
     assert resolved.credential_id == default.id
+    assert cleared.json()["chat"]["model"] == resolved.model == default.model
+    assert db.get(Project, pid).credential_id is None
+    assert not db.get(Project, pid).model_override
     decisions = db.get(Project, pid).setup_decisions or {}
     assert "offline" not in decisions and "offline_chosen_at" not in decisions
 

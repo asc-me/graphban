@@ -27,6 +27,7 @@ from app.services import events as events_svc
 from app.services import gitops
 from app.services import handles
 from app.services import memory as memory_svc
+from app.services import platform as platform_svc
 from app.services import project_links as project_links_svc
 from app.services import projects as projects_svc
 from app.services import quotas
@@ -620,12 +621,12 @@ def project_counts(project_id: str, include: str | None = None,
 class SetupConfirmIn(BaseModel):
     """The human decisions guided setup stores; unknown fields are refused.
 
-    `model` clears an Offline choice that is in effect (GRPH-3320). It stores no credential:
-    Quick start sends it when the owner picks the deployment default, or a harness already
-    pointed at the project, while Offline is on.
+    `model` clears an Offline choice that is in effect (GRPH-3320). With `use_default`,
+    the project also returns to inheritance.
     """
     model_config = ConfigDict(extra="forbid")
     decision: Literal["workspace", "offline", "server", "model"]
+    use_default: bool = False
     where: Literal["this_computer", "dedicated_server"] | None = None
     address: str = ""
 
@@ -636,7 +637,8 @@ def project_setup(project_id: str, db: Session = Depends(get_db),
     """The quick-start checklist (steps ⓪–⑥) plus the caller's UI progress. Ticks are server state.
     `established_at` (GRPH-2342) is set once, the first time the established thresholds hold."""
     authz.require_readable(db, user.id, project_id)
-    return {**setup_svc.checklist(db, project_id, user.id), "onboarding": user.onboarding}
+    return {**setup_svc.checklist(db, project_id, user.id), "onboarding": user.onboarding,
+            "chat": platform_svc.chat_reading(db, project_id)}
 
 
 @router.get("/{project_id}/waiting-on-you")
@@ -658,19 +660,20 @@ def project_setup_confirm(project_id: str, body: SetupConfirmIn, db: Session = D
     # changes nothing, so neither writes an event.
     already = (
         (body.decision == "workspace" and bool(prior.get("workspace_confirmed_at")))
-        or (body.decision == "model" and not setup_svc.offline_in_effect(prior))
+        or (body.decision == "model" and not body.use_default and not setup_svc.offline_in_effect(prior))
     )
     try:
-        setup_svc.confirm(db, project_id, body.decision, where=body.where, address=body.address)
+        setup_svc.confirm(db, project_id, body.decision, where=body.where, address=body.address,
+                          use_default=body.use_default)
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
-    if already:  # re-confirming a confirmed project: nothing changed, so no event
-        return {**setup_svc.checklist(db, project_id, user.id), "onboarding": user.onboarding}
-    events_svc.record_user(db, user, action="setup_confirm", target_type="project",
-                           target_id=project_id, project_id=project_id,
-                           meta={"decision": body.decision, "where": body.where,
-                                 "address": body.address if body.where == "dedicated_server" else ""})
-    return {**setup_svc.checklist(db, project_id, user.id), "onboarding": user.onboarding}
+    if not already:
+        events_svc.record_user(db, user, action="setup_confirm", target_type="project",
+                               target_id=project_id, project_id=project_id,
+                               meta={"decision": body.decision, "where": body.where,
+                                     "address": body.address if body.where == "dedicated_server" else "",
+                                     **({"use_default": True} if body.use_default else {})})
+    return project_setup(project_id, db, user)
 
 
 @router.get("/{project_id}/triage")

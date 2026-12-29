@@ -384,6 +384,10 @@ export interface ProjectSetup {
   /** Offline is IN EFFECT for this project (GRPH-3320): chosen under the new semantics,
    *  so no model is called. A bare flag recorded before that change reads false here. */
   offline: boolean;
+  /** Primary chat model selected by the server, including any project override. */
+  chat?: Pick<ScopeDefaultCredential, "id" | "label" | "kind" | "model"> & {
+    source: "project" | "deployment";
+  } | null;
   steps: SetupStep[];
   onboarding: Onboarding | null;
   /** When the project first met the established thresholds (GRPH-2342); null = never. One way. */
@@ -416,7 +420,7 @@ export interface WaitingOnYou {
 export type SetupConfirm =
   | { decision: "workspace" }
   | { decision: "offline" }
-  | { decision: "model" }
+  | { decision: "model"; use_default?: boolean }
   | { decision: "server"; where: "this_computer" | "dedicated_server"; address?: string };
 
 /** GET /api/platform/update-check (P32). `unknown` is not current. */
